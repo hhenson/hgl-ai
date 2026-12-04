@@ -136,6 +136,7 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
         requester: Some(job.requester.clone()),
         status: BuildStatus::Queued,
         reason: None,
+        not_run_cause: None,
         recipe_rev: None,
         started_at: utc_now_stamp(),
         ended_at: None,

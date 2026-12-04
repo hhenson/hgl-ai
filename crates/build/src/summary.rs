@@ -431,6 +431,7 @@ mod tests {
             requester: None,
             status: BuildStatus::Fail,
             reason: None,
+            not_run_cause: None,
             recipe_rev: Some(1),
             started_at: "20261127T083000Z".into(),
             ended_at: None,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::buildwatch::run;
-use hgl_ai_proto::build::{BuildStatus, Summary};
+use hgl_ai_proto::build::{BuildStatus, NotRunCause, StepStatus, StepSummary, Summary};
 use serde_json::json;
 
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -304,6 +304,44 @@ async fn recovery_delivers_healthy_runs_and_retries_each_failed_read() {
     for id in [FIRST, SECOND, third, new] {
         assert_eq!(sent.iter().filter(|n| n.note.body.contains(id)).count(), 1);
     }
+}
+
+#[tokio::test]
+async fn a_rejected_step_request_is_silent_but_blocked_and_builder_not_runs_alert() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let third = "20261129-091000-000003";
+    let mut rejected = build(FIRST, MAIN, BuildStatus::NotRun, false);
+    rejected.reason = Some("step \"help\" is not in the imported recipe r36190".into());
+    rejected.not_run_cause = Some(NotRunCause::InvalidRequest);
+    put(&b, &rejected).await;
+    let mut blocked = build(SECOND, MAIN, BuildStatus::NotRun, false);
+    blocked.reason = None;
+    let mut step = StepSummary::new("check", StepStatus::NotRun);
+    step.reason = Some("needs tool:cmake: not on PATH".into());
+    blocked.steps.push(step);
+    put(&b, &blocked).await;
+    let mut builder = build(third, MAIN, BuildStatus::NotRun, false);
+    builder.reason = Some("dependency fetch: no route to the registry".into());
+    put(&b, &builder).await;
+    let gh = github("octo", "2026-11-29T09:00:00Z", MAIN);
+    run(&gh, &s, &b, Some("20261129-080000-000000"))
+        .await
+        .unwrap();
+    let sent = notes(&b).await;
+    assert_eq!(sent.len(), 1);
+    for id in [SECOND, third] {
+        assert!(sent[0].note.body.contains(id));
+    }
+    assert!(!sent[0].note.body.contains(FIRST));
+    // The rejected request is consumed, not retried on the next tick.
+    let staged: serde_json::Value =
+        serde_json::from_str(&b.state_get("buildwatch").await.unwrap().unwrap().value).unwrap();
+    assert_eq!(staged, json!({"seen":[FIRST,SECOND,third], "pending":[]}));
+    run(&gh, &s, &b, None).await.unwrap();
+    assert_eq!(notes(&b).await.len(), 1);
 }
 
 #[tokio::test]
