@@ -88,7 +88,7 @@ records made at or before that instant, inclusive: issues, pull requests and com
 reviews by submission time. Later activity is counted under `after_the_cutoff` and is no problem; a record
 before the cutoff that differs from the dump still is, and so is a dump number the forge dates after it.
 Without the option the comparison is the full one. Comments on pull requests are read from
-`pull_request_url`, where the forge leaves `issue_url` empty. A forge answer that cannot be read (a time that is missing, null, not a string or not a time, a record that is not a mapping, a number that is not an integer) is the JSON error and exit 2, never a traceback; a review not submitted yet (no `submitted_at`) is neither counted nor after the cutoff. (The operator's first live run, 2026-12-04, found
+`pull_request_url`, where the forge leaves `issue_url` empty. A forge answer that cannot be read (a time that is missing, null, not a string or not a time, a record that is not a mapping, a number that is not an integer) is the JSON error and exit 2, never a traceback; a review not submitted yet (`submitted_at` absent or null) is neither counted nor after the cutoff, and any other value (an empty string, zero, false, an empty list) is read and refused. (The operator's first live run, 2026-12-04, found
 this and the need for the cutoff: #827.)
 
 Exit of the check: 0 pass, 1 problems (JSON), 2 unreadable. The spike exits 0 once its

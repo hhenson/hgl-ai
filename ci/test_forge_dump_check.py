@@ -477,6 +477,9 @@ class MalformedForgeAnswers(unittest.TestCase):
         self.assertEqual((code, out["ok"]), (0, True), out)  # not yet submitted: neither counted nor after the cutoff
         self.assertEqual(out["counts"]["after_the_cutoff"]["reviews"], 0)
         for label, bad in (("number", {"submitted_at": 5}), ("text", {"submitted_at": "soon"}),
+                           ("empty string", {"submitted_at": ""}), ("zero", {"submitted_at": 0}),
+                           ("false", {"submitted_at": False}), ("empty list", {"submitted_at": []}),
+                           ("empty mapping", {"submitted_at": {}}), ("blank", {"submitted_at": "  "}),
                            ("not a record", 7)):
             code, out = self.through_main(RawForge(comments=GOOD_COMMENTS, reviews={3: GOOD_REVIEWS[3] + [bad]}),
                                           "--reviews")

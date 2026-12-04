@@ -634,10 +634,15 @@ def compare_forge(forge, numbers, comments, reviews, with_reviews, problems, bef
             got = 0
             for r in forge.pages(f"/pulls/{n}/reviews"):
                 r = forge_record(r, "review")
-                if before is None or (r.get("submitted_at") and early(r["submitted_at"])):
+                stamp = r.get("submitted_at")
+                if before is None:
                     got += 1
-                elif r.get("submitted_at"):
-                    after["reviews"] += 1  # (a review not submitted yet is neither)
+                elif stamp is None:
+                    continue  # not submitted yet (absent or null): neither counted nor after the cutoff
+                elif early(stamp):  # any other value is read, so an empty, zero or false one is an error
+                    got += 1
+                else:
+                    after["reviews"] += 1
             if got != reviews.get(n, 0):
                 problems.append(f"forge: #{n} has {got} reviews, the dump {reviews.get(n, 0)}")
     out = {"forge_numbers": len(live), "forge_comments": sum(per.values())}
