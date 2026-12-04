@@ -1,7 +1,9 @@
-//! Hub users against a real `nats-server` from `PATH` (skipped in the unit tier without one;
-//! fails in the integration tier), started with the rendered `nats.conf`: each role's
-//! permissions hold, and no seat can make a note or thread event that a seat's inbox or the
-//! console accepts as the owner's (OWN-5).
+//! Hub users against a real `nats-server` from `PATH`, started with the rendered
+//! `nats.conf`: each role's permissions hold, and no seat can make a note or thread event
+//! that a seat's inbox or the console accepts as the owner's (OWN-5). Integration tier
+//! only (hgl-ai#305, hgl-ai#937): a missing `nats-server` fails the test.
+
+#![cfg(feature = "integration-tests")]
 
 use std::process::Command;
 use std::time::{Duration, Instant};

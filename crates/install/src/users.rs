@@ -682,7 +682,9 @@ mod tests {
         assert_eq!(fingerprint(&kp.public_key()).len(), 19);
     }
 
-    /// The rendered block is a valid `nats-server` configuration (when one is installed).
+    /// The rendered block is a valid `nats-server` configuration (integration tier; a
+    /// missing `nats-server` fails).
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn authorization_parses_with_nats_server() {
         let mut reg = Registry::default();
@@ -705,11 +707,8 @@ mod tests {
         // Every user its own inbox; none `_INBOX.>` (hgl-ai#111).
         assert!(!block.contains("\"_INBOX.>\""), "{block}");
         assert!(block.contains("# hub-admin (admin)"));
-        let Some(bin) =
-            crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
-        else {
-            return;
-        };
+        let bin = crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
+            .expect("nats-server is required on PATH in the integration tier");
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("nats.conf");
         let conf = crate::nats::render_conf(
@@ -1220,14 +1219,13 @@ mod tests {
         }
     }
 
-    /// The account layout is a valid `nats-server` configuration (when one is installed).
+    /// The account layout is a valid `nats-server` configuration (integration tier; a
+    /// missing `nats-server` fails).
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn accounts_parse_with_nats_server() {
-        let Some(bin) =
-            crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
-        else {
-            return;
-        };
+        let bin = crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
+            .expect("nats-server is required on PATH in the integration tier");
         let mut one = Registry::default();
         one.issue("hub", Role::Seat, false).unwrap();
         // Every role, one role, and no user yet: each without a warning.
