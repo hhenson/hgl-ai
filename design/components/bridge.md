@@ -31,9 +31,12 @@ for services and memory limits. The operating system's sandboxes.
 
    So a turn that is making progress is not cut off by a fixed number, and a runaway turn
    still cannot harm the host. (O1, O2, O4)
-6. **A failure is retried, then reported.** A turn that crashes is tried again. After a few
-   failures the controller is told, with the note that failed. Nothing waits in silence.
-   (O2)
+6. **A failure goes to the controller at once.** When a turn crashes, the bridge tells the
+   controller straight away, with the note that failed and what the turn printed. The
+   controller decides what happens next: retry, fix the cause, move the task or ask the
+   owner. A failure needs a cause found; a blind retry rarely helps. The bridge retries by
+   itself only where a written rule says the cause is passing, such as a network error or
+   a vendor's rate limit, and it reports those too. Nothing waits in silence. (O1, O2)
 7. **A spent allowance moves the seat.** When a model's allowance runs out, the seat moves to
    its configured fallback and comes back later. It never moves to a family that would
    break the independence of a review. With no fallback its notes wait, and the owner can

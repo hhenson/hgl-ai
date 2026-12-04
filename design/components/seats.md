@@ -27,8 +27,8 @@ The one skill that teaches agents the `hgl-ai` command. The controller's runbook
    never works around a refusal. It never settles a question that is the owner's. (O3, O4)
 7. **The controller handles exceptions only.** Routine routing, sendbacks and landings do
    not pass through it. It wakes for what the rules could not handle and takes those in
-   batches, such as a turn past its soft limit: it reads the progress and lets it go on
-   or ends it. It follows a written runbook that the owner can read. (O1, O5)
+   batches. Examples: a turn past its soft limit (it reads the progress and lets it go on
+   or ends it), and a crashed turn (it finds the cause before anything is retried). It follows a written runbook that the owner can read. (O1, O5)
 8. **Who did what is always known.** Every change, comment and receipt names the seat and
    the model that made it. So independence can be checked and cost counted. (O1, O3)
 
