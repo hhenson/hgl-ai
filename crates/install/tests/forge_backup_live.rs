@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,8 @@ use hgl_ai_proto::{
     Family, Kind, Note, ROUTING_PREFIX, ReceiptKind, ReviewReceipt, STREAM_NOTES, STREAM_ROUTING,
     Seat, TaskKey, TreeRecord, Verdict,
 };
+
+use hgl_ai_test_hub::{HubOptions, TestHub, on_path};
 
 struct Running(Child);
 impl Drop for Running {
@@ -55,12 +57,6 @@ fn run_reconcile<'a>(
     Box::pin(hgl_ai_install::forge::reconcile::reconcile_repo(
         sys, bus, client, numbering, cfg,
     ))
-}
-
-fn on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
 }
 
 fn free_port() -> u16 {
@@ -166,28 +162,19 @@ fn start_forgejo(bin: &Path, data: &Path, port: u16, ini_path: &str) -> Running 
     guard
 }
 
-fn start_nats(bin: &Path, conf_path: &Path, store_dir: &Path, port: u16) -> Running {
+fn start_nats_hub(root: &Path, conf_path: &Path, store_dir: &Path) -> TestHub {
     std::fs::create_dir_all(store_dir).unwrap();
-    let pid_file = nats::pid_path(store_dir);
-    let _ = std::fs::remove_file(&pid_file);
-    let conf = nats::render_conf("127.0.0.1", port, store_dir, &nats::Auth::Token("drilltok"));
-    std::fs::write(conf_path, conf).unwrap();
-    let child = Command::new(bin)
-        .args(["-c", &conf_path.display().to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let guard = Running(child);
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(30),
-            "nats-server did not start"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    guard
+    let _ = std::fs::remove_file(nats::pid_path(store_dir));
+    let conf = nats::render_conf("127.0.0.1", 0, store_dir, &nats::Auth::Token("drilltok"));
+    HubOptions::conf(conf)
+        .dir(root)
+        .conf_path(conf_path)
+        .start()
+}
+
+fn restart_nats_hub(hub: &mut TestHub, store_dir: &Path) {
+    let _ = std::fs::remove_file(nats::pid_path(store_dir));
+    hub.start_same_port();
 }
 
 async fn connect_bus(port: u16) -> Bus {
@@ -266,10 +253,6 @@ async fn forge15_backup_reconcile_numbering_and_restore_drill() {
         eprintln!("skipped: no forgejo on PATH");
         return;
     };
-    let Some(nats_bin) = on_path("nats-server") else {
-        eprintln!("skipped: no nats-server on PATH");
-        return;
-    };
     if on_path("sqlite3").is_none() || on_path("git").is_none() || on_path("tar").is_none() {
         eprintln!("skipped: missing sqlite3, git or tar");
         return;
@@ -283,7 +266,6 @@ async fn forge15_backup_reconcile_numbering_and_restore_drill() {
         .to_string();
 
     let forge_port = free_port();
-    let nats_port = free_port();
     let data = root.join("forge-data");
     let hub_store = root.join("hub-store");
     let nats_conf = root.join("nats.conf");
@@ -411,7 +393,8 @@ max_dump_age_secs = 7200
     std::fs::write(&s.admin_token_file, format!("{admin}\n")).unwrap();
     sys.chmod(Path::new(&s.admin_token_file), 0o600).unwrap();
 
-    let mut nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    let mut nats_hub = start_nats_hub(root, &nats_conf, &hub_store);
+    let nats_port = nats_hub.port();
     let bus = connect_bus(nats_port).await;
     bus.provision().await.unwrap();
 
@@ -624,7 +607,7 @@ max_dump_age_secs = 7200
     staging::push_staged_ref(&sys, &work, &mirror_url, &m1, &staging::pr_change_id(pr1)).unwrap();
 
     drop(forge_proc);
-    drop(nats_proc);
+    nats_hub.stop();
     backup::restore_from_dump(
         &sys,
         &f,
@@ -641,7 +624,7 @@ max_dump_age_secs = 7200
         backup::restore_marker_path(&data, "one").exists(),
         "restore_from_dump writes pre-reconcile restore marker"
     );
-    nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    restart_nats_hub(&mut nats_hub, &hub_store);
     let bus = connect_bus(nats_port).await;
     forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
     let client = Client::new(&f.url).unwrap();
@@ -812,7 +795,7 @@ max_dump_age_secs = 7200
     staging::push_mirror_main(&sys, &work, &mirror_url, &m2, "main").unwrap();
     // Host lost right before acknowledgement (`landed.log` not written, PR #2 still open in DB dump)!
     drop(forge_proc);
-    drop(nats_proc);
+    nats_hub.stop();
     backup::restore_from_dump(
         &sys,
         &f,
@@ -825,7 +808,7 @@ max_dump_age_secs = 7200
         Some(&hub_store),
     )
     .unwrap();
-    nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    restart_nats_hub(&mut nats_hub, &hub_store);
     let bus = connect_bus(nats_port).await;
     staging::set_reconcile_fence(&bus, "one", "restored after main moved before ack")
         .await
@@ -1176,7 +1159,7 @@ max_dump_age_secs = 7200
 
     // Lose BOTH forge DB and hub store back to T3!
     drop(forge_proc);
-    drop(nats_proc);
+    nats_hub.stop();
     backup::restore_from_dump(
         &sys,
         &f,
@@ -1189,7 +1172,7 @@ max_dump_age_secs = 7200
         Some(&hub_store),
     )
     .unwrap();
-    nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    restart_nats_hub(&mut nats_hub, &hub_store);
     let bus = connect_bus(nats_port).await;
     staging::set_reconcile_fence(&bus, "one", "restored both stores before PR #3")
         .await
@@ -2928,28 +2911,21 @@ max_dump_age_secs = 7200
     // rather than publishing an unquiesced manifest!
     let iso_store = root.join("isolated-hub-store");
     let iso_conf = root.join("isolated-nats.conf");
+    let iso_ports = root.join("isolated-nats-ports");
     std::fs::create_dir_all(&iso_store).unwrap();
-    let iso_port = free_port();
-    let mut iso_conf_txt = nats::render_conf(
-        "127.0.0.1",
-        iso_port,
-        &iso_store,
-        &nats::Auth::Token("drilltok"),
-    );
+    let mut iso_conf_txt =
+        nats::render_conf("127.0.0.1", 0, &iso_store, &nats::Auth::Token("drilltok"));
     let other_pid_path = root.join("isolated-outside.pid");
     iso_conf_txt = iso_conf_txt.replace(
         &nats::pid_path(&iso_store).display().to_string(),
         &other_pid_path.display().to_string(),
     );
-    std::fs::write(&iso_conf, iso_conf_txt).unwrap();
-    let iso_child = Command::new(&nats_bin)
-        .args(["-c", &iso_conf.display().to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let iso_guard = Running(iso_child);
-    let iso_bus = connect_bus(iso_port).await;
+    let iso_guard = HubOptions::conf(iso_conf_txt)
+        .dir(root)
+        .ports_dir(&iso_ports)
+        .conf_path(&iso_conf)
+        .start();
+    let iso_bus = connect_bus(iso_guard.port()).await;
     iso_bus.provision().await.unwrap();
     iso_bus.state_put("active", "1").await.unwrap();
     assert!(!nats::pid_path(&iso_store).exists());
@@ -3085,7 +3061,7 @@ max_dump_age_secs = 7200
 
     // ---- 8. Verify restored hub store from concurrent T4 backup is readable in NATS ----
     drop(forge_proc);
-    drop(nats_proc);
+    nats_hub.stop();
     backup::restore_from_dump(
         &sys,
         &f,
@@ -3098,7 +3074,7 @@ max_dump_age_secs = 7200
         Some(&hub_store),
     )
     .unwrap();
-    nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    restart_nats_hub(&mut nats_hub, &hub_store);
     let restored_bus = connect_bus(nats_port).await;
     assert_eq!(
         restored_bus
@@ -3167,12 +3143,13 @@ max_dump_age_secs = 7200
         .await
         .unwrap();
 
-    drop(nats_proc);
+    nats_hub.stop();
 
     // Verify independent quiesce watchdog resumes a SIGSTOPped target if the backup process is SIGKILLed,
     // AND verify `backup_service()` `ExecStopPost` + durable `dump_dir/hub-quiesce.state` retry recovery
     // recover a real suspended `nats-server` even when BOTH backup and watchdog are killed (unit stop).
-    let nats_proc2 = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    restart_nats_hub(&mut nats_hub, &hub_store);
+    let nats_proc2 = nats_hub;
     let nats_pid2: u32 = std::fs::read_to_string(nats::pid_path(&hub_store))
         .unwrap()
         .trim()

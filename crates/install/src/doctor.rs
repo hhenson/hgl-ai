@@ -9,7 +9,7 @@ use std::time::Duration;
 use hgl_ai_bus::{InboxCheck, InboxCheckResult};
 use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE};
 use hgl_ai_config::{CODEX_PROFILE, Config, ServerUser, codex_profile};
-use hgl_ai_proto::Runtime;
+use hgl_ai_proto::{KV_HOSTS, Runtime};
 use serde::Serialize;
 
 use crate::hub::Hub;
@@ -375,7 +375,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             Ok(m) if !m.is_empty() => Check::fail(
                 "hub",
                 format!("{} missing {}", c.hub.url, m.join(", ")),
-                "`hgl-ai init`",
+                if m.len() == 1 && m[0] == KV_HOSTS {
+                    "`hgl-ai server install` installs startup provisioning; restart the hub service to recreate HGL_HOSTS as admin (or run `hgl-ai init` as admin)"
+                } else {
+                    "`hgl-ai init`"
+                },
             ),
             Ok(_) => Check::ok("hub", format!("{} (stream and buckets present)", c.hub.url)),
         });
@@ -3856,6 +3860,22 @@ mod tests {
         assert_eq!(auth.level, Level::Warn);
         assert!(auth.detail.contains("publish as the owner"), "{auth:?}");
         assert!(!any_fail(&cs));
+    }
+
+    #[tokio::test]
+    async fn missing_hosts_bucket_has_the_startup_provisioning_fix() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut hub = FakeHub::up();
+        hub.missing = vec![KV_HOSTS.into()];
+        let cs = run(&f, &hub).await;
+        let check = cs.iter().find(|c| c.name == "hub").unwrap();
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.detail.contains("missing HGL_HOSTS"));
+        let fix = check.fix.as_deref().unwrap();
+        assert!(fix.contains("startup provisioning"), "{fix}");
+        assert!(fix.contains("restart the hub service"), "{fix}");
+        assert!(fix.contains("`hgl-ai init`"), "{fix}");
     }
 
     #[cfg(unix)]

@@ -14,6 +14,7 @@ pub use execute::{Execution, Report, execute};
 pub(crate) use files::version_only;
 pub(crate) use files::version_only_at;
 pub use version_port::GhVersionPort;
+pub(crate) use files::{Node as TreeNode, VersionReader, version_only_with};
 mod version;
 
 use std::fmt::{self, Write as _};

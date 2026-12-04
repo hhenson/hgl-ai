@@ -595,8 +595,7 @@ async fn confirming_a_lease_during_a_hub_outage_is_unreachable() {
     let lock = LandLock::acquire(&b, "alpha", "x", Duration::ZERO)
         .await
         .unwrap();
-    h.child.kill().unwrap();
-    h.child.wait().unwrap();
+    h.kill();
     let r = lock.confirm("recording the merge").await;
     assert!(
         matches!(r, Err(Error::Bus(hgl_ai_bus::BusError::Unreachable { .. }))),
@@ -615,8 +614,7 @@ async fn an_unanswered_fenced_write_is_the_hub_unreachable() {
         .await
         .unwrap();
     let p = crate::progress::Progress::intent(HEAD);
-    h.child.kill().unwrap();
-    h.child.wait().unwrap();
+    h.kill();
     let r = crate::progress::write(&b, &lock, "alpha", 7, &p).await;
     assert!(
         matches!(r, Err(Error::Bus(hgl_ai_bus::BusError::Unreachable { .. }))),

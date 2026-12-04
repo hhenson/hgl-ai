@@ -37,7 +37,7 @@ impl Flow {
         bus.precheck_rules_set(&json!({"reason":"test","rules":rules}).to_string(), 0)
             .await
             .unwrap();
-        let infos=crate::table::parse_batch(&json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"nodes":[{"number":7,"headRefOid":HEAD,"headRefName":"codex/980-format-patterns","baseRefName":"main"}]}}}}),&s.repos,&s.review_bot,&s.note_authors,&s.owner,"").unwrap().0;
+        let infos=crate::table::parse_batch(&json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":7,"headRefOid":HEAD,"headRefName":"codex/980-format-patterns","baseRefName":"main"}]}}}}),&s.repos,&s.review_bot,&s.note_authors,&s.owner,"").unwrap().0;
         Some(Self {
             _hub: hub,
             bus,
@@ -239,10 +239,18 @@ async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() 
         let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
             .await
             .unwrap();
-        let line =
-            crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
-                .await
-                .unwrap();
+        let line = crate::review_record::landed_line(
+            &gh,
+            &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
+            &f.settings,
+            &f.bus,
+            "alpha",
+            7,
+            &merged,
+            &lock,
+        )
+        .await
+        .unwrap();
         lock.release().await;
         f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
         let report: Value = serde_json::from_str(
@@ -595,10 +603,18 @@ async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    let line =
-        crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
-            .await
-            .unwrap();
+    let line = crate::review_record::landed_line(
+        &gh,
+        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
+        &f.settings,
+        &f.bus,
+        "alpha",
+        7,
+        &merged,
+        &lock,
+    )
+    .await
+    .unwrap();
     lock.release().await;
     f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
     let report: Value = serde_json::from_str(
@@ -1389,7 +1405,7 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
         })
     });
     f.infos = crate::table::parse_batch(
-        &json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"nodes":prs}}}}),
+        &json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":prs}}}}),
         &f.settings.repos,
         &f.settings.review_bot,
         &f.settings.note_authors,
@@ -1779,15 +1795,31 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    let line =
-        crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
-            .await
-            .unwrap();
+    let line = crate::review_record::landed_line(
+        &gh,
+        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
+        &f.settings,
+        &f.bus,
+        "alpha",
+        7,
+        &merged,
+        &lock,
+    )
+    .await
+    .unwrap();
     // Stop before appending the landing line, then retry the aggregation.
-    let again =
-        crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
-            .await
-            .unwrap();
+    let again = crate::review_record::landed_line(
+        &gh,
+        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
+        &f.settings,
+        &f.bus,
+        "alpha",
+        7,
+        &merged,
+        &lock,
+    )
+    .await
+    .unwrap();
     assert_eq!(line, again);
     lock.release().await;
     f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
@@ -1891,10 +1923,18 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
     let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    let line =
-        crate::review_record::landed_line(&gh, &f.settings, &f.bus, "alpha", 7, &merged, &lock)
-            .await
-            .unwrap();
+    let line = crate::review_record::landed_line(
+        &gh,
+        &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
+        &f.settings,
+        &f.bus,
+        "alpha",
+        7,
+        &merged,
+        &lock,
+    )
+    .await
+    .unwrap();
     lock.release().await;
     f.bus.append_line(state::KEY_LANDED, &line).await.unwrap();
     let report: Value = serde_json::from_str(
@@ -1944,8 +1984,10 @@ async fn landing_recovers_only_the_expected_retained_precheck_delivery() {
         let lock = crate::lock::LandLock::acquire(&f.bus, "alpha", "test", Duration::ZERO)
             .await
             .unwrap();
+        let gh = f.gh(FakeGh::default());
         let line = crate::review_record::landed_line(
-            &f.gh(FakeGh::default()),
+            &gh,
+            &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
             &f.settings,
             &f.bus,
             "alpha",

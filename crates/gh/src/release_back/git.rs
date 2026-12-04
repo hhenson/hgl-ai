@@ -436,6 +436,59 @@ impl ReleaseWorkspace {
         Ok(Some(fetched))
     }
 
+    /// Fetch `remote_ref` with its whole history into `local_ref` (a merge needs the merge
+    /// base, so never shallow): the commit fetched, or `Ok(None)` when the ref is absent.
+    pub async fn fetch_ref_history(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> Result<Option<String>> {
+        if self.remote_ref(endpoint, remote_ref).await?.is_none() {
+            return Ok(None);
+        }
+        let refspec = format!("+{remote_ref}:{local_ref}");
+        self.run_checked(
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--",
+                &endpoint.url,
+                &refspec,
+            ],
+            Some(endpoint),
+            None,
+        )
+        .await?;
+        self.resolve_commit(local_ref).await.map(Some)
+    }
+
+    /// The tree of merging `theirs` into `ours` (Git's `merge-tree --write-tree`), or
+    /// `Ok(None)` when the two conflict.
+    pub async fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
+        hgl_ai_proto::check_head(ours)?;
+        hgl_ai_proto::check_head(theirs)?;
+        let out = self
+            .run_raw(
+                &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
+                None,
+                None,
+            )
+            .await?;
+        match out.status.code() {
+            Some(0) => {
+                let text = String::from_utf8(out.stdout)
+                    .map_err(|_| invalid("git merge-tree produced non-UTF-8"))?;
+                let tree = text.lines().next().unwrap_or_default().trim().to_owned();
+                hgl_ai_proto::check_head(&tree)?;
+                Ok(Some(tree))
+            }
+            Some(1) => Ok(None),
+            _ => Err(invalid("git merge-tree failed")),
+        }
+    }
+
     /// Return the raw commit message of `commit`.
     pub async fn read_commit_message(&self, commit: &str) -> Result<String> {
         hgl_ai_proto::check_head(commit)?;
@@ -864,7 +917,7 @@ impl ReleaseWorkspace {
         Ok(Some(self.resolve_commit(local_ref).await?))
     }
 
-    /// Delete `target_ref` on `endpoint`, only while it still names `expected_old`.
+    /// Delete `target_ref` on `endpoint` if it still names `expected_old`.
     pub async fn delete_ref(
         &self,
         endpoint: &GitEndpoint,
