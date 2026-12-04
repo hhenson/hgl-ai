@@ -4773,6 +4773,7 @@ async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory
                     .into(),
             ),
         }),
+        seen: None,
     }]);
     let s = without_receipts(settings(), &["alpha"]);
     let pr = stub.fetch_pr("alpha", 7).await.unwrap();
@@ -4816,3 +4817,5 @@ async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory
 }
 
 mod forgejo;
+mod forgejo_live_write;
+mod forgejo_write;

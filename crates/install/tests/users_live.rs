@@ -1248,6 +1248,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "authors.seed",
                 "controller.runbook",
                 "controller.runbook.r1",
+                "forge.findings.seed",
                 "inbox.release.seed",
             ] {
                 store.put(k, "seed".into()).await.unwrap();

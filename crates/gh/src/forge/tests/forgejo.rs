@@ -32,7 +32,7 @@ fn resolved() -> ResolvedRepo {
 
 struct Fx {
     t: Arc<Scripted>,
-    f: ForgejoForge,
+    f: ForgejoForge<'static>,
     _dir: tempfile::TempDir,
 }
 
@@ -1571,11 +1571,10 @@ async fn open_heads_comments_and_checks() {
 }
 
 #[tokio::test]
-async fn writes_and_landing_are_not_satisfied_in_this_slice() {
+async fn landing_is_not_satisfied_in_this_slice() {
     let fx = forgejo(script());
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     let names = [
-        fx.f.post_comment("alpha", 7, "x").await.unwrap_err(),
         fx.f.update_branch("alpha", 7, HEAD).await.unwrap_err(),
         fx.f.merge_at_head(&target, MAIN, Guard::new(None, None), &NoLandingChecks)
             .await
@@ -1589,15 +1588,7 @@ async fn writes_and_landing_are_not_satisfied_in_this_slice() {
             other => panic!("expected cannot satisfy, got {other}"),
         })
         .collect();
-    assert_eq!(
-        names,
-        [
-            "post_comment",
-            "update_branch",
-            "merge_at_head",
-            "poll_merge"
-        ]
-    );
+    assert_eq!(names, ["update_branch", "merge_at_head", "poll_merge"]);
     assert!(fx.t.calls().is_empty());
 }
 

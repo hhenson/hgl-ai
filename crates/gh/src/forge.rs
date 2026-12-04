@@ -329,6 +329,11 @@ pub struct ReviewThread {
     pub id: String,
     pub resolved: bool,
     pub first_comment: Option<ReviewThreadComment>,
+    /// What this read covered, opaque: on Forgejo the newest comment read other than the
+    /// provider's own replies. A resolve takes it back
+    /// ([`ForgeWrite::resolve_review_thread_as_read`]) so it closes no comment read after it.
+    /// `None` where the forge keeps resolution itself.
+    pub seen: Option<String>,
 }
 
 /// The opening comment of a review thread.
@@ -1127,7 +1132,7 @@ pub trait Forge: Sync {
 /// non-GitHub providers (`Forgejo`) can be constructed without any [`Gh`] executor.
 pub enum Adapter<'a, G = crate::exec::GhCli> {
     Github(github::GithubForge<'a, G>),
-    Forgejo(forgejo::ForgejoForge),
+    Forgejo(forgejo::ForgejoForge<'a>),
 }
 
 /// Construct a forge adapter from a resolved working repository and private role credential
@@ -1205,6 +1210,17 @@ pub fn for_repo<'a, G: Gh>(
         Adapter::Github(f) => Adapter::Github(f.with_reserve(settings.hold_below)),
         forgejo @ Adapter::Forgejo(_) => forgejo,
     })
+}
+
+impl<'a, G> Adapter<'a, G> {
+    /// Give the provider the hub for its own records (FORGE-5's finding records). A
+    /// provider that keeps none ignores it; no caller reads them.
+    pub fn with_hub(self, hub: Option<&'a Bus>) -> Self {
+        match (self, hub) {
+            (Self::Forgejo(f), Some(hub)) => Self::Forgejo(f.with_findings(hub)),
+            (adapter, _) => adapter,
+        }
+    }
 }
 
 /// A write whose sibling reads (what authorizes or reconciles it) have not moved to the port
