@@ -39,18 +39,19 @@ How the [review](review.md) is used: when, how deep, and by whom.
 
 9. **Independent.** The reviewer is of a model family that did not write, pair on or
    coordinate the change. If no such reviewer is free, the change waits. (O3)
-10. **Depth follows risk.** Each change has a risk tier, worked out from the paths it
-    changes, and the tier picks the stages:
+10. **Depth follows risk.** A change's risk tier is the risk triage set, raised where the
+    paths it changes need more. The tier picks the stages:
 
     ```text
     tier        examples                               stages
     low         documents, tests, a very small fix     mechanical pre-check, builds
     ordinary    most changes                           + light pre-check, one review
-    sensitive   landing, credentials, security, data   + full review by a strong model
+    sensitive   landing, credentials, security, data   as ordinary, by a strong seat
     ```
 
-    A few small ordinary changes can share one review. Anyone can raise a tier. Only the
-    owner lowers one. An escaped defect raises the tier of its path. (O1, O3)
+    A few small ordinary changes can share one review. The coordinator, the controller or
+    the operator can raise a tier. Only the owner lowers one. An escaped defect raises the
+    tier of its path. (O1, O3)
 11. **The reviewer is chosen by rule.** A seat with the reviewer capability for the change's
     [complexity; risk], of another family, the lightest load, and the same reviewer as last
     time where there was one. (O1, O3)
@@ -59,9 +60,9 @@ How the [review](review.md) is used: when, how deep, and by whom.
 13. **One exact commit.** A receipt covers one commit. A new commit needs a new review, with
     one exception: a merge of `main`, or of the change ahead in the train, that touches
     none of the reviewed code. Then the receipt carries over. (O1, O3)
-14. **Review ends.** A change reviewed twice that still has findings goes up for a decision:
-    to a stronger seat, the controller or the architect. It does not go round again.
-    (O1, O8)
+14. **The same finding twice moves the work up.** A change sent back twice for the same
+    finding moves up one complexity, to a stronger seat. It does not go round again at the
+    same level. The controller sees it in its summary and may step in as well. (O1, O8)
 
 ## Never
 

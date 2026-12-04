@@ -15,7 +15,9 @@ What each role does, and never does, is in the
 
 ## Which seat
 
-Triage gives each task its complexity and risk. Those name the capability the task needs.
+Triage first sets each task's complexity and risk. Those name the capability the task
+needs. The coordinator, the controller or the operator can change them when needed: for
+example, moving a task up when a lighter seat cannot handle it.
 The controller decides which seats have each implementor and reviewer capability, and may
 add model family as a further rule. The coordinator then binds the task's role to a free
 seat with that capability.
@@ -31,7 +33,8 @@ complex          claude          claude            claude (opus)
 reviewer: the same grid, plus the rule "never the family that wrote it"
 ```
 
-A task sent back twice for the same finding moves up one complexity.
+A task sent back twice for the same finding moves up one complexity
+([review rule 14](coordinator.md#review-rules)).
 
 ## A turn
 
@@ -62,11 +65,13 @@ Only the square box spends model tokens.
    It is removed when the task lands or closes. Work that was not pushed is saved first,
    never thrown away. (O1, O2)
 5. **The role does the forge work.** The role commits, pushes, opens the pull request and
-   says Ready. The model does not, and holds no forge credential. So branch names, commits
-   and Ready statements are always right, and no tokens go on forge chores. (O1, O2, O8)
+   asks a builder for the build. It says Ready only when the builder's verdict for that
+   commit passes. The model does none of this, and holds no forge credential. So branch
+   names, commits and Ready statements are always right, and no tokens go on forge
+   chores. (O1, O2, O8)
 6. **Results are checked before they leave.** At the end of the turn the role takes out what
-   it must produce and checks it against its form. For an implementor that is a commit and
-   a Ready; for a reviewer, a receipt for the exact commit. Only a checked message goes to
+   it must produce and checks it against its form. For an implementor that is a pushed
+   commit; for a reviewer, a receipt for the exact commit. Only a checked message goes to
    the bridge. Output that fails the check goes back to the same session once, then to the
    controller as a failure. (O3, O8)
 7. **Context is kept where it saves tokens.** Later notes on a task continue the same

@@ -48,7 +48,7 @@ Read the four parts in order.
 | Run | A seat running its model once, inside a turn: a prompt in, an answer out. |
 | Worktree | A separate checkout of a repository, made for one task. |
 | Forge | The service that holds the repositories, issues and pull requests. |
-| Ready | An author's statement that a pull request passes its checks at a named commit. |
+| Ready | An author's statement that a pull request is ready for review at a named commit, made only after the builder's verdict for that commit passes. |
 | Blocked | A role's statement that a task waits on a question or a refusal. |
 | Receipt | A reviewer's result for one commit: clean, or a list of findings. |
 | Sendback | A note that returns a change to its author with the findings to fix. |

@@ -17,7 +17,7 @@ flowchart LR
     Console <--> Hub[(Hub)]:::tool
     Slack <--> Hub
     Operator <--> Hub
-    Operator -- "lands, reads" --> Forge[(Forge)]:::tool
+    Operator -- "lands through the lander,<br/>reads" --> Forge[(Forge)]:::tool
     Operator -- "privileged step,<br/>one command" --> Owner
 
     classDef tool stroke-dasharray: 5 5
@@ -59,9 +59,9 @@ owner talks to it in plain words. It reads the fleet, does the owner's routine w
 brings back what needs the owner.
 
 11. **Works the system as the owner's hand.** It reads the state, lands what the rules have
-    cleared, deploys at the owner's word, checks a claim before acting on it, and answers
-    the controller in its own inbox. It uses the same commands and pages as everyone
-    else: no back door. (O1, O2, O5)
+    cleared through the lander's commands, deploys at the owner's word, checks a claim
+    before acting on it, and answers the controller in its own inbox. It uses the same
+    commands and pages as everyone else: no back door. (O1, O2, O5)
 12. **Relays, does not decide.** It carries the owner's answers to the fleet, marked as the
     owner's words relayed by the operator. It never answers a question that is the
     owner's, and asks when a request is unclear. (O4)

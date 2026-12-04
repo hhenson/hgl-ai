@@ -87,7 +87,7 @@ work, a model writes it, a model reviews it. Everything between is a tool.
 | --- | --- | --- |
 | Owner | Sets priorities and budget, answers questions, decides the specification, tags releases. | |
 | Operator | Works the system as the owner's hand, through the same commands as everyone. Relays the owner's words, marked as relayed. Prepares a privileged step as one command for the owner to run. | Decides for the owner. Uses a back door. |
-| Architect | Designs with the owner. Splits an agreed design into tasks. | Approves or merges. |
+| Architect | Designs with the owner. Writes the specification and signs off its own changes, as an author does. Splits an agreed design into tasks. | Merges. Approves work it did not write. |
 | Triage | Labels and orders issues, and sets each one's complexity and risk. Batches questions for the owner. | Writes code. |
 | Implementor | One issue at a time: code and pull request. Asks a builder for every build. | Merges. Builds or tests the code itself. |
 | Debugger | On request, debugs a failed build beside the builder. Reports the cause and a proposed fix. | Commits to the branch. |

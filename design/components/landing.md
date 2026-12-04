@@ -62,9 +62,14 @@ after the merge: pins, recipes, seats    lander
    author, and only for the next change in line. (O1)
 6. **A failed change leaves, the rest carry on.** It goes back to its author with the
    reason. The changes behind it are rebuilt without it. (O2)
-7. **The owner's bar.** In repositories the owner marks, such as the specification, a change
-   also needs the architect's sign-off or the owner's approval at the exact commit, and no
-   open question to the owner about it. (O3, O4)
+7. **The owner's bar.** The owner sets a bar for each repository, and where needed for one
+   change, and changes it through the operator:
+   - **architect:** the architect's sign-off and a clean review at the exact commit. For
+     example, a specification change the architect writes at the owner's direction.
+   - **owner:** the owner's own approval at the exact commit. For example, a design the
+     owner is reviewing personally.
+
+   Either way, no question to the owner about the change is open. (O3, O4)
 8. **The right to merge is held apart.** No agent holds a credential that can move `main`.
    The owner can always merge by hand. (O3, O4)
 9. **A landing finishes.** What follows a merge (repositories that pin this one are
