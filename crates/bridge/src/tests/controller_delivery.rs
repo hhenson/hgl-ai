@@ -1988,6 +1988,30 @@ async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
     stop(tx, j).await;
 }
 
+/// Whether SIGSTOP has taken effect on the nats-server child: `waitpid` reports the
+/// child stopped (or gone). `kill` only queues the signal, so until this reports true
+/// the server may still answer a request that is already in flight, and a `term()` raced
+/// against the pause could still confirm (hgl-ai#906).
+fn nats_stopped(pid: libc::pid_t) -> bool {
+    let mut status: libc::c_int = 0;
+    match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) } {
+        r if r == pid => {
+            libc::WIFSTOPPED(status) || libc::WIFEXITED(status) || libc::WIFSIGNALED(status)
+        }
+        _ => false,
+    }
+}
+
+/// Whether SIGCONT has taken effect: `waitpid` reports the continuation. Until then the
+/// server is still stopped and the resumed-path requests below would time out.
+fn nats_resumed(pid: libc::pid_t) -> bool {
+    let mut status: libc::c_int = 0;
+    match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WCONTINUED) } {
+        r if r == pid => libc::WIFCONTINUED(status),
+        _ => false,
+    }
+}
+
 /// r5 6163310921 (P1 · Confirm TERM before retiring its decision): on live JetStream,
 /// `Delivery::term()` waits for consumer confirmation and fails when the broker is paused
 /// (SIGSTOP), then succeeds once resumed (SIGCONT).
@@ -2012,11 +2036,15 @@ async fn live_term_confirms_with_consumer_and_fails_when_broker_is_paused() {
     assert_eq!(ds[0].seq, seq);
 
     // Pause the live nats-server process: Delivery::term() MUST NOT return Ok while the
-    // consumer cannot confirm termination.
+    // consumer cannot confirm termination. Wait until the OS reports the child stopped
+    // before racing the term, so the request cannot be confirmed in the window between
+    // `kill` queuing SIGSTOP and the server's next schedule (hgl-ai#906).
     let pid = hub.pid() as libc::pid_t;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    eventually("the SIGSTOP takes effect", || nats_stopped(pid)).await;
     let paused_term = tokio::time::timeout(Duration::from_secs(12), ds[0].term()).await;
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    eventually("the SIGCONT takes effect", || nats_resumed(pid)).await;
     match paused_term {
         Ok(Err(_)) | Err(_) => {}
         Ok(Ok(())) => panic!("Delivery::term() returned Ok while JetStream was stopped"),
