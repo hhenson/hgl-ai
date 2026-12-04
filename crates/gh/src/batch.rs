@@ -234,6 +234,9 @@ impl<G: Gh> Service<'_, G> {
         };
         let url = self.settings.clone_url_for(self.repo);
         let git = Git::fetch(&url, &main, &input, self.gh.git_read_token()).await?;
+        if lock.is_some() {
+            git.check_push_destination(&url).await?;
+        }
         let (tip, members) = git.integrate(id, &main, &input).await?;
         if members.len() < 3 {
             return Err(invalid("fewer than three members merged into the batch"));
@@ -338,6 +341,9 @@ impl<G: Gh> Service<'_, G> {
             &batch.members
         };
         let git = Git::fetch(&url, &batch.main, inputs, self.gh.git_read_token()).await?;
+        if lock.is_some() {
+            git.check_push_destination(&url).await?;
+        }
         let (tip, integrated) = git.integrate(id, &batch.main, &retained).await?;
         if integrated != retained {
             return Err(invalid(

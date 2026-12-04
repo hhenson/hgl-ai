@@ -183,8 +183,9 @@ impl Gh for Github<'_> {
             (Some("POST"), path) if path.starts_with("issues/") && path.ends_with("/comments") => {
                 let pr = path.split('/').nth(1).unwrap().parse::<u64>().unwrap();
                 writes.posts += 1;
+                let id = writes.comments.len() + 1;
                 writes.comments.push(
-                    json!({"pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
+                    json!({"id": id, "pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
                 );
                 if fail(&mut writes, "comment-posted") {
                     return error();
@@ -202,8 +203,11 @@ impl Gh for Github<'_> {
                 if fail(&mut writes, "branch-pushed") {
                     return error();
                 }
-                if writes.draft.is_some() {
-                    json!([{"number":DRAFT}])
+                if let Some(draft) = &writes.draft {
+                    let branch = draft["head"].as_str().unwrap();
+                    json!([{"number":DRAFT, "body":"", "base":{"ref":"main"},
+                        "head":{"ref":branch, "sha":self.git.head(branch).unwrap(),
+                            "repo":{"full_name":self.settings.full(REPO)}}}])
                 } else {
                     json!([])
                 }
@@ -275,9 +279,9 @@ impl Gh for Github<'_> {
                             })
                         })
                         .collect();
-                    json!({"check_runs": checks})
+                    json!({"total_count": checks.len(), "check_runs": checks})
                 } else {
-                    json!({"sha": sha, "statuses":[]})
+                    json!({"sha": sha, "total_count": 0, "statuses":[]})
                 }
             }
             _ => panic!("unexpected fake request {args:?}"),
@@ -557,7 +561,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
         Some(Verdict::Findings)
     );
     gh.writes.lock().unwrap().comments.push(json!({
-        "pr": 1,
+        "id": 1000, "pr": 1,
         "user": {"login":"foreign"},
         "body": format!(
             "[{}] Sent back: {REPO}#1 at {}\n\nBatch 1 (#99), reviewed at `{}`. Fix the findings on this PR and send Ready for a focused single-PR re-review.\n",
@@ -831,4 +835,100 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
         notes.is_empty(),
         "no note should be published at a superseded head"
     );
+}
+
+/// r6 5868 item 4: the account checked is the one whose writes the batch makes (the
+/// executor's own login, not a repository read credential), and a repository resolved to
+/// another API is refused before any request.
+#[tokio::test]
+async fn batch_checks_the_account_that_writes() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("read.token");
+    std::fs::write(&token, "reader-token\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    s.repo_credentials.insert(
+        REPO.into(),
+        crate::forge::RoleCredential {
+            role: None,
+            token_file: Some(token),
+            landing_token_file: None,
+        },
+    );
+    let writer = s.note_authors[0].clone();
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    // With a repository write credential (#831), the API writes are made as that credential
+    // while the Git push authenticates as the executor: refused before any request.
+    assert!(service.github_writer().await.is_err());
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    s.repo_credentials.remove(REPO);
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    service.github_writer().await.unwrap();
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    assert!(
+        tokens.iter().all(|(_, token)| token.is_none()),
+        "{tokens:?}"
+    );
+
+    let mut elsewhere = s.resolved_repo(REPO);
+    elsewhere.api_base = "https://forge.example.test/api/v3".into();
+    s.resolved_repos.insert(REPO.into(), elsewhere);
+    let gh = crate::exec::fake::FakeGh::default();
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    assert!(service.github_writer().await.is_err());
+    assert!(gh.calls().is_empty());
+
+    // r6 5984 finding 2: the Git push must reach this repository with the API writer's
+    // credential; an SSH or other-repository destination is refused before any request.
+    s.resolved_repos.remove(REPO);
+    for url in [
+        format!("git@github.com:{}.git", s.full(REPO)),
+        "https://github.com/someone/else.git".to_string(),
+        format!("https://git.example.test/{}.git", s.full(REPO)),
+    ] {
+        s.clone_url = url.clone();
+        let gh =
+            crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+        let service = Service {
+            gh: &gh,
+            settings: &s,
+            bus: &bus,
+            repo: REPO,
+        };
+        assert!(service.github_writer().await.is_err(), "{url}");
+        assert!(gh.calls().is_empty(), "{url}");
+    }
+    s.clone_url = format!("https://github.com/{}.git", s.full(REPO));
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    service.github_writer().await.unwrap();
 }
