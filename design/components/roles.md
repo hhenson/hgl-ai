@@ -61,9 +61,11 @@ Only the square box spends model tokens.
    the task's own worktree and brings it up to date. Then it adds the issue, the notes and
    the last build summary to the prompt. A reviewer gets a fresh worktree at the exact
    commit to review. (O1, O2)
-4. **One worktree for each task.** It is made before the first turn and kept between turns.
-   It is removed when the task lands or closes. Work that was not pushed is saved first,
-   never thrown away. (O1, O2)
+4. **One issue, one branch, one worktree.** Each issue has its own branch, named for the
+   issue. Its worktree is made on that branch before the first turn and kept between
+   turns. The role commits and pushes at the end of every turn, so the work is always on
+   the issue's branch for anyone to find. When the issue lands or closes, the worktree and
+   the branch are deleted: a closed issue's work helps no one. (O1, O2)
 5. **The role does the branch work and publishes the result.** The role commits, pushes
    the branch and asks a builder for the build. It publishes Ready only when the builder's
    verdict for that commit passes, and the [forge adaptor](forge.md#the-forge-adaptor)
