@@ -146,7 +146,7 @@ impl Gh for GateBridgeGh {
         };
         if joined.contains("graphql") {
             return Ok(wrap(
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":true}]}}}}}"#
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_restore_gate_1","isResolved":true}]}}}}}"#
                     .into(),
             ));
         }
@@ -187,10 +187,10 @@ impl Gh for GateBridgeGh {
             )));
         }
         if joined.contains("check-runs") {
-            return Ok(wrap(r#"{"check_runs":[]}"#.into()));
+            return Ok(wrap(r#"{"total_count":0,"check_runs":[]}"#.into()));
         }
         if joined.contains("/status") {
-            return Ok(wrap(r#"{"statuses":[]}"#.into()));
+            return Ok(wrap(r#"{"total_count":0,"statuses":[]}"#.into()));
         }
         if joined.contains("/pulls/") {
             return Ok(wrap(self.pr_json.to_string()));
