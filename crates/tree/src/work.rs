@@ -1656,12 +1656,25 @@ fn clear_private_indexes(git_dir: &Path) {
     }
 }
 
-/// `to`, a private index, as a copy of the tree's index.
+/// `to`, a private index, as a copy of the tree's index. The copy keeps the index's
+/// timestamp: git content-checks entries whose recorded time is at least the index file's
+/// (a change made within the timestamp's granularity that leaves the size unchanged is
+/// caught by that check), and a copy stamped "now" drops every entry from the check,
+/// losing such a change from the staging (hgl-ai#907).
 fn staging_copy(git_dir: &Path, to: &Path) -> Result<()> {
     let index = git_dir.join("index");
     let _ = std::fs::remove_file(to);
-    if index.is_file() {
-        std::fs::copy(&index, to).map_err(|e| TreeError::io(to, e))?;
+    if !index.is_file() {
+        return Ok(());
+    }
+    std::fs::copy(&index, to).map_err(|e| TreeError::io(to, e))?;
+    let modified = std::fs::metadata(&index)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    if let Some(modified) = modified
+        && let Ok(file) = std::fs::OpenOptions::new().write(true).open(to)
+    {
+        let _ = file.set_times(std::fs::FileTimes::new().set_modified(modified));
     }
     Ok(())
 }
