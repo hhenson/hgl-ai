@@ -39,8 +39,10 @@ Square boxes spend model tokens. Each stage stops the change before the dearer o
 3. **Full review.** The first review of a change reports everything it finds at once. (O1)
 4. **Delta review.** A re-review checks the named findings and their fix, nothing more. A
    new minor finding becomes a follow-up issue and does not hold the change. (O1)
-5. **Reviewers read, they do not build.** The builder's summary is the evidence that the
-   change builds and passes. (O1)
+5. **Reviewers do not build.** The builder's summary is the evidence that the change builds
+   and passes. Code a reviewer writes to challenge the change (a test, a program that
+   should be accepted or rejected) runs as a [probe](builder.md) on a builder, on top of
+   the exact commit under review. A finding from a probe names the probe commit. (O1, O3)
 6. **Starts fresh, tries to break it.** A reviewer has no context from the author's
    session. It looks for what is wrong, not for what is right. (O3)
 7. **Says what it did not check.** A platform, a path or a claim it could not verify is

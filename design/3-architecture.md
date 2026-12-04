@@ -111,7 +111,7 @@ work, a model writes it, a model reviews it. Everything between is a tool.
 | Triage | Labels and orders issues, and sets each one's complexity and risk. Batches questions for the owner. | Writes code. |
 | Implementor | One issue at a time: code and pull request. Asks a builder for every build. | Merges. Builds or tests the code itself. |
 | Debugger | On request, debugs a failed build beside the builder. Reports the cause and a proposed fix. | Commits to the branch. |
-| Reviewer | Starts fresh, tries to break one commit, gives one receipt. | Reviews work its own family wrote. |
+| Reviewer | Starts fresh, tries to break one commit, gives one receipt. Runs its challenge code as probes on a builder. | Reviews work its own family wrote. Builds or tests code itself. |
 | Controller | Decides which seats have which capability. Handles what the rules could not. Reports to the owner. | Does the routine flow. Decides for the owner. |
 
 The owner is a person. The [operator](components/owner-channel.md#the-operator) is a local

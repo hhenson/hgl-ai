@@ -60,7 +60,7 @@ Only the square box spends model tokens.
    spends no tokens on it. For an implementor it reads the issue, checks out its branch in
    the task's own worktree and brings it up to date. Then it adds the issue, the notes and
    the last build summary to the prompt. A reviewer gets a fresh worktree at the exact
-   commit to review. (O1, O2)
+   commit to review, on a probe branch of its own for any challenge code. (O1, O2)
 4. **One issue, one branch, one worktree.** Each issue has its own branch, named for the
    issue. Its worktree is made on that branch before the first turn and kept between
    turns. The role commits and pushes at the end of every turn, so the work is always on

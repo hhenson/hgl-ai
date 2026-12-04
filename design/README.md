@@ -63,6 +63,7 @@ Read the four parts in order.
 | Sendback | A note that returns a change to its author with the findings to fix. |
 | Recipe | A repository's list of build and test steps. |
 | Verdict | A builder's result for one commit, on one `main`, under one recipe: pass, fail or not run. |
+| Probe | A build of code a role wrote to test a change, on top of that change's exact commit. It returns a summary to that role and never gives a verdict. |
 | Train | The ordered line of approved changes, each built on those ahead of it. |
 | Lander | The service that runs the train and publishes the gate status. The forge does the merge. |
 | Gate | The checks made before any merge: the forge's own, and one status from the lander for the rest. |
