@@ -73,13 +73,26 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// The hub: `nats-server -c <data_dir>/nats.conf`.
-    pub fn hub(nats_server: &Path, conf: &Path, data_dir: &Path) -> Spec {
+    /// The hub supervisor: start `nats-server -c <data_dir>/nats.conf`, then provision it.
+    pub fn hub(
+        nats_server: &Path,
+        hgl_ai: &Path,
+        conf: &Path,
+        data_dir: &Path,
+        config: &Path,
+    ) -> Spec {
         Spec {
             service: Service::Hub,
-            program: nats_server.to_path_buf(),
-            args: vec!["-c".into(), conf.display().to_string()],
-            env: Vec::new(),
+            program: hgl_ai.to_path_buf(),
+            args: vec![
+                "server".into(),
+                "run".into(),
+                "--nats-server".into(),
+                nats_server.display().to_string(),
+                "--nats-conf".into(),
+                conf.display().to_string(),
+            ],
+            env: vec![("HGL_AI_CONFIG".into(), config.display().to_string())],
             log: Some(log_path(data_dir, Service::Hub)),
         }
     }
@@ -1089,15 +1102,19 @@ WantedBy=default.target
         );
         let hub = Spec::hub(
             Path::new("/my dir/nats-server"),
+            Path::new("/my dir/hgl-ai"),
             Path::new("/d/nats.conf"),
             Path::new("/d"),
+            Path::new("/c/config.toml"),
         );
         let text = render_systemd(&hub);
         assert!(
-            text.contains("ExecStart=\"/my dir/nats-server\" -c /d/nats.conf\n"),
+            text.contains(
+                "ExecStart=\"/my dir/hgl-ai\" server run --nats-server \"/my dir/nats-server\" --nats-conf /d/nats.conf\n"
+            ),
             "{text}"
         );
-        assert!(!text.contains("Environment="));
+        assert!(text.contains("Environment=\"HGL_AI_CONFIG=/c/config.toml\""));
     }
 
     #[test]

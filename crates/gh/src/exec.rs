@@ -1713,7 +1713,7 @@ pub(crate) async fn graphql_pages<G: Gh>(
     .await
 }
 
-async fn graphql_pages_at<G: Gh>(
+pub(crate) async fn graphql_pages_at<G: Gh>(
     gh: &G,
     endpoint: &GraphqlEndpoint,
     query: &str,
@@ -1750,7 +1750,7 @@ async fn graphql_pages_at<G: Gh>(
             && let Some(floor) = reserve
             && let Some(page) = pages.last()
         {
-            crate::table::parse_rate(&page["data"])?.before_next_page(floor)?;
+            crate::forge::github::round::parse_rate(&page["data"])?.before_next_page(floor)?;
         }
         all.extend(pages);
         // A next page that cannot be asked for (no cursor, or one already asked) leaves the

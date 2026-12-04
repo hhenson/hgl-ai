@@ -185,6 +185,13 @@ fn issues(gh: FakeGh, listed: Value, created: Option<Value>) -> FakeGh {
 
 fn checks(runs: Value, statuses: Value) -> FakeGh {
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+    // The forge names the commit on every run and status page (#830: checks bind to it).
+    let mut runs = runs;
+    for run in runs.as_array_mut().into_iter().flatten() {
+        if run.get("head_sha").is_none() {
+            run["head_sha"] = json!(HEAD);
+        }
+    }
     FakeGh::default()
         .on(
             &format!("commits/{HEAD}/check-runs"),
@@ -192,7 +199,8 @@ fn checks(runs: Value, statuses: Value) -> FakeGh {
         )
         .on(
             &format!("commits/{HEAD}/status"),
-            &json!({"total_count": count(&statuses), "statuses": statuses}).to_string(),
+            &json!({"total_count": count(&statuses), "sha": HEAD, "statuses": statuses})
+                .to_string(),
         )
         .on("check-runs/77/rerequest", "{}")
 }

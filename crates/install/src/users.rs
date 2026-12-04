@@ -923,6 +923,23 @@ mod tests {
             }
         }
         let has = |r: Role, s: &str| role_services(r).iter().any(|x| x.subject == s);
+        for role in Role::ALL {
+            if role != Role::Admin && role != Role::Viewer {
+                assert!(!has(role, "$JS.API.STREAM.CREATE.KV_HGL_HOSTS"), "{role}");
+            }
+            let Some(p) = permissions(role) else {
+                continue;
+            };
+            for subject in [
+                "$JS.API.STREAM.CREATE.KV_HGL_HOSTS",
+                "$JS.API.STREAM.CREATE.KV_HGL_STATE",
+                "$JS.API.STREAM.UPDATE.KV_HGL_HOSTS",
+            ] {
+                let granted = p.publish_allow.iter().any(|a| nats_match(a, subject))
+                    && !p.publish_deny.iter().any(|d| nats_match(d, subject));
+                assert!(!granted, "{role}: {subject}");
+            }
+        }
         let writes = |r: Role| -> Vec<String> {
             role_services(r)
                 .into_iter()

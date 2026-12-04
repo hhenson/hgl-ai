@@ -54,11 +54,11 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
 }
 
 fn batch(held: u64) -> Value {
-    json!({"data":{"r0":{
+    json!({"data":{"rateLimit":{"remaining":1000},"r0":{
         "main":{"target":{"oid":MAIN}},
-        "pullRequests":{"nodes":[
-            {"number":7,"labels":{"nodes":[{"name":"tier-2"}]}},
-            {"number":held,"labels":{"nodes":[{"name":"hold"}]}}
+        "pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[
+            {"number":7,"headRefOid":HEAD,"labels":{"nodes":[{"name":"tier-2"}]}},
+            {"number":held,"headRefOid":HEAD,"labels":{"nodes":[{"name":"hold"}]}}
         ]}
     }}})
 }
@@ -77,7 +77,8 @@ async fn table(b: &Bus) -> String {
 
 /// Make the pipeline lines as a round does, in place of the table's.
 async fn publish(b: &Bus, s: &Settings, infos: &[PrInfo], batch: &Value) {
-    let lines = pipeline::lines(b, s, infos, batch, &table(b).await)
+    let round = crate::forge::github::round::parse_round(batch, &s.repos).unwrap();
+    let lines = pipeline::lines(b, s, infos, &round, &table(b).await)
         .await
         .unwrap();
     b.state_put(state::KEY_PRS, &format!("# read 20261201T000000Z\n{lines}"))
