@@ -37,10 +37,11 @@ for services and memory limits. The operating system's sandboxes.
    owner. A failure needs a cause found; a blind retry rarely helps. The bridge retries by
    itself only where a written rule says the cause is passing, such as a network error or
    a vendor's rate limit, and it reports those too. Nothing waits in silence. (O1, O2)
-7. **A spent allowance moves the seat.** When a model's allowance runs out, the seat moves to
-   its configured fallback and comes back later. It never moves to a family that would
-   break the independence of a review. With no fallback its notes wait, and the owner can
-   see why. (O2, O3)
+7. **A spent allowance is detected and reported.** The bridge recognises when a turn fails
+   because its account's allowance is spent. It starts no more turns on that account and
+   tells the controller which seat, which account, and when the allowance comes back.
+   Choosing a fallback and moving the work is the controller's decision, not the
+   bridge's. (O2, O5)
 8. **Context is kept where it saves tokens.** Later notes on a task continue the same
    session. A review always starts fresh. (O1, O3)
 9. **An upgrade kills no work.** A new bridge takes over as the running turns finish. (O2)
