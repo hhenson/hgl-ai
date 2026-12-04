@@ -21,6 +21,26 @@ parser = "lines"
 needs = ["tool:python3", "tool:git"]
 
 [[step]]
+name = "structure"
+# The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
+# baseline at the merge base with origin/main, which the checkout must hold.
+run = """
+if [ ! -f ci/check-structure.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']structure["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no structure check in this checkout'
+else
+  python3 -B -m unittest ci/test_structure.py &&
+  python3 -B ci/check-structure.py
+fi
+"""
+platforms = ["linux", "macos"]
+# What the check reads: Rust sources, its baselines (both under these paths) and itself.
+paths = ["crates/**", "ci/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]

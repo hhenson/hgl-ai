@@ -31,7 +31,7 @@ no GitHub or git library.
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
 | `usage` | Runtime usage sources, account fingerprints and the `usage show` table (PROTO-23). | `proto` |
-| `console` | The owner's web console: pages, the telemetry page (`web/`), its API, passkey and OAuth sign-in, the fold, ticks. | `proto`, `config`, `bus`, `owner`, `gh`, `notify` |
+| `console` | The owner's web console: pages, the telemetry page (`web/`), its API, passkey and OAuth sign-in, the fold, ticks. | `proto`, `config`, `bus`, `owner`, `notify` |
 | `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree` |
 | `hgl-ai` | The `clap` command line; thin over the crates. | all |
 
@@ -3998,7 +3998,6 @@ Beside the steps:
 
 - Sizes of the steps are not estimated.
 - The edge scan reads `crate::<module>` paths and misses a path through a re-export.
-- `console` was not built without `hgl-ai-gh`.
 - That the GitHub provider's budget and ledger need no crate beyond CRATE-1's four.
   `exec.rs` names no other workspace crate, by the same scan. If they do, step 3 grows.
 - That the `gh` runner fits the `Transport` trait for every call it makes today.
