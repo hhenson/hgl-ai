@@ -5,8 +5,8 @@
 # and fails fast when that is not JDK 25, so no builder service environment or
 # [builder.sdk] entry is needed.
 # Wrapper, IDE and verifier downloads use the builder's network and stay in its
-# Gradle home. Compiler process tests stay out: they need HGL_TEST_CLI and the native
-# hgraph SDK.
+# Gradle home. Compiler process tests stay out: they need HGL_TEST_CLI and a
+# provisioned native SDK.
 repo = "hgl_jetbrains_plugin"
 
 [[step]]
