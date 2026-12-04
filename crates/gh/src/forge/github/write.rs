@@ -392,7 +392,7 @@ fn same_remote(url: &str, own: &str, full: &str) -> bool {
     if url.len() != own.len() || own.len() < origin.len() + tail.len() {
         return false;
     }
-    fn split<'u>(u: &'u str, origin: usize, tail: usize) -> Option<(&'u str, &'u str, &'u str)> {
+    fn split(u: &str, origin: usize, tail: usize) -> Option<(&str, &str, &str)> {
         let installation = u.len() - tail;
         Some((
             u.get(..origin)?,
