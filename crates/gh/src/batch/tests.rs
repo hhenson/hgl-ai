@@ -95,6 +95,9 @@ struct Writes {
     patches: usize,
     check_reads: usize,
     fail: Option<&'static str>,
+    /// Every call, and those to a second GitHub profile's API (#920).
+    calls: usize,
+    profile_calls: usize,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -149,14 +152,32 @@ impl Gh for Github<'_> {
             .iter()
             .position(|a| a == "-X")
             .map(|i| args[i + 1].as_str());
+        // A second GitHub profile's calls (#920) name its host (REST under its API, GraphQL
+        // beside it); they are counted and served as the default API's are.
+        let profile = format!("{}/", crate::testutil::PROFILE_API);
+        writes.calls += 1;
+        if args
+            .iter()
+            .any(|a| a.starts_with(&format!("{}/", crate::testutil::PROFILE_WEB)))
+        {
+            writes.profile_calls += 1;
+        }
+        let rel = |a: &'_ String| -> String { a.strip_prefix(&profile).unwrap_or(a).to_owned() };
         let path = args
             .iter()
-            .find_map(|a| a.strip_prefix(&format!("repos/{}/", self.settings.full(REPO))))
+            .map(rel)
+            .find_map(|a| {
+                a.strip_prefix(&format!("repos/{}/", self.settings.full(REPO)))
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| {
                 args.iter()
-                    .find(|a| *a == "graphql" || *a == "user")
+                    .map(rel)
+                    .find(|a| a == "graphql" || a == "user" || a.ends_with("/api/graphql"))
+                    .map(|a| if a == "user" { a } else { "graphql".into() })
                     .unwrap()
             });
+        let path = path.as_str();
         let fail = |writes: &mut Writes, stage: &str| {
             if writes.fail == Some(stage) {
                 writes.fail = None;
@@ -266,7 +287,7 @@ impl Gh for Github<'_> {
             (None, path) if path.starts_with("issues/") => {
                 json!({"number": path.split('/').nth(1).unwrap().parse::<u64>().unwrap(),
                     "labels":[], "pull_request": {},
-                    "repository_url": format!("https://api.github.com/repos/{}", self.settings.full(REPO))})
+                    "repository_url": format!("{}/repos/{}", self.settings.resolved_repo(REPO).api_base, self.settings.full(REPO))})
             }
             (None, path) if path.starts_with("commits/") => {
                 let sha = path.split('/').nth(1).unwrap();
@@ -395,38 +416,42 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     note
 }
 
-/// Review finding 1 on #869: a batch of a repository whose forge is not the default GitHub is
-/// refused before its intent is saved or a branch is pushed, not after a push the draft's
-/// creation could not follow.
+/// #920 (was review finding 1 on #869): a batch of a repository on a second GitHub profile
+/// is no longer refused for being off the default GitHub: its draft is opened through that
+/// profile's provider, every API call to the profile's host.
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
-async fn batch_on_another_forge_is_refused_before_any_intent_or_push() {
+async fn batch_on_a_second_github_profile_writes_through_its_provider() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
     let repo = Repo::new(&["one", "two", "three"]);
     register(&bus, &repo).await;
+    let dir = tempfile::tempdir().unwrap();
     let mut s = crate::testutil::settings();
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
-    s.resolved_repos.insert(
-        s.repo_name(REPO),
-        crate::forge::ResolvedRepo::new(
-            REPO,
-            crate::forge::ForgeProvider::Github,
-            s.owner.clone(),
-            "https://ghe.example/web",
-            "https://ghe.example/service/v3",
-            repo.url(),
-        ),
-    );
+    crate::testutil::on_second_github_profile(&mut s, REPO, dir.path());
+    // The branch is pushed to the local rehearsal repository (no forge principal).
+    s.resolved_repos
+        .get_mut(&s.repo_name(REPO))
+        .unwrap()
+        .clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
-    assert!(read(&bus, REPO, 1).await.is_err(), "no intent was saved");
-    assert!(repo.head("codex/batch-hgl-ai-1").is_none(), "no push");
-    assert_eq!(gh.writes.lock().unwrap().creates, 0);
+        .unwrap();
+    assert_eq!(batch.draft_pr, Some(DRAFT));
+    assert_eq!(
+        repo.head("codex/batch-hgl-ai-1").as_deref(),
+        Some(batch.tip.as_str())
+    );
+    let writes = gh.writes.lock().unwrap();
+    assert_eq!(writes.creates, 1);
+    assert!(writes.profile_calls > 0);
+    assert_eq!(
+        writes.profile_calls, writes.calls,
+        "every call to the profile's API"
+    );
 }
 
 #[cfg(feature = "integration-tests")]
@@ -859,24 +884,60 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
     );
 }
 
-/// r6 5868 item 4: the account checked is the one whose writes the batch makes (the
-/// executor's own login, not a repository read credential), and a repository resolved to
-/// another API is refused before any request.
+/// r6 5868 item 4 and #920: the preflight checks the login of the repository provider's
+/// writer, and the Git push is made as that same principal (its own credential where it has
+/// one); on a second GitHub profile both are that profile's. A remote, profile or provider it
+/// cannot push to as that principal is `cannot satisfy` before any request.
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_checks_the_account_that_writes() {
+    use crate::testutil::{PROFILE_API, PROFILE_TOKEN, on_forgejo, on_second_github_profile};
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
-    let mut s = crate::testutil::settings();
-    s.repos.push(REPO.into());
+    let base = {
+        let mut s = crate::testutil::settings();
+        s.repos.push(REPO.into());
+        s.clone_url = format!("https://github.com/{}.git", s.full(REPO));
+        s
+    };
+    let writer = base.note_authors[0].clone();
+    let user = |login: &str| {
+        crate::exec::fake::FakeGh::default().on("user", &json!({"login": login}).to_string())
+    };
+    let preflight = async |s: &Settings, gh: &crate::exec::fake::FakeGh| {
+        let service = Service {
+            gh,
+            settings: s,
+            bus: &bus,
+            repo: REPO,
+        };
+        let checked = service.writer_preflight().await;
+        checked.and_then(|()| service.push_credential())
+    };
+    let unsupported = |r: Result<Option<String>>| {
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    };
+
+    // The executor's principal at the default API: its login and its push.
+    let gh = user(&writer);
+    assert_eq!(preflight(&base, &gh).await.unwrap(), None);
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    assert!(tokens.iter().all(|(_, t)| t.is_none()), "{tokens:?}");
+    // A writer who is not a note author is refused.
+    assert!(preflight(&base, &user("stranger")).await.is_err());
+
+    // The repository's own credential (#831): the login read, the API writes and the push are
+    // all made as it, one principal.
     let dir = tempfile::tempdir().unwrap();
-    let token = dir.path().join("read.token");
-    std::fs::write(&token, "reader-token\n").unwrap();
+    let mut own = base.clone();
+    let token = dir.path().join("own.token");
+    std::fs::write(&token, "own-writer-token\n").unwrap();
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    s.repo_credentials.insert(
+    own.repo_credentials.insert(
         REPO.into(),
         crate::forge::RoleCredential {
             role: None,
@@ -884,74 +945,59 @@ async fn batch_checks_the_account_that_writes() {
             landing_token_file: None,
         },
     );
-    let writer = s.note_authors[0].clone();
-    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
-    let service = Service {
-        gh: &gh,
-        settings: &s,
-        bus: &bus,
-        repo: REPO,
-    };
-    // With a repository write credential (#831), the API writes are made as that credential
-    // while the Git push authenticates as the executor: refused before any request.
-    assert!(service.github_writer().await.is_err());
-    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
-    s.repo_credentials.remove(REPO);
-    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
-    let service = Service {
-        gh: &gh,
-        settings: &s,
-        bus: &bus,
-        repo: REPO,
-    };
-    service.github_writer().await.unwrap();
+    let gh = user(&writer);
+    assert_eq!(
+        preflight(&own, &gh).await.unwrap().as_deref(),
+        Some("own-writer-token")
+    );
     let tokens = gh.recorded_tokens();
     assert!(!tokens.is_empty());
     assert!(
-        tokens.iter().all(|(_, token)| token.is_none()),
+        tokens
+            .iter()
+            .all(|(_, t)| t.as_deref() == Some("own-writer-token")),
         "{tokens:?}"
     );
 
-    let mut elsewhere = s.resolved_repo(REPO);
-    elsewhere.api_base = "https://forge.example.test/api/v3".into();
-    s.resolved_repos.insert(REPO.into(), elsewhere);
-    let gh = crate::exec::fake::FakeGh::default();
-    let service = Service {
-        gh: &gh,
-        settings: &s,
-        bus: &bus,
-        repo: REPO,
-    };
-    assert!(service.github_writer().await.is_err());
-    assert!(gh.calls().is_empty());
-
-    // r6 5984 finding 2: the Git push must reach this repository with the API writer's
-    // credential; an SSH or other-repository destination is refused before any request.
-    s.resolved_repos.remove(REPO);
+    // r6 5984 finding 2: the Git push must reach this repository; an SSH, other-repository
+    // or other-host destination is refused before any request.
     for url in [
-        format!("git@github.com:{}.git", s.full(REPO)),
+        format!("git@github.com:{}.git", base.full(REPO)),
         "https://github.com/someone/else.git".to_string(),
-        format!("https://git.example.test/{}.git", s.full(REPO)),
+        format!("https://git.example.test/{}.git", base.full(REPO)),
     ] {
+        let mut s = base.clone();
         s.clone_url = url.clone();
-        let gh =
-            crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
-        let service = Service {
-            gh: &gh,
-            settings: &s,
-            bus: &bus,
-            repo: REPO,
-        };
-        assert!(service.github_writer().await.is_err(), "{url}");
+        let gh = user(&writer);
+        unsupported(preflight(&s, &gh).await);
         assert!(gh.calls().is_empty(), "{url}");
     }
-    s.clone_url = format!("https://github.com/{}.git", s.full(REPO));
-    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
-    let service = Service {
-        gh: &gh,
-        settings: &s,
-        bus: &bus,
-        repo: REPO,
-    };
-    service.github_writer().await.unwrap();
+
+    // A second GitHub profile: its writer's login, read from its API with its credential,
+    // and its push made with that credential.
+    let mut profile = base.clone();
+    on_second_github_profile(&mut profile, REPO, dir.path());
+    let gh = user(&writer);
+    assert_eq!(
+        preflight(&profile, &gh).await.unwrap().as_deref(),
+        Some(PROFILE_TOKEN)
+    );
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    for (call, token) in &tokens {
+        assert!(call.contains(PROFILE_API), "{call}");
+        assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{call}");
+    }
+    // That profile without its own credential has no known principal for a push.
+    profile.repo_credentials.clear();
+    let gh = user(&writer);
+    unsupported(preflight(&profile, &gh).await);
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+
+    // Forgejo: its provider answers that it cannot push as its writer; nothing goes to GitHub.
+    let mut forgejo = base.clone();
+    on_forgejo(&mut forgejo, REPO, dir.path());
+    let gh = user(&writer);
+    unsupported(preflight(&forgejo, &gh).await);
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }

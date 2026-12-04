@@ -618,6 +618,68 @@ pub(crate) mod testutil {
         s
     }
 
+    /// The second GitHub profile of the slice 2d tests (#920): its own origin and API.
+    pub const PROFILE_WEB: &str = "https://ghe.example";
+    pub const PROFILE_API: &str = "https://ghe.example/api/v3";
+    /// The Forgejo forge of the slice 2d tests, served by a scripted transport.
+    pub const FORGEJO_API: &str = "https://forge.example.test/api/v1";
+    /// The credential the profiles of the slice 2d tests resolve for their repositories.
+    pub const PROFILE_TOKEN: &str = "profile-writer-token";
+
+    /// A mode-0600 file holding [`PROFILE_TOKEN`], as a repository credential.
+    fn profile_credential(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let path = dir.join(format!("{repo}.token"));
+        std::fs::write(&path, format!("{PROFILE_TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        s.repo_credentials.insert(
+            s.repo_name(repo),
+            forge::RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(path),
+                landing_token_file: None,
+            },
+        );
+    }
+
+    /// `repo` resolved to a second GitHub profile (another origin, API and credential).
+    pub fn on_second_github_profile(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let owner = s.owner_for(repo).to_owned();
+        s.resolved_repos.insert(
+            s.repo_name(repo),
+            forge::ResolvedRepo::new(
+                repo,
+                forge::ForgeProvider::Github,
+                owner.clone(),
+                PROFILE_WEB,
+                PROFILE_API,
+                format!("{PROFILE_WEB}/{owner}/{repo}.git"),
+            ),
+        );
+        profile_credential(s, repo, dir);
+    }
+
+    /// `repo` resolved to Forgejo; [`forge::test_transport::CURRENT`] serves it in tests.
+    pub fn on_forgejo(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let owner = s.owner_for(repo).to_owned();
+        let web = FORGEJO_API.trim_end_matches("/api/v1");
+        s.resolved_repos.insert(
+            s.repo_name(repo),
+            forge::ResolvedRepo::new(
+                repo,
+                forge::ForgeProvider::Forgejo,
+                owner.clone(),
+                web,
+                FORGEJO_API,
+                format!("{web}/{owner}/{repo}.git"),
+            ),
+        );
+        profile_credential(s, repo, dir);
+    }
+
     pub fn fixture(name: &str) -> String {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")

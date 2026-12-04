@@ -549,8 +549,6 @@ impl<G: Gh> Job<'_, G> {
             pr,
             head,
         } = *self;
-        // Before anything is read or recorded: what was posted is read from the default host.
-        crate::forge::require_default_profile(s, repo, "routing")?;
         let seq = item.seq;
         let task = TaskKey {
             repo: repo.into(),

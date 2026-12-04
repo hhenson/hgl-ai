@@ -162,9 +162,57 @@ pub(crate) mod cases {
         assert!(forge.pull_identity("alpha", 7).await.is_err());
     }
 
-    /// Scenario A1: the credential acts as `fleet`.
-    pub(crate) async fn account_names_the_acting_login(forge: &impl Forge) {
-        assert_eq!(forge.account().await.unwrap(), "fleet");
+    /// Scenario A1: the credential acts as `fleet`. The one entry for the writing identity
+    /// (#920): the login the writes, a batch's preflight and its push are made as.
+    pub(crate) async fn writer_login_names_the_acting_login(forge: &impl forge::ForgeWrite) {
+        assert_eq!(forge.writer_login().await.unwrap(), "fleet");
+    }
+
+    /// Scenario G1 (slice 2d, #920): at [`HEAD`] of `alpha`, `lib/sub` is a submodule pinned
+    /// at [`OTHER`] and `deps/c++` (a configured path may be any Git path) at [`MAIN`],
+    /// `README` a file, `gone` absent, and `bad` a submodule without a full commit id.
+    pub(crate) async fn gitlink_reads_a_submodule_pin(forge: &impl Forge) {
+        assert_eq!(
+            forge
+                .gitlink("alpha", "lib/sub", HEAD)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(OTHER)
+        );
+        assert_eq!(forge.gitlink("alpha", "README", HEAD).await.unwrap(), None);
+        assert_eq!(forge.gitlink("alpha", "gone", HEAD).await.unwrap(), None);
+        assert_eq!(forge.gitlink("alpha", "bad", HEAD).await.unwrap(), None);
+        assert_eq!(
+            forge
+                .gitlink("alpha", "deps/c++", HEAD)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(MAIN)
+        );
+    }
+
+    /// Scenario G2: a path or revision that could leave the contents read is refused before
+    /// any request (the provider's transport is given no route).
+    pub(crate) async fn gitlink_refuses_an_unsafe_query(forge: &impl Forge) {
+        for (path, rev) in [
+            ("../x", HEAD),
+            ("lib/../../x", HEAD),
+            ("lib/./sub", HEAD),
+            ("/abs", HEAD),
+            ("lib//sub", HEAD),
+            ("lib/sub/", HEAD),
+            ("lib\nsub", HEAD),
+            ("lib/sub", "main&x=1"),
+            ("lib/sub", "a b"),
+            ("lib/sub", "a#b"),
+        ] {
+            assert!(
+                forge.gitlink("alpha", path, rev).await.is_err(),
+                "{path} {rev}"
+            );
+        }
     }
 
     /// Scenario K1: `ok` reports one passing check at [`HEAD`]; `run_elsewhere` a check run
@@ -666,6 +714,51 @@ fn slice_2b_modules_read_only_through_the_port() {
     );
 }
 
+/// Acceptance (#920, slice 2d): no writer refuses a repository for being off the default
+/// GitHub (each provider answers, with `cannot satisfy` where it must); the pin sync reads
+/// only through the port; and the batch and train Git pushes take the provider's writer
+/// credential, never the executor's directly.
+#[test]
+fn slice_2d_writers_dispatch_to_each_repositorys_provider() {
+    let mut violations = Vec::new();
+    let guarded = [
+        "src/forge.rs",
+        "src/batch.rs",
+        "src/batch/github.rs",
+        "src/pins.rs",
+        "src/routing.rs",
+        "src/routing/checks.rs",
+        "src/train.rs",
+        "src/land.rs",
+    ];
+    for file in guarded {
+        for (n, line) in source(file).lines().enumerate() {
+            if line.contains("require_default_profile") {
+                violations.push(format!("{file}:{}: a default-profile guard", n + 1));
+            }
+            if file != "src/forge.rs" && line.contains("git_write_token()") {
+                violations.push(format!("{file}:{}: the executor's push credential", n + 1));
+            }
+        }
+    }
+    for needle in [
+        "exec::get(",
+        "exec::get_pages(",
+        "/contents/",
+        "/compare/",
+        "/pulls?",
+        "\"repos/",
+        "repos/{",
+    ] {
+        for (n, line) in source("src/pins.rs").lines().enumerate() {
+            if !line.trim().starts_with("//") && line.contains(needle) {
+                violations.push(format!("src/pins.rs:{}: `{needle}`", n + 1));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
 /// r6 5868 item 5: a fleet the forge cannot serve stops the coordinator with `cannot
 /// satisfy`, no request, and one controller alert across repeated runs (live JetStream).
 /// Since #832 every provider has a fleet reader; the fleet here spans two GitHub owners.
@@ -753,7 +846,34 @@ async fn github_pull_identity_and_account() {
         .on("user", r#"{"login":"fleet"}"#);
     let forge = GithubForge::new(&gh, "org-alpha");
     cases::pull_identity_names_author_and_base(&forge).await;
-    cases::account_names_the_acting_login(&forge).await;
+    cases::writer_login_names_the_acting_login(&forge).await;
+}
+
+#[tokio::test]
+async fn github_gitlink() {
+    let at = |path: &str| format!("repos/org-alpha/alpha/contents/{path}?ref={HEAD}");
+    let gh = FakeGh::default()
+        .on(
+            &at("lib/sub"),
+            &json!({"type": "submodule", "sha": OTHER}).to_string(),
+        )
+        .on(
+            &at("README"),
+            &json!({"type": "file", "sha": MAIN}).to_string(),
+        )
+        .fail(&at("gone"), "gh: Not Found (HTTP 404)")
+        .on(
+            &at("bad"),
+            &json!({"type": "submodule", "sha": ""}).to_string(),
+        )
+        .on(
+            &at("deps/c%2B%2B"),
+            &json!({"type": "submodule", "sha": MAIN}).to_string(),
+        );
+    cases::gitlink_reads_a_submodule_pin(&GithubForge::new(&gh, "org-alpha")).await;
+    let gh = FakeGh::default();
+    cases::gitlink_refuses_an_unsafe_query(&GithubForge::new(&gh, "org-alpha")).await;
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }
 
 #[tokio::test]

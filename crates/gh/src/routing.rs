@@ -2816,8 +2816,6 @@ async fn comment<G: Gh>(
     if posted.len() > 65_536 {
         return Ok(Posting::Refused);
     }
-    // Before the read of what was posted: it is on the default host.
-    forge::require_default_profile(s, repo, "routing")?;
     let comments = crate::forge::for_repo(gh, s, repo)?
         .issue_comments(repo, pr)
         .await?;
@@ -2871,6 +2869,75 @@ mod tests {
     use super::*;
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::ReviewReceipt;
+
+    /// #920: a routing write (the coordinator's findings comment) of a repository on a second
+    /// GitHub profile or on Forgejo is no longer refused for being off the default GitHub:
+    /// its read of what was posted goes to that repository's provider (unscripted, so it
+    /// stops there), and nothing goes to the default GitHub.
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_routing_write_reaches_each_repositorys_provider() {
+        use crate::forge::forgejo::transport::scripted::Scripted;
+        use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lease = LandLock::acquire(&bus, "alpha", "routing test", std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        let coord = Seat::new("coord").unwrap();
+        let mut source = Note::new(Seat::new("r1").unwrap(), coord.clone(), Kind::Receipt, "x");
+        source.repo = Some("alpha".into());
+        source.head = Some("a".repeat(40));
+        let item = StreamNote {
+            seq: 5,
+            note: source,
+        };
+        let note = Note::new(coord, Seat::new("w1").unwrap(), Kind::Sendback, "findings");
+        let reached = |r: Result<Posting>| {
+            assert!(
+                r.is_err(),
+                "unscripted, so the write stops at its first read"
+            );
+            assert!(!matches!(r, Err(Error::Unsupported(_))), "{:?}", r.err());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::testutil::settings();
+        crate::testutil::on_second_github_profile(&mut s, "alpha", dir.path());
+        let gh = crate::exec::fake::FakeGh::default();
+        reached(comment(&gh, &s, &bus, &lease, &item, 7, "codex/q1-x", &note).await);
+        let calls = gh.recorded_tokens();
+        assert!(!calls.is_empty());
+        for (call, token) in &calls {
+            assert!(call.contains(PROFILE_API), "{call}");
+            assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{call}");
+        }
+
+        let mut s = crate::testutil::settings();
+        crate::testutil::on_forgejo(&mut s, "alpha", dir.path());
+        let gh = crate::exec::fake::FakeGh::default();
+        let forgejo = std::sync::Arc::new(Scripted::new(FORGEJO_API));
+        let r = crate::forge::test_transport::CURRENT
+            .scope(
+                forgejo.clone(),
+                comment(&gh, &s, &bus, &lease, &item, 7, "codex/q1-x", &note),
+            )
+            .await;
+        reached(r);
+        let owner = s.owner_for("alpha").to_owned();
+        let asked = forgejo.calls();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|u| u.starts_with(&format!("repos/{owner}/alpha/issues/7/comments"))),
+            "{asked:?}"
+        );
+        assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+        lease.release().await;
+    }
 
     #[test]
     fn assigned_review_rejects_an_issue_number_even_when_the_envelope_agrees() {
