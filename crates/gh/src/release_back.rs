@@ -2,12 +2,16 @@
 //! record for `HGL_BUILD/release-back.<repo>` (FORGE-6, FORGE-8, FORGE-16, FORGE-17; #835).
 //!
 //! Slice 4a implements the pure Git, result-oriented forge port, and hub-state flow with
-//! `--dry-run` (no push to the public repository). Slice 4b builds candidate checks,
-//! promotion, and recovery on top of [`PreparedRelease`] and [`ReleaseBackRecord`].
+//! `--dry-run` (no push to the public repository). Slice 4b ([`promote`], [`checks`],
+//! [`public`], [`replies`]) adds candidate checks, promotion, recovery and release replies.
 
+pub mod checks;
 pub mod git;
 pub mod pins;
 pub mod port;
+pub mod promote;
+pub mod public;
+pub mod replies;
 pub mod store;
 
 #[cfg(test)]
@@ -172,6 +176,27 @@ pub struct ReleaseAttempt {
     pub state: AttemptState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// Parents of `R` as built in step 4, kept so a restart rebuilds the same commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<String>,
+    /// Message of `R` as built in step 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When the candidate branch was first seen at `R` on the public repository (FORGE-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_seen_at: Option<String>,
+    /// Why the attempt failed (FORGE-9), once `state` is `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// Alert keys already raised for this attempt, so each alerts once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerted: Vec<String>,
+    /// Step 7's owed steps, stored once `state` is `confirmed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed: Option<promote::OwedSteps>,
+    /// FORGE-9: the required jobs, stored with the attempt so a restart judges the same ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<hgl_ai_config::ReleaseCheck>,
 }
 
 impl ReleaseAttempt {
@@ -183,6 +208,10 @@ impl ReleaseAttempt {
         if let Some(r) = &self.release_commit {
             hgl_ai_proto::check_head(r)?;
         }
+        for p in &self.parents {
+            hgl_ai_proto::check_head(p)?;
+        }
+        promote::check_attempt_id(&self.id)?;
         Ok(())
     }
 }
@@ -231,6 +260,21 @@ pub struct ReleaseBackRecord {
     /// Pending fork `refs/heads/public` move persisted across a second cut-over step 3 retry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_public_move: Option<PendingPublicMove>,
+    /// Failed attempts within the last day (FORGE-9's hold after three).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<promote::FailedAttempt>,
+    /// Release replies being reconciled (FORGE-11); they outlive the attempt that sent them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<replies::ReplyRecord>,
+    /// Confirmed version tags handed to FORGE-12 and FORGE-17 (slice 4c consumes them).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tag_handoffs: Vec<promote::TagHandoff>,
+    /// Record-level alert keys already raised (the FORGE-9 hold).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerted: Vec<String>,
+    /// Alerts stored before they are sent; a later pass sends any a stop left behind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alerts_owed: Vec<promote::OwedAlert>,
 }
 
 impl ReleaseBackRecord {
@@ -244,6 +288,7 @@ impl ReleaseBackRecord {
             attempt: None,
             closed_at: None,
             pending_public_move: None,
+            ..Self::default()
         }
     }
 
@@ -256,6 +301,7 @@ impl ReleaseBackRecord {
             attempt: None,
             closed_at: Some(commit.into()),
             pending_public_move: None,
+            ..Self::default()
         }
     }
 
@@ -294,6 +340,12 @@ impl ReleaseBackRecord {
                     "release-back record pending_public_move is only valid on an unconfirmed baseline",
                 ));
             }
+        }
+        for reply in &self.replies {
+            reply.validate()?;
+        }
+        for handoff in &self.tag_handoffs {
+            handoff.validate()?;
         }
         Ok(())
     }
@@ -652,6 +704,7 @@ pub async fn prepare_release(
         attempt: None,
         closed_at: None,
         pending_public_move: None,
+        ..Default::default()
     };
 
     let plan = DryRunPlan {
@@ -1001,12 +1054,39 @@ pub async fn ensure_baseline(
     let lease =
         acquire_release_lease_waiting(store, &repo_k, holder, Some(&fork_ep), LEASE_WAIT_TIMEOUT)
             .await?;
-    let outcome = async {
-        let mut active_epoch = lease.fork_epoch().ok_or_else(|| {
-            crate::Error::LeaseLost(format!(
-                "release lease for {repo_k} lacks a pre-installed fork release epoch"
-            ))
-        })?;
+    let outcome = ensure_baseline_held(
+        &lease,
+        fork_port,
+        public_port,
+        store,
+        &repo_k,
+        branch,
+        legacy_archive,
+    )
+    .await;
+    let _ = lease.release().await;
+    outcome
+}
+
+/// [`ensure_baseline`] for a caller that already holds the release lease (§12.6 step 1).
+pub(crate) async fn ensure_baseline_held(
+    lease: &store::ReleaseLease,
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    store: &dyn ReleaseStore,
+    repo_k: &str,
+    branch: &str,
+    legacy_archive: Option<&str>,
+) -> Result<BaselineState> {
+    let repo_k = repo_k.to_string();
+    let public_ep = public_port.git_endpoint(&repo_k)?;
+    let fork_ep = fork_port.git_endpoint(&repo_k)?;
+    let mut active_epoch = lease.fork_epoch().ok_or_else(|| {
+        crate::Error::LeaseLost(format!(
+            "release lease for {repo_k} lacks a pre-installed fork release epoch"
+        ))
+    })?;
+    {
         let ws = ReleaseWorkspace::new().await?;
 
         let public_main = ws
@@ -1045,7 +1125,7 @@ pub async fn ensure_baseline(
         let mut cur_rev = state.expected_revision;
         if let Some(rec) = &state.write_record {
             cur_rev = store
-                .save_record_fenced(&repo_k, rec, cur_rev, &lease)
+                .save_record_fenced(&repo_k, rec, cur_rev, lease)
                 .await?;
         }
         if let Some((expected_old, pub_commit)) = &state.update_public {
@@ -1054,22 +1134,18 @@ pub async fn ensure_baseline(
                 &fork_ep,
                 pub_commit,
                 expected_old.as_str(),
-                &lease,
+                lease,
                 &mut active_epoch,
             )
             .await?;
         }
         if let Some(clear_rec) = &state.clear_pending_record {
             store
-                .save_record_fenced(&repo_k, clear_rec, cur_rev, &lease)
+                .save_record_fenced(&repo_k, clear_rec, cur_rev, lease)
                 .await?;
         }
         Ok(state)
     }
-    .await;
-
-    let _ = lease.release().await;
-    outcome
 }
 
 /// Evaluate §12.8's seven-row baseline table against observed Git refs, hub record, and optional
@@ -1338,6 +1414,7 @@ async fn evaluate_baseline(
             attempt: None,
             closed_at: None,
             pending_public_move: None,
+            ..Default::default()
         };
         return Ok(BaselineState {
             base_release: pub_sha.to_string(),

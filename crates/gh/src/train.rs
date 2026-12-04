@@ -14,7 +14,7 @@ use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
-use crate::forge::Forge as _;
+use crate::forge::{Forge as _, ForgeWrite as _};
 use crate::{Error, Result, gate::GateFailure, lock::LandLock};
 
 pub(crate) async fn hold_now(bus: &Bus) -> Result<Option<String>> {
@@ -1726,8 +1726,11 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     dry_run: bool,
     inspector: &I,
 ) -> Result<history::Prediction> {
-    use crate::{exec, gate};
+    use crate::gate;
     key(repo)?;
+    // Before any read or change of state: the reads beside these writes are on the default
+    // host, so a repository on another forge is refused here, not after a read found a comment.
+    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -1861,26 +1864,25 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         ));
     }
     lock.confirm("train merge").await?;
-    let (out, shown) = exec::send_json(gh, "POST", &format!("repos/{}/merges", settings.full(repo)), &serde_json::json!({"base":pr.branch,"head":ahead,"commit_message":format!("Train merge for #{} (own {})",car.pr,car.own)})).await?;
-    let refused = (out.ok && out.stdout.trim().is_empty())
-        || (!out.ok
-            && ["HTTP 404", "HTTP 409", "HTTP 422"]
-                .iter()
-                .any(|status| out.stderr.contains(status)));
-    if !out.ok && !refused {
-        return Err(exec::failure(shown, &out));
-    }
-    let result = if refused {
-        None
-    } else {
-        let json: serde_json::Value = serde_json::from_str(&out.stdout)
-            .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
-        let sha = json
-            .get("sha")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| Error::Invalid("train merge did not return a commit".into()))?;
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-        Some(sha.to_string())
+    let merged = crate::forge::for_repo(gh, settings, repo)?
+        .merge_into_branch(
+            repo,
+            &crate::forge::BranchMerge {
+                branch: pr.branch.clone(),
+                expected_head: car.head.clone(),
+                commit: ahead.to_string(),
+                message: format!("Train merge for #{} (own {})", car.pr, car.own),
+            },
+            &crate::forge::Fence::new(crate::guard::Guard::new(Some(bus), Some(lock))),
+        )
+        .await?;
+    let refused = matches!(merged, crate::forge::BranchMergeOutcome::Refused);
+    let result = match merged {
+        crate::forge::BranchMergeOutcome::Merged { commit } => Some(commit),
+        crate::forge::BranchMergeOutcome::Refused => None,
+        crate::forge::BranchMergeOutcome::Moved => {
+            return Err(Error::Invalid("train heads changed before merge".into()));
+        }
     };
     let pending = snapshot.train.pending.as_mut().expect("intent recorded");
     pending.result = result;
@@ -2422,9 +2424,10 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
     inspector: &I,
     conflict: Option<(&str, &[String])>,
 ) -> Result<()> {
-    use crate::{bot, exec, gate, land, state};
+    use crate::{bot, gate, land, state};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     hgl_ai_proto::check_head(ahead).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
@@ -2683,13 +2686,9 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             .await?;
         }
         lock.confirm("train sendback comment").await?;
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{full_repo}/issues/{}/comments", car.pr),
-            &[("body", body)],
-        )
-        .await?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .post_comment(repo, car.pr, body)
+            .await?;
         let read_back = forge.issue_comments(repo, car.pr).await?;
         if !has_comment(&read_back) {
             return Err(Error::Invalid(
@@ -3258,9 +3257,10 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     index: usize,
     inspector: &I,
 ) -> Result<()> {
-    use crate::{bot, exec, gate};
+    use crate::{bot, gate};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -3408,13 +3408,9 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         lock.confirm("train removal comment").await?;
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{}/issues/{}/comments", settings.full(repo), car.pr),
-            &[("body", body)],
-        )
-        .await?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .post_comment(repo, car.pr, body)
+            .await?;
         if !has(forge.issue_comments(repo, car.pr).await?) {
             return Err(Error::Invalid(
                 "train removal comment not yet visible".into(),
@@ -3922,6 +3918,43 @@ async fn replace_merge_with_departure(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Remove what a merge left behind once recovery has settled it: the operation's temporary
+/// branch, only if it is still the operation's own (the forge checks that in the removal). It
+/// does not change the settlement: a failure is logged and the next recovery or merge of the
+/// same pair tries again.
+async fn release_merge_branch<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    from: &str,
+    to: &str,
+    branch: &str,
+) {
+    let merge = crate::forge::BranchMerge {
+        branch: branch.to_string(),
+        expected_head: from.to_string(),
+        commit: to.to_string(),
+        message: String::new(),
+    };
+    let result = async {
+        crate::forge::require_default_profile(settings, repo, "train")?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .finish_branch_merge(
+                repo,
+                &merge,
+                &crate::forge::Fence::new(crate::guard::Guard::new(Some(bus), Some(lock))),
+            )
+            .await
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!("{repo}: could not remove the merge branch after recovery: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn finish_merge_departure<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
@@ -4001,6 +4034,8 @@ pub async fn resume<G: crate::exec::Gh>(
     let Some(pending) = snapshot.train.pending.clone() else {
         return Ok(false);
     };
+    // Recovery too: its reads of what was done are on the default host.
+    crate::forge::require_default_profile(settings, repo, "train")?;
     let mut failed_pr = None;
     match resume_inner(
         gh,
@@ -4071,6 +4106,8 @@ async fn resume_inner<G: crate::exec::Gh>(
         }
         let (action, pr, branch) = merge_decision(gh, settings, repo, &pending, url).await?;
         *failed_pr = Some(pr.clone());
+        let settled = !matches!(action, MergeAction::Retry);
+        let (merged_from, merged_to) = (pending.from.clone(), pending.to.clone());
         match action {
             MergeAction::Retry => {
                 if pending.at.is_none() {
@@ -4114,6 +4151,19 @@ async fn resume_inner<G: crate::exec::Gh>(
                 snapshot.train.pending = None;
                 write(bus, repo, lock, snapshot).await?;
             }
+        }
+        if settled {
+            release_merge_branch(
+                gh,
+                settings,
+                bus,
+                repo,
+                lock,
+                &merged_from,
+                &merged_to,
+                &pr.branch,
+            )
+            .await;
         }
         return Ok(());
     }

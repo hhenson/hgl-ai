@@ -1107,7 +1107,7 @@ pub(crate) async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Res
     run_authenticated_for(path, None, args, source, None).await
 }
 
-async fn run_authenticated(
+pub(crate) async fn run_authenticated(
     path: &Path,
     args: &[&str],
     source: Option<&str>,

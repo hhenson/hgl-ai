@@ -1,0 +1,1524 @@
+//! Scripted acceptance for slice 4b (§12.6, FORGE-9, FORGE-11's release replies; #836).
+//!
+//! Unit tier: local bare Git repositories, an in-memory store, a scripted public API and
+//! scripted time. The live GitHub checks (rulesets, the release App) are in the integration tier.
+
+use std::collections::BTreeMap;
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use hgl_ai_config::{CommitIdentity, ReleaseCheck};
+
+use super::super::checks::{JobResult, WorkflowRun, candidate_branch};
+use super::super::git::{GitEndpoint, RELEASE_EPOCH_REF};
+use super::super::port::BoxFuture;
+use super::super::promote::{PassOpts, PassOutcome, ReleaseAlerts, fork_release_ref, release_pass};
+use super::super::public::{ItemState, PublicComment, ReleasePublicPort};
+use super::super::replies::marker;
+use super::super::store::{
+    BumpBinding, IntakeRecord, MemoryReleaseStore, ReleaseLease, ReleaseStore,
+};
+use super::super::{AttemptState, History, PrepareOpts, ReleaseBackRecord};
+use super::{GitFixture, ScriptedPort, fixed_time, run_git, seed_cutover_baseline, test_identity};
+use crate::{Error, Result};
+
+const REPLY_AUTHOR: &str = "release-app[bot]";
+const PUBLIC_ISSUE: u64 = 501;
+
+/// Scripted public API: workflow runs at a commit, comments, and item state.
+#[derive(Default)]
+struct ScriptedPublic {
+    runs: Mutex<Vec<WorkflowRun>>,
+    comments: Mutex<BTreeMap<u64, Vec<PublicComment>>>,
+    /// Posts held in flight: (item, body, the time the request was sent).
+    held: Mutex<Vec<(u64, String, String)>>,
+    hold_next: AtomicUsize,
+    next_id: AtomicU64,
+    now: Mutex<Option<DateTime<Utc>>>,
+    closed: Mutex<BTreeMap<u64, String>>,
+    unsupported: AtomicBool,
+    posts: AtomicUsize,
+}
+
+impl ScriptedPublic {
+    fn set_now(&self, t: DateTime<Utc>) {
+        *self.now.lock().unwrap() = Some(t);
+    }
+
+    fn add_comment(&self, number: u64, author: &str, body: &str, at: &str) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        self.comments
+            .lock()
+            .unwrap()
+            .entry(number)
+            .or_default()
+            .push(PublicComment {
+                id,
+                author: author.into(),
+                created_at: at.into(),
+                body: body.into(),
+            });
+        id
+    }
+
+    /// Let held posts arrive, each with the time its request was sent.
+    fn deliver_held(&self) {
+        let held = std::mem::take(&mut *self.held.lock().unwrap());
+        for (n, body, at) in held {
+            self.add_comment(n, REPLY_AUTHOR, &body, &at);
+        }
+    }
+
+    fn marked(&self, number: u64) -> Vec<PublicComment> {
+        let mark = marker("alpha", number, "released");
+        self.comments
+            .lock()
+            .unwrap()
+            .get(&number)
+            .map(|v| {
+                v.iter()
+                    .filter(|c| c.author == REPLY_AUTHOR && c.body.contains(&mark))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn green(&self, attempt: &str, r: &str) {
+        self.add_run(
+            ".github/workflows/ci.yml",
+            "push",
+            &candidate_branch(attempt),
+            r,
+            "success",
+        );
+    }
+
+    fn add_run(&self, path: &str, event: &str, branch: &str, sha: &str, conclusion: &str) {
+        let mut runs = self.runs.lock().unwrap();
+        let id = runs.len() as u64 + 1;
+        runs.push(WorkflowRun {
+            id,
+            workflow_path: path.into(),
+            event: event.into(),
+            head_branch: branch.into(),
+            head_sha: sha.into(),
+            jobs: vec![JobResult {
+                name: "test".into(),
+                status: "completed".into(),
+                conclusion: Some(conclusion.into()),
+            }],
+        });
+    }
+}
+
+impl ReleasePublicPort for ScriptedPublic {
+    fn runs_at<'a>(
+        &'a self,
+        _repo: &'a str,
+        commit: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<WorkflowRun>>> {
+        Box::pin(async move {
+            if self.unsupported.load(Ordering::SeqCst) {
+                return Err(Error::Unsupported("cannot satisfy: scripted".into()));
+            }
+            Ok(self
+                .runs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.head_sha == commit)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn comments<'a>(
+        &'a self,
+        _repo: &'a str,
+        number: u64,
+    ) -> BoxFuture<'a, Result<Vec<PublicComment>>> {
+        Box::pin(async move {
+            Ok(self
+                .comments
+                .lock()
+                .unwrap()
+                .get(&number)
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+
+    fn post_comment<'a>(
+        &'a self,
+        _repo: &'a str,
+        number: u64,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.posts.fetch_add(1, Ordering::SeqCst);
+            let at = self.now.lock().unwrap().expect("scripted now").to_rfc3339();
+            if self
+                .hold_next
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                self.held
+                    .lock()
+                    .unwrap()
+                    .push((number, body.to_string(), at));
+                return Err(crate::invalid("scripted: request timed out"));
+            }
+            self.add_comment(number, REPLY_AUTHOR, body, &at);
+            Ok(())
+        })
+    }
+
+    fn delete_comment<'a>(&'a self, _repo: &'a str, id: u64) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            for list in self.comments.lock().unwrap().values_mut() {
+                list.retain(|c| c.id != id);
+            }
+            Ok(())
+        })
+    }
+
+    fn item_state<'a>(&'a self, _repo: &'a str, number: u64) -> BoxFuture<'a, Result<ItemState>> {
+        Box::pin(async move {
+            let closed = self.closed.lock().unwrap().get(&number).cloned();
+            Ok(ItemState {
+                open: closed.is_none(),
+                closed_at: closed,
+            })
+        })
+    }
+}
+
+/// Alerts as the hub keeps them: one per message id (deliveries counted separately).
+#[derive(Default)]
+struct Alerts(Mutex<Vec<(String, String)>>);
+
+impl Alerts {
+    /// Distinct alerts the controller sees.
+    fn count(&self) -> usize {
+        let ids: std::collections::BTreeSet<String> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.len()
+    }
+
+    fn deliveries(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+impl ReleaseAlerts for Alerts {
+    fn alert<'a>(
+        &'a self,
+        _repo: &'a str,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((id.to_string(), body.to_string()));
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The fixture keeps evidence for a day (the hub keeps notes for 14).
+    fn evidence_window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(24 * 60 * 60)
+    }
+}
+
+/// A store that stops the process at one write: before it lands, or just after (PC-10).
+#[derive(Default)]
+struct CrashStore {
+    inner: MemoryReleaseStore,
+    writes: AtomicUsize,
+    /// Crash at this write number (1-based); 0 never crashes.
+    crash_at: AtomicUsize,
+    /// Whether the crashing write lands before the stop.
+    after: AtomicBool,
+    /// A successor takes the lease over right before this write number (1-based; 0 never).
+    take_over_at: AtomicUsize,
+}
+
+impl CrashStore {
+    fn arm(&self, at: usize, after: bool) {
+        self.writes.store(0, Ordering::SeqCst);
+        self.crash_at.store(at, Ordering::SeqCst);
+        self.after.store(after, Ordering::SeqCst);
+    }
+}
+
+impl ReleaseStore for CrashStore {
+    fn load_record<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(ReleaseBackRecord, u64)>>> {
+        self.inner.load_record(repo)
+    }
+
+    fn save_record<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.crash_at.load(Ordering::SeqCst) {
+                self.crash_at.store(0, Ordering::SeqCst);
+                if self.after.load(Ordering::SeqCst) {
+                    self.inner
+                        .save_record(repo, record, expected_revision)
+                        .await?;
+                }
+                return Err(crate::invalid("scripted crash"));
+            }
+            self.inner
+                .save_record(repo, record, expected_revision)
+                .await
+        })
+    }
+
+    fn save_record_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.take_over_at.load(Ordering::SeqCst) {
+                self.take_over_at.store(0, Ordering::SeqCst);
+                self.inner.transfer_lease(repo, "successor");
+            }
+            if n == self.crash_at.load(Ordering::SeqCst) {
+                self.crash_at.store(0, Ordering::SeqCst);
+                if self.after.load(Ordering::SeqCst) {
+                    self.inner
+                        .save_record_fenced(repo, record, expected_revision, lease)
+                        .await?;
+                }
+                return Err(crate::invalid("scripted crash"));
+            }
+            self.inner
+                .save_record_fenced(repo, record, expected_revision, lease)
+                .await
+        })
+    }
+
+    fn acquire_release_lease<'a>(
+        &'a self,
+        repo: &'a str,
+        holder: &'a str,
+        fork_ep: Option<&'a GitEndpoint>,
+    ) -> BoxFuture<'a, Result<ReleaseLease>> {
+        self.inner.acquire_release_lease(repo, holder, fork_ep)
+    }
+
+    fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
+        self.inner.load_bump(repo)
+    }
+
+    fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>> {
+        self.inner.load_intake(repo)
+    }
+}
+
+fn ref_of(fix: &GitFixture, full_ref: &str) -> Option<String> {
+    let out = Command::new("git")
+        .current_dir(&fix.bare)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", fix.bare.join("no-config"))
+        .args(["rev-parse", "--verify", "--quiet", full_ref])
+        .output()
+        .unwrap();
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap().trim().to_string())
+}
+
+/// A released-back repository: fork and public bare repositories at a cut-over baseline P,
+/// one fork change M that fixes a public issue taken in as forge issue 77.
+struct Harness {
+    fork: GitFixture,
+    public: GitFixture,
+    store: CrashStore,
+    fork_port: ScriptedPort,
+    public_port: ScriptedPort,
+    api: ScriptedPublic,
+    alerts: Alerts,
+    identity: CommitIdentity,
+    fleet: Vec<String>,
+    pins: BTreeMap<String, BTreeMap<String, String>>,
+    checks: Vec<ReleaseCheck>,
+    p: String,
+    m: String,
+    now: Mutex<DateTime<Utc>>,
+    history: Mutex<History>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let fork = GitFixture::new("alpha-fork");
+        let public = GitFixture::new("alpha-public");
+        fork.commit_file("file.txt", "base\n", "initial import");
+        let store = CrashStore::default();
+        let p = seed_cutover_baseline("alpha", &fork, &public, &store.inner);
+        let (m, _) = fork.merge_feature(
+            "feat-1",
+            &[("file.txt", "one\n", "change 1")],
+            "Merge pull request #1 from feat-1\n\nFixes #77",
+        );
+        store.inner.add_intake(IntakeRecord {
+            origin: format!("gh:alpha#{PUBLIC_ISSUE}"),
+            repo: "alpha".into(),
+            public_number: PUBLIC_ISSUE,
+            forge_number: Some(77),
+            is_issue: true,
+        });
+        let h = Self {
+            fork_port: ScriptedPort::new([("alpha", fork.url())]),
+            public_port: ScriptedPort::new([("alpha", public.url())]),
+            fork,
+            public,
+            store,
+            api: ScriptedPublic::default(),
+            alerts: Alerts::default(),
+            identity: test_identity(),
+            fleet: vec!["alpha".into()],
+            pins: BTreeMap::new(),
+            checks: vec![ReleaseCheck {
+                workflow: "ci.yml".into(),
+                job: "test".into(),
+            }],
+            p,
+            m,
+            now: Mutex::new(fixed_time()),
+            history: Mutex::new(History::Full),
+        };
+        h.api.set_now(fixed_time());
+        h
+    }
+
+    fn advance(&self, minutes: i64) -> DateTime<Utc> {
+        let mut now = self.now.lock().unwrap();
+        *now += ChronoDuration::minutes(minutes);
+        self.api.set_now(*now);
+        *now
+    }
+
+    async fn pass_as(&self, holder: &str) -> Result<PassOutcome> {
+        let now = *self.now.lock().unwrap();
+        let opts = PassOpts {
+            prepare: PrepareOpts {
+                repo: "alpha",
+                history: *self.history.lock().unwrap(),
+                identity: &self.identity,
+                now,
+                branch: "main",
+                fleet_repos: &self.fleet,
+                wrapper: "",
+                wrapper_pins: &[],
+                repo_pins: &self.pins,
+                known_owners: &[],
+                legacy_archive: None,
+            },
+            checks: &self.checks,
+            reply_author: Some(REPLY_AUTHOR),
+            holder,
+        };
+        release_pass(
+            &self.fork_port,
+            &self.public_port,
+            &self.api,
+            &self.store,
+            &self.alerts,
+            &opts,
+        )
+        .await
+    }
+
+    async fn pass(&self) -> Result<PassOutcome> {
+        self.pass_as("release-test").await
+    }
+
+    async fn record(&self) -> ReleaseBackRecord {
+        self.store
+            .load_record("alpha")
+            .await
+            .unwrap()
+            .map(|(r, _)| r)
+            .unwrap_or_default()
+    }
+
+    async fn attempt(&self) -> (String, String, AttemptState) {
+        let a = self.record().await.attempt.expect("an attempt is stored");
+        (a.id, a.release_commit.unwrap(), a.state)
+    }
+
+    fn public_main(&self) -> String {
+        ref_of(&self.public, "refs/heads/main").unwrap()
+    }
+
+    fn fork_public(&self) -> Option<String> {
+        ref_of(&self.fork, "refs/heads/public")
+    }
+
+    fn candidate(&self, attempt: &str) -> Option<String> {
+        ref_of(
+            &self.public,
+            &format!("refs/heads/{}", candidate_branch(attempt)),
+        )
+    }
+
+    /// `public` never names a commit the public `main` lacks.
+    fn assert_public_contained(&self) {
+        if let Some(fp) = self.fork_public() {
+            assert!(
+                self.public.is_ancestor(&fp, &self.public_main()),
+                "fork public {fp} is not in public main"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn green_candidate_promotes_then_moves_public_and_replies_once() {
+    let h = Harness::new();
+
+    // Steps 1 to 5: the attempt is stored, R kept on the fork, the candidate pushed.
+    let out = h.pass().await.unwrap();
+    assert!(matches!(out, PassOutcome::Waiting(_)), "{out:?}");
+    let (id, r, state) = h.attempt().await;
+    assert_eq!(state, AttemptState::Checking);
+    assert_eq!(
+        h.public_main(),
+        h.p,
+        "main moves only after the checks pass"
+    );
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert_eq!(
+        ref_of(&h.fork, &fork_release_ref(&id)).as_deref(),
+        Some(r.as_str())
+    );
+    assert_eq!(h.candidate(&id).as_deref(), Some(r.as_str()));
+    let parents = run_git(&h.public.bare, &["log", "-1", "--format=%P", &r]);
+    assert_eq!(parents, format!("{} {}", h.p, h.m));
+
+    // Steps 6 and 7.
+    h.api.green(&id, &r);
+    h.advance(5);
+    let out = h.pass().await.unwrap();
+    assert_eq!(
+        out,
+        PassOutcome::Released {
+            attempt: id.clone(),
+            release_commit: r.clone()
+        }
+    );
+    assert_eq!(h.public_main(), r);
+    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    assert_eq!(h.candidate(&id), None, "the candidate is deleted");
+    let rec = h.record().await;
+    assert!(rec.attempt.is_none());
+    let confirmed = rec.confirmed.unwrap();
+    assert_eq!(
+        (
+            confirmed.release_commit.as_str(),
+            confirmed.fork_commit.as_str()
+        ),
+        (r.as_str(), h.m.as_str())
+    );
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1, "one reply posted");
+    assert_eq!(h.alerts.count(), 0);
+
+    // Settled by a scan after the limit; scans continue while the item is open.
+    h.advance(5);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Nothing(_)));
+    assert!(h.record().await.replies[0].settled);
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, h.advance(1).to_rfc3339());
+    h.pass().await.unwrap();
+    assert_eq!(
+        h.record().await.replies.len(),
+        1,
+        "the final scan waits a day after the close"
+    );
+    h.advance(24 * 60 + 1);
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies.is_empty(), "the final scan ran");
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+    assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn failed_skipped_and_absent_jobs_leave_main_unmoved_and_alert_once() {
+    let h = Harness::new();
+    let mut seen_r = Vec::new();
+    for (round, conclusion) in ["failure", "skipped", "absent"].into_iter().enumerate() {
+        let out = h.pass().await.unwrap();
+        assert!(
+            matches!(out, PassOutcome::Waiting(_)),
+            "{conclusion}: {out:?}"
+        );
+        let (id, r, _) = h.attempt().await;
+        assert!(!seen_r.contains(&r), "each attempt makes a new R");
+        seen_r.push(r.clone());
+        match conclusion {
+            "absent" => {
+                h.advance(29);
+                assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+                h.advance(1);
+            }
+            c => h.api.add_run(
+                ".github/workflows/ci.yml",
+                "push",
+                &candidate_branch(&id),
+                &r,
+                c,
+            ),
+        }
+        let out = h.pass().await.unwrap();
+        assert!(
+            matches!(&out, PassOutcome::Failed { attempt, .. } if *attempt == id),
+            "{conclusion}: {out:?}"
+        );
+        assert_eq!(h.public_main(), h.p, "{conclusion}: main unmoved");
+        assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+        assert_eq!(
+            h.candidate(&id),
+            None,
+            "{conclusion}: the failed candidate is deleted"
+        );
+        assert_eq!(h.alerts.count(), round + 1, "{conclusion}: one alert");
+        assert!(h.record().await.attempt.is_none());
+    }
+    // The fourth attempt in a day waits, and the hold alerts once.
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Held(_)));
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Held(_)));
+    assert_eq!(h.alerts.count(), 4);
+    assert_eq!(h.public_main(), h.p);
+
+    // A day later, a corrected candidate on the same P releases.
+    h.advance(24 * 60);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (id, r, _) = h.attempt().await;
+    assert_eq!(
+        run_git(&h.public.bare, &["log", "-1", "--format=%P", &r]),
+        format!("{} {}", h.p, h.m)
+    );
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+    assert!(h.record().await.failures.is_empty() || h.record().await.failures.len() <= 3);
+}
+
+#[tokio::test]
+async fn green_run_from_another_ref_or_same_named_job_of_another_workflow_does_not_release() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api
+        .add_run(".github/workflows/ci.yml", "push", "main", &r, "success");
+    h.api.add_run(
+        ".github/workflows/lint.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "success",
+    );
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "workflow_dispatch",
+        &candidate_branch(&id),
+        &r,
+        "success",
+    );
+    h.advance(10);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.public_main(), h.p);
+    h.advance(20);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.alerts.count(), 1);
+}
+
+#[tokio::test]
+async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
+    for arrived in [false, true] {
+        let h = Harness::new();
+        h.pass().await.unwrap();
+        let (id, r, _) = h.attempt().await;
+        h.api.green(&id, &r);
+        // Stop right after `promoting` is stored (the write lands, the process stops).
+        h.store.arm(1, true);
+        let err = h.pass().await.unwrap_err();
+        assert!(err.to_string().contains("scripted crash"), "{err}");
+        assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+        assert_eq!(h.public_main(), h.p, "the update was not sent");
+        if arrived {
+            // The update reached the public repository; the answer was lost.
+            run_git(&h.public.bare, &["update-ref", "refs/heads/main", &r, &h.p]);
+        }
+        let out = h.pass().await.unwrap();
+        assert!(
+            matches!(out, PassOutcome::Released { .. }),
+            "arrived={arrived}: {out:?}"
+        );
+        assert_eq!(h.public_main(), r);
+        assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+        assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+        assert_eq!(h.alerts.count(), 0);
+    }
+}
+
+/// PC-10: stopped at each durable write, before it lands and just after, the restart
+/// finishes the release once: one R on main, `public` at R, one reply, no alert.
+#[tokio::test]
+async fn stopped_at_each_step_a_restart_finishes_once() {
+    /// Run passes, greening each stored attempt's candidate, until the reply settles.
+    async fn run(h: &Harness) -> (usize, Option<(String, String)>) {
+        let mut released = 0;
+        let mut last = None;
+        for _ in 0..10 {
+            h.assert_public_contained();
+            let rec = h.record().await;
+            if rec.attempt.is_none()
+                && rec.confirmed.is_some()
+                && !rec.replies.is_empty()
+                && rec.replies.iter().all(|x| x.settled)
+            {
+                break;
+            }
+            if let Some(a) = h.record().await.attempt
+                && let Some(r) = &a.release_commit
+                && h.api.runs.lock().unwrap().iter().all(|x| &x.head_sha != r)
+            {
+                h.api.green(&a.id, r);
+            }
+            match h.pass().await {
+                Ok(PassOutcome::Released {
+                    attempt,
+                    release_commit,
+                }) => {
+                    released += 1;
+                    last = Some((attempt, release_commit));
+                }
+                Ok(
+                    o @ (PassOutcome::Failed { .. }
+                    | PassOutcome::Stopped(_)
+                    | PassOutcome::Held(_)),
+                ) => {
+                    panic!("unexpected stop: {o:?}")
+                }
+                Ok(_) | Err(_) => {}
+            }
+            h.advance(2);
+        }
+        (released, last)
+    }
+
+    // Count the writes of an uninterrupted release with its reply settled.
+    let clean = Harness::new();
+    clean.store.arm(0, false);
+    assert_eq!(run(&clean).await.0, 1);
+    let total = clean.store.writes.load(Ordering::SeqCst);
+    assert!(total >= 10, "{total}");
+
+    // The cases are independent; run them side by side (their Git work is subprocesses).
+    let mut cases = tokio::task::JoinSet::new();
+    for after in [false, true] {
+        for at in 1..=total {
+            cases.spawn(async move {
+                let h = Harness::new();
+                h.store.arm(at, after);
+                let (released, last) = run(&h).await;
+                let ctx = format!("write {at}, after={after}");
+                // A stop just after the attempt closes loses the outcome, never the release.
+                assert!(released <= 1, "{ctx}");
+                let rec = h.record().await;
+                let r = rec
+                    .confirmed
+                    .as_ref()
+                    .map(|c| c.release_commit.clone())
+                    .unwrap();
+                let id = rec
+                    .confirmed
+                    .as_ref()
+                    .and_then(|c| c.attempt_id.clone())
+                    .unwrap();
+                if let Some((a, rr)) = last {
+                    assert_eq!(
+                        (a.as_str(), rr.as_str()),
+                        (id.as_str(), r.as_str()),
+                        "{ctx}"
+                    );
+                }
+                assert_eq!(h.public_main(), r, "{ctx}");
+                assert_eq!(h.fork_public().as_deref(), Some(r.as_str()), "{ctx}");
+                assert_eq!(h.candidate(&id), None, "{ctx}");
+                assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1, "{ctx}");
+                assert_eq!(h.alerts.count(), 0, "{ctx}");
+                let rec = h.record().await;
+                assert!(rec.attempt.is_none(), "{ctx}");
+                assert!(rec.replies.iter().all(|x| x.settled), "{ctx}");
+                assert_eq!(rec.confirmed.unwrap().release_commit, r, "{ctx}");
+            });
+        }
+    }
+    while let Some(done) = cases.join_next().await {
+        done.unwrap();
+    }
+}
+
+/// FORGE-11: the first reply request held until after the recovery read: both arrive, and the
+/// next pass keeps the older and deletes the newer. Outside text with the marker is ignored.
+#[tokio::test]
+async fn held_first_reply_request_ends_with_one_reply() {
+    let h = Harness::new();
+    let mark = marker("alpha", PUBLIC_ISSUE, "released");
+    // An outsider copies the marker; it decides nothing and is not deleted (PC-12).
+    h.api.add_comment(
+        PUBLIC_ISSUE,
+        "outsider",
+        &format!("spoof {mark}"),
+        "2026-12-01T00:00:00Z",
+    );
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.api.hold_next.store(1, Ordering::SeqCst);
+    let first_sent = *h.now.lock().unwrap();
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(
+        h.api.marked(PUBLIC_ISSUE).len(),
+        0,
+        "the first request is held"
+    );
+
+    // Within the request's limit nothing is sent again.
+    h.advance(0);
+    h.pass().await.unwrap();
+    assert_eq!(h.api.posts.load(Ordering::SeqCst), 1);
+
+    // After the limit, the recovery read finds nothing and sends again.
+    h.advance(2);
+    let out = h.pass().await.unwrap();
+    assert!(matches!(out, PassOutcome::Waiting(_)), "{out:?}");
+    assert_eq!(h.api.posts.load(Ordering::SeqCst), 2);
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+
+    // The held original arrives with its own (older) time.
+    h.api.deliver_held();
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 2);
+    h.advance(2);
+    h.pass().await.unwrap();
+    let left = h.api.marked(PUBLIC_ISSUE);
+    assert_eq!(left.len(), 1, "the next pass leaves one reply");
+    assert_eq!(
+        left[0].created_at,
+        first_sent.to_rfc3339(),
+        "the older is kept"
+    );
+    let rec = h.record().await;
+    assert_eq!(rec.replies[0].kept, Some(left[0].id));
+    assert!(rec.replies[0].settled);
+    let all = h
+        .api
+        .comments
+        .lock()
+        .unwrap()
+        .get(&PUBLIC_ISSUE)
+        .cloned()
+        .unwrap();
+    assert!(
+        all.iter().any(|c| c.author == "outsider"),
+        "outside text is left alone"
+    );
+    assert_eq!(h.api.posts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_main_that_is_neither_p_nor_r_is_never_forced() {
+    // While checking: someone else moved main.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    let foreign = h.public.commit_file("other.txt", "x\n", "outside push");
+    h.api.green(&id, &r);
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    }
+    assert_eq!(h.public_main(), foreign);
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+    assert_eq!(h.alerts.count(), 1, "alerted once");
+    assert_eq!(h.attempt().await.2, AttemptState::Checking);
+
+    // Stopped after `confirmed` was stored, then main rewound to P: `public` is not moved.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(2, true); // promoting, confirmed: stop after confirmed lands
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.attempt().await.2, AttemptState::Confirmed);
+    run_git(&h.public.bare, &["update-ref", "refs/heads/main", &h.p, &r]);
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    }
+    assert_eq!(h.public_main(), h.p, "main is never forced");
+    assert_eq!(
+        h.fork_public().as_deref(),
+        Some(h.p.as_str()),
+        "public never names R"
+    );
+    assert_eq!(h.alerts.count(), 1);
+}
+
+#[tokio::test]
+async fn unsupported_checks_and_missing_configuration_stop() {
+    let h = Harness::new();
+    h.api.unsupported.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    }
+    assert_eq!(h.alerts.count(), 1);
+    assert_eq!(h.public_main(), h.p);
+
+    let mut h = Harness::new();
+    h.checks.clear();
+    let err = h.pass().await.unwrap_err().to_string();
+    assert!(err.contains("checks"), "{err}");
+    assert!(h.record().await.attempt.is_none());
+}
+
+/// PC-11: two releases race one lease; one attempt is made and both passes end.
+#[tokio::test]
+async fn two_releases_race_one_lease() {
+    let h = Harness::new();
+    let (a, b) = tokio::join!(h.pass_as("release-a"), h.pass_as("release-b"));
+    // One holds the lease; the other waits for it, or gives up waiting with nothing written.
+    let mut waiting = 0;
+    for out in [a, b] {
+        match out {
+            Ok(PassOutcome::Waiting(_)) => waiting += 1,
+            Err(Error::Bus(hgl_ai_bus::BusError::Held { .. })) => {}
+            other => panic!("unexpected race outcome {other:?}"),
+        }
+    }
+    assert!(waiting >= 1);
+    let (id, r, _) = h.attempt().await;
+    let candidates = run_git(
+        &h.public.bare,
+        &["for-each-ref", "--format=%(refname)", "refs/heads/release/"],
+    );
+    assert_eq!(candidates, format!("refs/heads/{}", candidate_branch(&id)));
+    let releases = run_git(
+        &h.fork.bare,
+        &["for-each-ref", "--format=%(refname)", "refs/release/"],
+    );
+    assert_eq!(
+        releases
+            .lines()
+            .filter(|l| *l != RELEASE_EPOCH_REF)
+            .collect::<Vec<_>>(),
+        [fork_release_ref(&id)]
+    );
+    assert_eq!(h.candidate(&id), Some(r));
+}
+
+/// Review 5859 with #857's epoch fence: a holder whose lease is taken over before a write
+/// writes nothing more, and the next holder finishes the attempt from what was stored.
+#[tokio::test]
+async fn a_displaced_holder_writes_nothing_and_the_next_holder_finishes() {
+    // Taken over before `promoting` is stored: nothing is sent to main.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(0, false);
+    h.store.take_over_at.store(1, Ordering::SeqCst);
+    let err = h.pass().await.unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+    assert_eq!(h.attempt().await.2, AttemptState::Checking);
+    assert_eq!(h.public_main(), h.p, "the displaced holder sent no update");
+    h.store.inner.expire_lease("alpha");
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+
+    // Taken over after the update was sent, before `confirmed` is stored: the next holder
+    // reads main at R with the attempt `promoting` and confirms without sending again.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(0, false);
+    h.store.take_over_at.store(2, Ordering::SeqCst);
+    let err = h.pass().await.unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert_eq!(h.public_main(), r);
+    assert_eq!(
+        h.fork_public().as_deref(),
+        Some(h.p.as_str()),
+        "public waits for confirmed"
+    );
+    h.store.inner.expire_lease("alpha");
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    assert_eq!(h.alerts.count(), 0);
+}
+
+/// FORGE-6 and FORGE-16 through the candidate path (#857's squash/full restore): a squash
+/// release, the record lost and rebuilt from the trailer on public main, then a full release.
+#[tokio::test]
+async fn squash_then_record_loss_then_full_through_the_candidate_path() {
+    let h = Harness::new();
+    let parents = |c: &str| run_git(&h.public.bare, &["log", "-1", "--format=%P", c]);
+
+    *h.history.lock().unwrap() = History::Squash;
+    h.pass().await.unwrap();
+    let (id1, r1, _) = h.attempt().await;
+    assert_eq!(parents(&r1), h.p, "a squash has the one parent P");
+    h.api.green(&id1, &r1);
+    h.advance(2);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public.tree(&r1), h.fork.tree(&h.m));
+    assert!(!h.public.is_ancestor(&h.m, &r1));
+
+    // The hub's record is lost; the next release rebuilds M-prev from R1's trailer.
+    h.store.inner.remove_record("alpha");
+    let (m2, _) = h.fork.merge_feature(
+        "feat-2",
+        &[("file.txt", "two\n", "change 2")],
+        "Merge pull request #2 from feat-2",
+    );
+    *h.history.lock().unwrap() = History::Full;
+    h.advance(2);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let a = h.record().await.attempt.unwrap();
+    let r2 = a.release_commit.clone().unwrap();
+    assert_eq!(
+        (a.base_release.as_str(), a.base_fork_commit.as_str()),
+        (r1.as_str(), h.m.as_str())
+    );
+    assert_eq!(
+        a.manifest.entries.len(),
+        1,
+        "nothing of the squash is listed twice"
+    );
+    assert_eq!(parents(&r2), format!("{r1} {m2}"));
+    h.api.green(&a.id, &r2);
+    h.advance(2);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r2);
+    assert_eq!(h.fork_public().as_deref(), Some(r2.as_str()));
+    assert!(
+        h.public.is_ancestor(&h.m, &r2),
+        "the full release restores reachability"
+    );
+    assert_eq!(h.alerts.count(), 0);
+}
+
+/// FORGE-10 (review of #878): the release identity's credential pushes; the public API (check
+/// runs, replies) uses the fleet App's token, with no fallback to the release credential.
+#[test]
+fn release_git_and_public_api_use_separate_credentials() {
+    use super::super::port::ReleaseForgePort as _;
+    use hgl_ai_config::{Config, Forge, ForgeProfile, ForgeProvider, ReleaseConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let release_tok = dir.path().join("release.tok");
+    let fleet_tok = dir.path().join("fleet.tok");
+    std::fs::write(&release_tok, "release-app-secret\n").unwrap();
+    std::fs::write(&fleet_tok, "fleet-app-secret\n").unwrap();
+
+    let build = |api_token_file: Option<String>| {
+        let mut cfg = Config::new("test-host");
+        cfg.github.repos = vec!["alpha".into()];
+        cfg.forge = Some(Forge {
+            default_profile: Some("public".into()),
+            profiles: BTreeMap::from([(
+                "public".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Github,
+                    owner: "acme-public".into(),
+                    web_base: "https://public.example.invalid".into(),
+                    api_base: "https://api.public.example.invalid".into(),
+                    clone_url: "https://public.example.invalid/{owner}/{repo}.git".into(),
+                },
+            )]),
+            repos: BTreeMap::new(),
+        });
+        cfg.release = Some(ReleaseConfig {
+            profile: Some("public".into()),
+            identity: Some(test_identity()),
+            credentials: BTreeMap::from([(
+                "public".into(),
+                release_tok.to_str().unwrap().to_string(),
+            )]),
+            reply_author: Some(REPLY_AUTHOR.into()),
+            api_token_file,
+            repos: BTreeMap::new(),
+        });
+        cfg.validate().unwrap();
+        let settings = crate::Settings::from_config(&cfg).unwrap();
+        super::super::port::providers_from_settings(&settings, None, None)
+    };
+
+    let providers = build(Some(fleet_tok.to_str().unwrap().to_string()));
+    let git = providers.public.git_endpoint("alpha").unwrap();
+    let super::super::git::GitAuth::HttpAuthHeader(header) = git.auth else {
+        panic!("release pushes are authenticated");
+    };
+    let decoded = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        header.trim_start_matches("Basic "),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(decoded).unwrap(),
+        "x-access-token:release-app-secret"
+    );
+    let (_, api_token) = providers.public.api_target("alpha").unwrap();
+    assert_eq!(api_token, "fleet-app-secret");
+
+    let without = build(None);
+    let err = without.public.api_target("alpha").unwrap_err();
+    assert!(matches!(err, Error::Auth(_)), "{err}");
+    assert!(!err.to_string().contains("secret"));
+}
+
+/// Review of #878: the required jobs are stored with the attempt, so a restart with the
+/// repository's checks missing from configuration does not promote without a counted job.
+#[tokio::test]
+async fn a_restart_judges_the_checks_stored_with_the_attempt() {
+    let mut h = Harness::new();
+    h.pass().await.unwrap();
+    assert_eq!(h.record().await.attempt.unwrap().checks, h.checks);
+    h.checks.clear();
+    h.advance(5);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.attempt().await.2, AttemptState::Checking);
+}
+
+/// Review of #878: recovery stops on a foreign main before cleaning up a failed attempt, and a
+/// confirmed attempt needs main at R exactly, before and after `public` moved.
+#[tokio::test]
+async fn foreign_main_stops_failed_cleanup_and_confirmed_steps() {
+    // Failed, stored, then main moved elsewhere: the candidate is kept and nothing closes.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    h.store.arm(1, true); // stop right after `failed` is stored
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.attempt().await.2, AttemptState::Failed);
+    let foreign = h.public.commit_file("other.txt", "x\n", "outside push");
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(
+        h.candidate(&id).as_deref(),
+        Some(r.as_str()),
+        "candidate kept"
+    );
+    assert_eq!(h.attempt().await.2, AttemptState::Failed);
+    assert_eq!(h.public_main(), foreign);
+
+    // Confirmed, then main moved to a descendant of R: `public` does not move.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(2, true); // promoting, confirmed: stop after confirmed lands
+    assert!(h.pass().await.is_err());
+    let tree = format!("{r}^{{tree}}");
+    let later = run_git(
+        &h.public.bare,
+        &["commit-tree", &tree, "-p", &r, "-m", "after R"],
+    );
+    run_git(
+        &h.public.bare,
+        &["update-ref", "refs/heads/main", &later, &r],
+    );
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+
+    // Confirmed with `public` already moved, then main rewound: the later steps stop too.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(3, true); // promoting, confirmed, public moved: stop after it lands
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    run_git(&h.public.bare, &["update-ref", "refs/heads/main", &h.p, &r]);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(
+        h.candidate(&id).as_deref(),
+        Some(r.as_str()),
+        "no cleanup on a foreign main"
+    );
+    assert_eq!(h.alerts.count(), 1);
+}
+
+/// Review of #878: a stop after the alert was delivered and before it was recorded resends it
+/// under the same identity, so the controller sees one alert.
+#[tokio::test]
+async fn an_alert_delivered_before_a_stop_is_not_raised_twice() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    // failed (1), the owed alert (2), sent, then its delivery record (3) stops.
+    h.store.arm(3, false);
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.alerts.deliveries(), 1);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.alerts.deliveries(), 2, "resent under its identity");
+    assert_eq!(h.alerts.count(), 1, "one alert");
+    assert!(h.record().await.alerts_owed.is_empty());
+
+    // Stopped before the send: the next pass sends the owed alert.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    h.store.arm(3, true);
+    let _ = h.pass().await;
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.alerts.count(), 1);
+}
+
+/// Review of #878: a closed item reopened before its final scan goes back to open-item scans.
+#[tokio::test]
+async fn a_reopened_item_is_scanned_again_and_not_dropped() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    h.advance(5);
+    h.pass().await.unwrap();
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, h.advance(1).to_rfc3339());
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies[0].closed_at.is_some());
+    h.api.closed.lock().unwrap().remove(&PUBLIC_ISSUE);
+    h.advance(1);
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies[0].closed_at.is_none(), "reopened");
+    h.advance(24 * 60 + 5);
+    h.pass().await.unwrap();
+    assert_eq!(
+        h.record().await.replies.len(),
+        1,
+        "kept while the item is open"
+    );
+    // A twin that appears while it is open is still removed.
+    let body = h.api.marked(PUBLIC_ISSUE)[0].body.clone();
+    h.api.add_comment(
+        PUBLIC_ISSUE,
+        REPLY_AUTHOR,
+        &body,
+        &h.advance(1).to_rfc3339(),
+    );
+    h.pass().await.unwrap();
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+}
+
+/// Review of #878: a displaced holder's delayed create-only push that brings a cleaned-up
+/// candidate back is deleted again by the next pass.
+#[tokio::test]
+async fn a_recreated_candidate_is_deleted_again() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.candidate(&id), None);
+    let branch = format!("refs/heads/{}", candidate_branch(&id));
+    run_git(&h.public.bare, &["update-ref", &branch, &r]);
+    h.advance(1);
+    h.pass().await.unwrap();
+    assert_eq!(h.candidate(&id), None, "deleted again");
+    assert_eq!(h.public_main(), h.p);
+
+    // Review 5956: however late the delayed create arrives, the next pass deletes it, while
+    // the active attempt's own candidate stays. Days later the second attempt has failed
+    // (its job absent) and a third is checking when the old candidate comes back.
+    h.advance(3 * 24 * 60);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (id3, r3, _) = h.attempt().await;
+    run_git(&h.public.bare, &["update-ref", &branch, &r]);
+    h.advance(1);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.candidate(&id), None, "deleted after days");
+    assert_eq!(
+        h.candidate(&id3).as_deref(),
+        Some(r3.as_str()),
+        "the active one stays"
+    );
+}
+
+/// Review 5956: with a later attempt checking and main foreign, an older candidate brought
+/// back at its R is left alone; nothing is deleted on a foreign main.
+#[tokio::test]
+async fn no_candidate_cleanup_on_a_foreign_main() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (old_id, old_r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&old_id),
+        &old_r,
+        "failure",
+    );
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    h.advance(1);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (new_id, new_r, state) = h.attempt().await;
+    assert_eq!(state, AttemptState::Checking);
+    let old_branch = format!("refs/heads/{}", candidate_branch(&old_id));
+    run_git(&h.public.bare, &["update-ref", &old_branch, &old_r]);
+    let foreign = h.public.commit_file("other.txt", "x\n", "outside push");
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(
+        h.candidate(&old_id).as_deref(),
+        Some(old_r.as_str()),
+        "not deleted"
+    );
+    assert_eq!(h.candidate(&new_id).as_deref(), Some(new_r.as_str()));
+    assert_eq!(h.public_main(), foreign);
+}
+
+/// Review 5956: an item reopened and closed again between passes waits a day from its latest
+/// closure, and the record stays until that final scan.
+#[tokio::test]
+async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    h.advance(5);
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies[0].settled);
+    // First closure, seen by a pass.
+    let first = h.advance(1);
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, first.to_rfc3339());
+    h.pass().await.unwrap();
+    // A day later it was reopened and closed again just now, between passes.
+    let latest = h.advance(24 * 60 + 1);
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, latest.to_rfc3339());
+    h.pass().await.unwrap();
+    let rec = h.record().await;
+    assert_eq!(
+        rec.replies.len(),
+        1,
+        "the final scan is a day after the latest closure"
+    );
+    assert_eq!(
+        rec.replies[0].closed_at.as_deref(),
+        Some(latest.to_rfc3339().as_str())
+    );
+    h.advance(24 * 60 + 1);
+    h.pass().await.unwrap();
+    assert!(
+        h.record().await.replies.is_empty(),
+        "retired after its final scan"
+    );
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+}
+
+/// Review 5956 (live NATS JetStream, integration tier: recipe step `release-back-integration`):
+/// an alert replayed under its identity after the hub's deduplication window has expired is
+/// found among the retained notes and not sent again. Real time; a missing server fails.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_alert_replay_after_the_duplicate_window_sends_one_note() {
+    use super::super::promote::BusAlerts;
+    let Some(hub) = crate::live_tests::hub() else {
+        panic!("nats-server is not on PATH; the release-back integration tier needs it");
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(hub.url_for_test()).await.unwrap());
+    let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    let mut config = stream.cached_info().config.clone();
+    config.duplicate_window = std::time::Duration::from_millis(100);
+    js.update_stream(&config).await.unwrap();
+
+    let settings = crate::Settings::from_config(&hgl_ai_config::Config::new("live")).unwrap();
+    let alerts = BusAlerts {
+        bus: &bus,
+        settings: &settings,
+    };
+    let id = "release-back.alpha.a1.failed";
+    alerts
+        .alert("alpha", id, "attempt a1 failed")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    alerts
+        .alert("alpha", id, "attempt a1 failed")
+        .await
+        .unwrap();
+
+    let (notes, _) = bus.read_note_history_page_with_ids(1, 1000).await.unwrap();
+    let sent = notes
+        .iter()
+        .filter(|(_, msg)| msg.as_deref() == Some(id))
+        .count();
+    assert_eq!(sent, 1);
+}
+
+/// Review 5976: the sweep leaves nested branches under the candidate prefix alone; only a ref
+/// whose whole suffix is an attempt id is a candidate.
+#[tokio::test]
+async fn the_sweep_preserves_nested_branches_under_the_candidate_prefix() {
+    let h = Harness::new();
+    let nested = "refs/heads/release/candidate-tools/docs";
+    run_git(&h.public.bare, &["update-ref", nested, &h.p]);
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(ref_of(&h.public, nested).as_deref(), Some(h.p.as_str()));
+    assert_eq!(
+        h.candidate(&id),
+        None,
+        "the attempt's own candidate is cleaned up"
+    );
+}
+
+/// Review 5976: an owed alert that outlived the sink's delivery evidence is not replayed under
+/// its identity; one distinct notice says its delivery cannot be confirmed.
+#[tokio::test]
+async fn an_owed_alert_past_its_evidence_is_resolved_by_one_labelled_notice() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    // failed (1), the owed alert (2), sent, then its delivery record (3) stops.
+    h.store.arm(3, false);
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.alerts.deliveries(), 1);
+    // The service stays down past the evidence window (a day in this fixture).
+    h.advance(24 * 60 + 1);
+    let _ = h.pass().await.unwrap();
+    let sent = h.alerts.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, format!("{}.unconfirmed", sent[0].0));
+    assert!(sent[1].1.contains("cannot be confirmed"), "{}", sent[1].1);
+    assert!(h.record().await.alerts_owed.is_empty());
+    // A further pass sends nothing more.
+    h.advance(1);
+    let _ = h.pass().await.unwrap();
+    assert_eq!(h.alerts.deliveries(), 2);
+}

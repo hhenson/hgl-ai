@@ -15,7 +15,7 @@ an import, and **probes** of the forge's API. Neither stands in for the other.
 python3 ci/forge-snapshot-to-dump.py SNAPSHOT/REPO DUMP/REPO OWNER REPO     # prints one JSON line of counts
 forgejo restore-repo --repo_dir DUMP/REPO --owner_name OWNER --repo_name REPO \
     --units issues,labels,milestones,comments,pull_requests
-python3 -I ci/forge-dump-check.py DUMP/REPO --expect expect.json [--forge URL --repo O/R --token-file F [--reviews]]
+python3 -I ci/forge-dump-check.py DUMP/REPO --expect expect.json [--forge URL --repo O/R --token-file F [--reviews] [--before SNAPSHOT_TIME]]
 python3 -I ci/forge-dump-check.py DUMP/REPO --per-file | --lines reviews/N.yml     # to compare with another reader
 python3 -I ci/forge-api-spike.py NEWDIR [--strict]
 ```
@@ -81,6 +81,15 @@ key is read entry by entry by the same rules, with the entries of one indentatio
 directory whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
 `[]` is an empty collection (a repository's files, a parent's comments or reviews file); a
 zero-byte file is not a document.
+
+The live comparison (`--forge`) counts everything the forge holds, and a forge goes on being used after
+the snapshot. `--before TIME` (ISO 8601 with `Z` or an offset, the snapshot's time) compares only forge
+records made at or before that instant, inclusive: issues, pull requests and comments by creation time,
+reviews by submission time. Later activity is counted under `after_the_cutoff` and is no problem; a record
+before the cutoff that differs from the dump still is, and so is a dump number the forge dates after it.
+Without the option the comparison is the full one. Comments on pull requests are read from
+`pull_request_url`, where the forge leaves `issue_url` empty. A forge answer that cannot be read (a time that is missing, null, not a string or not a time, a record that is not a mapping, a number that is not an integer) is the JSON error and exit 2, never a traceback; a review not submitted yet (`submitted_at` absent or null) is neither counted nor after the cutoff, and any other value (an empty string, zero, false, an empty list) is read and refused. (The operator's first live run, 2026-12-04, found
+this and the need for the cutoff: #827.)
 
 Exit of the check: 0 pass, 1 problems (JSON), 2 unreadable. The spike exits 0 once its
 probes ran, so read its last line: `{"probe":"summary","results":{...}}` gives each probe

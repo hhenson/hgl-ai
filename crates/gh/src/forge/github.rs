@@ -28,6 +28,7 @@ mod backlog;
 mod intake;
 mod reads;
 pub(crate) mod round;
+mod write;
 
 /// GitHub's first comparison page lists at most this many files.
 pub const COMPARE_FILE_LIMIT: usize = 300;
@@ -789,6 +790,18 @@ struct ScopedGh<'a, G> {
 }
 
 impl<G: Gh> Gh for ScopedGh<'_, G> {
+    async fn update_branch_if(
+        &self,
+        update: &exec::BranchUpdate<'_>,
+        guards: &[crate::guard::Guard<'_>],
+    ) -> Result<exec::BranchUpdated> {
+        let scoped = exec::BranchUpdate {
+            token: update.token.or(self.token),
+            ..*update
+        };
+        self.gh.update_branch_if(&scoped, guards).await
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         self.token.or_else(|| self.gh.git_read_token())
     }
@@ -1109,26 +1122,6 @@ impl<G: Gh> GithubForge<'_, G> {
             self.full(repo)
         );
         Ok(exec::flatten(self.get_pages(&path).await?))
-    }
-
-    pub(crate) async fn post_issue_comment_created_at(
-        &self,
-        repo: &str,
-        number: u64,
-        body: &str,
-    ) -> Result<String> {
-        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
-        let scoped = self.scoped_gh();
-        let posted = exec::write(&scoped, "POST", &self.endpoint(&path), &[("body", body)]).await?;
-        posted["created_at"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                invalid(
-                    "request posted but response lacks created_at; retry to recover its decision record",
-                )
-            })
     }
 
     async fn read_bounded(&self, relative: &str, max: usize) -> Result<String> {
@@ -2066,12 +2059,9 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
-        let scoped = self.scoped_gh();
-        let path = self.endpoint(&format!(
-            "repos/{}/issues/{number}/comments",
-            self.full(repo)
-        ));
-        exec::write(&scoped, "POST", &path, &[("body", body)]).await?;
+        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
+        self.write_json("POST", &path, &serde_json::json!({"body": body}))
+            .await?;
         Ok(())
     }
 
