@@ -1892,6 +1892,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
             Ok(Output {
                 ok: true,
                 stdout: serde_json::json!({
+                    "number": 467,
                     "state": "open",
                     "labels": [{"name": "ready"}]
                 })

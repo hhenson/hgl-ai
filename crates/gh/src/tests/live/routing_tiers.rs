@@ -26,7 +26,7 @@ fn scripted(s: &crate::Settings, head: &str, path: &str) -> FakeGh {
 }
 
 fn infos(s: &crate::Settings, head: &str) -> Vec<crate::table::PrInfo> {
-    let response = json!({"data": {"rateLimit":{"cost":1,"remaining":1000,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[{"number":7,"headRefOid":head,"headRefName":BRANCH,"baseRefName":"main"}]}}}});
+    let response = json!({"data": {"rateLimit":{"cost":1,"remaining":1000,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":7,"headRefOid":head,"headRefName":BRANCH,"baseRefName":"main"}]}}}});
     crate::table::parse_batch(
         &response,
         &s.repos,

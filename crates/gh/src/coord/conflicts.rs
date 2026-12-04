@@ -1,6 +1,5 @@
-use serde_json::Value;
-
-use crate::{Error, Result, Settings, exec, invalid, table, train::history};
+use crate::forge::{self, Forge, RepoRound, Round};
+use crate::{Error, Result, Settings, exec, invalid, train::history};
 
 use std::collections::BTreeMap;
 
@@ -19,13 +18,15 @@ struct RepoCache {
 pub(super) async fn survey(
     gh: &impl exec::Gh,
     settings: &Settings,
-    batch: &Value,
+    round: &Round,
     cache: &mut Cache,
 ) -> Result<Option<(usize, usize)>> {
     let mut counts = None;
-    for (index, repo) in settings.repos.iter().enumerate() {
-        let reading = &batch["data"][format!("r{index}")];
-        let Some(main) = reading.pointer("/main/target/oid").and_then(Value::as_str) else {
+    for repo in &settings.repos {
+        let Some(reading) = round.repo(repo) else {
+            continue;
+        };
+        let Some(main) = reading.main.as_deref() else {
             continue;
         };
         let entry = cache.repos.entry(repo.clone()).or_default();
@@ -46,39 +47,25 @@ async fn check_repo(
     gh: &impl exec::Gh,
     settings: &Settings,
     repo: &str,
-    reading: &Value,
+    reading: &RepoRound,
     main: &str,
     cache: &mut RepoCache,
 ) -> Result<(usize, usize)> {
-    let connection = &reading["pullRequests"];
     let mut prs = std::collections::BTreeMap::new();
-    add_heads(&mut prs, connection)?;
-    if connection["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
-        // The coordinator limits its rich table for repos without trains. REST can list
-        // all heads without spending GraphQL points on the rest of this survey.
-        let path = format!(
-            "repos/{}/pulls?state=open&per_page=100",
-            settings.full(repo)
-        );
-        let listed = exec::get_list(gh, &path)
+    add_heads(&mut prs, reading)?;
+    if reading.more {
+        // The coordinator limits its rich table for repos without trains; the forge lists
+        // every open head on its own.
+        let listed = forge::for_repo(gh, settings, repo)?
+            .open_pr_heads(repo)
             .await
             .map_err(crate::redacted_gh_error("reading open PR heads"))?;
         prs.clear();
         for pr in listed {
-            let number = pr["number"]
-                .as_u64()
-                .ok_or_else(|| invalid("invalid PR number"))?;
-            let head = pr
-                .pointer("/head/sha")
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid("missing PR head"))?;
-            prs.insert(number, head.to_owned());
+            prs.insert(pr.number, pr.head);
         }
     }
-    if connection["totalCount"]
-        .as_u64()
-        .is_some_and(|total| total > prs.len() as u64)
-    {
+    if reading.total.is_some_and(|total| total > prs.len() as u64) {
         return Err(invalid("incomplete open PR heads"));
     }
     if cache.main != main {
@@ -113,18 +100,16 @@ async fn check_repo(
     ))
 }
 
-fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, connection: &Value) -> Result<()> {
-    if !connection["nodes"].is_array() {
-        return Err(invalid("missing open PR heads"));
+fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, reading: &RepoRound) -> Result<()> {
+    let pulls = reading
+        .pulls
+        .as_ref()
+        .ok_or_else(|| invalid("missing open PR heads"))?;
+    if pulls.len() != reading.listed {
+        return Err(invalid("missing PR head"));
     }
-    for pr in table::nodes(connection, &[]) {
-        let number = pr["number"]
-            .as_u64()
-            .ok_or_else(|| invalid("invalid PR number"))?;
-        let head = pr["headRefOid"]
-            .as_str()
-            .ok_or_else(|| invalid("missing PR head"))?;
-        prs.insert(number, head.to_owned());
+    for pr in pulls {
+        prs.insert(pr.number, pr.head.clone());
     }
     Ok(())
 }
