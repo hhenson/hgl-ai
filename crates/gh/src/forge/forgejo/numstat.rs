@@ -217,9 +217,12 @@ pub(super) struct Attributes {
 
 impl Attributes {
     /// Add the `.gitattributes` of `dir`; `None` content when it is not a regular file.
+    /// Content that is not UTF-8, or holds a NUL, is unknown: Git reads a line only up to a
+    /// NUL (attr.c `read_attr_from_buf`, `parse_attr_line`), which this parser does not
+    /// reproduce (r6 6214).
     pub(super) fn add(&mut self, dir: &str, content: Option<&[u8]>) {
         let lines = match content.map(std::str::from_utf8) {
-            Some(Ok(text)) => parse(text),
+            Some(Ok(text)) if !text.contains('\0') => parse(text),
             _ => vec![Line::Unknown],
         };
         self.files.push((dir.to_owned(), lines));
@@ -594,6 +597,14 @@ mod tests {
         for (text, path, want) in cases {
             assert_eq!(attrs(&[("", text)]).diff(path), *want, "{text:?} {path:?}");
         }
+        // r6 6214: Git stops a line at a NUL (`*.rs a=x<NUL> -diff` leaves `diff`
+        // unspecified); a blob holding one is unknown rather than read past it.
+        assert_eq!(attrs(&[("", "*.rs a=x\0 -diff\n")]).diff("a.rs"), Unknown);
+        assert_eq!(attrs(&[("", "*.rs -diff\0x\n")]).diff("a.rs"), Unknown);
+        assert_eq!(
+            attrs(&[("d/", "*.rs a=x\0 -diff\n")]).diff("a.rs"),
+            Unspecified
+        );
         // A deeper file's `!diff` keeps a shallower `binary` from expanding.
         let a = attrs(&[("", "*.x binary\n"), ("d/", "*.x !diff\n")]);
         assert_eq!((a.diff("d/a.x"), a.diff("a.x")), (Unspecified, Binary));
