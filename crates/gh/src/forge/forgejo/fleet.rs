@@ -24,11 +24,11 @@ pub(crate) struct ForgejoFleet {
     settings: Settings,
     /// The fleet's configured repositories, in order (for queue and sort positions).
     order: Vec<String>,
-    repos: Vec<(String, ForgejoForge)>,
+    repos: Vec<(String, ForgejoForge<'static>)>,
 }
 
 impl ForgejoFleet {
-    pub(crate) fn new(settings: Settings, repos: Vec<(String, ForgejoForge)>) -> Self {
+    pub(crate) fn new(settings: Settings, repos: Vec<(String, ForgejoForge<'static>)>) -> Self {
         Self {
             order: settings.repos.clone(),
             settings,
@@ -67,7 +67,7 @@ fn assignees(v: &Value, what: &str) -> Result<usize> {
     }
 }
 
-impl ForgejoForge {
+impl ForgejoForge<'_> {
     /// Whether the repository exists for this credential (a missing one is named, not read).
     async fn repository_answers(&self, repo: &str) -> Result<bool> {
         let api = self.repo_api(repo)?;

@@ -209,40 +209,6 @@ fn status_url(page: usize) -> String {
     format!("{R}/commits/{HEAD}/status?limit=50&page={page}")
 }
 
-/// The pager reads `Link` through the shared RFC 8288 parser (#959): an unquoted `rel=next`
-/// is followed, and a malformed header refuses the list rather than ending it early.
-#[tokio::test]
-async fn forgejo_pager_follows_unquoted_next_and_refuses_a_malformed_link() {
-    let st = format!("{R}/commits/{HEAD}/statuses?limit=50");
-    let p2 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=2");
-    let unquoted = forgejo(
-        script()
-            .reply(
-                &st,
-                200,
-                &statuses(1..=50, 0),
-                Some(51),
-                Some(&format!("<{p2}>; rel=next")),
-            )
-            .page(&p2[API.len() + 1..], &statuses(51..=51, 0), 51, None),
-    );
-    let checks = unquoted.f.commit_checks("alpha", HEAD).await.unwrap();
-    assert_eq!(checks.len(), 51);
-
-    let malformed = forgejo(script().reply(
-        &st,
-        200,
-        &statuses(1..=50, 0),
-        Some(51),
-        Some(&format!("<{p2}; rel=\"next\"")),
-    ));
-    let err = malformed.f.commit_checks("alpha", HEAD).await.unwrap_err();
-    assert!(
-        matches!(&err, Error::Response { msg, .. } if msg.contains("malformed Link header")),
-        "{err:?}"
-    );
-}
-
 /// Complete evidence: statuses over three pages, a null comment list refused, an incomplete
 /// tree listing an incomplete comparison; incomplete pages and missing metadata refused.
 #[tokio::test]

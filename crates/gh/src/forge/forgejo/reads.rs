@@ -16,7 +16,7 @@ use crate::{Result, invalid};
 /// Largest single issue or pull request read.
 const ITEM_MAX: usize = 1 << 20;
 
-impl ForgejoForge {
+impl ForgejoForge<'_> {
     /// The commit `sha` with how it was made, or `None` when it does not exist. Forgejo's API
     /// makes no merge into a branch, so the train's merges there are made by Git and never
     /// carry the instance's signature: `signed_by_forge` is `None`, and the train does not

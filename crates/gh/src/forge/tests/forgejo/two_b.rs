@@ -1421,3 +1421,42 @@ fn an_unmetered_round_publishes_no_allowance() {
     assert_eq!(text, "# read 20260105T120000Z\n");
     assert_eq!(crate::table::Table::parse(&text).render(), text);
 }
+
+/// The list pager reads `Link` through the shared RFC 8288 parser (#959): an unquoted
+/// `rel=next` is followed, and a malformed header refuses the list rather than ending it early.
+#[tokio::test]
+async fn forgejo_pager_follows_unquoted_next_and_refuses_a_malformed_link() {
+    let first_url = format!("{R}/pulls?state=open&limit=50");
+    let p2 = format!("{API}/{R}/pulls?state=open&limit=50&page=2");
+    let first = json!([pull(10, "other", C_OTHER, "org-alpha/alpha", json!({}))]).to_string();
+    let second = json!([pull(3, "b", C_HEAD, "org-alpha/alpha", json!({}))]).to_string();
+    let unquoted = forgejo(
+        script()
+            .reply(
+                &first_url,
+                200,
+                &first,
+                Some(2),
+                Some(&format!("<{p2}>; rel=next")),
+            )
+            .page(&p2[API.len() + 1..], &second, 2, None),
+    );
+    let pulls = unquoted.f.open_pulls("alpha").await.unwrap();
+    assert_eq!(
+        pulls.iter().map(|p| p.number).collect::<Vec<_>>(),
+        vec![10, 3]
+    );
+
+    let malformed = forgejo(script().reply(
+        &first_url,
+        200,
+        &first,
+        Some(2),
+        Some(&format!("<{p2}; rel=\"next\"")),
+    ));
+    let err = malformed.f.open_pulls("alpha").await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Response { msg, .. } if msg.contains("malformed Link header")),
+        "{err:?}"
+    );
+}
