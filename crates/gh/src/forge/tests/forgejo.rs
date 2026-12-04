@@ -1990,3 +1990,161 @@ async fn live_forgejo_reads_agree_with_git() {
 }
 
 mod two_b;
+
+/// Integration tier (#832 PR 2): the fleet reads (round, backlog, intake, access) of one
+/// Forgejo repository, checked against what Git and the forge's own counts say, read apart
+/// from the fleet code: `main` and each open pull request's head from `git ls-remote`, the
+/// repository's open issue count, and each label's open issue count from a filtered list's
+/// `X-Total-Count`. Read-only; the same environment as `live_forgejo_reads_agree_with_git`
+/// (`HGL_FORGEJO_WEB`, `_API`, `_OWNER`, `_REPO`, `_TOKEN_FILE`, `_CHECKOUT`, a clone whose
+/// `origin` is that repository); skipped when unset.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
+    use std::collections::BTreeMap;
+
+    use crate::forge::FleetReads;
+    use crate::forge::forgejo::ForgejoFleet;
+    use crate::forge::forgejo::transport::{Accept, Http, Transport};
+
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let (Some(web), Some(api), Some(owner), Some(repo), Some(token), Some(checkout)) = (
+        var("HGL_FORGEJO_WEB"),
+        var("HGL_FORGEJO_API"),
+        var("HGL_FORGEJO_OWNER"),
+        var("HGL_FORGEJO_REPO"),
+        var("HGL_FORGEJO_TOKEN_FILE"),
+        var("HGL_FORGEJO_CHECKOUT"),
+    ) else {
+        eprintln!("skipped: HGL_FORGEJO_* is not set");
+        return;
+    };
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let resolved = ResolvedRepo::new(
+        repo.clone(),
+        ForgeProvider::Forgejo,
+        owner.clone(),
+        web,
+        api.clone(),
+        String::new(),
+    );
+    let forge = ForgejoForge::from_resolved(
+        resolved,
+        RoleCredential {
+            token_file: Some(token.clone().into()),
+            ..RoleCredential::default()
+        },
+    )
+    .unwrap();
+    let mut s = settings();
+    s.repos = vec![repo.clone()];
+    let fleet = ForgejoFleet::new(s, vec![(repo.clone(), forge)]);
+    fleet.check_access().await.unwrap();
+    assert_eq!(fleet.read_resume_at().await, None);
+
+    // Round: `main` and every open pull request's head as Git's refs give them.
+    let round = fleet.open_pull_requests().await.unwrap();
+    assert!(round.missing.is_empty());
+    assert_eq!(round.allowance, crate::table::RateLimit::unmetered());
+    let r = round.repo(&repo).unwrap();
+    let refs: BTreeMap<String, String> =
+        git(&["ls-remote", "origin", "refs/heads/main", "refs/pull/*/head"])
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(sha, name)| (name.to_owned(), sha.to_owned()))
+            .collect();
+    assert_eq!(
+        r.main.as_deref(),
+        refs.get("refs/heads/main").map(String::as_str)
+    );
+    let pulls = r.pulls.as_ref().unwrap();
+    assert!(r.complete && !r.more && r.listed == pulls.len());
+    for p in pulls {
+        assert_eq!(
+            refs.get(&format!("refs/pull/{}/head", p.number)),
+            Some(&p.head),
+            "#{}",
+            p.number
+        );
+        assert!(p.labels_complete && p.conversation.gap.is_none());
+    }
+    eprintln!("round: {} open pull requests", pulls.len());
+
+    // Backlog: the open issue count and each label's, from the forge's own counts.
+    let http = Http::new().unwrap();
+    let tok = std::fs::read_to_string(&token).unwrap().trim().to_owned();
+    let base = format!("{}/repos/{owner}/{repo}", api.trim_end_matches('/'));
+    let total = |url: String| {
+        let (http, tok) = (&http, &tok);
+        async move {
+            let reply = http
+                .get(&url, Accept::Json, Some(tok), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200, "{url}");
+            reply.total_count.unwrap().parse::<u64>().unwrap()
+        }
+    };
+    let now = chrono::Utc::now();
+    let reading = fleet.backlog(now).await.unwrap();
+    let b = &reading.backlog;
+    assert!(reading.missing.is_empty());
+    assert_eq!(
+        b.open.get(&repo).copied(),
+        Some(total(format!("{base}/issues?state=open&type=issues&limit=1")).await)
+    );
+    for ((_, label), n) in &b.labels {
+        let query: String = label
+            .bytes()
+            .map(|c| match c {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (c as char).to_string()
+                }
+                _ => format!("%{c:02X}"),
+            })
+            .collect();
+        assert_eq!(
+            *n,
+            total(format!(
+                "{base}/issues?state=open&type=issues&labels={query}&limit=1"
+            ))
+            .await,
+            "{label}"
+        );
+    }
+    let sample = &reading.samples[0];
+    assert_eq!(
+        (sample.repo.as_str(), sample.open),
+        (repo.as_str(), b.open[&repo])
+    );
+    eprintln!(
+        "backlog: {} open, {} labels, {} queued, opened {} closed {} today",
+        b.open[&repo],
+        b.labels.len(),
+        b.queue.len(),
+        sample.opened,
+        sample.closed
+    );
+
+    // Intake: a complete answer, every item changed since `from`, each once.
+    let from = now - chrono::Duration::days(2);
+    let items = fleet.changed_since(from).await.unwrap().items.unwrap();
+    let mut seen = BTreeSet::new();
+    for item in &items {
+        assert!(item.node.updated_at >= from, "#{}", item.node.number);
+        assert!(seen.insert(item.node.number), "#{}", item.node.number);
+        if matches!(item.kind, crate::intake::ItemKind::Pr) {
+            assert!(item.node.head_branch.is_some(), "#{}", item.node.number);
+        }
+    }
+    eprintln!("intake: {} items changed in two days", items.len());
+}

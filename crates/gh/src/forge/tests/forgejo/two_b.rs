@@ -798,7 +798,13 @@ async fn forgejo_changes_carry_pull_and_reopen_facts() {
             {"id": 72, "type": "reopen", "created_at": "2026-01-05T12:15:00Z"},
         ]),
     );
-    let t = timeline(t, "alpha", 4, json!([]));
+    // An item with no events: Forgejo gives its timeline as `null` with a count of zero.
+    let t = t.page(
+        "repos/org-alpha/alpha/issues/4/timeline?limit=50",
+        "null",
+        0,
+        None,
+    );
     let fx = fleet_of(t, &["alpha"], |_| {});
     let from = crate::table::parse_time(FROM).unwrap();
     let items = fx.fleet.changed_since(from).await.unwrap().items.unwrap();

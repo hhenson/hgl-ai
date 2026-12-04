@@ -582,6 +582,8 @@ impl ForgejoForge {
             }
             let page = match serde_json::from_str::<Value>(&reply.body) {
                 Ok(Value::Array(page)) => page,
+                // An empty list some endpoints (an issue's timeline) give as `null`.
+                Ok(Value::Null) if count == 0 => Vec::new(),
                 _ => return Err(resp(what, "page is not a JSON array")),
             };
             if page.is_empty() && items.len() < count {
