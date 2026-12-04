@@ -319,6 +319,11 @@ pub struct ReviewThread {
     pub id: String,
     pub resolved: bool,
     pub first_comment: Option<ReviewThreadComment>,
+    /// What this read covered, opaque: on Forgejo the newest comment read other than the
+    /// provider's own replies. A resolve takes it back
+    /// ([`ForgeWrite::resolve_review_thread_as_read`]) so it closes no comment read after it.
+    /// `None` where the forge keeps resolution itself.
+    pub seen: Option<String>,
 }
 
 /// The opening comment of a review thread.

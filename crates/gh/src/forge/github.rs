@@ -669,6 +669,7 @@ pub(crate) fn parse_review_threads_for(
                 id,
                 resolved,
                 first_comment,
+                seen: None,
             });
         }
     }

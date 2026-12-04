@@ -1,11 +1,14 @@
 //! The Forgejo provider's writes (FORGE-2, slice 3b) and FORGE-5's thread resolution.
 //!
-//! Forgejo's API makes no commit, tree or ref, and cannot run a check again: a merge into a
-//! branch, a gitlink commit and a rerun of a check run cannot be satisfied here. Everything
-//! else is one write, with the reads it needs to answer, the fence checked right before it.
+//! Forgejo's API makes no commit, tree or ref, and cannot run a check again. Through the API
+//! alone, `merge_into_branch`, `finish_branch_merge` and `publish_gitlink_commit` are not met
+//! yet: they return cannot satisfy until #919 meets them by Git. `rerun_check` of a check run
+//! stays unmet (FORGE-5, FORGE-9). Everything else is one write, with the reads it needs to
+//! answer, the fence checked right before it.
 //! Errors carry the status and a fixed description, never the reply body or the token.
 //!
-//! A review thread is named by its [`crate::forge::ReviewThread::id`] (its first comment's ID);
+//! A review thread is named by its [`crate::forge::ReviewThread::id`] (its starter comment's
+//! ID, stable across reads); what a read saw is [`crate::forge::ReviewThread::seen`];
 //! another pull request's thread is not found. Its resolution is the hub record of
 //! [`super::findings`], bound to the head asked for on both sides of the closure. A reply is
 //! claimed in that record by one owner, posted on the head asked for, and carries a marker
@@ -258,6 +261,102 @@ impl ForgejoForge<'_> {
         ))
     }
 
+    /// Resolve thread `thread` at `expected_head`, covering it as far as `seen` (the version
+    /// the caller read) when given: a thread that holds a later comment than `seen`, other
+    /// than the provider's own reply, is refused with nothing written.
+    async fn resolve_at(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        seen: Option<u64>,
+        fence: &Fence<'_>,
+    ) -> Result<ThreadResolution> {
+        input_head(expected_head)?;
+        let Some(store) = self.findings else {
+            return Err(Error::Unsupported("resolve_review_thread".into()));
+        };
+        let Some((c, _)) = self.conversation(repo, number, thread).await? else {
+            return Ok(ThreadResolution::NotFound);
+        };
+        let version = seen;
+        let key = self.thread_key(repo, number, c.id);
+        // The closure covers the conversation as the caller read it (`seen`), never a
+        // comment that came after: a question asked between the caller's read and this
+        // closure stays open. Without `seen`, the conversation as it is now.
+        let covers_up_to = |record: Option<&findings::FindingRecord>| {
+            let now = c.newest_other(&c.own_replies(record));
+            version.map_or(now, |v| v.min(now))
+        };
+        // A retry after the resolution was confirmed writes nothing, whatever the head is now.
+        if let Some((record, _)) = findings::read(store, &key).await?
+            && record.covers(covers_up_to(Some(&record)))
+        {
+            return Ok(ThreadResolution::AlreadyResolved);
+        }
+        // A read older than the thread: a question came after what the caller authorized.
+        if let Some(v) = version {
+            let record = findings::read(store, &key).await?.map(|(r, _)| r);
+            if c.newest_other(&c.own_replies(record.as_ref())) > v {
+                return Err(resp(
+                    "thread resolve",
+                    "the thread holds a comment after the version read: read it again; nothing written",
+                ));
+            }
+        }
+        let head = self.head_now(repo, number).await?;
+        if !head.eq_ignore_ascii_case(expected_head) {
+            return Ok(ThreadResolution::HeadMoved { head });
+        }
+        let (mut record, revision) = findings::ensure_open(store, &key).await?;
+        let target = covers_up_to(Some(&record));
+        if record.covers(target) {
+            return Ok(ThreadResolution::AlreadyResolved);
+        }
+        // Two steps: a closure written as `closing` reads open, and becomes `resolved` only
+        // once the head is read again after it. A stop or a failed read in between leaves the
+        // finding open; the next resolve writes its own.
+        let covered = record
+            .resolved
+            .as_ref()
+            .map_or(target, |r| r.covered.max(target));
+        record.closing = Some(Resolved {
+            head: expected_head.to_ascii_lowercase(),
+            covered,
+        });
+        fence.check("resolving the review thread").await?;
+        let head = self.head_now(repo, number).await?;
+        if !head.eq_ignore_ascii_case(expected_head) {
+            return Ok(ThreadResolution::HeadMoved { head });
+        }
+        let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
+            return match findings::read(store, &key).await? {
+                Some((r, _)) if r.covers(target) => Ok(ThreadResolution::AlreadyResolved),
+                _ => Err(resp(
+                    "thread resolve",
+                    "the record changed; not resolved, nothing written",
+                )),
+            };
+        };
+        let after = self.head_now(repo, number).await?;
+        if !after.eq_ignore_ascii_case(expected_head) {
+            // Not confirmed: the closure is dropped (and reads open even if this fails).
+            record.closing = None;
+            findings::replace(store, &key, &record, closing).await?;
+            return Ok(ThreadResolution::HeadMoved { head: after });
+        }
+        record.resolved = record.closing.take();
+        fence.check("confirming the thread's resolution").await?;
+        match findings::replace(store, &key, &record, closing).await? {
+            Some(_) => Ok(ThreadResolution::Resolved),
+            None => Err(resp(
+                "thread resolve",
+                "the record changed before the resolution was confirmed; the thread reads open",
+            )),
+        }
+    }
+
     /// Post `text` on the thread at `head`. No wait between the caller's last check and the
     /// request: the caller checks the fence, the claim and its age right before this.
     async fn post_reply(
@@ -289,22 +388,13 @@ impl ForgejoForge<'_> {
     }
 }
 
-/// A thread ID as Forgejo's provider gives it: the first comment's ID, and after `@` the
-/// version read. `None` for anything else.
+/// A thread ID as Forgejo's provider gives it: the starter comment's ID. `None` otherwise.
 fn thread_id(thread: &str) -> Option<(u64, Option<u64>)> {
-    let number = |s: &str| {
-        (!s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| s.parse::<u64>().ok())
-            .flatten()
-            .filter(|n| *n != 0)
-    };
-    match thread.split_once('@') {
-        None => Some((number(thread)?, None)),
-        Some((first, version)) => {
-            let (first, version) = (number(first)?, number(version)?);
-            (version >= first).then_some((first, Some(version)))
-        }
-    }
+    (!thread.is_empty() && thread.len() <= 20 && thread.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| thread.parse::<u64>().ok())
+        .flatten()
+        .filter(|n| *n != 0)
+        .map(|n| (n, None))
 }
 
 /// The comment in `c` after its first that carries `marker`.
@@ -528,77 +618,30 @@ impl ForgeWrite for ForgejoForge<'_> {
         thread: &str,
         fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
-        input_head(expected_head)?;
-        let Some(store) = self.findings else {
-            return Err(Error::Unsupported("resolve_review_thread".into()));
+        self.resolve_at(repo, number, expected_head, thread, None, fence)
+            .await
+    }
+
+    async fn resolve_review_thread_as_read(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        seen: Option<&str>,
+        fence: &Fence<'_>,
+    ) -> Result<ThreadResolution> {
+        let seen = match seen {
+            None => None,
+            Some(v) => Some(
+                v.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n != 0)
+                    .ok_or_else(|| invalid("not a version this provider read"))?,
+            ),
         };
-        let Some((c, version)) = self.conversation(repo, number, thread).await? else {
-            return Ok(ThreadResolution::NotFound);
-        };
-        let key = self.thread_key(repo, number, c.id);
-        // The closure covers the conversation as the caller read it (the version its ID
-        // names), never a comment that came after: a question asked between the caller's read
-        // and this closure stays open. Without a version, the conversation as it is now.
-        let covers_up_to = |record: Option<&findings::FindingRecord>| {
-            let now = c.newest_other(&c.own_replies(record));
-            version.map_or(now, |v| v.min(now))
-        };
-        // A retry after the resolution was confirmed writes nothing, whatever the head is now.
-        if let Some((record, _)) = findings::read(store, &key).await?
-            && record.covers(covers_up_to(Some(&record)))
-        {
-            return Ok(ThreadResolution::AlreadyResolved);
-        }
-        let head = self.head_now(repo, number).await?;
-        if !head.eq_ignore_ascii_case(expected_head) {
-            return Ok(ThreadResolution::HeadMoved { head });
-        }
-        let (mut record, revision) = findings::ensure_open(store, &key).await?;
-        let target = covers_up_to(Some(&record));
-        if record.covers(target) {
-            return Ok(ThreadResolution::AlreadyResolved);
-        }
-        // Two steps: a closure written as `closing` reads open, and becomes `resolved` only
-        // once the head is read again after it. A stop or a failed read in between leaves the
-        // finding open; the next resolve writes its own.
-        let covered = record
-            .resolved
-            .as_ref()
-            .map_or(target, |r| r.covered.max(target));
-        record.closing = Some(Resolved {
-            head: expected_head.to_ascii_lowercase(),
-            covered,
-        });
-        fence.check("resolving the review thread").await?;
-        let head = self.head_now(repo, number).await?;
-        if !head.eq_ignore_ascii_case(expected_head) {
-            return Ok(ThreadResolution::HeadMoved { head });
-        }
-        let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
-            return match findings::read(store, &key).await? {
-                Some((r, _)) if r.covers(target) => Ok(ThreadResolution::AlreadyResolved),
-                _ => Err(resp(
-                    "thread resolve",
-                    "the record changed; not resolved, nothing written",
-                )),
-            };
-        };
-        let after = self.head_now(repo, number).await?;
-        if !after.eq_ignore_ascii_case(expected_head) {
-            // Not confirmed: the closure is dropped (and reads open even if this fails).
-            record.closing = None;
-            findings::replace(store, &key, &record, closing).await?;
-            return Ok(ThreadResolution::HeadMoved { head: after });
-        }
-        record.resolved = record.closing.take();
-        fence.check("confirming the thread's resolution").await?;
-        match findings::replace(store, &key, &record, closing).await? {
-            Some(_) => Ok(ThreadResolution::Resolved),
-            None => Err(resp(
-                "thread resolve",
-                "the record changed before the resolution was confirmed; the thread reads open",
-            )),
-        }
+        self.resolve_at(repo, number, expected_head, thread, seen, fence)
+            .await
     }
 
     async fn reply_to_review_thread(
