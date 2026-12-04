@@ -551,6 +551,8 @@ class Forge:
 
 def parse_instant(text):
     """An ISO 8601 instant with a zone (`Z` or an offset), as an aware datetime; ValueError else."""
+    if not isinstance(text, str):
+        raise ValueError(f"{type(text).__name__} is not a time string")
     t = text.strip()
     if t[-1:] in ("Z", "z"):
         t = t[:-1] + "+00:00"
@@ -564,10 +566,20 @@ def comment_number(comment):
     """The issue or pull request a forge comment is on. The forge fills `issue_url` for a comment on
     an issue and `pull_request_url` for one on a pull request, and leaves the other empty."""
     url = comment.get("issue_url") or comment.get("pull_request_url") or ""
+    if not isinstance(url, str):
+        raise ValueError(f"a forge comment (id {comment.get('id')}) has a {type(url).__name__} for its url")
     tail = url.rstrip("/").rsplit("/", 1)[-1]
     if not tail.isdigit():
         raise ValueError(f"a forge comment (id {comment.get('id')}) names neither an issue nor a pull request")
     return int(tail)
+
+
+def forge_record(item, what):
+    """A record the forge returned, which must be a mapping: anything else is the forge's answer
+    being unusable, to be reported as such and not left to fail on the first lookup."""
+    if not isinstance(item, dict):
+        raise ValueError(f"the forge returned a {type(item).__name__} where a {what} was expected")
+    return item
 
 
 def compare_forge(forge, numbers, comments, reviews, with_reviews, problems, before=None):
@@ -581,14 +593,18 @@ def compare_forge(forge, numbers, comments, reviews, with_reviews, problems, bef
             return True
         try:
             return parse_instant(stamp) <= before
-        except (TypeError, ValueError):
-            raise ValueError(f"a forge record has no readable time ({stamp!r}); cannot apply the cutoff")
+        except ValueError:
+            shown = repr(stamp)
+            raise ValueError(f"a forge record has no readable time ({shown[:40]}); cannot apply the cutoff")
 
     live = {}
     after = {"numbers": 0, "comments": 0, "reviews": 0}
     for kind, typ in (("issue", "issues"), ("pull request", "pulls")):
         for it in forge.pages("/issues", state="all", type=typ):
-            n = it["number"]
+            it = forge_record(it, "issue or pull request")
+            n = it.get("number")
+            if not isinstance(n, int) or isinstance(n, bool):
+                raise ValueError("the forge returned an issue or pull request without an integer number")
             live[n] = (kind, early(it.get("created_at")))
     for n in sorted(set(numbers) - set(live)):
         problems.append(f"forge: number {n} of the dump is missing")
@@ -604,6 +620,7 @@ def compare_forge(forge, numbers, comments, reviews, with_reviews, problems, bef
             problems.append(f"forge: number {n} is in the dump but the forge dates it after the cutoff")
     per = {}
     for c in forge.pages("/issues/comments"):
+        c = forge_record(c, "comment")
         if early(c.get("created_at")):
             n = comment_number(c)
             per[n] = per.get(n, 0) + 1
@@ -616,6 +633,7 @@ def compare_forge(forge, numbers, comments, reviews, with_reviews, problems, bef
         for n in sorted(k for k, v in numbers.items() if v == "pull request"):
             got = 0
             for r in forge.pages(f"/pulls/{n}/reviews"):
+                r = forge_record(r, "review")
                 if before is None or (r.get("submitted_at") and early(r["submitted_at"])):
                     got += 1
                 elif r.get("submitted_at"):
@@ -691,7 +709,7 @@ def main(argv):
                 token = f.read().strip()
             counts.update(compare_forge(Forge(a.forge, a.repo, token), numbers, comments,
                                         reviews, a.reviews, problems, before))
-    except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError) as e:
+    except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
         print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}))
         return 2
     # Orphans are reported as a problem unless the expected file counts them: the slice-0

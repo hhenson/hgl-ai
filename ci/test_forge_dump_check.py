@@ -403,6 +403,115 @@ class Cutoff(unittest.TestCase):
                 self.assertEqual(code, 2, argv)
                 self.assertIn(why, out["error"])
 
+class RawForge:
+    """A forge that returns the given records exactly as written, malformed ones included."""
+
+    def __init__(self, issues=None, comments=None, reviews=None):
+        self.issues, self.comments, self.reviews = issues, comments or [], reviews or {}
+
+    def pages(self, path, **query):
+        if path == "/issues":
+            if query["type"] == "issues":
+                return iter(self.issues if self.issues is not None else
+                            [{"number": n, "created_at": EARLY} for n in (1, 2, 5)])
+            return iter([{"number": 3, "created_at": EARLY}])
+        if path == "/issues/comments":
+            return iter(self.comments)
+        if path.startswith("/pulls/"):
+            return iter(self.reviews.get(int(path.split("/")[2]), []))
+        return iter([])
+
+
+GOOD_COMMENTS = [{"id": 1, "issue_url": "http://forge.invalid/api/v1/repos/o/r/issues/1", "created_at": EARLY},
+                 {"id": 2, "issue_url": "http://forge.invalid/api/v1/repos/o/r/issues/1", "created_at": CUT}]
+GOOD_REVIEWS = {3: [{"submitted_at": EARLY}, {"submitted_at": CUT}]}
+
+
+class MalformedForgeAnswers(unittest.TestCase):
+    """Whatever the forge returns that cannot be read is the documented JSON error and exit 2, never a
+    traceback, and no part of it is counted one way or the other."""
+
+    def through_main(self, forge, *extra):
+        with dump(GOOD) as d:
+            token = os.path.join(d, "token")
+            with open(token, "w") as f:
+                f.write("t\n")
+            real = check.Forge
+            check.Forge = lambda url, repo, tok: forge
+            try:
+                return run([d, "--forge", "http://forge.invalid", "--repo", "o/r", "--token-file", token,
+                            "--before", CUT, *extra])
+            finally:
+                check.Forge = real
+
+    def test_the_control_forge_is_clean(self):
+        code, out = self.through_main(RawForge(comments=GOOD_COMMENTS, reviews=GOOD_REVIEWS), "--reviews")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+
+    def test_a_missing_null_or_non_string_creation_time_is_a_json_error(self):
+        for label, bad in (("missing", {"number": 1}), ("null", {"number": 1, "created_at": None}),
+                           ("number", {"number": 1, "created_at": 5}), ("empty", {"number": 1, "created_at": ""}),
+                           ("list", {"number": 1, "created_at": ["x"]}), ("text", {"number": 1, "created_at": "soon"})):
+            code, out = self.through_main(RawForge(issues=[bad, {"number": 2, "created_at": EARLY}],
+                                                   comments=GOOD_COMMENTS))
+            self.assertEqual(code, 2, label)
+            self.assertFalse(out["ok"], label)
+            self.assertIn("no readable time", out["error"], label)
+
+    def test_a_malformed_comment_is_a_json_error(self):
+        for label, bad, why in (("no time", {"id": 9, "issue_url": GOOD_COMMENTS[0]["issue_url"]}, "no readable time"),
+                                ("null time", {"id": 9, "issue_url": GOOD_COMMENTS[0]["issue_url"], "created_at": None},
+                                 "no readable time"),
+                                ("no url", {"id": 9, "created_at": EARLY}, "names neither an issue nor a pull request"),
+                                ("url not a string", {"id": 9, "issue_url": 7, "created_at": EARLY}, "for its url"),
+                                ("not a record", "oops", "where a comment was expected"),
+                                ("null record", None, "where a comment was expected")):
+            code, out = self.through_main(RawForge(comments=GOOD_COMMENTS + [bad]))
+            self.assertEqual(code, 2, label)
+            self.assertIn(why, out["error"], label)
+
+    def test_a_malformed_review_time_is_a_json_error_but_a_pending_review_is_not_one(self):
+        pending = {"submitted_at": None}
+        code, out = self.through_main(RawForge(comments=GOOD_COMMENTS, reviews={3: GOOD_REVIEWS[3] + [pending, {}]}),
+                                      "--reviews")
+        self.assertEqual((code, out["ok"]), (0, True), out)  # not yet submitted: neither counted nor after the cutoff
+        self.assertEqual(out["counts"]["after_the_cutoff"]["reviews"], 0)
+        for label, bad in (("number", {"submitted_at": 5}), ("text", {"submitted_at": "soon"}),
+                           ("not a record", 7)):
+            code, out = self.through_main(RawForge(comments=GOOD_COMMENTS, reviews={3: GOOD_REVIEWS[3] + [bad]}),
+                                          "--reviews")
+            self.assertEqual(code, 2, label)
+            self.assertFalse(out["ok"], label)
+
+    def test_a_malformed_issue_record_or_number_is_a_json_error(self):
+        for label, bad, why in (("no number", {"created_at": EARLY}, "without an integer number"),
+                                ("text number", {"number": "1", "created_at": EARLY}, "without an integer number"),
+                                ("bool number", {"number": True, "created_at": EARLY}, "without an integer number"),
+                                ("not a record", [1], "where a issue or pull request was expected")):
+            code, out = self.through_main(RawForge(issues=[bad], comments=GOOD_COMMENTS))
+            self.assertEqual(code, 2, label)
+            self.assertIn(why, out["error"], label)
+
+    def test_without_the_cutoff_a_time_is_not_read_and_a_bad_one_is_no_error(self):
+        with dump(GOOD) as d:
+            dnum, dcom, _, drev, _ = check.read_dump(d, [])
+        forge = RawForge(issues=[{"number": 1, "created_at": None}, {"number": 2}, {"number": 5, "created_at": 5}],
+                         comments=[{"id": 1, "issue_url": GOOD_COMMENTS[0]["issue_url"]},
+                                   {"id": 2, "issue_url": GOOD_COMMENTS[0]["issue_url"], "created_at": None}])
+        problems = []
+        check.compare_forge(forge, dnum, dcom, drev, False, problems, None)
+        self.assertEqual(problems, [])
+
+    def test_a_forge_that_is_not_json_or_does_not_answer_is_an_error_too(self):
+        class Broken:
+            def pages(self, path, **query):
+                raise OSError("connection refused")
+
+        code, out = self.through_main(Broken())
+        self.assertEqual(code, 2)
+        self.assertIn("connection refused", out["error"])
+
+
 class DumpRoot(unittest.TestCase):
     def test_a_directory_that_is_not_a_dump_is_not_ok(self):
         with tempfile.TemporaryDirectory() as d:
