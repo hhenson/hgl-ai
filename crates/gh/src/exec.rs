@@ -17,6 +17,28 @@ mod controller_merge;
 pub(crate) use controller_merge::submit_under as submit_landing_under;
 pub use controller_merge::{LandingWrite, MergeRequest};
 
+/// A conditional update of one branch of a repository's remote ([`Gh::update_branch_if`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BranchUpdate<'a> {
+    pub url: &'a str,
+    pub branch: &'a str,
+    /// The commit the branch becomes; `None` removes the branch.
+    pub commit: Option<&'a str>,
+    /// The commit the branch must still hold for the update to be made.
+    pub expected: &'a str,
+    pub token: Option<&'a str>,
+}
+
+/// What a conditional branch update did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchUpdated {
+    /// This call changed the branch.
+    Done,
+    /// The branch already held the commit asked for (another writer made the same update, or
+    /// an earlier attempt did): nothing was done by this call.
+    AlreadyThere,
+}
+
 /// What one `gh` run returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
@@ -37,6 +59,25 @@ pub trait Gh: Sync {
         _guard: crate::guard::Guard<'_>,
     ) -> impl Future<Output = Result<()>> + Send {
         async { Err(crate::invalid("this runner cannot publish release tags")) }
+    }
+
+    /// Move `update.branch` of the repository at `update.url` from `update.expected` to
+    /// `update.commit` (or remove it) only if it still holds `expected`: the Git protocol's own
+    /// old-value check, made by the server, so a push between the caller's read and this
+    /// update cannot be overwritten. Every guard is checked again after the commit was
+    /// fetched and right before the push. `Err` when the branch was not changed (it holds
+    /// something else, or the push failed); [`BranchUpdated::AlreadyThere`] when it already
+    /// held the commit, so nothing was done by this call.
+    fn update_branch_if(
+        &self,
+        _update: &BranchUpdate<'_>,
+        _guards: &[crate::guard::Guard<'_>],
+    ) -> impl Future<Output = Result<BranchUpdated>> + Send {
+        async {
+            Err(crate::invalid(
+                "this runner cannot update a branch conditionally",
+            ))
+        }
     }
 
     fn git_read_token(&self) -> Option<&str> {
@@ -465,6 +506,18 @@ impl Gh for GhCli {
         guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
         crate::bump::push_owner_tag(self, resolved, tag, commit, main, guard).await
+    }
+
+    async fn update_branch_if(
+        &self,
+        update: &BranchUpdate<'_>,
+        guards: &[crate::guard::Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        let token = update
+            .token
+            .or(self.token.as_deref())
+            .ok_or_else(|| crate::invalid("a branch update requires a fixed credential"))?;
+        crate::bump::update_branch_if(update, token, guards).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -1663,7 +1716,7 @@ pub(crate) async fn graphql_pages<G: Gh>(
     .await
 }
 
-async fn graphql_pages_at<G: Gh>(
+pub(crate) async fn graphql_pages_at<G: Gh>(
     gh: &G,
     endpoint: &GraphqlEndpoint,
     query: &str,
@@ -1700,7 +1753,7 @@ async fn graphql_pages_at<G: Gh>(
             && let Some(floor) = reserve
             && let Some(page) = pages.last()
         {
-            crate::table::parse_rate(&page["data"])?.before_next_page(floor)?;
+            crate::forge::github::round::parse_rate(&page["data"])?.before_next_page(floor)?;
         }
         all.extend(pages);
         // A next page that cannot be asked for (no cursor, or one already asked) leaves the
@@ -1859,6 +1912,8 @@ pub(crate) mod fake {
         pub inputs: Mutex<Vec<(String, String)>>,
         /// (joined arguments, role token override) recorded for each run.
         pub tokens: Mutex<Vec<(String, Option<String>)>>,
+        /// The remote (URL) of each conditional branch update, in order.
+        pub remotes: Mutex<Vec<String>>,
     }
 
     impl FakeGh {
@@ -1933,6 +1988,18 @@ pub(crate) mod fake {
         pub fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+        /// The `body` field of the JSON each run sent on standard input, for runs whose
+        /// arguments contain `fragment` (a comment posted through the forge port).
+        pub fn sent_bodies(&self, fragment: &str) -> Vec<String> {
+            self.inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(args, _)| args.contains(fragment))
+                .filter_map(|(_, input)| serde_json::from_str::<serde_json::Value>(input).ok())
+                .filter_map(|v| v["body"].as_str().map(str::to_owned))
+                .collect()
+        }
         pub fn recorded_tokens(&self) -> Vec<(String, Option<String>)> {
             self.tokens.lock().unwrap().clone()
         }
@@ -1940,6 +2007,47 @@ pub(crate) mod fake {
 
     impl Gh for FakeGh {
         scripted_landing!();
+        /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` (or `git-delete-if BRANCH
+        /// EXPECTED`) is answered by the rules, after the guards; an answer that says
+        /// "up-to-date" is [`BranchUpdated::AlreadyThere`] and a refusal is an error, as the
+        /// real push's would be.
+        async fn update_branch_if(
+            &self,
+            update: &BranchUpdate<'_>,
+            guards: &[crate::guard::Guard<'_>],
+        ) -> Result<BranchUpdated> {
+            let args = match update.commit {
+                Some(commit) => vec![
+                    "git-push-if".to_string(),
+                    update.branch.to_string(),
+                    commit.to_string(),
+                    update.expected.to_string(),
+                ],
+                None => vec![
+                    "git-delete-if".to_string(),
+                    update.branch.to_string(),
+                    update.expected.to_string(),
+                ],
+            };
+            let shown = args.join(" ");
+            for guard in guards {
+                guard.check(&shown).await?;
+            }
+            self.remotes.lock().unwrap().push(update.url.to_owned());
+            let out = self.exec_with_token(args, None, update.token).await?;
+            if !out.ok {
+                return Err(Error::Command {
+                    args: shown,
+                    msg: out.stderr,
+                });
+            }
+            Ok(if out.stdout.contains("up-to-date") {
+                BranchUpdated::AlreadyThere
+            } else {
+                BranchUpdated::Done
+            })
+        }
+
         fn git_write_token(&self) -> Result<Option<&str>> {
             Ok(None)
         }

@@ -1041,6 +1041,15 @@ impl MemoryReleaseStore {
             .insert(lease_key(repo), (new_holder.to_string(), token));
     }
 
+    /// Test helper: the current holder's lease expires with no guard to release it (a
+    /// successor that stopped), so the next caller can acquire it.
+    pub fn expire_lease(&self, repo: &str) {
+        self.leases
+            .lock()
+            .expect("lock poisoned")
+            .remove(&lease_key(repo));
+    }
+
     /// Take over an in-memory lease using the same fence-before-transfer order as
     /// `BusReleaseStore::take_over_release_lease` (fencing `fork_ep` BEFORE mutating `leases`).
     pub async fn take_over_release_lease(

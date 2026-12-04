@@ -1941,6 +1941,49 @@ impl Forge for ForgejoForge {
     async fn poll_merge(&self, _repo: &str, _number: u64, _request_id: &str) -> Result<MergePoll> {
         Err(Error::Unsupported("poll_merge".into()))
     }
+
+    // Slice 2b's entries (#830) are #832's second pull request: until it lands each is
+    // `cannot satisfy`, before any request.
+    async fn open_pull_evidence(&self, _repo: &str) -> Result<Vec<super::OpenPullEvidence>> {
+        Err(Error::Unsupported("open_pull_evidence".into()))
+    }
+
+    async fn head_commit(&self, _repo: &str, _sha: &str) -> Result<Option<super::HeadCommit>> {
+        Err(Error::Unsupported("head_commit".into()))
+    }
+
+    async fn issue(&self, _repo: &str, _number: u64) -> Result<Option<super::IssueSummary>> {
+        Err(Error::Unsupported("issue".into()))
+    }
+
+    async fn branch_pulls(
+        &self,
+        _repo: &str,
+        _branch: &str,
+        _which: super::BranchPulls,
+    ) -> Result<Vec<super::BranchPull>> {
+        Err(Error::Unsupported("branch_pulls".into()))
+    }
+
+    async fn open_pulls(&self, _repo: &str) -> Result<Vec<super::OpenPull>> {
+        Err(Error::Unsupported("open_pulls".into()))
+    }
+
+    async fn comment_records(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Vec<super::CommentRecord>> {
+        Err(Error::Unsupported("comment_records".into()))
+    }
+
+    async fn pull_identity(&self, _repo: &str, _number: u64) -> Result<super::PullIdentity> {
+        Err(Error::Unsupported("pull_identity".into()))
+    }
+
+    async fn account(&self) -> Result<String> {
+        Err(Error::Unsupported("account".into()))
+    }
 }
 
 #[cfg(test)]

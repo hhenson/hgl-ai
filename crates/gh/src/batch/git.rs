@@ -195,6 +195,33 @@ impl Git {
         }
     }
 
+    /// Refuse when Git would send a push to `url` somewhere else: `url.*.insteadOf` and
+    /// `pushInsteadOf` rewrites (a fleet host maps GitHub URLs to its forge) change the
+    /// repository and the principal that receive the write, so the destination the batch
+    /// verified must be the one Git uses, under the same configuration as the push.
+    pub async fn check_push_destination(&self, url: &str) -> Result<()> {
+        self.check_push_destination_in(url, &[]).await
+    }
+
+    async fn check_push_destination_in(&self, url: &str, env: &[(String, String)]) -> Result<()> {
+        // The disposable repository records the destination as a remote; Git resolves it
+        // with the very command setup the push uses (`history::push_destination`), so global,
+        // system and environment rewrites apply to both alike.
+        const PROBE: &str = "hgl-ai-batch-destination";
+        let _ = run(self.0.path(), &["remote", "remove", PROBE], None).await?;
+        let added = run(self.0.path(), &["remote", "add", PROBE, url], None).await?;
+        if !added.status.success() {
+            return Err(invalid("could not record the batch destination"));
+        }
+        let resolved = crate::train::history::push_destination(self.0.path(), PROBE, env).await?;
+        if resolved != url {
+            return Err(invalid(
+                "Git would push the batch to another destination than the one verified; publication refused",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn push(
         &self,
         url: &str,
@@ -203,6 +230,7 @@ impl Git {
         tip: &str,
         token: Option<&str>,
     ) -> Result<()> {
+        self.check_push_destination(url).await?;
         crate::train::history::push_with_lease(self.0.path(), url, branch, before, tip, token).await
     }
 }
@@ -216,4 +244,99 @@ fn sha(bytes: &[u8]) -> Result<String> {
     let sha = text.trim_end();
     hgl_ai_proto::check_head(sha).map_err(|_| invalid("expected one Git object ID"))?;
     Ok(sha.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg(format!("--git-dir={}", dir.display()))
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn bare() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "--template="])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        dir
+    }
+
+    /// Global Git configuration with `lines`, as the batch's environment would carry it.
+    fn global(dir: &std::path::Path, lines: &str) -> Vec<(String, String)> {
+        let file = dir.join("global.gitconfig");
+        std::fs::write(&file, lines).unwrap();
+        vec![
+            ("GIT_CONFIG_GLOBAL".into(), file.display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+    }
+
+    /// r6 6183 (5984 item 2): a rewrite in the *global* configuration, as on a fleet host,
+    /// is seen by the destination check exactly as by the push. The push does land at the
+    /// rewritten destination, and the check refuses that destination before any write.
+    #[tokio::test]
+    async fn a_global_rewrite_is_refused_where_the_push_would_follow_it() {
+        let url = "https://github.com/owner/demo.git";
+        let scratch = tempfile::tempdir().unwrap();
+        let elsewhere = bare();
+        let batch = Git(bare());
+
+        let plain = global(scratch.path(), "");
+        batch.check_push_destination_in(url, &plain).await.unwrap();
+
+        let rewrite = format!(
+            "[url \"{}\"]\n\tpushInsteadOf = https://github.com/owner/demo.git\n",
+            elsewhere.path().display()
+        );
+        for (key, env) in [
+            ("pushInsteadOf", global(scratch.path(), &rewrite)),
+            (
+                "insteadOf",
+                global(
+                    scratch.path(),
+                    &rewrite.replace("pushInsteadOf", "insteadOf"),
+                ),
+            ),
+        ] {
+            assert!(
+                batch.check_push_destination_in(url, &env).await.is_err(),
+                "{key}"
+            );
+        }
+
+        // The same configuration sends a real push elsewhere: the check and the push agree.
+        let tree = git(batch.0.path(), &["mktree"]);
+        let commit = git(batch.0.path(), &["commit-tree", &tree, "-m", "c"]);
+        let env = global(scratch.path(), &rewrite);
+        crate::train::history::push_with_lease_in(
+            batch.0.path(),
+            url,
+            "probe",
+            "",
+            &commit,
+            None,
+            &env,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git(elsewhere.path(), &["rev-parse", "refs/heads/probe"]),
+            commit
+        );
+    }
 }

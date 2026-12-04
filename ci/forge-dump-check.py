@@ -19,13 +19,22 @@ of the subset the Go encoder writes, since PyYAML is not a given on a builder); 
 forge is read only (GET), with a token read from a file and never printed.
 
     python3 -I ci/forge-dump-check.py DUMP [--expect FILE.json]
-        [--forge URL --repo OWNER/NAME --token-file FILE [--reviews]]
+        [--forge URL --repo OWNER/NAME --token-file FILE [--reviews] [--before TIME]]
+
+The forge comparison counts, without --before, everything the forge holds. A forge keeps being used
+after a snapshot, so --before TIME (an ISO 8601 instant with Z or an offset, the snapshot's time)
+compares only the records made at or before it, inclusive: issues, pull requests and comments by
+their creation time, reviews by their submission time. What came later is counted apart under
+`after_the_cutoff` and is no problem; a record before the cutoff that differs from the dump still is,
+and so is a record of the dump that the forge dates after the cutoff. Comments on pull requests are
+read from `pull_request_url` where the forge leaves `issue_url` empty.
 
 The expected file holds any of: issues, pull_requests, comments, reviews,
 review_comments, orphan_comments, max_number, missing_numbers (each an integer).
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -540,31 +549,107 @@ class Forge:
             page += 1
 
 
-def compare_forge(forge, numbers, comments, reviews, with_reviews, problems):
+def parse_instant(text):
+    """An ISO 8601 instant with a zone (`Z` or an offset), as an aware datetime; ValueError else."""
+    if not isinstance(text, str):
+        raise ValueError(f"{type(text).__name__} is not a time string")
+    t = text.strip()
+    if t[-1:] in ("Z", "z"):
+        t = t[:-1] + "+00:00"
+    when = datetime.datetime.fromisoformat(t)
+    if when.tzinfo is None:
+        raise ValueError(f"{text!r} has no zone (write Z or an offset such as +00:00)")
+    return when
+
+
+def comment_number(comment):
+    """The issue or pull request a forge comment is on. The forge fills `issue_url` for a comment on
+    an issue and `pull_request_url` for one on a pull request, and leaves the other empty."""
+    url = comment.get("issue_url") or comment.get("pull_request_url") or ""
+    if not isinstance(url, str):
+        raise ValueError(f"a forge comment (id {comment.get('id')}) has a {type(url).__name__} for its url")
+    tail = url.rstrip("/").rsplit("/", 1)[-1]
+    if not tail.isdigit():
+        raise ValueError(f"a forge comment (id {comment.get('id')}) names neither an issue nor a pull request")
+    return int(tail)
+
+
+def forge_record(item, what):
+    """A record the forge returned, which must be a mapping: anything else is the forge's answer
+    being unusable, to be reported as such and not left to fail on the first lookup."""
+    if not isinstance(item, dict):
+        raise ValueError(f"the forge returned a {type(item).__name__} where a {what} was expected")
+    return item
+
+
+def compare_forge(forge, numbers, comments, reviews, with_reviews, problems, before=None):
+    """The live forge against the dump. With `before` (an aware datetime), only forge records made at
+    or before that instant, inclusive, are compared: issues and pull requests and comments by
+    `created_at`, reviews by `submitted_at`. What came after is counted apart and reported, never as a
+    discrepancy, and a record of the dump that the forge dates after the cutoff is a discrepancy."""
+
+    def early(stamp):
+        if before is None:
+            return True
+        try:
+            return parse_instant(stamp) <= before
+        except ValueError:
+            shown = repr(stamp)
+            raise ValueError(f"a forge record has no readable time ({shown[:40]}); cannot apply the cutoff")
+
     live = {}
+    after = {"numbers": 0, "comments": 0, "reviews": 0}
     for kind, typ in (("issue", "issues"), ("pull request", "pulls")):
         for it in forge.pages("/issues", state="all", type=typ):
-            live[it["number"]] = kind
+            it = forge_record(it, "issue or pull request")
+            n = it.get("number")
+            if not isinstance(n, int) or isinstance(n, bool):
+                raise ValueError("the forge returned an issue or pull request without an integer number")
+            live[n] = (kind, early(it.get("created_at")))
     for n in sorted(set(numbers) - set(live)):
         problems.append(f"forge: number {n} of the dump is missing")
-    for n in sorted(set(live) - set(numbers)):
-        problems.append(f"forge: number {n} is not in the dump")
+    for n in sorted(n for n in set(live) - set(numbers)):
+        if live[n][1]:
+            problems.append(f"forge: number {n} is not in the dump")
+        else:
+            after["numbers"] += 1
     for n in sorted(set(numbers) & set(live)):
-        if numbers[n] != live[n]:
-            problems.append(f"forge: number {n} is a {live[n]}, the dump has a {numbers[n]}")
+        if numbers[n] != live[n][0]:
+            problems.append(f"forge: number {n} is a {live[n][0]}, the dump has a {numbers[n]}")
+        if not live[n][1]:
+            problems.append(f"forge: number {n} is in the dump but the forge dates it after the cutoff")
     per = {}
     for c in forge.pages("/issues/comments"):
-        n = int(c["issue_url"].rstrip("/").rsplit("/", 1)[1])
-        per[n] = per.get(n, 0) + 1
+        c = forge_record(c, "comment")
+        if early(c.get("created_at")):
+            n = comment_number(c)
+            per[n] = per.get(n, 0) + 1
+        else:
+            after["comments"] += 1
     for n in sorted(set(per) | set(comments)):
         if per.get(n, 0) != comments.get(n, 0):
             problems.append(f"forge: #{n} has {per.get(n, 0)} comments, the dump {comments.get(n, 0)}")
     if with_reviews:
         for n in sorted(k for k, v in numbers.items() if v == "pull request"):
-            got = sum(1 for _ in forge.pages(f"/pulls/{n}/reviews"))
+            got = 0
+            for r in forge.pages(f"/pulls/{n}/reviews"):
+                r = forge_record(r, "review")
+                stamp = r.get("submitted_at")
+                if before is None:
+                    got += 1
+                elif stamp is None:
+                    continue  # not submitted yet (absent or null): neither counted nor after the cutoff
+                elif early(stamp):  # any other value is read, so an empty, zero or false one is an error
+                    got += 1
+                else:
+                    after["reviews"] += 1
             if got != reviews.get(n, 0):
                 problems.append(f"forge: #{n} has {got} reviews, the dump {reviews.get(n, 0)}")
-    return {"forge_numbers": len(live), "forge_comments": sum(per.values())}
+    out = {"forge_numbers": len(live), "forge_comments": sum(per.values())}
+    if before is not None:
+        out["before"] = before.isoformat()
+        out["after_the_cutoff"] = after
+    return out
 
 
 def main(argv):
@@ -575,6 +660,10 @@ def main(argv):
     ap.add_argument("--repo")
     ap.add_argument("--token-file")
     ap.add_argument("--reviews", action="store_true")
+    ap.add_argument("--before", metavar="TIME",
+                    help="with --forge: compare only forge records made at or before this ISO 8601 instant "
+                         "(inclusive, with Z or an offset, e.g. the snapshot's time); later activity is "
+                         "counted apart, not reported as a problem")
     ap.add_argument("--per-file", action="store_true",
                     help="print [reviews, inline comments] of each reviews/ file and stop")
     ap.add_argument("--lines", metavar="FILE",
@@ -613,14 +702,19 @@ def main(argv):
                     problems.append(f"{k}: the dump has {counts[k]}, expected {v}")
         if orphans:
             problems.append(f"orphan comment files (no such number in the dump): {sorted(orphans)}")
+        before = None
+        if a.before:
+            if not a.forge:
+                raise ValueError("--before applies to the comparison with the forge: it needs --forge")
+            before = parse_instant(a.before)
         if a.forge:
             if not (a.repo and a.token_file):
                 raise ValueError("--forge needs --repo and --token-file")
             with open(a.token_file) as f:
                 token = f.read().strip()
             counts.update(compare_forge(Forge(a.forge, a.repo, token), numbers, comments,
-                                        reviews, a.reviews, problems))
-    except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError) as e:
+                                        reviews, a.reviews, problems, before))
+    except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError, KeyError, TypeError, AttributeError) as e:
         print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}))
         return 2
     # Orphans are reported as a problem unless the expected file counts them: the slice-0

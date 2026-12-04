@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use hgl_ai_config::WorkLabel;
 use serde::Serialize;
 
+use crate::forge::{self, ForgeWrite};
 use crate::{Result, Settings, exec, invalid};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -21,17 +22,13 @@ pub async fn migrate(
     if !settings.repos.iter().any(|configured| configured == repo) {
         return Err(invalid("expected a configured repository"));
     }
-    let path = format!("repos/{}/labels", settings.full(repo));
-    let existing = exec::get_list(gh, &format!("{path}?per_page=100"))
+    let forge = forge::for_repo(gh, settings, repo)?;
+    let existing = forge
+        .repo_label_names(repo)
         .await?
-        .into_iter()
-        .map(|label| {
-            label["name"]
-                .as_str()
-                .map(str::to_ascii_lowercase)
-                .ok_or_else(|| invalid("invalid GitHub label response"))
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
     let labels = settings.work_labels(repo);
     let mut plan = Vec::new();
     for kind in WorkLabel::ALL {
@@ -51,13 +48,7 @@ pub async fn migrate(
     }
     if apply {
         for rename in &plan {
-            exec::write(
-                gh,
-                "PATCH",
-                &format!("{path}/{}", rename.from),
-                &[("new_name", &rename.to)],
-            )
-            .await?;
+            forge.rename_label(repo, rename.from, &rename.to).await?;
         }
     }
     Ok(plan)

@@ -143,6 +143,20 @@
             }
           }
         ]
+      },
+      "priority": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
+      },
+      "claimable": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
       }
     },
     "opened0": {
@@ -258,6 +272,20 @@
             }
           }
         ]
+      },
+      "priority": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
+      },
+      "claimable": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
       }
     },
     "opened1": {
@@ -327,6 +355,20 @@
             }
           }
         ]
+      },
+      "priority": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
+      },
+      "claimable": {
+        "pageInfo": {
+          "hasNextPage": false,
+          "endCursor": null
+        },
+        "nodes": []
       }
     },
     "opened2": {
