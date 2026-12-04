@@ -182,12 +182,31 @@ pub(super) enum DiffAttr {
     Unknown,
 }
 
+/// An attribute assignment that bears on `diff`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Token {
+    /// `diff` (Text), `-diff` (Binary), `!diff` (Unspecified, but set), `diff=driver`
+    /// (Unknown).
+    Diff(DiffAttr),
+    /// The built-in `binary` macro: `true` only when set (`binary`), which is when Git
+    /// expands it to `-diff`; any other value sets `binary` without expanding.
+    Binary(bool),
+}
+
 enum Line {
-    /// A pattern and the value it gives the `diff` attribute.
-    Rule(String, DiffAttr),
+    /// A pattern and its assignments that bear on `diff`, in line order.
+    Rule(String, Vec<Token>),
     /// A line whose effect on `diff` cannot be reproduced.
     Unknown,
 }
+
+/// Git's separators in an attributes line (attr.c `blank`): nothing else, so a
+/// non-breaking space or a vertical tab is part of a pattern or name.
+const BLANK: [char; 4] = [' ', '\t', '\r', '\n'];
+
+/// Git's longest attributes line (attr.c `ATTR_MAX_LINE_LENGTH`); a longer one is ignored
+/// by recent Git and was read by older Git, so it cannot be reproduced.
+const MAX_LINE_BYTES: usize = 2048;
 
 /// The `.gitattributes` files of one tree that bear on `diff`: each directory (`""` for
 /// the root, else `dir/`) with its relevant lines in order.
@@ -208,23 +227,49 @@ impl Attributes {
             .sort_by_key(|(d, _)| d.bytes().filter(|b| *b == b'/').count());
     }
 
-    /// The effective `diff` attribute of `path`: deeper files override shallower ones and
-    /// later lines earlier ones; any line that cannot be reproduced makes it unknown.
+    /// The effective `diff` attribute of `path`, as Git fills it (attr.c `fill`,
+    /// `fill_one`, `macroexpand_one`): from the deepest file's last line back, and within a
+    /// line from its last assignment back, the first value an attribute gets is kept; when
+    /// `binary` is first set there it expands to `-diff`, if `diff` has no value yet. Any
+    /// line that cannot be reproduced, in a file that applies, makes it unknown.
     pub(super) fn diff(&self, path: &str) -> DiffAttr {
-        let mut state = DiffAttr::Unspecified;
-        for (dir, lines) in &self.files {
+        let mut diff = None;
+        let mut binary = None;
+        let mut unknown = false;
+        for (dir, lines) in self.files.iter().rev() {
             let Some(rel) = path.strip_prefix(dir.as_str()) else {
                 continue;
             };
-            for line in lines {
-                match line {
-                    Line::Unknown => return DiffAttr::Unknown,
-                    Line::Rule(pattern, value) if matches(pattern, rel) => state = *value,
-                    Line::Rule(..) => {}
+            for line in lines.iter().rev() {
+                let tokens = match line {
+                    Line::Unknown => {
+                        unknown = true;
+                        continue;
+                    }
+                    Line::Rule(pattern, tokens) if matches(pattern, rel) => tokens,
+                    Line::Rule(..) => continue,
+                };
+                for token in tokens.iter().rev() {
+                    match *token {
+                        Token::Diff(value) => {
+                            diff.get_or_insert(value);
+                        }
+                        Token::Binary(set) => {
+                            if binary.is_none() {
+                                binary = Some(set);
+                                if set {
+                                    diff.get_or_insert(DiffAttr::Binary);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        state
+        if unknown {
+            return DiffAttr::Unknown;
+        }
+        diff.unwrap_or(DiffAttr::Unspecified)
     }
 }
 
@@ -239,36 +284,38 @@ pub(super) fn attribute_dirs(path: &str) -> Vec<String> {
     out
 }
 
+/// The lines of one `.gitattributes` as Git reads them (attr.c `read_attr_from_buf`,
+/// `parse_attr_line`, `parse_attr`): a leading byte order mark skipped, lines split at LF,
+/// fields at [`BLANK`] only, a comment only where `#` is the first field's first byte. A
+/// line with any invalid attribute name is discarded whole, as Git discards it.
 fn parse(text: &str) -> Vec<Line> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = Vec::new();
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with("[attr]") || line.starts_with('"') {
+    for raw in text.split('\n') {
+        if raw.len() >= MAX_LINE_BYTES {
             out.push(Line::Unknown);
             continue;
         }
-        let mut tokens = line.split_whitespace();
-        let Some(pattern) = tokens.next() else {
+        let mut fields = raw.split(BLANK).filter(|f| !f.is_empty());
+        let Some(pattern) = fields.next() else {
             continue;
         };
-        let mut value = None;
-        for t in tokens {
-            value = match t {
-                "binary" | "-diff" => Some(DiffAttr::Binary),
-                "diff" => Some(DiffAttr::Text),
-                "!diff" => Some(DiffAttr::Unspecified),
-                t if t.starts_with("diff=") => Some(DiffAttr::Unknown),
-                _ => value,
-            };
+        if pattern.starts_with('#') {
+            continue;
         }
-        let Some(value) = value else {
+        if pattern.starts_with("[attr]") || pattern.starts_with('"') {
+            out.push(Line::Unknown);
+            continue;
+        }
+        let Some(tokens) = fields.map(token).collect::<Option<Vec<_>>>() else {
+            // An invalid attribute name: Git ignores the whole line.
             continue;
         };
-        if value == DiffAttr::Unknown
-            || pattern.starts_with('!')
+        let tokens: Vec<Token> = tokens.into_iter().flatten().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        if pattern.starts_with('!')
             || pattern.contains(['[', '\\'])
             || pattern.len() > MAX_PATTERN_BYTES
             || pattern.split('/').count() > MAX_PATTERN_PARTS
@@ -276,10 +323,43 @@ fn parse(text: &str) -> Vec<Line> {
             out.push(Line::Unknown);
         } else if !pattern.ends_with('/') {
             // A directory-only pattern never matches a file.
-            out.push(Line::Rule(pattern.to_owned(), value));
+            out.push(Line::Rule(pattern.to_owned(), tokens));
         }
     }
     out
+}
+
+/// One attribute field: `None` when its name is invalid (the line is then discarded),
+/// `Some(None)` when it does not bear on `diff`. `NAME`, `-NAME`, `!NAME` and `NAME=VALUE`
+/// as attr.c `parse_attr` reads them; a `-` or `!` prefix wins over a value.
+fn token(field: &str) -> Option<Option<Token>> {
+    let (name, value) = match field.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (field, None),
+    };
+    let (prefix, name) = match name.as_bytes().first() {
+        Some(b'-') => (Some('-'), &name[1..]),
+        Some(b'!') => (Some('!'), &name[1..]),
+        _ => (None, name),
+    };
+    let valid = !name.is_empty()
+        && !name.starts_with('-')
+        && !name.starts_with("builtin_")
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'));
+    if !valid {
+        return None;
+    }
+    Some(match (name, prefix, value) {
+        ("diff", Some('-'), _) => Some(Token::Diff(DiffAttr::Binary)),
+        ("diff", Some(_), _) => Some(Token::Diff(DiffAttr::Unspecified)),
+        ("diff", None, None) => Some(Token::Diff(DiffAttr::Text)),
+        ("diff", None, Some(_)) => Some(Token::Diff(DiffAttr::Unknown)),
+        ("binary", None, None) => Some(Token::Binary(true)),
+        ("binary", ..) => Some(Token::Binary(false)),
+        _ => None,
+    })
 }
 
 /// Git's attribute pattern match of `pattern` against `rel` (relative to the file's dir):
@@ -468,6 +548,98 @@ mod tests {
         odd.add("", None);
         assert_eq!(odd.diff("a.rs"), DiffAttr::Unknown);
         assert_eq!(attribute_dirs("a/b/c.rs"), ["", "a/", "a/b/"]);
+    }
+
+    /// r6 6176: lines are read as Git's attr.c reads them, checked against
+    /// `git check-attr diff` (Git 2.56) for each case: fields split at space, tab, CR and LF
+    /// only; a line with an invalid attribute name discarded whole; `binary` expanding to
+    /// `-diff` where it is first set, from the last line back, only if `diff` has no value.
+    #[test]
+    fn attribute_lines_are_read_as_git_reads_them() {
+        use DiffAttr::*;
+        let nbsp = "a.rs\u{a0}copy -diff\n";
+        let long = format!("{} -diff\n", "a".repeat(2048));
+        let cases: &[(&str, &str, DiffAttr)] = &[
+            // A comment token is an invalid name: the whole line is ignored.
+            ("*.rs -diff # generated\n", "a.rs", Unspecified),
+            ("*.rs -diff\n", "a.rs", Binary),
+            // Separators are ASCII only: the pattern holds the NBSP or vertical tab.
+            (nbsp, "a.rs", Unspecified),
+            (nbsp, "a.rs\u{a0}copy", Binary),
+            ("*.x\u{b}-diff\n", "a.x", Unspecified),
+            ("*.x\t-diff\r\n", "a.x", Binary),
+            ("\u{feff}*.x -diff\n", "a.x", Binary),
+            ("  #*.x -diff\n", "a.x", Unspecified),
+            // Invalid names discard the line; an empty value does not.
+            ("*.x -diff builtin_x\n", "a.x", Unspecified),
+            ("*.x -diff -\n", "a.x", Unspecified),
+            ("*.x -diff =b\n", "a.x", Unspecified),
+            ("*.x -diff a=\n", "a.x", Binary),
+            ("*.x -diff=foo\n", "a.x", Binary),
+            ("*.x diff=foo\n", "a.x", Unknown),
+            ("*.x diff=foo\n*.x -diff\n", "a.x", Binary),
+            // The `binary` macro.
+            ("*.x diff\n*.x binary\n", "a.x", Binary),
+            ("*.x binary\n*.x diff\n", "a.x", Text),
+            ("*.x binary\n*.x -binary\n", "a.x", Unspecified),
+            ("*.x -binary\n*.x binary\n", "a.x", Binary),
+            ("*.x binary diff\n", "a.x", Text),
+            ("*.x diff binary\n", "a.x", Binary),
+            ("*.x !diff\n*.x binary\n", "a.x", Binary),
+            ("*.x binary\n*.x !diff\n", "a.x", Unspecified),
+            ("*.x binary=1\n", "a.x", Unspecified),
+            // Recent Git ignores a line of 2048 bytes or more; older Git read it.
+            (&long, "a.x", Unknown),
+        ];
+        for (text, path, want) in cases {
+            assert_eq!(attrs(&[("", text)]).diff(path), *want, "{text:?} {path:?}");
+        }
+        // A deeper file's `!diff` keeps a shallower `binary` from expanding.
+        let a = attrs(&[("", "*.x binary\n"), ("d/", "*.x !diff\n")]);
+        assert_eq!((a.diff("d/a.x"), a.diff("a.x")), (Unspecified, Binary));
+    }
+
+    /// Integration tier (real `git`): the cases above agree with `git check-attr diff`.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn attribute_lines_agree_with_git_check_attr() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q", "."]);
+        for (text, path) in [
+            ("*.rs -diff # generated\n", "a.rs"),
+            ("a.rs\u{a0}copy -diff\n", "a.rs"),
+            ("a.rs\u{a0}copy -diff\n", "a.rs\u{a0}copy"),
+            ("*.x\u{b}-diff\n", "a.x"),
+            ("*.x -diff=foo\n", "a.x"),
+            ("*.x diff\n*.x binary\n", "a.x"),
+            ("*.x binary\n*.x -binary\n", "a.x"),
+            ("*.x -binary\n*.x binary\n", "a.x"),
+            ("*.x !diff\n*.x binary\n", "a.x"),
+            ("*.x binary\n*.x !diff\n", "a.x"),
+            ("*.x -diff a=\n", "a.x"),
+            ("*.x -diff =b\n", "a.x"),
+        ] {
+            std::fs::write(dir.path().join(".gitattributes"), text).unwrap();
+            let out = git(&["check-attr", "diff", "--", path]);
+            let value = out.trim_end().rsplit(": ").next().unwrap();
+            let want = match value {
+                "set" => DiffAttr::Text,
+                "unset" => DiffAttr::Binary,
+                "unspecified" => DiffAttr::Unspecified,
+                _ => DiffAttr::Unknown,
+            };
+            assert_eq!(attrs(&[("", text)]).diff(path), want, "{text:?} {path:?}");
+        }
     }
 
     /// r16 6011: matching is iterative and bounded. Patterns that made the recursive

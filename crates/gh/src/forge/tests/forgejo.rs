@@ -1023,6 +1023,25 @@ async fn pr_diff_stats_apply_the_diff_attribute() {
         matches!(got, Err(Error::IncompleteComparison(_))),
         "{got:?}"
     );
+    // r6 6176: Git discards a line with an invalid attribute name (`#` here), so 41 added
+    // source lines stay 41/0 and are not taken for binary.
+    let src = lines(41, "s");
+    let (got, _) = pr_stats_with(
+        &[("src/lib.rs", None, Some(&src), (41, 0))],
+        (41, 0),
+        Some("*.rs -diff # generated\n"),
+    )
+    .await;
+    assert_eq!(counts(&got.unwrap()), [("src/lib.rs", 41, 0)]);
+    // r6 6176: Git separates fields at ASCII blanks only, so the NBSP belongs to the
+    // pattern, which names another file: `src/lib.rs` stays 41/0.
+    let (got, _) = pr_stats_with(
+        &[("src/lib.rs", None, Some(&src), (41, 0))],
+        (41, 0),
+        Some("src/lib.rs\u{a0}copy -diff\n"),
+    )
+    .await;
+    assert_eq!(counts(&got.unwrap()), [("src/lib.rs", 41, 0)]);
     // A diff driver cannot be reproduced.
     let (got, _) = pr_stats_with(
         &[("a.rs", Some("a\n"), Some("b\n"), (1, 1))],
