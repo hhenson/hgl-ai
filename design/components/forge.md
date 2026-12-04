@@ -73,8 +73,8 @@ decision, with its reason    controller                  request it concerns
     again after a restart. A record that fails is retried, and reported if it still
     fails. (O2)
 11. **The forge's events come in.** New issues, comments, reviews by people and merges
-    reach the hub as events, so the rest of hgl-ai reacts to them without asking the
-    forge. (O1, O2)
+    (`merged`) reach the hub as events, so the rest of hgl-ai reacts to them without
+    asking the forge. (O1, O2)
 12. **One interface, any forge.** The adaptor asks a forge for the result it needs: "the
     open pull request for this branch", "this status at this commit". Each provider
     decides how. Forgejo and GitHub are both supported, and configuration chooses one for

@@ -76,12 +76,13 @@ Only the square box spends model tokens.
    commit; for a reviewer, a receipt for the exact commit. A role sends only its own kinds
    of message: a reviewer never sends a build result, and no role sends the owner's words.
    Only a checked message goes to the bridge. Output that fails the check goes back to the
-   same session once, then to the controller as a failure. (O3, O4, O8)
+   same session once, and is then published as a `failed` event. (O3, O4, O8)
 7. **Context is kept where it saves tokens.** Later notes on a task continue the same
    session. A review always starts fresh. (O1, O3)
-8. **Failures carry their task.** When a seat reports a crash, a limit or a spent allowance,
-   the role adds the task, the note and what was done so far, and sends it to the
-   controller at once. (O2, O5)
+8. **Failures carry their task.** When its seat's run publishes a `failed`, `soft-limit`
+   or `allowance-spent` event, the role adds the task, the note and the progress so far,
+   at once. The event names no receiver. The controller subscribes, and so do the usage
+   service, the console and, where a record is needed, the forge adaptor. (O2, O5)
 9. **One task and nothing else.** An implementor does what its issue lists. It never builds
    or tests the code itself: a [builder](builder.md) does. A defect it meets on the way is
    filed, not fixed. (O1, O8)
@@ -90,11 +91,10 @@ Only the square box spends model tokens.
     works around a refusal. It never settles a question that is the owner's. (O3, O4)
 11. **The controller handles exceptions only.** It decides which seats have which
     capability. Beyond that, routine routing, sendbacks and landings do not pass through
-    it. It wakes for what the rules could not handle and takes those in batches: a run past
-    its soft limit, a crashed run, a spent allowance. It follows a written runbook that the
-    owner can read, and publishes each decision with its reason, for the forge adaptor to
-    record.
-    (O1, O5)
+    it. It wakes for what the rules could not handle and takes those in batches: the
+    coordinator's exceptions, and the `failed`, `soft-limit`, `allowance-spent` and `stall`
+    events it subscribes to. It follows a written runbook that the owner can read, and
+    publishes each decision with its reason, for the forge adaptor to record. (O1, O5)
 12. **Who did what is always known.** Every change, comment and receipt names the role and
     the seat that made it. So independence can be checked and cost counted. (O1, O3)
 

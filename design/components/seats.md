@@ -39,22 +39,25 @@ A capability is a role made finer: the role and, for an implementor or a reviewe
    tool, done. So are the time and memory used so far. (O5)
 5. **Limits warn first; only the hard limit stops.** Each run has two limits on time, memory
    and disk:
-   - **Soft limit:** the seat reports it, with the progress so far. The controller decides
-     whether the run goes on, with a new soft limit, or is ended.
+   - **Soft limit:** the run publishes a `soft-limit` event, with the progress so far. The
+     controller subscribes, and decides whether the run goes on, with a new soft limit, or
+     is ended.
    - **Hard limit:** the run is stopped. This is the safety bound, so the host and the other
      runs carry on.
 
    So a run that is making progress is not cut off by a fixed number, and a runaway run
    still cannot harm the host. (O1, O2, O4)
 6. **Failures are told apart.** A run says how it ended: done, crashed, stopped at a limit,
-   or refused because the account's allowance is spent (with when it comes back). The seat
-   retries by itself only where a written rule says the cause is passing, such as a network
-   error or a vendor's rate limit, and it reports those too. Everything else is reported
-   at once: a blind retry rarely helps. (O1, O2)
+   or refused because the account's allowance is spent (with when it comes back). A crash
+   or a stop is published as a `failed` event, a spent allowance as `allowance-spent`,
+   with no receiver named. The seat retries by itself only where a written rule says the
+   cause is passing, such as a network error or a vendor's rate limit, and publishes those
+   too. Everything else is published at once: a blind retry rarely helps. (O1, O2)
 7. **The model sees only what it is given.** The run is sandboxed to the worktree its role
    hands it. (O3, O4)
-8. **Every run is counted.** Tokens, time and the account used are recorded for each run,
-   so the cost of a landed change can be added up and the seat's record kept. (O1, O5)
+8. **Every run is published.** For each run the seat publishes a `run` event: tokens, time
+   and the account used. The seat keeps no count. The [usage service](usage.md) adds up
+   the cost of a landed change and the seat's record from these events. (O1, O5)
 
 ## Never
 
@@ -64,6 +67,7 @@ A capability is a role made finer: the role and, for an implementor or a reviewe
 ## Example
 
 The implementor role, bound to seat w5, asks it to run a prompt. After 40 minutes the run
-passes its soft time limit. w5 reports this with its last few actions, and the controller
-lets it go on for 20 more minutes. The run ends done and returns the answer, the session and
-180k tokens. Those go into w5's record.
+passes its soft time limit. w5 publishes a `soft-limit` event with its last few actions, and
+the controller lets it go on for 20 more minutes. The run ends done and returns the answer,
+the session and 180k tokens. w5 publishes the tokens in a `run` event, and the usage service
+adds them to w5's record.

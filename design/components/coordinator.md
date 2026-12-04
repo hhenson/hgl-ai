@@ -2,10 +2,10 @@
 
 **Purpose.** Run the routine flow of work by rules, with no model.
 
-**Leans on.** The hub: the forge's facts and events arrive there through the forge adaptor,
-and everyone else is told there.
+**Leans on.** The hub: the forge's events arrive there through the forge adaptor, the shared
+picture is read there, and everyone else is told there.
 
-**Ours.** The routing rules and the review rules.
+**Ours.** The routing rules and the review rules. The watcher.
 
 ## Required features
 
@@ -17,18 +17,21 @@ and everyone else is told there.
 3. **Results are routed by rule.** Findings go straight back to the author. A clean receipt
    goes to landing. No model turn sits in between. (O1)
 4. **Only exceptions reach the controller.** The same finding twice, no reviewer free, a
-   change marked sensitive, a failure. Each arrives with its reason. (O1, O2)
+   change marked sensitive: each arrives with its reason. A failure, a limit, a spent
+   allowance and a stall reach it as events it subscribes to. (O1, O2)
 5. **Open work is capped.** Each repository has a limit on open pull requests, set by the
    owner. At the limit new work waits and seats may sit idle: the aim is landed changes,
    not busy seats. Fixes to what is already open still go ahead. Tasks open at the same
    time do not touch the same code, or are stacked: one built on top of the other.
    (O1, O2)
-6. **Agents do not go looking.** The coordinator keeps the shared picture of pull requests,
-   commits, checks, review threads and backlog up to date. Agents read that picture and
-   do not each ask the forge. (O1, O2)
-7. **A stall is noticed.** A pull request that waits too long, an idle seat beside ready
-   work, an unread controller inbox, a disk that is filling: each alerts the controller and
-   then the owner. (O2, O5)
+6. **Agents do not go looking.** Pull requests, commits, checks, review threads and the
+   backlog are in the shared picture, which the
+   [state projector](hub.md#the-state-projector) builds from events. The coordinator and
+   the agents read it. The coordinator does not maintain it, and no agent asks the
+   forge. (O1, O2)
+7. **A merge closes its task.** On a `merged` event the coordinator closes the task and
+   tells the seats. [Other responders](landing.md) do the rest of what follows a merge.
+   (O1, O2)
 8. **Each decision gives its reason.** A routing decision is published with its reason in
    one line, which the forge adaptor records on the issue or pull request it concerns. The
    owner can read and override it. The rules are few, give the same answer each time and
@@ -65,6 +68,17 @@ How the [review](review.md) is used: when, how deep, and by whom.
 14. **The same finding twice moves the work up.** A change sent back twice for the same
     finding moves up one complexity, to a stronger seat. It does not go round again at the
     same level. The controller sees it in its summary and may step in as well. (O1, O8)
+
+## The watcher
+
+The watcher looks for what is stuck. The coordinator does not.
+
+15. **A stall is published.** On each tick of its schedule the watcher reads the shared
+    picture and publishes a `stall` event for whatever is stuck: a pull request that waits
+    too long, an idle seat beside ready work, an unread controller inbox, a disk that is
+    filling, a schedule that did not run. It names no receiver. The controller subscribes
+    and acts, and the [notifier](owner-channel.md#the-notifier) alerts the owner.
+    (O2, O5, O8)
 
 ## Never
 

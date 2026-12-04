@@ -11,8 +11,13 @@ flowchart TB
 
     subgraph HubHost["Hub host"]
         Console[Console]
+        Notifier[Notifier]
         Hub[(Hub<br/>NATS JetStream)]:::tool
         Coord[Coordinator]
+        Projector[State projector]
+        Sched[Scheduler]
+        Watcher[Watcher]
+        Usage[Usage service]
         Landing[Landing<br/>gate and train]
         Adaptor[Forge adaptor]
         Forge[(Forge<br/>Forgejo)]:::tool
@@ -32,7 +37,13 @@ flowchart TB
     Operator <--> Hub
     Slack <--> Hub
     Console <--> Hub
+    Hub -- "events, ticks" --> Notifier
+    Notifier -- "push, digest, report" --> Owner
     Coord <--> Hub
+    Projector <--> Hub
+    Sched -- "ticks" --> Hub
+    Watcher <--> Hub
+    Usage <--> Hub
     Landing <--> Hub
     Hub <--> Bridge
     Hub <--> Builder
@@ -61,6 +72,10 @@ Solid boxes are ours. Dashed boxes are established tools we lean on.
   to the owner.
 - The forge is the record, and it does the merges. The hub is transport. Parts publish
   what they decide as events; the forge adaptor alone records them on the forge.
+- An event names no receiver. Each responder does one job: the state projector builds the
+  shared picture, the usage service counts, the watcher publishes stalls, the notifier
+  tells the owner. The scheduler only publishes ticks. See
+  [who listens](components/hub.md#events-and-who-listens).
 - GitHub is the public face. It changes only when the owner releases.
 
 ## A change, from issue to `main`
@@ -105,17 +120,18 @@ AI session at the owner's side. The rest are [roles](components/roles.md), each 
 
 | Component | Purpose | Why it must exist | Leans on | Ours |
 | --- | --- | --- | --- | --- |
-| [Hub](components/hub.md) | Carries notes and shared state between hosts. | Agents on different machines and vendors must hand work over without polling or talking directly. (O1, O2, O5) | NATS JetStream | The kinds of note. What the shared state means. |
+| [Hub](components/hub.md) | Carries notes, events and shared state between hosts. | Agents on different machines and vendors must hand work over without polling or talking directly. (O1, O2, O5) | NATS JetStream | The kinds of note and event. What the shared state means. The state projector, which builds the shared picture from events. |
 | [Bridge](components/bridge.md) | Delivers notes to the right seat, tracks the host's seats, and starts, stops and hands them over. | Work must reach a seat without a model polling, and an upgrade must lose nothing. (O1, O2, O5) | The hub, systemd and launchd | The host's seat table. |
 | [Roles](components/roles.md) | What we want a worker to do. A role prepares the task, runs its seat, then checks and files the result. | The model should only think. Branch, forge and checking work must be done one way, by tools. (O1, O2, O3, O8) | git, the forge's API, the vendors' skill files | The roles, their shared steps, which seats have which capability. |
 | [Seats](components/seats.md) | The workers. Each is a family, a model and a thinking level, run behind one interface, with its cost, qualities, capabilities and record. | Vendors change and strong models are scarce. Limits, failures and costs must be seen the same way for all. (O1, O2, O6) | The vendors' agent CLIs, OS limits and sandboxes | Seat definitions, one adapter per vendor. |
-| [Coordinator](components/coordinator.md) | Runs the routine flow by rules, review included. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The forge's API, the hub | The routing rules and the review rules: independence, risk tiers, which reviewer, full or delta. |
+| [Coordinator](components/coordinator.md) | Runs the routine flow by rules, review included. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The hub | The routing rules and the review rules: independence, risk tiers, which reviewer, full or delta. The watcher, which publishes stalls. |
+| [Scheduler](components/scheduler.md) | Says when each timed job is due, by publishing a tick. | Timers kept inside the parts cannot be seen or triggered in one place. (O2, O5, O8) | The hub | The registered schedules and their ticks. |
 | [Review](components/review.md) | Catches defects before `main`, at the least cost: mechanical pre-check, an optional light-model pre-check, then a model review. | AI-written code needs a check by a different model, and that check must not repeat itself. (O1, O3) | The forge's pull-request reviews | The pre-checks, what a reviewer does, the request and the receipt. |
 | [Builder](components/builder.md) | Builds and tests every change, by tool, on every platform. Reports in a few lines. Debugs a failure on request. | A build is mechanical: an implementor never builds, and no model runs a build or reads its log unless asked to debug. (O1, O3) | Each repository's build tools and debuggers, ssh, the forge's commit statuses | Recipes, summaries, verdicts, the debug request and report. |
 | [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. Part of hgl-ai, installed and configured by it. | The fleet's volume needs a record we control, and its protections enforce our rules for `main`. (O2, O3, O4, O7) | Forgejo. GitHub for the public face and publishing. git | Its whole configuration and operation. The forge adaptor, which records events and brings the forge's events back, through one interface to any forge. The release back to GitHub. |
-| [Landing](components/landing.md) | Gets approved changes onto `main` in order, each proven on the `main` it lands on. The lander runs the train. The forge does the merge. | Changes that pass alone can still break `main` together. (O1, O2, O3) | Forgejo's merge at a named head, merge when checks pass, branch protection and required statuses | The lander: the train, the checks the forge cannot express, what follows a merge. |
-| [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it: the console, Slack, or the operator, a local AI session at the owner's side. | The owner must decide and see without reading logs or asking an agent to explain. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages, a local agent session | The console. The operator's inbox, skill and limits. |
-| [Usage](components/usage.md) | Knows what each subscription has left and what the work costs. | Tokens cannot be reduced if they are not counted. (O1, O5) | Each vendor CLI's own usage report | One record per account, the forecast, the cost of a landed change. |
+| [Landing](components/landing.md) | Gets approved changes onto `main` in order, each proven on the `main` it lands on. The lander runs the train. The forge does the merge. | Changes that pass alone can still break `main` together. (O1, O2, O3) | Forgejo's merge at a named head, merge when checks pass, branch protection and required statuses | The lander: the train and the checks the forge cannot express. The pin updater and the recipe refresher, which act after a merge. |
+| [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it: the console, Slack, or the operator, a local AI session at the owner's side. | The owner must decide and see without reading logs or asking an agent to explain. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages, a local agent session | The console. The notifier. The operator's inbox, skill and limits. |
+| [Usage](components/usage.md) | Knows what each subscription has left and what the work costs. | Tokens cannot be reduced if they are not counted. (O1, O5) | Each vendor CLI's own usage report, the hub's events | The usage service: one record per account, the forecast, the cost of a landed change. |
 | [Install](components/install.md) | Sets up, checks and upgrades a fleet. | A fleet on many machines must be repeatable, and not tied to this one. (O2, O6, O7) | Homebrew, systemd and launchd, a private network, OS accounts | The installer, `doctor`, the upgrade. |
 
 ## Lines that always hold
@@ -127,3 +143,4 @@ AI session at the owner's side. The rest are [roles](components/roles.md), each 
 - `main` moves only through the landing gate, or by the owner's own hand.
 - Every receipt and every verdict is about one exact commit.
 - Nothing that decides a matter lives only on the hub.
+- A part that publishes an event knows nothing of who listens.

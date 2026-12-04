@@ -69,8 +69,9 @@ Not checked: Windows.
 8. **The result is clean or findings.** Each finding has a place and a severity: P1 blocks,
    P3 is minor. (O3, O8)
 9. **The receipt names its writer:** the seat and the model. (O3)
-10. **Rounds are recorded.** Each landing records its rounds of review and any defect that
-    escaped. (O1, O5)
+10. **Rounds are counted.** The reviewer role publishes each receipt, and the forge adaptor
+    brings each `merged` event. From these the [usage service](usage.md) counts the rounds
+    of review each landed change took. It also counts any defect that escaped. (O1, O5)
 
 ## Never
 

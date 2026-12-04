@@ -8,8 +8,8 @@ merges it once its required checks pass, refuses a branch that is behind `main`,
 the right to merge to named identities. hgl-ai sets all of these from its configuration
 (see [forge](forge.md)).
 
-**Ours.** The lander: the train, the checks the forge cannot express, and what follows a
-merge. The forge does the merge.
+**Ours.** The lander: the train and the checks the forge cannot express. The pin updater
+and the recipe refresher, which act after a merge. The forge does the merge.
 
 ## The train
 
@@ -38,7 +38,7 @@ a receipt carried over a clean merge     lander: the gate status
 the owner's bar (no open question)       lander: the gate status
 the merge itself                         forge
 only the landing identity merges         forge: merge rights on the protected branch
-after the merge: pins, recipes, seats    lander
+after the merge: pins, recipes, seats    responders to `merged`
 ```
 
 ## Required features
@@ -73,9 +73,10 @@ after the merge: pins, recipes, seats    lander
    Either way, no question to the owner about the change is open. (O3, O4)
 8. **The right to merge is held apart.** No agent holds a credential that can move `main`.
    The owner can always merge by hand. (O3, O4)
-9. **A landing finishes.** What follows a merge (repositories that pin this one are
-   updated, the recipe is refreshed, the seats are told) is done even if it was
-   interrupted. (O2)
+9. **The lander's job ends at the merge.** The forge adaptor brings the `merged` event to
+   the hub, and separate responders act on it: a pin updater updates the repositories that
+   pin this one, a recipe refresher refreshes the recipe, and the coordinator closes the
+   task and tells the seats. Each finishes its part even if it was interrupted. (O2, O8)
 10. **A release is a landing.** The owner asks for a release. The version change goes
     through the same gate, the owner's tag marks the landed commit, and what was published
     is checked. (O2, O4)
@@ -84,4 +85,5 @@ after the merge: pins, recipes, seats    lander
 
 - A merge by an administrator's override in the normal flow.
 - A merge done by the lander that the forge could have done.
+- The lander doing what follows a merge.
 - A change landed after it was checked only against an older `main`.

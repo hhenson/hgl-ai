@@ -7,7 +7,7 @@ and Slack, or through the operator, a local AI session working at the owner's si
 notifications. The forge's own pages for issues and diffs. A local agent session (such as
 Claude Code) for the operator.
 
-**Ours.** The console. The operator's inbox, its skill and its limits.
+**Ours.** The console. The notifier. The operator's inbox, its skill and its limits.
 
 ```mermaid
 flowchart LR
@@ -17,6 +17,8 @@ flowchart LR
     Console <--> Hub[(Hub)]:::tool
     Slack <--> Hub
     Operator <--> Hub
+    Hub -- "events, ticks" --> Notifier[Notifier]
+    Notifier -- "push, digest, report" --> Owner
     Operator -- "lands through the lander,<br/>reads" --> Forge[(Forge)]:::tool
     Operator -- "privileged step,<br/>one command" --> Owner
 
@@ -26,18 +28,20 @@ flowchart LR
 ## Required features
 
 1. **Live state in one place.** Hosts and seats, tasks, pull requests, builds, the train,
-   the backlog and usage. A change shows as it happens. Each waiting item says what it
-   waits for. (O5)
+   the backlog and usage, from the shared picture. A change shows as it happens, and so
+   does each failure, limit and spent allowance. Each waiting item says what it waits for.
+   (O5)
 2. **A question comes ready to answer.** It has a title, a priority, the context, the
    options and a suggestion. The owner accepts the suggestion, picks another option or
    writes an answer. One tap is enough. (O4)
-3. **Urgent now, the rest batched.** A question that blocks work (p1) notifies the owner at
-   once. The others arrive in an hourly digest. An urgent one that could not be delivered
-   is retried and shown as undelivered. (O2, O4)
+3. **Urgent now, the rest batched.** The [notifier](#the-notifier) pushes a question that
+   blocks work (p1) to the owner at once. The others arrive in its hourly digest. An
+   urgent one that could not be delivered is retried and shown as undelivered. (O2, O4)
 4. **Slack equals the console.** The owner answers, talks and closes a thread in either.
    Both show the same threads. (O4)
-5. **Status without asking.** A short report at a regular interval and after a notable
-   event: what landed, what is in flight, what is blocked, what changed. (O1, O5)
+5. **Status without asking.** The notifier writes a short report at a regular interval and
+   after a notable event: what landed, what is in flight, what is blocked, what changed.
+   (O1, O5)
 6. **A decision reaches the record.** An owner's answer that decides something is
    published by the console, or by the operator when it relays it. The forge adaptor
    records it once on the issue it concerns, in the owner's words. Until it is recorded it
@@ -74,6 +78,16 @@ brings back what needs the owner.
     the owner and the controller can tell its actions from the fleet's. (O5, O8)
 15. **Brief and plain.** It reports what changed and what needs the owner, in a few lines,
     with the question ready to answer. (O1, O5)
+
+## The notifier
+
+The notifier tells the owner what happened. It decides nothing, and no part that publishes
+knows of it.
+
+16. **Events in, notifications out.** The notifier subscribes to `question`, `stall` and
+    `merged` events and to the [scheduler](scheduler.md)'s ticks. It pushes what is urgent
+    at once: a question that blocks work, a stall. On a tick it sends the digest of the
+    rest. On a tick, and after a notable event, it writes the status report. (O2, O4, O5)
 
 ## Never
 

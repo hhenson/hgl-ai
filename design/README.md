@@ -10,16 +10,17 @@ Read the four parts in order.
 2. [Objectives](2-objectives.md): what it must achieve, O1 to O8, each with a plain test.
 3. [Architecture](3-architecture.md): the parts, in pictures, and why each one exists.
 4. Components, one page each:
-   [hub](components/hub.md),
+   [hub](components/hub.md) (with the state projector),
    [bridge](components/bridge.md),
    [roles](components/roles.md),
    [seats](components/seats.md),
-   [coordinator](components/coordinator.md),
+   [coordinator](components/coordinator.md) (with the watcher),
+   [scheduler](components/scheduler.md),
    [review](components/review.md),
    [builder](components/builder.md),
    [forge](components/forge.md) (with the forge adaptor),
    [landing](components/landing.md),
-   [owner channel](components/owner-channel.md),
+   [owner channel](components/owner-channel.md) (with the notifier),
    [usage](components/usage.md),
    [install](components/install.md).
 
@@ -43,7 +44,14 @@ Read the four parts in order.
 | Capability | A role made finer: for an implementor or reviewer, the [complexity; risk] it can take. |
 | Controller | The role that decides which seats have which capability, and handles exceptions. |
 | Coordinator | The service that runs the routine flow by rules, with no model. |
-| Note | A short, typed message from one seat or service to another. |
+| Note | A short, typed message addressed to a seat or a service. |
+| Event | A short, typed statement of what happened or was decided. It names no receiver: whoever subscribes acts on it. |
+| Responder | A part that does one job when an event arrives, such as the pin updater after a merge. |
+| State projector | The service that builds the one shared picture from events. |
+| Scheduler | The service that publishes a tick when a timed job is due. It does none of the work. |
+| Watcher | The service that publishes a stall event for anything stuck. |
+| Notifier | The service that sends the owner urgent items, the digest and the status report. |
+| Usage service | The service that counts usage, cost and review rounds from events. |
 | Turn | One pass of a role over a batch of notes: prepare, run its seat, finish. No person is attached. |
 | Run | A seat running its model once, inside a turn: a prompt in, an answer out. |
 | Worktree | A separate checkout of a repository, made for one task. |
