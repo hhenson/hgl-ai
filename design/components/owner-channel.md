@@ -9,7 +9,7 @@ notifications. The forge's own pages for issues and diffs.
 
 ## Required features
 
-1. **Live state in one place.** Hosts and seats, tasks, pull requests, builds, the train,
+1. **Live state in one place.** Hosts and seats, tasks, pull requests, builds, what is waiting to land,
    the backlog and usage. A change shows as it happens. Each waiting item says what it
    waits for. (O5)
 2. **A question comes ready to answer.** It has a title, a priority, the context, the
@@ -33,7 +33,7 @@ notifications. The forge's own pages for issues and diffs.
 9. **Why it did that.** The controller's decisions, its turns and the runbook it followed
    are there to read. (O5, O8)
 10. **Stop and steer.** From here the owner pauses the fleet, or lets it finish what is
-    running and start nothing new. The owner also sets priorities and reorders the train.
+    running and start nothing new. The owner also sets priorities.
     (O4)
 
 ## Never

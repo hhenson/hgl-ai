@@ -41,6 +41,5 @@ ours: that is its answer to O7.
 | Receipt | A reviewer's result for one commit: clean, or a list of findings. |
 | Sendback | A note that returns a change to its author with the findings to fix. |
 | Verdict | A builder's result for one commit: pass, fail or not run. |
-| Gate | The checks made before any merge. |
-| Train | The ordered line of approved changes waiting to merge. |
+| Gate | The checks made before any merge: the forge's own, and one status from hgl-ai for the rest. |
 | Recipe | A repository's list of build and test steps. |

@@ -56,8 +56,8 @@ How the [review](review.md) is used: when, how deep, and by whom.
 4. **First full, then delta.** A change's first review is a full review. After findings are
    fixed, the re-review is a delta review of those findings. (O1)
 5. **One exact commit.** A receipt covers one commit. A new commit needs a new review, with
-   one exception: a merge of `main`, or of the change ahead in the train, that touches none
-   of the reviewed code. Then the receipt carries over. (O1, O3)
+   one exception: a merge of `main` that touches none of the reviewed code. Then the
+   receipt carries over. (O1, O3)
 6. **Review ends.** A change reviewed twice that still has findings goes up for a decision:
    to a stronger seat, the controller or the architect. It does not go round again.
    (O1, O8)
