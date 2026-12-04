@@ -34,7 +34,7 @@ fn disk_notice() -> Note {
 /// unreadable start, repeats a write whose reply was lost, lists the running turn as
 /// owed, keeps an unconfirmed ack settling, and never lists an acknowledged delivery as
 /// held or owed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     use hgl_ai_bus::InboxHeld;
 
@@ -60,7 +60,7 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     );
     h.bus.fail_held_reads(1);
     let (tx, j) = h.start(&["claude"]);
-    eventually("the previous record is adopted", || {
+    paused_until("the previous record is adopted", || {
         !h.bus.held_records("claude").is_empty()
     })
     .await;
@@ -72,8 +72,8 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     // The write that lists the hold commits, but its reply is lost: still held.
     h.bus.lose_held_record_replies(1);
     let held = h.bus.push("claude", disk_notice());
-    eventually("held for the tick", || h.bus.progressed(held)).await;
-    eventually("the lost write is repeated", || {
+    paused_until("held for the tick", || h.bus.progressed(held)).await;
+    paused_until("the lost write is repeated", || {
         h.bus
             .held_records("claude")
             .iter()
@@ -94,14 +94,14 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
             "[coord] Alert: a review needs attention",
         ),
     );
-    eventually("the running decision is owed", || {
+    paused_until("the running decision is owed", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| rec.owed.contains(&decision))
     })
     .await;
     std::fs::write(&gate, "").unwrap();
-    eventually("the decision is handled", || {
+    paused_until("the decision is handled", || {
         h.bus.events(decision) == [Ev::Ack]
     })
     .await;
@@ -114,7 +114,7 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     let tick = h
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
-    eventually("the tick settles", || {
+    paused_until("the tick settles", || {
         h.bus.events(tick).last() == Some(&Ev::Ack)
     })
     .await;
@@ -133,7 +133,7 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     );
     // Only the previous bridge's entries remain, waiting for their own deliveries; the
     // one adopted with an expired date is gone.
-    eventually("the record holds only adopted entries", || {
+    paused_until("the record holds only adopted entries", || {
         h.bus.held_record("claude").is_some_and(|rec| {
             rec.held.is_empty()
                 && rec.owed.iter().eq([902].iter())
@@ -157,7 +157,7 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
             .any(|(rec, _)| rec.settling.contains_key(&held)),
         "an unconfirmed ack stays settling"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6156880875: deliveries done with are acked only once the record drops them. A
@@ -232,7 +232,7 @@ async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
 /// r6 6156880875: a handle buffered before this bridge's confirmed ack is not held
 /// again, and one whose ack is unconfirmed stays settling rather than held. The
 /// previous record is adopted before a delivery is removed from it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn duplicates_of_acked_notes_are_not_held_again() {
     use hgl_ai_bus::InboxHeld;
 
@@ -256,14 +256,14 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
     );
     h.bus.fail_held_reads(crate::inbox_record::SETTLE_TRIES);
     let (tx, j) = h.start(&["claude"]);
-    eventually("the owed decision is handled", || {
+    paused_until("the owed decision is handled", || {
         h.bus.events(owed) == [Ev::Ack]
     })
     .await;
 
     let held = h.bus.push("claude", disk_notice());
     let unconfirmed = h.bus.push("claude", disk_notice());
-    eventually("both held", || {
+    paused_until("both held", || {
         h.bus.progressed(held) && h.bus.progressed(unconfirmed)
     })
     .await;
@@ -271,22 +271,22 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
     let tick = h
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
-    eventually("the tick returns for the unconfirmed ack", || {
+    paused_until("the tick returns for the unconfirmed ack", || {
         h.bus.events(tick).iter().any(|e| matches!(e, Ev::Nak(_)))
     })
     .await;
     // Handles of both, buffered before the acks, arrive after them.
     h.bus.redeliver("claude", held, disk_notice());
     h.bus.redeliver("claude", unconfirmed, disk_notice());
-    eventually("the tick settles", || {
+    paused_until("the tick settles", || {
         h.bus.events(tick).last() == Some(&Ev::Ack)
     })
     .await;
-    eventually("the stale handle is acked", || {
+    paused_until("the stale handle is acked", || {
         h.bus.events(held) == [Ev::Ack, Ev::Ack]
     })
     .await;
-    eventually("the record empties", || {
+    paused_until("the record empties", || {
         h.bus.held_record("claude") == Some(InboxHeld::default())
     })
     .await;
@@ -294,7 +294,7 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
         assert!(rec.held.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
         assert!(rec.owed.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
     }
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6158102452, 6159253333 and hgl-ai#764: a dead-letter decision is persisted before
@@ -440,7 +440,7 @@ async fn release_decision_must_persist_before_dropping_or_settling() {
 /// r6 6159253333 (inbox_record.rs:307): a release decision whose ACK or TERM fails stays
 /// pending across subsequent refreshes and restarts, and is retried on redelivery without
 /// running the note again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     // Part 1: failed ACK stays pending and retries on redelivery after restart.
     let mut h = harness();
@@ -449,7 +449,7 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     let seq = h.bus.push("claude", ack_note.clone());
     h.bus.fail_ack(seq, 1);
     let (tx, j) = h.start(&["claude"]);
-    eventually("turn ran and ack failed once", || {
+    paused_until("turn ran and ack failed once", || {
         h.calls("codex").len() == 1
             && h.bus
                 .release_record("claude")
@@ -458,7 +458,7 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     .await;
     // Trigger an unrelated refresh (a held disk notice) to prove refresh never erases it.
     let unrelated = h.bus.push("claude", disk_notice());
-    eventually("unrelated note held and refreshed", || {
+    paused_until("unrelated note held and refreshed", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| rec.held.contains(&unrelated))
@@ -471,20 +471,20 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
         "failed ack decision survives refresh"
     );
     assert!(h.bus.events(seq).is_empty());
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Restart and redeliver `seq`: acks without running a second turn.
     h.bus.redeliver("claude", seq, ack_note);
     let (tx, j) = h.start(&["claude"]);
-    eventually("retried ack succeeds", || h.bus.events(seq) == [Ev::Ack]).await;
+    paused_until("retried ack succeeds", || h.bus.events(seq) == [Ev::Ack]).await;
     assert_eq!(h.calls("codex").len(), 1, "no second turn on redelivery");
-    eventually("decision cleared after confirmed ack", || {
+    paused_until("decision cleared after confirmed ack", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 2: failed TERM stays pending, sends no notice, and retries on redelivery.
     let mut h = harness();
@@ -495,7 +495,7 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     let seq = h.bus.push("claude", term_note.clone());
     h.bus.fail_term(seq, 1);
     let (tx, j) = h.start(&["claude"]);
-    eventually("turn failed and term failed once", || {
+    paused_until("turn failed and term failed once", || {
         h.calls("codex").len() == 1
             && h.bus
                 .release_record("claude")
@@ -503,7 +503,7 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     })
     .await;
     let unrelated = h.bus.push("claude", disk_notice());
-    eventually("unrelated refresh after failed term", || {
+    paused_until("unrelated refresh after failed term", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| rec.held.contains(&unrelated))
@@ -520,33 +520,33 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
             .is_some_and(|rec| rec.decisions.contains_key(&seq) && rec.notices.len() == 1),
         "failed term decision and pending notice survive refresh"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     h.bus.redeliver("claude", seq, term_note);
     let (tx, j) = h.start(&["claude"]);
-    eventually("retried term succeeds", || h.bus.events(seq) == [Ev::Term]).await;
+    paused_until("retried term succeeds", || h.bus.events(seq) == [Ev::Term]).await;
     assert_eq!(
         h.calls("codex").len(),
         1,
         "no second turn after failed term"
     );
-    eventually("dead-letter notice sent once", || {
+    paused_until("dead-letter notice sent once", || {
         h.bus.sent_containing("[bridge] Dead letter:").len() == 1
     })
     .await;
-    eventually("release record empties", || {
+    paused_until("release record empties", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6159253333 (inbox_record.rs:376): a saved TERM decision and its pending notice
 /// survive an unrelated tick settling first, and are carried out when the delayed
 /// redelivery finally arrives.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
 
@@ -588,11 +588,11 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     let (tx, j) = h.start(&["claude"]);
     // An unrelated held note and tick settle before `delayed` comes back.
     let held = h.bus.push("claude", disk_notice());
-    eventually("held", || h.bus.progressed(held)).await;
+    paused_until("held", || h.bus.progressed(held)).await;
     let tick = h
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
-    eventually("unrelated tick settles", || {
+    paused_until("unrelated tick settles", || {
         h.bus.events(tick) == [Ev::Ack] && h.bus.events(held) == [Ev::Ack]
     })
     .await;
@@ -611,25 +611,25 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
         delayed,
         message(Kind::Note, "coord", "[coord] Alert: delayed note"),
     );
-    eventually("delayed delivery terminated", || {
+    paused_until("delayed delivery terminated", || {
         h.bus.events(delayed) == [Ev::Term]
     })
     .await;
     assert_eq!(h.calls("codex").len(), 1, "delayed delivery never ran");
-    eventually("delayed dead-letter notice sent", || {
+    paused_until("delayed dead-letter notice sent", || {
         h.bus
             .sent_containing("[bridge] Dead letter: delayed failure")
             .len()
             == 1
     })
     .await;
-    eventually("release record empties", || {
+    paused_until("release record empties", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6159253333 (inbox_record.rs:46): `CannotStart` stays distinct from `DeadLetter`
@@ -718,7 +718,7 @@ async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial
 /// persisted across termination, failed sends, lost send replies and restarts, reusing
 /// the same stable message ID until publication is confirmed. A post-term release-write
 /// failure before a crash is reconciled via the consumer's `ack_floor` on restart.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_id() {
     // Part 1: dead-letter TERM succeeds while send fails; restart recovers and sends once.
     let mut h = harness();
@@ -731,7 +731,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         message(Kind::Note, "coord", "[coord] Alert: send fails after term"),
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "terminated with pending dead-letter notice persisted",
         || {
             h.bus.events(failing) == [Ev::Term]
@@ -744,12 +744,12 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
     )
     .await;
     assert!(h.bus.sent_containing("[bridge] Dead letter:").is_empty());
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Restart with sends working: notice is recovered at startup with no redelivery.
     h.bus.fail_sends(Kind::Note, 0);
     let (tx, j) = h.start(&["claude"]);
-    eventually("dead-letter notice recovered after restart", || {
+    paused_until("dead-letter notice recovered after restart", || {
         h.bus.sent_containing("[bridge] Dead letter:").len() == 1
     })
     .await;
@@ -761,13 +761,13 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         .filter(|(id, _)| id == &dl_id)
         .collect();
     assert!(dl_calls.len() >= 2, "retried with stable ID: {dl_calls:?}");
-    eventually("release record empties", || {
+    paused_until("release record empties", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 2: cannot-start notice whose first send commits on the hub but loses its reply
     // is reconciled via `retained_note` on retry without publishing a duplicate.
@@ -782,7 +782,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         message(Kind::Note, "coord", "[coord] Alert: lost send reply"),
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually("terminated and reconciled lost send reply", || {
+    paused_until("terminated and reconciled lost send reply", || {
         h.bus.events(missing) == [Ev::Term]
             && h.bus
                 .release_record("claude")
@@ -806,7 +806,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         1,
         "exactly one notice delivered"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 3: TERM succeeded on the hub, post-term release write failed before crash;
     // on restart, consumer `ack_floor` reconciles `seq` and delivers the pending notice.
@@ -847,7 +847,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
     );
     h.bus.set_settled_through("claude", settled);
     let (tx, j) = h.start(&["claude"]);
-    eventually("reconciled via ack_floor and sent notice", || {
+    paused_until("reconciled via ack_floor and sent notice", || {
         h.bus
             .sent_containing("[bridge] Dead letter: settled before crash")
             .len()
@@ -857,7 +857,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
                 .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6159253333: the notice for notes that cannot start is sent once they are
@@ -897,7 +897,7 @@ async fn a_cannot_start_notice_follows_termination() {
 /// r6 6158102452 and 6159253333: an adopted restart date is retired with its own
 /// delivery. A tick that settles first leaves it, and it lasts until the delayed
 /// redelivery is handled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn adopted_restart_dates_retire_with_their_own_delivery() {
     use hgl_ai_bus::InboxHeld;
 
@@ -912,7 +912,7 @@ async fn adopted_restart_dates_retire_with_their_own_delivery() {
         },
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually("the previous hold is adopted", || {
+    paused_until("the previous hold is adopted", || {
         h.bus
             .held_records("claude")
             .first()
@@ -922,15 +922,15 @@ async fn adopted_restart_dates_retire_with_their_own_delivery() {
     let restart = h.bus.held_records("claude")[0].0.settling[&former];
     // An unrelated tick settles before the former hold comes back.
     let held = h.bus.push("claude", disk_notice());
-    eventually("held", || h.bus.progressed(held)).await;
+    paused_until("held", || h.bus.progressed(held)).await;
     let tick = h
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
-    eventually("the tick settles", || {
+    paused_until("the tick settles", || {
         h.bus.events(tick) == [Ev::Ack] && h.bus.events(held) == [Ev::Ack]
     })
     .await;
-    eventually("the restart date stands", || {
+    paused_until("the restart date stands", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| rec.settling.get(&former) == Some(&restart))
@@ -942,24 +942,24 @@ async fn adopted_restart_dates_retire_with_their_own_delivery() {
         former,
         message(Kind::Note, "coord", "[coord] Alert: forwarded now"),
     );
-    eventually("handled", || h.bus.events(former) == [Ev::Ack]).await;
+    paused_until("handled", || h.bus.events(former) == [Ev::Ack]).await;
     for (rec, acked) in h.bus.held_records("claude") {
         if acked.contains(&held) && !acked.contains(&former) {
             assert_eq!(rec.settling.get(&former), Some(&restart), "{rec:?}");
         }
     }
-    eventually("retired after its ack", || {
+    paused_until("retired after its ack", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| !rec.settling.contains_key(&former))
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6159253333: a legal record near the KV limit, mostly owed sequences, keeps its
 /// hold's restart date on adoption. The record lists only the oldest owed deliveries.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_near_limit_mixed_record_keeps_its_restart_date() {
     use hgl_ai_bus::InboxHeld;
 
@@ -978,7 +978,7 @@ async fn a_near_limit_mixed_record_keeps_its_restart_date() {
     );
     h.bus.set_held_record("claude", previous);
     let (tx, j) = h.start(&["claude"]);
-    eventually("adopted", || !h.bus.held_records("claude").is_empty()).await;
+    paused_until("adopted", || !h.bus.held_records("claude").is_empty()).await;
     let adopted = h.bus.held_records("claude")[0].0.clone();
     assert!(
         adopted.settling.contains_key(&hold),
@@ -991,13 +991,13 @@ async fn a_near_limit_mixed_record_keeps_its_restart_date() {
         "the oldest owed are kept"
     );
     assert!(serde_json::to_string(&adopted).unwrap().len() < hgl_ai_bus::MAX_VALUE_BYTES);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6160003185: an adopted delivery acked directly (here a note of a task that has
 /// since ended, acked as moot) retires its restart date once the ack is confirmed. An
 /// unconfirmed ack keeps it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_confirmed_direct_ack_retires_an_adopted_date() {
     use crate::BusApi;
     use hgl_ai_bus::InboxHeld;
@@ -1025,22 +1025,22 @@ async fn a_confirmed_direct_ack_retires_an_adopted_date() {
     );
     h.bus.lose_ack_reply(unconfirmed);
     let (tx, j) = h.start(&["claude"]);
-    eventually("both acked directly", || {
+    paused_until("both acked directly", || {
         h.bus.events(confirmed) == [Ev::Ack] && h.bus.events(unconfirmed) == [Ev::Ack]
     })
     .await;
-    eventually("the confirmed one's date is retired", || {
+    paused_until("the confirmed one's date is retired", || {
         h.bus.held_record("claude").is_some_and(|rec| {
             !rec.settling.contains_key(&confirmed) && rec.settling.contains_key(&unconfirmed)
         })
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6160003185: a legal record whose settling entries fill it keeps every date when a
 /// restart adopts its hold. The dates merge onto the latest, so none moves earlier.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_record_full_of_settling_dates_keeps_them_on_adoption() {
     use hgl_ai_bus::InboxHeld;
 
@@ -1070,7 +1070,7 @@ async fn a_record_full_of_settling_dates_keeps_them_on_adoption() {
     assert!(size > hgl_ai_bus::MAX_VALUE_BYTES - 16, "{size}");
     h.bus.set_held_record("claude", previous.clone());
     let (tx, j) = h.start(&["claude"]);
-    eventually("adopted", || !h.bus.held_records("claude").is_empty()).await;
+    paused_until("adopted", || !h.bus.held_records("claude").is_empty()).await;
     let adopted = h.bus.held_records("claude")[0].0.clone();
     assert!(serde_json::to_string(&adopted).unwrap().len() <= hgl_ai_bus::MAX_VALUE_BYTES);
     assert_eq!(
@@ -1082,7 +1082,7 @@ async fn a_record_full_of_settling_dates_keeps_them_on_adoption() {
         assert!(adopted.settling[seq] >= *at, "{seq} moved earlier");
     }
     assert!(adopted.settling[&base] >= before);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 receipt 15704: when a task's end stops a turn that then fails, the notes sent
@@ -1480,7 +1480,7 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
     stop(tx, run).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -1527,7 +1527,7 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
         waiting.push(seq);
     }
     let (tx, j) = h.start(&["claude"]);
-    eventually("routine notes held alive", || {
+    paused_until("routine notes held alive", || {
         waiting.iter().all(|s| h.bus.progressed(*s))
     })
     .await;
@@ -1549,7 +1549,7 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
             "[coord] Alert: a review needs attention",
         ),
     );
-    eventually("alert wakes immediately", || {
+    paused_until("alert wakes immediately", || {
         h.bus.events(alert) == [Ev::Ack]
     })
     .await;
@@ -1557,13 +1557,13 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
     assert_eq!(calls.len(), 1);
     assert!(calls[0].stdin.contains("[coord] Alert:"));
     assert!(!calls[0].stdin.contains("digest content"));
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
     assert!(
         waiting
             .iter()
             .all(|s| matches!(&h.bus.events(*s)[..], [Ev::Nak(_)]))
     );
-    eventually("originals returned to durable inbox", || {
+    paused_until("originals returned to durable inbox", || {
         h.bus.queued("claude") == waiting.len()
     })
     .await;
@@ -1571,7 +1571,7 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
     let (tx, j) = h.start(&["claude"]);
-    eventually("tick settled", || h.bus.events(tick) == [Ev::Ack]).await;
+    paused_until("tick settled", || h.bus.events(tick) == [Ev::Ack]).await;
     assert!(
         waiting
             .iter()
@@ -1607,7 +1607,7 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
         (Kind::Done, "operator", "operator instruction"),
     ] {
         let seq = h.bus.push("claude", message(kind, sender, body));
-        eventually("decision starts its turn", || {
+        paused_until("decision starts its turn", || {
             h.bus.events(seq) == [Ev::Ack]
         })
         .await;
@@ -1619,7 +1619,7 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
         unknown,
         message(Kind::Unknown, "r1", "future decision"),
     );
-    eventually("an unknown delivery wakes", || {
+    paused_until("an unknown delivery wakes", || {
         h.bus.events(unknown) == [Ev::Ack]
     })
     .await;
@@ -1627,7 +1627,7 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
     let next = h
         .bus
         .push("claude", message(Kind::Tick, "console", "next tick"));
-    eventually("another tick", || h.bus.events(next) == [Ev::Ack]).await;
+    paused_until("another tick", || h.bus.events(next) == [Ev::Ack]).await;
     assert!(
         !h.calls("codex")
             .last()
@@ -1637,14 +1637,14 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
     );
     turns.push((Kind::Tick, next));
     assert_eq!(h.bus.controller_turns(), turns);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6163310921 (P1 · Fence release writes across seat takeover): when an old bridge
 /// pauses during settlement and a replacement takes over the seat lease and persists its
 /// own decision, the old bridge's delayed write fails with `Conflict`, stops the old
 /// writer immediately, and never erases the replacement's confirmed decision.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
     use hgl_ai_bus::{InboxRelease, ReleaseDecision, ReleaseEntry, ReleaseFence};
 
@@ -1657,7 +1657,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
     // Start Bridge A; let it adopt the release record and finish the turn, pausing it
     // right as it attempts to commit its release decision.
     let (tx_a, j_a) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "Bridge A adopted release fence and acked initial note",
         || {
             h.bus
@@ -1675,7 +1675,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: paused settlement"),
     );
-    eventually("Bridge A paused inside inbox_release_update", || {
+    paused_until("Bridge A paused inside inbox_release_update", || {
         h.bus.release_updates_held() == 1
     })
     .await;
@@ -1707,7 +1707,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
     // Resume Bridge A: its stale CAS write fails with Conflict, it detects displacement,
     // stops without acking `seq_paused`, and leaves the replacement's decision untouched.
     h.bus.release_release_updates();
-    eventually("Bridge A stops after detecting displacement", || {
+    paused_until("Bridge A stops after detecting displacement", || {
         h.bus.lease_stops().contains_key(&seat("claude"))
     })
     .await;
@@ -1720,7 +1720,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
         Some(replacement),
         "replacement decision must remain intact"
     );
-    stop(tx_a, j_a).await;
+    stop_paused(tx_a, j_a).await;
 }
 
 /// r5 6163310921 (P1 · Reconcile pending settlements after startup):
@@ -1730,7 +1730,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
 ///   its pending notice.
 /// - Part 2: a lost TERM confirmation reply keeps the decision pending until consumer
 ///   `ack_floor` confirms settlement, then clears the decision and sends the notice once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_after_consumer_info_error()
  {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
@@ -1779,7 +1779,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     h.bus.set_settled_through("claude", 0);
     h.bus.fail_settled_through(1);
     let (tx, j) = h.start(&["claude"]);
-    eventually("seq 1 acked while seq 2 still awaits floor", || {
+    paused_until("seq 1 acked while seq 2 still awaits floor", || {
         h.bus.events(seq1) == [Ev::Ack]
     })
     .await;
@@ -1791,7 +1791,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     );
     // Advance floor to seq2 (as JetStream does once seq1 acks).
     h.bus.set_settled_through("claude", seq2);
-    eventually(
+    paused_until(
         "seq 2 reconciled via periodic ack_floor retry and notice sent once",
         || {
             h.bus
@@ -1804,7 +1804,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
         },
     )
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 2: lost TERM reply keeps decision pending until ack_floor proves termination.
     let mut h = harness();
@@ -1818,7 +1818,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     h.bus.lose_term_reply(seq);
     h.bus.set_settled_through("claude", 0);
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "term attempted but reply lost; decision kept pending",
         || {
             h.bus.events(seq) == [Ev::Term]
@@ -1834,7 +1834,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     );
     // Once consumer ack_floor reflects the applied TERM, bridge reconciles and sends notice.
     h.bus.set_settled_through("claude", seq);
-    eventually(
+    paused_until(
         "lost TERM reply reconciled via ack_floor and dead-letter notice sent",
         || {
             h.bus.sent_containing("[bridge] Dead letter:").len() == 1
@@ -1844,14 +1844,14 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
         },
     )
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6163310921 (P1 · Recover publication beyond the duplicate window): when a pending
 /// notice commits to `HGL_NOTES`, its reply is lost, and the bridge restarts after the
 /// 24-hour JetStream duplicate window has expired, `retained_note` reconciles the prior
 /// publication so no second notice is published.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expires() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -1866,12 +1866,12 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
         message(Kind::Note, "coord", "[coord] Alert: expired dup window"),
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually("first send committed on stream", || {
+    paused_until("first send committed on stream", || {
         h.bus.events(seq) == [Ev::Term]
             && h.bus.sent_containing("cannot start a turn in").len() == 1
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Re-seed the notice as if the bridge crashed right after the first publish committed
     // and BEFORE clearing `InboxRelease`, then expire the duplicate window so a naive
@@ -1903,7 +1903,7 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
     let calls_before = h.bus.sent_id_calls().len();
 
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "restarted bridge reconciles via retained_note and clears",
         || {
             h.bus
@@ -1922,7 +1922,7 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
         1,
         "no duplicate notice published after duplicate window expired"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6163310921 (P1 · Keep release persistence within the KV limit; P2 · Share the
@@ -1932,7 +1932,7 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
 ///   and drain cleanly within `MAX_VALUE_BYTES`.
 /// - Part 2: a multi-note `CannotStart` batch shares a single `Arc<PendingNotice>` and
 ///   issues only one `inbox_release_notice_put` for the whole group.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
     // Part 1: 16 x 64 KiB dead-letter bodies.
     let mut h = harness();
@@ -1948,7 +1948,7 @@ async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
         );
     }
     let (tx, j) = h.start(&["claude"]);
-    eventually("all 16 large dead letters terminated and noticed", || {
+    paused_until("all 16 large dead letters terminated and noticed", || {
         seqs.iter().all(|s| h.bus.events(*s) == [Ev::Term])
             && h.bus.sent_containing("[bridge] Dead letter:").len() == 16
             && h.bus
@@ -1956,7 +1956,7 @@ async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
                 .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 2: a 12-note CannotStart batch writes ONE shared notice KV record.
     let mut h = harness();
@@ -1972,7 +1972,7 @@ async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
         ));
     }
     let (tx, j) = h.start(&["claude"]);
-    eventually("all 12 cannot-start notes terminated with 1 notice", || {
+    paused_until("all 12 cannot-start notes terminated with 1 notice", || {
         seqs.iter().all(|s| h.bus.events(*s) == [Ev::Term])
             && h.bus.sent_containing("cannot start a turn in").len() == 1
             && h.bus
@@ -1985,7 +1985,7 @@ async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
         1,
         "cannot-start batch shares one notice record instead of cloning per delivery"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// Whether SIGSTOP has taken effect on the nats-server child: `waitpid` reports the
@@ -2292,7 +2292,7 @@ async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() 
 /// `adopt_release_record` reads the KV revision BEFORE confirming the seat lease, then
 /// CAS-updates that revision. A takeover on EITHER side of lease confirmation stops the
 /// stale bridge without overwriting the replacement's fence.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
     use hgl_ai_bus::{InboxRelease, ReleaseDecision, ReleaseEntry, ReleaseFence};
 
@@ -2320,7 +2320,7 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
     headless_controller(&mut h);
     h.bus.hold_release_gets();
     let (tx, j) = h.start(&["claude"]);
-    eventually("Bridge A paused after inbox_release_get", || {
+    paused_until("Bridge A paused after inbox_release_get", || {
         h.bus.release_gets_held() == 1
     })
     .await;
@@ -2328,7 +2328,7 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
         .steal_lease(&hgl_ai_proto::seat_lock_key(&seat("claude")), "replacement");
     h.bus.set_release_record("claude", replacement.clone());
     h.bus.release_release_gets();
-    eventually(
+    paused_until(
         "Bridge A stops at confirm_seat_lease without writing gen 3",
         || h.bus.lease_stops().contains_key(&seat("claude")),
     )
@@ -2338,14 +2338,14 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
         Some(replacement.clone()),
         "replacement generation 2 must remain intact (takeover before lease confirmation)"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part B: takeover occurs BETWEEN `confirm_seat_lease` and `inbox_release_update`.
     let mut h = harness();
     headless_controller(&mut h);
     h.bus.hold_release_updates();
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "Bridge A paused after confirm_seat_lease, before CAS",
         || h.bus.release_updates_held() == 1,
     )
@@ -2354,7 +2354,7 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
         .steal_lease(&hgl_ai_proto::seat_lock_key(&seat("claude")), "replacement");
     h.bus.set_release_record("claude", replacement.clone());
     h.bus.release_release_updates();
-    eventually("Bridge A stops after CAS Conflict + LeaseLost", || {
+    paused_until("Bridge A stops after CAS Conflict + LeaseLost", || {
         h.bus.lease_stops().contains_key(&seat("claude"))
     })
     .await;
@@ -2363,14 +2363,14 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
         Some(replacement),
         "replacement generation 2 must remain intact (takeover after lease confirmation)"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6163723246 (P1 · Drain saved settlements when the index is full): when the release
 /// index is filled up to `RELEASE_VALUE_LIMIT` and a new dead-letter item cannot fit yet,
 /// already-persisted saved ACKs still settle immediately, freeing room so the new dead
 /// letter then persists, terminates, and sends its notice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn saved_settlement_drains_when_release_index_is_full() {
     use hgl_ai_bus::{
         InboxRelease, RELEASE_VALUE_LIMIT, ReleaseDecision, ReleaseEntry, ReleaseFence,
@@ -2425,7 +2425,7 @@ async fn saved_settlement_drains_when_release_index_is_full() {
     h.script("codex", "echo fail >&2; exit 9");
     h.bus.set_release_record("claude", full);
     let (tx, j) = h.start(&["claude"]);
-    eventually("bridge adopted full release index", || {
+    paused_until("bridge adopted full release index", || {
         h.bus
             .release_record("claude")
             .and_then(|r| r.fence)
@@ -2439,11 +2439,11 @@ async fn saved_settlement_drains_when_release_index_is_full() {
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: new dead letter"),
     );
-    eventually("new dead letter ran and is waiting on full index", || {
+    paused_until("new dead letter ran and is waiting on full index", || {
         h.calls("codex").len() == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    settle(Duration::from_millis(300)).await;
     assert!(
         h.bus.events(new_dead).is_empty(),
         "new dead letter cannot terminate before persisting"
@@ -2461,7 +2461,7 @@ async fn saved_settlement_drains_when_release_index_is_full() {
             message(Kind::Note, "coord", "[coord] Alert: saved ack"),
         );
     }
-    eventually(
+    paused_until(
         "saved ACKs drained and freed space for new dead letter",
         || {
             saved_seqs.iter().all(|s| h.bus.events(*s) == [Ev::Ack])
@@ -2471,14 +2471,14 @@ async fn saved_settlement_drains_when_release_index_is_full() {
     )
     .await;
     assert_eq!(h.calls("codex").len(), 1, "saved ACKs never ran turns");
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6163723246 (P1 · Recover a cannot-start group between chunks): after Chunk 1 has
 /// terminated and cleared its `decisions`, leaving only the suffix in `notices[id].wait_for`,
 /// a restarted bridge keeps the fresh notice, terminates the redelivered suffix without
 /// running a turn, and publishes the one shared cannot-start notice.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn cannot_start_group_recovers_across_restart_between_chunks() {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice};
 
@@ -2515,7 +2515,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
     );
 
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "restarted bridge kept fresh group notice across startup prune",
         || {
             h.bus
@@ -2541,7 +2541,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
         suffix_b,
         message(Kind::Note, "coord", "[coord] Alert: suffix b"),
     );
-    eventually(
+    paused_until(
         "suffix terminated and shared cannot-start notice sent once",
         || {
             h.bus.events(suffix_a) == [Ev::Term]
@@ -2558,7 +2558,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
         h.calls("codex").is_empty(),
         "recovered suffix must never run a turn"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6163723246 & 6164097737 (P2 · Reclaim every interrupted or finished notice payload):
@@ -2567,7 +2567,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
 /// - Part 2: crash between Phase 1 (`reserved_slots`) + Phase 2 (`notice_put`) and Phase 3
 ///   index commit recovers EVERY interrupted slot regardless of holes (slot 1 with slot 0
 ///   empty) or count (70 reserved slots past the old 64-slot cap).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put() {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice};
 
@@ -2583,7 +2583,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
         message(Kind::Note, "coord", "[coord] Alert: purge fails"),
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually("notice sent and slot 0 persisted in purge_slots", || {
+    paused_until("notice sent and slot 0 persisted in purge_slots", || {
         h.bus.events(seq) == [Ev::Term]
             && h.bus.sent_containing("cannot start a turn in").len() == 1
             && h.bus
@@ -2592,11 +2592,11 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
             && h.bus.release_notice_live("claude", 0)
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     h.bus.fail_notice_purges(0);
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "restarted bridge purges slot 0 and empties purge_slots",
         || {
             !h.bus.release_notice_live("claude", 0)
@@ -2606,7 +2606,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
         },
     )
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 2a: lone interrupted payload at slot 1 with slot 0 empty (hole before orphan).
     let mut h = harness();
@@ -2635,7 +2635,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
     );
     assert!(h.bus.release_notice_live("claude", 1));
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "startup recovery purges reserved slot 1 across empty slot 0 hole",
         || {
             !h.bus.release_notice_live("claude", 1)
@@ -2645,7 +2645,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
         },
     )
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Part 2b: 70 interrupted payload writes (slots 0..70, including slots 65..69 above
     // the former 64-slot sweep limit) are ALL recovered and purged on restart.
@@ -2677,7 +2677,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
         },
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "startup recovery purges all 70 interrupted notice slots",
         || {
             (0..70u64).all(|s| !h.bus.release_notice_live("claude", s))
@@ -2687,7 +2687,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
         },
     )
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 6164097737 (P1 · Fence writes and purges of reusable notice slots):
@@ -2699,7 +2699,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
 ///   while Bridge B takes over, purges slot 0, and reuses slot 0 for a new notice. When
 ///   Bridge A resumes, its delayed purge fails with `Conflict`, stops Bridge A, and leaves
 ///   Bridge B's reused slot 0 live and intact.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseFence};
 
@@ -2710,7 +2710,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         .bins
         .insert(Runtime::Codex, h.bin.join("missing-codex"));
     let (tx_a, j_a) = h.start(&["claude"]);
-    eventually("Bridge A adopted gen 1", || {
+    paused_until("Bridge A adopted gen 1", || {
         h.bus
             .release_record("claude")
             .and_then(|r| r.fence)
@@ -2723,7 +2723,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: paused slot put"),
     );
-    eventually("Bridge A reserved slot 0 and paused in notice_put", || {
+    paused_until("Bridge A reserved slot 0 and paused in notice_put", || {
         h.bus.notice_puts_held() == 1
             && h.bus
                 .release_record("claude")
@@ -2767,7 +2767,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
     // Resume Bridge A: its delayed put at rev 0 fails with Conflict, A stops immediately,
     // and B's slot-0 payload and gen-2 index remain untouched.
     h.bus.unblock_notice_puts();
-    eventually("Bridge A stopped after slot-put conflict", || {
+    paused_until("Bridge A stopped after slot-put conflict", || {
         h.bus
             .lease_stops()
             .get(&controller)
@@ -2789,7 +2789,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         Some(b_index),
         "Bridge B's gen-2 index stays intact"
     );
-    stop(tx_a, j_a).await;
+    stop_paused(tx_a, j_a).await;
 
     // Part B: delayed `inbox_release_notice_purge` cannot purge B's reused slot 0.
     let mut h = harness();
@@ -2798,7 +2798,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         .bins
         .insert(Runtime::Codex, h.bin.join("missing-codex"));
     let (tx_a, j_a) = h.start(&["claude"]);
-    eventually("Bridge A adopted gen 1 (Part B)", || {
+    paused_until("Bridge A adopted gen 1 (Part B)", || {
         h.bus
             .release_record("claude")
             .and_then(|r| r.fence)
@@ -2811,7 +2811,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: paused slot purge"),
     );
-    eventually(
+    paused_until(
         "Bridge A sent notice and paused inside inbox_release_notice_purge",
         || {
             h.bus.events(seq_b) == [Ev::Term]
@@ -2863,7 +2863,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
     // Resume Bridge A: its delayed purge at `a_slot_rev` fails with Conflict, A stops
     // immediately, and B's reused slot 0 stays live and intact.
     h.bus.unblock_notice_purges();
-    eventually("Bridge A stopped after slot-purge conflict", || {
+    paused_until("Bridge A stopped after slot-purge conflict", || {
         h.bus.lease_stops().contains_key(&controller)
     })
     .await;
@@ -2877,7 +2877,7 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
         Some(b2_index),
         "Bridge B's gen-2 index stays intact"
     );
-    stop(tx_a, j_a).await;
+    stop_paused(tx_a, j_a).await;
 }
 
 /// r5 6163723246 & 6164097737 (P1 · Reserve CAS headers; P2 · Leave room for the next
@@ -3015,7 +3015,7 @@ async fn live_release_cas_boundary_and_chunking_on_jetstream() {
 /// CAS-purges only that exact revision. A takeover either BEFORE ownership confirmation
 /// (while inspecting the slot) or AFTER ownership confirmation (before the retry purge)
 /// stops the stale bridge and leaves the replacement's pending notice intact.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_ownership_check() {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseFence};
 
@@ -3051,7 +3051,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
     );
     h.bus.hold_notice_states();
     let (tx_a, j_a) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "Bridge A hit purge Conflict and paused in inbox_release_notice_state",
         || h.bus.notice_states_held() == 1,
     )
@@ -3078,7 +3078,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
     h.bus.set_release_record("claude", b_index.clone());
 
     h.bus.unblock_notice_states();
-    eventually(
+    paused_until(
         "Bridge A stopped at confirm_fence_ownership without purging B's notice",
         || h.bus.lease_stops().contains_key(&controller),
     )
@@ -3093,7 +3093,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
         Some(b_index),
         "Part A: replacement index stays intact"
     );
-    stop(tx_a, j_a).await;
+    stop_paused(tx_a, j_a).await;
 
     // Part B: Bridge A reads `a_rev` and confirms ownership, then pauses right before the
     // retry CAS purge at `a_rev`. Replacement takes over, purges `a_rev`, and writes its
@@ -3114,14 +3114,14 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
     );
     h.bus.hold_notice_states();
     let (tx_a, j_a) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "Bridge A paused in inbox_release_notice_state (Part B)",
         || h.bus.notice_states_held() == 1,
     )
     .await;
     h.bus.hold_notice_purges();
     h.bus.unblock_notice_states();
-    eventually(
+    paused_until(
         "Bridge A confirmed ownership and paused before retry CAS purge at a2_rev",
         || h.bus.notice_purges_held() == 1,
     )
@@ -3148,7 +3148,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
     h.bus.set_release_record("claude", b2_index.clone());
 
     h.bus.unblock_notice_purges();
-    eventually("Bridge A stopped after retry CAS purge Conflict", || {
+    paused_until("Bridge A stopped after retry CAS purge Conflict", || {
         h.bus.lease_stops().contains_key(&controller)
     })
     .await;
@@ -3162,7 +3162,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
         Some(b2_index),
         "Part B: replacement index stays intact"
     );
-    stop(tx_a, j_a).await;
+    stop_paused(tx_a, j_a).await;
 }
 
 /// r5 forge review 5569 (P1 · `inbox_record.rs:1625`): when Phase 3 commits the final
@@ -3170,7 +3170,7 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
 /// cannot read the hub, the retry timer reconciles the broker record BEFORE syncing dirty
 /// local state or purging slots. Stopping before TERM and restarting carries out the saved
 /// decision without re-running the handled delivery.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survives_restart() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -3179,7 +3179,7 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
     h.script("codex", "echo fail >&2; exit 9");
 
     let (tx_a, j_a) = h.start(&["claude"]);
-    eventually("Bridge A adopted gen 1", || {
+    paused_until("Bridge A adopted gen 1", || {
         h.bus
             .release_record("claude")
             .and_then(|r| r.fence)
@@ -3192,7 +3192,7 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: lost phase 3 reply"),
     );
-    eventually(
+    paused_until(
         "Bridge A ran once, committed Phase 1 reservation, and paused before Phase 2 put",
         || {
             h.calls("codex").len() == 1
@@ -3212,7 +3212,7 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
     h.bus.fail_term(seq, usize::MAX);
     h.bus.unblock_notice_puts();
 
-    eventually(
+    paused_until(
         "retry timer reconciled committed Phase 3 record and dropped seq from owed",
         || {
             h.bus
@@ -3222,7 +3222,7 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
     )
     .await;
     // Allow several retry ticks to run while TERM still fails.
-    tokio::time::sleep(Duration::from_millis(180)).await;
+    settle(Duration::from_millis(180)).await;
     assert!(
         h.bus.events(seq).is_empty(),
         "TERM is still blocked before restart"
@@ -3263,7 +3263,7 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
     );
 
     // Simulate crash before TERM, then restart a fresh bridge and redeliver `seq`.
-    stop(tx_a, j_a).await;
+    stop_paused(tx_a, j_a).await;
     h.bus.fail_term(seq, 0);
     let (tx_b, j_b) = h.start(&["claude"]);
     h.bus.redeliver(
@@ -3271,7 +3271,7 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
         seq,
         message(Kind::Note, "coord", "[coord] Alert: lost phase 3 reply"),
     );
-    eventually(
+    paused_until(
         "restarted bridge terminated saved decision and sent dead-letter notice once",
         || {
             h.bus.events(seq) == [Ev::Term]
@@ -3286,13 +3286,13 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
         1,
         "handled delivery must never run a second turn after restart"
     );
-    stop(tx_b, j_b).await;
+    stop_paused(tx_b, j_b).await;
 }
 
 /// r5 forge review 5569 (P2 · `completion.rs:414`): ordinary (non-headless) seats have no
 /// durable release index and keep one cannot-start notice per failed turn across the
 /// 256/257 delivery boundary.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
     for count in [256usize, 257usize] {
         let mut h = harness();
@@ -3308,7 +3308,7 @@ async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
             })
             .collect();
         let (tx, j) = h.start(&["w1"]);
-        eventually(
+        paused_until(
             "all deliveries terminated and cannot-start notice sent",
             || {
                 seqs.iter().all(|&s| h.bus.events(s) == [Ev::Term])
@@ -3316,7 +3316,7 @@ async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
             },
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        settle(Duration::from_millis(150)).await;
         let notices = h.bus.sent_containing("cannot start a turn in");
         assert_eq!(
             notices.len(),
@@ -3329,7 +3329,7 @@ async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
                 .contains(&format!("seq {} note from claude", seqs[0])),
             "notice must reference first delivery for count={count}"
         );
-        stop(tx, j).await;
+        stop_paused(tx, j).await;
     }
 }
 
@@ -3339,7 +3339,7 @@ async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
 /// reservation revision fails with `Conflict` against the committed index, rereads and
 /// adopts the committed notice (or retries cleanly if reads stay lagged), and a fresh
 /// restart before TERM terminates once and delivers the dead-letter notice once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload_across_restart() {
     // Test both 1 lagged recovery read (r5's exact repro) and 6 consecutive lagged reads
     // spanning inline retries and `tick_release_retry`.
@@ -3351,7 +3351,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
         h.script("codex", "echo fail >&2; exit 9");
 
         let (tx_a, j_a) = h.start(&["claude"]);
-        eventually("Bridge A adopted gen 1", || {
+        paused_until("Bridge A adopted gen 1", || {
             h.bus
                 .release_record("claude")
                 .and_then(|r| r.fence)
@@ -3368,7 +3368,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
                 &format!("[coord] Alert: lagged read after lost Phase 3 ({stale_reads})"),
             ),
         );
-        eventually(
+        paused_until(
             "Bridge A ran once, committed Phase 1 reservation, and paused before Phase 2 put",
             || {
                 h.calls("codex").len() == 1
@@ -3390,7 +3390,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
         h.bus.fail_term(seq, usize::MAX);
         h.bus.unblock_notice_puts();
 
-        eventually(
+        paused_until(
             "cleanup-claim CAS conflicted, adopted committed decision+notice, and dropped seq from owed",
             || {
                 h.bus
@@ -3399,7 +3399,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
             },
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        settle(Duration::from_millis(150)).await;
         assert!(
             h.bus.events(seq).is_empty(),
             "stale_reads={stale_reads}: TERM still blocked before restart"
@@ -3423,7 +3423,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
         );
 
         // Crash/stop before TERM, then recover with fresh in-memory state and redeliver.
-        stop(tx_a, j_a).await;
+        stop_paused(tx_a, j_a).await;
         h.bus.fail_term(seq, 0);
         let (tx_b, j_b) = h.start(&["claude"]);
         h.bus.redeliver(
@@ -3435,7 +3435,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
                 &format!("[coord] Alert: lagged read after lost Phase 3 ({stale_reads})"),
             ),
         );
-        eventually(
+        paused_until(
             "fresh restart terminated once, delivered dead-letter notice once, and cleared index",
             || {
                 h.bus.events(seq) == [Ev::Term]
@@ -3450,7 +3450,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
             1,
             "stale_reads={stale_reads}: handled delivery must never run a second turn"
         );
-        stop(tx_b, j_b).await;
+        stop_paused(tx_b, j_b).await;
     }
 }
 
@@ -3461,7 +3461,7 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
 /// failure body (`rev < slot_rev`) must retain the pending notice and retry without
 /// caching, sending, dropping, or purging it, then deliver the committed body once when
 /// reads catch up. A genuinely missing/purged slot at `rev >= slot_rev` still cleans up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_retry() {
     use hgl_ai_bus::{NoticeReason, PendingNotice};
 
@@ -3478,7 +3478,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
         h.script("codex", "echo final failure >&2; exit 9");
 
         let (tx_a, j_a) = h.start(&["claude"]);
-        eventually("Bridge A adopted gen 1", || {
+        paused_until("Bridge A adopted gen 1", || {
             h.bus
                 .release_record("claude")
                 .and_then(|r| r.fence)
@@ -3491,7 +3491,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             message(Kind::Note, "coord", &format!("[coord] Alert: {case}")),
         );
         h.bus.fail_term(seq, usize::MAX);
-        eventually(
+        paused_until(
             "Bridge A persisted decision and notice payload in slot 0 before TERM",
             || {
                 h.calls("codex").len() == 1
@@ -3513,7 +3513,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             .clone();
         let slot_rev = meta.slot_rev;
         assert!(slot_rev > 0, "{case}: slot_rev must be recorded");
-        stop(tx_a, j_a).await;
+        stop_paused(tx_a, j_a).await;
 
         // Inject lagged slot reads below `slot_rev`, then restart with fresh in-memory
         // state and allow TERM to succeed.
@@ -3560,7 +3560,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             seq,
             message(Kind::Note, "coord", &format!("[coord] Alert: {case}")),
         );
-        eventually(
+        paused_until(
             "restarted bridge retained notice across lagged slot reads and sent it once",
             || {
                 h.bus.events(seq) == [Ev::Term]
@@ -3587,7 +3587,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             1,
             "{case}: handled delivery never runs a second turn"
         );
-        stop(tx_b, j_b).await;
+        stop_paused(tx_b, j_b).await;
     }
 
     // Sanity check: if slot 0 truly IS purged at `rev > slot_rev`, cleanup drops the
@@ -3622,12 +3622,12 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
         },
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually(
+    paused_until(
         "genuinely purged slot at rev > slot_rev drops unrecoverable notice and empties index",
         || h.bus.release_record("claude").is_some_and(|r| r.is_empty()),
     )
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 forge review 5816 (P2 · `inbox_record.rs:738`): after generation 2 restarts and
@@ -3636,7 +3636,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
 /// - Part A: recovery (`reconcile_uncertain_release_write`),
 /// - Part B: index-CAS conflict (`put_release_record`),
 /// - Part C: cleanup conflict (`confirm_fence_ownership` in `flush_purge_slots`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn stale_older_generation_read_does_not_displace_current_holder_across_recovery_cleanup_and_cas_conflict()
  {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseFence};
@@ -3662,7 +3662,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         let gen1_rev = h.bus.set_release_record("claude", gen1_rec.clone());
 
         let (tx, j) = h.start(&["claude"]);
-        eventually("gen 2 adopted over gen 1", || {
+        paused_until("gen 2 adopted over gen 1", || {
             h.bus
                 .release_record("claude")
                 .and_then(|r| r.fence)
@@ -3675,7 +3675,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             "claude",
             message(Kind::Note, "coord", "[coord] Alert: gen1 stale recovery"),
         );
-        eventually("gen 2 paused before Phase 2 put", || {
+        paused_until("gen 2 paused before Phase 2 put", || {
             h.calls("codex").len() == 1 && h.bus.notice_puts_held() == 1
         })
         .await;
@@ -3683,7 +3683,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         h.bus.lag_release_reads(gen1_rec, gen1_rev, 2);
         h.bus.unblock_notice_puts();
 
-        eventually(
+        paused_until(
             "Part A: gen 2 ignored stale gen-1 recovery read, terminated seq, and sent notice",
             || {
                 h.bus.events(seq) == [Ev::Term]
@@ -3697,7 +3697,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             !h.bus.lease_stops().contains_key(&controller),
             "Part A: current gen-2 holder must not be falsely displaced by stale gen-1 read"
         );
-        stop(tx, j).await;
+        stop_paused(tx, j).await;
     }
 
     // Part B: index-CAS conflict (`put_release_record`) sees gen 1's older revision.
@@ -3715,7 +3715,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         let gen1_rev = h.bus.set_release_record("claude", gen1_rec.clone());
 
         let (tx, j) = h.start(&["claude"]);
-        eventually("Part B: gen 2 adopted over gen 1", || {
+        paused_until("Part B: gen 2 adopted over gen 1", || {
             h.bus
                 .release_record("claude")
                 .and_then(|r| r.fence)
@@ -3732,7 +3732,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
                 "[coord] Alert: gen1 stale CAS conflict",
             ),
         );
-        eventually(
+        paused_until(
             "Part B: gen 2 reserved slot 0 and paused at Phase 2",
             || {
                 h.calls("codex").len() == 1
@@ -3753,7 +3753,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         h.bus.lag_release_reads(gen1_rec, gen1_rev, 1);
         h.bus.unblock_notice_puts();
 
-        eventually(
+        paused_until(
             "Part B: gen 2 ignored stale gen-1 read on CAS conflict, adopted notice, and sent it",
             || {
                 h.bus.events(seq) == [Ev::Term]
@@ -3767,7 +3767,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             !h.bus.lease_stops().contains_key(&controller),
             "Part B: current gen-2 holder must not be falsely displaced on index-CAS conflict"
         );
-        stop(tx, j).await;
+        stop_paused(tx, j).await;
     }
 
     // Part C: cleanup conflict (`confirm_fence_ownership` in `flush_purge_slots`) sees
@@ -3799,7 +3799,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
 
         h.bus.hold_notice_states();
         let (tx, j) = h.start(&["claude"]);
-        eventually(
+        paused_until(
             "Part C: gen 2 adopted, claimed cleanup, hit purge Conflict, and paused in notice_state",
             || h.bus.notice_states_held() == 1,
         )
@@ -3809,7 +3809,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         h.bus.lag_release_reads(gen1_rec, gen1_rev, 1);
         h.bus.unblock_notice_states();
 
-        eventually(
+        paused_until(
             "Part C: gen 2 rejected stale gen-1 read, retried, purged orphan slot 0, and emptied index",
             || {
                 !h.bus.release_notice_live("claude", 0)
@@ -3823,6 +3823,6 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             !h.bus.lease_stops().contains_key(&controller),
             "Part C: current gen-2 holder must not be falsely displaced on cleanup conflict"
         );
-        stop(tx, j).await;
+        stop_paused(tx, j).await;
     }
 }
