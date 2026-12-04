@@ -93,7 +93,7 @@ pub(crate) fn read_token_file(path: &str) -> Result<String> {
     Ok(token)
 }
 
-fn basic_git_auth(token: &str) -> GitAuth {
+pub(crate) fn basic_git_auth(token: &str) -> GitAuth {
     let encoded = STANDARD.encode(format!("x-access-token:{token}"));
     GitAuth::HttpAuthHeader(format!("Basic {encoded}"))
 }

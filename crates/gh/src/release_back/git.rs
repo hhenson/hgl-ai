@@ -436,6 +436,75 @@ impl ReleaseWorkspace {
         Ok(Some(fetched))
     }
 
+    /// The commit `remote_ref` names on `endpoint`, or `Ok(None)` when it has no such ref.
+    pub async fn remote_ref(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+    ) -> Result<Option<String>> {
+        let ls = self
+            .run_checked(
+                &["ls-remote", "--", &endpoint.url, remote_ref],
+                Some(endpoint),
+                None,
+            )
+            .await?;
+        parse_ls_remote_head(&ls, remote_ref)
+    }
+
+    /// Fetch `remote_ref` with its whole history into `local_ref` (a merge needs the merge
+    /// base, so never shallow): the commit fetched, or `Ok(None)` when the ref is absent.
+    pub async fn fetch_ref_history(
+        &self,
+        endpoint: &GitEndpoint,
+        remote_ref: &str,
+        local_ref: &str,
+    ) -> Result<Option<String>> {
+        if self.remote_ref(endpoint, remote_ref).await?.is_none() {
+            return Ok(None);
+        }
+        let refspec = format!("+{remote_ref}:{local_ref}");
+        self.run_checked(
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--",
+                &endpoint.url,
+                &refspec,
+            ],
+            Some(endpoint),
+            None,
+        )
+        .await?;
+        self.resolve_commit(local_ref).await.map(Some)
+    }
+
+    /// The tree of merging `theirs` into `ours` (Git's `merge-tree --write-tree`), or
+    /// `Ok(None)` when the two conflict.
+    pub async fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
+        hgl_ai_proto::check_head(ours)?;
+        hgl_ai_proto::check_head(theirs)?;
+        let out = self
+            .run_raw(
+                &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
+                None,
+                None,
+            )
+            .await?;
+        match out.status.code() {
+            Some(0) => {
+                let text = String::from_utf8(out.stdout)
+                    .map_err(|_| invalid("git merge-tree produced non-UTF-8"))?;
+                let tree = text.lines().next().unwrap_or_default().trim().to_owned();
+                hgl_ai_proto::check_head(&tree)?;
+                Ok(Some(tree))
+            }
+            Some(1) => Ok(None),
+            _ => Err(invalid("git merge-tree failed")),
+        }
+    }
+
     /// Return the raw commit message of `commit`.
     pub async fn read_commit_message(&self, commit: &str) -> Result<String> {
         hgl_ai_proto::check_head(commit)?;
@@ -792,6 +861,25 @@ impl ReleaseWorkspace {
         args.push(&endpoint.url);
         args.push(&refspec);
         self.run_checked(&args, Some(endpoint), None).await?;
+        Ok(())
+    }
+
+    /// Delete `target_ref` on `endpoint` if it still names `expected_old`.
+    pub async fn delete_ref(
+        &self,
+        endpoint: &GitEndpoint,
+        target_ref: &str,
+        expected_old: &str,
+    ) -> Result<()> {
+        hgl_ai_proto::check_head(expected_old)?;
+        let lease = format!("--force-with-lease={target_ref}:{expected_old}");
+        let refspec = format!(":{target_ref}");
+        self.run_checked(
+            &["push", "--quiet", &lease, "--", &endpoint.url, &refspec],
+            Some(endpoint),
+            None,
+        )
+        .await?;
         Ok(())
     }
 

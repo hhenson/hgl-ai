@@ -63,7 +63,7 @@ fn key_marker(key: &str) -> Result<String> {
 }
 
 /// The error for a write the forge answered with `status`.
-fn refused(what: &str, status: u16) -> Error {
+pub(super) fn refused(what: &str, status: u16) -> Error {
     match status {
         401 | 403 => Error::Auth(format!(
             "the forge refused the write credential for {what} (HTTP {status})"
@@ -79,7 +79,12 @@ fn json_of(what: &str, reply: &Reply) -> Result<Value> {
 
 impl ForgejoForge<'_> {
     /// One authenticated write. The caller maps the status.
-    async fn send(&self, method: Method, relative: &str, body: Option<&Value>) -> Result<Reply> {
+    pub(super) async fn send(
+        &self,
+        method: Method,
+        relative: &str,
+        body: Option<&Value>,
+    ) -> Result<Reply> {
         let token = self
             .token
             .as_deref()
@@ -189,7 +194,7 @@ impl ForgejoForge<'_> {
     }
 
     /// The pull request's head now.
-    async fn head_now(&self, repo: &str, number: u64) -> Result<String> {
+    pub(super) async fn head_now(&self, repo: &str, number: u64) -> Result<String> {
         let pr = self.pr_value(repo, number, MAX_JSON).await?;
         sha_at(&pr, "/head/sha")
             .map(str::to_ascii_lowercase)

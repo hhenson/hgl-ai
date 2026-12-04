@@ -332,6 +332,23 @@ pub struct ReviewThreadComment {
     pub discussion_url: Option<String>,
 }
 
+/// One review of a pull request, as the review record counts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewEvent {
+    pub author: String,
+    pub commit: Option<String>,
+    /// When it was submitted, as the forge gives it (RFC 3339).
+    pub submitted_at: Option<String>,
+}
+
+/// A pull request's conversation and reviews, for its review record (`landed.log`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewActivity {
+    pub comments: Vec<Comment>,
+    /// Empty unless asked for.
+    pub reviews: Vec<ReviewEvent>,
+}
+
 /// Validated exact-head target for landing writes (approval, dismissal, merge).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingTarget {
@@ -413,6 +430,14 @@ pub trait LandingChecks: Sync {
     /// Check whether an automatic (coordinator) landing is still eligible after target
     /// confirmation. Returning `Ok(Some(why))` refuses the merge.
     fn check_automatic(&self) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
+
+    /// The unresolved review findings on `target` at its head, read from the forge right
+    /// before the merge (FORGE-5): `Ok(Some(why))` while one blocks, which refuses the merge.
+    /// An incomplete read is an error. A provider whose merge is one request, judged by the
+    /// gate's read just before, need not call it.
+    fn check_findings(&self) -> impl Future<Output = Result<Option<String>>> + Send {
         async { Ok(None) }
     }
 }
@@ -630,6 +655,15 @@ pub trait Forge: Sync {
         number: u64,
     ) -> impl Future<Output = Result<Vec<Comment>>> + Send;
 
+    /// Every comment on pull request `number`, and every review of it when `reviews`, for its
+    /// review record: complete, or an error.
+    fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> impl Future<Output = Result<ReviewActivity>> + Send;
+
     /// Post a comment on issue or pull request `number`.
     fn post_comment(
         &self,
@@ -709,6 +743,19 @@ pub trait Forge: Sync {
         number: u64,
         request_id: &str,
     ) -> impl Future<Output = Result<MergePoll>> + Send;
+
+    /// Finish the landing of `target` that an earlier attempt of this lander began and left
+    /// after `main` moved (PC-10): `Ok(true)` when the forge now shows it merged at
+    /// `target.head`, `Ok(false)` when nothing of it is pending and the landing goes on as
+    /// usual. Asked only while the caller's landing record holds an intent at that head; a
+    /// provider whose merge is one request has nothing to finish.
+    fn resume_landing(
+        &self,
+        _target: &LandingTarget,
+        _guard: Guard<'_>,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
 }
 
 /// The configured forge adapter for a repository (FORGE-2).
@@ -755,11 +802,12 @@ pub fn for_repo<'a, G: Gh>(
     settings: &'a Settings,
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
-    for_resolved(
+    Ok(for_resolved(
         Some(gh),
         settings.resolved_repo(repo),
         settings.role_credential_for(repo),
-    )
+    )?
+    .with_landing_mirror(settings.landing_mirror(repo)))
 }
 
 impl<'a, G> Adapter<'a, G> {
@@ -768,6 +816,15 @@ impl<'a, G> Adapter<'a, G> {
     pub fn with_hub(self, hub: Option<&'a Bus>) -> Self {
         match (self, hub) {
             (Self::Forgejo(f), Some(hub)) => Self::Forgejo(f.with_findings(hub)),
+            (adapter, _) => adapter,
+        }
+    }
+
+    /// Give the provider the second host its landings are staged on (FORGE-15). A provider
+    /// whose forge keeps its own copy ignores it.
+    pub fn with_landing_mirror(self, mirror: Option<&str>) -> Self {
+        match (self, mirror) {
+            (Self::Forgejo(f), Some(m)) => Self::Forgejo(f.with_landing_mirror(m)),
             (adapter, _) => adapter,
         }
     }
@@ -1071,6 +1128,18 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> Result<ReviewActivity> {
+        match self {
+            Self::Github(f) => f.review_activity(repo, number, reviews).await,
+            Self::Forgejo(f) => f.review_activity(repo, number, reviews).await,
+        }
+    }
+
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.post_comment(repo, number, body).await,
@@ -1142,6 +1211,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         match self {
             Self::Github(f) => f.poll_merge(repo, number, request_id).await,
             Self::Forgejo(f) => f.poll_merge(repo, number, request_id).await,
+        }
+    }
+
+    async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
+        match self {
+            Self::Github(f) => f.resume_landing(target, guard).await,
+            Self::Forgejo(f) => f.resume_landing(target, guard).await,
         }
     }
 }
@@ -1337,6 +1413,16 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.issue_comments(repo, number).await
     }
 
+    async fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> Result<ReviewActivity> {
+        self.guard.check("reading the review record").await?;
+        self.forge.review_activity(repo, number, reviews).await
+    }
+
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.guard.check("posting comment").await?;
         self.forge.post_comment(repo, number, body).await
@@ -1395,6 +1481,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
         self.guard.check("polling merge status").await?;
         self.forge.poll_merge(repo, number, request_id).await
+    }
+
+    async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
+        self.guard.check("finishing an earlier landing").await?;
+        self.forge.resume_landing(target, guard).await
     }
 }
 
