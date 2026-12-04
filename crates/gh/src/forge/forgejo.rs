@@ -1854,8 +1854,16 @@ impl Forge for ForgejoForge<'_> {
                 ),
             };
             if statuses.is_empty() {
-                // No status at all: `{}` and no header (or a header of 0).
-                if page == 1 && header.unwrap_or(0) == 0 {
+                // No status at all: `{}` with no header (or a header of 0), and a body whose
+                // own count agrees. A page that counts statuses it does not carry is refused,
+                // never read as no checks (r6).
+                let body_count = match v.get("total_count") {
+                    None | Some(Value::Null) => 0,
+                    Some(n) => n
+                        .as_u64()
+                        .ok_or_else(|| resp(what, "malformed total_count"))?,
+                };
+                if page == 1 && header.unwrap_or(0) == 0 && body_count == 0 {
                     return Ok(runs);
                 }
                 return Err(resp(what, "empty page before the statuses were complete"));

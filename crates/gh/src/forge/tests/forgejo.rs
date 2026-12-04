@@ -221,8 +221,9 @@ fn status_url(page: usize) -> String {
 
 /// r16 F1: Forgejo's combined status counts its contexts only in `X-Total-Count`; the body's
 /// `total_count` is the page's length. A failing context past the first page (the oldest
-/// sort last) is read; a page of statuses without the header, a header that changes, and an
-/// empty page before the count are refused; a commit with no status (`{}`, no header) has none.
+/// sort last) is read; a page of statuses without the header, a header that changes, an
+/// empty page before the count, and an empty first page whose body counts statuses (r6) are
+/// refused; a commit with no status (`{}`, no header) has none.
 #[tokio::test]
 async fn forgejo_combined_status_counts_contexts_from_the_header() {
     let paged = forgejo(status_page(
@@ -236,14 +237,18 @@ async fn forgejo_combined_status_counts_contexts_from_the_header() {
     assert_eq!(runs[50].name, "ctx-51");
     assert_eq!(runs[50].conclusion.as_deref(), Some("failure"));
 
-    let none = forgejo(status_page(script(), 1, NO_STATUS, None));
-    assert!(
-        none.f
-            .commit_checks("alpha", HEAD)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    // The live zero-status answer, with no header or a header of 0.
+    for header in [None, Some(0)] {
+        let none = forgejo(status_page(script(), 1, NO_STATUS, header));
+        let runs = none.f.commit_checks("alpha", HEAD).await.unwrap();
+        assert!(runs.is_empty(), "{header:?}");
+    }
+
+    // r6: an empty first page whose body counts statuses it does not carry, no header.
+    let counted = |body: Value| forgejo(status_page(script(), 1, &body.to_string(), None));
+    let counted_null = counted(json!({"sha": HEAD, "total_count": 1, "statuses": null}));
+    let counted_empty = counted(json!({"sha": HEAD, "total_count": 1, "statuses": []}));
+    let malformed_count = counted(json!({"sha": "", "total_count": "0", "statuses": null}));
 
     let no_header = forgejo(status_page(script(), 1, &statuses(1..=2, 0), None));
     let changed = forgejo(status_page(
@@ -259,6 +264,9 @@ async fn forgejo_combined_status_counts_contexts_from_the_header() {
         None,
     ));
     for (fx, why) in [
+        (&counted_null, "empty page before"),
+        (&counted_empty, "empty page before"),
+        (&malformed_count, "malformed total_count"),
         (&no_header, "no X-Total-Count"),
         (&changed, "X-Total-Count changed"),
         (&early_end, "empty page before"),
