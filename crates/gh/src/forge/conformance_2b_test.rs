@@ -65,9 +65,10 @@ pub(crate) mod cases {
         assert_eq!(forge.head_commit("alpha", OTHER).await.unwrap(), None);
     }
 
-    /// Scenario C2: the C1 merge, signed by the forge itself with a valid signature. Run only
-    /// by a provider whose forge can sign merges it makes (GitHub today); split from C1 for
-    /// #832 PR 2 by agreement with the suite owner (#830).
+    /// Scenario C2: the C1 merge, made through the forge and signed by it. Applies only where
+    /// the provider makes branch merges through the forge (GitHub); not on Forgejo until
+    /// #919. Split from C1 by the architect's ruling on #832 (comment 31218), the one
+    /// accepted change to #871's suite.
     pub(crate) async fn head_commit_reports_the_forge_signature(forge: &impl Forge) {
         let commit = forge.head_commit("alpha", HEAD).await.unwrap().unwrap();
         assert_eq!(commit.signature_valid, Some(true));

@@ -220,10 +220,9 @@ async fn forgejo_2b_open_pull_evidence_refuses_a_partial_list() {
     cases::open_pull_evidence_refuses_a_partial_list(&fx.f).await;
 }
 
-/// C1 (shared, unchanged) for Forgejo, and Forgejo's own signature facts: an unsigned
-/// merge (Forgejo's `not_signed_commit`, as the fleet forge reports for its merges) is
-/// known not to be forge-signed. C2, the forge-signature case, needs a forge that signs
-/// its merges and is not run for Forgejo (#830 agreement).
+/// C1 (shared, unchanged) for Forgejo. C2 does not apply until #919. A verified,
+/// train-headlined head by a note author is still not taken for the train's own merge,
+/// because Forgejo cannot say the forge made it (PC-12; architect ruling on #832).
 #[tokio::test]
 async fn forgejo_2b_head_commit_reads_a_commit_or_none() {
     let commit = |verification: Value| {
@@ -241,10 +240,10 @@ async fn forgejo_2b_head_commit_reads_a_commit_or_none() {
     let read = fx.f.head_commit("alpha", C_HEAD).await.unwrap().unwrap();
     assert_eq!(
         (read.signature_valid, read.signed_by_forge),
-        (Some(false), Some(false))
+        (Some(false), None)
     );
 
-    // Signed and valid, but whose key Forgejo does not say: not known to be the forge's.
+    // Verified, train-headlined, by a note author: still not the train's merge.
     let signed = json!({"verified": true, "reason": "", "signer": {"name": "x", "email": "x@x"}});
     let fx = forgejo(script().ok(&url, &commit(signed)));
     let read = fx.f.head_commit("alpha", C_HEAD).await.unwrap().unwrap();
@@ -252,4 +251,13 @@ async fn forgejo_2b_head_commit_reads_a_commit_or_none() {
         (read.signature_valid, read.signed_by_forge),
         (Some(true), None)
     );
+    let authors = ["fleet".to_owned()];
+    assert!(crate::table::TrainMerge::from_head(&read, 1, C_HEAD, &authors).is_none());
+    // The same head with the forge's signature would be recognised: the refusal above is
+    // the missing forge fact alone.
+    let forged = crate::forge::HeadCommit {
+        signed_by_forge: Some(true),
+        ..read
+    };
+    assert!(crate::table::TrainMerge::from_head(&forged, 1, C_HEAD, &authors).is_some());
 }
