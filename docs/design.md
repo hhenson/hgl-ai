@@ -3204,10 +3204,10 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   | builder | each builder | read |
   | lander, release | their own users on the hub, as the lander's is today, with the gate's configuration owned by root as now | move `main`; write `public` and release refs |
   | release App's private key (FORGE-10) | the release service's user, alone | push a candidate and move GitHub's `main` on a repository released back |
-  | fleet App's private key | a token service under its own user on the hub | mint installation tokens narrowed to one caller's repositories and permissions: the coordinator (read checks and outside items, reply, start a workflow), the train runner (batch and `pins sync` on a repository GitHub serves), a bridge host, whose `token_file` for a repository GitHub serves is refreshed from it. No ruleset admits this App |
+  | fleet App's private key | a token service under its own user on the hub | mint installation tokens narrowed to one caller's repositories and permissions: the coordinator (read checks and outside items, reply, start a workflow), the release service (read checks and released items, reply, close a released item: FORGE-11), the train runner (batch and `pins sync` on a repository GitHub serves), a bridge host, whose `token_file` for a repository GitHub serves is refreshed from it. No ruleset admits this App |
 
   The coordinator, the train runner and the bridges never hold an App's key. A
-  narrowed installation token is taken to keep its App's ruleset bypass (§12.11), so
+  narrowed installation token keeps its App's ruleset bypass (tested, §12.11), so
   the App that may move a public `main` is a separate one and only the release
   service can mint for it. An installation token expires within the hour, so the
   token service is the one place a credential is issued at run time, which ACCESS-4
@@ -3275,7 +3275,11 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   after checking that M-prev is an ancestor of M. Walking from the last release commit
   instead would list a squashed release's changes twice. Each change is joined to its
   forge pull request for the title and author seats, and to the intake record
-  (FORGE-11) for the public issue it closes, as a `Fixes` line with the public number.
+  (FORGE-11) for the public item it closes, an issue or an outside pull request. The
+  manifest names each such item. An issue also gets a `Fixes` line with the public
+  number; an outside pull request gets none.
+  The `Fixes` lines are the release's public record. Nothing depends on GitHub acting
+  on one: the release closes each item its manifest names (FORGE-11).
   `landed.log` is not the source: it is bounded and holds no titles. The list is stored
   with the release record as its manifest. Text that would make GitHub skip a workflow
   (`[skip ci]` and its variants, a `skip-checks` trailer) is removed from titles.
@@ -3343,7 +3347,7 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   | App, each owned by the owner | Does | Key held by |
   | --- | --- | --- |
   | release App: contents write, the branch writer's only bypass | pushes candidates, moves `main` | the release service alone (FORGE-4) |
-  | fleet App: in no bypass list | reads check runs and outside items, replies, starts a workflow, serves a repository the GitHub provider serves | the token service (FORGE-4) |
+  | fleet App: in no bypass list | reads check runs and outside items, replies, closes a released item (FORGE-11), starts a workflow, serves a repository the GitHub provider serves | the token service (FORGE-4) |
 
   Its pushes start workflows (documented for an App's token). GitHub can suspend an
   App; FORGE-13 says what that stops. A deploy key was the alternative and is not
@@ -3357,8 +3361,8 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   | Item | State |
   | --- | --- |
   | Code, tags, GitHub Releases, links from PyPI and Homebrew | live; as fresh as the last release back, and the README says so |
-  | Issues from outside | open. The coordinator takes each into the forge with its origin; the release that fixes it closes it |
-  | Pull requests from outside | open. Once approved (below), its commits are replayed onto the fork's `main` as a forge pull request, with their authors, and go through the ordinary review and train. The public one is closed with a reply naming the release |
+  | Issues from outside | open. The coordinator takes each into the forge with its origin; the release that fixes it closes it, by an explicit close (below) |
+  | Pull requests from outside | open. Once approved (below), its commits are replayed onto the fork's `main` as a forge pull request, with their authors, and go through the ordinary review and train. The public one is closed, the same way, with a reply naming the release |
   | Actions | on `release/candidate-*`, `main` and tags |
   | The fleet's own issues and pull requests | on the forge only. Existing ones are migrated and then left read-only on GitHub |
 
@@ -3399,6 +3403,23 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   The guarantee is one open item and one reply naming it after a complete scan of
   that item made once the last write is visible, the final scan at the latest. It
   is not one request.
+
+  Closing (*proposed*: the architect's disposition on hgl-ai#828, 2026-12-04, and
+  hgl-ai#921). A release closes each public item its manifest names (FORGE-16), an
+  issue or an outside pull request, by an explicit close: one port entry, a result on
+  both dialects (FORGE-2), sent with the fleet App's token (FORGE-10) and never the
+  release credential. GitHub's closing keywords are not relied on. A keyword's effect
+  is no stored step, so it can be neither retried nor confirmed (PC-10), and the one
+  tested did not close its issue (§12.11).
+  - Once an item's released reply is settled, its close is an owed step on that
+    reply's record. The request is stored, then sent, then stored done once it is
+    acknowledged or a read shows the item closed.
+  - An item found closed, by its reporter or by GitHub, is stored done with no
+    request.
+  - Done is final. An item reopened later is not closed again by that release, and
+    the open-item scans of its reply go on.
+  - The close gates nothing (§12.6). A refused close alerts once and stays owed, with
+    no age limit. An item that no longer exists is stored as such and dropped.
 
   Outside code runs on no builder and becomes no forge branch until the owner
   approves it at an exact head. Builders are not sandboxed from the private network.
@@ -3552,7 +3573,12 @@ confirmed release, M the fork commit to release, R the release commit.
    second host (FORGE-15); hand the tag to FORGE-12 and FORGE-17;
    delete the candidate branch; post each reply. A reply is looked up by its marker
    before it is posted, so one already there is recorded and not repeated; a twin
-   from a request still in flight is removed by FORGE-11's reconciliation.
+   from a request still in flight is removed by FORGE-11's reconciliation. Once an
+   item's reply is settled, close the item (FORGE-11): store the request, send it,
+   and store it done once it is acknowledged or a read shows the item closed. An item
+   read as closed before the request is stored done with none. The close is the last
+   owed step and no other waits for it: `main`, `public`, the tag handoff, the
+   candidate's deletion and the next release go on while a close is owed.
 
 Recovery reads the stored attempt and GitHub's `main` (PC-10):
 
@@ -3752,8 +3778,8 @@ integration tier (hgl-ai#305).
 | FORGE-18 | a build of a change that pins a fork commit absent from GitHub passes, and passes with GitHub unreachable; with `alpha` served by the forge and `alpha_spec` and the tap by GitHub, each is fetched from its own provider; a tree made for a `deny` turn has its submodules filled and the turn holds no credential |
 | FORGE-19 | in the interim mode, `doctor` fails on a host whose seat sandbox cannot fetch; after cut-over, a host whose turn has no route and no credential and whose bridge's probe passes is healthy, and one whose turn can read the credential fails; in both modes a bridge that cannot read the credential fails (integration, per platform); a test asserts that no skill or prompt names a forge address or a credential path |
 | FORGE-14 | a request to the forge with a forged sign-in header from a local process is not signed in |
-| §12.6 | stopped after each step, a restart finishes once (PC-10), including step 7 stopped after moving primary `public` to R and before moving second-host `public` from P (finishing `P -> R` conditionally while refusing third values on either host); both step 7 and `R \| promoting` recovery pre-validate both `public` refs before the first `confirmed` write, so a third value X on either host refuses and leaves both refs, the `promoting` attempt state and M-prev unchanged; two releases race for one lease (PC-11); a failed candidate, then a corrected one on the same P, releases; stopped in `promoting` with the update lost, the restart sends it again and it lands; stopped in `promoting` with the update arrived, the restart sends nothing; stopped after `confirmed` and after each owed step, the rest are done once and a reply already posted is not repeated; a GitHub `main` that is neither P nor R is not forced; `public` never names a commit GitHub's `main` lacks |
-| FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4); a standalone outside issue is taken in as one forge issue whose marker and stored number agree; stopped after the forge issue was made and before its number was stored, the restart makes no second issue and sends one reply; two rounds race one outside issue (PC-11); the taken-in reply (PC-10): stopped before the request reached GitHub, and stopped after it was posted with the answer lost, each end with one reply naming the stored forge number; the first request held until after the recovery read: both replies arrive, the next pass deletes the newer and the record names the older; the same with the coordinator down from just after the retry for two days of scripted time, and with the first scan cut short: the send stays unsettled and the next complete pass leaves one reply, for the taken-in reply and for a release reply of §12.6; the first create of the forge issue held until after the recovery read, so the retry's issue is acknowledged and named in the reply while the older one commits: the pass ends with one open issue and one public reply naming that issue; a late original: request at 0 with a limit of 10, retry at 11 visible at 12, a complete scan at 22 that settles, the original visible at 30: the next pass that reads the item leaves one reply, for both reply kinds and for the forge issue, and no further request is sent after settling; the post-close boundary: settled at 22, the item closed at 25, the original visible at 30, the coordinator down from 26 for two days: the owed final scan runs on the first pass back and leaves one, for the forge issue, the taken-in reply and a release reply; a final scan cut short stays owed; an original that appears after the final scan is left and nothing claims otherwise; an approved outside pull request `gh:<repo>#17` gets the branch `intake/gh/<repo>/17`, which Git accepts as a ref, and an origin outside the configured repositories makes none; an outside pull request that is not approved makes no branch and starts no build; approved at one head and then pushed, nothing of the new head is built until it is approved, and its approval voids the verdicts; a replay that conflicts makes no pull request and marks the issue |
+| §12.6 | stopped after each step, a restart finishes once (PC-10), including step 7 stopped after moving primary `public` to R and before moving second-host `public` from P (finishing `P -> R` conditionally while refusing third values on either host); both step 7 and `R \| promoting` recovery pre-validate both `public` refs before the first `confirmed` write, so a third value X on either host refuses and leaves both refs, the `promoting` attempt state and M-prev unchanged; two releases race for one lease (PC-11); a failed candidate, then a corrected one on the same P, releases; stopped in `promoting` with the update lost, the restart sends it again and it lands; stopped in `promoting` with the update arrived, the restart sends nothing; stopped after `confirmed` and after each owed step, the rest are done once and a reply already posted is not repeated; the close of step 7: a release naming issue n ends with one reply and n closed by one request; stopped before the request, after it with the answer lost, and after done was stored, a restart ends with n closed and sends no request after done; a refused close alerts once, the release is confirmed and the next release is not held; a GitHub `main` that is neither P nor R is not forced; `public` never names a commit GitHub's `main` lacks |
+| FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4); a standalone outside issue is taken in as one forge issue whose marker and stored number agree; stopped after the forge issue was made and before its number was stored, the restart makes no second issue and sends one reply; two rounds race one outside issue (PC-11); the taken-in reply (PC-10): stopped before the request reached GitHub, and stopped after it was posted with the answer lost, each end with one reply naming the stored forge number; the first request held until after the recovery read: both replies arrive, the next pass deletes the newer and the record names the older; the same with the coordinator down from just after the retry for two days of scripted time, and with the first scan cut short: the send stays unsettled and the next complete pass leaves one reply, for the taken-in reply and for a release reply of §12.6; the first create of the forge issue held until after the recovery read, so the retry's issue is acknowledged and named in the reply while the older one commits: the pass ends with one open issue and one public reply naming that issue; a late original: request at 0 with a limit of 10, retry at 11 visible at 12, a complete scan at 22 that settles, the original visible at 30: the next pass that reads the item leaves one reply, for both reply kinds and for the forge issue, and no further request is sent after settling; the post-close boundary: settled at 22, the item closed at 25, the original visible at 30, the coordinator down from 26 for two days: the owed final scan runs on the first pass back and leaves one, for the forge issue, the taken-in reply and a release reply; a final scan cut short stays owed; an original that appears after the final scan is left and nothing claims otherwise; an approved outside pull request `gh:<repo>#17` gets the branch `intake/gh/<repo>/17`, which Git accepts as a ref, and an origin outside the configured repositories makes none; an outside pull request that is not approved makes no branch and starts no build; approved at one head and then pushed, nothing of the new head is built until it is approved, and its approval voids the verdicts; a replay that conflicts makes no pull request and marks the issue; the close: an issue already closed gets no request; an issue reopened after done stays open, and its reply's open-item scans go on; an item that no longer exists is stored as such and dropped; with the release credential on the API port the close fails closed; on the scratch repository of hgl-ai#828 (integration), a release pass whose manifest names an open issue ends with it closed by the fleet App |
 | FORGE-13 | with every GitHub call failing, a change goes from assign to landed |
 | §12.8 | a merge by the interim lander after the import and before the provider's first landing: going back is refused until a full-history release back is confirmed at the forge's tip, and GitHub's `main` then contains that merge; stopped after that confirmation and restarted: the recorded pair is recognised, nothing alerts and GitHub reopens; the same after a squash release: nothing alerts, going back still waits, a squash for it is refused, and a full release at the same fork commit completes it; an earlier release back and then a further fork landing: the outstanding changes are released in full first; with the import commit on both sides going back reopens and switches; a GitHub `main` that is neither the import commit in the fork nor the recorded release, a trailer that disagrees with the record, and a tree that differs from its fork commit's each alert and reopen nothing; a post-import fork commit copied to GitHub's `main` with no trailer, `public` still at the import commit, alerts although the fork contains it; going back on a legacy repository with an empty record, no `public` and an advanced fork: the baseline is written first, the genuine archived tip is accepted, step 5 then asks for the full release, and a different public tip alerts; the same stopped between the baseline's two writes and restarted, and with a release back contending for the lease: the baseline is written once and one waits; going back on a scratch repository and on one cut over a second time reads no archive; going-back step 4 stopped after `closing` is stored, after `refs/release/closing` is pushed, after GitHub's `main` is reopened, after the provider is switched (including after an ordinary commit lands on GitHub), after `refs/release/closed` is pushed and `refs/release/closing` deleted (including equal-tip going back with no confirmed release, before any post-reopen commit, restored against a pre-handoff `(B = P = G)` hourly snapshot and then cut over again after GitHub advances), and after `closed` is stored, plus primary-lost and second-host-lost restore with hourly hub copies on both sides of `reopen` and `switch`: while `closing`, `release back` and repeat step 3 stop and `going back` finishes the remaining handoff steps once without being blocked by `closed` or a post-reopen GitHub commit, and once `closed`, both `release back` and `going back` stop; repeat step 3 from `closed` at G to B, stopped after `refs/release/cutover/<G>` is pushed and before or after `refs/release/closed` deletion or either `public` move (and with an absent replacement second host reseeded from the surviving primary and `pending` record), with `release back` or `going back` contending for the lease: finishes the move once at G, accepts B as done on an idempotent retry even when retained `refs/release/<attempt>` refs from prior releases exist on the forge (while preserving an in-progress cut-over between step 3 and step 4 across restore), and alerts on a third ref X placed on either host separately while preserving X; repeat cut-over at an earlier full release R after record loss and `public` restore: recovers B = P = R and reopens at equal tips F = R without another release; a release stopped after the promotion reached GitHub with the record still `promoting`, and one stopped after `confirmed` was stored with `public` still at P: going back first finishes the attempt under the release lease, then classifies, and neither alerts; a release and a going back race for the lease and one waits; at no step can both a GitHub writer and a forge writer land; the operator's merge after the provider's lander is admitted is refused |
 
@@ -3782,13 +3808,13 @@ Inside these decisions, q-8b8ed2f8 (ruling posted on hgl-ai#820):
   builders run its code. HPH, 2026-12-03: "accept a: The owner, once per head".
 - Under E, the three-App split (FORGE-4, 10, 12): a release App, a fleet App and one
   on the tap alone. The question said it stands unless the owner said otherwise, and
-  the answer did not. Whether it can be built as written is hgl-ai#828's live test.
+  the answer did not. The release App and the fleet App can be built as written:
+  hgl-ai#828's live checks 1 to 4 passed (§12.11); the tap's App was not in them.
+  Check 3 showed that a narrowed token keeps its App's bypass, so only the release
+  service holds the release App's key (FORGE-4).
 
 ### 12.11 Not verified
 
-- That a ruleset on a personal repository can name one App as its only bypass, and the
-  owner's admin role as a tag bypass; that a token narrowed from an App keeps that
-  App's bypass (assumed; FORGE-10 separates the Apps either way). Slice 1d's live test.
 - That the fleet App's narrowed token can start the release workflow by hand on a tag's
   ref (FORGE-12's dispatch, `gh release publish`). #828's live checks do not cover it, and
   #837's unit tier scripts it.
@@ -3798,8 +3824,6 @@ Inside these decisions, q-8b8ed2f8 (ruling posted on hgl-ai#820):
   fleet's write rate on SQLite. Slice 1c.
 - Whether GitHub's `main` of each repository is closed to other writers today; no
   record says (§12.12).
-- That GitHub closes an issue from a `Fixes` line in a commit pushed by the release
-  App.
 - Whether an App's content can be hidden as a user's was.
 - The vendor facts of §12.3 and §12.4: read on 2026-12-03 from the vendors' pages, not
   tested.
@@ -3807,6 +3831,27 @@ Inside these decisions, q-8b8ed2f8 (ruling posted on hgl-ai#820):
 Verified by the operator's load on 2026-12-03 (hgl-ai#820), not by this design: Forgejo
 keeps issue and pull-request numbers and brings reviews and inline review comments,
 from the archive; the bot's hidden items were readable with the bot's token.
+
+Verified by slice 1d's live checks on 2026-12-04 (hgl-ai#828), on one scratch
+personal repository on GitHub with FORGE-10's four rulesets installed:
+
+- Checks 1, 2 and 4. A ruleset names the release App as the branch writer's only
+  bypass, and the repository's admin role as the tag writer's. The release App
+  creates a candidate branch and fast-forwards `main`, and both pushes start
+  workflows. It cannot force or delete `main`, or create or move a tag. The owner and
+  the fleet App are refused on `main` and on a candidate branch. The fleet App cannot
+  create a tag. The owner creates a tag and cannot move one.
+- Check 3. An installation token narrowed to one repository and contents write keeps
+  its App's bypass (FORGE-4).
+- Not in those checks: deleting a tag, a second writer deleting `main` or a candidate,
+  and the release App deleting its candidate. FORGE-10's integration row in §12.9
+  asks for them.
+
+Tested in the same run (check 5a): a `Fixes` line in a commit the release App pushed
+to `main` referenced its issue and left it open. The cause is not known: the App's
+push, or the commit's author, a no-reply address that is no GitHub user. No rule
+depends on it (FORGE-11). The explicit close by the fleet App is not yet run live;
+hgl-ai#921's integration run is that check.
 
 ### 12.12 Operation today (2026-12-03)
 
