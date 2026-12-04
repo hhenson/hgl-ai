@@ -1,5 +1,5 @@
 //! The Forgejo provider's writes and FORGE-5's finding records (slice 3b), over a small
-//! stateful Forgejo (threads, comments, labels, pull requests, reviews, issues, statuses)
+//! stateful Forgejo (threads, comments, labels, pull requests, reviews, issues, combined status)
 //! and an in-memory record store. The write half's shared conformance cases
 //! (`forge::write::conformance`) run unchanged through [`Forgejo`], the harness here, for
 //! every entry this provider satisfies. The merge and gitlink cases are not met: those
@@ -253,8 +253,14 @@ impl Fake {
             p if p == format!("{R}/issues/7/comments") => Self::page(s.issue_comments.clone()),
             p if p == format!("{R}/issues") => Self::page(s.issues.clone()),
             "user" => Self::json(200, json!({"login": "bridge-host"})),
-            p if p.starts_with(&format!("{R}/commits/")) && p.ends_with("/statuses") => {
-                Self::page(s.statuses.clone())
+            // The combined status (#832 PR 2): one page naming its commit.
+            p if p.starts_with(&format!("{R}/commits/")) && p.ends_with("/status") => {
+                let head = &p[format!("{R}/commits/").len()..p.len() - "/status".len()];
+                Self::json(
+                    200,
+                    json!({"sha": head, "total_count": s.statuses.len(),
+                           "statuses": s.statuses.clone()}),
+                )
             }
             _ => Self::json(599, json!({"unscripted": path})),
         }
