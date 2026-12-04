@@ -13,8 +13,8 @@ pub use execute::{Execution, Report, execute};
 #[cfg(test)]
 pub(crate) use files::version_only;
 pub(crate) use files::version_only_at;
-pub use version_port::GhVersionPort;
 pub(crate) use files::{Node as TreeNode, VersionReader, version_only_with};
+pub use version_port::GhVersionPort;
 mod version;
 
 use std::fmt::{self, Write as _};
