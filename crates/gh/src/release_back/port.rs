@@ -98,7 +98,7 @@ fn basic_git_auth(token: &str) -> GitAuth {
     GitAuth::HttpAuthHeader(format!("Basic {encoded}"))
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
+pub(super) fn build_http_client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
@@ -280,7 +280,7 @@ where
     Ok(next_url)
 }
 
-fn extract_next_link_from_headers(
+pub(super) fn extract_next_link_from_headers(
     headers: &reqwest::header::HeaderMap,
     api_base: &str,
 ) -> Result<Option<String>> {
@@ -294,7 +294,7 @@ fn extract_next_link_from_headers(
     parse_next_link_headers(values, api_base)
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+pub(super) async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -1123,6 +1123,25 @@ impl ProfileRoutingPort {
                 })
             }
         }
+    }
+
+    /// The resolved public API target and the fleet App's token for `repo` (slice 4b's check
+    /// reads and replies, `release_back::public`). FORGE-10: the release identity's credential
+    /// (`[release.credentials]`, used for Git pushes) is never used here, and there is no
+    /// fallback to it: without `[release] api_token_file` the call fails closed.
+    pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedRepo, String)> {
+        let resolved = self.resolve_target(&repo_key(repo))?;
+        let file = self
+            .settings
+            .release_config
+            .as_ref()
+            .and_then(|r| r.api_token_file.as_deref())
+            .ok_or_else(|| {
+                Error::Auth(
+                    "configure [release] api_token_file (the fleet App's token) for public check reads and replies".into(),
+                )
+            })?;
+        Ok((resolved, read_token_file(file)?))
     }
 
     fn credential_file_for(&self, resolved: &ResolvedRepo) -> Option<&str> {

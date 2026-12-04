@@ -450,3 +450,15 @@ memcap_gb = 32
 time = "15m"
 parser = "lines"
 needs = ["tool:python3", "tool:forgejo", "tool:git"]
+
+[[step]]
+name = "release-back-integration"
+# Live nats-server, real time: a release alert replayed after the hub's deduplication window
+# is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- release_back::tests::promote::live_"
+platforms = ["linux", "macos"]
+paths = ["crates/gh/src/release_back.rs", "crates/gh/src/release_back/**", "crates/gh/src/live_tests.rs", "crates/bus/**", "crates/proto/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
