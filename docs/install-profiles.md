@@ -447,7 +447,7 @@ hgl-ai server user ...`).
 
 | Role | May publish |
 | --- | --- |
-| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; may create a missing `KV_HGL_HOSTS` for heartbeat recovery, but no other stream changes; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`) |
 | `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
 | `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |

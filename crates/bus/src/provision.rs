@@ -205,14 +205,18 @@ impl Bus {
             build::BUCKET,
         ];
         for (bucket, description, storage, history, max_age) in buckets {
-            let config = kv::Config {
-                bucket: bucket.to_string(),
-                description: description.to_string(),
-                storage,
-                history,
-                max_age,
-                max_value_size: MAX_VALUE_BYTES as i32,
-                ..Default::default()
+            let config = if bucket == KV_HOSTS {
+                hosts_config()
+            } else {
+                kv::Config {
+                    bucket: bucket.to_string(),
+                    description: description.to_string(),
+                    storage,
+                    history,
+                    max_age,
+                    max_value_size: MAX_VALUE_BYTES as i32,
+                    ..Default::default()
+                }
             };
             let update = self.js.update_key_value(config.clone()).await.map(drop);
             if create_missing_bucket(bucket, update, async {

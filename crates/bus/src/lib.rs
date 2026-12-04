@@ -172,6 +172,19 @@ pub const NOTES_DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
 pub const STATE_HISTORY: i64 = 5;
 /// A host record expires this long after its last write (§9).
 pub const HOSTS_TTL: Duration = Duration::from_secs(120);
+
+fn hosts_config() -> kv::Config {
+    kv::Config {
+        bucket: KV_HOSTS.to_string(),
+        description: "hgl-ai live hosts".to_string(),
+        storage: stream::StorageType::Memory,
+        history: 1,
+        max_age: HOSTS_TTL,
+        max_value_size: MAX_VALUE_BYTES as i32,
+        ..Default::default()
+    }
+}
+
 /// Revisions kept per `HGL_TREES` key.
 pub const TREES_HISTORY: i64 = 1;
 /// Revisions kept per `HGL_THREADS` record.

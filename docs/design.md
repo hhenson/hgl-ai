@@ -769,15 +769,14 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   credentials, a registration runs through to its result key and a call through
   `claim` and `done` to `st`.
 - **TIMER-20 — Provisioning after a hub restart is the admin's; the generator waits**
-  (*proposed*; depends on hgl-ai#749). A standalone hub restart removes every
+  (*proposed*). A standalone hub restart removes every
   memory stream with its consumers (both reviewers' probes: error 10059 for
   `HGL_TIMER` and for `KV_HGL_HOSTS`; the file streams stay). The hub service starts
-  only `nats-server`, and stream creation is the admin's alone. hgl-ai#749 is that
-  defect for `HGL_HOSTS` today. Its fix, a provisioning step on every hub start, must
-  also make `HGL_TIMER`, `req-intake` and one `timer-<user>` per hub user of a
-  `call` role; `hgl-ai
-  init` and `server user add` make the same. The timer service is not sliced before
-  that step exists.
+  only `nats-server`. Since hgl-ai#901, the next bridge or builder heartbeat recreates
+  `KV_HGL_HOSTS` through its own narrow grant. The other memory streams still need a
+  provisioning step on every hub start: `HGL_TIMER`, `req-intake` and one
+  `timer-<user>` per hub user of a `call` role; `hgl-ai init` and `server user add`
+  make the same. The timer service is not sliced before that step exists.
   - **The generator** makes nothing. At start, every minute, and on a publish that
     finds no stream, it reads the stream's creation time and its consumers, its own
     intake among them. It takes no request and fires nothing until all are there

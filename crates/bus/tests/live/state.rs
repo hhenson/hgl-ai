@@ -721,6 +721,85 @@ async fn state_replace_is_strict(layout: Layout) {
     assert_eq!(bus.state_get(key).await.unwrap().unwrap().value, "b");
 }
 
+async fn bridge_and_builder_reregister_after_hub_restart(layout: Layout) {
+    let Some(mut hub) = Hub::start(layout) else {
+        return;
+    };
+    let bridge = hub.ready().await;
+    let builder = hub.as_role(HubRole::Builder).await;
+    let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "build-1".into(),
+        seats: vec![],
+        memcap_gb: 64,
+        work_root_free_gb: 812,
+        min_free_gb: None,
+        free_measured: false,
+        updated_at: "20261204T090000Z".into(),
+        bridge: Some(hgl_ai_proto::BridgeInstance {
+            id: "machine.instance".into(),
+            pid: 1234,
+            upgrading: false,
+        }),
+        accounts_capable: true,
+    };
+    let builder_record = hgl_ai_proto::build::BuilderRecord {
+        projected_bases: false,
+        power: Default::default(),
+        label: "lab1".into(),
+        inbox: hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+        platform: hgl_ai_proto::build::Platform::Linux,
+        arch: "x86_64".into(),
+        image_digest: None,
+        executor: "local".into(),
+        proxy: None,
+        reachable: true,
+        reason: None,
+        state: "active".into(),
+        slots: 1,
+        busy: 0,
+        free_gb: Some(500),
+        toolchains: Default::default(),
+        updated_at: "20261204T090000Z".into(),
+    };
+    bridge.host_put(&host).await.unwrap();
+    builder.builder_put(&builder_record).await.unwrap();
+
+    // Keep both connections and their cached KV handles across the restart. Their racing
+    // heartbeats must recreate only HGL_HOSTS and register again without an admin init.
+    hub.restart_same_port();
+    let js = hub.raw().await;
+    assert!(js.get_key_value(hgl_ai_proto::KV_HOSTS).await.is_err());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (host_result, builder_result) =
+            tokio::join!(bridge.host_put(&host), builder.builder_put(&builder_record));
+        if host_result.is_ok() && builder_result.is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "re-registration failed: bridge {host_result:?}; builder {builder_result:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let admin = hub.as_role(HubRole::Admin).await;
+    assert_eq!(admin.hosts().await.unwrap(), vec![host]);
+    assert_eq!(admin.builders().await.unwrap(), vec![builder_record]);
+    let config = js
+        .get_stream("KV_HGL_HOSTS")
+        .await
+        .unwrap()
+        .cached_info()
+        .config
+        .clone();
+    assert_eq!(config.storage, jetstream::stream::StorageType::Memory);
+    assert_eq!(config.max_age, Duration::from_secs(120));
+    assert_eq!(config.max_messages_per_subject, 1);
+}
+
 live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
@@ -731,6 +810,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     a_reconnect_checks_the_fence_again,
     state_replace_is_strict,
     hosts_and_trees_round_trip,
+    bridge_and_builder_reregister_after_hub_restart,
     compare_and_set,
     concurrent_tree_merges_lose_nothing,
     concurrent_appends_keep_every_line,
