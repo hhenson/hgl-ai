@@ -1,7 +1,8 @@
 # The train's reset of an author branch (hgl-ai#860)
 
-Status: draft, not agreed. Split from hgl-ai#755 (PR #783) on 2026-12-03. `ACCESS-n` and
-"step n" refer to docs/design.md §11; "catalogue" is its §11.4 table.
+Status: proposed, not agreed: before the owner on hgl-ai#860. Split from hgl-ai#755
+(PR #783) on 2026-12-03. `ACCESS-n` and "step n" refer to docs/design.md §11;
+"catalogue" is its §11.4 table. "Forge" is the provider behind the port of §12.
 
 ## Why
 
@@ -17,16 +18,44 @@ live, no implementor role of a repository with a train switches to `deny` (step 
   decision history the confirmed rewind reads. Nothing here is live before them.
 - ACCESS-24's grants: each bridge writes its own `op.<user>.>`; the runner's and the
   lander's users get nothing in `HGL_GH_OPS`.
+- ACCESS-14's `old`, the head a bridge last pushed for a task. It arrives with the
+  step-3 push. At main 6e4f6575 no crate stores one (read by search for it in
+  `crates/`): the turn-end push logs its head and keeps nothing. This note adds
+  `prior` beside it and nothing else.
 
-## Open
+## Decided in this revision (proposed)
 
-1. r6, review 5617 (P2): the evidence for "approved now" at the full `to` commit. The text
-   below takes step 4's records alone and sends nothing without them. To settle: whether a
-   step-3 reader with authoritative evidence is wanted instead, and what the controller
-   does for a pull request approved before step 4.
-2. Whether a pull request on a branch outside the repository can reach a pending reset at
-   all. The release below is specified in case it can.
-3. Not checked: where the bridge keeps its last pushed head today.
+1. **The approval's evidence is step 4's records, and nothing else** (r6, review 5617).
+   No step-3 reader is specified. A reader before step 4 could only read the forge:
+   the live gate, which answers head moved while the branch is at `from`, or the
+   approval comment, which abbreviates the commit and can precede its note. Since the
+   move to the forge every seat also posts through one forge account, so a comment's
+   author no longer says who decided. The records are in the hub and are read by key.
+   *Whose approval it is* needs one more read, because every seat user may write
+   `id.>` and `it.>` (ACCESS-24): the request record of the approving invocation,
+   `op.<user>.…`, which that user alone can write, must be an `approve` of that pull
+   request at the full `to`, under a user the configuration accepts as a sender for
+   the controller's seat, the test a note signed as the controller passes.
+   Limit, stated and not closed here: seats co-hosted with the controller share its
+   hub user until turns are confined (steps 11 to 13). What a forged record could
+   gain is bounded: both commits come from the train's signed request and its record,
+   so it could only let the rewind the train asked for go ahead.
+2. **A pull request approved before step 4 is settled before the switch, not after.**
+   While its branch is at `from` it cannot be approved again: an approval is refused
+   at a head that is not the pull request's. So the switch of an implementor role to
+   `deny` on a repository with a train (step 10) also waits until every car of that
+   train has a `done` approval claim at its own head. `doctor` checks it and names the
+   cars that have none; each lands, leaves, or is approved again while its branch is
+   at its own head. After the switch a missing record is a fault: the reason is
+   `no-decision-history`, the controller is told once, and the way out is to turn that
+   role back to `observe`, where the agent makes the reset as today.
+3. **No release for a branch outside the repository.** The state cannot be reached. A
+   train builds a head only on "an open same-repository branch" (`merge_car`), and
+   `ask_author_for_reset` asks no seat for a pull request whose head is outside the
+   repository (crates/gh/src/train.rs). A pull request's head repository does not
+   change after it is opened. The earlier draft's `gh train release`, its catalogue
+   row and its cases are removed. The bridge still refuses such a request,
+   `foreign-branch`, and the controller is told once; nothing is automated for it.
 
 ## Catalogue rows this adds
 
@@ -34,7 +63,6 @@ live, no implementor role of a repository with a train switches to `deny` (step 
 | --- | --- | --- | --- |
 | Reset the task branch to the task's own head after the train's failed reset, by exact lease (ACCESS-14) | (the train's reset request) | — | the author seat's bridge |
 | Confirm a reset to an approved head the author seat's bridge did not push (ACCESS-14) | (the `reset-confirm` note, on the signed refusal) | — | the controller's bridge |
-| Take a car out whose pull request is on a branch outside the repository and whose reset was refused for it (ACCESS-14) | `gh train release REPO PR REQUEST` (on the signed refusal) | — | the controller's bridge, through the lander's helper |
 
 ## The protocol
 
@@ -170,8 +198,9 @@ second time, and the design does not claim otherwise: the controller's
 bridge keeps its own record per request id, attempt and outcome (below)
 and finishes each once, however often the note arrives.
 
-The request's own fields are those stored at `deferred`. From step 3 the
-train's request note carries the two commits as fields. A note of the
+The request's own fields are those stored at `deferred`. From this
+protocol's first slice the train's request note carries the two commits as
+fields; #755's step 3 does not change the note. A note of the
 earlier order has them in its text only (`ask_author_for_reset`), so
 there the bridge takes them from the pending reset it read when it
 deferred, and takes the request up only if the id it computes from them
@@ -180,11 +209,13 @@ and its own seat (`reset_request_id`) is the note's id.
 **A refusal with the branch still at `from`.** `moved` leaves a third
 head, and `not-open` and `draft` a pull request the train does not count
 as open: its own next pass clears the pending reset in each
-(crates/gh/src/train.rs). Two reasons leave an open pull request at
+(crates/gh/src/train.rs). One reason leaves an open pull request at
 `from` and a train that, having asked a seat, waits for a read-back that
-will not come: `not-last-pushed` and `foreign-branch`. The controller's
-bridge resolves both on admitting the signed refusal, of either attempt,
-with no agent.
+will not come: `not-last-pushed`. The controller's bridge resolves it on
+admitting the signed refusal, with no agent. `foreign-branch` would leave
+the same wait, and cannot arise from a train's request (decision 3): the
+controller's bridge records it with action `none` and tells the
+controller once.
 
 *The controller's record.* What the controller's bridge owes for a
 refusal is in its own
@@ -194,14 +225,12 @@ user never read or write each other's. It is found through its own named
 list `op.<user>.reset-acts`, kept by the rules of `op.<user>.resets`:
 entry with the note's fields first, then the record, then the
 acknowledgement of the note. The record is written `owed` with the
-action (`confirm`, `release` or `none`) before anything is done, and
-`completed` after the effect is confirmed: the `reset-confirm`
-published, or the release's result read from the train's record. A
-restart, and a repeat of the note, that finds `owed` does the action
-again, which each action bears: the `reset-confirm` goes out under the
-same send id and the author's bridge takes it once whatever its age, and
-a release that has already taken the car out changes nothing. One that
-finds `completed` does nothing. Only `completed` takes the entry off the
+action (`confirm` or `none`) before anything is done, and `completed`
+after the effect is confirmed: the `reset-confirm` published. A restart,
+and a repeat of the note, that finds `owed` does the action again, which
+it bears: the `reset-confirm` goes out under the same send id and the
+author's bridge takes it once whatever its age. One that finds
+`completed` does nothing. Only `completed` takes the entry off the
 list.
 
 *`not-last-pushed`: the controller's second word.* The train's word alone
@@ -213,21 +242,25 @@ that the pull request is open, not a draft, on a branch of the same
 repository and at `from`, and that `to` is the car's own head and is
 approved now. Approved now is read, not remembered, and a marker alone
 is never enough, since one survives an approval that was not finished
-or was overtaken (ACCESS-12): the approval is the controller's, by an
-author the gate accepts (`note_authors`), names that pull request and
-exactly `to`, and no sendback or blocked decision for the pull request
-is later than it. The only evidence taken is #755's step-4 decision
-records: the approval's claim ended `done`, not `superseded`,
-`indeterminate` or unfinished, for that pull request and the full `to`,
-and the pull request's `it.` naming that approval as its latest decision.
+or was overtaken (ACCESS-12): the approval is the controller's, names
+that pull request and exactly `to`, and no sendback or blocked decision
+for the pull request is later than it. The only evidence taken is #755's
+step-4 decision records: the approval's claim ended `done`, not
+`superseded`, `indeterminate` or unfinished, for that pull request and
+the full `to`; the pull request's `it.` naming that approval as its
+latest decision; and the approving invocation's own `op.<user>` request
+record, an `approve` of that pull request at `to` under a user accepted
+as a sender for the controller's seat (decision 1).
 The live gate is not evidence (r6, review 5617): with the branch at
 `from` it answers head moved before it looks at approval, its approved
 flag records receipt eligibility, and the approval comment abbreviates
-the commit and can precede its note. Where the records do not exist,
-before step 4 or for an approval made before it, the reason is
-`no-decision-history`, nothing is sent and the controller is told once;
-the pull request then needs a fresh approval under step 4 or the
-controller's own decision. It then sends the seat one `reset-confirm` under its own
+the commit and can precede its note. Nor is any comment on the forge,
+whatever commit it names: every seat posts through one forge account.
+Where the records do not exist the reason is `no-decision-history`,
+nothing is sent and the controller is told once. Decision 2 keeps that
+from arising in a train that was switched as step 10 requires, and names
+the way out where it does. With the evidence found, the controller's
+bridge sends the seat one `reset-confirm` under its own
 key: kind `note`, a reserved first line (ACCESS-11) and as fields the
 request id, `from` and `to`, under a send id from the request id. With
 any check failing it sends nothing, its record ends `completed` with
@@ -256,29 +289,13 @@ history and nothing of a car ahead, so the car stays in the train and no
 new Ready, and no admission, is needed. A lease that refuses is `moved`,
 and the train's pass clears.
 
-*`foreign-branch`: the car leaves.* No seat's bridge writes a branch
-outside the task's repository, and the controller's sendback refuses such
-a pull request too (crates/gh/src/verdict.rs), so none is made. The
-controller's bridge runs `gh train release REPO PR REQUEST` as the
-train's other edits run (catalogue). Under the landing lock, and only
-while the train's pending operation is that reset, asked of the refusing
-seat, with the pull request open at `from` and its head outside the
-repository, it takes the car out as a drop does (the cars behind
-rebuild), clears the pending reset and writes the train's record once,
-the departed car marked `reset refused` with the request id. In any other
-state, a replay included, it changes nothing. That is the end: no branch
-is written, no sendback and no Ready follow, the train's next pass finds
-no pending reset and steps the car behind, and the controller, told by
-the refusal and by the release's result, closes the pull request or
-leaves it (`gh close`).
-
 The producer reads no result and has no key to find. `done` it learns
 from its own read of the branch, as today. After `invalidated`, or a
 refusal for `moved`, `not-open` or `draft`, its own next pass settles
 the pending reset as today: a third head, a pull request no longer open
 or its own change of target has cleared it or will. After
-`not-last-pushed` the confirmed rewind is read back like any other, and
-after `foreign-branch` the release settles it. A train restarted after clearing its pending reset holds nothing that
+`not-last-pushed` the confirmed rewind is read back like any other. A
+train restarted after clearing its pending reset holds nothing that
 waits on the bridge. There is no result key in `HGL_GH_OPS`
 for a train to read, so no grant for one and no claim that such a key
 cannot be rewritten: a KV create is a conditional write on the subject an
@@ -314,7 +331,7 @@ Scripted time and a scripted forge unless marked live (NATS JetStream).
 - The retry from `pushing`, branch still at `from` and the train's record still naming the reset: with the pull request turned draft while the bridge was down, `refused`, `draft`, zero pushes by the counter.
 - The same for a pull request closed, for its head moved outside the repository, and for a last pushed head that is no longer `to`.
 - With every condition still true, one push.
-- A bridge stopped between the publish and `note: sent` and restarted after 25 h of scripted time: the note is delivered a second time, and the controller's bridge, finding its own record for that request id, attempt and outcome `completed`, sends no second `reset-confirm` and runs no second release.
+- A bridge stopped between the publish and `note: sent` and restarted after 25 h of scripted time: the note is delivered a second time, and the controller's bridge, finding its own record for that request id, attempt and outcome `completed`, sends no second `reset-confirm`.
 - The payload the controller receives after such a restart, checked field by field under the bridge's signature: for `refused` by the lease the request id, repository, pull request, seat, `from`, `to`, outcome `refused`, reason `moved` and the third commit.
 - For `refused` before any push reason `not-last-pushed` and the bridge's last pushed head.
 - For `invalidated` reason `no-pending`, `other-seat` or `commits-differ`, and the remote commit where the branch was read.
@@ -330,17 +347,13 @@ Scripted time and a scripted forge unless marked live (NATS JetStream).
 - A `reset-confirm` delivered twice, the second after 25 h: one push.
 - The bridge stopped in `pushing` of the `confirmed` record with the pull request then made a draft: `refused`, `draft`, zero further pushes.
 - The branch moved before the confirmed push: `moved`, nothing rewritten.
-- The blocked reset, `foreign-branch`: an open pull request at `from` whose head is outside the repository: `refused`, `foreign-branch`, no push, no `reset-confirm` and no sendback attempted.
-- `gh train release` takes the car out and clears the pending reset.
-- The train's next pass at unchanged `from` reports no wait on a seat and steps the car behind.
-- The release replayed, and replayed after 25 h, changes nothing and sends nothing.
-- A release asked for a pull request inside the repository is refused.
-- A `moved`, `draft` or `not-open` refusal and an `invalidated` note send no `reset-confirm` and run no release, and the train's own pass clears each.
-- The two attempts: `first` refused `not-last-pushed`, confirmed, and the `confirmed` attempt then refused `foreign-branch` because the head moved outside the repository meanwhile: the second note has its own send id and is delivered within 24 h of the first and after 25 h alike, the controller's bridge holds two records, and the release runs.
-- With the attempt left out of the id the second note is suppressed and the train waits, which fails the case.
+- `foreign-branch`, by a scripted forge that answers a head outside the repository for a request already admitted: `refused`, `foreign-branch`, no push; the controller's record is `completed` with action `none`, no `reset-confirm` is sent and the controller is told once.
+- The state is not reachable from a train: a pull request whose head is outside the repository gets no train-built head (`merge_car` refuses it) and no seat is asked for its reset (`ask_author_for_reset`), so no request note exists for it.
+- A `moved`, `draft` or `not-open` refusal and an `invalidated` note send no `reset-confirm`, and the train's own pass clears each.
+- The two attempts: `first` refused `not-last-pushed`, confirmed, and the `confirmed` attempt then refused `draft` because the pull request was made a draft meanwhile: the second note has its own send id and is delivered within 24 h of the first and after 25 h alike, the controller's bridge holds two records, and the second ends `completed` with action `none`.
+- With the attempt left out of the id the second note is suppressed and the controller is never told of the second refusal, which fails the case.
 - The controller's action, stopped on each side of its effect: after `owed` and before the `reset-confirm` is published, the restart finds the entry and publishes it.
 - After the publish and before `completed`, the restart publishes under the same id and the author's bridge pushes once.
-- The same two stops around the release: one car leaves.
 - A repeat of the refusal note arriving while the record is `owed` does the action, and while `completed` does nothing.
 - The co-hosted layout, live: the controller's bridge and the author seat's bridge under one host's seat user: the author's `first` record still reads `refused`, `not-last-pushed` after the controller's bridge has handled the note, the `reset-confirm` is taken up, and neither bridge's list names the other's record.
 - The approval: a marker at `to` left by an approval stopped before its label, one whose claim ended `superseded` by a later sendback, and an approval at another head: no `reset-confirm` in each, the record `completed` with action `none`, one note to the controller.
@@ -360,6 +373,20 @@ Scripted time and a scripted forge unless marked live (NATS JetStream).
   once.
 - An approval comment that carries only the abbreviated commit, with no claim: not
   evidence, none is sent.
+- An approval comment that names the full `to`, posted through the forge account every
+  seat shares, with no claim: not evidence, none is sent.
+- A claim for another pull request at the same commit, and a claim for this pull request
+  at a commit of which `to` is a prefix: none is sent.
 - A later sendback or blocked decision in `it.`: none is sent.
+- A `done` claim and `it.` for that pull request and `to` whose invocation has no `op.`
+  request record, one whose record is under a user not accepted as a sender for the
+  controller's seat, and one whose record is not an `approve`: none is sent in each.
 - Before step 4 on a host: none is sent for any request, and `doctor` refuses `deny` to
   the implementor role, so the request never arises there.
+- The switch (decision 2): a train with one car whose approval has no claim: `doctor`
+  reports an error naming the car and the bridge starts no turn for that role in `deny`.
+  With the car approved again at its own head, or landed, or out of the train, `doctor`
+  passes.
+- After the switch, with the claim then removed from the store: `no-decision-history`,
+  one note to the controller; with the role turned back to `observe` the agent's reset
+  moves the branch to `to` and the train's next pass recovers.
