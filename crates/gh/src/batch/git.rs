@@ -195,6 +195,29 @@ impl Git {
         }
     }
 
+    /// Refuse when Git would send a push to `url` somewhere else: `url.*.insteadOf` and
+    /// `pushInsteadOf` rewrites (a fleet host maps GitHub URLs to its forge) change the
+    /// repository and the principal that receive the write, so the destination the batch
+    /// verified must be the one Git uses, under the same configuration as the push.
+    pub async fn check_push_destination(&self, url: &str) -> Result<()> {
+        // The disposable repository records the destination as a remote; Git then resolves
+        // it with every rewrite in its configuration, as the push would.
+        const PROBE: &str = "hgl-ai-batch-destination";
+        let _ = run(self.0.path(), &["remote", "remove", PROBE], None).await?;
+        let added = run(self.0.path(), &["remote", "add", PROBE, url], None).await?;
+        if !added.status.success() {
+            return Err(invalid("could not record the batch destination"));
+        }
+        let out = run(self.0.path(), &["remote", "get-url", "--push", PROBE], None).await?;
+        let resolved = std::str::from_utf8(&out.stdout).map(str::trim);
+        if !out.status.success() || resolved != Ok(url) {
+            return Err(invalid(
+                "Git would push the batch to another destination than the one verified; publication refused",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn push(
         &self,
         url: &str,
@@ -203,6 +226,7 @@ impl Git {
         tip: &str,
         token: Option<&str>,
     ) -> Result<()> {
+        self.check_push_destination(url).await?;
         crate::train::history::push_with_lease(self.0.path(), url, branch, before, tip, token).await
     }
 }
@@ -216,4 +240,43 @@ fn sha(bytes: &[u8]) -> Result<String> {
     let sha = text.trim_end();
     hgl_ai_proto::check_head(sha).map_err(|_| invalid("expected one Git object ID"))?;
     Ok(sha.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn bare(config: &[(&str, &str)]) -> Git {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "--template="])
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        for (key, value) in config {
+            let ok = std::process::Command::new("git")
+                .arg(format!("--git-dir={}", dir.path().display()))
+                .args(["config", key, value])
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+        Git(dir)
+    }
+
+    /// r6 6171 (5984 item 2): the batch publishes only where Git really pushes the
+    /// verified URL; a URL rewrite in Git's configuration refuses publication.
+    #[tokio::test]
+    async fn a_rewritten_push_destination_refuses_publication() {
+        let url = "https://github.com/owner/demo.git";
+        bare(&[]).await.check_push_destination(url).await.unwrap();
+        for key in [
+            "url.https://forge.example.test/mirror/.insteadOf",
+            "url.https://forge.example.test/mirror/.pushInsteadOf",
+        ] {
+            let git = bare(&[(key, "https://github.com/")]).await;
+            assert!(git.check_push_destination(url).await.is_err(), "{key}");
+        }
+    }
 }
