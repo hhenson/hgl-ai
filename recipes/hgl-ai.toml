@@ -128,7 +128,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "hub-health-integration"
-run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::health_with_rendered_conf -- --exact"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::"
 platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64

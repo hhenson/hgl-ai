@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use hgl_ai_bus::timers::KV_TIMERS;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_config::Config;
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
@@ -12,6 +13,7 @@ use hgl_ai_proto::{
     KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE,
 };
 
+use crate::sys::System;
 use crate::users::Role;
 
 /// An active build recipe stored on the hub.
@@ -37,8 +39,22 @@ pub trait Hub {
                 .map(drop)
         }
     }
-    /// Connect and create the stream and buckets (server install).
-    fn provision(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
+    /// Connect and create the streams and buckets, the timer primitives included
+    /// (server install, and every hub start as the configured admin).
+    fn provision(
+        &self,
+        cfg: &Config,
+        sys: &dyn System,
+    ) -> impl Future<Output = Result<(), BusError>>;
+    /// TIMER-20: make `HGL_TIMER`, `req-intake`, one `timer-<user>` consumer per
+    /// `call_users`, and `KV_HGL_TIMERS`, idempotently, as the configured admin. A
+    /// reloaded hub's `server user add` passes the new user here; a restarted hub
+    /// provisions every consumer itself at start.
+    fn provision_timer(
+        &self,
+        cfg: &Config,
+        call_users: &[String],
+    ) -> impl Future<Output = Result<(), BusError>>;
     /// Doctor: `Err` when unreachable, else the streams and buckets that are missing, of
     /// those the credential's role may look up by the access table.
     fn health(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
@@ -311,14 +327,15 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 5] = [
+const STREAMS: [&str; 6] = [
     STREAM_NOTES,
     STREAM_OWNER,
     STREAM_TURNS,
     STREAM_USAGE,
     hgl_ai_proto::STREAM_ROUTING,
+    hgl_ai_proto::STREAM_TIMER,
 ];
-const BUCKETS: [&str; 17] = [
+const BUCKETS: [&str; 18] = [
     KV_STATE,
     KV_HOSTS,
     KV_TREES,
@@ -336,6 +353,7 @@ const BUCKETS: [&str; 17] = [
     KV_PRECHECK,
     KV_PRECHECK_REQUESTS,
     KV_PRECHECK_RUNS,
+    KV_TIMERS,
 ];
 
 /// The streams and buckets `who` may look up, of [`STREAMS`] and [`BUCKETS`]: by the access
@@ -521,15 +539,24 @@ impl Hub for BusHub {
     }
 
     /// Then [`upgrade_cleanup`]; a failure there fails the provisioning.
-    async fn provision(&self, cfg: &Config) -> Result<(), BusError> {
-        Bus::connect(cfg)
-            .await?
-            .provision_for(Default::default(), cfg.screen_controller()?.as_ref())
+    async fn provision(&self, cfg: &Config, sys: &dyn System) -> Result<(), BusError> {
+        let timer_call_users =
+            crate::users::call_users(sys, cfg).map_err(|e| BusError::Nats(e.to_string()))?;
+        let bus = Bus::connect(cfg).await?;
+        bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
             .await?;
+        bus.provision_timer(&timer_call_users, &mut |_| {}).await?;
         for line in upgrade_cleanup(cfg).await.map_err(BusError::Nats)? {
             eprintln!("{line}");
         }
         Ok(())
+    }
+
+    async fn provision_timer(&self, cfg: &Config, call_users: &[String]) -> Result<(), BusError> {
+        Bus::connect(cfg)
+            .await?
+            .provision_timer(call_users, &mut |_| {})
+            .await
     }
 
     async fn train_holder(&self, cfg: &Config, repo: &str) -> Result<Option<String>, String> {
@@ -713,6 +740,8 @@ pub(crate) mod fake {
         pub version: String,
         /// What [`Hub::train_holder`] answers when reachable.
         pub train_holder: Option<String>,
+        /// The call users each [`Hub::provision_timer`] was asked for, in order.
+        pub timer_users: RefCell<Vec<String>>,
     }
 
     impl FakeHub {
@@ -734,6 +763,7 @@ pub(crate) mod fake {
                 active_recipes: Vec::new(),
                 version: "2.15.3".into(),
                 train_holder: None,
+                timer_users: RefCell::new(Vec::new()),
             }
         }
         pub fn down() -> Self {
@@ -783,8 +813,19 @@ pub(crate) mod fake {
                 Err(format!("unreachable at {}", cfg.hub.url))
             }
         }
-        async fn provision(&self, cfg: &Config) -> Result<(), BusError> {
+        async fn provision(&self, cfg: &Config, _sys: &dyn System) -> Result<(), BusError> {
             self.answer("provision", cfg)
+        }
+        async fn provision_timer(
+            &self,
+            cfg: &Config,
+            call_users: &[String],
+        ) -> Result<(), BusError> {
+            self.answer("provision_timer", cfg)?;
+            self.timer_users
+                .borrow_mut()
+                .extend(call_users.iter().cloned());
+            Ok(())
         }
         async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
             self.answer("slack_startup", cfg)
@@ -1022,8 +1063,10 @@ mod live {
         assert_eq!(missing, [&STREAMS[..], &BUCKETS[..]].concat());
 
         // A provisioned hub has every one, and `doctor` looks for every stream it has
-        // (HGL_VERDICTS and HGL_SCREEN were missed, r6 on #192).
-        BusHub.provision(&cfg).await.unwrap();
+        // (HGL_VERDICTS and HGL_SCREEN were missed, r6 on #192). TIMER-20: the timer
+        // primitives come with provisioning, on a token hub without per-user consumers.
+        let sys = crate::sys::fake::Fake::new(d.path(), crate::env::Os::Linux);
+        BusHub.provision(&cfg, &sys).await.unwrap();
         let client = async_nats::ConnectOptions::with_token(token.clone())
             .connect(cfg.hub.url.as_str())
             .await
@@ -1054,6 +1097,111 @@ mod live {
         assert!(
             BusHub.health(&cfg).await.is_err(),
             "a wrong token is refused"
+        );
+    }
+
+    /// TIMER-20: the hub-start provisioning reads the registry and makes `HGL_TIMER`,
+    /// `req-intake`, one `timer-<user>` per `call` user and `KV_HGL_TIMERS` with §10.3's
+    /// settings; running it again changes nothing.
+    #[tokio::test]
+    async fn provisioning_makes_the_timer_primitives_per_call_user() {
+        use async_nats::jetstream::consumer::AckPolicy;
+        use async_nats::jetstream::stream::StorageType;
+
+        let d = tempfile::tempdir().unwrap();
+        let token = crate::token::generate().unwrap();
+        std::fs::create_dir_all(d.path().join("store")).unwrap();
+        let conf = crate::nats::render_conf(
+            "127.0.0.1",
+            0,
+            &d.path().join("store"),
+            &crate::nats::Auth::Token(&token),
+        );
+        let _hub = hgl_ai_test_hub::HubOptions::conf(conf)
+            .dir(d.path())
+            .start();
+        let tok_file = d.path().join("hub.token");
+        std::fs::write(&tok_file, format!("{token}\n")).unwrap();
+        let mut cfg = Config::new("t");
+        cfg.hub.url = _hub.url().to_string();
+        cfg.hub.token_file = tok_file.display().to_string();
+
+        // The registry on the hub host's disk: two call users and one that is not.
+        let f = crate::sys::fake::Fake::new(d.path(), crate::env::Os::Linux);
+        let data_dir = f.env().expand(&cfg.paths.data_dir);
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let mut reg = crate::users::Registry::default();
+        for (name, role) in [
+            ("coord", Role::Coord),
+            ("land", Role::Lander),
+            ("agent", Role::Seat),
+        ] {
+            let kp = nkeys::KeyPair::new_user();
+            reg.register(name, role, &kp.public_key(), false).unwrap();
+        }
+        reg.save(&f, &data_dir).unwrap();
+
+        BusHub.provision(&cfg, &f).await.unwrap();
+
+        let client = async_nats::ConnectOptions::with_token(token)
+            .connect(cfg.hub.url.as_str())
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(client);
+        let timer = js.get_stream("HGL_TIMER").await.unwrap();
+        let info = timer.cached_info().clone();
+        assert_eq!(info.config.subjects, vec!["hgl.timer.>".to_string()]);
+        assert_eq!(info.config.storage, StorageType::Memory);
+        assert_eq!(info.config.max_age, Duration::from_secs(3600));
+        assert!(!info.config.allow_rollup, "no rollup headers");
+        assert!(info.config.deny_purge, "no purge");
+        let intake = timer.consumer_info("req-intake").await.unwrap();
+        assert_eq!(intake.config.durable_name.as_deref(), Some("req-intake"));
+        assert_eq!(
+            intake.config.filter_subjects,
+            vec!["hgl.timer.req.>".to_string()]
+        );
+        assert_eq!(intake.config.ack_policy, AckPolicy::Explicit);
+        for user in ["coord", "land"] {
+            let name = format!("timer-{user}");
+            let c = timer.consumer_info(&name).await.unwrap();
+            assert_eq!(c.config.durable_name.as_deref(), Some(name.as_str()));
+            assert_eq!(
+                c.config.filter_subjects,
+                vec![format!("hgl.timer.fire.{user}")]
+            );
+            assert_eq!(c.config.ack_policy, AckPolicy::Explicit);
+            assert_eq!(c.config.ack_wait, Duration::from_secs(60));
+        }
+        // A seat is not a call registrant (TIMER-16): no consumer.
+        assert!(timer.consumer_info("timer-agent").await.is_err());
+        let kv = js
+            .get_stream("KV_HGL_TIMERS")
+            .await
+            .unwrap()
+            .cached_info()
+            .clone();
+        assert_eq!(kv.config.storage, StorageType::File);
+        assert_eq!(kv.config.max_messages_per_subject, 5);
+        assert!(kv.config.allow_message_ttl);
+        assert_eq!(kv.config.subject_delete_marker_ttl, None);
+
+        // A second provision changes nothing: same creation times, no new consumers.
+        let stream_created = info.created;
+        let intake_created = intake.created;
+        BusHub.provision(&cfg, &f).await.unwrap();
+        let info = js
+            .get_stream("HGL_TIMER")
+            .await
+            .unwrap()
+            .cached_info()
+            .clone();
+        assert_eq!(info.created, stream_created);
+        let intake = timer.consumer_info("req-intake").await.unwrap();
+        assert_eq!(intake.created, intake_created);
+        assert_eq!(
+            intake.config.filter_subjects,
+            vec!["hgl.timer.req.>".to_string()]
         );
     }
 }

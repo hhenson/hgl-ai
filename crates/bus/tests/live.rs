@@ -22,6 +22,7 @@ struct Hub {
     inner: TestHub,
     _dir: tempfile::TempDir,
     url: String,
+    layout: Layout,
     credentials: BTreeMap<HubRole, String>,
 }
 
@@ -47,6 +48,7 @@ impl Hub {
             (HubRole::Admin, "admin"),
             (HubRole::Seat, "agent"),
             (HubRole::Coord, "coord"),
+            (HubRole::Lander, "lander"),
             (HubRole::Builder, "builder"),
             (HubRole::Console, "console"),
             (HubRole::Slack, "slack"),
@@ -87,6 +89,7 @@ impl Hub {
             inner,
             _dir: dir,
             url,
+            layout,
             credentials,
         })
     }
@@ -109,6 +112,24 @@ impl Hub {
     fn restart_same_port(&mut self) {
         self.inner.restart_same_port();
         self.url = self.inner.url().to_string();
+    }
+
+    /// Gracefully stop the hub and start it again on the same port and store (TIMER-20's
+    /// same-store restart: the file streams and buckets keep their keys; memory streams
+    /// and their consumers are gone).
+    fn restart_graceful_same_port(&mut self) {
+        self.inner.restart_graceful_same_port();
+        self.url = self.inner.url().to_string();
+    }
+
+    /// The hub users of a `call` role on this layout (`docs/design.md` §10.3): what
+    /// `hgl-ai init` and the hub-start provisioning pass to `Bus::provision_timer`. A
+    /// token hub has no users.
+    fn timer_call_users(&self) -> Vec<String> {
+        match self.layout {
+            Layout::Token => Vec::new(),
+            _ => vec!["coord".into(), "lander".into()],
+        }
     }
 
     async fn bus(&self) -> Bus {

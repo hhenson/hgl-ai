@@ -26,14 +26,15 @@
 
 use std::time::{Duration, Instant};
 
+use async_nats::jetstream::consumer::{AckPolicy, pull};
 use async_nats::jetstream::{kv, stream};
-use hgl_ai_proto::LockRecord;
+use hgl_ai_proto::{LockRecord, STREAM_TIMER, TIMER_PREFIX};
 
 use crate::fence::{FenceEpoch, KvWrite, StreamFenceCheckError, format_nats_ttl, stream_msg_id};
 use crate::leases::{stream_identity, stream_state};
 use crate::{
     Bus, BusError, Lease, MAX_VALUE_BYTES, Result, check_kv_key, check_value_size, kv_read,
-    live_entry_at,
+    live_entry_at, missing, nats,
 };
 
 /// The timer generator's KV bucket (`docs/design.md` §10.3).
@@ -77,6 +78,36 @@ pub fn bucket_config() -> stream::Config {
         discard: stream::DiscardPolicy::New,
         allow_message_ttl: true,
         subject_delete_marker_ttl: None,
+        ..Default::default()
+    }
+}
+
+/// How long `HGL_TIMER` keeps a request or fire (`docs/design.md` §10.3): 1 h.
+pub const TIMER_STREAM_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// The generator's intake consumer on `HGL_TIMER` (a name no `timer-<user>` can take).
+pub const TIMER_INTAKE: &str = "req-intake";
+
+/// `ack_wait` of a registrant's `timer-<user>` consumer (`docs/design.md` §10.3).
+pub const TIMER_ACK_WAIT: Duration = Duration::from_secs(60);
+
+/// The `timer-<user>` consumer of a `call` registrant (`docs/design.md` §10.3).
+pub fn timer_consumer(user: &str) -> String {
+    format!("timer-{user}")
+}
+
+/// Stream configuration of `HGL_TIMER` matching `docs/design.md` §10.3: memory storage,
+/// `max_age` 1 h, no rollup headers and no purge (`deny_purge`), so no publisher can
+/// remove another's messages; a wake-up only, nothing decides by it (TIMER-10, TIMER-20).
+pub fn fire_stream_config() -> stream::Config {
+    stream::Config {
+        name: STREAM_TIMER.to_string(),
+        description: Some("hgl-ai timer requests and fires".to_string()),
+        subjects: vec![format!("{TIMER_PREFIX}.>")],
+        storage: stream::StorageType::Memory,
+        max_age: TIMER_STREAM_MAX_AGE,
+        allow_rollup: false,
+        deny_purge: true,
         ..Default::default()
     }
 }
@@ -219,6 +250,76 @@ impl Bus {
             .map_err(StreamFenceCheckError::Other)?;
         self.stream_fence_check_checked(store, KV_TIMERS, TIMER_PROBE_KEY, Some(expected_bucket_id))
             .await
+    }
+
+    /// TIMER-20 (`docs/design.md` §10.3): make `HGL_TIMER`, `req-intake`, one
+    /// `timer-<user>` consumer per `call` user, and `KV_HGL_TIMERS`, or bring each back
+    /// to its §10.3 settings. Idempotent: an unchanged stream, consumer or bucket keeps
+    /// its creation time and content, and a same-store hub restart recreates the memory
+    /// stream and its consumers with a new creation time while the file-backed bucket
+    /// keeps its keys. The admin provisions; no client creates a stream or a consumer
+    /// (TIMER-19's grants refuse it). `created` is called once when the bucket is newly
+    /// made, for `hgl-ai init`'s grant warning.
+    pub async fn provision_timer(
+        &self,
+        call_users: &[String],
+        mut created: impl FnMut(&'static str),
+    ) -> Result<()> {
+        self.js
+            .create_or_update_stream(fire_stream_config())
+            .await
+            .map_err(|e| nats(&format!("provisioning stream {STREAM_TIMER}"), e))?;
+        let stream = self
+            .js
+            .get_stream(STREAM_TIMER)
+            .await
+            .map_err(|e| missing(&format!("stream {STREAM_TIMER}"), e))?;
+        stream
+            .create_consumer(pull::Config {
+                durable_name: Some(TIMER_INTAKE.to_string()),
+                description: Some("the timer generator's intake".to_string()),
+                ack_policy: AckPolicy::Explicit,
+                filter_subjects: vec![format!("{TIMER_PREFIX}.req.>")],
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| {
+                nats(
+                    &format!("provisioning the consumer {STREAM_TIMER}/{TIMER_INTAKE}"),
+                    e,
+                )
+            })?;
+        for user in call_users {
+            stream
+                .create_consumer(pull::Config {
+                    durable_name: Some(timer_consumer(user)),
+                    description: Some(format!("call fires for hub user {user}")),
+                    ack_policy: AckPolicy::Explicit,
+                    ack_wait: TIMER_ACK_WAIT,
+                    filter_subjects: vec![format!("{TIMER_PREFIX}.fire.{user}")],
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| {
+                    nats(
+                        &format!("provisioning the consumer {STREAM_TIMER}/{user}"),
+                        e,
+                    )
+                })?;
+        }
+        // The bucket as its stream config: `allow_message_ttl` and a null
+        // `subject_delete_marker_ttl` are stream settings a KV update would turn back
+        // (as for the canary, which is also set by its stream).
+        let name = format!("KV_{KV_TIMERS}");
+        let absent = self.js.get_stream(&name).await.is_err();
+        self.js
+            .create_or_update_stream(bucket_config())
+            .await
+            .map_err(|e| nats(&format!("provisioning bucket {KV_TIMERS}"), e))?;
+        if absent {
+            created(KV_TIMERS);
+        }
+        Ok(())
     }
 }
 
@@ -556,6 +657,27 @@ impl TimerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fire_stream_config_matches_section_10_3() {
+        let cfg = fire_stream_config();
+        assert_eq!(cfg.name, "HGL_TIMER");
+        assert_eq!(cfg.subjects, vec!["hgl.timer.>"]);
+        assert_eq!(cfg.storage, stream::StorageType::Memory);
+        assert_eq!(cfg.max_age, Duration::from_secs(3600));
+        assert!(!cfg.allow_rollup, "no rollup headers");
+        assert!(cfg.deny_purge, "no purge");
+        assert_eq!(cfg.retention, stream::RetentionPolicy::Limits);
+    }
+
+    #[test]
+    fn timer_consumer_names() {
+        assert_eq!(timer_consumer("coord"), "timer-coord");
+        assert_eq!(timer_consumer("lander"), "timer-lander");
+        assert_ne!(timer_consumer("coord"), TIMER_INTAKE);
+        assert_eq!(TIMER_INTAKE, "req-intake");
+        assert_eq!(TIMER_ACK_WAIT, Duration::from_secs(60));
+    }
 
     #[test]
     fn bucket_config_matches_section_10_3() {

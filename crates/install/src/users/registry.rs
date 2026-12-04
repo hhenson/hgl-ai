@@ -88,6 +88,16 @@ impl fmt::Display for Role {
     }
 }
 
+impl Role {
+    /// TIMER-20: a `call` registrant (`docs/design.md` §10.3). The coordinator and the
+    /// delegated lander register `call` timers to themselves (TIMER-16), so the admin
+    /// provisions a `timer-<user>` consumer on `HGL_TIMER` for each of their hub users.
+    /// Roles slice 4 adds (`timer`, `timer-seat`, the train runner's) extend this list.
+    pub fn is_call(self) -> bool {
+        matches!(self, Role::Coord | Role::Lander)
+    }
+}
+
 impl FromStr for Role {
     type Err = String;
     fn from_str(s: &str) -> std::result::Result<Self, String> {
@@ -111,6 +121,19 @@ pub struct User {
     /// The public NKey (`U...`).
     pub nkey: String,
     pub created_at: String,
+}
+
+/// TIMER-20: the names of the hub users of a [`Role::is_call`] role, in registry order:
+/// the admin makes a `timer-<user>` consumer on `HGL_TIMER` for each, on `hgl-ai init`,
+/// on every hub start, and on `server user add` (`docs/design.md` §10.3).
+pub fn call_users(sys: &dyn System, cfg: &hgl_ai_config::Config) -> Result<Vec<String>> {
+    let data_dir = sys.env().expand(&cfg.paths.data_dir);
+    Ok(Registry::load(sys, &data_dir)?
+        .users
+        .into_iter()
+        .filter(|u| u.role.is_call())
+        .map(|u| u.name)
+        .collect())
 }
 
 /// `<data_dir>/hub-users.toml`

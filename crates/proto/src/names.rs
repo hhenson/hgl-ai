@@ -9,6 +9,14 @@ pub const ROUTING_PREFIX: &str = "hgl.routing.event";
 
 pub const SUBJECT_PREFIX: &str = "hgl.notes";
 
+/// The hub timer service's wake-up queue (docs/design.md §10.3): memory, `max_age` 1 h,
+/// recreated by the admin's provisioning on every hub start (TIMER-20). Requests and
+/// fires only; nothing decides by it.
+pub const STREAM_TIMER: &str = "HGL_TIMER";
+
+/// Timer requests and fires: `hgl.timer.req.<requester>`, `hgl.timer.fire.<user>`.
+pub const TIMER_PREFIX: &str = "hgl.timer";
+
 pub const KV_STATE: &str = "HGL_STATE";
 
 /// The controller's decision log in `HGL_STATE` (OWN-8).
