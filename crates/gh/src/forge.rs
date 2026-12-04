@@ -802,6 +802,8 @@ pub(crate) fn merge_backlogs(
     })
 }
 
+// The Forgejo reader's futures are boxed: inline, they would make every fleet read's
+// future (and the coordinator's) larger than the workspace's future-size threshold.
 impl<G: Gh> FleetReads for Fleet<'_, G> {
     async fn open_pull_requests(&self) -> Result<Round> {
         let mut parts = Vec::new();
@@ -809,7 +811,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
             parts.push(github.open_pull_requests().await?);
         }
         if let Some(forgejo) = &self.forgejo {
-            parts.push(forgejo.open_pull_requests().await?);
+            parts.push(Box::pin(forgejo.open_pull_requests()).await?);
         }
         Ok(merge_rounds(&self.order, parts))
     }
@@ -820,7 +822,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
             parts.push(github.backlog(now).await?);
         }
         if let Some(forgejo) = &self.forgejo {
-            parts.push(forgejo.backlog(now).await?);
+            parts.push(Box::pin(forgejo.backlog(now)).await?);
         }
         match parts.len() {
             0 => Err(Error::Unsupported("backlog of no repository".into())),
@@ -842,7 +844,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
                 None => None,
             },
             match &self.forgejo {
-                Some(forgejo) => Some(forgejo.changed_since(from).await?),
+                Some(forgejo) => Some(Box::pin(forgejo.changed_since(from)).await?),
                 None => None,
             },
         ];
@@ -874,7 +876,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
             github.check_access().await?;
         }
         if let Some(forgejo) = &self.forgejo {
-            forgejo.check_access().await?;
+            Box::pin(forgejo.check_access()).await?;
         }
         Ok(())
     }
