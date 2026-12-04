@@ -194,19 +194,81 @@ async fn forgejo_conformance_exact_parents_and_malformed_entries() {
     conformance::assert_malformed_previous_filename_keeps_builds(&fx.f, "alpha", MAIN, HEAD).await;
 }
 
-/// One page of Forgejo's combined status at HEAD (latest status per context).
-fn statuses(range: std::ops::RangeInclusive<u64>, fail: u64, total: usize) -> String {
+/// One page of Forgejo's combined status at HEAD (latest status per context). As Forgejo
+/// v15 does, the body's `total_count` is the page's length; the number of contexts is the
+/// `X-Total-Count` header, which [`status_page`] scripts.
+fn statuses(range: std::ops::RangeInclusive<u64>, fail: u64) -> String {
     let list: Vec<Value> = range
         .map(|i| {
             json!({"id": i, "context": format!("ctx-{i}"),
                    "status": if i == fail { "failure" } else { "success" }})
         })
         .collect();
-    json!({"sha": HEAD, "total_count": total, "statuses": list}).to_string()
+    json!({"sha": HEAD, "total_count": list.len(), "statuses": list}).to_string()
+}
+
+/// The combined status of a commit with none, past its last page too: `{}`, no header.
+const NO_STATUS: &str = r#"{"state":"","sha":"","total_count":0,"statuses":null,"repository":null,"commit_url":"","url":""}"#;
+
+/// Script combined-status page `page` with `body` and the `X-Total-Count` header `total`.
+fn status_page(t: Scripted, page: usize, body: &str, total: Option<usize>) -> Scripted {
+    t.reply(&status_url(page), 200, body, total, None)
 }
 
 fn status_url(page: usize) -> String {
     format!("{R}/commits/{HEAD}/status?limit=50&page={page}")
+}
+
+/// r16 F1: Forgejo's combined status counts its contexts only in `X-Total-Count`; the body's
+/// `total_count` is the page's length. A failing context past the first page (the oldest
+/// sort last) is read; a page of statuses without the header, a header that changes, and an
+/// empty page before the count are refused; a commit with no status (`{}`, no header) has none.
+#[tokio::test]
+async fn forgejo_combined_status_counts_contexts_from_the_header() {
+    let paged = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(51)),
+        2,
+        &statuses(51..=51, 51),
+        Some(51),
+    ));
+    let runs = paged.f.commit_checks("alpha", HEAD).await.unwrap();
+    assert_eq!(runs.len(), 51);
+    assert_eq!(runs[50].name, "ctx-51");
+    assert_eq!(runs[50].conclusion.as_deref(), Some("failure"));
+
+    let none = forgejo(status_page(script(), 1, NO_STATUS, None));
+    assert!(
+        none.f
+            .commit_checks("alpha", HEAD)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let no_header = forgejo(status_page(script(), 1, &statuses(1..=2, 0), None));
+    let changed = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(51)),
+        2,
+        &statuses(51..=51, 0),
+        Some(52),
+    ));
+    let early_end = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(51)),
+        2,
+        NO_STATUS,
+        None,
+    ));
+    for (fx, why) in [
+        (&no_header, "no X-Total-Count"),
+        (&changed, "X-Total-Count changed"),
+        (&early_end, "empty page before"),
+    ] {
+        let err = fx.f.commit_checks("alpha", HEAD).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Response { msg, .. } if msg.contains(why)),
+            "{why}: {err:?}"
+        );
+    }
 }
 
 /// Complete evidence: statuses over three pages, a null comment list refused, an incomplete
@@ -215,9 +277,15 @@ fn status_url(page: usize) -> String {
 async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
     let checks = forgejo(
         script()
-            .ok(&status_url(1), &statuses(1..=50, 0, 101))
-            .ok(&status_url(2), &statuses(51..=100, 0, 101))
-            .ok(&status_url(3), &statuses(101..=101, 101, 101)),
+            .reply(&status_url(1), 200, &statuses(1..=50, 0), Some(101), None)
+            .reply(&status_url(2), 200, &statuses(51..=100, 0), Some(101), None)
+            .reply(
+                &status_url(3),
+                200,
+                &statuses(101..=101, 101),
+                Some(101),
+                None,
+            ),
     );
     let reviews =
         json!([{"id": 9, "comments_count": 1, "state": "COMMENT", "user": {"login": "r5"}}]);
@@ -276,13 +344,17 @@ async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
         Err(Error::IncompleteComparison(_))
     ));
 
-    let empty_cont = forgejo(script().ok(&status_url(1), &statuses(1..=50, 0, 60)).ok(
-        &status_url(2),
-        &json!({"sha": HEAD, "total_count": 60, "statuses": []}).to_string(),
+    let empty_cont = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(60)),
+        2,
+        NO_STATUS,
+        None,
     ));
-    let short_total = forgejo(script().ok(&status_url(1), &statuses(1..=2, 0, 3)).ok(
-        &status_url(2),
-        &json!({"sha": "", "total_count": 3, "statuses": null}).to_string(),
+    let short_total = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=2, 0), Some(3)),
+        2,
+        NO_STATUS,
+        None,
     ));
     let no_count = forgejo(script().ok(&format!("{R}/pulls/7/reviews?limit=50"), "[]"));
     let mut no_body = pr(7, HEAD);
@@ -1487,7 +1559,7 @@ async fn open_heads_comments_and_checks() {
                 1,
                 None,
             )
-            .ok(&status_url(1), &st.to_string()),
+            .reply(&status_url(1), 200, &st.to_string(), Some(3), None),
     );
     let open = fx.f.open_pr_heads("alpha").await.unwrap();
     assert_eq!(open.iter().map(|p| p.number).collect::<Vec<_>>(), [7, 9]);
@@ -2128,6 +2200,13 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
         b.open.get(&repo).copied(),
         Some(total(format!("{base}/issues?state=open&type=issues&limit=1")).await)
     );
+    // Parity with GitHub's issue counts (r16 L1/T2): open pull requests are not counted.
+    // Read apart from the `type=issues` filter: every open item less the open pull requests.
+    let items = total(format!("{base}/issues?state=open&limit=1")).await;
+    let open_pulls = total(format!("{base}/pulls?state=open&limit=1")).await;
+    assert_eq!(open_pulls, pulls.len() as u64);
+    assert_eq!(b.open[&repo], items - open_pulls);
+    eprintln!("backlog: open issues exclude {open_pulls} open pull requests");
     for ((_, label), n) in &b.labels {
         let query: String = label
             .bytes()

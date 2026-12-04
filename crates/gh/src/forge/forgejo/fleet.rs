@@ -133,6 +133,9 @@ impl FleetReads for ForgejoFleet {
                 .ok_or_else(|| resp(what, "a repository not configured"))?;
             let api = forge.repo_api(repo)?;
             let work = self.settings.work_labels(repo);
+            // Issues only, as GitHub's `Repository.issues`, `Label.issues` and `is:issue`
+            // searches count them: `type=issues` leaves pull requests out, and one listed
+            // anyway is refused below rather than counted (r16 L1/T2 parity).
             let open = forge
                 .list(
                     "open issues",
@@ -234,6 +237,9 @@ impl FleetReads for ForgejoFleet {
         for (repo, forge) in &self.repos {
             let api = forge.repo_api(repo)?;
             let slug = forge.full(repo);
+            // Forgejo's ids are unique within one instance; the fleet's intake cursor is
+            // keyed across every profile, so an opening is named by its instance too (r16 F2).
+            let instance = forge.api_base();
             let mut seen = BTreeSet::new();
             // Open pull requests, for their head branch, source and requested reviewers.
             let pulls: BTreeMap<u64, Value> = forge
@@ -286,7 +292,7 @@ impl FleetReads for ForgejoFleet {
                                 .as_u64()
                                 .ok_or_else(|| resp(what, "a reopening without its id"))?;
                             reopened = Some(Event {
-                                id: format!("forgejo-reopen-{eid}"),
+                                id: format!("forgejo-reopen-{eid}@{instance}"),
                                 at: time(e, "created_at", what)?,
                             });
                         }
@@ -296,7 +302,7 @@ impl FleetReads for ForgejoFleet {
                         kind,
                         node: Node {
                             created: Event {
-                                id: format!("forgejo-issue-{id}"),
+                                id: format!("forgejo-issue-{id}@{instance}"),
                                 at: time(v, "created_at", what)?,
                             },
                             reopened,
@@ -305,10 +311,11 @@ impl FleetReads for ForgejoFleet {
                             updated_at,
                             labels: label_names(v, what)?,
                             assigned: assignees(v, what)? > 0,
+                            // A person or a team, as GitHub's `reviewRequests` counts both.
                             review_requested: pull.is_some_and(|p| {
-                                p["requested_reviewers"]
-                                    .as_array()
-                                    .is_some_and(|r| !r.is_empty())
+                                ["requested_reviewers", "requested_reviewers_teams"]
+                                    .iter()
+                                    .any(|k| p[*k].as_array().is_some_and(|r| !r.is_empty()))
                             }),
                             author: str_at(v, "/user/login"),
                             cross_repository: pull.is_some_and(|p| {

@@ -194,12 +194,13 @@ fn status_page(sha: Option<&str>, ok: bool) -> String {
 #[tokio::test]
 async fn forgejo_2b_checks_name_their_commit() {
     let url = format!("{R}/commits/{C_HEAD}/status?limit=50&page=1");
-    let ok = forgejo(script().ok(&url, &status_page(Some(C_HEAD), true)));
-    let elsewhere = forgejo(script().ok(&url, &status_page(Some(C_OTHER), true)));
-    let elsewhere2 = forgejo(script().ok(&url, &status_page(Some(C_OTHER), true)));
+    let page = |sha, ok| script().reply(&url, 200, &status_page(sha, ok), Some(1), None);
+    let ok = forgejo(page(Some(C_HEAD), true));
+    let elsewhere = forgejo(page(Some(C_OTHER), true));
+    let elsewhere2 = forgejo(page(Some(C_OTHER), true));
     cases::checks_are_of_the_asked_head(&ok.f, &elsewhere.f, &elsewhere2.f).await;
-    let unnamed = forgejo(script().ok(&url, &status_page(None, true)));
-    let unnamed2 = forgejo(script().ok(&url, &status_page(None, true)));
+    let unnamed = forgejo(page(None, true));
+    let unnamed2 = forgejo(page(None, true));
     cases::checks_must_name_their_commit(&unnamed.f, &unnamed2.f).await;
 }
 
@@ -820,7 +821,7 @@ async fn forgejo_changes_carry_pull_and_reopen_facts() {
     let (issue2, pr4) = (&items[0], &items[1]);
     assert_eq!(issue2.node.number, 2);
     let reopened = issue2.node.reopened.as_ref().unwrap();
-    assert_eq!(reopened.id, "forgejo-reopen-72");
+    assert_eq!(reopened.id, format!("forgejo-reopen-72@{API}"));
     assert_eq!(
         reopened.at,
         crate::table::parse_time("2026-01-05T12:15:00Z").unwrap()
@@ -829,7 +830,108 @@ async fn forgejo_changes_carry_pull_and_reopen_facts() {
     assert_eq!(pr4.node.head_branch.as_deref(), Some("codex/q4"));
     assert!(pr4.node.cross_repository && pr4.node.review_requested);
     assert_eq!(pr4.node.labels, ["tier-2"]);
-    assert_eq!(pr4.node.created.id, "forgejo-issue-1004");
+    assert_eq!(pr4.node.created.id, format!("forgejo-issue-1004@{API}"));
+}
+
+/// r16 F4: a review requested of a team alone is a requested review, as GitHub's
+/// `reviewRequests` counts it; a pull request with neither has none.
+#[tokio::test]
+async fn forgejo_changes_count_a_team_review_request() {
+    let at = "2026-01-05T12:30:00Z";
+    let mut items = Vec::new();
+    for n in [5, 6] {
+        let mut item = issue(n, "A change", at, &[], false);
+        item["pull_request"] = json!({"merged": false});
+        items.push(item);
+    }
+    let pulls = json!([
+        pull(
+            5,
+            "codex/q5",
+            C_HEAD,
+            "org-alpha/alpha",
+            json!({"requested_reviewers": [], "requested_reviewers_teams": [{"name": "core"}]})
+        ),
+        pull(
+            6,
+            "codex/q6",
+            C_OTHER,
+            "org-alpha/alpha",
+            json!({"requested_reviewers": null, "requested_reviewers_teams": []})
+        ),
+    ]);
+    let t = intake_lists(script(), "alpha", pulls, json!([]), Value::Array(items));
+    let t = timeline(timeline(t, "alpha", 5, json!([])), "alpha", 6, json!([]));
+    let fx = fleet_of(t, &["alpha"], |_| {});
+    let from = crate::table::parse_time(FROM).unwrap();
+    let items = fx.fleet.changed_since(from).await.unwrap().items.unwrap();
+    let requested: Vec<_> = items
+        .iter()
+        .map(|i| (i.node.number, i.node.review_requested))
+        .collect();
+    assert_eq!(requested, [(5, true), (6, false)]);
+}
+
+/// r16 F2: two Forgejo profiles on different instances can hold the same issue id. Their
+/// openings are named by instance, so the fleet's intake cursor (`Cursor.seen`) keeps both:
+/// each is announced, and neither is taken for the other.
+#[tokio::test]
+async fn forgejo_openings_on_two_instances_do_not_collide_in_the_intake_cursor() {
+    const API_B: &str = "https://forge-b.example.test/forge/api/v1";
+    let at = "2026-01-05T12:05:00Z";
+    let dir = tempfile::tempdir().unwrap();
+    let tok = write_secret_file(dir.path(), "forgejo.tok", TOKEN);
+    let mut s = settings();
+    s.repos = ["alpha", "beta"].map(String::from).to_vec();
+    let mut forges = Vec::new();
+    for (repo, api) in [("alpha", API), ("beta", API_B)] {
+        // The same Forgejo id (1003) for #3 on each instance.
+        let t = intake_lists(
+            Scripted::new(api),
+            repo,
+            json!([]),
+            json!([issue(3, "t", at, &[], false)]),
+            json!([]),
+        );
+        let t = timeline(t, repo, 3, json!([]));
+        let web = api.trim_end_matches("/api/v1");
+        let resolved = ResolvedRepo::new(
+            repo,
+            ForgeProvider::Forgejo,
+            "org-alpha",
+            web,
+            api,
+            format!("{web}/org-alpha/{repo}.git"),
+        );
+        let credential = RoleCredential {
+            role: Some("coordinator".into()),
+            token_file: Some(tok.clone()),
+            landing_token_file: None,
+        };
+        forges.push((
+            repo.to_string(),
+            ForgejoForge::with_transport(Arc::new(t), resolved, credential).unwrap(),
+        ));
+    }
+    let fleet = ForgejoFleet::new(s.clone(), forges);
+    let until = crate::table::parse_time("2026-01-05T12:15:00Z").unwrap();
+    let round = crate::intake::Round::load(None, until).await.unwrap();
+    let from = round.from().unwrap();
+    assert_eq!(from, crate::table::parse_time(FROM).unwrap());
+    let items = fleet.changed_since(from).await.unwrap().items.unwrap();
+    let ids: Vec<_> = items.iter().map(|i| i.node.created.id.clone()).collect();
+    assert_eq!(
+        ids,
+        [
+            format!("forgejo-issue-1003@{API}"),
+            format!("forgejo-issue-1003@{API_B}")
+        ]
+    );
+    let mut out = Vec::new();
+    round.finish(None, &s, items, &mut out).await.unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("alpha#3 [new issue]"), "{out}");
+    assert!(out.contains("beta#3 [new issue]"), "{out}");
 }
 
 /// X1: an accepted credential reads the account; a refused one is `Auth`.
@@ -1071,6 +1173,27 @@ fn backlog_batch_alpha_gamma() -> String {
         "r1": d["r2"], "opened1": d["opened2"], "closed1": d["closed2"],
     }})
     .to_string()
+}
+
+/// r16 L1/T2 parity: the backlog counts issues only, as GitHub does. A pull request in
+/// Forgejo's `type=issues` answer is refused, never counted as an open issue.
+#[tokio::test]
+async fn forgejo_backlog_refuses_a_pull_request_counted_as_an_issue() {
+    let mut row = issue(4, "A change", "2026-01-05T08:00:00Z", &[], false);
+    row["pull_request"] = json!({"merged": false});
+    let t = script().ok(R, &json!({"name": "alpha"}).to_string()).page(
+        &format!("{R}/issues?state=open&type=issues&limit=50"),
+        &json!([issue(3, "t", "2026-01-05T08:00:00Z", &[], false), row]).to_string(),
+        2,
+        None,
+    );
+    let fx = fleet_of(t, &["alpha"], |_| {});
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let err = fx.fleet.backlog(now).await.err().unwrap();
+    assert!(
+        matches!(&err, Error::Response { msg, .. } if msg.contains("a pull request in the issue list")),
+        "{err:?}"
+    );
 }
 
 /// L1 over a mixed fleet (architect's suggestion, doc2's merge rule 3): `alpha` and `gamma`
@@ -1371,11 +1494,14 @@ async fn a_mixed_fleet_round_renders_the_all_github_rows() {
                 &format!("{b}/git/commits/{head}?stat=false&verification=true&files=false"),
                 404,
             )
-            .ok(
+            .reply(
                 &format!("{b}/commits/{head}/status?limit=50&page=1"),
+                200,
                 &json!({"sha": head, "total_count": 1,
                         "statuses": [{"id": number, "context": "ci", "status": status}]})
                 .to_string(),
+                Some(1),
+                None,
             );
     }
     let fx = fleet_of(t, &["beta"], |_| {});

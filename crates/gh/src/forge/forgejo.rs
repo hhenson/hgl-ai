@@ -1818,8 +1818,11 @@ impl Forge for ForgejoForge<'_> {
     }
 
     /// The latest status of each context at `head`, from Forgejo's combined status (it
-    /// has no check runs; its Actions report statuses). Every page with statuses must name
-    /// `head` (#871), each context appears once, and the pages must reach `total_count`.
+    /// has no check runs; its Actions report statuses). The number of contexts is the
+    /// `X-Total-Count` header: the body's `total_count` is only the page's length (Forgejo
+    /// `ToCombinedStatus`). A commit with no status answers `{}` without the header. Every
+    /// page with statuses must name `head` (#871), each context appears once, and the pages
+    /// must reach the header's count.
     async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
         check_sha("commit statuses", head)?;
         let api = self.repo_api(repo)?;
@@ -1828,31 +1831,46 @@ impl Forge for ForgejoForge<'_> {
         let mut contexts = BTreeSet::new();
         let mut total: Option<usize> = None;
         for page in 1..=exec::MAX_PAGES {
-            let v = self
-                .get(
-                    what,
-                    &format!("{api}/commits/{head}/status?limit={PAGE_LIMIT}&page={page}"),
-                    MAX_JSON,
-                )
-                .await?;
-            let count = v
-                .get("total_count")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize)
-                .ok_or_else(|| resp(what, "no total_count"))?;
-            if total.replace(count).is_some_and(|prev| prev != count) {
-                return Err(resp(what, "total_count changed between pages"));
-            }
+            let url = self.url(&format!(
+                "{api}/commits/{head}/status?limit={PAGE_LIMIT}&page={page}"
+            ));
+            let reply = self
+                .fetch(&url, Accept::Json, MAX_JSON, what)
+                .await?
+                .ok_or_else(|| not_found(what))?;
+            let v: Value =
+                serde_json::from_str(&reply.body).map_err(|_| resp(what, "invalid JSON"))?;
             let statuses = match v.get("statuses") {
                 Some(Value::Array(list)) => list.as_slice(),
-                Some(Value::Null) | None if count == 0 => &[],
-                _ => return Err(resp(what, "missing statuses array")),
+                Some(Value::Null) | None => &[],
+                _ => return Err(resp(what, "malformed statuses")),
             };
-            if !statuses.is_empty() && sha_at(&v, "/sha") != Some(head) {
-                return Err(resp(what, "a status page names another commit or none"));
-            }
-            if statuses.is_empty() && runs.len() < count {
+            let header = match reply.total_count.as_deref() {
+                None => None,
+                Some(t) => Some(
+                    t.trim()
+                        .parse::<usize>()
+                        .map_err(|_| resp(what, "malformed X-Total-Count"))?,
+                ),
+            };
+            if statuses.is_empty() {
+                // No status at all: `{}` and no header (or a header of 0).
+                if page == 1 && header.unwrap_or(0) == 0 {
+                    return Ok(runs);
+                }
                 return Err(resp(what, "empty page before the statuses were complete"));
+            }
+            let count = header.ok_or_else(|| {
+                resp(
+                    what,
+                    "no X-Total-Count; the statuses cannot be shown complete",
+                )
+            })?;
+            if total.replace(count).is_some_and(|prev| prev != count) {
+                return Err(resp(what, "X-Total-Count changed between pages"));
+            }
+            if sha_at(&v, "/sha") != Some(head) {
+                return Err(resp(what, "a status page names another commit or none"));
             }
             for s in statuses {
                 let id = s
@@ -1883,7 +1901,7 @@ impl Forge for ForgejoForge<'_> {
                 });
             }
             if runs.len() > count {
-                return Err(resp(what, "more statuses than total_count"));
+                return Err(resp(what, "more statuses than X-Total-Count"));
             }
             if runs.len() == count {
                 return Ok(runs);

@@ -269,7 +269,12 @@ impl ForgejoForge<'_> {
                 .iter()
                 .map(review_of)
                 .collect();
-            let unresolved_threads = self.review_threads(repo, number).await?.len() as u64;
+            let unresolved_threads = self
+                .review_threads(repo, number)
+                .await?
+                .iter()
+                .filter(|t| !t.resolved)
+                .count() as u64;
             let head_commit = self.read_head_commit(repo, &head).await?;
             let checks = check_summary(&self.commit_checks(repo, &head).await?);
             out.push(OpenPullEvidence {
