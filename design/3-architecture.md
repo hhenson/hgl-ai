@@ -12,7 +12,7 @@ flowchart TB
         Console[Console]
         Hub[(Hub<br/>NATS JetStream)]:::tool
         Coord[Coordinator]
-        Landing[Landing<br/>gate, forge merges]
+        Landing[Landing<br/>gate and train]
         Forge[(Forge<br/>Forgejo)]:::tool
     end
 
@@ -70,8 +70,8 @@ flowchart LR
     Build -- "pass" --> Route(Coordinator<br/>pre-checks, picks a reviewer)
     Route --> Review[Reviewer<br/>another model family]
     Review -- "findings" --> Write
-    Review -- "clean" --> Land(Forge merges<br/>when the gate and builds on current main pass)
-    Land --> Main([main])
+    Review -- "clean" --> Train(Lander<br/>builds it on top of those ahead;<br/>the forge merges in order)
+    Train --> Main([main])
 ```
 
 Square boxes spend model tokens. Round boxes are tools and spend none. A model sizes the
@@ -105,7 +105,7 @@ roles, each bound to a seat: a worker with the capability for it.
 | [Review](components/review.md) | Catches defects before `main`, at the least cost: mechanical pre-check, an optional light-model pre-check, then a model review. | AI-written code needs a check by a different model, and that check must not repeat itself. (O3, O1) | The forge's pull-request reviews | The pre-checks, what a reviewer does, the request and the receipt. |
 | [Builder](components/builder.md) | Builds and tests every change, by tool, on every platform. Reports in a few lines. Debugs a failure on request. | A build is mechanical: an implementor never builds, and no model runs a build or reads its log unless asked to debug. (O1, O3) | Each repository's build tools and debuggers, ssh, the forge's commit statuses | Recipes, summaries, verdicts, the debug request and report. |
 | [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. Part of hgl-ai, installed and configured by it. | The fleet's volume needs a record we control, and its protections enforce our rules for `main`. (O2, O3, O4, O7) | Forgejo. GitHub for the public face and publishing. git | Its whole configuration and operation. One interface to any forge. The release back to GitHub. |
-| [Landing](components/landing.md) | Gets approved changes onto `main`, each proven on the `main` it lands on. The forge does the merge. | Changes that pass alone can still break `main` together. (O3, O2, O1) | Forgejo's merge, merge-when-green, branch protection and required statuses | The checks the forge cannot express, posted as one status. What follows a merge. |
+| [Landing](components/landing.md) | Gets approved changes onto `main` in order, each proven on the `main` it lands on. The forge does the merge. | Changes that pass alone can still break `main` together. (O3, O2, O1) | Forgejo's merge, merge-when-green, branch protection and required statuses | The train, the checks the forge cannot express, what follows a merge. |
 | [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it. | The owner must decide and see without reading logs or asking an agent. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages | The console. |
 | [Usage](components/usage.md) | Knows what each subscription has left and what the work costs. | Tokens cannot be reduced if they are not counted. (O1, O5) | Each vendor CLI's own usage report | One record per account. The cost of a landed change. |
 | [Install](components/install.md) | Sets up, checks and upgrades a fleet. | A fleet on many machines must be repeatable, and not tied to this one. (O6, O2, O7) | Homebrew, systemd and launchd, a private network, OS accounts | The installer and `doctor`. |

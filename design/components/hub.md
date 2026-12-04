@@ -16,7 +16,7 @@ state, across machines and vendors.
    receipt, sendback, blocked, question, landed. A note about code names the exact commit.
    A tool can act on it without a model reading prose. (O1, O8)
 3. **One shared picture.** Where `main` is, the open pull requests, who works on what, build
-   results and usage are each held once. Services, agents and the console read
+   results, the train and usage are each held once. Services, agents and the console read
    the same copy, so they cannot disagree and nobody spends a turn finding out. (O1, O5)
 4. **Each client writes only what its role allows.** A seat cannot write a build result,
    speak as the owner or pose as another seat. (O3, O4)
