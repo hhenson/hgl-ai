@@ -20,21 +20,28 @@ for services and memory limits. The operating system's sandboxes.
    its issue and pull request comes with its notes. The agent holds no forge credential.
    So branch names, commits and Ready statements are always right, and no tokens go on
    forge chores. (O1, O2, O8)
-4. **A turn stays inside its limits and its task.** Memory, time and disk are capped. A turn
-   cannot read another task's work, or the credentials of the bridge, a builder or the
-   owner. One that reaches a limit is stopped and reported, and the host and the other
-   turns carry on. (O2, O3, O4)
-5. **A failure is retried, then reported.** A turn that crashes is tried again. After a few
+4. **A turn stays inside its task.** A turn cannot read another task's work, or the
+   credentials of the bridge, a builder or the owner. (O3, O4)
+5. **Limits warn first; only the hard limit stops.** Each turn has two limits on time,
+   memory and disk:
+   - **Soft limit:** the bridge warns the controller and shows the turn's progress so far.
+     The controller decides whether the turn goes on, with a new soft limit, or is ended.
+   - **Hard limit:** the bridge stops the turn. This is the safety bound, so the host and the
+     other turns carry on. It is reported with what the turn had done.
+
+   So a turn that is making progress is not cut off by a fixed number, and a runaway turn
+   still cannot harm the host. (O1, O2, O4)
+6. **A failure is retried, then reported.** A turn that crashes is tried again. After a few
    failures the controller is told, with the note that failed. Nothing waits in silence.
    (O2)
-6. **A spent allowance moves the seat.** When a model's allowance runs out, the seat moves to
+7. **A spent allowance moves the seat.** When a model's allowance runs out, the seat moves to
    its configured fallback and comes back later. It never moves to a family that would
    break the independence of a review. With no fallback its notes wait, and the owner can
    see why. (O2, O3)
-7. **Context is kept where it saves tokens.** Later notes on a task continue the same
+8. **Context is kept where it saves tokens.** Later notes on a task continue the same
    session. A review always starts fresh. (O1, O3)
-8. **An upgrade kills no work.** A new bridge takes over as the running turns finish. (O2)
-9. **Any agent CLI.** A new vendor's CLI is added by a small adapter and a line of
+9. **An upgrade kills no work.** A new bridge takes over as the running turns finish. (O2)
+10. **Any agent CLI.** A new vendor's CLI is added by a small adapter and a line of
    configuration. (O6)
 
 ## Never
