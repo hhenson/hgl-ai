@@ -23,6 +23,18 @@ impl Startup {
         }
     }
 
+    /// A barrier whose deadline is given: the tests pin both sides of it without waiting
+    /// on wall-clock time (hgl-ai#305).
+    #[cfg(test)]
+    fn at(remaining: usize, floor: u64, deadline: Instant) -> Self {
+        Self {
+            remaining,
+            floor,
+            seen: HashSet::new(),
+            deadline,
+        }
+    }
+
     pub(crate) fn remaining(&self) -> usize {
         if Instant::now() >= self.deadline {
             0
@@ -48,13 +60,37 @@ impl Startup {
 #[cfg(test)]
 mod tests {
     use super::Startup;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn newer_redeliveries_cannot_resolve_older_outstanding_notes() {
-        let mut s = Startup::new(1, 10, std::time::Duration::from_secs(30));
+        let mut s = Startup::new(1, 10, Duration::from_secs(30));
         s.observe(11, 2);
         assert_eq!(s.remaining(), 1);
         s.observe(10, 2);
         assert_eq!(s.remaining(), 0);
+    }
+
+    #[test]
+    fn the_barrier_expires_at_its_deadline_on_both_sides() {
+        let open = Startup::at(1, 10, Instant::now() + Duration::from_secs(30));
+        assert_eq!(
+            open.remaining(),
+            1,
+            "outstanding notes wait before the deadline"
+        );
+        assert!(open.time_left() > Duration::ZERO);
+
+        let expired = Startup::at(1, 10, Instant::now() - Duration::from_secs(1));
+        assert_eq!(
+            expired.remaining(),
+            0,
+            "the barrier lets delivery start past its deadline"
+        );
+        assert_eq!(expired.time_left(), Duration::ZERO);
+
+        let mut still = Startup::at(1, 10, Instant::now() + Duration::from_secs(30));
+        still.observe(10, 2);
+        assert_eq!(still.remaining(), 0, "observation still resolves it");
     }
 }

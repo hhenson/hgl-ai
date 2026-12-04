@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn drain_holds_assign_until_the_gate_opens_and_tells_once_per_change() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
@@ -14,11 +14,11 @@ async fn drain_holds_assign_until_the_gate_opens_and_tells_once_per_change() {
         "w1",
         note(Kind::Assign, "w1", 2, "[claude] Assign: demo#2 Two"),
     );
-    eventually("both kept alive", || {
+    paused_until("both kept alive", || {
         h.bus.progressed(a) && h.bus.progressed(b)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    settle(Duration::from_millis(500)).await;
     assert!(
         h.bus.events(a).is_empty() && h.bus.events(b).is_empty(),
         "held, neither naked (max_deliver) nor acked: {:?} {:?}",
@@ -29,19 +29,19 @@ async fn drain_holds_assign_until_the_gate_opens_and_tells_once_per_change() {
     assert!(h.calls("codex").is_empty());
     assert!(!h.work().join("w1/demo-1").exists());
     h.bus.set_state("mode", "normal");
-    eventually("both run once the gate opens", || {
+    paused_until("both run once the gate opens", || {
         h.bus.events(a) == [Ev::Ack] && h.bus.events(b) == [Ev::Ack]
     })
     .await;
     assert_eq!(h.calls("codex").len(), 2);
-    eventually("open again", || {
+    paused_until("open again", || {
         h.bus.sent_containing("taking new work again").len() == 1
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn low_disk_holds_assign_and_shutdown_hands_it_back() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
@@ -51,30 +51,30 @@ async fn low_disk_holds_assign_and_shutdown_hands_it_back() {
         "w1",
         note(Kind::Assign, "w1", 1, "[claude] Assign: demo#1 One"),
     );
-    eventually("kept alive", || h.bus.progressed(a)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    paused_until("kept alive", || h.bus.progressed(a)).await;
+    settle(Duration::from_millis(300)).await;
     assert!(h.bus.events(a).is_empty(), "{:?}", h.bus.events(a));
     let told = h.bus.sent_containing("below min_free_gb 200");
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].sender.as_str(), "build-1");
     assert!(h.calls("codex").is_empty());
     // A stopping bridge hands the held note back for redelivery.
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
     assert_eq!(h.bus.events(a), [Ev::Nak(Duration::from_millis(50))]);
     // Space again: the next bridge runs it.
     h.disk.0.store(1000 * crate::disk::GB, Ordering::SeqCst);
     let (tx, j) = h.start(&["w1"]);
-    eventually("run after the redelivery", || {
+    paused_until("run after the redelivery", || {
         h.bus.events(a) == [Ev::Nak(Duration::from_millis(50)), Ev::Ack]
     })
     .await;
     assert_eq!(h.calls("codex").len(), 1);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// A note of a task queued behind its `assign` joins the assign's turn in the new tree
 /// rather than running in the inbox; under low disk, a review (a new tree) waits too.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn follow_ups_join_their_tasks_tree_and_low_disk_holds_every_new_tree() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
@@ -94,14 +94,14 @@ async fn follow_ups_join_their_tasks_tree_and_low_disk_holds_every_new_tree() {
             "[claude] Answer: use the second form",
         ),
     );
-    eventually("both held", || h.bus.progressed(a) && h.bus.progressed(q)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    paused_until("both held", || h.bus.progressed(a) && h.bus.progressed(q)).await;
+    settle(Duration::from_millis(300)).await;
     assert!(
         h.calls("codex").is_empty(),
         "the answer waits with its assign"
     );
     h.bus.set_state("mode", "normal");
-    eventually("one turn for both", || {
+    paused_until("one turn for both", || {
         h.bus.events(a) == [Ev::Ack] && h.bus.events(q) == [Ev::Ack]
     })
     .await;
@@ -127,20 +127,20 @@ async fn follow_ups_join_their_tasks_tree_and_low_disk_holds_every_new_tree() {
     let mut rv = note(Kind::Review, "r1", 10, "[claude] Review: demo#10");
     rv.head = Some(head);
     let r = h.bus.push("r1", rv);
-    eventually("the review held", || h.bus.progressed(r)).await;
+    paused_until("the review held", || h.bus.progressed(r)).await;
     assert!(h.calls("claude").is_empty());
     assert!(!h.work().join("r1/demo-10-review").exists());
     h.disk.0.store(1000 * crate::disk::GB, Ordering::SeqCst);
-    eventually("reviewed once there is room", || {
+    paused_until("reviewed once there is room", || {
         h.bus.events(r) == [Ev::Ack]
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// The bot's P2: under `drain` and low disk at once, low disk rules: a review, which drain
 /// lets through, makes no tree on the full disk.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn low_disk_holds_new_trees_under_drain_too() {
     let h = harness();
     h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
@@ -156,16 +156,16 @@ async fn low_disk_holds_new_trees_under_drain_too() {
             .to_string(),
     );
     let r = h.bus.push("r1", rv);
-    eventually("the review held", || h.bus.progressed(r)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    paused_until("the review held", || h.bus.progressed(r)).await;
+    settle(Duration::from_millis(300)).await;
     assert!(h.calls("claude").is_empty());
     assert!(!h.work().join("r1/demo-62-review").exists());
     assert_eq!(h.bus.sent_containing("below min_free_gb").len(), 1);
     assert!(h.bus.sent_containing("mode is drain").is_empty());
     // Room again, still draining: the review is in-flight work and runs.
     h.disk.0.store(1000 * crate::disk::GB, Ordering::SeqCst);
-    eventually("reviewed under drain", || h.bus.events(r) == [Ev::Ack]).await;
-    stop(tx, j).await;
+    paused_until("reviewed under drain", || h.bus.events(r) == [Ev::Ack]).await;
+    stop_paused(tx, j).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

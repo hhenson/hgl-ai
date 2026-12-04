@@ -224,7 +224,7 @@ async fn a_push_during_the_turn_waits_for_the_next_handoff() {
 /// also changed. The handoff starts no turn on the stale tree: it is held, not acked, and
 /// the controller is told once with a `blocked` note naming the tree and the file. Once w1's
 /// tree is put right, the held note runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_conflicting_unpushed_change_blocks_the_handoff() {
     let Moved { h, dir1, .. } = moved_to_w2().await;
     let src1 = dir1.join("src");
@@ -239,8 +239,8 @@ async fn a_conflicting_unpushed_change_blocks_the_handoff() {
             .filter(|n| n.kind == Kind::Blocked)
             .collect::<Vec<_>>()
     };
-    eventually("blocked", || !blocked().is_empty()).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    paused_until("blocked", || !blocked().is_empty()).await;
+    settle(Duration::from_millis(500)).await;
     assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
     let told = blocked();
     assert_eq!(told.len(), 1, "told once");
@@ -262,17 +262,17 @@ async fn a_conflicting_unpushed_change_blocks_the_handoff() {
     h.git
         .run(&src1, ["reset", "--quiet", "--hard", "HEAD~"])
         .unwrap();
-    eventually("acked once it heals", || h.bus.events(b) == [Ev::Ack]).await;
+    paused_until("acked once it heals", || h.bus.events(b) == [Ev::Ack]).await;
     assert_eq!(
         std::fs::read_to_string(src1.join("w2.txt")).unwrap(),
         "w2\n"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// hgl-ai#89: a transient preparation failure just before does not suppress the `blocked`
 /// note; each is told once on its own.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_prep_failure_before_does_not_suppress_blocked() {
     let Moved { h, dir1, .. } = moved_to_w2().await;
     let src1 = dir1.join("src");
@@ -283,7 +283,7 @@ async fn a_prep_failure_before_does_not_suppress_blocked() {
     let (tx, j) = start_w1(&h).await;
     let b = back(&h);
     let told = |what: &str| h.bus.sent_containing(what);
-    eventually("prep failure told", || {
+    paused_until("prep failure told", || {
         !told("could not prepare").is_empty()
     })
     .await;
@@ -295,12 +295,12 @@ async fn a_prep_failure_before_does_not_suppress_blocked() {
             .filter(|n| n.kind == Kind::Blocked)
             .count()
     };
-    eventually("blocked told", || blocked() == 1).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    paused_until("blocked told", || blocked() == 1).await;
+    settle(Duration::from_millis(500)).await;
     assert_eq!(blocked(), 1, "told once");
     assert_eq!(told("could not prepare").len(), 1, "told once");
     assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// hgl-ai#89: the cleanup receipt names the local branch it deleted, the tree's own.
@@ -333,7 +333,7 @@ fn blocked_told(h: &H) -> usize {
 
 /// r6's finding 2 on PR 94: a `blocked` notice the hub did not take is sent again on the
 /// next preparation, and then only once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_failed_blocked_send_is_sent_again() {
     let Moved { h, dir1, .. } = moved_to_w2().await;
     commit(
@@ -346,16 +346,16 @@ async fn a_failed_blocked_send_is_sent_again() {
     h.bus.fail_sends(Kind::Blocked, 1);
     let (tx, j) = start_w1(&h).await;
     let b = back(&h);
-    eventually("blocked told", || blocked_told(&h) == 1).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    paused_until("blocked told", || blocked_told(&h) == 1).await;
+    settle(Duration::from_millis(1500)).await;
     assert_eq!(blocked_told(&h), 1, "told once");
     assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6's finding 5 on PR 94: a retry that finds the turn lock held (`Busy`, before any
 /// refresh) does not repeat the `blocked` notice for the same unresolved conflict.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
     let Moved { mut h, dir1, .. } = moved_to_w2().await;
     h.opts.busy_retry = Duration::from_millis(100);
@@ -368,22 +368,19 @@ async fn a_busy_retry_does_not_repeat_the_blocked_notice() {
     );
     let (tx, j) = start_w1(&h).await;
     let b = back(&h);
-    eventually("blocked told", || blocked_told(&h) == 1).await;
-    let held = crate::lock::FileLock::turn_patiently(&dir1.join(crate::lock::TURN_LOCK))
-        .await
-        .unwrap()
-        .expect("the turn lock, between retries");
-    eventually("busy", || {
+    paused_until("blocked told", || blocked_told(&h) == 1).await;
+    let held = turn_lock_paused(&dir1.join(crate::lock::TURN_LOCK)).await;
+    paused_until("busy", || {
         !h.bus
             .sent_containing("still holds the turn lock of demo#55")
             .is_empty()
     })
     .await;
     drop(held);
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    settle(Duration::from_millis(2000)).await;
     assert_eq!(blocked_told(&h), 1, "told once");
     assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r5 on PR 94: `closed` with w2's own branch ref locked; the owed removal is tried again
@@ -466,7 +463,7 @@ async fn an_assignment_after_a_refused_branch_deletion_runs() {
 
 /// r6 on PR 94: `closed` while the record cannot be set aside (a directory in its way):
 /// the removal stops with the tree whole, and a reassignment once it is cleared runs there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_assignment_after_a_blocked_record_rename_runs() {
     let Moved { mut h, .. } = moved_to_w2().await;
     h.opts.cleanup_retry = Duration::from_millis(300);
@@ -479,29 +476,29 @@ async fn an_assignment_after_a_blocked_record_rename_runs() {
         "w2",
         note(Kind::Closed, "w2", 55, "[claude] Closed: demo#55"),
     );
-    eventually("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
+    paused_until("closed acked", || h.bus.events(c) == [Ev::Ack]).await;
     assert_eq!(
         h.bus
             .sent_containing("Cleanup: demo#55 on build-1/w2")
             .len(),
         1
     );
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    settle(Duration::from_millis(700)).await;
     assert!(dir2.join("src/.git").exists(), "the checkout stays");
     std::fs::remove_dir_all(&obstruction).unwrap();
     let mut a = note(Kind::Assign, "w2", 55, "[claude] Assign: demo#55 Keep it");
     a.class = Some(TaskClass::Simple);
     let a = h.bus.push("w2", a);
-    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     assert_eq!(h.calls("codex").len(), calls + 1, "the turn ran");
     assert_eq!(status(&h, &dir2.join("src")), "");
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// TREE-START item 4 (hgl-ai#89): the check runs before every turn, not only a handoff's.
 /// A question to w1's kept tree, whose HEAD is detached, runs no turn: it is held and the
 /// controller gets one `blocked` note. Back on its branch, the held note runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_detached_tree_blocks_any_turn() {
     let Moved {
         h,
@@ -520,8 +517,8 @@ async fn a_detached_tree_blocks_any_turn() {
         "w1",
         note(Kind::Question, "w1", 55, "[claude] Question: still there?"),
     );
-    eventually("blocked told", || blocked_told(&h) == 1).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    paused_until("blocked told", || blocked_told(&h) == 1).await;
+    settle(Duration::from_millis(500)).await;
     assert_eq!(blocked_told(&h), 1, "told once");
     assert!(h.bus.events(q).is_empty(), "held: {:?}", h.bus.events(q));
     assert_eq!(h.calls("codex").len(), calls, "no turn");
@@ -534,7 +531,7 @@ async fn a_detached_tree_blocks_any_turn() {
         .body;
     assert!(body.contains("detached"), "{body}");
     h.git.run(&src1, ["checkout", "--quiet", &branch]).unwrap();
-    eventually("acked once it heals", || h.bus.events(q) == [Ev::Ack]).await;
+    paused_until("acked once it heals", || h.bus.events(q) == [Ev::Ack]).await;
     assert_eq!(head(&h, &src1), theirs, "fast-forwarded to the task head");
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
