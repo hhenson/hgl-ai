@@ -97,11 +97,11 @@ pub async fn resolve<F: ForgeWrite>(
     fence: &crate::forge::Fence<'_>,
 ) -> Result<ThreadResolution> {
     let threads = forge.review_threads(repo, request.number).await?;
-    let Some((resolved, first)) = threads.iter().find_map(|t| {
+    let Some((resolved, first, seen)) = threads.iter().find_map(|t| {
         t.first_comment
             .as_ref()
             .filter(|_| t.id == request.thread)
-            .map(|c| (t.resolved, c))
+            .map(|c| (t.resolved, c, t.seen.clone()))
     }) else {
         return Ok(ThreadResolution::NotFound);
     };
@@ -128,7 +128,8 @@ pub async fn resolve<F: ForgeWrite>(
         ThreadReply::HeadMoved { head } => return Ok(ThreadResolution::HeadMoved { head }),
         ThreadReply::NotFound => return Ok(ThreadResolution::NotFound),
     }
+    // Closed as far as what was read and authorized here, never further.
     forge
-        .resolve_review_thread(repo, n, head, thread, fence)
+        .resolve_review_thread_as_read(repo, n, head, thread, seen.as_deref(), fence)
         .await
 }

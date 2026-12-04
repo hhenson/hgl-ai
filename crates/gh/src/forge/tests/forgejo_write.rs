@@ -2,8 +2,9 @@
 //! stateful Forgejo (threads, comments, labels, pull requests, reviews, issues, statuses)
 //! and an in-memory record store. The write half's shared conformance cases
 //! (`forge::write::conformance`) run unchanged through [`Forgejo`], the harness here, for
-//! every entry this provider satisfies; the ones Forgejo's API cannot meet are shown to
-//! return cannot satisfy with nothing written.
+//! every entry this provider satisfies. The merge and gitlink cases are not met: those
+//! entries return cannot satisfy with nothing written until #919 meets them by Git; a
+//! check-run rerun stays unmet.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -510,13 +511,14 @@ impl Fx {
     fn request(&self, thread: u64, head: &str) -> Request {
         Request {
             number: 7,
-            thread: self.read_id(thread),
+            thread: tid(thread),
             head: head.into(),
             reply: "Fixed in the next commit.".into(),
         }
     }
 
-    fn read_id(&self, thread: u64) -> String {
+    /// What a reader sees of the thread now (`ReviewThread::seen`).
+    fn seen_of(&self, thread: u64) -> String {
         let s = self.fake.state.lock().unwrap();
         let all: Vec<&Value> = s.reviews.iter().flat_map(|(_, _, c)| c.iter()).collect();
         let first = all
@@ -542,7 +544,7 @@ impl Fx {
             .filter_map(|c| c["id"].as_u64())
             .max()
             .unwrap_or(thread);
-        format!("{thread}@{version}")
+        version.to_string()
     }
 }
 
@@ -760,8 +762,9 @@ async fn the_forgejo_provider_meets_the_write_conformance_cases() {
     wc::issues(&Forgejo).await;
 }
 
-/// Forgejo's API makes no commit, tree or ref and cannot run a check again: these entries
-/// cannot be satisfied, and nothing is written. A plain status is still told apart.
+/// Not met through Forgejo's API (no commit, tree or ref write; no rerun): these return
+/// cannot satisfy and write nothing. The three Git entries are pending #919; a check-run
+/// rerun stays unmet. A plain status is still told apart.
 #[tokio::test]
 async fn git_data_writes_and_check_reruns_cannot_be_satisfied() {
     let fx = Fx::new();
@@ -824,7 +827,8 @@ async fn a_thread_is_opened_when_first_seen_and_unresolved_until_resolved() {
         .unwrap();
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
-    assert_eq!(threads[0].id, fx.read_id(t));
+    assert_eq!(threads[0].id, tid(t));
+    assert_eq!(threads[0].seen.as_deref(), Some(fx.seen_of(t).as_str()));
     // Opened, not resolved, and by the hub key of this forge, repository, PR and comment.
     let entries = store.entries.lock().unwrap().clone();
     assert_eq!(entries.len(), 1);
@@ -2061,8 +2065,9 @@ impl findings::FindingStore for Interleave {
     }
 }
 
-/// 6078.1: a closure covers the conversation as it was authorized. A same-line question that
-/// arrives between the authorization and the closure stays open, with its own opener.
+/// 6078.1 and the architect's disposition 1: a resolve takes back what its read saw
+/// (`ReviewThread::seen`). A same-line question that arrives between the authorization and
+/// the closure makes the read stale: the resolve is refused, and the question stays open.
 #[tokio::test]
 async fn a_question_between_authorization_and_closure_stays_open() {
     let fx = Fx::new();
@@ -2092,25 +2097,23 @@ async fn a_question_between_authorization_and_closure_stays_open() {
     });
     let forge = fx.forge(Some(&store));
     let asked = fx.request(t, HEAD);
-    assert_eq!(
-        thread_resolve::resolve(
-            &forge,
-            &s,
-            "alpha",
-            &Asker::Seat(seat("r5")),
-            &asked,
-            &none()
-        )
-        .await
-        .unwrap(),
-        ThreadResolution::Resolved
-    );
+    // The resolve takes back what was read and authorized; the thread now holds a later
+    // question, so it is refused and nothing is closed.
+    let err = thread_resolve::resolve(
+        &forge,
+        &s,
+        "alpha",
+        &Asker::Seat(seat("r5")),
+        &asked,
+        &none(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("after the version read"), "{err}");
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.resolved.is_none() && record.closing.is_none());
     let threads = forge.review_threads("alpha", 7).await.unwrap();
     assert!(!threads[0].resolved, "the owner's question is not covered");
-    assert_eq!(
-        threads[0].first_comment.as_ref().unwrap().author.as_deref(),
-        Some("owner-login")
-    );
 }
 
 /// 6078.2: an identical reply that posted and settled between this attempt's first read of
@@ -2292,4 +2295,92 @@ async fn a_restart_with_changed_reply_text_keeps_the_earlier_reply_its_own() {
     );
     let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
     assert_eq!(record.replies.len(), 2, "{:?}", record.replies);
+}
+
+// ---------------------------------------------------------------------------------------
+// The architect's disposition 1: a stable ID, and what was read carried apart
+// ---------------------------------------------------------------------------------------
+
+/// The thread's ID is its starter comment's, across reads: a reply of the provider's own
+/// changes neither the ID nor what a read sees; a later question changes what is seen, not
+/// the ID.
+#[tokio::test]
+async fn a_thread_id_is_stable_across_replies_and_later_comments() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let forge = fx.forge(Some(&store));
+    let first = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    assert_eq!(first.id, tid(t));
+    forge
+        .reply_to_review_thread("alpha", 7, HEAD, &first.id, "fixed", &none())
+        .await
+        .unwrap();
+    let after_reply = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    assert_eq!(after_reply.id, first.id, "a reply keeps the identity");
+    assert_eq!(
+        after_reply.seen, first.seen,
+        "the provider's reply is not a new read"
+    );
+    fx.fake
+        .thread("owner-login", "Why this default?", "src/a.rs", 3);
+    let after_question = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    assert_eq!(
+        after_question.id, first.id,
+        "a later question keeps the identity"
+    );
+    assert_ne!(after_question.seen, first.seen, "but it is a later read");
+}
+
+/// A resolve with a stale read is refused: nothing written, the thread open. With the
+/// current read it resolves; a seen value this provider never gives is refused as input.
+#[tokio::test]
+async fn a_resolve_with_a_stale_read_is_refused() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let forge = fx.forge(Some(&store));
+    let stale = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    assert_eq!(stale.id, tid(t));
+    fx.fake.thread("owner-login", "And this?", "src/a.rs", 3);
+    let err = forge
+        .resolve_review_thread_as_read("alpha", 7, HEAD, &stale.id, stale.seen.as_deref(), &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("after the version read"), "{err}");
+    assert!(fx.fake.writes().is_empty());
+    assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    let current = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    assert_eq!(
+        forge
+            .resolve_review_thread_as_read(
+                "alpha",
+                7,
+                HEAD,
+                &current.id,
+                current.seen.as_deref(),
+                &none()
+            )
+            .await
+            .unwrap(),
+        ThreadResolution::Resolved
+    );
+    assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    assert!(
+        forge
+            .resolve_review_thread_as_read(
+                "alpha",
+                7,
+                HEAD,
+                &current.id,
+                Some("not-a-read"),
+                &none()
+            )
+            .await
+            .is_err()
+    );
 }

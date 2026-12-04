@@ -331,6 +331,25 @@ pub trait ForgeWrite: Forge {
         fence: &Fence<'_>,
     ) -> impl Future<Output = Result<ThreadResolution>> + Send;
 
+    /// [`Self::resolve_review_thread`] for the thread as the caller read it: `seen` is the
+    /// [`super::ReviewThread::seen`] of that read. A provider that keeps the resolution
+    /// itself closes the thread only as far as `seen`, and refuses (nothing written) when
+    /// the thread holds a later comment than `seen` that is not its own reply: a question
+    /// asked after the read is never closed with it. A provider whose resolution is the
+    /// forge's own ignores `seen`.
+    fn resolve_review_thread_as_read(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        seen: Option<&str>,
+        fence: &Fence<'_>,
+    ) -> impl Future<Output = Result<ThreadResolution>> + Send {
+        let _ = seen;
+        self.resolve_review_thread(repo, number, expected_head, thread, fence)
+    }
+
     /// Reply on a review thread, if the pull request still holds `expected_head` at the
     /// moment of the reply; `Error::Unsupported`, before writing, where a provider cannot
     /// make that condition part of the write (as for resolving).
@@ -491,6 +510,27 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
             }
             Self::Forgejo(f) => {
                 f.resolve_review_thread(repo, number, expected_head, thread, fence)
+                    .await
+            }
+        }
+    }
+
+    async fn resolve_review_thread_as_read(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        seen: Option<&str>,
+        fence: &Fence<'_>,
+    ) -> Result<ThreadResolution> {
+        match self {
+            Self::Github(f) => {
+                f.resolve_review_thread_as_read(repo, number, expected_head, thread, seen, fence)
+                    .await
+            }
+            Self::Forgejo(f) => {
+                f.resolve_review_thread_as_read(repo, number, expected_head, thread, seen, fence)
                     .await
             }
         }
@@ -674,6 +714,29 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
                 number,
                 expected_head,
                 thread,
+                &fence.with(*self.guard()),
+            )
+            .await
+    }
+
+    async fn resolve_review_thread_as_read(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        seen: Option<&str>,
+        fence: &Fence<'_>,
+    ) -> Result<ThreadResolution> {
+        fence.check("resolving review thread").await?;
+        self.guard().check("resolving review thread").await?;
+        self.forge()
+            .resolve_review_thread_as_read(
+                repo,
+                number,
+                expected_head,
+                thread,
+                seen,
                 &fence.with(*self.guard()),
             )
             .await

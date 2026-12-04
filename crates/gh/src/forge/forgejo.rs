@@ -1784,9 +1784,10 @@ impl Forge for ForgejoForge<'_> {
                 Some(covered) => c.opened_after(covered, own),
             };
             out.push(ReviewThread {
-                // The first comment names the thread; the newest other comment names the
-                // version read, which a resolve then covers and no further.
-                id: format!("{}@{newest}", c.id),
+                // The starter comment names the thread, stably across reads; the newest other
+                // comment is what this read saw, which a resolve takes back and covers no further.
+                id: c.id.to_string(),
+                seen: Some(newest.to_string()),
                 resolved,
                 first_comment: Some(ReviewThreadComment {
                     author,
