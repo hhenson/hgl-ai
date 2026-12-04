@@ -3820,3 +3820,207 @@ this design's rules; slice 5 replaces it.
 | Credentials | a host's forge address and token sit in its user's Git configuration, which a turn can read | FORGE-4's stated limit, without ACCESS-10; FORGE-19 came from making this work in the macOS sandbox |
 
 Nothing was run: this is a design, read against the code at 22085dbe.
+
+## 13. Code structure: one forge crate
+
+Status: **agreed in shape, not implemented** (hgl-ai#936). The crate map, the one HTTP
+and paging layer, the ratchet and the order of the steps are the owner's decision
+(§13.8). The wording of each rule, what the ratchet counts, how its baseline is updated
+and the conditions on a move are this design's. It changes where code lives and nothing
+a fleet can observe: no port entry, command, key or record changes, and no path's review
+tier falls. It adds no rule to §12 and takes none away.
+
+### 13.1 What is there
+
+Measured at dde40a2a and on the open slice branches. Edge and branch counts are a text
+scan of non-test code, so approximate; step 0's check gives the exact lists.
+
+| | Finding |
+| --- | --- |
+| Transports | four once slice 3 lands: `gh::exec` (the `gh` runner, its own `Link` reader), `gh::release_back::port` and `public` (reqwest, a second `Link` parser), `gh::forge::forgejo::transport` (reqwest, a `Transport` trait), `install::forge::api` (reqwest, an `Http` trait) |
+| Provider branches outside the providers and `config` | 24: `release_back/public.rs` 9, `release_back/port.rs` 3, `bump` and its command 8, `cmd/forge.rs` 2, `bot_request.rs` 1, `install/doctor.rs` 1. FORGE-2 allows none |
+| The runner outside the forge code | 30 files of `crates/gh` hold a `G: Gh` bound; slice 2b moves the coordinator, train, routing and batch reads |
+| `crates/gh` | 119k lines, 38% of the workspace. Non-test lines by group: forge 10.9k, gate 17.2k, coord 17.3k, train 12.6k, release 12.8k |
+| The forge group's edges into the rest | 10 module edges (`forge` to `gate`, `merge`, `tier`, `review_record`, `table`, `bump`; `exec` to `table`, `bump`; `guard` to `intent`, `lock`), and `forge.rs` sends a bus alert |
+| coord, gate, train | cyclic in every pair: coord and gate 17 and 13 edges, train and gate 13 and 3, train and coord 11 and 3 |
+| The release group's edges into the rest | 5: 3 into the gate, 2 into the coordinator |
+| Hot files | `train.rs` 7,035 lines, `gate.rs` 5,016, `routing.rs` 3,911 |
+| Unused | `console` declares `hgl-ai-gh` and does not use it. `slack` on `console`, `install` on `build`, `gh` on `install` and `bus` on `install` are test-only |
+
+### 13.2 Rules
+
+- **CRATE-1 — One forge crate** (*agreed*). `hgl-ai-forge` holds FORGE-2's port (`Forge`,
+  `ForgeWrite`, the release-back ports) with its types and typed errors, the HTTP layer
+  of CRATE-2, the `github` provider with the `gh` runner, its budget and its ledger, the
+  `forgejo` provider, and the conformance suite. It depends on `proto`, `config`, `bus`
+  and `usage`, and never on `build`, `owner`, `tree` or a crate that holds a flow. No
+  other crate builds a forge HTTP client, parses a `Link` header or branches on the
+  provider. `config` names the provider; only a provider acts on it.
+- **CRATE-2 — One HTTP and paging layer** (*agreed*; `install` uses it too).
+  `hgl-ai-forge::http`:
+  - One `Transport` trait: a request in; status, headers and a bounded body out. Two
+    implementations: reqwest, and the `gh` runner. GraphQL stays inside the GitHub
+    provider, above the trait.
+  - Above the trait, once: the `Link` parser (RFC 8288, quoted and unquoted `rel`), the
+    same-origin check on a next link, the page loop with a page cap, body bounds, the
+    timeout, no redirects, the token and the body kept out of `Debug` and errors, and
+    one scripted fake for tests.
+  - A paged read returns the whole list or an error, as FORGE-2 says. No caller sees a
+    page.
+  - The auth header and the media type are the provider's.
+  - `install` keeps Forgejo's admin calls (users, tokens, branch protection). They are
+    not port entries; they go through this layer.
+- **CRATE-3 — The release crate** (*agreed*). `hgl-ai-release` holds `release`,
+  `release_back` without its transports, `bump` and `tap`. It depends on `hgl-ai-forge`
+  and not on `hgl-ai-gh`.
+- **CRATE-4 — Coordination, gate and train stay one crate** (*agreed*). `hgl-ai-gh`
+  keeps the coordinator, routing, the gate, trains and landing, on `hgl-ai-forge`,
+  `hgl-ai-release`, `build` and `owner`. `gate.rs`, `train.rs` and `routing.rs` are
+  split into modules in place, by moves only. A crate split of the three is asked again
+  when CRATE-5's counts show their edges running one way; it is not planned here.
+- **CRATE-5 — The ratchet** (*agreed*; the counts and the baseline's update are
+  *proposed*). A check in the recipe and in CI, with a reviewed baseline, on the pattern
+  of the deployment-literal guard (hgl-ai#839). It counts, in non-test code: files that
+  build an HTTP client; files that parse a `Link` header; uses of the provider's name
+  outside `config` and the providers; `G: Gh` bounds outside the forge code; module
+  edges between the groups forge, gate, coord, train and release. A count may fall and
+  never rise. A fall lowers the baseline in the same pull request. A baseline entry
+  carries its reason.
+  - The tree matches the baseline entry for entry: a counted file with no entry fails,
+    and so does an entry whose file is gone or no longer counts.
+  - A relocation or a consolidation updates the baseline in its own pull request. The
+    entry at the new path replaces the entries it stands for and names them in its
+    reason. Two `Link` parsers becoming one at a new path pass; so does a move under
+    CRATE-6.
+  - A rise is judged on each count's total against the baseline at the merge base with
+    `main`, not against the baseline the pull request carries. A total above the
+    base's fails whatever the edited baseline says: a parser added beside the ones
+    already there fails. With no merge base to read, the check fails. The pull
+    request that adds the check finds no baseline at its merge base and is judged
+    against the one it carries.
+  - The check prints each entry added, removed or moved to another path, for the review.
+- **CRATE-6 — A move is only a move** (*agreed* as the migration; the conditions are
+  *proposed*). A pull request that moves files between crates or splits a file changes
+  paths, `mod` and `use` lines, manifests and forced visibility, and nothing else.
+  - The old path re-exports what moved, so no caller changes in it.
+  - It lands when no open pull request touches a moved path. One that is still open
+    rebases across a pure rename.
+  - What is keyed by path changes in the same pull request: the recipe's path gates,
+    the tier-3 list, the baselines of hgl-ai#839 and CRATE-5, and §1's table.
+  - A moved file keeps its review tier, read at the destination alone. The move's own
+    diff proves nothing: `gh tier` matches both sides of a rename (§3), so the old
+    paths give it its tier whatever the destination's rules say. Each of the three
+    things that give a path its tier is carried:
+    - *The sensitive-crate fallback.* A crate that takes files from a sensitive crate
+      is a sensitive prefix. A path in it with no entry in the tier-3 baseline is then
+      tier 3: a file that was tier 3 only by the fallback, and every file added later.
+      The prefix lands before the move (step 0): the tier rules are compiled into the
+      build that classifies, and a gate still on a build from before the move then
+      reads every destination path as tier 3, not as unprotected.
+    - *The tier-3 baseline.* A moved path's entry is rewritten to its destination. A
+      file a split makes has an entry if the file it came from had one. A path whose
+      origin had no entry gets none.
+    - *`tier3_paths`.* A built-in entry, and an example configuration's, is rewritten
+      to the destination. A fleet's configured list replaces the built-in one, is not
+      in the repository and still names the old path. So the move records, beside the
+      baseline, the path each new path came from, and the classifier matches
+      `tier3_paths` against that recorded path too, as it does for the old side of a
+      rename. The record is kept: the repository cannot tell when a fleet's list
+      names the new path. `tier3_new_exceptions` is not carried: an exception clears
+      an exact path, and the destination is tier 3 until the fleet clears it again.
+
+    The structure check of CRATE-5 holds the tier-3 baseline to this against the merge
+    base: a new path with an entry its origin lacked fails, and so does an entry left
+    for a path the move removed.
+
+### 13.3 The crates after it
+
+| Crate | Holds | Depends on |
+| --- | --- | --- |
+| `hgl-ai-forge` (new) | CRATE-1 | `proto`, `config`, `bus`, `usage` |
+| `hgl-ai-release` (new) | CRATE-3 | `hgl-ai-forge`, and what `release` needs today |
+| `hgl-ai-gh` | CRATE-4 | `hgl-ai-forge`, `hgl-ai-release`, `build`, `owner` |
+| `install` | as §1, with its forge calls on CRATE-2 | + `hgl-ai-forge` |
+| `console` | as §1 | no `hgl-ai-gh` |
+
+§1's table changes with the step that makes each crate.
+
+### 13.4 Migration
+
+The open forge slices land first and none is rewritten. Each step leaves `main` landing.
+Slice 5's cut-over (#838) waits for none of these steps, and none waits for it. Issues
+are hgl-ai's.
+
+| # | Step | Issue | Needs |
+| --- | --- | --- | --- |
+| 0 | Remove `console`'s `hgl-ai-gh`. The ratchet of CRATE-5, its baseline taken then. `crates/forge/` and `crates/release/` join the sensitive prefixes (CRATE-6) | #946 | slices 3a to 3c and 4c landed (#832, #833, #834, #837) |
+| 1 | `forge::http` inside `crates/gh` (CRATE-2): slice 3's `Transport` promoted, one `Link` parser, one page loop; the Forgejo provider, `release_back` and `exec` use it. Behaviour unchanged | #947 | step 0; #276 |
+| 2 | Release-back's GitHub and Forgejo answers, with the release-back port, move under the forge code; `release_back` names no provider | #948 | step 1; #921 |
+| 3 | Cut the forge group's edges into the rest: a type the port names moves down, the alert moves to the caller | #949 | step 2; #920 |
+| 4 | `git mv` to `crates/forge`, alone, its tiers carried (CRATE-6) | #950 | steps 1 to 3; #919, #918 |
+| 5 | `install::forge::api` on `hgl-ai-forge::http` | #951 | step 4 |
+| 6 | `crates/release`: cut the release group's 5 edges, then the move, alone, its tiers carried (CRATE-6) | #952 | steps 2 and 4; #923, #924, #925 |
+| 7 | `gate.rs`, `train.rs` and `routing.rs` split in place, one task each, each when no open pull request touches the file | #953, #954, #955 | step 0 |
+
+Beside the steps:
+
+- hgl-ai#276 goes ahead now. It leaves one `Link` parser, with the unquoted `rel=next`
+  case, in `crates/gh/src/forge/http.rs`, used by `exec` and `release_back`. No open
+  slice edits either parser. Step 1 builds the layer around it and brings slice 3's
+  transport onto it. It needs no step, and lands before step 0 or after it: after it,
+  #276 replaces the two parsers' baseline entries with one for the new file, which
+  CRATE-5 passes.
+- `bot_request.rs` asks the port instead of testing the provider: #956.
+- `bump`'s provider branches belong to #925, or to one task after it.
+- Slices #830, #832, #833, #834, #837, #921 and #934 land as written. #918, #919, #920,
+  #926 and #927 do not change in scope.
+
+### 13.5 Tests
+
+| Rule | Test |
+| --- | --- |
+| CRATE-2 | a next link to another origin is refused; the page cap is an error, not a short list; an oversized body is an error; a redirect is not followed; a token in a URL, a header or a body reaches neither `Debug` nor an error (PC-4); quoted and unquoted `rel=next` each fetch page two once, and paging stops when there is no next relation |
+| CRATE-2 | each provider's conformance suite (FORGE-2) passes over the layer's scripted fake with no assertion changed |
+| CRATE-5 | a count that rises fails; a counted file with no entry fails; an entry whose file is gone fails; a fall with the old baseline fails and names the entry; test code is not counted |
+| CRATE-5 | two `Link` parsers replaced by one at a new path, the baseline's two entries replaced by one, passes; a parser added at a new path with the old ones kept fails, with the baseline unedited and with it edited to list all three; a file moved with its entry rewritten passes; no merge base fails; the pull request that adds the check, with no baseline at its merge base, passes on its own |
+| CRATE-1, CRATE-3 | `cargo tree`: `hgl-ai-forge` has no flow crate under it, `hgl-ai-release` has no `hgl-ai-gh` |
+| CRATE-6 | after a move the workspace's test list is the one before it |
+| CRATE-6 | tiers, each path classified as one modified file with no previous path: a file that was tier 3 only by the fallback (`forge/github.rs`) is tier 3 at its destination; a file with a baseline entry and no `tier3_paths` match has there the tier it had; a file `tier3_paths` names is tier 3 there under the built-in list and under a configured list that still names the old path; a new file in each extracted crate is tier 3; a file split from one `tier3_paths` names is tier 3 under both lists, and one split from a file with an entry and no match has the tier that file had |
+| CRATE-6 | a new path with a baseline entry its origin lacked fails; an entry left for a path the move removed fails; a build with the prefix and without the move's baseline reads every destination path as tier 3 |
+
+### 13.6 Not verified
+
+- Sizes of the steps are not estimated.
+- The edge scan reads `crate::<module>` paths and misses a path through a re-export.
+- `console` was not built without `hgl-ai-gh`.
+- That the GitHub provider's budget and ledger need no crate beyond CRATE-1's four.
+  `exec.rs` names no other workspace crate, by the same scan. If they do, step 3 grows.
+- That the `gh` runner fits the `Transport` trait for every call it makes today.
+  `--include` gives the status and headers of a REST call; step 1 finds out for the
+  rest.
+- The tier rules were read (`config::github`, `gh::tier`), not run: no destination path
+  was classified. No fleet's configured `tier3_paths` was read; the example
+  configuration's names the paths as they are today.
+- Which build a fleet's gate runs when a move lands. CRATE-6 relies only on it being
+  step 0's or later.
+- That the recipe's and CI's checkouts hold the merge base with `main`. CRATE-5 fails
+  without it.
+
+### 13.7 Options not taken
+
+| Option | Why not |
+| --- | --- |
+| Steps 0 to 5 only, no release crate | leaves release, release-back, bump and tap in the flow crate, a third of what should leave it |
+| Five crates now (forge, gate, train, coord, release) | about 60 module edges to cut in the hottest files while the slices are open: a rewrite, not a move |
+| Steps 0 to 2 only, one layer and no new crate | `install` keeps its own transport, and nothing stops the forge code depending on flows again |
+
+### 13.8 Decision (owner)
+
+Recorded on hgl-ai#936, 2026-12-04, as "Owner decision (HPH, 2026-12-04, relayed by the
+operator) on q-156e6864: **a**. One `hgl-ai-forge` crate with one HTTP and paging layer
+(install uses it too); a release crate (release, release_back, bump, tap);
+coord/gate/train stay in one crate under the CI ratchet, with gate.rs, train.rs and
+routing.rs split into modules in place. Migration as proposed (steps 0-7), all after the
+open forge slices land; none is rewritten and #838 waits for none of it."
+
+Nothing was built or run: this is a design, read against the code at dde40a2a.
