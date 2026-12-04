@@ -16,6 +16,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 
 mod bump;
 mod crossing;
+mod release_back;
 
 fn duration(s: &str) -> Result<Duration, String> {
     hgl_ai_config::parse_duration(s).ok_or_else(|| format!("{s:?}: use 30s, 90m, 2h or 3d"))
@@ -114,6 +115,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
+    /// Build a release-back commit and record preview from the working fork (`--dry-run`).
+    ReleaseBack(release_back::Args),
     /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
@@ -453,6 +456,11 @@ enum PinsCmd {
 enum ReleaseCmd {
     /// Validate and import a checked-in release.toml to the hub as an admin.
     Import(bump::ImportArgs),
+    /// FORGE-17: release back the recorded version, tag its release commit with the owner's
+    /// credential and verify its runs, assets and tap there.
+    Publish(release_back::PublishArgs),
+    /// FORGE-17: the owner records a version that cannot pass as never published.
+    Supersede(release_back::SupersedeArgs),
     /// Hold the landing lock while every workflow run on SHA finishes; exit 0 when all are green.
     Watch {
         sha: String,
@@ -509,6 +517,24 @@ enum TapCmd {
         /// Write here instead of standard output.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Check a tap pull request's formula against the rendered one (FORGE-12; needs no
+    /// configuration). Prints `exact` or `stanza`; anything else fails.
+    Check {
+        /// The formula rendered from the tagged template and the published digests.
+        #[arg(long)]
+        rendered: PathBuf,
+        /// The formula found on the tap pull request.
+        #[arg(long)]
+        found: PathBuf,
+        /// The published bottle, when the found formula carries a bottle stanza.
+        #[arg(long)]
+        bottle: Option<PathBuf>,
+        #[arg(long, default_value = "arm64_tahoe")]
+        bottle_tag: String,
+        /// The text the stanza follows.
+        #[arg(long, default_value = "  license \"MIT\"\n\n")]
+        anchor: String,
     },
 }
 
@@ -807,6 +833,41 @@ pub fn run(
                 result
             })
         }
+        Cmd::Release {
+            cmd: ReleaseCmd::Publish(args),
+        } => {
+            let repo = args.repo.clone();
+            Box::pin(async move {
+                let result = Box::pin(release_back::publish(ctx, args)).await;
+                if recorded(&result, false) {
+                    super::audit::github("release-publish", &repo, 0, None);
+                }
+                result
+            })
+        }
+        Cmd::Release {
+            cmd: ReleaseCmd::Supersede(args),
+        } => {
+            let repo = args.repo.clone();
+            Box::pin(async move {
+                let result = Box::pin(release_back::supersede(ctx, args)).await;
+                if recorded(&result, false) {
+                    super::audit::github("release-supersede", &repo, 0, None);
+                }
+                result
+            })
+        }
+        Cmd::ReleaseBack(args) => {
+            let dry_run = args.dry_run;
+            let repo = args.repo.clone();
+            Box::pin(async move {
+                let result = Box::pin(release_back::run(ctx, args)).await;
+                if recorded(&result, dry_run) {
+                    super::audit::github("release-back", &repo, 0, None);
+                }
+                result
+            })
+        }
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -964,6 +1025,19 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             template.as_deref(),
             out.as_deref(),
         );
+    }
+    if let Cmd::Tap {
+        cmd:
+            TapCmd::Check {
+                rendered,
+                found,
+                bottle,
+                bottle_tag,
+                anchor,
+            },
+    } = args.cmd.as_ref()
+    {
+        return tap_check(rendered, found, bottle.as_deref(), bottle_tag, anchor);
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
@@ -1125,7 +1199,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 return Err(NotReady("review bot is disabled".into()).into());
             }
             let outcome = if dry_run {
-                bot_request::verify_owner(&gh, &s)
+                bot_request::verify_owner(&gh, &s, &repo)
                     .await
                     .map_err(bot_error)?;
                 bot_request::check(&ReadOnly(gh), &s, &repo, pr, &head)
@@ -1424,8 +1498,9 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             Ok(EXIT_OK)
         }
         Cmd::Bump(_)
+        | Cmd::ReleaseBack(_)
         | Cmd::Release {
-            cmd: ReleaseCmd::Import(_),
+            cmd: ReleaseCmd::Import(_) | ReleaseCmd::Publish(_) | ReleaseCmd::Supersede(_),
         } => {
             unreachable!("release planning command")
         }
@@ -1497,7 +1572,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
         }
         Cmd::Tap {
-            cmd: TapCmd::Formula { .. },
+            cmd: TapCmd::Formula { .. } | TapCmd::Check { .. },
         } => unreachable!("handled before the configuration is read"),
         Cmd::Approve(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Approved).await,
         Cmd::Sendback(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Sendback).await,
@@ -1632,6 +1707,41 @@ fn formula(
         }
         None => print!("{text}"),
     }
+    Ok(EXIT_OK)
+}
+
+fn tap_check(
+    rendered: &std::path::Path,
+    found: &std::path::Path,
+    bottle: Option<&std::path::Path>,
+    bottle_tag: &str,
+    anchor: &str,
+) -> anyhow::Result<i32> {
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p).map_err(|e| anyhow::anyhow!("reading {}: {e}", p.display()))
+    };
+    let sha = match bottle {
+        Some(p) => {
+            Some(tap::sha256_hex(&std::fs::read(p).map_err(|e| {
+                anyhow::anyhow!("reading {}: {e}", p.display())
+            })?))
+        }
+        None => None,
+    };
+    let state = tap::check_formula(
+        &read(rendered)?,
+        &read(found)?,
+        anchor,
+        bottle_tag,
+        sha.as_deref(),
+    )?;
+    println!(
+        "{}",
+        match state {
+            tap::TapFormula::Exact => "exact",
+            tap::TapFormula::Stanza => "stanza",
+        }
+    );
     Ok(EXIT_OK)
 }
 
@@ -1934,6 +2044,112 @@ mod tests {
                 }),
             })
             .is_none()
+        );
+        assert!(
+            audit_gh(&Cmd::ReleaseBack(release_back::Args {
+                repo: "alpha".into(),
+                history: hgl_ai_gh::release_back::History::Full,
+                dry_run: true,
+                write_baseline: None,
+                once: false,
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn release_back_cli_parses_default_full_and_squash() {
+        use clap::Parser;
+        use hgl_ai_gh::release_back::History;
+        for (argv, expected_history, expected_dry_run) in [
+            (
+                vec!["hgl-ai", "gh", "release-back", "alpha", "--dry-run"],
+                History::Full,
+                true,
+            ),
+            (
+                vec![
+                    "hgl-ai",
+                    "gh",
+                    "release-back",
+                    "alpha",
+                    "--history",
+                    "full",
+                    "--dry-run",
+                ],
+                History::Full,
+                true,
+            ),
+            (
+                vec![
+                    "hgl-ai",
+                    "gh",
+                    "release-back",
+                    "alpha",
+                    "--history",
+                    "squash",
+                    "--dry-run",
+                ],
+                History::Squash,
+                true,
+            ),
+            (
+                vec![
+                    "hgl-ai",
+                    "--json",
+                    "gh",
+                    "release-back",
+                    "alpha",
+                    "--dry-run",
+                ],
+                History::Full,
+                true,
+            ),
+        ] {
+            let parsed = crate::Cli::try_parse_from(argv).unwrap();
+            let crate::Command::Gh(args) = parsed.command else {
+                panic!("expected gh command");
+            };
+            let Cmd::ReleaseBack(rb) = *args.cmd else {
+                panic!("expected release-back command");
+            };
+            assert_eq!(rb.repo, "alpha");
+            assert_eq!(rb.history, expected_history);
+            assert_eq!(rb.dry_run, expected_dry_run);
+            assert!(rb.write_baseline.is_none());
+        }
+
+        let sha = "a".repeat(40);
+        let parsed = crate::Cli::try_parse_from([
+            "hgl-ai",
+            "gh",
+            "release-back",
+            "alpha",
+            "--write-baseline",
+            &sha,
+        ])
+        .unwrap();
+        let crate::Command::Gh(args) = parsed.command else {
+            panic!("expected gh command");
+        };
+        let Cmd::ReleaseBack(rb) = *args.cmd else {
+            panic!("expected release-back command");
+        };
+        assert_eq!(rb.write_baseline.as_deref(), Some(sha.as_str()));
+        assert!(!rb.dry_run);
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "hgl-ai",
+                "gh",
+                "release-back",
+                "alpha",
+                "--dry-run",
+                "--write-baseline",
+                &sha,
+            ])
+            .is_err(),
+            "--dry-run and --write-baseline must be mutually exclusive"
         );
     }
 }

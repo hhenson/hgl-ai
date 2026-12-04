@@ -209,7 +209,7 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
     let mut slack = None;
     if let Some(cfg) = &app.cfg.slack
         && let Ok(Some((link, _))) = bus.slack_get::<String>(&cfg.link_key(&id)).await
-        && hgl_ai_config::slack::valid_permalink(&link)
+        && hgl_ai_config::slack::valid_permalink(&link, &cfg.permalink_origins)
     {
         slack = Some(link);
     }

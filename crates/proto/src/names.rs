@@ -14,6 +14,9 @@ pub const KV_STATE: &str = "HGL_STATE";
 /// The controller's decision log in `HGL_STATE` (OWN-8).
 pub const KEY_DECISIONS: &str = "decisions.log";
 
+/// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
+/// thread, written by the bridges and the coordinator, read by no caller of the port.
+pub const KEY_FORGE_FINDINGS: &str = "forge.findings";
 /// Durable release decisions and pending notices for headless controller seats (hgl-ai#764);
 /// only the `controller-bridge` hub role writes them.
 pub const INBOX_RELEASE_KEYS: &str = "inbox.release.>";

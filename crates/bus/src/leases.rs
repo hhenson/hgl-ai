@@ -177,6 +177,12 @@ impl Bus {
         })))
     }
 
+    /// The live keys of `HGL_ENDED` that start with `prefix`, sorted.
+    pub async fn ended_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let store = self.store(&self.ended, KV_ENDED).await?;
+        keys(self, store, |key| key.starts_with(prefix)).await
+    }
+
     /// The end of `task` for `seat` recorded in `HGL_ENDED`, if any (within the bucket's
     /// `max_age`).
     pub async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<EndedRecord>> {

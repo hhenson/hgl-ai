@@ -112,10 +112,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   A digest mismatch, a refused archive or a failed download returns `not-run`.
   An older hgl-ai cannot parse a recipe with `[[source]]`. Deploy before importing.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR`. The runner sets both `CARGO_TARGET_DIR` and
-  `CARGO_BUILD_BUILD_DIR` per checkout path and Git tree. Dirty and unidentified
-  local checkouts start cold. Local Cargo outputs live under `--build-dir`
-  (by default the task build directory). Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
+  directory per checkout path and selected toolchain, across commits and dirty edits.
+  Cargo fingerprints source changes and locks outputs shared by concurrent runs. Local
+  Cargo outputs live under `--build-dir` (by default the task build directory). Values in
+  `env` expand `$VAR` from these variables.
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
@@ -169,7 +170,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   --base BASE_SHA` to have a builder prepare the merge. Explicit revision selection
   runs the named steps even if their path filters would skip them. The summary records
   the checkout SHA, imported revision and step results. Use `build recipe show REPO
-  --rev REV` to inspect the import. An absent step reports `not-run`.
+  --rev REV` to inspect the import. An absent step reports `not-run` with
+  `not_run_cause: "invalid-request"`: the requester's error, which build watch leaves
+  out of triage. A valid step blocked by a missing need stays a `not-run` step.
   Gate jobs always read the current `recipe.<repo>` and refuse pinned revisions.
 
 - **BUILD-5 — Detached.** `--detach` returns a build id at once; `hgl-ai build status ID`

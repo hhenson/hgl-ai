@@ -7,13 +7,14 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use super::{
-    PlanOpts, Release,
+    BumpRepo, PlanOpts, Release, TargetIdentity,
     config::{TapFlow, Target, TriggerKind},
     files, get, plan_snapshot, publish,
 };
 use crate::{
     Error, Result, Settings, bot_request,
     exec::{self, Gh},
+    forge::ForgeProvider,
     guard::Guard,
     invalid,
     lock::{LandLock, holder},
@@ -65,6 +66,8 @@ pub(super) struct Record {
     pub current: String,
     pub next: String,
     pub tag: String,
+    #[serde(default)]
+    target: Option<TargetIdentity>,
     revision: u64,
     created: String,
     merge_targets: Vec<String>,
@@ -76,11 +79,66 @@ pub(super) struct Record {
     status_after: Option<u64>,
     report: Option<Report>,
     done: bool,
+    /// FORGE-17's fields (M's tree, R, the publication intent, supersession), kept as written.
+    #[serde(flatten, default)]
+    extra: serde_json::Map<String, Value>,
 }
 impl Record {
     fn branch(&self) -> String {
         format!("release-bump/{}/{}/{}", self.name, self.next, self.base)
     }
+
+    fn target_matches(&self, target: &BumpRepo, s: &Settings) -> bool {
+        match &self.target {
+            Some(recorded) => {
+                let expected = target.identity();
+                recorded.provider == expected.provider
+                    && recorded.profile_id == expected.profile_id
+                    && recorded.api_base.eq_ignore_ascii_case(&expected.api_base)
+                    && recorded.web_base.eq_ignore_ascii_case(&expected.web_base)
+                    && recorded.owner.eq_ignore_ascii_case(&expected.owner)
+                    && recorded.repo.eq_ignore_ascii_case(&expected.repo)
+            }
+            // Legacy records predating named profiles belong strictly to the legacy default GitHub profile.
+            None => {
+                target.resolved.legacy_github
+                    && target.resolved.provider == ForgeProvider::Github
+                    && target.resolved.is_default_github_api()
+                    && target.owner().eq_ignore_ascii_case(&s.owner)
+            }
+        }
+    }
+
+    /// The fields publication checks read, for a version FORGE-17 publishes at R.
+    pub(super) fn for_publication(name: &str, next: &str, tag: &str) -> Self {
+        Record {
+            name: name.into(),
+            base: String::new(),
+            current: String::new(),
+            next: next.into(),
+            tag: tag.into(),
+            target: None,
+            revision: 0,
+            created: String::new(),
+            merge_targets: Vec::new(),
+            head: None,
+            pr: None,
+            landed: None,
+            tag_intent: false,
+            tagged: false,
+            status_after: None,
+            report: None,
+            done: false,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+/// A repository released back from the fork (FORGE-17): its tag goes on the release commit.
+pub(crate) fn released_back(s: &Settings, repo: &str) -> bool {
+    s.release_config
+        .as_ref()
+        .is_some_and(|c| c.repos.contains_key(&hgl_ai_proto::repo_key(repo)))
 }
 
 struct Journal<'a> {
@@ -130,11 +188,11 @@ pub(super) async fn write<G: Gh>(
         .map_err(crate::redacted_gh_error(step))
 }
 
-pub(super) async fn owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
-    let user: Value = get(gh, "user", 16 << 10).await?;
+pub(super) async fn owner<G: Gh>(gh: &G, target: &BumpRepo) -> Result<()> {
+    let user: Value = get(gh, &target.user_endpoint(), 16 << 10).await?;
     if !user["login"]
         .as_str()
-        .is_some_and(|u| u.eq_ignore_ascii_case(&s.owner))
+        .is_some_and(|u| u.eq_ignore_ascii_case(target.owner()))
     {
         return Err(invalid(
             "release execution requires the configured owner's GitHub login",
@@ -143,10 +201,33 @@ pub(super) async fn owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn allowed_bump_author(login: &str, s: &Settings) -> bool {
+pub(crate) fn allowed_bump_author(login: &str, repo: &str, s: &Settings) -> bool {
+    allowed_bump_author_for(login, s.owner_for(repo), s)
+}
+
+fn allowed_bump_author_for(login: &str, owner: &str, s: &Settings) -> bool {
     !login.is_empty()
-        && !login.eq_ignore_ascii_case(&s.owner)
+        && !login.eq_ignore_ascii_case(owner)
         && s.note_authors.iter().any(|a| a.eq_ignore_ascii_case(login))
+}
+
+fn check_bound_token<G: Gh>(gh: &G, target_host: &str, role: &str) -> Result<()> {
+    if gh.git_read_token().is_some() {
+        match gh.token_host() {
+            Some(bound) if bound.eq_ignore_ascii_case(target_host) => {}
+            Some(bound) => {
+                return Err(Error::Auth(format!(
+                    "pinned {role} GitHub credential for {bound} cannot be used for {target_host}"
+                )));
+            }
+            None => {
+                return Err(Error::Auth(format!(
+                    "explicit {role} GitHub credential must be bound to {target_host}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn execute<G: Gh>(
@@ -159,19 +240,25 @@ pub async fn execute<G: Gh>(
 ) -> Result<Report> {
     let repo = opts.plan.repo;
     super::check_repo(repo)?;
-    super::check_repo(&s.owner)?;
     if !s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
         return Err(invalid(
             "release repository is not configured in this fleet",
         ));
     }
+    let target = BumpRepo::resolve(s, repo)?;
+    check_bound_token(gh, target.host(), "owner")?;
+    check_bound_token(fleet, target.host(), "fleet")?;
     Guard::new(Some(bus), None)
         .check("authenticating release owner")
         .await?;
-    owner(gh, s).await?;
-    let user: Value = get(fleet, "user", 16 << 10).await?;
-    let login = user["login"].as_str().filter(|u| allowed_bump_author(u, s))
-        .ok_or_else(|| invalid("github.token_file must authenticate a non-owner fleet login listed in github.note_authors"))?;
+    owner(gh, &target).await?;
+    let user: Value = get(fleet, &target.user_endpoint(), 16 << 10).await?;
+    let login = user["login"]
+        .as_str()
+        .filter(|u| allowed_bump_author_for(u, target.owner(), s))
+        .ok_or_else(|| {
+            invalid("github.token_file must authenticate a non-owner fleet login listed in github.note_authors")
+        })?;
     let lock = LandLock::acquire_named(
         bus,
         &format!("lock.bump.{repo}"),
@@ -186,14 +273,16 @@ pub async fn execute<G: Gh>(
         gh: &fleet,
         login: login.to_owned(),
     };
-    let result = Box::pin(run(&checked, &author, s, bus, guard, opts, land)).await;
+    let result = Box::pin(run(&checked, &author, &target, s, bus, guard, opts, land)).await;
     lock.release().await;
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<G: Gh>(
     gh: &G,
     author: &Author<'_, G>,
+    target: &BumpRepo,
     s: &Settings,
     bus: &Bus,
     guard: Guard<'_>,
@@ -220,15 +309,15 @@ async fn run<G: Gh>(
             "execution supports tag triggers with monitored workflows, GitHub assets and workflow-pr tap targets",
         ));
     }
-    let full = s.full(repo);
-    let api = format!("repos/{full}");
+    let full = target.full();
+    let api = target.api();
     guard.check("starting the release").await?;
     let mut journal = Journal {
         bus,
         key: format!("bump.{repo}"),
         rev: 0,
     };
-    let latest = crate::repo_config::main_head(gh, &full).await?;
+    let latest = target.main_head(gh).await?;
     let mut saved = match bus.build_get(&journal.key).await? {
         Some(entry) => {
             journal.rev = entry.revision;
@@ -242,6 +331,17 @@ async fn run<G: Gh>(
     let name = release.name(repo);
     if !super::config::component(name) {
         return Err(invalid("release name cannot form a safe version branch"));
+    }
+    if let Some(r) = &saved
+        && !r.target_matches(target, s)
+    {
+        if !r.done {
+            return Err(invalid(
+                "an unfinished release belongs to a different forge profile or repository",
+            ));
+        }
+        // Never return a prior profile's completed report/URLs as a release on the new profile.
+        saved = None;
     }
     if let Some(r) = &saved
         && r.done
@@ -274,7 +374,7 @@ async fn run<G: Gh>(
                 gh,
                 &format!(
                     "{api}/pulls?state=all&base=main&head={}:{}&per_page=2",
-                    s.owner,
+                    target.owner(),
                     r.branch()
                 ),
                 1 << 20,
@@ -314,7 +414,7 @@ async fn run<G: Gh>(
             saved = None;
         }
     }
-    let mut r = if let Some(r) = saved.filter(|r| !r.done) {
+    let (mut r, resumed) = if let Some(r) = saved.filter(|r| !r.done) {
         if r.name != name || (r.revision != req.revision && !r.tag_intent && r.report.is_none()) {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
@@ -327,7 +427,7 @@ async fn run<G: Gh>(
                 "tap merge choice differs from the recorded release",
             ));
         }
-        r
+        (r, true)
     } else {
         let plan = plan_snapshot(gh, s, req).await?;
         let r = Record {
@@ -336,6 +436,7 @@ async fn run<G: Gh>(
             current: plan.current,
             next: plan.next,
             tag: plan.tag,
+            target: Some(target.identity()),
             revision: plan.config_revision,
             created: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             merge_targets: plan.merge_targets.into_iter().map(str::to_owned).collect(),
@@ -347,6 +448,7 @@ async fn run<G: Gh>(
             status_after: None,
             report: None,
             done: false,
+            extra: serde_json::Map::new(),
         };
         let active = bus
             .build_get(&release::config_key(repo))
@@ -362,14 +464,13 @@ async fn run<G: Gh>(
                 "active release configuration differs from release.toml at current main",
             ));
         }
-        publish::validate_targets(gh, &full, release, &r).await?;
+        publish::validate_targets(gh, target, s, release, &r, &r.base).await?;
         publish::preflight(gh, &api, release).await?;
         guard.check("saving release intent").await?;
         journal.save(&r).await?;
-        r
+        (r, false)
     };
     if r.report.is_none() {
-        let pr = prepare(author, s, guard, &mut journal, &mut r, repo, release).await?;
         let pinned_config;
         let release = if r.revision != configuration_revision {
             let text = super::file_contents(gh, &api, &r.base, "release.toml").await?;
@@ -382,9 +483,22 @@ async fn run<G: Gh>(
         } else {
             release
         };
+        if resumed {
+            publish::validate_targets(
+                gh,
+                target,
+                s,
+                release,
+                &r,
+                r.landed.as_deref().unwrap_or(&r.base),
+            )
+            .await?;
+        }
+        let pr = prepare(author, target, guard, &mut journal, &mut r, repo, release).await?;
         let operation = Operation {
             gh,
             author: &author.login,
+            target,
             s,
             bus,
             guard,
@@ -427,6 +541,7 @@ async fn run<G: Gh>(
 struct Operation<'a, G> {
     gh: &'a G,
     author: &'a str,
+    target: &'a BumpRepo,
     s: &'a Settings,
     bus: &'a Bus,
     guard: Guard<'a>,
@@ -453,6 +568,7 @@ impl<G: Gh> Operation<'_, G> {
     ) -> Result<String> {
         let Self {
             gh,
+            target,
             s,
             bus,
             guard,
@@ -509,7 +625,7 @@ impl<G: Gh> Operation<'_, G> {
             if pull["state"] != "open" {
                 return Err(invalid("bump PR closed without merging; tag refused"));
             }
-            fresh(gh, full, r, bus, repo).await?;
+            fresh(gh, target, r, bus, repo).await?;
             guard.check("requesting bump review").await?;
             bot_request::request(gh, s, bus, repo, pr, head)
                 .await
@@ -521,7 +637,7 @@ impl<G: Gh> Operation<'_, G> {
             if pull["merged"] == true {
                 continue;
             }
-            fresh(gh, full, r, bus, repo).await?;
+            fresh(gh, target, r, bus, repo).await?;
             // Apply the minimum only when absent; respect any higher review tier.
             if pull["labels"].as_array().is_some_and(|l| {
                 !l.iter()
@@ -560,15 +676,22 @@ impl<G: Gh> Operation<'_, G> {
     ) -> Result<Report> {
         let Self {
             gh,
+            target,
             s,
             bus,
             guard,
             release,
             repo,
-            full,
             api,
             ..
         } = *self;
+        if released_back(s, repo) {
+            // FORGE-17: the merge commit is M on the fork; the tag goes on R once it is public.
+            return Err(invalid(format!(
+                "{repo} is released back: the version change landed as {}; tag and publish it at the release commit with `hgl-ai gh release publish {repo}`",
+                crate::short(&merged)
+            )));
+        }
         let deadline = self.deadline()?;
         let tag_lock = LandLock::acquire(
             bus,
@@ -593,7 +716,7 @@ impl<G: Gh> Operation<'_, G> {
                         "published tag was removed; owner intervention is required",
                     ));
                 }
-                let tip = crate::repo_config::main_head(gh, full).await?;
+                let tip = target.main_head(gh).await?;
                 if tip != merged {
                     let ancestry: Value = get(
                         gh,
@@ -615,9 +738,10 @@ impl<G: Gh> Operation<'_, G> {
                     }
                 }
                 check_config(bus, repo, r.revision).await?;
+                publish::validate_targets(gh, target, s, release, r, &merged).await?;
                 publish::preflight(gh, api, release).await?;
-                owner(gh, s).await?;
-                if crate::repo_config::main_head(gh, full).await? != tip {
+                owner(gh, target).await?;
+                if target.main_head(gh).await? != tip {
                     return Err(invalid("main advanced during tag preflight; tag refused"));
                 }
                 r.tag_intent = true;
@@ -626,7 +750,7 @@ impl<G: Gh> Operation<'_, G> {
                 release_guard
                     .check("pushing owner-authorised release tag")
                     .await?;
-                gh.push_release_tag(full, &r.tag, &merged, &tip, release_guard)
+                gh.push_release_tag(&target.resolved, &r.tag, &merged, &tip, release_guard)
                     .await
                     .map_err(crate::redacted_gh_error(
                         "tag push failed; rerun gh bump to reconcile the ref",
@@ -644,7 +768,7 @@ impl<G: Gh> Operation<'_, G> {
                 s,
                 release_guard,
                 release,
-                full,
+                target,
                 r,
                 &merged,
                 &r.merge_targets,
@@ -693,9 +817,9 @@ async fn check_config(bus: &Bus, repo: &str, revision: u64) -> Result<()> {
     }
     Ok(())
 }
-async fn fresh<G: Gh>(gh: &G, full: &str, r: &Record, bus: &Bus, repo: &str) -> Result<()> {
+async fn fresh<G: Gh>(gh: &G, target: &BumpRepo, r: &Record, bus: &Bus, repo: &str) -> Result<()> {
     check_config(bus, repo, r.revision).await?;
-    if crate::repo_config::main_head(gh, full).await? != r.base {
+    if target.main_head(gh).await? != r.base {
         return Err(invalid(
             "main advanced before the bump landed; close the obsolete bump PR and rerun gh bump",
         ));
@@ -741,7 +865,7 @@ pub(super) fn check_pull(
 
 async fn prepare<G: Gh>(
     author: &Author<'_, G>,
-    s: &Settings,
+    target: &BumpRepo,
     guard: Guard<'_>,
     journal: &mut Journal<'_>,
     r: &mut Record,
@@ -752,9 +876,9 @@ async fn prepare<G: Gh>(
         return Ok(pr);
     }
     let gh = author.gh;
-    let full = s.full(repo);
-    let api = format!("repos/{full}");
-    fresh(gh, &full, r, journal.bus, repo).await?;
+    let full = target.full();
+    let api = target.api();
+    fresh(gh, target, r, journal.bus, repo).await?;
     if r.head.is_none() {
         let base: Value = get(gh, &format!("{api}/git/commits/{}", r.base), 1 << 20).await?;
         let edits = files::edits(gh, &api, release, &r.base, &r.current, &r.next).await?;
@@ -775,7 +899,7 @@ async fn prepare<G: Gh>(
     let head = r.head.as_deref().unwrap();
     let branch = r.branch();
     let path = format!("{api}/git/ref/heads/{branch}");
-    fresh(gh, &full, r, journal.bus, repo).await?;
+    fresh(gh, target, r, journal.bus, repo).await?;
     if lookup(gh, &path).await?.is_none() {
         write(
             gh,
@@ -797,14 +921,14 @@ async fn prepare<G: Gh>(
         gh,
         &format!(
             "{api}/pulls?state=all&base=main&head={}:{branch}&per_page=2",
-            s.owner
+            target.owner()
         ),
         1 << 20,
     )
     .await?;
     let pr = match pulls.as_slice() {
         [] => {
-            fresh(gh, &full, r, journal.bus, repo).await?;
+            fresh(gh, target, r, journal.bus, repo).await?;
             write(gh,guard,"POST",&format!("{api}/pulls"),json!({"title":format!("Release {}",r.next),"body":"Version-only release bump. The owner tags the verified landing.","head":branch,"base":"main"}),"opening bump PR; rerun to reconcile").await?
         }
         [one] => one.clone(),

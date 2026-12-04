@@ -1,12 +1,13 @@
 //! One round of the interim build-watch timer. Only a clean failure on main or
-//! a standing Ready head warrants a triage turn.
+//! a standing Ready head warrants a triage turn; a request naming a step the recipe
+//! does not define is the requester's error, not the builder's.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::Utc;
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::build::{BuildStatus, Summary, check_build_id, check_repo};
+use hgl_ai_proto::build::{BuildStatus, NotRunCause, Summary, check_build_id, check_repo};
 use hgl_ai_proto::{Kind, Note, Seat, check_head};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,7 +44,10 @@ async fn object(gh: &impl Gh, path: &str) -> Result<Value> {
 }
 
 fn candidate(s: &Settings, id: &str, b: &Summary) -> bool {
+    // A step the requester named but the recipe does not define is their error, not a
+    // builder fault. A valid step blocked by a missing need stays a `NotRun` candidate.
     matches!(b.status, BuildStatus::Fail | BuildStatus::NotRun)
+        && b.not_run_cause != Some(NotRunCause::InvalidRequest)
         && !b.dirty
         && b.id == id
         && check_repo(&b.repo).is_ok()

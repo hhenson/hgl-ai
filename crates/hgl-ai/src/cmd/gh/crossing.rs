@@ -125,7 +125,7 @@ pub(super) async fn run(
         }
         let main = match &op {
             Operation::TrainFront(f) => f.main.clone(),
-            _ => hgl_ai_gh::merge::current_main(gh, &s.full(repo))
+            _ => hgl_ai_gh::merge::current_main_for(gh, s, repo)
                 .await
                 .map_err(lift)?,
         };

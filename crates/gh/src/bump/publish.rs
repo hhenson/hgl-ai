@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Release,
+    BumpRepo, Release,
     config::{TapFlow, Target, component},
     execute::{Record, check_pull, sha, wait, write},
     file_contents, get,
@@ -46,14 +46,68 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
     result
 }
 
-/// Check the full set of names and render the tagged template before creating
-/// a bump PR. A configuration error can then be fixed without publishing a tag.
+/// Resolve and authorize a Homebrew tap target against the source release's host and owner
+/// credential so unsupported providers or cross-host taps fail before any tag is pushed.
+fn resolve_authorized_tap<G: Gh>(
+    gh: &G,
+    repo_target: &BumpRepo,
+    s: &Settings,
+    tap_repo: &str,
+) -> Result<BumpRepo> {
+    let tap_target = BumpRepo::resolve(s, tap_repo)?;
+    if !tap_target.host().eq_ignore_ascii_case(repo_target.host()) {
+        return Err(crate::Error::Unsupported("homebrew_tap_cross_host".into()));
+    }
+    if gh.git_read_token().is_some()
+        && !gh
+            .token_host()
+            .is_some_and(|bound| bound.eq_ignore_ascii_case(tap_target.host()))
+    {
+        return Err(crate::Error::Auth(format!(
+            "release owner credential is not bound to tap host {}",
+            tap_target.host()
+        )));
+    }
+    if tap_target.web_base().is_empty() {
+        return Err(invalid(
+            "homebrew tap publication requires a configured tap web_base",
+        ));
+    }
+    Ok(tap_target)
+}
+
+/// Render a tap branch name and reject components forbidden in Git refs (including any
+/// slash-separated component ending in `.lock`).
+fn render_tap_branch(
+    branch: Option<&str>,
+    branch_prefix: &str,
+    formula_name: &str,
+    version: &str,
+) -> Result<String> {
+    let branch = branch
+        .map(|b| b.replace("{version}", version))
+        .unwrap_or_else(|| format!("{branch_prefix}{formula_name}-{version}"));
+    if !branch
+        .split('/')
+        .all(|part| component(part) && !part.ends_with(".lock"))
+    {
+        return Err(invalid("invalid tap branch"));
+    }
+    Ok(branch)
+}
+
+/// Check the full set of names, authorize every tap destination, and render the tagged template
+/// before creating a bump PR, landing a resumed release, or pushing a tag. A configuration or
+/// profile error can then be fixed without publishing a tag.
 pub(super) async fn validate_targets<G: Gh>(
     gh: &G,
-    full: &str,
+    repo_target: &BumpRepo,
+    s: &Settings,
     release: &Release,
     r: &Record,
+    ref_sha: &str,
 ) -> Result<()> {
+    let api = repo_target.api();
     let mut names = BTreeSet::new();
     let mut outputs = Outputs::new();
     let has_tap = release
@@ -81,22 +135,31 @@ pub(super) async fn validate_targets<G: Gh>(
                 }
             }
             Target::HomebrewTap {
+                repo,
                 template,
                 formula: formula_name,
+                flow,
+                branch,
                 ..
             } => {
+                if !matches!(flow, TapFlow::WorkflowPr) {
+                    return Err(invalid("no execution adapter for this publish target"));
+                }
+                let _ = resolve_authorized_tap(gh, repo_target, s, repo)?;
+                let _ =
+                    render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
-                let text = file_contents(gh, &format!("repos/{full}"), &r.base, &path).await?;
-                formula(&text, full, r, &outputs)?;
+                let text = file_contents(gh, &api, ref_sha, &path).await?;
+                formula(&text, repo_target, r, &outputs)?;
             }
         }
     }
     Ok(())
 }
 
-async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
+pub(super) async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
     #[derive(Deserialize)]
     struct Page {
         workflows: Vec<Workflow>,
@@ -300,15 +363,24 @@ fn verify_asset(assets: &BTreeMap<String, Asset>, name: &str) -> Result<String> 
 
 type Outputs = BTreeMap<String, (String, String)>;
 
-fn formula(template: &str, full: &str, r: &Record, outputs: &Outputs) -> Result<String> {
+fn formula(
+    template: &str,
+    repo_target: &BumpRepo,
+    r: &Record,
+    outputs: &Outputs,
+) -> Result<String> {
+    let web_base = repo_target.web_base();
+    if web_base.is_empty() {
+        return Err(invalid(
+            "homebrew tap formula requires a configured forge web_base",
+        ));
+    }
+    let full = repo_target.full();
     let mut expected = template
-        .replace("{{repo}}", full)
+        .replace("{{repo}}", &full)
         .replace("{{version}}", &r.next);
     for (platform, (asset, digest)) in outputs {
-        let url = format!(
-            "https://github.com/{full}/releases/download/{}/{asset}",
-            r.tag
-        );
+        let url = format!("{web_base}/{full}/releases/download/{}/{asset}", r.tag);
         let url_key = format!("{{{{url:{platform}}}}}");
         let sum_key = format!("{{{{sha256:{platform}}}}}");
         if !expected.contains(&url_key) || !expected.contains(&sum_key) {
@@ -330,26 +402,27 @@ pub(super) async fn verify<G: Gh>(
     s: &Settings,
     guard: Guard<'_>,
     release: &Release,
-    full: &str,
+    repo_target: &BumpRepo,
     r: &Record,
     commit: &str,
     merge_targets: &[String],
     deadline: tokio::time::Instant,
     interval: Duration,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let api = format!("repos/{full}");
+    let api = repo_target.api();
     let mut outputs = Outputs::new();
     let mut assets = Vec::new();
     let mut taps = Vec::new();
+    let mut published = None;
     for target in assets_first(&release.targets) {
         match target {
             Target::GithubRelease { .. } => {
-                let files = release_assets(gh, &api, &r.tag).await?;
+                let files = published.insert(release_assets(gh, &api, &r.tag).await?);
                 for (platform, name) in archives(target, &r.next) {
                     if !component(&name) {
                         return Err(invalid("invalid expanded release asset name"));
                     }
-                    let digest = verify_asset(&files, &name)?;
+                    let digest = verify_asset(files, &name)?;
                     assets.push(format!("{name} sha256:{digest}"));
                     outputs.insert(platform, (name, digest));
                 }
@@ -363,33 +436,39 @@ pub(super) async fn verify<G: Gh>(
                 branch,
                 ..
             } => {
+                let tap_target = resolve_authorized_tap(gh, repo_target, s, repo)?;
                 let template_path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
                 let template = file_contents(gh, &api, commit, &template_path).await?;
-                let expected = formula(&template, full, r, &outputs)?;
-                let tap = s.full(repo);
-                let branch = branch
+                let expected = formula(&template, repo_target, r, &outputs)?;
+                let branch =
+                    render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
+                // The bottle `tap release` publishes to this release, by GitHub's digest of
+                // its uploaded bytes: a stanza on the tap pull request must name it.
+                let bottle_asset = format!(
+                    "{formula_name}-{}.{}.bottle.tar.gz",
+                    r.next, s.tap.bottle_tag
+                );
+                let bottle = published
                     .as_ref()
-                    .map(|b| b.replace("{version}", &r.next))
-                    .unwrap_or_else(|| format!("{}{formula_name}-{}", s.branch_prefix, r.next));
-                if !branch.split('/').all(component) {
-                    return Err(invalid("invalid tap branch"));
-                }
+                    .and_then(|files| checksum(files, &bottle_asset).ok())
+                    .map(str::to_owned);
                 let number = verify_tap(
                     gh,
                     s,
                     guard,
-                    &tap,
+                    &tap_target,
                     &branch,
                     formula_name,
                     &expected,
+                    bottle.as_deref(),
                     merge_targets.contains(name),
                     deadline,
                     interval,
                 )
                 .await?;
-                taps.push(format!("https://github.com/{tap}/pull/{number}"));
+                taps.push(tap_target.pull_url(number));
             }
             _ => return Err(invalid("no execution adapter for this publish target")),
         }
@@ -402,22 +481,25 @@ async fn verify_tap<G: Gh>(
     gh: &G,
     s: &Settings,
     guard: Guard<'_>,
-    tap: &str,
+    tap_target: &BumpRepo,
     branch: &str,
     formula_name: &str,
     expected: &str,
+    bottle: Option<&str>,
     merge: bool,
     deadline: tokio::time::Instant,
     interval: Duration,
 ) -> Result<u64> {
-    let api = format!("repos/{tap}");
+    let tap = tap_target.full();
+    let api = tap_target.api();
+    let tap_owner = tap_target.owner();
+    // FORGE-12: the release workflow opens the tap pull request with the tap App's token, so
+    // GitHub names the App's bot as its author; the branch, repository and formula bind it.
+    let tap_author = s.tap.pr_author_or(tap_owner);
     let path = format!("Formula/{formula_name}.rb");
     let matches: Vec<Value> = get(
         gh,
-        &format!(
-            "{api}/pulls?state=all&base=main&head={}:{branch}&per_page=2",
-            s.owner
-        ),
+        &format!("{api}/pulls?state=all&base=main&head={tap_owner}:{branch}&per_page=2"),
         1 << 20,
     )
     .await?;
@@ -434,7 +516,7 @@ async fn verify_tap<G: Gh>(
     loop {
         let pr_path = format!("{api}/pulls/{number}");
         let pr: Value = get(gh, &pr_path, 1 << 20).await?;
-        check_pull(&pr, tap, branch, &head, &s.owner)?;
+        check_pull(&pr, &tap, branch, &head, tap_author)?;
         if pr["changed_files"] != 1 {
             return Err(invalid("tap PR must change only the configured formula"));
         }
@@ -451,20 +533,18 @@ async fn verify_tap<G: Gh>(
             ));
         }
         super::files::regular_formula(gh, &api, &head, &path).await?;
-        if file_contents(gh, &api, &head, &path).await? != expected {
-            return Err(invalid(
-                "tap formula differs from the tagged template and verified asset checksums",
-            ));
-        }
+        let found = file_contents(gh, &api, &head, &path).await?;
+        tap_formula(gh, s, &api, &pr_path, &path, expected, &found, bottle).await?;
         let latest: Value = get(gh, &pr_path, 1 << 20).await?;
-        check_pull(&latest, tap, branch, &head, &s.owner)?;
+        check_pull(&latest, &tap, branch, &head, tap_author)?;
         if latest["base"]["sha"] != base || latest["merged"] != pr["merged"] {
             return Err(invalid("tap PR changed during formula verification; retry"));
         }
         if pr["merged"] == true {
             let landed = sha(&pr["merge_commit_sha"])?;
             super::files::regular_formula(gh, &api, landed, &path).await?;
-            if file_contents(gh, &api, landed, &path).await? != expected {
+            let merged = file_contents(gh, &api, landed, &path).await?;
+            if merged != found {
                 return Err(invalid("merged tap formula differs from verified release"));
             }
             return Ok(number);
@@ -472,7 +552,7 @@ async fn verify_tap<G: Gh>(
         if pr["state"] != "open" || pr["draft"] != false {
             return Err(invalid("tap PR is closed or a draft"));
         }
-        if crate::repo_config::main_head(gh, tap).await? != base {
+        if tap_target.main_head(gh).await? != base {
             return Err(invalid("tap main moved while verifying; rerun gh bump"));
         }
         if !merge {
@@ -483,7 +563,7 @@ async fn verify_tap<G: Gh>(
             && green(gh, &api, &head).await?
         {
             let latest: Value = get(gh, &pr_path, 1 << 20).await?;
-            check_pull(&latest, tap, branch, &head, &s.owner)?;
+            check_pull(&latest, &tap, branch, &head, tap_author)?;
             if latest["base"]["sha"] != base || latest["mergeable_state"] != "clean" {
                 return Err(invalid("tap base or mergeability changed; rerun gh bump"));
             }
@@ -507,6 +587,43 @@ async fn verify_tap<G: Gh>(
             "tap CI is pending or merge is blocked; resolve the tap PR and rerun gh bump",
         )
         .await?;
+    }
+}
+
+/// FORGE-12: a tap pull request's formula is the rendered one exactly, or that plus the bottle
+/// stanza the bottle run added, with the formula commit (the pull request's first) unchanged
+/// and the stanza's digest that of the published bottle. Anything else fails.
+#[allow(clippy::too_many_arguments)]
+async fn tap_formula<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    api: &str,
+    pr_path: &str,
+    path: &str,
+    expected: &str,
+    found: &str,
+    bottle: Option<&str>,
+) -> Result<()> {
+    let differs =
+        || invalid("tap formula differs from the tagged template and verified asset checksums");
+    match crate::tap::check_formula(expected, found, &s.tap.anchor, &s.tap.bottle_tag, bottle) {
+        Ok(crate::tap::TapFormula::Exact) => Ok(()),
+        Ok(crate::tap::TapFormula::Stanza) => {
+            let commits: Vec<Value> =
+                get(gh, &format!("{pr_path}/commits?per_page=100"), 2 << 20).await?;
+            let first = commits
+                .first()
+                .map(|c| sha(&c["sha"]))
+                .transpose()?
+                .ok_or_else(differs)?;
+            if file_contents(gh, api, first, path).await? != expected {
+                return Err(invalid(
+                    "tap pull request's formula commit differs from the rendered formula",
+                ));
+            }
+            Ok(())
+        }
+        Err(_) => Err(differs()),
     }
 }
 
@@ -550,4 +667,169 @@ async fn green<G: Gh>(gh: &G, api: &str, head: &str) -> Result<bool> {
         }
     }
     Ok(has_check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        forge::{ForgeProvider, ResolvedRepo},
+        testutil::settings,
+    };
+
+    /// F1 of review r16 (#837): the release workflow opens the tap pull request with the tap
+    /// App's token, so its author is the App's bot. It verifies when `[github.tap] pr_author`
+    /// names that login, and not otherwise; an owner-authored one is then refused.
+    #[tokio::test]
+    async fn a_tap_pull_request_opened_by_the_tap_app_verifies_as_configured() {
+        const HEAD: &str = "1111111111111111111111111111111111111111";
+        const BASE: &str = "2222222222222222222222222222222222222222";
+        const MERGE: &str = "3333333333333333333333333333333333333333";
+        let formula = "class HglAi < Formula\nend\n";
+        let gh_for = |author: &str| {
+            let s = settings();
+            let tap = format!("{}/homebrew-hgraph", s.owner);
+            let pull = json!({
+                "number": 8, "user": {"login": author}, "state": "closed", "draft": false,
+                "merged": true, "merged_at": "2026-12-04T00:00:00Z", "merge_commit_sha": MERGE,
+                "changed_files": 1,
+                "head": {"ref": "codex/hgl-ai-2026.12.1", "sha": HEAD, "repo": {"full_name": tap}},
+                "base": {"ref": "main", "sha": BASE, "repo": {"full_name": tap}}
+            });
+            let tree = json!({"truncated": false, "tree": [
+                {"path": "Formula/hgl-ai.rb", "type": "blob", "mode": "100644", "sha": HEAD}
+            ]});
+            let file = json!({
+                "type": "file", "encoding": "base64",
+                "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, formula)
+            });
+            crate::exec::fake::FakeGh::default()
+                .on("pulls?state=all", &json!([pull]).to_string())
+                .on(
+                    "pulls/8/files",
+                    &json!([{"filename": "Formula/hgl-ai.rb", "status": "added"}]).to_string(),
+                )
+                .on("pulls/8", &pull.to_string())
+                .on("git/trees/", &tree.to_string())
+                .on("contents/Formula/hgl-ai.rb", &file.to_string())
+        };
+        let verify = async |s: &Settings, author: &str| {
+            let gh = gh_for(author);
+            let target = BumpRepo::resolve(s, "homebrew-hgraph").unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            verify_tap(
+                &gh,
+                s,
+                Guard::new(None, None),
+                &target,
+                "codex/hgl-ai-2026.12.1",
+                "hgl-ai",
+                formula,
+                None,
+                false,
+                deadline,
+                Duration::from_millis(1),
+            )
+            .await
+        };
+        let mut s = settings();
+        s.repos.push("homebrew-hgraph".into());
+        let app = "hgl-tap[bot]";
+        let err = verify(&s, app).await.unwrap_err().to_string();
+        assert!(err.contains("PR author"), "{err}");
+        let owner = s.owner.clone();
+        assert_eq!(
+            verify(&s, &owner).await.unwrap(),
+            8,
+            "unset: the tap's owner"
+        );
+        s.tap.pr_author = Some(app.into());
+        assert_eq!(verify(&s, app).await.unwrap(), 8);
+        assert!(verify(&s, &owner).await.is_err(), "set: only the App");
+    }
+
+    #[test]
+    fn formula_uses_resolved_web_base_and_rejects_empty_web_base() {
+        let mut s = settings();
+        s.repos = vec!["beta".into()];
+        s.resolved_repos.insert(
+            "beta".into(),
+            ResolvedRepo::new(
+                "beta",
+                ForgeProvider::Github,
+                "ent-owner",
+                "https://forge-ent.example.test/service",
+                "https://forge-ent.example.test/service/v3",
+                "https://forge-ent.example.test/service/ent-owner/beta.git",
+            ),
+        );
+        let target = BumpRepo::resolve(&s, "beta").unwrap();
+        let record: Record = serde_json::from_value(json!({
+            "name": "beta",
+            "base": "0".repeat(40),
+            "current": "1.2.3",
+            "next": "1.2.4",
+            "tag": "v1.2.4",
+            "revision": 1,
+            "created": "2026-12-03T12:00:00Z",
+            "merge_targets": [],
+            "head": null,
+            "pr": null,
+            "landed": null,
+            "tag_intent": false,
+            "tagged": false,
+            "status_after": null,
+            "report": null,
+            "done": false
+        }))
+        .unwrap();
+        let mut outputs = Outputs::new();
+        outputs.insert(
+            "linux".into(),
+            ("beta-1.2.4-linux.zip".into(), "a".repeat(64)),
+        );
+        let tmpl = "repo={{repo}} ver={{version}} url={{url:linux}} sha={{sha256:linux}}";
+        let rendered = formula(tmpl, &target, &record, &outputs).unwrap();
+        assert!(
+            rendered.contains(
+                "url=https://forge-ent.example.test/service/ent-owner/beta/releases/download/v1.2.4/beta-1.2.4-linux.zip"
+            ),
+            "expected enterprise asset URL, got: {rendered}"
+        );
+
+        s.resolved_repos.get_mut("beta").unwrap().web_base.clear();
+        let empty_web_target = BumpRepo::resolve(&s, "beta").unwrap();
+        assert!(formula(tmpl, &empty_web_target, &record, &outputs).is_err());
+    }
+
+    #[test]
+    fn tap_branch_rejects_lock_components() {
+        assert_eq!(
+            render_tap_branch(Some("release/{version}"), "codex/", "beta", "1.2.4").unwrap(),
+            "release/1.2.4"
+        );
+        assert_eq!(
+            render_tap_branch(None, "codex/", "beta", "1.2.4").unwrap(),
+            "codex/beta-1.2.4"
+        );
+        assert_eq!(
+            render_tap_branch(Some("release/{version}.LOCK"), "codex/", "beta", "1.2.4").unwrap(),
+            "release/1.2.4.LOCK"
+        );
+        assert_eq!(
+            render_tap_branch(Some("release.LOCK/{version}"), "codex/", "beta", "1.2.4").unwrap(),
+            "release.LOCK/1.2.4"
+        );
+        for bad in [
+            Some("release/{version}.lock"),
+            Some("release.lock/{version}"),
+            Some("nested/dir.lock/beta-{version}"),
+        ] {
+            assert!(
+                render_tap_branch(bad, "codex/", "beta", "1.2.4").is_err(),
+                "expected lowercase .lock tap branch {bad:?} to be rejected"
+            );
+        }
+        assert!(render_tap_branch(None, "codex.lock/", "beta", "1.2.4").is_err());
+    }
 }

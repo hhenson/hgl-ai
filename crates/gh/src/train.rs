@@ -14,6 +14,7 @@ use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
+use crate::forge::{Forge as _, ForgeWrite as _};
 use crate::{Error, Result, gate::GateFailure, lock::LandLock};
 
 pub(crate) async fn hold_now(bus: &Bus) -> Result<Option<String>> {
@@ -190,7 +191,7 @@ pub fn settle(
     p: &Pending,
     open: bool,
     branch: Option<&str>,
-    commit: Option<&serde_json::Value>,
+    commit: Option<&crate::forge::CommitMeta>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> MergeAction {
     if !open {
@@ -220,15 +221,11 @@ pub fn settle(
             MergeAction::Cancel
         };
     }
-    let matches = commit.is_some_and(|v| {
-        v.pointer("/tree/sha").and_then(serde_json::Value::as_str) == p.tree.as_deref()
-            && v.get("parents")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|parents| {
-                    parents.len() == 2
-                        && parents[0]["sha"].as_str() == Some(p.from.as_str())
-                        && parents[1]["sha"].as_str() == Some(p.to.as_str())
-                })
+    let matches = commit.is_some_and(|c| {
+        c.tree.as_deref() == p.tree.as_deref()
+            && c.parents.len() == 2
+            && c.parents[0] == p.from
+            && c.parents[1] == p.to
     });
     if matches {
         MergeAction::Settle {
@@ -1166,20 +1163,19 @@ impl<'a> BuildPosition<'a> {
 
     pub(crate) async fn still_current(
         self,
-        gh: &impl crate::exec::Gh,
-        settings: &crate::Settings,
+        forge: &impl crate::forge::Forge,
         repo: &str,
         main: &str,
     ) -> Result<bool> {
         if let Some(prefix) = self.prefix {
-            return prefix.current(gh, settings, repo, main).await;
+            return prefix.current(forge, repo, main).await;
         }
         Ok(true)
     }
 
-    pub(crate) async fn conflicts<G: crate::exec::Gh>(self, gh: &G, head: &str) -> Result<bool> {
+    pub(crate) async fn conflicts(self, git_read_token: Option<&str>, head: &str) -> Result<bool> {
         Ok(matches!(
-            history::predict_with_token(self.url, head, self.base, gh.git_read_token()).await?,
+            history::predict_with_token(self.url, head, self.base, git_read_token).await?,
             history::Prediction::Conflict(_)
         ))
     }
@@ -1391,7 +1387,16 @@ async fn predecessor_head<G: crate::exec::Gh>(
     repo: &str,
     prior: &Car,
 ) -> Result<Option<String>> {
-    let pr = crate::gate::fetch_pr(gh, settings, repo, prior.pr).await?;
+    let forge = crate::forge::for_repo(gh, settings, repo)?;
+    predecessor_head_with_forge(&forge, repo, prior).await
+}
+
+async fn predecessor_head_with_forge<F: crate::forge::Forge>(
+    forge: &F,
+    repo: &str,
+    prior: &Car,
+) -> Result<Option<String>> {
+    let pr = forge.fetch_pr(repo, prior.pr).await?;
     Ok((pr.state == "open"
         && !pr.draft
         && !pr.merged
@@ -1481,18 +1486,12 @@ pub(crate) async fn requested_merge_base(
     }) {
         return Ok(false);
     }
-    let comparison = crate::exec::get(
-        gh,
-        &format!("repos/{}/compare/{base}...{main}", settings.full(repo)),
-    )
-    .await
-    .map_err(crate::redacted_gh_error(
-        "checking the landed train predecessor",
-    ))?;
-    Ok(matches!(
-        comparison["status"].as_str(),
-        Some("ahead" | "identical")
-    ))
+    crate::forge::for_repo(gh, settings, repo)?
+        .is_ancestor(repo, base, main)
+        .await
+        .map_err(crate::redacted_gh_error(
+            "checking the landed train predecessor",
+        ))
 }
 
 /// Transient gate departures may reuse a standing Ready.
@@ -1511,13 +1510,8 @@ async fn same_repo_pr<G: crate::exec::Gh>(
     repo: &str,
     pr: u64,
 ) -> Result<Option<crate::gate::Pr>> {
-    let raw = crate::exec::get(gh, &format!("repos/{}/pulls/{pr}", settings.full(repo))).await?;
-    let parsed = crate::gate::Pr::from_rest(&raw)?;
-    Ok((raw
-        .pointer("/head/repo/full_name")
-        .and_then(serde_json::Value::as_str)
-        == Some(settings.full(repo).as_str()))
-    .then_some(parsed))
+    let parsed = crate::gate::fetch_pr(gh, settings, repo, pr).await?;
+    Ok(parsed.head_is_on(&settings.full(repo)).then_some(parsed))
 }
 
 fn yielded_for(left: &[Left], pr: u64) -> Option<&Yielded> {
@@ -1732,8 +1726,11 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     dry_run: bool,
     inspector: &I,
 ) -> Result<history::Prediction> {
-    use crate::{exec, gate};
+    use crate::gate;
     key(repo)?;
+    // Before any read or change of state: the reads beside these writes are on the default
+    // host, so a repository on another forge is refused here, not after a read found a comment.
+    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -1771,14 +1768,8 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
-    let path = format!("repos/{}/pulls/{}", settings.full(repo), car.pr);
-    let raw = exec::get(gh, &path).await?;
-    let pr = gate::Pr::from_rest(&raw)?;
-    if raw
-        .pointer("/head/repo/full_name")
-        .and_then(serde_json::Value::as_str)
-        != Some(settings.full(repo).as_str())
-    {
+    let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    if !pr.head_is_on(&settings.full(repo)) {
         return Err(Error::Invalid(
             "train merge requires an open same-repository branch".into(),
         ));
@@ -1873,26 +1864,25 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         ));
     }
     lock.confirm("train merge").await?;
-    let (out, shown) = exec::send_json(gh, "POST", &format!("repos/{}/merges", settings.full(repo)), &serde_json::json!({"base":pr.branch,"head":ahead,"commit_message":format!("Train merge for #{} (own {})",car.pr,car.own)})).await?;
-    let refused = (out.ok && out.stdout.trim().is_empty())
-        || (!out.ok
-            && ["HTTP 404", "HTTP 409", "HTTP 422"]
-                .iter()
-                .any(|status| out.stderr.contains(status)));
-    if !out.ok && !refused {
-        return Err(exec::failure(shown, &out));
-    }
-    let result = if refused {
-        None
-    } else {
-        let json: serde_json::Value = serde_json::from_str(&out.stdout)
-            .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
-        let sha = json
-            .get("sha")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| Error::Invalid("train merge did not return a commit".into()))?;
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-        Some(sha.to_string())
+    let merged = crate::forge::for_repo(gh, settings, repo)?
+        .merge_into_branch(
+            repo,
+            &crate::forge::BranchMerge {
+                branch: pr.branch.clone(),
+                expected_head: car.head.clone(),
+                commit: ahead.to_string(),
+                message: format!("Train merge for #{} (own {})", car.pr, car.own),
+            },
+            &crate::forge::Fence::new(crate::guard::Guard::new(Some(bus), Some(lock))),
+        )
+        .await?;
+    let refused = matches!(merged, crate::forge::BranchMergeOutcome::Refused);
+    let result = match merged {
+        crate::forge::BranchMergeOutcome::Merged { commit } => Some(commit),
+        crate::forge::BranchMergeOutcome::Refused => None,
+        crate::forge::BranchMergeOutcome::Moved => {
+            return Err(Error::Invalid("train heads changed before merge".into()));
+        }
     };
     let pending = snapshot.train.pending.as_mut().expect("intent recorded");
     pending.result = result;
@@ -1947,22 +1937,10 @@ async fn ask_author_for_reset<G: crate::exec::Gh>(
     let pr = match pr_opt {
         Some(pr) => pr,
         None => {
-            let Ok(raw) = crate::exec::get(
-                gh,
-                &format!("repos/{}/pulls/{}", settings.full(repo), pending.pr),
-            )
-            .await
-            else {
+            let Ok(parsed) = crate::gate::fetch_pr(gh, settings, repo, pending.pr).await else {
                 return Ok(None);
             };
-            let Ok(parsed) = crate::gate::Pr::from_rest(&raw) else {
-                return Ok(None);
-            };
-            if raw
-                .pointer("/head/repo/full_name")
-                .and_then(serde_json::Value::as_str)
-                != Some(settings.full(repo).as_str())
-            {
+            if !parsed.head_is_on(&settings.full(repo)) {
                 return Ok(None);
             }
             fetched = parsed;
@@ -2277,7 +2255,7 @@ async fn rebuild_reset_inner<G: crate::exec::Gh>(
     scratch: Option<tempfile::TempDir>,
     failed_pr: &mut Option<crate::gate::Pr>,
 ) -> Result<()> {
-    use crate::{exec, gate};
+    use crate::gate;
     key(repo)?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
@@ -2297,21 +2275,9 @@ async fn rebuild_reset_inner<G: crate::exec::Gh>(
     }) {
         return Err(Error::Invalid("another train operation is pending".into()));
     }
-    let raw = exec::get(
-        gh,
-        &format!("repos/{}/pulls/{}", settings.full(repo), car.pr),
-    )
-    .await?;
-    let pr = gate::Pr::from_rest(&raw)?;
+    let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
     *failed_pr = Some(pr.clone());
-    if raw
-        .pointer("/head/repo/full_name")
-        .and_then(serde_json::Value::as_str)
-        != Some(settings.full(repo).as_str())
-        || pr.state != "open"
-        || pr.draft
-        || pr.merged
-    {
+    if !pr.head_is_on(&settings.full(repo)) || pr.state != "open" || pr.draft || pr.merged {
         return Err(Error::Train(ClassifiedError::for_pr(
             "reset",
             car.pr,
@@ -2458,9 +2424,10 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
     inspector: &I,
     conflict: Option<(&str, &[String])>,
 ) -> Result<()> {
-    use crate::{bot, exec, gate, land, state};
+    use crate::{bot, gate, land, state};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     hgl_ai_proto::check_head(ahead).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
@@ -2668,12 +2635,8 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
                     .is_some_and(|line| line == manual_heading || line == coord_heading)
             })
     };
-    let path = format!("repos/{full_repo}/issues/{}/comments?per_page=100", car.pr);
-    let comments = exec::get_list(gh, &path)
-        .await?
-        .iter()
-        .map(bot::Comment::from_rest)
-        .collect::<Vec<_>>();
+    let forge = crate::forge::for_repo(gh, settings, repo)?;
+    let comments = forge.issue_comments(repo, car.pr).await?;
     let exists = has_comment(&comments);
     if !exists {
         let gate_main = gate::main_head(gh, settings, repo).await?;
@@ -2723,18 +2686,10 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             .await?;
         }
         lock.confirm("train sendback comment").await?;
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{full_repo}/issues/{}/comments", car.pr),
-            &[("body", body)],
-        )
-        .await?;
-        let read_back = exec::get_list(gh, &path)
-            .await?
-            .iter()
-            .map(bot::Comment::from_rest)
-            .collect::<Vec<_>>();
+        crate::forge::for_repo(gh, settings, repo)?
+            .post_comment(repo, car.pr, body)
+            .await?;
+        let read_back = forge.issue_comments(repo, car.pr).await?;
         if !has_comment(&read_back) {
             return Err(Error::Invalid(
                 "train sendback comment not yet visible".into(),
@@ -3270,7 +3225,7 @@ fn pr_link(settings: &crate::Settings, repo: &str, pr: u64) -> Result<String> {
     {
         return Err(Error::Invalid("invalid GitHub owner".into()));
     }
-    Ok(format!("https://github.com/{owner}/{repo}/pull/{pr}"))
+    Ok(crate::forge::pr_url(settings, repo, pr))
 }
 
 fn following_summary(cars: &[Car]) -> String {
@@ -3302,9 +3257,10 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     index: usize,
     inspector: &I,
 ) -> Result<()> {
-    use crate::{bot, exec, gate};
+    use crate::{bot, gate};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -3422,18 +3378,13 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     let pending = snapshot.train.pending.as_ref().expect("intent recorded");
     let body = &pending.notes[0].body;
     let first = body.lines().next();
-    let path = format!(
-        "repos/{}/issues/{}/comments?per_page=100",
-        settings.full(repo),
-        car.pr
-    );
-    let has = |v: Vec<serde_json::Value>| {
-        let comments = v.iter().map(bot::Comment::from_rest).collect::<Vec<_>>();
+    let forge = crate::forge::for_repo(gh, settings, repo)?;
+    let has = |comments: Vec<bot::Comment>| {
         bot::by_note_authors(&comments, &settings.note_authors)
             .iter()
             .any(|c| c.body.lines().next() == first)
     };
-    if !has(exec::get_list(gh, &path).await?) {
+    if !has(forge.issue_comments(repo, car.pr).await?) {
         let base = pending.result.as_deref().unwrap_or(&pending.to);
         let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
         let current = gate::fetch_pr(gh, settings, repo, car.pr).await?;
@@ -3457,14 +3408,10 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         lock.confirm("train removal comment").await?;
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{}/issues/{}/comments", settings.full(repo), car.pr),
-            &[("body", body)],
-        )
-        .await?;
-        if !has(exec::get_list(gh, &path).await?) {
+        crate::forge::for_repo(gh, settings, repo)?
+            .post_comment(repo, car.pr, body)
+            .await?;
+        if !has(forge.issue_comments(repo, car.pr).await?) {
             return Err(Error::Invalid(
                 "train removal comment not yet visible".into(),
             ));
@@ -3878,30 +3825,24 @@ async fn merge_decision<G: crate::exec::Gh>(
     };
     let commit = if let Some(head) = branch.as_deref().filter(|head| *head != pending.from) {
         Some(
-            crate::exec::get(
-                gh,
-                &format!("repos/{}/git/commits/{head}", settings.full(repo)),
-            )
-            .await?,
+            crate::forge::for_repo(gh, settings, repo)?
+                .commit_meta(repo, head)
+                .await?
+                .ok_or_else(|| Error::Invalid("incomplete branch commit response".into()))?,
         )
     } else {
         None
     };
     if let Some(commit) = &commit {
         let tree = commit
-            .pointer("/tree/sha")
-            .and_then(serde_json::Value::as_str)
+            .tree
+            .as_deref()
             .filter(|sha| hgl_ai_proto::check_head(sha).is_ok());
-        let parents = commit.get("parents").and_then(serde_json::Value::as_array);
         if tree.is_none()
-            || !parents.is_some_and(|parents| {
-                parents.iter().all(|parent| {
-                    parent
-                        .get("sha")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|sha| hgl_ai_proto::check_head(sha).is_ok())
-                })
-            })
+            || !commit
+                .parents
+                .iter()
+                .all(|sha| hgl_ai_proto::check_head(sha).is_ok())
         {
             return Err(Error::Invalid("incomplete branch commit response".into()));
         }
@@ -3974,6 +3915,43 @@ async fn replace_merge_with_departure(
         reset_asked_of: None,
     });
     write(bus, repo, lock, snapshot).await
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Remove what a merge left behind once recovery has settled it: the operation's temporary
+/// branch, only if it is still the operation's own (the forge checks that in the removal). It
+/// does not change the settlement: a failure is logged and the next recovery or merge of the
+/// same pair tries again.
+async fn release_merge_branch<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    from: &str,
+    to: &str,
+    branch: &str,
+) {
+    let merge = crate::forge::BranchMerge {
+        branch: branch.to_string(),
+        expected_head: from.to_string(),
+        commit: to.to_string(),
+        message: String::new(),
+    };
+    let result = async {
+        crate::forge::require_default_profile(settings, repo, "train")?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .finish_branch_merge(
+                repo,
+                &merge,
+                &crate::forge::Fence::new(crate::guard::Guard::new(Some(bus), Some(lock))),
+            )
+            .await
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!("{repo}: could not remove the merge branch after recovery: {e}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4056,6 +4034,8 @@ pub async fn resume<G: crate::exec::Gh>(
     let Some(pending) = snapshot.train.pending.clone() else {
         return Ok(false);
     };
+    // Recovery too: its reads of what was done are on the default host.
+    crate::forge::require_default_profile(settings, repo, "train")?;
     let mut failed_pr = None;
     match resume_inner(
         gh,
@@ -4126,6 +4106,8 @@ async fn resume_inner<G: crate::exec::Gh>(
         }
         let (action, pr, branch) = merge_decision(gh, settings, repo, &pending, url).await?;
         *failed_pr = Some(pr.clone());
+        let settled = !matches!(action, MergeAction::Retry);
+        let (merged_from, merged_to) = (pending.from.clone(), pending.to.clone());
         match action {
             MergeAction::Retry => {
                 if pending.at.is_none() {
@@ -4169,6 +4151,19 @@ async fn resume_inner<G: crate::exec::Gh>(
                 snapshot.train.pending = None;
                 write(bus, repo, lock, snapshot).await?;
             }
+        }
+        if settled {
+            release_merge_branch(
+                gh,
+                settings,
+                bus,
+                repo,
+                lock,
+                &merged_from,
+                &merged_to,
+                &pr.branch,
+            )
+            .await;
         }
         return Ok(());
     }
@@ -4226,16 +4221,9 @@ async fn resume_inner<G: crate::exec::Gh>(
                 || crate::gate::main_head(gh, settings, repo).await? != pending.to
         }
         Operation::Sendback | Operation::Leave | Operation::GateLeave { .. } => {
-            let path = format!(
-                "repos/{}/issues/{}/comments?per_page=100",
-                settings.full(repo),
-                car.pr
-            );
-            let comments: Vec<_> = crate::exec::get_list(gh, &path)
-                .await?
-                .iter()
-                .map(crate::bot::Comment::from_rest)
-                .collect();
+            let comments = crate::forge::for_repo(gh, settings, repo)?
+                .issue_comments(repo, car.pr)
+                .await?;
             let first = pending.notes.first().and_then(|n| n.body.lines().next());
             let posted = crate::bot::by_note_authors(&comments, &settings.note_authors)
                 .iter()
@@ -4370,13 +4358,9 @@ async fn external_departure<G: crate::exec::Gh>(
     repo: &str,
     car: &Car,
 ) -> Result<bool> {
-    let path = format!(
-        "repos/{}/issues/{}/comments?per_page=100",
-        settings.full(repo),
-        car.pr
-    );
-    let raw = crate::exec::get_list(gh, &path).await?;
-    let comments: Vec<_> = raw.iter().map(crate::bot::Comment::from_rest).collect();
+    let comments = crate::forge::for_repo(gh, settings, repo)?
+        .issue_comments(repo, car.pr)
+        .await?;
     let latest = crate::bot::by_note_authors(&comments, &settings.note_authors)
         .into_iter()
         .filter(|c| {
@@ -4991,16 +4975,21 @@ async fn verified_train_own(
         return Ok(None);
     };
     let own = &merge.own;
+    let forge = crate::forge::for_repo(gh, settings, &info.row.repo)?;
     let mut parent = merge.parent.clone();
     for _ in 0..64 {
         if &parent == own {
             return Ok(Some(own.clone()));
         }
-        let Some(prior) =
-            crate::table::TrainMerge::read(gh, settings, &info.row.repo, info.row.number, &parent)
-                .await?
-                .filter(|prior| &prior.own == own)
-        else {
+        let Some(prior) = crate::table::TrainMerge::read(
+            &forge,
+            settings,
+            &info.row.repo,
+            info.row.number,
+            &parent,
+        )
+        .await?
+        .filter(|prior| &prior.own == own) else {
             break;
         };
         parent = prior.parent;
@@ -5035,16 +5024,9 @@ async fn complete_departed_ready(
         if !gap && own.is_none() {
             continue;
         }
-        let raw = crate::exec::get_list(
-            gh,
-            &format!(
-                "repos/{}/issues/{}/comments?per_page=100",
-                settings.full(repo),
-                info.row.number
-            ),
-        )
-        .await?;
-        let comments = raw.iter().map(bot::Comment::from_rest).collect::<Vec<_>>();
+        let comments = crate::forge::for_repo(gh, settings, repo)?
+            .issue_comments(repo, info.row.number)
+            .await?;
         let notes = bot::by_note_authors(&comments, &settings.note_authors);
         info.note = bot::note_state(&notes);
         info.ready_at = bot::ready_mark(&notes, &info.row.head).at;
@@ -5074,33 +5056,23 @@ async fn open_prs(
     settings: &crate::Settings,
     repo: &str,
 ) -> Result<Vec<crate::table::PrInfo>> {
-    let vars = [("owner", settings.owner.clone()), ("r0", repo.to_owned())];
-    let pages = crate::exec::graphql_pages(
-        gh,
-        &crate::table::train_query(),
-        &vars,
-        true,
-        Some(settings.hold_below),
-    )
-    .await?;
-    let mut infos = Vec::new();
+    let pulls = crate::forge::for_repo(gh, settings, repo)?
+        .open_pull_evidence(repo)
+        .await?;
     let now = hgl_ai_proto::utc_now_stamp();
-    for page in pages {
-        if !page["data"]["r0"]["pullRequests"]["nodes"].is_array() {
-            return Err(Error::Invalid(
-                "repository unavailable in train read".into(),
-            ));
-        }
-        let (rows, _, _) = crate::table::parse_batch(
-            &page,
-            &[repo.to_owned()],
-            &settings.review_bot,
-            &settings.note_authors,
-            &settings.owner,
-            &now,
-        )?;
-        infos.extend(rows);
-    }
+    let mut infos: Vec<_> = pulls
+        .iter()
+        .map(|pr| {
+            crate::table::pr_info(
+                repo,
+                pr,
+                &settings.review_bot,
+                &settings.note_authors,
+                &settings.owner,
+                &now,
+            )
+        })
+        .collect();
     infos.sort_by_key(|i| i.row.number);
     Ok(infos)
 }
@@ -6144,7 +6116,11 @@ mod tests {
         expired: bool,
     ) -> MergeAction {
         let p = pending_for_table(result, refused, expired);
-        let commit = serde_json::json!({"tree":{"sha":"b".repeat(40)},"parents":[{"sha":"f".repeat(40)},{"sha":"a".repeat(40)}]});
+        let commit = crate::forge::CommitMeta {
+            sha: "c".repeat(40),
+            tree: Some("b".repeat(40)),
+            parents: vec!["f".repeat(40), "a".repeat(40)],
+        };
         let is_merge = branch == Some("merge");
         let actual = branch.map(|b| {
             if b == "from" {
@@ -6742,7 +6718,7 @@ mod tests {
             ),
         ] {
             let batch = json!({"data":{"rateLimit":{"remaining":4900},
-                "r0":{"pullRequests":{"nodes":[{
+                "r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{
                     "number":11, "headRefOid":head, "baseRefName":"main",
                     "commits":{"nodes":[{"commit":tip}]}, "late":{"nodes":comments}
                 }]}}
@@ -6861,7 +6837,11 @@ mod tests {
     async fn only_allowed_github_authors_can_supply_ready() {
         let mut settings = crate::testutil::settings();
         settings.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-        let fixture = crate::testutil::fixture("coord-batch.json");
+        // One complete page of the train's read.
+        let mut page: serde_json::Value =
+            serde_json::from_str(&crate::testutil::fixture("coord-batch.json")).unwrap();
+        page["data"]["r0"]["pullRequests"]["pageInfo"] = serde_json::json!({"hasNextPage": false});
+        let fixture = page.to_string();
         let allowed = crate::exec::fake::FakeGh::default().on("api graphql", &fixture);
         let (_, ready) = ready_candidates(&allowed, &settings, "alpha", &[])
             .await
@@ -6870,7 +6850,7 @@ mod tests {
         let call = &allowed.calls()[0];
         assert!(call.contains("query TrainReady") && call.contains("r0=alpha"));
         assert!(!call.contains("r1=") && !call.contains("reviewThreads"));
-        let forged = fixture.replace("\"login\": \"octo\"", "\"login\": \"stranger\"");
+        let forged = fixture.replace("\"login\":\"octo\"", "\"login\":\"stranger\"");
         let foreign = crate::exec::fake::FakeGh::default().on("api graphql", &forged);
         let (_, ready) = ready_candidates(&foreign, &settings, "alpha", &[])
             .await

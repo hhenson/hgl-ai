@@ -314,6 +314,9 @@ async fn low_disk_alerts_the_controller_at_each_threshold() {
     h.opts.disk_alert_every = Duration::from_secs(3600);
     std::fs::create_dir_all(h.work().join("calibration")).unwrap();
     std::fs::write(h.work().join("calibration/out"), vec![0u8; 5000]).unwrap();
+    std::fs::create_dir_all(h.work().join("w1/demo-7/build")).unwrap();
+    std::fs::write(h.work().join("w1/demo-7/build/out"), vec![0u8; 5000]).unwrap();
+    h.cfg.limits.target_budget_gb = 0;
     let bridge = h.bridge(&h.cfg, h.bus.clone());
     let alerts = |what: &str| h.bus.sent_containing(&format!("build-1: disk {what}"));
     beats(&bridge, 2).await;
@@ -327,6 +330,11 @@ async fn low_disk_alerts_the_controller_at_each_threshold() {
     assert_eq!(low.recipient, h.cfg.controller().unwrap());
     assert!(
         low.body.starts_with("[bridge] build-1: disk low, 399 GB free under work_root, under twice min_free_gb 200. Largest under work_root: calibration 5 kB"),
+        "{}",
+        low.body
+    );
+    assert!(
+        low.body.contains("Build output over 0 GB: w1/demo-7 5 kB."),
         "{}",
         low.body
     );

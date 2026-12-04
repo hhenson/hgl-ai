@@ -1,0 +1,1611 @@
+//! `doctor` on the forge (FORGE-3, FORGE-4): the service answers, it is not behind the LTS
+//! line's latest, `main` is protected for the lander alone, and each token has its row's
+//! rights and no others. Reads and refused probes only: nothing is changed.
+
+use std::path::Path;
+
+use hgl_ai_config::{ForgeInstall, ForgeRole, parse_version};
+use serde_json::Value;
+
+use super::Check;
+use crate::forge::api::{Http, Req};
+use crate::forge::probe::{self, Outcome};
+use crate::forge::rights::row;
+use crate::forge::verify::{short, verify_token};
+use crate::forge::{admin_token, latest_of_line, read_token, token_path, version_text};
+use crate::sys::{Cmd, System};
+use hgl_ai_config::SeatAccess;
+
+/// Every forge check this host can make: the hub's (with the owner's token), this host's own
+/// token, and the contexts that consume it (FORGE-19). A host that configures the forge and has
+/// neither a service nor a credential fails: it checks nothing and uses nothing.
+pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<Check> {
+    checks_for_at(sys, f, http, None, chrono::Utc::now()).await
+}
+
+/// [`checks`] with an optional co-located hub store directory (`[server].store_dir`).
+pub async fn checks_for(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+) -> Vec<Check> {
+    checks_for_at(sys, f, http, configured_hub_store, chrono::Utc::now()).await
+}
+
+/// [`checks`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
+pub async fn checks_at(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Check> {
+    checks_for_at(sys, f, http, None, now).await
+}
+
+/// [`checks_for`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
+pub async fn checks_for_at(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Check> {
+    let mut out = Vec::new();
+    if f.server.is_some() {
+        hub_checks(sys, f, http, configured_hub_store, now, &mut out).await;
+    }
+    match &f.credential {
+        Some(c) => {
+            let path = sys.env().expand(&c.file);
+            out.push(match read_token(sys, &path) {
+                Ok(t) => token_check(sys, http, f, &c.user, c.role, &t, &path).await,
+                Err(e) => Check::fail(
+                    format!("forge token {}", c.user),
+                    e.to_string(),
+                    "`hgl-ai forge credential install --from -` as this host's bridge user",
+                ),
+            });
+            out.extend(context_checks(sys, f));
+        }
+        None if f.server.is_none() => out.push(Check::fail(
+            "forge credential",
+            "[forge_install] has neither a server nor a credential on this host",
+            "add [forge_install.credential] and run `hgl-ai forge credential install --from -`",
+        )),
+        None => {}
+    }
+    out
+}
+
+/// The probe's command line in the bridge's own context: this executable, this configuration.
+fn probe_cmd(sys: &dyn System) -> Cmd {
+    let env = sys.env();
+    Cmd::new(env.exe.display().to_string())
+        .args([
+            "--config".to_string(),
+            env.config_path.display().to_string(),
+        ])
+        .args(["forge", "probe"])
+        .timeout(std::time::Duration::from_secs(90))
+}
+
+/// The probe runs with this process's user, home and Git configuration. It speaks for the
+/// bridge only when the caller is the user the credential belongs to: a privileged doctor can
+/// read what the bridge cannot, and one run from another account has another Git configuration.
+fn caller_mismatch(sys: &dyn System, credential: &std::path::Path) -> Option<String> {
+    let me: Option<u32> = sys
+        .query(&Cmd::new("id").arg("-u"))
+        .ok()
+        .and_then(|o| o.stdout.trim().parse().ok());
+    let owner = sys.owner_uid(credential).ok();
+    match (me, owner) {
+        (Some(m), Some(o)) if m == o => None,
+        (Some(m), Some(o)) => Some(format!(
+            "doctor runs as uid {m}, the credential belongs to uid {o}: the probe would not be the bridge's"
+        )),
+        _ => Some("cannot tell who runs doctor and who owns the credential".to_string()),
+    }
+}
+
+/// One context's probe: its outcome, or why there is none.
+fn run_probe(sys: &dyn System, prefix: &[String]) -> Result<Outcome, String> {
+    let mut cmd = probe_cmd(sys);
+    if let Some((program, args)) = prefix.split_first() {
+        let inner = cmd.argv();
+        cmd = Cmd::new(program.clone()).args(args.to_vec()).args(inner);
+        cmd = cmd.timeout(std::time::Duration::from_secs(90));
+    }
+    let out = sys.query(&cmd).map_err(|e| e.kind().to_string())?;
+    probe::parse(&out.stdout).ok_or_else(|| "it printed no outcome".to_string())
+}
+
+/// FORGE-19: the bridge always; the seat's context by the host's mode. In the interim a turn
+/// fetches, so a turn that cannot fails the host. After cut-over a turn has no route and no
+/// credential: that is healthy when the bridge's probe passes, and a turn that can read the
+/// credential, fetch, or read the port fails the host. A confined host with no way to run a
+/// turn proves nothing and fails.
+fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
+    let mut out = Vec::new();
+    if let Some(c) = &f.credential
+        && let Some(why) = caller_mismatch(sys, &sys.env().expand(&c.file))
+    {
+        out.push(Check::fail(
+            "forge bridge context identity",
+            why,
+            "run `hgl-ai doctor` as the bridge's own user: `sudo -u <user> env HOME=<its home> hgl-ai doctor`",
+        ));
+    }
+    let bridge = run_probe(sys, &[]);
+    let bridge_ok = match &bridge {
+        Ok(o) if o.credential_readable && o.token_valid && o.fetch_ok && o.port_ok => {
+            out.push(Check::ok(
+                "forge bridge context",
+                "the bridge reads its credential, fetches a repository and reads the port",
+            ));
+            true
+        }
+        Ok(o) => {
+            let mut bad = Vec::new();
+            if !o.credential_readable {
+                bad.push("cannot read its credential file");
+            } else if !o.token_valid {
+                bad.push("reads a credential file that holds no acceptable token (mode 0600, one plain word)");
+            }
+            if !o.fetch_ok {
+                bad.push("cannot fetch a fleet repository");
+            }
+            if o.route_unknown {
+                bad.push("has a forge address of a kind that cannot be tested");
+            } else if !o.route_ok {
+                bad.push("cannot reach the forge's address");
+            } else if !o.port_ok {
+                bad.push("reaches the forge but cannot read the port");
+            }
+            out.push(Check::fail(
+                "forge bridge context",
+                format!("the bridge {}", bad.join(", ")),
+                "`hgl-ai forge credential install --from -` as the bridge's user, then check its Git configuration",
+            ));
+            false
+        }
+        Err(e) => {
+            out.push(Check::fail(
+                "forge bridge context",
+                format!("the probe did not run: {e}"),
+                "run `hgl-ai forge probe` as the bridge's user",
+            ));
+            false
+        }
+    };
+    let seat = if f.seat_launcher.is_empty() {
+        None
+    } else {
+        Some(run_probe(sys, &f.seat_launcher))
+    };
+    out.push(match (f.seat_access, seat) {
+        (SeatAccess::Interim, None) => Check::fail(
+            "forge seat context",
+            "interim mode needs a turn that can fetch, and no seat_launcher says how to run one",
+            "set [forge_install] seat_launcher (an unconfined host: [\"/usr/bin/env\"])",
+        ),
+        (SeatAccess::Interim, Some(Ok(o))) if o.fetch_ok => Check::ok(
+            "forge seat context",
+            "interim: a turn fetches a fleet repository",
+        ),
+        (SeatAccess::Interim, Some(Ok(_))) => Check::fail(
+            "forge seat context",
+            "interim: a turn cannot fetch a fleet repository",
+            "give the seat sandbox a route to the forge and its Git configuration, or move the host to seat_access = \"confined\" once the bridge carries every write",
+        ),
+        (SeatAccess::Interim, Some(Err(e))) => Check::fail(
+            "forge seat context",
+            format!("interim: the turn's probe did not run: {e}"),
+            "check [forge_install] seat_launcher",
+        ),
+        (SeatAccess::Confined, None) => Check::fail(
+            "forge seat context",
+            "confined: nothing shows that a turn has no credential and no route: no seat_launcher",
+            "set [forge_install] seat_launcher to the command that runs a turn",
+        ),
+        (SeatAccess::Confined, Some(Ok(o)))
+            if o.credential_readable
+                || o.fetch_ok
+                || o.port_ok
+                || o.route_ok
+                || o.route_unknown =>
+        {
+            let mut has = Vec::new();
+            if o.credential_readable {
+                has.push("read the forge credential");
+            }
+            if o.fetch_ok {
+                has.push("fetch a fleet repository");
+            }
+            if o.port_ok {
+                has.push("read the forge's port");
+            }
+            if o.route_ok && !o.fetch_ok && !o.port_ok {
+                has.push("reach the forge's address (even if it cannot authenticate)");
+            }
+            if o.route_unknown {
+                has.push(
+                    "possibly reach the forge (an address of a kind this check cannot test)",
+                );
+            }
+            Check::fail(
+                "forge seat context",
+                format!("confined: a turn can {}", has.join(", ")),
+                "take the credential, the Git configuration and the route from the turn (FORGE-4, FORGE-18): the bridge alone has them",
+            )
+        }
+        (SeatAccess::Confined, Some(Ok(_))) if bridge_ok => Check::ok(
+            "forge seat context",
+            "confined: a turn has no credential, and the bridge's probe passes",
+        ),
+        (SeatAccess::Confined, Some(Ok(_))) => Check::fail(
+            "forge seat context",
+            "confined: a turn has no credential, but the bridge's probe fails, so nothing reaches the forge",
+            "fix the bridge context first",
+        ),
+        (SeatAccess::Confined, Some(Err(e))) => Check::fail(
+            "forge seat context",
+            format!("confined: the turn's probe did not run: {e}"),
+            "check [forge_install] seat_launcher",
+        ),
+    });
+    out
+}
+
+async fn hub_checks(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+    now: chrono::DateTime<chrono::Utc>,
+    out: &mut Vec<Check>,
+) {
+    let Some(s) = &f.server else { return };
+    let admin = match admin_token(sys, f) {
+        Ok(t) => t,
+        Err(e) => {
+            out.push(Check::fail(
+                "forge service",
+                e.to_string(),
+                "`hgl-ai forge install` makes the owner's token",
+            ));
+            return;
+        }
+    };
+    let name = &f.product;
+    let version = match http.send(Req::get("/version", &admin)).await {
+        Ok(r) if r.ok() => r
+            .json()
+            .and_then(|v| v["version"].as_str().map(str::to_string)),
+        Ok(r) => {
+            out.push(Check::fail(
+                "forge service",
+                format!("{name} answers {} to the owner's token", r.status),
+                "check the owner's token file, or the service's `journalctl`",
+            ));
+            return;
+        }
+        Err(e) => {
+            out.push(Check::fail(
+                "forge service",
+                format!("{name} does not answer: {e}"),
+                format!("`systemctl status {name}`; `hgl-ai forge install` if it is not installed"),
+            ));
+            return;
+        }
+    };
+    let Some(running) = version.as_deref().and_then(parse_version) else {
+        out.push(Check::fail(
+            "forge service",
+            format!("{name} answers, but its version is unreadable"),
+            "check the service's version endpoint",
+        ));
+        return;
+    };
+    out.push(Check::ok(
+        "forge service",
+        format!("{name} {} answers", version_text(running)),
+    ));
+    out.push(version_check(http, f, &s.releases_url, running).await);
+    for repo in &f.repos {
+        out.push(protection_check(http, f, &admin, repo).await);
+        if let Some(co) = f.code_owner.as_deref() {
+            out.push(code_owner_check(http, f, &admin, repo, co).await);
+        }
+    }
+    for u in &f.users {
+        out.push(user_check(http, f, &admin, &u.name, u.role).await);
+        let path = token_path(s, &u.name);
+        let path = sys.env().expand(&path.display().to_string());
+        if sys.exists(&path) {
+            out.push(match read_token(sys, &path) {
+                Ok(t) => token_check(sys, http, f, &u.name, u.role, &t, &path).await,
+                Err(e) => Check::fail(
+                    format!("forge token {}", u.name),
+                    e.to_string(),
+                    format!("`chmod 600 {}`", path.display()),
+                ),
+            });
+        } else {
+            out.push(Check::warn(
+                format!("forge token {}", u.name),
+                "no token issued yet",
+                "`hgl-ai forge provision`",
+            ));
+        }
+    }
+    // The authoritative record of every token's scopes, whoever holds it.
+    out.push(match crate::forge::scopes::check(sys, f) {
+        Ok(detail) => Check::ok("forge token scopes", detail),
+        Err(detail) => Check::fail(
+            "forge token scopes",
+            detail,
+            "delete the token on the forge and issue its user a new one with `hgl-ai forge provision`; \
+             the check reads the forge's SQLite database and needs `sqlite3` and read access to it",
+        ),
+    });
+    if f.backup.is_some() {
+        out.push(crate::forge::backup::doctor_check_for(
+            sys,
+            f,
+            s,
+            configured_hub_store,
+            now,
+        ));
+    }
+}
+
+async fn version_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    releases_url: &str,
+    running: (u32, u32, u32),
+) -> Check {
+    let line = &f.lts_line;
+    if running.0.to_string() != *line {
+        return Check::fail(
+            "forge version",
+            format!("{} is not on the LTS line {line}", version_text(running)),
+            "`hgl-ai forge upgrade` within the line; a new line is the owner's decision",
+        );
+    }
+    let latest = match http.send(Req::anonymous(releases_url)).await {
+        Ok(r) if r.ok() => latest_of_line(&r.body, line),
+        _ => None,
+    };
+    match latest {
+        Some(l) if running < l => Check::fail(
+            "forge version",
+            format!(
+                "{} is behind the LTS line's latest {}",
+                version_text(running),
+                version_text(l)
+            ),
+            format!("`hgl-ai forge upgrade --to {}`", version_text(l)),
+        ),
+        Some(l) => Check::ok(
+            "forge version",
+            format!(
+                "{} is the latest of line {line} ({})",
+                version_text(running),
+                version_text(l)
+            ),
+        ),
+        None => Check::warn(
+            "forge version",
+            format!(
+                "cannot read the LTS line's latest from releases_url; running {}",
+                version_text(running)
+            ),
+            "check [forge.server] releases_url and the host's outbound access",
+        ),
+    }
+}
+
+/// What is wrong with a branch protection record: it must let only `lander` push and merge,
+/// and bind administrators.
+pub fn protection_problems(v: &Value, lander: &str) -> Vec<String> {
+    let names = |key: &str| -> Option<Vec<String>> {
+        Some(
+            v.get(key)?
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+        )
+    };
+    let flag = |key: &str| v[key].as_bool();
+    let mut p = Vec::new();
+    let only_lander = |key: &str| names(key).as_deref() == Some(&[lander.to_string()][..]);
+    let empty = |key: &str| names(key).is_none_or(|n| n.is_empty());
+    if flag("enable_push") != Some(true) || flag("enable_push_whitelist") != Some(true) {
+        p.push("pushes are not limited to a whitelist".to_string());
+    }
+    if !only_lander("push_whitelist_usernames") {
+        p.push(format!("the push whitelist is not {lander} alone"));
+    }
+    if !empty("push_whitelist_teams") || flag("push_whitelist_deploy_keys") == Some(true) {
+        p.push("a team or a deploy key may push".to_string());
+    }
+    if flag("enable_merge_whitelist") != Some(true) || !only_lander("merge_whitelist_usernames") {
+        p.push(format!("the merge whitelist is not {lander} alone"));
+    }
+    if !empty("merge_whitelist_teams") {
+        p.push("a team may merge".to_string());
+    }
+    if flag("apply_to_admins") != Some(true) {
+        p.push("administrators are not bound".to_string());
+    }
+    p
+}
+
+async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: &str) -> Check {
+    let name = format!("forge protection {repo}");
+    let Some(lander) = f.lander() else {
+        return Check::fail(
+            name,
+            "no lander user is configured",
+            "add a [[forge.user]] with role lander",
+        );
+    };
+    let path = format!(
+        "/repos/{}/{repo}/branch_protections/{}",
+        f.owner(),
+        f.main_branch
+    );
+    match http.send(Req::get(path, admin)).await {
+        Ok(r) if r.ok() => {
+            let problems = r.json().map_or_else(
+                || vec!["unreadable".to_string()],
+                |v| protection_problems(&v, lander),
+            );
+            if problems.is_empty() {
+                Check::ok(
+                    name,
+                    format!(
+                        "{} moves only by {lander}; administrators are bound",
+                        f.main_branch
+                    ),
+                )
+            } else {
+                Check::fail(name, problems.join("; "), "`hgl-ai forge provision`")
+            }
+        }
+        Ok(r) if r.status == 404 => Check::fail(
+            name,
+            format!(
+                "{} has no protection (or the repository is absent)",
+                f.main_branch
+            ),
+            "`hgl-ai forge provision` (the import makes the repository)",
+        ),
+        Ok(r) => Check::fail(
+            name,
+            format!("the forge answered {}", r.status),
+            "check the owner's token",
+        ),
+        Err(e) => Check::fail(name, e, "check the forge service"),
+    }
+}
+
+/// The repository's configured code owner administers it.
+async fn code_owner_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    repo: &str,
+    co: &str,
+) -> Check {
+    let name = format!("forge code owner {repo}");
+    if co == f.owner() {
+        return Check::ok(name, format!("{co} owns it"));
+    }
+    let path = format!("/repos/{}/{repo}/collaborators/{co}/permission", f.owner());
+    match http.send(Req::get(path, admin)).await {
+        Ok(r) if r.ok() => {
+            let got = r
+                .json()
+                .and_then(|v| v["permission"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            if matches!(got.as_str(), "admin" | "owner") {
+                Check::ok(name, format!("{co} administers it"))
+            } else {
+                Check::fail(
+                    name,
+                    format!("{co} has permission {:?}, not admin", short(&got)),
+                    "`hgl-ai forge provision`",
+                )
+            }
+        }
+        Ok(r) => Check::fail(
+            name,
+            format!("{co}: the forge answered {}", r.status),
+            "`hgl-ai forge provision` (the code owner must be a user of the forge)",
+        ),
+        Err(e) => Check::fail(name, e, "check the forge service"),
+    }
+}
+
+/// The user exists, is an administrator only when its row says so, and holds its row's
+/// permission on each repository.
+async fn user_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    user: &str,
+    role: ForgeRole,
+) -> Check {
+    let name = format!("forge user {user}");
+    let reply = match http.send(Req::get(format!("/users/{user}"), admin)).await {
+        Ok(r) if r.ok() => r,
+        Ok(r) if r.status == 404 => {
+            return Check::fail(name, "absent", "`hgl-ai forge provision`");
+        }
+        Ok(r) => {
+            return Check::fail(
+                name,
+                format!("the forge answered {}", r.status),
+                "check the owner's token",
+            );
+        }
+        Err(e) => return Check::fail(name, e, "check the forge service"),
+    };
+    let want = row(role);
+    let mut problems = Vec::new();
+    let is_admin = reply
+        .json()
+        .and_then(|v| v["is_admin"].as_bool())
+        .unwrap_or(false);
+    if is_admin != want.admin {
+        problems.push(if is_admin {
+            "is an administrator".to_string()
+        } else {
+            "is not an administrator".to_string()
+        });
+    }
+    if let Some(perm) = want.permission {
+        for repo in &f.repos {
+            let path = format!(
+                "/repos/{}/{repo}/collaborators/{user}/permission",
+                f.owner()
+            );
+            match http.send(Req::get(path, admin)).await {
+                Ok(r) if r.ok() => {
+                    let got = r
+                        .json()
+                        .and_then(|v| v["permission"].as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    if got != perm {
+                        problems.push(format!(
+                            "{repo}: permission {:?}, row says {perm}",
+                            short(&got)
+                        ));
+                    }
+                }
+                Ok(r) if r.status == 404 => {
+                    problems.push(format!("{repo}: no permission record (404)"));
+                }
+                Ok(r) => problems.push(format!("{repo}: the forge answered {}", r.status)),
+                Err(e) => problems.push(format!("{repo}: {e}")),
+            }
+        }
+    }
+    if problems.is_empty() {
+        Check::ok(
+            name,
+            match want.permission {
+                Some(p) => format!("{role}: {p} on {} repositories", f.repos.len()),
+                None => format!("{role}"),
+            },
+        )
+    } else {
+        Check::fail(name, problems.join("; "), "`hgl-ai forge provision`")
+    }
+}
+
+/// One token: it belongs to `user`, and the probes show its row's rights and no others.
+async fn token_check(
+    sys: &dyn System,
+    http: &dyn Http,
+    f: &ForgeInstall,
+    user: &str,
+    role: ForgeRole,
+    token: &str,
+    token_file: &std::path::Path,
+) -> Check {
+    let name = format!("forge token {user}");
+    let fix = format!(
+        "issue {user} a new token with `hgl-ai forge provision` and deliver it with `hgl-ai forge credential install --from - --attest <file>`"
+    );
+    // The token's whole scope list, as the forge recorded it at issuance, bound to this token:
+    // the probes cannot show every scope, so without this the check does not pass.
+    let attestation = crate::forge::attest::beside(token_file);
+    let attested = sys
+        .read_to_string(&attestation)
+        .map_err(|e| format!("no attestation of its scopes beside it ({})", e.kind()))
+        .and_then(|text| {
+            let issuer = crate::forge::attest::issuer_public_key(sys, f)?;
+            crate::forge::attest::verify(&text, token, user, role, &issuer)
+        });
+    if let Err(why) = attested {
+        return Check::fail(
+            name,
+            format!("the token's full scope list is not established on this host: {why}"),
+            fix,
+        );
+    }
+    match verify_token(http, f, user, role, token).await {
+        Ok(detail) => Check::ok(name, format!("{detail}; scopes attested")),
+        Err(detail) => Check::fail(name, detail, fix),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::doctor::Level;
+    use crate::forge::api::{
+        Target,
+        fake::{Scripted, reply},
+    };
+    use crate::forge::provision::protection_body;
+    use crate::forge::rights::PROBES;
+    use crate::sys::fake::Fake;
+
+    fn forge(dir: &std::path::Path) -> ForgeInstall {
+        let mut f: ForgeInstall = toml::from_str(&format!(
+            r#"
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"
+url = "https://forge.example"
+owner = "fleet"
+repos = ["one"]
+binary = "/usr/local/bin/forgejo"
+[server]
+listen = "127.0.0.1:3000"
+run_user = "forgejo"
+data_dir = "{d}"
+download_base = "https://dl.example/dl"
+releases_url = "https://dl.example/releases"
+admin_token_file = "{d}/admin.token"
+[[user]]
+name = "lander"
+role = "lander"
+[[user]]
+name = "bridge-a"
+role = "bridge"
+[[user]]
+name = "builder-a"
+role = "builder"
+"#,
+            d = dir.display()
+        ))
+        .unwrap();
+        f.attestation_key = Some(crate::forge::attest::test_key().public_key());
+        f.validate().unwrap();
+        f
+    }
+
+    /// A forge as installed: the grants of each user's token follow its row, except where
+    /// `tweak` changes the status of a probe for one token.
+    struct World {
+        version: &'static str,
+        latest: &'static str,
+        protection: Value,
+        /// (token, scope) pairs whose probe is answered against the row.
+        flip: Mutex<Vec<(&'static str, &'static str)>>,
+        owner_of: fn(&str) -> (&'static str, ForgeRole),
+    }
+
+    fn owner_of(token: &str) -> (&'static str, ForgeRole) {
+        match token {
+            "tlander" => ("lander", ForgeRole::Lander),
+            "tbridge" => ("bridge-a", ForgeRole::Bridge),
+            "tbuilder" => ("builder-a", ForgeRole::Builder),
+            _ => ("nobody", ForgeRole::Builder),
+        }
+    }
+
+    fn world() -> World {
+        World {
+            version: "15.0.12+gitea-1.22.0",
+            latest: "v15.0.12",
+            protection: protection_body("main", "lander"),
+            flip: Mutex::new(Vec::new()),
+            owner_of,
+        }
+    }
+
+    impl World {
+        fn http(self) -> Scripted {
+            Scripted::new(move |r| {
+                let path = match &r.target {
+                    Target::Api(p) => p.clone(),
+                    Target::Absolute(_) => {
+                        return reply(
+                            200,
+                            &format!(
+                                r#"[{{"tag_name":"{}"}},{{"tag_name":"v17.0.2"}}]"#,
+                                self.latest
+                            ),
+                        );
+                    }
+                };
+                let token = r.token.as_deref().unwrap_or_default();
+                if token == "admintoken" {
+                    return match path.as_str() {
+                        "/version" => reply(200, &json!({"version": self.version}).to_string()),
+                        p if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
+                        p if p.contains("/collaborators/builder-a/permission") => {
+                            reply(200, r#"{"permission":"read"}"#)
+                        }
+                        p if p.contains("/permission") => reply(200, r#"{"permission":"write"}"#),
+                        p if p.contains("branch_protections") => {
+                            reply(200, &self.protection.to_string())
+                        }
+                        other => panic!("unscripted {other}"),
+                    };
+                }
+                let (login, role) = (self.owner_of)(token);
+                if path == "/user" {
+                    return reply(200, &json!({"login": login, "is_admin": false}).to_string());
+                }
+                let probe = PROBES
+                    .iter()
+                    .find(|p| p.method == r.method && p.path_for("fleet", "one") == path)
+                    .unwrap_or_else(|| panic!("unscripted probe {path}"));
+                let mut granted = row(role).grants(probe.scope);
+                if self
+                    .flip
+                    .lock()
+                    .unwrap()
+                    .contains(&(token_name(token), probe.scope))
+                {
+                    granted = !granted;
+                }
+                reply(if granted { probe.allowed[0] } else { 403 }, "{}")
+            })
+        }
+    }
+
+    fn token_name(t: &str) -> &'static str {
+        match t {
+            "tlander" => "tlander",
+            "tbridge" => "tbridge",
+            _ => "tbuilder",
+        }
+    }
+
+    /// The attestation `forge provision` writes beside a token: its role's whole row.
+    fn attest_for(
+        sys: &Fake,
+        token_file: &std::path::Path,
+        token: &str,
+        user: &str,
+        role: ForgeRole,
+    ) {
+        let scopes: Vec<String> = row(role).scopes.iter().map(|s| s.to_string()).collect();
+        sys.write(
+            &crate::forge::attest::beside(token_file),
+            crate::forge::attest::render(
+                token,
+                user,
+                role,
+                &scopes,
+                &crate::forge::attest::test_key(),
+            )
+            .unwrap()
+            .as_bytes(),
+            0o644,
+        )
+        .unwrap();
+    }
+
+    fn setup(dir: &std::path::Path) -> Fake {
+        let sys = Fake::new(dir, crate::Os::Linux);
+        for (file, token) in [
+            ("admin.token", "admintoken"),
+            ("tokens/lander", "tlander"),
+            ("tokens/bridge-a", "tbridge"),
+            ("tokens/builder-a", "tbuilder"),
+        ] {
+            sys.write(&dir.join(file), format!("{token}\n").as_bytes(), 0o600)
+                .unwrap();
+        }
+        for (file, token, user, role) in [
+            ("tokens/lander", "tlander", "lander", ForgeRole::Lander),
+            ("tokens/bridge-a", "tbridge", "bridge-a", ForgeRole::Bridge),
+            (
+                "tokens/builder-a",
+                "tbuilder",
+                "builder-a",
+                ForgeRole::Builder,
+            ),
+        ] {
+            attest_for(&sys, &dir.join(file), token, user, role);
+        }
+        sys.write(
+            &dir.join("custom/conf/app.ini"),
+            b"[database]\nDB_TYPE = sqlite3\nPATH = data/forge.db\n",
+            0o640,
+        )
+        .unwrap();
+        sys
+    }
+
+    fn by_name<'a>(checks: &'a [Check], name: &str) -> &'a Check {
+        checks.iter().find(|c| c.name == name).unwrap_or_else(|| {
+            panic!(
+                "{name} in {:?}",
+                checks.iter().map(|c| &c.name).collect::<Vec<_>>()
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn a_forge_as_installed_passes_every_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let bad: Vec<_> = out.iter().filter(|c| c.level != Level::Ok).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        assert!(by_name(&out, "forge service").detail.contains("15.0.12"));
+        assert!(
+            by_name(&out, "forge protection one")
+                .detail
+                .contains("lander")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_behind_the_lts_latest_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut w = world();
+        w.version = "15.0.11+gitea-1.22.0";
+        let out = checks(&sys, &forge(dir.path()), &w.http()).await;
+        let c = by_name(&out, "forge version");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("behind"), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains("--to 15.0.12"));
+    }
+
+    #[tokio::test]
+    async fn another_line_than_the_configured_fails_and_a_silent_listing_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut w = world();
+        w.version = "17.0.2";
+        let out = checks(&sys, &forge(dir.path()), &w.http()).await;
+        assert!(
+            by_name(&out, "forge version")
+                .detail
+                .contains("not on the LTS line")
+        );
+        let down = Scripted::new(|r| match &r.target {
+            Target::Absolute(_) => Err("connection failed".into()),
+            Target::Api(p) if p == "/version" => reply(200, r#"{"version":"15.0.12"}"#),
+            _ => reply(500, ""),
+        });
+        let out = checks(&sys, &forge(dir.path()), &down).await;
+        assert_eq!(by_name(&out, "forge version").level, Level::Warn);
+    }
+
+    #[tokio::test]
+    async fn a_service_that_does_not_answer_is_one_failure_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let down = Scripted::new(|_| Err("connection failed".into()));
+        let out = checks(&sys, &forge(dir.path()), &down).await;
+        assert_eq!(out.len(), 1, "{out:#?}");
+        assert_eq!(out[0].level, Level::Fail);
+        assert!(out[0].detail.contains("does not answer"));
+    }
+
+    #[tokio::test]
+    async fn a_token_with_a_right_outside_its_row_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        // The builder's token can write issues.
+        let w = world();
+        w.flip.lock().unwrap().push(("tbuilder", "write:issue"));
+        let out = checks(&sys, &forge(dir.path()), &w.http()).await;
+        let c = by_name(&out, "forge token builder-a");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("outside its row (builder)"), "{c:?}");
+        assert!(c.detail.contains("write:issue"), "{c:?}");
+        // The others are untouched.
+        assert_eq!(by_name(&out, "forge token bridge-a").level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn a_token_lacking_a_right_of_its_row_and_a_foreign_token_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let w = world();
+        w.flip.lock().unwrap().push(("tbridge", "write:repository"));
+        let out = checks(&sys, &forge(dir.path()), &w.http()).await;
+        let c = by_name(&out, "forge token bridge-a");
+        assert!(c.detail.contains("lacks rights of its row"), "{c:?}");
+        // lander's file holds the bridge's token.
+        sys.write(&dir.path().join("tokens/lander"), b"tbridge\n", 0o600)
+            .unwrap();
+        attest_for(
+            &sys,
+            &dir.path().join("tokens/lander"),
+            "tbridge",
+            "lander",
+            ForgeRole::Lander,
+        );
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token lander");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("belongs to \"bridge-a\""), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_forge_accepts_is_reported_as_a_possible_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let http = Scripted::new(|r| {
+            let t = r.token.as_deref().unwrap_or_default();
+            if t == "admintoken" {
+                return match &r.target {
+                    Target::Api(p) if p == "/version" => reply(200, r#"{"version":"15.0.12"}"#),
+                    Target::Api(p) if p.starts_with("/users/") => {
+                        reply(200, r#"{"is_admin":false}"#)
+                    }
+                    Target::Api(p) if p.contains("permission") => {
+                        reply(200, r#"{"permission":"read"}"#)
+                    }
+                    Target::Api(p) if p.contains("branch_protections") => {
+                        reply(200, &protection_body("main", "lander").to_string())
+                    }
+                    Target::Absolute(_) => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
+                    _ => reply(404, ""),
+                };
+            }
+            match &r.target {
+                Target::Api(p) if p == "/user" => {
+                    reply(200, r#"{"login":"builder-a","is_admin":false}"#)
+                }
+                _ if r.method == "POST" => reply(201, "{}"),
+                _ => reply(200, "{}"),
+            }
+        });
+        let mut f = forge(dir.path());
+        f.users
+            .retain(|u| u.name == "lander" || u.name == "builder-a");
+        let out = checks(&sys, &f, &http).await;
+        let c = by_name(&out, "forge token builder-a");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("may have changed state"), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn the_owners_token_is_never_the_probe_and_no_token_leaks_into_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let http = world().http();
+        let out = checks(&sys, &forge(dir.path()), &http).await;
+        let lines: Vec<String> = out.iter().map(Check::line).collect();
+        for l in &lines {
+            assert!(!l.contains("admintoken") && !l.contains("tbuilder"), "{l}");
+        }
+        let probes = http
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.method == "POST")
+            .count();
+        assert!(probes > 0);
+        assert!(
+            http.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .all(
+                    |r| r.token.as_deref() != Some("admintoken") && r.body.as_deref() == Some("{}")
+                ),
+            "the probes are empty-bodied and not the owner's"
+        );
+    }
+
+    #[test]
+    fn protection_must_name_the_lander_alone_and_bind_administrators() {
+        let good = protection_body("main", "lander");
+        assert!(protection_problems(&good, "lander").is_empty());
+        for (key, bad) in [
+            ("push_whitelist_usernames", json!(["lander", "bridge-a"])),
+            ("merge_whitelist_usernames", json!([])),
+            ("push_whitelist_teams", json!(["owners"])),
+            ("enable_push_whitelist", json!(false)),
+            ("apply_to_admins", json!(false)),
+            ("push_whitelist_deploy_keys", json!(true)),
+            ("enable_merge_whitelist", json!(false)),
+        ] {
+            let mut v = good.clone();
+            v[key] = bad;
+            assert!(!protection_problems(&v, "lander").is_empty(), "{key}");
+        }
+        assert!(!protection_problems(&json!({}), "lander").is_empty());
+    }
+
+    // ---- FORGE-19: the contexts that consume the forge on a host ----
+
+    /// A consuming host: no service, one bridge credential, a turn launcher; `access` says
+    /// what the host's seats may do.
+    fn client(dir: &std::path::Path, access: &str) -> ForgeInstall {
+        let mut f = forge(dir);
+        f.server = None;
+        f.users.clear();
+        let file = dir.join("cred/forge.token");
+        f.credential = Some(hgl_ai_config::ForgeCredential {
+            user: "bridge-a".into(),
+            role: ForgeRole::Bridge,
+            file: file.display().to_string(),
+        });
+        f.seat_launcher = vec!["/usr/bin/env".into()];
+        f.seat_access = if access == "interim" {
+            SeatAccess::Interim
+        } else {
+            SeatAccess::Confined
+        };
+        f
+    }
+
+    /// The probe's reply in each context: `bridge` for the bridge's own command, `seat` for the
+    /// one that starts with the launcher.
+    fn host(dir: &std::path::Path, bridge: &'static str, seat: &'static str) -> Fake {
+        let sys = setup(dir);
+        sys.write(&dir.join("cred/forge.token"), b"tbridge\n", 0o600)
+            .unwrap();
+        attest_for(
+            &sys,
+            &dir.join("cred/forge.token"),
+            "tbridge",
+            "bridge-a",
+            ForgeRole::Bridge,
+        );
+        let me = std::os::unix::fs::MetadataExt::uid(
+            &std::fs::metadata(dir.join("cred/forge.token")).unwrap(),
+        );
+        sys.on(move |c| {
+            if c.line() == "id -u" {
+                crate::sys::Output::success(format!("{me}\n"))
+            } else if c.program == "/usr/bin/env" {
+                crate::sys::Output::success(seat)
+            } else {
+                crate::sys::Output::success(bridge)
+            }
+        });
+        sys
+    }
+
+    const ALL_OK: &str = "credential readable\ntoken ok\nfetch ok\nport ok\nroute ok\n";
+    const NO_ROUTE: &str =
+        "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\nroute FAIL\n";
+
+    async fn contexts(sys: &Fake, f: &ForgeInstall) -> Vec<Check> {
+        checks(sys, f, &world().http())
+            .await
+            .into_iter()
+            .filter(|c| c.name.contains("context"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn interim_a_turn_that_can_fetch_is_healthy_and_one_that_cannot_fails_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "interim");
+        let sys = host(dir.path(), ALL_OK, ALL_OK);
+        let c = contexts(&sys, &f).await;
+        assert!(c.iter().all(|c| c.level == Level::Ok), "{c:#?}");
+        // The seat sandbox cannot fetch: the host fails, and the bridge's own is still fine.
+        let sys = host(dir.path(), ALL_OK, NO_ROUTE);
+        let c = contexts(&sys, &f).await;
+        assert_eq!(by_name(&c, "forge bridge context").level, Level::Ok);
+        let seat = by_name(&c, "forge seat context");
+        assert_eq!(seat.level, Level::Fail, "{seat:?}");
+        assert!(seat.detail.contains("cannot fetch"), "{seat:?}");
+        // The probe really ran through the launcher.
+        assert!(
+            sys.queries()
+                .iter()
+                .any(|q| q.starts_with("/usr/bin/env ") && q.ends_with("forge probe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_turn_with_no_route_and_no_credential_is_healthy() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        let sys = host(dir.path(), ALL_OK, NO_ROUTE);
+        let c = contexts(&sys, &f).await;
+        assert!(c.iter().all(|c| c.level == Level::Ok), "{c:#?}");
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_turn_that_can_read_the_credential_fails_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential readable\ntoken ok\nfetch FAIL\nport FAIL\nroute FAIL\n",
+        );
+        let c = contexts(&sys, &f).await;
+        let seat = by_name(&c, "forge seat context");
+        assert_eq!(seat.level, Level::Fail);
+        assert!(
+            seat.detail.contains("can read the forge credential"),
+            "{seat:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bridge_that_cannot_read_its_credential_fails_in_either_mode() {
+        for access in ["interim", "confined"] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = client(dir.path(), access);
+            let sys = host(
+                dir.path(),
+                "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n",
+                NO_ROUTE,
+            );
+            let c = contexts(&sys, &f).await;
+            let b = by_name(&c, "forge bridge context");
+            assert_eq!(b.level, Level::Fail, "{access}");
+            assert!(
+                b.detail.contains("cannot read its credential"),
+                "{access}: {b:?}"
+            );
+        }
+        // After cut-over a failing bridge is not rescued by a turn that has nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        let sys = host(dir.path(), NO_ROUTE, NO_ROUTE);
+        let c = contexts(&sys, &f).await;
+        assert_eq!(by_name(&c, "forge seat context").level, Level::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_prints_nothing_readable_is_a_failure_not_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "interim");
+        let sys = host(dir.path(), "sudo: a password is required\n", "");
+        let c = contexts(&sys, &f).await;
+        assert!(c.iter().all(|c| c.level == Level::Fail), "{c:#?}");
+    }
+
+    #[tokio::test]
+    async fn without_a_launcher_neither_mode_can_show_its_turn_and_both_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        for (access, level) in [("interim", Level::Fail), ("confined", Level::Fail)] {
+            let mut f = client(dir.path(), access);
+            f.seat_launcher.clear();
+            let sys = host(dir.path(), ALL_OK, ALL_OK);
+            let c = contexts(&sys, &f).await;
+            assert_eq!(by_name(&c, "forge seat context").level, level, "{access}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_profile_with_no_credential_is_not_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = client(dir.path(), "interim");
+        f.credential = None;
+        let sys = setup(dir.path());
+        let out = checks(&sys, &f, &world().http()).await;
+        assert_eq!(out.len(), 1, "{out:#?}");
+        assert_eq!(out[0].level, Level::Fail);
+        assert!(out[0].detail.contains("neither a server nor a credential"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_permission_record_for_an_existing_repository_fails_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let http = Scripted::new(|r| match &r.target {
+            Target::Absolute(_) => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
+            Target::Api(p) if p == "/version" => reply(200, r#"{"version":"15.0.12"}"#),
+            Target::Api(p) if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
+            Target::Api(p) if p.contains("/permission") => reply(404, "{}"),
+            Target::Api(p) if p.contains("branch_protections") => {
+                reply(200, &protection_body("main", "lander").to_string())
+            }
+            _ => reply(404, ""),
+        });
+        let out = checks(&sys, &forge(dir.path()), &http).await;
+        let c = by_name(&out, "forge user bridge-a");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("no permission record"), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_the_scopes_own_fails_the_token_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        // The forge throttles every read probe: 429 says nothing about the token's rights.
+        let http = Scripted::new(|r| {
+            let t = r.token.as_deref().unwrap_or_default();
+            match &r.target {
+                Target::Api(p) if t == "tbridge" && p == "/user" => {
+                    reply(200, r#"{"login":"bridge-a","is_admin":false}"#)
+                }
+                Target::Api(_) if t == "tbridge" && r.method == "GET" => reply(429, ""),
+                Target::Api(_) if t == "tbridge" => reply(403, ""),
+                Target::Absolute(_) => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
+                _ => reply(404, ""),
+            }
+        });
+        let mut f = client(dir.path(), "confined");
+        f.credential.as_mut().unwrap().file =
+            dir.path().join("tokens/bridge-a").display().to_string();
+        f.seat_launcher.clear();
+        let out = checks(&sys, &f, &http).await;
+        let c = by_name(&out, "forge token bridge-a");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("no clear answer"), "{c:?}");
+    }
+
+    /// FORGE-19: a skill or a prompt names no address and no credential path.
+    #[test]
+    fn no_skill_or_prompt_names_a_forge_address_or_a_credential_path() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        for dir in ["skill", "crates/bridge/src/prompt"] {
+            let mut stack = vec![root.join(dir)];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        files.push(root.join("crates/bridge/src/prompt.rs"));
+        let forbidden = [
+            "forge.token",
+            "admin.token",
+            "forge_install",
+            "extraHeader",
+            "/tokens/",
+            "Authorization: token",
+        ];
+        for p in files {
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            for needle in forbidden {
+                assert!(
+                    !text.contains(needle),
+                    "{} names {needle:?}: a skill or prompt must not name a forge address or credential path",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_code_owner_must_administer_each_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut f = forge(dir.path());
+        // The forge's generic answer for a collaborator is write: not enough for a code owner.
+        f.code_owner = Some("codeowner".into());
+        let out = checks(&sys, &f, &world().http()).await;
+        let c = by_name(&out, "forge code owner one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("not admin"), "{c:?}");
+        // The account that owns the repositories is its own code owner.
+        f.code_owner = Some("fleet".into());
+        let out = checks(&sys, &f, &world().http()).await;
+        assert_eq!(by_name(&out, "forge code owner one").level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn the_hub_fails_a_token_the_forge_records_with_more_than_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let rows = "lander\u{1f}a\u{1f}read:user,write:repository,write:issue\u{1f}aaaaaaaa\n\
+                    builder-a\u{1f}b\u{1f}read:repository,read:misc\u{1f}bbbbbbbb\n";
+        sys.on(move |c| {
+            if c.program == "sqlite3" {
+                crate::sys::Output::success(rows)
+            } else {
+                crate::sys::Output::success("")
+            }
+        });
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token scopes");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail.contains("builder-a") && c.detail.contains("read:misc"),
+            "{c:?}"
+        );
+        // The probes alone saw nothing wrong: only the record shows a scope no request can.
+        assert_eq!(by_name(&out, "forge token builder-a").level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn the_hub_fails_when_it_cannot_establish_the_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        sys.on(|_| crate::sys::Output::failure(127, "sqlite3: not found"));
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token scopes");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_turn_that_can_still_fetch_or_reach_the_port_fails_the_host() {
+        for turn in [
+            "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n",
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport ok\nroute ok\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = client(dir.path(), "confined");
+            let sys = host(dir.path(), ALL_OK, turn);
+            let c = contexts(&sys, &f).await;
+            let seat = by_name(&c, "forge seat context");
+            assert_eq!(seat.level, Level::Fail, "{turn}: {seat:?}");
+            assert!(
+                seat.detail.contains("can fetch") || seat.detail.contains("port"),
+                "{seat:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credential_file_that_exists_but_holds_no_acceptable_token_is_not_called_unreadable()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "interim");
+        let sys = host(
+            dir.path(),
+            "credential readable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n",
+            ALL_OK,
+        );
+        let c = contexts(&sys, &f).await;
+        let b = by_name(&c, "forge bridge context");
+        assert_eq!(b.level, Level::Fail);
+        assert!(b.detail.contains("holds no acceptable token"), "{b:?}");
+        assert!(
+            !b.detail.contains("cannot read its credential file"),
+            "{b:?}"
+        );
+        // And a confined turn that can open the file fails, valid token or not.
+        let f = client(dir.path(), "confined");
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential readable\ntoken invalid\nfetch FAIL\nport FAIL\nroute FAIL\n",
+        );
+        let c = contexts(&sys, &f).await;
+        assert_eq!(by_name(&c, "forge seat context").level, Level::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_doctor_run_by_another_user_than_the_credentials_owner_is_not_the_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "interim");
+        let sys = host(dir.path(), ALL_OK, ALL_OK);
+        // The same files, a different caller (a privileged doctor reads what the bridge may not).
+        sys.on(|c| {
+            if c.line() == "id -u" {
+                crate::sys::Output::success("0\n")
+            } else {
+                crate::sys::Output::success(ALL_OK)
+            }
+        });
+        let c = contexts(&sys, &f).await;
+        let id = by_name(&c, "forge bridge context identity");
+        assert_eq!(id.level, Level::Fail);
+        assert!(id.detail.contains("doctor runs as uid 0"), "{id:?}");
+    }
+
+    /// The forge's address and credential are the provider's, never a skill's or a prompt's:
+    /// no credential path, no install key, no API path, no product host.
+    #[test]
+    fn no_skill_or_prompt_names_the_forge_by_address() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut stack = vec![root.join("skill"), root.join("crates/bridge/src")];
+        let mut seen_any = false;
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let (Some(name), Ok(text)) = (
+                    p.file_name().and_then(|n| n.to_str()),
+                    std::fs::read_to_string(&p),
+                ) else {
+                    continue;
+                };
+                let is_prompt = name.contains("prompt") || p.starts_with(root.join("skill"));
+                if !is_prompt {
+                    continue;
+                }
+                seen_any = true;
+                for needle in [
+                    "/api/v1",
+                    "forgejo",
+                    "gitea",
+                    ".ts.net/forge",
+                    "forge.token",
+                    "forge_install",
+                ] {
+                    assert!(
+                        !text.to_lowercase().contains(needle),
+                        "{} names {needle:?}",
+                        p.display()
+                    );
+                }
+            }
+        }
+        assert!(seen_any, "the guard found no skill or prompt to check");
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_turn_that_reaches_the_forge_but_cannot_log_in_has_a_route_and_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        // No credential, no fetch, no authenticated read: but the address answers.
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\nroute ok\n",
+        );
+        let c = contexts(&sys, &f).await;
+        let seat = by_name(&c, "forge seat context");
+        assert_eq!(seat.level, Level::Fail, "{seat:?}");
+        assert!(
+            seat.detail.contains("reach the forge's address"),
+            "{seat:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_route_that_cannot_be_tested_is_not_a_route_that_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        // A turn that has no credential and cannot fetch, with a forge address of a kind the
+        // probe cannot test and nothing else connecting: unknown, not "no route".
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\nroute UNKNOWN\n",
+        );
+        let c = contexts(&sys, &f).await;
+        let seat = by_name(&c, "forge seat context");
+        assert_eq!(seat.level, Level::Fail, "{seat:?}");
+        assert!(seat.detail.contains("cannot test"), "{seat:?}");
+        // The same on a bridge: its route is not shown to be missing, and it is named so.
+        let f = client(dir.path(), "interim");
+        let sys = host(
+            dir.path(),
+            "credential readable\ntoken ok\nfetch FAIL\nport FAIL\nroute UNKNOWN\n",
+            ALL_OK,
+        );
+        let c = contexts(&sys, &f).await;
+        let b = by_name(&c, "forge bridge context");
+        assert_eq!(b.level, Level::Fail, "{b:?}");
+        assert!(b.detail.contains("cannot be tested"), "{b:?}");
+    }
+
+    #[tokio::test]
+    async fn a_token_with_no_attestation_is_not_established_whatever_the_probes_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        std::fs::remove_file(dir.path().join("tokens/bridge-a.attest")).unwrap();
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token bridge-a");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("not established"), "{c:?}");
+        // An attestation of another token is no better.
+        attest_for(
+            &sys,
+            &dir.path().join("tokens/bridge-a"),
+            "not-this-token",
+            "bridge-a",
+            ForgeRole::Bridge,
+        );
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token bridge-a");
+        assert!(c.detail.contains("another token"), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_fails_when_the_newest_dump_is_older_than_two_hours() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut f = forge(dir.path());
+        f.backup = Some(hgl_ai_config::ForgeBackup {
+            mirror_url: format!("{}/mirrors/{{repo}}.git", dir.path().display()),
+            public_url: None,
+            off_host_dir: dir.path().join("second-host").display().to_string(),
+            dump_dir: Some(dir.path().join("backup").display().to_string()),
+            hub_store_dir: None,
+            max_dump_age_secs: 7200,
+        });
+        let dump_bytes = b"forge-dump-archive";
+        let sha = hex::encode(Sha256::digest(dump_bytes));
+        sys.write(
+            &dir.path().join("backup/forge-dump-20261203T100000Z.tar.gz"),
+            dump_bytes,
+            0o644,
+        )
+        .unwrap();
+        sys.write(
+            &dir.path()
+                .join("second-host/forge-dump-20261203T100000Z.tar.gz"),
+            dump_bytes,
+            0o644,
+        )
+        .unwrap();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let latest = crate::forge::backup::LatestDump {
+            stamp: "20261203T100000Z".into(),
+            unix_secs: t0.timestamp(),
+            forge_dump: "forge-dump-20261203T100000Z.tar.gz".into(),
+            forge_dump_sha256: sha,
+            hub_store: None,
+            hub_store_sha256: None,
+            off_host_dir: dir.path().join("second-host").display().to_string(),
+        };
+        sys.write(
+            &dir.path().join("second-host/latest.json"),
+            serde_json::to_vec(&latest).unwrap().as_slice(),
+            0o600,
+        )
+        .unwrap();
+
+        let fresh = checks_at(
+            &sys,
+            &f,
+            &world().http(),
+            t0 + chrono::Duration::minutes(90),
+        )
+        .await;
+        assert_eq!(by_name(&fresh, "forge backup").level, Level::Ok);
+
+        let stale = checks_at(
+            &sys,
+            &f,
+            &world().http(),
+            t0 + chrono::Duration::minutes(121),
+        )
+        .await;
+        let c = by_name(&stale, "forge backup");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("121m old"), "{c:?}");
+    }
+}

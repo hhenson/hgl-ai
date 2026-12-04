@@ -88,7 +88,11 @@ async fn first_parent<G: Gh>(gh: &G, full: &str, merge: &str) -> Result<String> 
 
 pub(crate) async fn main_head<G: Gh>(gh: &G, full: &str) -> Result<String> {
     let path = format!("repos/{full}/git/ref/heads/main");
-    let response = gh.read_bounded(&path, false, 16 << 10).await?;
+    main_head_at(gh, &path).await
+}
+
+pub(crate) async fn main_head_at<G: Gh>(gh: &G, path: &str) -> Result<String> {
+    let response = gh.read_bounded(path, false, 16 << 10).await?;
     let reference: Value = serde_json::from_str(&response)
         .map_err(|_| invalid("invalid GitHub main reference response"))?;
     reference["object"]["sha"]

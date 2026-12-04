@@ -192,8 +192,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .unwrap();
         note(Kind::Receipt, &r2, &s.coord_seat, 7, head, &body)
     };
-    let threads = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{
-        "isResolved":false,"comments":{"nodes":[{
+    let threads = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
+        "id":"PRRT_rt_1","isResolved":false,"comments":{"nodes":[{
             "author":{"login":s.review_bot,"__typename":"Bot"},"originalCommit":{"oid":HEAD},
             "url":"https://github.com/owner/alpha/pull/7#discussion_r738"
         }]}

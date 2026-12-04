@@ -167,7 +167,7 @@ impl Gh for Github<'_> {
                 if fail(&mut writes, "draft-created") {
                     return error();
                 }
-                json!({"number": DRAFT})
+                json!({"number": DRAFT, "head": {"sha": "1".repeat(40), "ref": input()["head"]}})
             }
             (Some("PATCH"), "pulls/99") => {
                 if fail(&mut writes, "before-title") {
@@ -183,8 +183,9 @@ impl Gh for Github<'_> {
             (Some("POST"), path) if path.starts_with("issues/") && path.ends_with("/comments") => {
                 let pr = path.split('/').nth(1).unwrap().parse::<u64>().unwrap();
                 writes.posts += 1;
+                let id = writes.comments.len() + 1;
                 writes.comments.push(
-                    json!({"pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
+                    json!({"id": id, "pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
                 );
                 if fail(&mut writes, "comment-posted") {
                     return error();
@@ -196,14 +197,17 @@ impl Gh for Github<'_> {
                 json!({"login": if self.foreign_writer.load(Ordering::SeqCst) { SECRET } else { &self.settings.owner }})
             }
             (None, "graphql") => {
-                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}})
+                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}})
             }
             (None, path) if path.starts_with("pulls?") => {
                 if fail(&mut writes, "branch-pushed") {
                     return error();
                 }
-                if writes.draft.is_some() {
-                    json!([{"number":DRAFT}])
+                if let Some(draft) = &writes.draft {
+                    let branch = draft["head"].as_str().unwrap();
+                    json!([{"number":DRAFT, "body":"", "base":{"ref":"main"},
+                        "head":{"ref":branch, "sha":self.git.head(branch).unwrap(),
+                            "repo":{"full_name":self.settings.full(REPO)}}}])
                 } else {
                     json!([])
                 }
@@ -275,9 +279,9 @@ impl Gh for Github<'_> {
                             })
                         })
                         .collect();
-                    json!({"check_runs": checks})
+                    json!({"total_count": checks.len(), "check_runs": checks})
                 } else {
-                    json!({"sha": sha, "statuses":[]})
+                    json!({"sha": sha, "total_count": 0, "statuses":[]})
                 }
             }
             _ => panic!("unexpected fake request {args:?}"),
@@ -373,6 +377,39 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     note.issue = DRAFT;
     note.head = Some(batch.tip.clone());
     note
+}
+
+/// Review finding 1 on #869: a batch of a repository whose forge is not the default GitHub is
+/// refused before its intent is saved or a branch is pushed, not after a push the draft's
+/// creation could not follow.
+#[tokio::test]
+async fn batch_on_another_forge_is_refused_before_any_intent_or_push() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    s.resolved_repos.insert(
+        s.repo_name(REPO),
+        crate::forge::ResolvedRepo::new(
+            REPO,
+            crate::forge::ForgeProvider::Github,
+            s.owner.clone(),
+            "https://ghe.example/web",
+            "https://ghe.example/service/v3",
+            repo.url(),
+        ),
+    );
+    let gh = Github::new(&repo, &s);
+    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert!(read(&bus, REPO, 1).await.is_err(), "no intent was saved");
+    assert!(repo.head("codex/batch-hgl-ai-1").is_none(), "no push");
+    assert_eq!(gh.writes.lock().unwrap().creates, 0);
 }
 
 #[tokio::test]
@@ -524,7 +561,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
         Some(Verdict::Findings)
     );
     gh.writes.lock().unwrap().comments.push(json!({
-        "pr": 1,
+        "id": 1000, "pr": 1,
         "user": {"login":"foreign"},
         "body": format!(
             "[{}] Sent back: {REPO}#1 at {}\n\nBatch 1 (#99), reviewed at `{}`. Fix the findings on this PR and send Ready for a focused single-PR re-review.\n",
@@ -798,4 +835,100 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
         notes.is_empty(),
         "no note should be published at a superseded head"
     );
+}
+
+/// r6 5868 item 4: the account checked is the one whose writes the batch makes (the
+/// executor's own login, not a repository read credential), and a repository resolved to
+/// another API is refused before any request.
+#[tokio::test]
+async fn batch_checks_the_account_that_writes() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("read.token");
+    std::fs::write(&token, "reader-token\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    s.repo_credentials.insert(
+        REPO.into(),
+        crate::forge::RoleCredential {
+            role: None,
+            token_file: Some(token),
+            landing_token_file: None,
+        },
+    );
+    let writer = s.note_authors[0].clone();
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    // With a repository write credential (#831), the API writes are made as that credential
+    // while the Git push authenticates as the executor: refused before any request.
+    assert!(service.github_writer().await.is_err());
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    s.repo_credentials.remove(REPO);
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    service.github_writer().await.unwrap();
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    assert!(
+        tokens.iter().all(|(_, token)| token.is_none()),
+        "{tokens:?}"
+    );
+
+    let mut elsewhere = s.resolved_repo(REPO);
+    elsewhere.api_base = "https://forge.example.test/api/v3".into();
+    s.resolved_repos.insert(REPO.into(), elsewhere);
+    let gh = crate::exec::fake::FakeGh::default();
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    assert!(service.github_writer().await.is_err());
+    assert!(gh.calls().is_empty());
+
+    // r6 5984 finding 2: the Git push must reach this repository with the API writer's
+    // credential; an SSH or other-repository destination is refused before any request.
+    s.resolved_repos.remove(REPO);
+    for url in [
+        format!("git@github.com:{}.git", s.full(REPO)),
+        "https://github.com/someone/else.git".to_string(),
+        format!("https://git.example.test/{}.git", s.full(REPO)),
+    ] {
+        s.clone_url = url.clone();
+        let gh =
+            crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+        let service = Service {
+            gh: &gh,
+            settings: &s,
+            bus: &bus,
+            repo: REPO,
+        };
+        assert!(service.github_writer().await.is_err(), "{url}");
+        assert!(gh.calls().is_empty(), "{url}");
+    }
+    s.clone_url = format!("https://github.com/{}.git", s.full(REPO));
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    service.github_writer().await.unwrap();
 }

@@ -1,6 +1,7 @@
 //! The `seat`, `tree` and `bridge` commands, run as the binary. The bridge test runs
-//! against a live `nats-server -js` (skipped, with the reason printed, when it is not
-//! on `PATH`) with a fake `codex` first on `PATH` and a local bare "remote".
+//! against a live `nats-server -js` (skipped in the unit tier, failed in the integration
+//! tier when absent from `PATH`) with a fake `codex` first on `PATH` and a local bare
+//! "remote".
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -75,8 +76,44 @@ fn err(o: &Output) -> String {
 
 /// A configuration in `dir`: work root, data dir, and clone URLs pointing into it. The
 /// free-disk gate is off, so the result does not depend on the machine's free space.
+/// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
+    let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    std::collections::BTreeMap::from([
+        (
+            hgl_ai_proto::Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            hgl_ai_proto::Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
+
 fn config(dir: &Path, hub_url: &str, token_file: &Path) -> (Config, PathBuf) {
     let mut cfg = Config::new("test-host");
+    cfg.models = models();
     cfg.hub.url = hub_url.into();
     cfg.hub.token_file = token_file.display().to_string();
     cfg.paths.work_root = dir.join("work").display().to_string();
@@ -231,7 +268,7 @@ fn seats_are_added_listed_and_removed() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o).trim(),
-        "added w1 implementor codex gpt/gpt-6.2-astra effort high; fallback agy claude/claude-opus-5-5 effort high; restart the bridge service to serve it"
+        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high; restart the bridge service to serve it"
     );
     let o = add(&[
         "w1",
@@ -284,8 +321,8 @@ fn seats_are_added_listed_and_removed() {
     let o = hgl(&p, &["--json", "seat", "list"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
     assert_eq!(v[0]["seat"], "w1");
-    assert_eq!(v[0]["model"], "gpt-6.2-astra");
-    assert_eq!(v[0]["fallback"][0]["model"], "claude-opus-5-5");
+    assert_eq!(v[0]["model"], "gpt-test-frontier");
+    assert_eq!(v[0]["fallback"][0]["model"], "claude-test-frontier");
     assert_eq!(v[1]["family"], "claude");
     assert_eq!(Config::load(&p).unwrap().seats.len(), 2);
 
@@ -445,7 +482,7 @@ async fn tree_remove_waits_for_the_registry_lock() {
 }
 
 struct Hub {
-    child: Child,
+    inner: hgl_ai_test_hub::TestHub,
     url: String,
     token: String,
 }
@@ -453,67 +490,33 @@ struct Hub {
 impl Hub {
     fn start(dir: &Path) -> Option<Hub> {
         let token = format!("br{}", std::process::id());
-        let store = dir.join("store");
-        let mut args: Vec<&std::ffi::OsStr> = [
-            "-js",
-            "-a",
-            "127.0.0.1",
-            "-p",
-            "-1",
-            "--auth",
-            &token,
-            "-sd",
-        ]
-        .into_iter()
-        .map(std::ffi::OsStr::new)
-        .collect();
-        args.push(store.as_os_str());
-        Self::start_with(dir, &args, token.clone())
+        let inner = hgl_ai_test_hub::HubOptions::flags()
+            .dir(dir)
+            .auth_token(&token)
+            .log_file(dir.join("nats-test.log"))
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some(Hub { inner, url, token })
     }
 
-    fn start_with(dir: &Path, args: &[&std::ffi::OsStr], token: String) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
-        let log = dir.join("nats-test.log");
-        let mut child = Command::new(bin)
-            .args(args)
-            .arg("--ports_file_dir")
-            .arg(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.join(format!("nats-server_{}.ports", child.id()));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "nats-server did not report its port: {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        Some(Hub { child, url, token })
+    #[cfg(feature = "integration-tests")]
+    fn start_conf(dir: &Path, conf: String, token: String) -> Option<Hub> {
+        let inner = hgl_ai_test_hub::HubOptions::conf(conf)
+            .dir(dir)
+            .log_file(dir.join("nats-test.log"))
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some(Hub { inner, url, token })
     }
-}
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn pid(&self) -> u32 {
+        self.inner.pid()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop();
     }
 }
 
@@ -1239,19 +1242,19 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
                 .success()
         )
     };
-    signal("-STOP", hub.child.id());
+    signal("-STOP", hub.pid());
     let cut = Instant::now();
     let stopped = loop {
         if !running(agent) {
             break cut.elapsed();
         }
         if cut.elapsed() > Duration::from_secs(30) {
-            signal("-CONT", hub.child.id());
+            signal("-CONT", hub.pid());
             panic!("the turn outlived the partition\n{}", log());
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    signal("-CONT", hub.child.id());
+    signal("-CONT", hub.pid());
     // The last confirmed refresh was at most a sixth of max_age before the cut.
     assert!(
         stopped < max_age - max_age / 6,
@@ -1532,8 +1535,7 @@ fn bridge_shuts_down_when_the_hub_stops() {
     until("seat advertised", 20, &log, || {
         out(&hgl(&p, &["hosts"]).output().unwrap()).contains("w1 implementor/codex")
     });
-    hub.child.kill().unwrap();
-    hub.child.wait().unwrap();
+    hub.stop();
     stop_bridge(bridge, &log);
 }
 
@@ -1564,19 +1566,14 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         let cb_cred = users
             .issue("controller-bridge", HubRole::ControllerBridge, false)
             .unwrap();
-        let nats_conf = root.join("nats.conf");
         std::fs::create_dir_all(root.join("store")).unwrap();
         let auth = if accounts {
             Auth::Accounts(&users)
         } else {
             Auth::Users(&users)
         };
-        let conf = render_conf("127.0.0.1", 0, &root.join("store"), &auth)
-            .replace("port: 0\n", "port: -1\n");
-        std::fs::write(&nats_conf, conf).unwrap();
-        let Some(hub) =
-            Hub::start_with(root, &["-c".as_ref(), nats_conf.as_os_str()], String::new())
-        else {
+        let conf = render_conf("127.0.0.1", 0, &root.join("store"), &auth);
+        let Some(hub) = Hub::start_conf(root, conf, String::new()) else {
             panic!("the integration tier needs nats-server on PATH");
         };
         let admin = Bus::connect_with(&hub.url, parse_credential(&admin_cred).unwrap())

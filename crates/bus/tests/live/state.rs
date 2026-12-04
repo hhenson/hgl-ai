@@ -436,7 +436,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
     };
     let bus = hub.ready().await;
     let coord = hub.as_role(HubRole::Coord).await;
-    let log = hub.dir.path().join("nats.log");
+    let log = hub.dir().join("nats.log");
     // Start after the connection-time account layout probes.
     logged(&[&bus, &coord]).await;
     let start = std::fs::read(&log).unwrap().len();

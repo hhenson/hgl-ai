@@ -1313,6 +1313,7 @@ dependencies = [
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
  "hgl-ai-slack",
+ "hgl-ai-test-hub",
  "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
@@ -1342,6 +1343,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
+ "hgl-ai-test-hub",
  "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
@@ -1396,6 +1398,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-install",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "nkeys",
  "semver",
  "serde",
@@ -1449,6 +1452,7 @@ dependencies = [
  "hgl-ai-notify",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "hmac 0.12.1",
  "include_dir",
  "p256",
@@ -1483,12 +1487,16 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "hgl-ai-usage",
  "libc",
  "regex",
+ "reqwest",
+ "rustls",
  "semver",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -1514,6 +1522,7 @@ dependencies = [
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
+ "hgl-ai-test-hub",
  "hgl-ai-usage",
  "libc",
  "nkeys",
@@ -1568,6 +1577,7 @@ name = "hgl-ai-proto"
 version = "2026.12.3"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "hex",
  "regex",
  "serde",
@@ -1603,6 +1613,7 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "libc",
  "pulldown-cmark-escape",
  "reqwest",
@@ -1616,6 +1627,15 @@ dependencies = [
  "tokio-websockets",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hgl-ai-test-hub"
+version = "2026.12.3"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1642,6 +1662,7 @@ name = "hgl-ai-usage"
 version = "2026.12.3"
 dependencies = [
  "chrono",
+ "hgl-ai-config",
  "hgl-ai-proto",
  "jiff 1.0.3",
  "libc",

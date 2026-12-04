@@ -5,6 +5,7 @@ build/
 *.db-wal
 target/
 !/crates/build/
-# Python bytecode (the deployment-literal step runs with -B; local runs may not)
+
+# Python bytecode from ci guard runs
 __pycache__/
 *.pyc

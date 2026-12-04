@@ -259,7 +259,7 @@ async fn the_seats_binding_runs_every_class_and_the_tree_records_it() {
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     assert_eq!(
         model(0),
-        "gpt-6.2-astra",
+        "gpt-test-frontier",
         "the seat's binding, not a lighter one"
     );
     assert!(
@@ -283,7 +283,7 @@ async fn the_seats_binding_runs_every_class_and_the_tree_records_it() {
     n.class = Some(TaskClass::Complex);
     let s = h.bus.push("w1", n);
     eventually("second sendback acked", || h.bus.events(s) == [Ev::Ack]).await;
-    assert_eq!(model(2), "gpt-6.2-astra");
+    assert_eq!(model(2), "gpt-test-frontier");
     assert!(
         h.calls("codex")[2]
             .stdin
@@ -318,13 +318,15 @@ async fn a_classed_task_fails_over_as_any_other() {
     eventually("acked once moved", || h.bus.events(a) == [Ev::Ack]).await;
     assert_eq!(
         h.bus
-            .sent_containing("moved from codex gpt/gpt-6.2-astra to agy claude/claude-opus-5-5")
+            .sent_containing(
+                "moved from codex gpt/gpt-test-frontier to agy claude/claude-test-frontier"
+            )
             .len(),
         1
     );
     let agy = h.calls("agy");
     let i = agy[0].args.iter().position(|a| a == "--model").unwrap();
-    assert_eq!(agy[0].args[i + 1], "claude-opus-5-5");
+    assert_eq!(agy[0].args[i + 1], "claude-test-frontier");
     let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-31")).unwrap();
     assert_eq!(f.class, Some(TaskClass::Simple));
     stop(tx, j).await;
