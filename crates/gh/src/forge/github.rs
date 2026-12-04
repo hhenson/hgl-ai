@@ -741,7 +741,7 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 /// Opens the file nonblocking on Unix so a FIFO or special file cannot hang before the
 /// handle metadata check, validates `is_file()` + mode `0600` + size on that open handle,
 /// and bounds the read to 4097 bytes.
-fn read_role_token(path: &std::path::Path) -> Result<String> {
+pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
     use std::io::Read as _;
     const MAX_TOKEN_BYTES: u64 = 4096;
     let err = || Error::Auth("could not read forge role credential".into());

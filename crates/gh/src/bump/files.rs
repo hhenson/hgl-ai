@@ -1,5 +1,6 @@
 //! Generate the exact version edits and check them again when classifying the PR.
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -78,12 +79,35 @@ impl Source {
     }
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
-struct Node {
-    mode: String,
-    sha: String,
+/// One entry of a recursive tree listing: its mode, object ID and kind (`blob`, `tree`, `commit`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct Node {
+    pub(crate) mode: String,
+    pub(crate) sha: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
+}
+
+/// The two reads the version-only check needs, answered by a forge provider: the complete
+/// recursive tree at a commit (path to node) and one file's text at a commit.
+pub(crate) trait VersionReader: Sync {
+    fn tree(&self, at: &str) -> impl Future<Output = Result<BTreeMap<String, Node>>> + Send;
+    fn file(&self, at: &str, path: &str) -> impl Future<Output = Result<String>> + Send;
+}
+
+struct GhReader<'a, G> {
+    gh: &'a G,
+    api: &'a str,
+}
+
+impl<G: Gh> VersionReader for GhReader<'_, G> {
+    async fn tree(&self, at: &str) -> Result<BTreeMap<String, Node>> {
+        tree(self.gh, self.api, at).await
+    }
+
+    async fn file(&self, at: &str, path: &str) -> Result<String> {
+        file_contents(self.gh, self.api, at, path).await
+    }
 }
 
 async fn tree<G: Gh>(gh: &G, api: &str, at: &str) -> Result<BTreeMap<String, Node>> {
@@ -161,6 +185,17 @@ pub(crate) async fn version_only_at<G: Gh>(
     head: &str,
     branch: &str,
 ) -> Result<bool> {
+    version_only_with(&GhReader { gh, api }, repo, base, head, branch).await
+}
+
+/// Same as [`version_only_at`], reading trees and files through `reader`.
+pub(crate) async fn version_only_with<R: VersionReader>(
+    reader: &R,
+    repo: &str,
+    base: &str,
+    head: &str,
+    branch: &str,
+) -> Result<bool> {
     let Some((name, next)) = branch
         .strip_prefix("release-bump/")
         .and_then(|b| b.split_once('/'))
@@ -173,18 +208,17 @@ pub(crate) async fn version_only_at<G: Gh>(
     if parent != base || !component(name) || !component(next) {
         return Ok(false);
     }
-    let config =
-        release::Config::parse(repo, &file_contents(gh, api, base, "release.toml").await?)?;
+    let config = release::Config::parse(repo, &reader.file(base, "release.toml").await?)?;
     let release::Entry::Sources(release) = config.select(repo, Some(name))? else {
         return Ok(false);
     };
     let first = &release.version.sources[0];
-    let current = first.read(&file_contents(gh, api, base, first.path()).await?)?;
+    let current = first.read(&reader.file(base, first.path()).await?)?;
     if !increasing(release.version.scheme, &current, next) {
         return Ok(false);
     }
-    let before = tree(gh, api, base).await?;
-    let after = tree(gh, api, head).await?;
+    let before = reader.tree(base).await?;
+    let after = reader.tree(head).await?;
     if before.keys().ne(after.keys()) {
         return Ok(false);
     }
@@ -205,8 +239,8 @@ pub(crate) async fn version_only_at<G: Gh>(
         return Ok(false);
     }
     for source in &release.version.sources {
-        let old = file_contents(gh, api, base, source.path()).await?;
-        let new = file_contents(gh, api, head, source.path()).await?;
+        let old = reader.file(base, source.path()).await?;
+        let new = reader.file(head, source.path()).await?;
         if source.rewrite(&old, &current, next)? != new {
             return Ok(false);
         }

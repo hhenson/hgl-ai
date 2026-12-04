@@ -2104,10 +2104,15 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
     assert_eq!(s.full("alpha"), "org-alpha/alpha");
     assert_eq!(s.full("beta"), "org-beta/beta");
 
-    // Unsupported provider returns typed Error::Unsupported
+    // A Forgejo repository gets the Forgejo provider (slice 3a); with no credential
+    // configured for it, a read is refused before any request.
     let empty_gh = FakeGh::default();
-    let err = forge::for_repo(&empty_gh, &s, "gamma").err().unwrap();
-    assert!(matches!(err, Error::Unsupported(ref msg) if msg.contains("forgejo")));
+    let gamma = forge::for_repo(&empty_gh, &s, "gamma").unwrap();
+    assert!(matches!(gamma, forge::Adapter::Forgejo(_)));
+    assert!(matches!(
+        gamma.fetch_pr("gamma", 1).await,
+        Err(Error::Auth(_))
+    ));
 
     // Distinct private credentials are loaded into git_read_token() per repository.
     let fa = forge::for_repo(&empty_gh, &s, "alpha").unwrap();
@@ -2294,10 +2299,15 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
     );
 
     // Non-GitHub adapter construction is decoupled from `Gh` (`for_resolved_http`).
-    let http_err = forge::for_resolved_http(resolved_forgejo.clone(), RoleCredential::default())
-        .err()
-        .unwrap();
-    assert!(matches!(http_err, Error::Unsupported(ref m) if m.contains("forgejo")));
+    // Forgejo (slice 3a) is built with no executor; with no credential a read is refused
+    // before any request.
+    let http =
+        forge::for_resolved_http(resolved_forgejo.clone(), RoleCredential::default()).unwrap();
+    assert!(matches!(http, forge::Adapter::Forgejo(_)));
+    assert!(matches!(
+        http.fetch_pr("gamma", 1).await,
+        Err(Error::Auth(_))
+    ));
     let missing_gh = forge::for_resolved_http(resolved_a.clone(), RoleCredential::default())
         .err()
         .unwrap();
@@ -4804,3 +4814,5 @@ async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory
         format!("https://forge-a.example.test/prefix-a/org-alpha/alpha/commit/{HEAD}")
     );
 }
+
+mod forgejo;
