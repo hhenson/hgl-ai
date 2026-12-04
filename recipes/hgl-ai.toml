@@ -557,6 +557,20 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "hgl-ai-cli-integration"
+# Live nats-server and the binary: every real-hub CLI case in the hgl-ai crate
+# (hgl-ai#938, hgl-ai#305). The narrower steps above still select individual cases for
+# a quick rerun; this runs every CLI integration target in full. Fails without
+# nats-server.
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/build/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/gh/**", "crates/install/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
 name = "gh-live-integration"
 # Live nats-server tests for hgl-ai-gh (hgl-ai#908, hgl-ai#305). Fails without nats-server.
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests:: gate::tests::tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge gate::tests::a_lagging_pr_base_uses_current_main_for_tier_and_can_update coord::harvest::tests::harvest_two_coordinators_share_one_schedule_and_follow_period_changes coord::harvest::tests::harvest_restarts_after_reservation_and_after_publish batch::tests::batch_on_another_forge_is_refused_before_any_intent_or_push batch::tests::batch_hold_preserves_until_before_github_access batch::tests::batch_restarts_and_carries_only_with_green_ci batch::tests::batch_refuses_push_between_member_checks_and_publication batch::tests::batch_can_drop_several_findings_and_review_an_undrafted_tip batch::tests::batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned batch::tests::batch_checks_the_account_that_writes forge::conformance_2b::an_unserved_fleet_alerts_the_controller_once forge::tests::forgejo::forgejo_conformance_unsupported_refusals_and_alerts_in_jetstream forge::tests::forgejo_write::a_fence_revoked_during_the_post_claim_read_posts_nothing forge::tests::forgejo_land::a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landing_finishes_once forge::tests::forgejo_land::an_owner_thread_without_a_record_blocks_the_landing forge::tests::forgejo_land::the_landing_adapter_keeps_finding_records_in_the_hub forge::tests::forgejo_land::a_thread_its_record_resolved_does_not_block_the_landing forge::tests::bot_request_binds_host_owner_and_credentials_in_real_cli_launches forge::tests::bump_execute_and_tag_push_bind_resolved_host_owner_and_credentials forge::tests::bump_resume_revalidates_changed_tap_target_before_publication forge::tests::conformance_unsupported_refusals_and_alerts_in_jetstream release_back::tests::live_nats_bus_store_round_trips_records_bumps_and_intake release_back::tests::live_release_lease_renews_past_max_age_and_fences_displaced_writer release_back::tests::fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holder_on_empty_dest release_back::tests::fence_before_transfer_blocks_empty_and_existing_writes_before_lock_moves_and_disjoint_e_repo release_back::tests::expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl release_back::tests::fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry release_back::tests::fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_across_bucket_recreation"

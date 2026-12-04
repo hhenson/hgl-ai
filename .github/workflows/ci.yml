@@ -202,6 +202,13 @@ jobs:
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
             --steps hub-health-integration,install-hub-integration,author-ledger-integration,controller-release-authority-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      - name: CLI real-hub integration
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps hgl-ai-cli-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Cap stopper integration
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
