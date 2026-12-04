@@ -129,10 +129,11 @@ struct Inner {
     seq: AtomicU64,
     /// name -> (holder, revision)
     leases: Mutex<HashMap<String, (String, u64)>>,
-    /// name -> when its holder's last write (take or refresh) was confirmed.
-    confirmed: Mutex<HashMap<String, std::time::Instant>>,
+    /// name -> when its holder's last write (take or refresh) was confirmed, on the
+    /// runtime's clock: paused Tokio time in virtual-time tests (hgl-ai#309).
+    confirmed: Mutex<HashMap<String, tokio::time::Instant>>,
     /// First observed start and completion of each seat's lease-loss shutdown.
-    lease_stops: Mutex<HashMap<Seat, (std::time::Instant, Option<std::time::Instant>)>>,
+    lease_stops: Mutex<HashMap<Seat, (tokio::time::Instant, Option<tokio::time::Instant>)>>,
     revision: AtomicU64,
     /// `HGL_ENDED`: key -> seq
     ended: Mutex<HashMap<String, u64>>,
@@ -514,7 +515,7 @@ impl FakeBus {
 
     /// When the last write of the lease `name` by its holder was confirmed: the lease expires
     /// `max_age` after it unless refreshed.
-    pub fn lease_confirmed_at(&self, name: &str) -> Option<std::time::Instant> {
+    pub fn lease_confirmed_at(&self, name: &str) -> Option<tokio::time::Instant> {
         g(&self.0.confirmed).get(name).copied()
     }
 
@@ -548,7 +549,7 @@ impl FakeBus {
         }
         let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         leases.insert(name.into(), (holder.into(), rev));
-        g(&self.0.confirmed).insert(name.into(), std::time::Instant::now());
+        g(&self.0.confirmed).insert(name.into(), tokio::time::Instant::now());
         Ok(FakeLease {
             bus: self.clone(),
             name: name.into(),
@@ -706,13 +707,15 @@ impl FakeBus {
     /// Lease refreshes hang (`true`) until it is cleared, or work. Set under the leases'
     /// lock, which a refresh checks it under again after waiting: once this returns no
     /// refresh that has not yet taken the lock answers.
-    pub fn refresh_hangs(&self, hang: bool) -> HashMap<String, std::time::Instant> {
+    pub fn refresh_hangs(&self, hang: bool) -> HashMap<String, tokio::time::Instant> {
         let _leases = g(&self.0.leases);
         self.0.refresh_hangs.store(hang, Ordering::SeqCst);
         g(&self.0.confirmed).clone()
     }
 
-    pub fn lease_stops(&self) -> HashMap<Seat, (std::time::Instant, Option<std::time::Instant>)> {
+    pub fn lease_stops(
+        &self,
+    ) -> HashMap<Seat, (tokio::time::Instant, Option<tokio::time::Instant>)> {
         g(&self.0.lease_stops).clone()
     }
 
@@ -787,12 +790,12 @@ impl BusApi for FakeBus {
         let mut stops = g(&self.0.lease_stops);
         if finished {
             if let Some((_, end)) = stops.get_mut(seat) {
-                end.get_or_insert_with(std::time::Instant::now);
+                end.get_or_insert_with(tokio::time::Instant::now);
             }
         } else {
             stops
                 .entry(seat.clone())
-                .or_insert_with(|| (std::time::Instant::now(), None));
+                .or_insert_with(|| (tokio::time::Instant::now(), None));
         }
     }
 
@@ -1244,7 +1247,7 @@ impl FakeLease {
             Some((_, rev)) if *rev == self.rev => {
                 *rev = self.bus.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
                 self.rev = *rev;
-                g(&self.bus.0.confirmed).insert(self.name.clone(), std::time::Instant::now());
+                g(&self.bus.0.confirmed).insert(self.name.clone(), tokio::time::Instant::now());
                 Ok(())
             }
             _ => Err(BusError::LeaseLost {

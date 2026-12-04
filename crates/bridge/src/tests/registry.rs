@@ -336,7 +336,7 @@ async fn a_report_does_not_register_a_tree_removed_after_its_listing() {
 /// The bot's P2: a removal on `landed` that fails (here the salvage patch cannot be written)
 /// is not forgotten once the end is recorded: it is tried again until it works, and
 /// reported then.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_failed_removal_is_tried_again_until_it_works() {
     let mut h = harness();
     h.opts.cleanup_retry = Duration::from_millis(200);
@@ -346,32 +346,32 @@ async fn a_failed_removal_is_tried_again_until_it_works() {
         "w1",
         note(Kind::Assign, "w1", 61, "[claude] Assign: demo#61 Sixty-one"),
     );
-    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     let dir = h.work().join("w1/demo-61");
     std::fs::write(dir.join("src/wip.txt"), "unsaved\n").unwrap();
     // No salvage directory can be made: the patch cannot be written, so nothing is removed.
     let salvage = h.work().join("salvage");
     std::fs::write(&salvage, "not a directory").unwrap();
     let l = h.bus.push("w1", landed_for(&h, "w1", 61, false));
-    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(h.bus.ended("w1", "demo", 61), Some(l), "the end stands");
     let told = h.bus.sent_containing("Cleanup: demo#61");
     assert_eq!(told.len(), 1);
     assert!(told[0].body.contains("tried again"), "{}", told[0].body);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    settle(Duration::from_millis(500)).await;
     assert!(dir.exists(), "still owed");
     assert!(h.bus.trees().contains_key("build-1.w1.demo-61"));
     // It can be written again: the next try removes the tree, salvages the work, says so.
     std::fs::remove_file(&salvage).unwrap();
-    eventually("removed on a later try", || !dir.exists()).await;
-    eventually("reported", || {
+    paused_until("removed on a later try", || !dir.exists()).await;
+    paused_until("reported", || {
         !h.bus.sent_containing("removed demo-61 at try").is_empty()
     })
     .await;
     assert!(!h.bus.trees().contains_key("build-1.w1.demo-61"));
     let patches: Vec<_> = std::fs::read_dir(&salvage).unwrap().flatten().collect();
     assert_eq!(patches.len(), 1);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
     let owed = h.root.join("data/bridge/cleanup/w1.json");
     assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
 }
