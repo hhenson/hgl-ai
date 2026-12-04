@@ -21,6 +21,7 @@ mod tests {
 
     use crate::timer::fire::*;
     use crate::timer::schedule::{Schedule, Secs};
+    use crate::timer::wire::{BODY_MAX, DATA_MAX};
 
     const OWNER: &str = "train";
     const NAME: &str = "train-hgl-ai";
@@ -696,6 +697,7 @@ mod tests {
             let key = self.key(CTRL);
             let r = Request {
                 key: key.clone(),
+                owner: OWNER.into(),
                 signer: CTRL.into(),
                 signed_at: self.now,
                 command,
@@ -737,6 +739,7 @@ mod tests {
             let key = self.key(OWNER);
             self.intake.push(Request {
                 key: key.clone(),
+                owner: OWNER.into(),
                 signer: OWNER.into(),
                 signed_at: self.now,
                 command: Command::Claim {
@@ -858,6 +861,7 @@ mod tests {
             let key = self.key(OWNER);
             self.intake.push(Request {
                 key: key.clone(),
+                owner: OWNER.into(),
                 signer: OWNER.into(),
                 signed_at: self.now,
                 command: Command::Done {
@@ -915,6 +919,7 @@ mod tests {
             };
             Some(Request {
                 key: key.clone(),
+                owner: OWNER.into(),
                 signer: OWNER.into(),
                 signed_at: self.now,
                 command,
@@ -2134,6 +2139,7 @@ mod tests {
         let k = w.key(OWNER);
         w.intake.push(Request {
             key: k.clone(),
+            owner: OWNER.into(),
             signer: OWNER.into(),
             signed_at: w.now,
             command: Command::Done {
@@ -2156,6 +2162,7 @@ mod tests {
         assert!(w.answer(&c).is_none(), "purged");
         w.client_last = Some(Request {
             key: c.clone(),
+            owner: OWNER.into(),
             signer: CTRL.into(),
             signed_at: T0,
             command: Command::Cancel { r#gen: g0 },
@@ -2372,6 +2379,7 @@ mod tests {
             let k = w.key(signer);
             w.intake.push(Request {
                 key: k.clone(),
+                owner: OWNER.into(),
                 signer: signer.into(),
                 signed_at: w.now,
                 command,
@@ -2680,6 +2688,40 @@ mod tests {
         );
     }
 
+    /// #784: a put whose `data` or body is over the wire bound is refused, and
+    /// registers nothing.
+    #[test]
+    fn a_put_with_over_long_data_or_body_is_refused() {
+        for (delivery, over) in [
+            (
+                Delivery::Call {
+                    data: "x".repeat(DATA_MAX + 1),
+                },
+                "data",
+            ),
+            (
+                Delivery::Note {
+                    to: NoteTarget::Seat("w27".into()),
+                    body: "y".repeat(BODY_MAX + 1),
+                },
+                "body",
+            ),
+        ] {
+            let mut w = World::bare(CREATED);
+            let spec = Spec {
+                delivery,
+                ..call_spec(180)
+            };
+            let k = w.client(Command::Put { r#gen: None, spec });
+            w.intake_all();
+            assert!(
+                matches!(w.answer(&k), Some(Answer::Refused(Refusal::Invalid(_)))),
+                "{over}"
+            );
+            assert!(w.store.def.is_none() && w.store.st.is_none(), "{over}");
+        }
+    }
+
     // ---- review r5 on #816: each finding's case, by name ------------------------------------
 
     /// A note to a role with no live seat is `no-target` in the write that allocates it.
@@ -2728,6 +2770,7 @@ mod tests {
                 let (g, lease) = (w.cur_gen(), w.holder());
                 w.intake.push(Request {
                     key: k.clone(),
+                    owner: OWNER.into(),
                     signer: OWNER.into(),
                     signed_at: w.now,
                     command: Command::Claim {
@@ -2765,6 +2808,7 @@ mod tests {
         let lease = b.holder();
         b.intake.push(Request {
             key: key.clone(),
+            owner: OWNER.into(),
             signer: OWNER.into(),
             signed_at: b.now,
             command: Command::Claim {
@@ -2779,6 +2823,7 @@ mod tests {
         };
         b.intake.push(Request {
             key: done.clone(),
+            owner: OWNER.into(),
             signer: OWNER.into(),
             signed_at: b.now,
             command: Command::Done {
