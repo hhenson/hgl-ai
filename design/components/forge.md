@@ -90,7 +90,7 @@ decision, with its reason    controller                  request it concerns
 
 ## Example
 
-The owner sets, in hgl-ai's configuration, that `hgl_spec` needs the owner's approval to
-land. hgl-ai turns that into the forge's branch protection for `hgl_spec`'s `main`:
+The owner sets, in hgl-ai's configuration, that `demo` needs the owner's approval to
+land. hgl-ai turns that into the forge's branch protection for `demo`'s `main`:
 required approval, required build status, merge only by the landing identity. Someone later
 loosens the protection by hand. The next `doctor` reports it and puts it back.
