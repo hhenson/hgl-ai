@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 import unittest
 
 SPEC = importlib.util.spec_from_file_location("check_structure", Path(__file__).with_name("check-structure.py"))
@@ -23,7 +24,7 @@ GROUPS = {
 PARSER = 'pub fn next_links(h: &str) -> Vec<&str> { h.split("rel=\\"next\\"").collect() }\n'
 CLIENT = "pub fn client() -> reqwest::Client { reqwest::Client::builder().build().unwrap() }\n"
 ENV = {
-    **os.environ,
+    **{key: value for key, value in os.environ.items() if key != "HGL_AI_STRUCTURE_BASE"},
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
@@ -222,6 +223,26 @@ class StructureTest(unittest.TestCase):
         self.write("crates/gh/src/coord.rs", CLIENT)
         self.assertFails("crates/gh/src/coord.rs:1: http-client counted 1 with no baseline entry")
 
+    def test_a_stale_branch_from_before_the_ratchet_is_not_judged_on_its_own_baseline(self):
+        self.git("checkout", "-q", "main")
+        self.git("rm", "-q", structure.BASELINE)
+        self.commit("before the check")
+        self.git("branch", "-f", "stale")
+        self.baseline({
+            ("link-header", "crates/gh/src/forge/a.rs"): (1, "parser a"),
+            ("link-header", "crates/gh/src/forge/b.rs"): (1, "parser b"),
+        })
+        self.commit("the check lands")
+        self.git("checkout", "-q", "stale")
+        self.write("crates/gh/src/coord.rs", CLIENT)
+        self.baseline({
+            ("link-header", "crates/gh/src/forge/a.rs"): (1, "parser a"),
+            ("link-header", "crates/gh/src/forge/b.rs"): (1, "parser b"),
+            ("http-client", "crates/gh/src/coord.rs"): (1, "a client, baselined on a stale branch"),
+        })
+        errors = self.assertFails("predates the ratchet but main has it; update the branch onto main")
+        self.assertEqual(len(errors), 1, errors)
+
     def test_edges_between_groups_are_counted_by_module_pair(self):
         self.write("crates/gh/src/gate.rs", """\
             use crate::{coord::coord, forge::{a::next_links, b}};
@@ -235,6 +256,25 @@ class StructureTest(unittest.TestCase):
             "gate>release: edge counted 1",
         )
         self.assertEqual(len([error for error in errors if "edge counted" in error]), 3)
+
+    def test_a_grouped_glob_counts_each_target_module(self):
+        self.write("crates/gh/src/bump.rs", "use crate::{gate::*, coord::Bar};\npub fn bump() {}\n")
+        errors = self.assertFails(
+            "release>gate: edge counted 1 with no baseline entry (crates/gh/src/bump->crates/gh/src/gate)",
+            "release>coord: edge counted 1 with no baseline entry (crates/gh/src/bump->crates/gh/src/coord)",
+        )
+        self.assertEqual(len([error for error in errors if "edge counted" in error]), 2)
+
+    def test_use_trees_always_move_the_cursor(self):
+        for text, paths in [
+            ("{gate::*, merge::Bar};", [["gate"], ["merge", "Bar"]]),
+            ("{self, gate as coord, x::{y::*, z}}", [["self"], ["gate"], ["x", "y"], ["x", "z"]]),
+            ("{::, ?, *}", [[], [], [], []]),
+            ("{gate", [["gate"]]),
+        ]:
+            found, end = structure.use_tree(text, 0)
+            self.assertEqual(found, paths, text)
+            self.assertGreater(end, 0, text)
 
     def test_a_module_without_a_group_fails(self):
         self.write("crates/gh/src/lib.rs", "pub mod forge;\npub mod gate;\npub mod coord;\npub mod bump;\npub mod new;\n")
@@ -287,6 +327,62 @@ class StructureTest(unittest.TestCase):
         self.move("crates/gh/src/gate.rs", "crates/forge/src/gate.rs")
         self.write("crates/gh/src/lib.rs", "pub mod forge;\npub mod coord;\npub mod bump;\n")
         self.assertFails("entry crates/gh/src/gate.rs is left for a path this change removed")
+
+
+
+RECIPE = Path(__file__).resolve().parent.parent / "recipes" / "hgl-ai.toml"
+
+
+class RecipeSkipTest(unittest.TestCase):
+    """The recipe's `structure` step skips only a checkout from before the check."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        steps = tomllib.loads(RECIPE.read_text())["step"]
+        self.run_script = next(step["run"] for step in steps if step["name"] == "structure")
+        self.git("init", "-q", "-b", "main")
+        self.write("recipes/hgl-ai.toml", "[[step]]\nname = 'fmt'\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, env=ENV, capture_output=True)
+
+    def write(self, path, text):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def step(self):
+        return subprocess.run(
+            ["sh", "-c", self.run_script], cwd=self.root, env=ENV, capture_output=True, text=True
+        )
+
+    def test_a_checkout_from_before_the_check_skips(self):
+        self.commit("before the check")
+        self.git("checkout", "-q", "-b", "old")
+        self.commit("an old change")
+        result = self.step()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipped: no structure check", result.stdout)
+
+    def test_deleting_the_checker_and_its_stanza_does_not_skip(self):
+        self.write("ci/check-structure.py", "")
+        self.write("recipes/hgl-ai.toml", "[[step]]\nname = 'structure'\n")
+        self.commit("the check lands")
+        self.git("checkout", "-q", "-b", "removes-it")
+        (self.root / "ci/check-structure.py").unlink()
+        self.write("recipes/hgl-ai.toml", "[[step]]\nname = 'fmt'\n")
+        self.commit("remove the check")
+        result = self.step()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("skipped", result.stdout)
 
 
 if __name__ == "__main__":

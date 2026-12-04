@@ -250,8 +250,15 @@ def module_of(path: str) -> list[str]:
     return parts
 
 
+SEPARATOR = re.compile(r"\s*::\s*")
+ALIAS = re.compile(r"\s+as\s+[A-Za-z_]\w*")
+
+
 def use_tree(code: str, start: int) -> tuple[list[list[str]], int]:
-    """The paths of a use-tree or path expression at `start`, one level of segments each."""
+    """The paths of a use-tree or path expression at `start`, and the offset after it.
+
+    A glob (`x::*`) ends its path at `x`, an alias (`x as y`) is skipped, and every
+    branch of a `{...}` group moves the cursor, so malformed text cannot stall it."""
     i = start
     while i < len(code) and code[i].isspace():
         i += 1
@@ -263,19 +270,25 @@ def use_tree(code: str, start: int) -> tuple[list[list[str]], int]:
                 i += 1
             if i >= len(code) or code[i] == "}":
                 return paths, i + 1
-            inner, i = use_tree(code, i)
+            inner, after = use_tree(code, i)
             paths.extend(inner)
+            i = max(after, i + 1)
         return paths, i
+    if i < len(code) and code[i] == "*":
+        return [[]], i + 1
     match = IDENT.match(code, i)
     if not match:
         return [[]], i
     head = match.group(0)
     i = match.end()
-    after = re.compile(r"\s*::\s*").match(code, i)
-    if after and after.end() < len(code) and (code[after.end()] == "{" or IDENT.match(code, after.end())):
+    after = SEPARATOR.match(code, i)
+    if after and after.end() < len(code) and (
+        code[after.end()] in "{*" or IDENT.match(code, after.end())
+    ):
         tails, i = use_tree(code, after.end())
         return [[head, *tail] for tail in tails], i
-    return [[head]], i
+    alias = ALIAS.match(code, i)
+    return [[head]], alias.end() if alias else i
 
 
 def resolve(groups: dict[str, str], crate: str, segments: list[str]) -> str | None:
@@ -331,12 +344,13 @@ def scan(root: Path, groups: dict[str, str]) -> Scan:
     return result
 
 
-def merge_base(root: Path, ref: str | None) -> str | None:
+def merge_base(root: Path, ref: str | None) -> tuple[str, str] | None:
+    """The merge base of HEAD with `ref` (default origin/main, then main), and that ref."""
     candidates = [ref] if ref else ["origin/main", "main"]
     for candidate in candidates:
         found = git(root, "merge-base", "HEAD", candidate, check=False)
         if found.returncode == 0 and found.stdout.strip():
-            return found.stdout.strip()
+            return found.stdout.strip(), candidate
     return None
 
 
@@ -474,15 +488,22 @@ def moved_entries(root: Path, base_commit: str, base: Baseline | None, current: 
 def check(root: Path, base_ref: str | None) -> tuple[list[str], list[str], Baseline, Scan]:
     path = root / BASELINE
     current = parse_baseline(path.read_text() if path.exists() else "")
-    commit = merge_base(root, base_ref)
-    if commit is None:
+    found_base = merge_base(root, base_ref)
+    if found_base is None:
         raise LookupError(
             f"no merge base with {base_ref or 'origin/main or main'}; the check needs one (CRATE-5)"
         )
+    commit, ref = found_base
     base_text = at(root, commit, BASELINE)
     base = parse_baseline(base_text, f"{commit[:12]}:{BASELINE}") if base_text is not None else None
     found = scan(root, current.groups)
     errors = compare(current, found)
+    if base is None and at(root, ref, BASELINE) is not None:
+        # Only the change that adds the ratchet is judged on the baseline it carries.
+        errors.append(
+            f"{BASELINE}: the merge base {commit[:12]} predates the ratchet but {ref} has it; "
+            f"update the branch onto {ref}"
+        )
     rise, changes = judge(current, base, found)
     errors.extend(rise)
     changes.extend(moved_entries(root, commit, base, current))
