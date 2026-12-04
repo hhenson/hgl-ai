@@ -6,7 +6,8 @@ use std::sync::LazyLock;
 static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-        r"|(?i:\b(?:github_pat_|gh[pousr]_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
+        r"|(?i:\b(?:github_pat_|sk-(?:proj-|ant-)?|AIza)[A-Za-z0-9_-]{12,})",
+        r"|(?i:\bgh[pousr]_[A-Za-z0-9_-](?:[A-Za-z0-9_-]|\.[A-Za-z0-9_-]){11,})",
         r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bS[UAON][A-Z2-7]{54,56}\b",
         r#"|(?i:\b(?:password|passwd|api[_-]?key|(?:access[_-]?)?token|secret|seed)["']?[ \t]*[:=][ \t]*)"#,
         r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,'";]+)"#,
@@ -93,6 +94,69 @@ pub fn single_line(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_stateless_token(prefix: &str) -> String {
+        let header = format!("eyJ{}", "aB0_-".repeat(16));
+        let payload = format!("eyJ{}", "cD1_-".repeat(66));
+        let signature = format!("sig{}", "eF2_-".repeat(17));
+        format!("{prefix}123456_{header}.{payload}.{signature}")
+    }
+
+    #[test]
+    fn dotted_stateless_tokens_are_redacted_inline_and_in_patches() {
+        for prefix in ["ghs_", "ghp_", "gho_", "ghu_", "ghr_"] {
+            let tok = synthetic_stateless_token(prefix);
+            assert!(tok.len() > 500, "len={}", tok.len());
+            assert_eq!(redact(&tok), "[redacted]");
+
+            let inline = format!("request rejected with {tok}.");
+            let masked = redact(&inline);
+            assert_eq!(masked, "request rejected with [redacted].");
+            for segment in tok.split('.') {
+                assert!(!masked.contains(segment), "{prefix}: {masked}");
+            }
+        }
+
+        let ghs = synthetic_stateless_token("ghs_");
+        let patch = format!(
+            "@@ -1,3 +1,3 @@\n context\n-let old = \"ghs_foo.\";\n+let auth = \"{ghs}\";\n"
+        );
+        let redacted_patch = redact_patch(&patch);
+        assert_eq!(
+            redacted_patch,
+            "@@ -1,3 +1,3 @@\n context\n-let old = \"ghs_foo.\";\n+let auth = \"[redacted]\";\n"
+        );
+        for segment in ghs.split('.') {
+            assert!(!redacted_patch.contains(segment), "{redacted_patch}");
+        }
+
+        // Preserve existing short-token coverage (>= 12 chars after prefix).
+        assert_eq!(redact("ghp_abcdefghijklmnop"), "[redacted]");
+        assert_eq!(redact("ghs_123456789012"), "[redacted]");
+    }
+
+    #[test]
+    fn ordinary_prose_is_not_over_matched() {
+        for prose in [
+            "ghs_foo.",
+            "See ghs_foo. Next sentence.",
+            "ghs_foo.bar",
+            "ghs_foo.bar.",
+            "my_ghs_123456789012_identifier",
+            "ghs_.123456789012",
+        ] {
+            assert_eq!(redact(prose), prose, "{prose}");
+        }
+
+        assert_eq!(
+            redact("token ghs_123456789012. Next"),
+            "token [redacted]. Next"
+        );
+        assert_eq!(
+            redact("token ghs_123456789012..tail"),
+            "token [redacted]..tail"
+        );
+    }
 
     #[test]
     fn single_line_bounds_and_redacts_git_errors() {
