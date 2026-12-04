@@ -1040,6 +1040,18 @@ async fn pr_diff_stats_apply_the_diff_attribute() {
     )
     .await;
     assert_eq!(counts(&got.unwrap()), [("src/lib.rs", 41, 0)]);
+    // r6 6214: Git reads a line only up to a NUL, so `-diff` after one does not apply. A
+    // NUL-holding `.gitattributes` cannot be reproduced: refused, never 0/0.
+    let (got, _) = pr_stats_with(
+        &[("src/lib.rs", None, Some(&src), (41, 0))],
+        (41, 0),
+        Some("*.rs a=x\0 -diff\n"),
+    )
+    .await;
+    assert!(
+        matches!(got, Err(Error::IncompleteComparison(_))),
+        "{got:?}"
+    );
     // A diff driver cannot be reproduced.
     let (got, _) = pr_stats_with(
         &[("a.rs", Some("a\n"), Some("b\n"), (1, 1))],
