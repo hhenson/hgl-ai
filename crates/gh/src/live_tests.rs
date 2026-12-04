@@ -1,12 +1,13 @@
-//! Live tests against a real `nats-server -js` on a free loopback port with a temporary
-//! store; GitHub is scripted. Skipped, with the reason printed, when `nats-server` is not on
-//! `PATH`.
+//! Live tests against a real `nats-server -js` on an ephemeral loopback port with a
+//! temporary store; GitHub is scripted. Skipped in the unit tier (fails in the integration
+//! tier) when `nats-server` is not on `PATH`.
 
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, ProvisionOptions};
 use hgl_ai_proto::{Kind, Note, Seat};
+use hgl_ai_test_hub::{HubOptions, TestHub};
 
 use crate::backlog::Backlog;
 use crate::coord::{self, CoordOpts};
@@ -17,8 +18,8 @@ use crate::testutil::{empty_intake, fixture, intake_node, settings, without_rece
 use crate::{Error, land, state, store};
 
 pub(crate) struct Hub {
-    child: Child,
-    _dir: tempfile::TempDir,
+    inner: TestHub,
+    _dir: Option<tempfile::TempDir>,
     url: String,
 }
 
@@ -26,111 +27,50 @@ impl Hub {
     pub(crate) fn url_for_test(&self) -> &str {
         &self.url
     }
-}
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn kill(&mut self) {
+        self.inner.stop();
     }
 }
 
-fn on_path(name: &str) -> Option<std::path::PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
 pub(crate) fn hub() -> Option<Hub> {
-    let Some(bin) = on_path("nats-server") else {
-        eprintln!("skipped: nats-server is not on PATH");
-        return None;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let child = spawn_hub(&bin, dir.path(), "-1");
-    let mut h = Hub {
-        child,
-        _dir: dir,
-        url: String::new(),
-    };
-    h.url = hub_url(&h);
-    Some(h)
+    let inner = HubOptions::flags()
+        .require(cfg!(feature = "integration-tests"))
+        .try_start()?;
+    let url = inner.url().to_string();
+    Some(Hub {
+        inner,
+        _dir: None,
+        url,
+    })
 }
 
 fn hub_with_auth(auth: &hgl_ai_install::nats::Auth<'_>) -> Option<Hub> {
     use hgl_ai_install::nats::render_conf;
-    let bin = on_path("nats-server")?;
+    hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("store")).unwrap();
-    let conf = dir.path().join("nats.conf");
-    let rendered = render_conf("127.0.0.1", 0, &dir.path().join("store"), auth);
-    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
-    let child = Command::new(bin)
-        .arg("-c")
-        .arg(conf)
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut h = Hub {
-        child,
-        _dir: dir,
-        url: String::new(),
-    };
-    h.url = hub_url(&h);
-    Some(h)
-}
-
-fn spawn_hub(bin: &std::path::Path, dir: &std::path::Path, port: &str) -> Child {
-    Command::new(bin)
-        .args(["-js", "-a", "127.0.0.1", "-p", port])
-        .arg("-sd")
-        .arg(dir.join("store"))
-        .arg("--ports_file_dir")
-        .arg(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
-}
-
-/// The URL the hub's server reports in its ports file.
-fn hub_url(h: &Hub) -> String {
-    let ports = h
-        ._dir
-        .path()
-        .join(format!("nats-server_{}.ports", h.child.id()));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let found = std::fs::read_to_string(&ports)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v["nats"][0].as_str().map(String::from));
-        if let Some(u) = found {
-            return u;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "nats-server did not report its port"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let conf = render_conf("127.0.0.1", 0, &dir.path().join("store"), auth);
+    let inner = HubOptions::conf(conf)
+        .dir(dir.path())
+        .require(cfg!(feature = "integration-tests"))
+        .try_start()?;
+    let url = inner.url().to_string();
+    Some(Hub {
+        inner,
+        _dir: Some(dir),
+        url,
+    })
 }
 
 impl Hub {
     /// Stop the server, remove its store, and start another on the same port: a fresh store
     /// at the same endpoint, which a connected client reconnects to.
     fn restart_fresh(&mut self) {
-        let port = self.url.rsplit(':').next().unwrap().to_string();
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        std::fs::remove_dir_all(self._dir.path().join("store")).unwrap();
-        let bin = on_path("nats-server").unwrap();
-        self.child = spawn_hub(&bin, self._dir.path(), &port);
-        assert_eq!(hub_url(self), self.url);
+        self.inner.stop();
+        std::fs::remove_dir_all(self.inner.dir().join("store")).unwrap();
+        self.inner.start_same_port();
+        assert_eq!(self.inner.url(), self.url);
     }
 }
 

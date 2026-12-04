@@ -52,7 +52,7 @@ impl Drop for Proc {
 }
 
 struct Hub {
-    _nats: Proc,
+    _nats: hgl_ai_test_hub::TestHub,
     dir: Scratch,
     config: PathBuf,
 }
@@ -83,48 +83,19 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let dir = Scratch::new(tag);
         let token = format!("build{}", std::process::id());
-        let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-            .arg("-sd")
-            .arg(dir.0.join("store"))
-            .arg("--ports_file_dir")
-            .arg(&dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.0.join(format!("nats-server_{}.ports", child.id()));
-        let nats = Proc(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "nats-server did not report its port"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let nats = hgl_ai_test_hub::HubOptions::flags()
+            .dir(&dir.0)
+            .auth_token(&token)
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
         let token_file = dir.0.join("hub.token");
         std::fs::write(&token_file, format!("{token}\n")).unwrap();
         let config = dir.0.join("config.toml");
         let mut cfg = hgl_ai_config::Config::new("lab1");
-        cfg.hub.url = url;
+        cfg.hub.url = nats.url().to_string();
         cfg.hub.token_file = token_file.display().to_string();
         cfg.paths.work_root = dir.0.join("work").display().to_string();
         cfg.paths.data_dir = dir.0.join("data").display().to_string();

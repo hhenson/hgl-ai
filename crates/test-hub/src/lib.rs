@@ -1,0 +1,578 @@
+//! Shared live `nats-server` test fixture for workspace tests.
+//!
+//! Binds ephemeral ports (`-p -1` / `port: -1`) via `--ports_file_dir` instead of
+//! probing `127.0.0.1:0` and releasing the socket before spawning, preventing the
+//! port-steal race tracked in `hgl-ai#196`.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Locate `name` on `PATH` as a regular file.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    on_path_in(std::env::var_os("PATH").as_deref(), name)
+}
+
+fn on_path_in(path: Option<&OsStr>, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path?)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Resolve `nats-server` on `PATH`.
+///
+/// In the integration tier (`require == true`), a missing `nats-server` panics.
+/// In the unit tier (`require == false`), it prints a skip notice and returns `None`.
+pub fn nats_server(require: bool) -> Option<PathBuf> {
+    nats_server_in(std::env::var_os("PATH").as_deref(), require)
+}
+
+fn nats_server_in(path: Option<&OsStr>, require: bool) -> Option<PathBuf> {
+    if let Some(bin) = on_path_in(path, "nats-server") {
+        return Some(bin);
+    }
+    if require {
+        panic!("nats-server is required on PATH in the integration tier");
+    }
+    eprintln!("skipped: nats-server is not on PATH");
+    None
+}
+
+#[derive(Debug, Clone)]
+enum LaunchMode {
+    Flags {
+        auth_token: Option<String>,
+        store_dir: Option<PathBuf>,
+        conf_snippet: Option<String>,
+    },
+    Conf {
+        template: String,
+    },
+}
+
+/// Configuration for launching a [`TestHub`].
+#[derive(Debug, Clone)]
+pub struct HubOptions {
+    mode: LaunchMode,
+    dir: Option<PathBuf>,
+    ports_dir: Option<PathBuf>,
+    conf_path: Option<PathBuf>,
+    log_file: Option<PathBuf>,
+    require: bool,
+}
+
+impl Default for HubOptions {
+    fn default() -> Self {
+        Self::flags()
+    }
+}
+
+impl HubOptions {
+    /// Launch `nats-server -js -a 127.0.0.1 -p -1` with JetStream enabled.
+    pub fn flags() -> Self {
+        Self {
+            mode: LaunchMode::Flags {
+                auth_token: None,
+                store_dir: None,
+                conf_snippet: None,
+            },
+            dir: None,
+            ports_dir: None,
+            conf_path: None,
+            log_file: None,
+            require: false,
+        }
+    }
+
+    /// Launch `nats-server -c <conf>` with the given configuration template.
+    ///
+    /// Lines equal to `port: 0` or `port: -1` are rewritten to `-1` on initial start
+    /// (and to the bound port on [`TestHub::start_same_port`]). `ports_file_dir` is
+    /// appended if not already present so `nats-server`'s argv stays strictly `-c <conf>`.
+    pub fn conf(template: impl Into<String>) -> Self {
+        Self {
+            mode: LaunchMode::Conf {
+                template: template.into(),
+            },
+            dir: None,
+            ports_dir: None,
+            conf_path: None,
+            log_file: None,
+            require: false,
+        }
+    }
+
+    /// Require `--auth <token>` in flag mode.
+    pub fn auth_token(mut self, token: impl Into<String>) -> Self {
+        if let LaunchMode::Flags { auth_token, .. } = &mut self.mode {
+            *auth_token = Some(token.into());
+        }
+        self
+    }
+
+    /// Override the JetStream `-sd` store directory in flag mode (defaults to `<dir>/store`).
+    pub fn store_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        if let LaunchMode::Flags { store_dir, .. } = &mut self.mode {
+            *store_dir = Some(path.into());
+        }
+        self
+    }
+
+    /// Supply an additional configuration snippet (`-c`) in flag mode.
+    pub fn conf_snippet(mut self, snippet: impl Into<String>) -> Self {
+        if let LaunchMode::Flags { conf_snippet, .. } = &mut self.mode {
+            *conf_snippet = Some(snippet.into());
+        }
+        self
+    }
+
+    /// Use an existing scratch directory instead of creating a new [`TempDir`].
+    pub fn dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.dir = Some(path.into());
+        self
+    }
+
+    /// Override where `nats-server` writes its `.ports` and `.stderr` files (defaults to `dir`).
+    pub fn ports_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ports_dir = Some(path.into());
+        self
+    }
+
+    /// Override the configuration file path (defaults to `<dir>/nats.conf`).
+    pub fn conf_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.conf_path = Some(path.into());
+        self
+    }
+
+    /// Redirect `nats-server` log output to `path`.
+    pub fn log_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.log_file = Some(path.into());
+        self
+    }
+
+    /// Fail instead of skipping when `nats-server` is missing from `PATH`.
+    ///
+    /// Pass `cfg!(feature = "integration-tests")` in tests that still compile without
+    /// the `integration-tests` feature, or `true` in integration-tier tests.
+    pub fn require(mut self, require: bool) -> Self {
+        self.require = require;
+        self
+    }
+
+    /// Start the hub, panicking if `nats-server` is missing or fails to start.
+    pub fn start(mut self) -> TestHub {
+        self.require = true;
+        self.try_start()
+            .expect("nats-server is required on PATH in the integration tier")
+    }
+
+    /// Start the hub, returning `None` (with a skip notice) when `require` is `false`
+    /// and `nats-server` is absent from `PATH`.
+    pub fn try_start(self) -> Option<TestHub> {
+        let bin = nats_server(self.require)?;
+        let (owned_dir, root) = match self.dir {
+            Some(path) => {
+                fs::create_dir_all(&path).expect("create hub dir");
+                (None, path)
+            }
+            None => {
+                let tmp = tempfile::tempdir().expect("create hub tempdir");
+                let path = tmp.path().to_path_buf();
+                (Some(tmp), path)
+            }
+        };
+        let ports_dir = self.ports_dir.unwrap_or_else(|| root.clone());
+        fs::create_dir_all(&ports_dir).expect("create ports dir");
+        let conf_path = self.conf_path.unwrap_or_else(|| root.join("nats.conf"));
+
+        let mut hub = TestHub {
+            bin,
+            mode: self.mode,
+            _owned_dir: owned_dir,
+            dir: root,
+            ports_dir,
+            conf_path,
+            log_file: self.log_file,
+            child: None,
+            url: String::new(),
+            port: 0,
+            ws_port: None,
+        };
+        hub.launch(None, None);
+        Some(hub)
+    }
+}
+
+/// A running `nats-server` instance for tests, killed and reaped on [`Drop`].
+#[derive(Debug)]
+pub struct TestHub {
+    bin: PathBuf,
+    mode: LaunchMode,
+    _owned_dir: Option<TempDir>,
+    dir: PathBuf,
+    ports_dir: PathBuf,
+    conf_path: PathBuf,
+    log_file: Option<PathBuf>,
+    child: Option<Child>,
+    url: String,
+    port: u16,
+    ws_port: Option<u16>,
+}
+
+impl TestHub {
+    /// Start an ephemeral JetStream hub with no authentication, failing if `nats-server` is missing.
+    pub fn start() -> Self {
+        HubOptions::flags().start()
+    }
+
+    /// Start an ephemeral JetStream hub, skipping only when `require` is `false` and `nats-server` is absent.
+    pub fn try_start(require: bool) -> Option<Self> {
+        HubOptions::flags().require(require).try_start()
+    }
+
+    /// Create a [`HubOptions`] builder.
+    pub fn builder() -> HubOptions {
+        HubOptions::flags()
+    }
+
+    /// The `nats://127.0.0.1:<port>` URL the server reported in its `.ports` file.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The bound TCP port for client connections.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The bound WebSocket port, if a WebSocket listener was configured.
+    pub fn ws_port(&self) -> Option<u16> {
+        self.ws_port
+    }
+
+    /// The hub's scratch directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The directory where `.ports` and `.stderr` files are written.
+    pub fn ports_dir(&self) -> &Path {
+        &self.ports_dir
+    }
+
+    /// The configuration file path (when launched in conf mode or with a snippet).
+    pub fn conf_path(&self) -> &Path {
+        &self.conf_path
+    }
+
+    /// The log file path if [`HubOptions::log_file`] was configured.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_file.as_deref()
+    }
+
+    /// The OS process ID of the running `nats-server`.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().expect("nats-server is stopped").id()
+    }
+
+    /// Kill and reap the running `nats-server` process (no-op if already stopped).
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Gracefully stop the running `nats-server` (`SIGTERM` on Unix) so it flushes
+    /// JetStream state before exiting, falling back to `SIGKILL` after 5 seconds.
+    pub fn stop_graceful(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            // SAFETY: `child.id()` is the live PID of the process spawned by this fixture.
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Restart `nats-server` on a new ephemeral port, keeping the same directory and store.
+    pub fn restart(&mut self) {
+        self.stop();
+        self.launch(None, None);
+    }
+
+    /// Start (or restart) `nats-server` bound to the previously assigned port(s) and store.
+    pub fn start_same_port(&mut self) {
+        assert_ne!(self.port, 0, "cannot bind same port before initial start");
+        self.stop();
+        self.launch(Some(self.port), self.ws_port);
+    }
+
+    /// Alias for [`TestHub::start_same_port`].
+    pub fn restart_same_port(&mut self) {
+        self.start_same_port();
+    }
+
+    /// Gracefully stop `nats-server` (flushing JetStream) and restart it on the same port.
+    pub fn restart_graceful_same_port(&mut self) {
+        assert_ne!(self.port, 0, "cannot bind same port before initial start");
+        self.stop_graceful();
+        self.launch(Some(self.port), self.ws_port);
+    }
+
+    fn launch(&mut self, pinned_port: Option<u16>, pinned_ws_port: Option<u16>) {
+        let stderr_path = self.ports_dir.join("nats-server.stderr");
+        let stderr_file = fs::File::create(&stderr_path).expect("create nats-server stderr log");
+
+        let mut cmd = Command::new(&self.bin);
+        match &self.mode {
+            LaunchMode::Flags {
+                auth_token,
+                store_dir,
+                conf_snippet,
+            } => {
+                if let Some(snippet) = conf_snippet {
+                    if let Some(parent) = self.conf_path.parent() {
+                        fs::create_dir_all(parent).expect("create conf parent dir");
+                    }
+                    fs::write(&self.conf_path, snippet).expect("write nats.conf snippet");
+                    cmd.arg("-c").arg(&self.conf_path);
+                }
+                let port_arg = pinned_port.map_or_else(|| "-1".to_string(), |p| p.to_string());
+                let store = store_dir.clone().unwrap_or_else(|| self.dir.join("store"));
+                cmd.args(["-js", "-a", "127.0.0.1", "-p", &port_arg])
+                    .arg("-sd")
+                    .arg(store);
+                if let Some(token) = auth_token {
+                    cmd.args(["--auth", token]);
+                }
+                if let Some(log) = &self.log_file {
+                    cmd.arg("-l").arg(log);
+                }
+                cmd.arg("--ports_file_dir").arg(&self.ports_dir);
+            }
+            LaunchMode::Conf { template } => {
+                let text = render_conf_for_launch(
+                    template,
+                    &self.ports_dir,
+                    self.log_file.as_deref(),
+                    pinned_port,
+                    pinned_ws_port,
+                );
+                if let Some(parent) = self.conf_path.parent() {
+                    fs::create_dir_all(parent).expect("create conf parent dir");
+                }
+                fs::write(&self.conf_path, text).expect("write nats.conf");
+                // Keep argv strictly `-c <conf>` so `reload_hub` recognizes the process.
+                cmd.arg("-c").arg(&self.conf_path);
+            }
+        }
+
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("spawn nats-server");
+
+        let ports_path = self
+            .ports_dir
+            .join(format!("nats-server_{}.ports", child.id()));
+        let (url, port, ws_port) = wait_for_ports(
+            &mut child,
+            &ports_path,
+            &stderr_path,
+            self.log_file.as_deref(),
+        );
+        self.child = Some(child);
+        self.url = url;
+        self.port = port;
+        self.ws_port = ws_port;
+    }
+}
+
+impl Drop for TestHub {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn quote_conf_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
+}
+
+fn ensure_conf_path(text: &mut String, key: &str, path: &Path) {
+    let prefix = format!("{key}:");
+    if !text.contains(&prefix) {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&format!(
+            "{key}: {}\n",
+            quote_conf_str(&path.display().to_string())
+        ));
+    }
+}
+
+fn render_conf_for_launch(
+    template: &str,
+    ports_dir: &Path,
+    log_file: Option<&Path>,
+    port: Option<u16>,
+    ws_port: Option<u16>,
+) -> String {
+    let mut text = rewrite_ports(template, port, ws_port);
+    ensure_conf_path(&mut text, "ports_file_dir", ports_dir);
+    if let Some(log) = log_file {
+        ensure_conf_path(&mut text, "logfile", log);
+    }
+    text
+}
+
+fn rewrite_ports(template: &str, port: Option<u16>, ws_port: Option<u16>) -> String {
+    let mut out = String::with_capacity(template.len() + 64);
+    let mut idx = 0usize;
+    for line in template.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == "port: 0" || trimmed == "port: -1" {
+            let indent = &line[..line.len() - line.trim_start().len()];
+            let ending = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let target = match (idx, port, ws_port) {
+                (0, Some(p), _) => p.to_string(),
+                (1, _, Some(ws)) => ws.to_string(),
+                (_, Some(p), None) => p.to_string(),
+                _ => "-1".to_string(),
+            };
+            idx += 1;
+            out.push_str(indent);
+            out.push_str("port: ");
+            out.push_str(&target);
+            out.push_str(ending);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn parse_ports_file(bytes: &[u8]) -> Option<(String, u16, Option<u16>)> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let url = v["nats"][0].as_str()?.to_string();
+    let port = url.rsplit_once(':')?.1.parse::<u16>().ok()?;
+    let ws_port = v
+        .get("websocket")
+        .and_then(|arr| arr.get(0))
+        .and_then(|s| s.as_str())
+        .and_then(|u| u.rsplit_once(':'))
+        .and_then(|(_, p)| p.parse::<u16>().ok());
+    Some((url, port, ws_port))
+}
+
+fn wait_for_ports(
+    child: &mut Child,
+    ports_path: &Path,
+    stderr_path: &Path,
+    log_path: Option<&Path>,
+) -> (String, u16, Option<u16>) {
+    let deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        if let Ok(bytes) = fs::read(ports_path)
+            && let Some(parsed) = parse_ports_file(&bytes)
+        {
+            return parsed;
+        }
+        let status = child.try_wait().expect("check nats-server status");
+        let timed_out = Instant::now() >= deadline;
+        if status.is_some() || timed_out {
+            if status.is_none() {
+                let _ = child.kill();
+            }
+            let status = status.unwrap_or_else(|| child.wait().expect("reap nats-server"));
+            let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
+            let log = log_path
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            panic!(
+                "nats-server startup failed (status: {status}; timeout: {timed_out}):\n{stderr}{log}"
+            );
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_nats_server_skips_in_unit_tier() {
+        let empty = OsStr::new("");
+        assert!(nats_server_in(Some(empty), false).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "nats-server is required on PATH in the integration tier")]
+    fn missing_nats_server_fails_in_integration_tier() {
+        let empty = OsStr::new("");
+        let _ = nats_server_in(Some(empty), true);
+    }
+
+    #[test]
+    fn parse_ports_extracts_nats_and_websocket_ports() {
+        let json = br#"{"nats":["nats://127.0.0.1:41234"],"websocket":["ws://127.0.0.1:41235"]}"#;
+        assert_eq!(
+            parse_ports_file(json),
+            Some(("nats://127.0.0.1:41234".into(), 41234, Some(41235)))
+        );
+    }
+
+    #[test]
+    fn rewrite_ports_handles_ephemeral_and_pinned_with_websocket() {
+        let tmpl = "host: \"127.0.0.1\"\nport: 0\nwebsocket {\n  port: 0\n}\n";
+        assert_eq!(
+            rewrite_ports(tmpl, None, None),
+            "host: \"127.0.0.1\"\nport: -1\nwebsocket {\n  port: -1\n}\n"
+        );
+        assert_eq!(
+            rewrite_ports(tmpl, Some(4222), Some(8443)),
+            "host: \"127.0.0.1\"\nport: 4222\nwebsocket {\n  port: 8443\n}\n"
+        );
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn invalid_conf_reports_status_and_stderr() {
+        let res =
+            std::panic::catch_unwind(|| HubOptions::conf("not_a_valid_directive: true\n").start());
+        let err = res.expect_err("invalid nats.conf must fail");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(msg.contains("nats-server startup failed"), "{msg}");
+    }
+}

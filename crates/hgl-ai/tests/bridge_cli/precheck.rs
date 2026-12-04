@@ -17,13 +17,9 @@ async fn precheck_worker_reuses_a_durable_result_after_restart() {
     let host_credential = issue(&mut users, "host", HubRole::Seat);
     let worker_credential = issue(&mut users, "precheck", HubRole::Precheck);
     let coord_credential = issue(&mut users, "coord", HubRole::Coord);
-    let nats_conf = root.join("nats.conf");
     std::fs::create_dir_all(root.join("store")).unwrap();
-    let conf = render_conf("127.0.0.1", 0, &root.join("store"), &Auth::Accounts(&users))
-        .replace("port: 0\n", "port: -1\n");
-    std::fs::write(&nats_conf, conf).unwrap();
-    let Some(hub) = Hub::start_with(root, &["-c".as_ref(), nats_conf.as_os_str()], String::new())
-    else {
+    let conf = render_conf("127.0.0.1", 0, &root.join("store"), &Auth::Accounts(&users));
+    let Some(hub) = Hub::start_conf(root, conf, String::new()) else {
         return;
     };
     let admin = Bus::connect_with(&hub.url, parse_credential(&admin_credential).unwrap())

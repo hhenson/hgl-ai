@@ -75,7 +75,7 @@ fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::T
 }
 
 struct Hub {
-    child: Child,
+    inner: hgl_ai_test_hub::TestHub,
     url: String,
     dir: Scratch,
     config: PathBuf,
@@ -83,62 +83,33 @@ struct Hub {
 
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
+        let dir = Scratch::new(tag);
         let token = format!("cli{}", std::process::id());
-        Self::launch(tag, &token, |cmd, dir| {
-            cmd.args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-                .arg("-sd")
-                .arg(dir.join("store"));
-        })
+        let opts = hgl_ai_test_hub::HubOptions::flags()
+            .dir(&dir.0)
+            .auth_token(&token)
+            .log_file(dir.0.join("nats.log"));
+        Some(Self::finish(dir, &token, opts))
     }
 
-    fn launch(
+    fn start_conf(
         tag: &str,
         credential: &str,
-        configure: impl FnOnce(&mut Command, &Path),
+        build_conf: impl FnOnce(&Path) -> String,
     ) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let dir = Scratch::new(tag);
-        let mut cmd = Command::new(bin);
-        configure(&mut cmd, &dir.0);
-        let log = dir.0.join("nats.log");
-        let stderr = dir.0.join("nats.stderr");
-        let mut child = cmd
-            .arg("-l")
-            .arg(&log)
-            .arg("--ports_file_dir")
-            .arg(&dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.0.join(format!("nats-server_{}.ports", child.id()));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "nats-server did not report its port\n{}\n{}",
-                    std::fs::read_to_string(&stderr).unwrap_or_default(),
-                    std::fs::read_to_string(&log).unwrap_or_default(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let conf = build_conf(&dir.0);
+        let opts = hgl_ai_test_hub::HubOptions::conf(conf)
+            .dir(&dir.0)
+            .log_file(dir.0.join("nats.log"));
+        Some(Self::finish(dir, credential, opts))
+    }
+
+    fn finish(dir: Scratch, credential: &str, opts: hgl_ai_test_hub::HubOptions) -> Hub {
+        let inner = opts.start();
+        let url = inner.url().to_string();
         let token_file = dir.0.join("hub.token");
         std::fs::write(&token_file, credential).unwrap();
         let config = dir.0.join("config.toml");
@@ -150,12 +121,20 @@ impl Hub {
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
         cfg.paths.work_root = dir.0.join("work").display().to_string();
         cfg.save(&config).unwrap();
-        Some(Hub {
-            child,
+        Hub {
+            inner,
             url,
             dir,
             config,
-        })
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.inner.port()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop();
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -231,13 +210,6 @@ impl Hub {
     }
 }
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 struct ProcessGroup(Child);
 
 impl Drop for ProcessGroup {
@@ -248,7 +220,6 @@ impl Drop for ProcessGroup {
         let _ = self.0.wait();
     }
 }
-
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -457,27 +428,14 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
         } else {
             Auth::Users(&registry)
         };
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let nats_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file());
-        let Some(nats_bin) = nats_bin else {
-            eprintln!("skipped: nats-server is not on PATH");
+        let Some(nats_bin) = hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))
+        else {
             return;
         };
-        let Some(mut hub) = Hub::launch("startup-provisioning", &admin, |cmd, dir| {
+        let Some(mut hub) = Hub::start_conf("startup-provisioning", &admin, |dir| {
             let store = dir.join("store");
             std::fs::create_dir_all(&store).unwrap();
-            std::fs::write(
-                dir.join("nats.conf"),
-                render_conf("127.0.0.1", port, &store, &auth),
-            )
-            .unwrap();
-            cmd.arg("-c").arg(dir.join("nats.conf"));
+            render_conf("127.0.0.1", 0, &store, &auth)
         }) else {
             return;
         };
@@ -528,8 +486,12 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
         bridge.host_put(&host).await.unwrap();
         builder_bus.builder_put(&builder_record).await.unwrap();
 
-        hub.child.kill().unwrap();
-        hub.child.wait().unwrap();
+        hub.stop();
+        std::fs::write(
+            hub.dir.0.join("nats.conf"),
+            render_conf("127.0.0.1", hub.port(), &hub.dir.0.join("store"), &auth),
+        )
+        .unwrap();
         let supervisor_log = hub.dir.0.join(format!("supervisor-{accounts}.log"));
         let log = std::fs::File::create(&supervisor_log).unwrap();
         let mut command = hub.cmd(&[
@@ -1430,13 +1392,10 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
         } else {
             Auth::Users(&registry)
         };
-        let Some(hub) = Hub::launch("screen", &rules, |cmd, dir| {
-            let conf = dir.join("nats.conf");
+        let Some(hub) = Hub::start_conf("screen", &rules, |dir| {
             let store = dir.join("store");
             std::fs::create_dir_all(&store).unwrap();
-            let text = render_conf("127.0.0.1", 0, &store, &auth);
-            std::fs::write(&conf, text.replace("port: 0\n", "port: -1\n")).unwrap();
-            cmd.arg("-c").arg(conf);
+            render_conf("127.0.0.1", 0, &store, &auth)
         }) else {
             return;
         };

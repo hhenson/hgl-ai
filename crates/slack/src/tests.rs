@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
@@ -15,6 +14,7 @@ use hgl_ai_install::nats::{Auth, render_conf};
 use hgl_ai_install::users::{Registry, Role};
 use hgl_ai_owner::{Ask, Choice, Priority, QOption, ThreadState};
 use hgl_ai_proto::{Kind, Note, STREAM_OWNER, parse_stamp};
+use hgl_ai_test_hub::{HubOptions, TestHub};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -186,30 +186,16 @@ fn token_file_must_be_private_regular_and_owned_by_the_reader() {
     assert!(secret(dir.path(), APP_TOKEN_FILE, "xoxb-").is_err());
 }
 
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        // SAFETY: this signals the child this fixture started.
-        unsafe { libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM) };
-        let _ = self.0.wait();
-    }
-}
-
 struct Hub {
-    dir: tempfile::TempDir,
-    port: u16,
+    inner: TestHub,
+    _dir: tempfile::TempDir,
     creds: BTreeMap<&'static str, Credential>,
 }
 
 impl Hub {
-    fn new() -> Self {
+    fn start() -> Option<Self> {
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let dir = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let mut registry = Registry::default();
         let creds = [
             ("seat", Role::Seat),
@@ -225,44 +211,26 @@ impl Hub {
         .collect();
         let store = dir.path().join("store");
         std::fs::create_dir(&store).unwrap();
-        std::fs::write(
-            dir.path().join("nats.conf"),
-            render_conf("127.0.0.1", port, &store, &Auth::Users(&registry)),
-        )
-        .unwrap();
-        Self { dir, port, creds }
+        let conf = render_conf("127.0.0.1", 0, &store, &Auth::Users(&registry));
+        let inner = HubOptions::conf(conf)
+            .dir(dir.path())
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        Some(Self {
+            inner,
+            _dir: dir,
+            creds,
+        })
     }
 
-    async fn start(&self) -> Server {
-        let server = Server(
-            Command::new("nats-server")
-                .arg("-c")
-                .arg(self.dir.path().join("nats.conf"))
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        timeout(Duration::from_secs(5), async {
-            while tokio::net::TcpStream::connect(("127.0.0.1", self.port))
-                .await
-                .is_err()
-            {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("nats-server did not start");
-        server
+    fn restart_same_port(&mut self) {
+        self.inner.restart_graceful_same_port();
     }
 
     async fn bus(&self, id: &str) -> Bus {
-        Bus::connect_with(
-            &format!("nats://127.0.0.1:{}", self.port),
-            Some(self.creds[id].clone()),
-        )
-        .await
-        .unwrap()
+        Bus::connect_with(self.inner.url(), Some(self.creds[id].clone()))
+            .await
+            .unwrap()
     }
 }
 
@@ -524,22 +492,15 @@ async fn elapse_recovery(adapter: &Adapter<'_>, key: &str) {
 
 #[tokio::test]
 async fn question_and_replies_survive_slack_and_jetstream_restart() {
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
+    let Some(mut hub) = Hub::start() else {
         return;
-    }
-    let hub = Hub::new();
+    };
     let fake = FakeSlack::start().await;
     let asker = Seat::new("seat").unwrap();
     let question;
     let root;
     let first;
     {
-        let _server = hub.start().await;
         hub.bus("admin").await.provision().await.unwrap();
         let slack = hub.bus("slack").await;
         let adapter = fake.adapter(&slack).await;
@@ -609,7 +570,7 @@ async fn question_and_replies_survive_slack_and_jetstream_restart() {
             .await;
     }
 
-    let _server = hub.start().await;
+    hub.restart_same_port();
     let slack = hub.bus("slack").await;
     let adapter = fake.adapter(&slack).await;
     let mut feed = adapter.open_feed().await.unwrap();
@@ -909,16 +870,9 @@ fn assert_terminal(root: &Value, state: &str) {
 
 #[tokio::test]
 async fn slack_and_console_share_owner_actions_once() {
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
+    let Some(hub) = Hub::start() else {
         return;
-    }
-    let hub = Hub::new();
-    let _server = hub.start().await;
+    };
     let admin = hub.bus("admin").await;
     admin.provision().await.unwrap();
     let slack = hub.bus("slack").await;
@@ -1173,16 +1127,9 @@ async fn startup_error_chain_keeps_only_safe_slack_error_codes() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn socket_startup_failure_is_recorded_until_connection_succeeds() {
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
+    let Some(hub) = Hub::start() else {
         return;
-    }
-    let hub = Hub::new();
-    let _server = hub.start().await;
+    };
     hub.bus("admin").await.provision().await.unwrap();
     let slack = hub.bus("slack").await;
     let reader = hub.bus("seat").await;
@@ -1223,14 +1170,6 @@ async fn socket_startup_failure_is_recorded_until_connection_succeeds() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn startup_retry_logs_and_persists_error_then_clears_it() {
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
-        return;
-    }
     #[derive(Clone)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Capture {
@@ -1242,8 +1181,9 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
             Ok(())
         }
     }
-    let hub = Hub::new();
-    let _server = hub.start().await;
+    let Some(hub) = Hub::start() else {
+        return;
+    };
     hub.bus("admin").await.provision().await.unwrap();
     let slack = hub.bus("slack").await;
     let seat = hub.bus("seat").await;
@@ -1351,14 +1291,6 @@ async fn rate_limit_cools_down_a_method_for_every_caller() {
 
 #[tokio::test]
 async fn switch_between_slack_and_console_on_one_conversation() {
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
-        return;
-    }
     use hgl_ai_config::{Config, Console, Person, User};
     use hgl_ai_console::{
         App,
@@ -1367,8 +1299,9 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     use reqwest::header::{COOKIE, ORIGIN};
 
     const CONSOLE: &str = "https://console.example.com";
-    let hub = Hub::new();
-    let _server = hub.start().await;
+    let Some(hub) = Hub::start() else {
+        return;
+    };
     hub.bus("admin").await.provision().await.unwrap();
     let slack = hub.bus("slack").await;
     let console = Arc::new(hub.bus("console").await);
@@ -1378,7 +1311,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
 
     let mut cfg = Config::new("hub");
     cfg.github.controller = "seat".into();
-    cfg.paths.data_dir = hub.dir.path().join("console-data").display().to_string();
+    cfg.paths.data_dir = hub._dir.path().join("console-data").display().to_string();
     cfg.slack = Some(settings());
     cfg.console = Some(Console {
         url: CONSOLE.into(),
@@ -1643,16 +1576,9 @@ async fn switch_between_slack_and_console_on_one_conversation() {
 
 #[tokio::test]
 async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
+    let Some(hub) = Hub::start() else {
         return;
-    }
-    let hub = Hub::new();
-    let _server = hub.start().await;
+    };
     let slack = hub.bus("slack").await;
     let fake = FakeSlack::start().await;
     let adapter = fake.adapter(&slack).await;
@@ -1684,15 +1610,9 @@ async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
 async fn status_feed_recovers_a_post_without_blocking_qa() {
     use hgl_ai_owner::digest::{self, Decision, Digest, Question, Report};
 
-    if Command::new("nats-server")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipped: nats-server is unavailable");
+    let Some(mut hub) = Hub::start() else {
         return;
-    }
-    let hub = Hub::new();
+    };
     let fake = FakeSlack::start().await;
     let subject = digest::subject("TQA", "CSTATUS");
     let through = Utc::now().timestamp();
@@ -1722,7 +1642,6 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
     };
     let payload = serde_json::to_vec(&batch).unwrap();
     {
-        let _server = hub.start().await;
         hub.bus("admin").await.provision().await.unwrap();
         let slack = hub.bus("slack").await;
         let seat_bus = hub.bus("seat").await;
@@ -1807,7 +1726,7 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
         assert_eq!(fake.items().len(), 2);
     }
 
-    let _server = hub.start().await;
+    hub.restart_same_port();
     let slack = hub.bus("slack").await;
     let adapter = fake.adapter(&slack).await;
     let mut status = adapter.open_status_feed("CSTATUS").await.unwrap();

@@ -990,68 +990,31 @@ mod probe {
     }
 }
 
-/// Against a real `nats-server` from `PATH` (skipped without one), started
-/// with the rendered `nats.conf` on a free port inside a temporary directory.
+/// Against a real `nats-server` from `PATH` (fails if missing), started
+/// with the rendered `nats.conf` on an ephemeral port inside a temporary directory.
 #[cfg(all(test, feature = "integration-tests"))]
 mod live {
-    use std::net::TcpListener;
-    use std::process::{Child, Command, Stdio};
-
     use super::*;
-
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     #[tokio::test]
     async fn health_with_rendered_conf() {
-        let Some(bin) =
-            crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
-        else {
-            return;
-        };
         let d = tempfile::tempdir().unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let token = crate::token::generate().unwrap();
-        let conf = d.path().join("nats.conf");
         std::fs::create_dir_all(d.path().join("store")).unwrap();
-        std::fs::write(
-            &conf,
-            crate::nats::render_conf(
-                "127.0.0.1",
-                port,
-                &d.path().join("store"),
-                &crate::nats::Auth::Token(&token),
-            ),
-        )
-        .unwrap();
-        let _server = Server(
-            Command::new(bin)
-                .arg("-c")
-                .arg(&conf)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+        let conf = crate::nats::render_conf(
+            "127.0.0.1",
+            0,
+            &d.path().join("store"),
+            &crate::nats::Auth::Token(&token),
         );
-        let up = (0..100).any(|_| {
-            std::thread::sleep(Duration::from_millis(50));
-            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-        });
-        assert!(up, "nats-server did not start");
+        let _hub = hgl_ai_test_hub::HubOptions::conf(conf)
+            .dir(d.path())
+            .start();
 
         let tok_file = d.path().join("hub.token");
         std::fs::write(&tok_file, format!("{token}\n")).unwrap();
         let mut cfg = Config::new("t");
-        cfg.hub.url = format!("nats://127.0.0.1:{port}");
+        cfg.hub.url = _hub.url().to_string();
         cfg.hub.token_file = tok_file.display().to_string();
 
         // A shared token is every role: every stream and bucket.
