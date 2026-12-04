@@ -644,10 +644,16 @@ Scripted time and a scripted forge unless marked live (NATS JetStream).
   with the Blocked and holds no entry of the approval. With a `not-last-pushed`
   refusal for a reset of that pull request to that head then admitted, zero
   `reset-confirm` are sent, by the counter: `superseded`.
-- That case fails, the approval ending `done` as the last entry with its comment after
-  the Blocked and one `reset-confirm` sent, under each of: the entry written at the
-  revision read on resuming; the registration made before the entry, with the stop
-  between the two.
+- That case fails by its count only where `seen` is refreshed: the entry written at
+  the revision read on resuming. The approval then ends `done` as the last entry and
+  one `reset-confirm` is sent. Its comment is created in a second strictly after the
+  Blocked's comment, so that the tie on the forge cannot refuse in the record's place.
+- The registration made before the entry is not shown by that count (r6, on 4d358acf):
+  the write at `seen` still fails after the Blocked, and zero are sent in either
+  order. It is asserted directly. At the stop before the entry's write, and again
+  once the resumed approval has ended `decision-moved`, `it.` is as it was before the
+  request, with no registration by that approval. With the registration first, `it.`
+  names the approval at the stop, which fails the case.
 - The same result as that case: with a sendback entered in the gap; with a successor
   bridge of that user resuming; with a successor under another accepted user, which
   enters nothing in either record; with the Blocked entered between the read of `seen`
