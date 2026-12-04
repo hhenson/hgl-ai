@@ -66,9 +66,9 @@ Only the square box spends model tokens.
    never thrown away. (O1, O2)
 5. **The role does the forge work.** The role commits, pushes, opens the pull request and
    asks a builder for the build. It says Ready only when the builder's verdict for that
-   commit passes. The model does none of this, and holds no forge credential. So branch
-   names, commits and Ready statements are always right, and no tokens go on forge
-   chores. (O1, O2, O8)
+   commit passes. The reviewer role posts the receipt as a review at the exact commit.
+   The model does none of this, and holds no forge credential. So branch names, commits
+   and Ready statements are always right, and no tokens go on forge chores. (O1, O2, O8)
 6. **Results are checked before they leave.** At the end of the turn the role takes out what
    it must produce and checks it against its form. For an implementor that is a pushed
    commit; for a reviewer, a receipt for the exact commit. A role sends only its own kinds
@@ -90,7 +90,8 @@ Only the square box spends model tokens.
     capability. Beyond that, routine routing, sendbacks and landings do not pass through
     it. It wakes for what the rules could not handle and takes those in batches: a run past
     its soft limit, a crashed run, a spent allowance. It follows a written runbook that the
-    owner can read. (O1, O5)
+    owner can read, and puts each decision on the issue or pull request it concerns.
+    (O1, O5)
 12. **Who did what is always known.** Every change, comment and receipt names the role and
     the seat that made it. So independence can be checked and cost counted. (O1, O3)
 

@@ -23,8 +23,20 @@ state, across machines and vendors.
    state that kind of client may. So a bridge cannot write a build result, and only the
    console carries the owner's words. Which seat and role a message comes from, and what
    that role may say, the [bridge](bridge.md) and the [role](roles.md) enforce. (O3, O4)
-5. **Transport, not record.** Notes expire. Anything that decides a matter is also on the
-   forge, so losing the hub's history loses no decision. (O2, O4)
+5. **Transport, not record.** Notes expire. Whatever decides a matter is put on the forge
+   by the part that made the decision, when it makes it. The hub records nothing itself,
+   so losing its history loses no decision. (O2, O4)
+
+   ```text
+   decision                     put on the forge by        as
+   Ready, the pull request      the implementor role       the pull request and a comment
+   a receipt                    the reviewer role          a review at the exact commit
+   a build verdict              the builder                a commit status
+   the gate answer, a merge     the lander, the forge      a required status, the merge
+   an owner's decision          the owner channel          a comment on its issue
+   a routing or controller      the coordinator or the     one line on the issue or pull
+   decision                     controller                 request it concerns
+   ```
 6. **Schedules live here.** Everything that runs on a timer is registered on the hub. The
    owner and the controller can see when each last ran and when it runs next, and can
    trigger it. A schedule that does not run raises an alert. (O2, O5)

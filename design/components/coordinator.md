@@ -28,10 +28,10 @@
 7. **A stall is noticed.** A pull request that waits too long, an idle seat beside ready
    work, an unread controller inbox, a disk that is filling: each alerts the controller and
    then the owner. (O2, O5)
-8. **Each decision gives its reason.** A routing decision records why, in one line the owner
-   can read and override. The rules are few, give the same answer each time and are
-   versioned. A new rule first runs without acting, so its decisions can be checked, and
-   is then switched on. (O5, O8)
+8. **Each decision gives its reason.** A routing decision records why, in one line on the
+   issue or pull request it concerns, which the owner can read and override. The rules
+   are few, give the same answer each time and are versioned. A new rule first runs
+   without acting, so its decisions can be checked, and is then switched on. (O5, O8)
 
 ## Review rules
 
