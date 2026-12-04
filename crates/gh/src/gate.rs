@@ -1453,12 +1453,12 @@ fn bot_author(comment: &ReviewThreadComment, bot_login: &str) -> bool {
 /// P0/P1 threads block only at the head or on a verified receipt-carry chain.
 #[derive(Debug, Clone, Default)]
 pub struct BlockingThreads {
-    other: u64,
+    pub(crate) other: u64,
     bot: BTreeMap<String, u64>,
 }
 
 impl BlockingThreads {
-    fn bot_at(&self, head: &str) -> u64 {
+    pub(crate) fn bot_at(&self, head: &str) -> u64 {
         self.bot
             .get(&head.to_ascii_lowercase())
             .copied()
@@ -1466,7 +1466,7 @@ impl BlockingThreads {
     }
 }
 
-fn unresolved_threads(threads_in: &[ReviewThread], bot_login: &str) -> BlockingThreads {
+pub(crate) fn unresolved_threads(threads_in: &[ReviewThread], bot_login: &str) -> BlockingThreads {
     let mut threads = BlockingThreads::default();
     for thread in threads_in.iter().filter(|t| !t.resolved) {
         let Some(comment) = &thread.first_comment else {
@@ -1961,7 +1961,7 @@ pub async fn evaluate<G: Gh>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
-    let forge = forge::for_repo(gh, s, repo)?;
+    let forge = forge::for_repo(gh, s, repo)?.with_hub(bus);
     evaluate_with_forge(
         &forge, s, bus, repo, number, asked, pr, opts, act, lock, builds,
     )
@@ -2027,7 +2027,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
     builds: Option<(&GateBuilds, &LandLock)>,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(position.base)?;
-    let forge = forge::for_repo(gh, s, repo)?;
+    let forge = forge::for_repo(gh, s, repo)?.with_hub(Some(bus));
     let opts = Opts {
         train: true,
         ..Opts::default()
@@ -2526,6 +2526,7 @@ async fn merge_step<F: Forge>(
         bus,
         lock,
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
+        &s.review_bot,
     )
     .await
     {

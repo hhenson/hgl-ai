@@ -347,6 +347,18 @@ async fn drop_record(
     Ok((Landing { outcome, after }, kept))
 }
 
+/// The repository's forge for a landing: its configured provider, given the hub for the
+/// provider's own records (FORGE-5's finding records: without them a Forgejo thread that
+/// `thread resolve` closed would read open and block the landing).
+pub(crate) fn landing_forge<'a, G: Gh>(
+    gh: &'a G,
+    s: &'a Settings,
+    repo: &str,
+    bus: Option<&'a Bus>,
+) -> Result<forge::Adapter<'a, G>> {
+    Ok(forge::for_repo(gh, s, repo)?.with_hub(bus))
+}
+
 /// `land` under the landing lock: the gate until it decides, and after a merge the records,
 /// notes and comment; also returns what `main` gained.
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +374,7 @@ async fn land_locked<G: Gh>(
     front: Option<&crate::train::Car>,
 ) -> Result<(Landing, String)> {
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
-    let forge = match forge::for_repo(gh, s, repo) {
+    let forge = match landing_forge(gh, s, repo, Some(bus)) {
         Ok(f) => f,
         Err(Error::Unsupported(op)) => {
             forge::alert_unsupported_once(s, bus, repo, number, head, &op).await;
@@ -410,6 +422,7 @@ async fn land_locked_inner<F: Forge, G: Gh>(
     let gate_opts = gate_options(s, repo, o);
     let mut updating_head: Option<String> = None;
     let mut table_read = false;
+    let mut resumed_once = false;
     let mut shown = String::new();
     // What the last read showed that a hold does not take back: the gate's approval, and a
     // merge GitHub showed as intended (rule 0a) with its commit not shown yet (r5's
@@ -479,6 +492,18 @@ async fn land_locked_inner<F: Forge, G: Gh>(
             "pull request and landing record",
         )
         .await;
+        // PC-10: our earlier attempt stopped after `main` moved: finished, then read again.
+        if !resumed_once {
+            match resumed(forge, s, bus, lock, repo, number, o.gate.by, &a).await {
+                Ok(true) => {
+                    resumed_once = true;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(Error::Held { .. }) => continue,
+                Err(e) => return failed_read(seen.as_ref(), e),
+            }
+        }
         let verdict = resolved(bus, repo, number, o.gate.by, head, a, lock).await;
         let pr = match verdict {
             Verdict::Confirmed(m, _) if front.is_some() && m.head() != head => {
@@ -636,6 +661,37 @@ async fn land_locked_inner<F: Forge, G: Gh>(
         tokio::time::sleep(o.interval).await;
     };
     settle(forge, gh, s, bus, repo, number, outcome, o, lock).await
+}
+
+/// Whether an earlier attempt of `by`'s, which wrote its intent at the open pull request's
+/// head and asked the forge to merge it, left a landing the provider has now finished
+/// ([`Forge::resume_landing`]): the entry is then read again. Asked only of that intent: a
+/// record with a merge, another lander's, or another head is not ours to finish here.
+#[allow(clippy::too_many_arguments)]
+async fn resumed<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    lock: &LandLock,
+    repo: &str,
+    number: u64,
+    by: Lander,
+    a: &landing::Assessed,
+) -> Result<bool> {
+    let (Some(pr), Some(record)) = (&a.pr, &a.record) else {
+        return Ok(false);
+    };
+    if !matches!(a.verdict, Verdict::Merge(_))
+        || record.merge().is_some()
+        || record.by != by
+        || !record.head.eq_ignore_ascii_case(&pr.head)
+    {
+        return Ok(false);
+    }
+    let target = forge::LandingTarget::new(s, repo, number, &record.head)?;
+    forge
+        .resume_landing(&target, Guard::new(Some(bus), Some(lock)))
+        .await
 }
 
 /// The entry verdict as the record leaves `by` ([`intent::resolve`]), and its change made:
@@ -830,7 +886,7 @@ pub(crate) async fn merge_locked<G: Gh>(
     }
     // Every forge call under the lock, reads included, after the lease and hold check.
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
-    let forge = match forge::for_repo(gh, s, repo) {
+    let forge = match landing_forge(gh, s, repo, Some(bus)) {
         Ok(f) => f,
         Err(Error::Unsupported(op)) => {
             forge::alert_unsupported_once(s, bus, repo, number, head, &op).await;
@@ -888,7 +944,14 @@ async fn merge_locked_inner<F: Forge, G: Gh>(
     if let Some(outcome) = intent::preflight(bus, repo, number, o.gate.by, head).await? {
         return early(outcome);
     }
-    let a = landing::assess_with_forge(forge, Some(bus), repo, number, head).await;
+    let mut a = landing::assess_with_forge(forge, Some(bus), repo, number, head).await;
+    // PC-10: our earlier attempt stopped after `main` moved: finished, then read again.
+    match resumed(forge, s, bus, lock, repo, number, o.gate.by, &a).await {
+        Ok(true) => a = landing::assess_with_forge(forge, Some(bus), repo, number, head).await,
+        Ok(false) => {}
+        Err(Error::Held { until, .. }) => return early(intent::held(repo, number, head, &until)),
+        Err(e) => return Err(e),
+    }
     let verdict = resolved(bus, repo, number, o.gate.by, head, a, lock).await;
     let (Landing { outcome, after }, _) = match verdict {
         Verdict::Unread(Error::Held { until, .. }) => {
@@ -1072,7 +1135,7 @@ pub(crate) async fn after_merge<G: Gh>(
     p: &mut Progress,
     after: &mut Vec<String>,
 ) -> Result<String> {
-    let forge = forge::for_repo(gh, s, repo)?;
+    let forge = landing_forge(gh, s, repo, Some(bus))?;
     after_merge_with_forge(
         &forge, gh, s, bus, repo, number, outcome, m, o, lock, p, after,
     )
@@ -1094,13 +1157,16 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
     p: &mut Progress,
     after: &mut Vec<String>,
 ) -> Result<String> {
+    // Every forge call of the steps, reads included, after the hold and the lease (ROLE-19),
+    // whichever provider answers.
+    let forge = &forge::Guarded::new(forge, Guard::new(Some(bus), Some(lock)));
     let merge = m.merge().to_string();
     let resumed = outcome.kind() == Kind::Resumed;
     p.set_merged(m);
     let mut recorded = false;
     if !p.has(progress::LANDED_LOG) {
         if !progress::landed(bus, repo, number, Some(&merge)).await? {
-            let line = review_record::landed_line(gh, s, bus, repo, number, m, lock).await?;
+            let line = review_record::landed_line(gh, forge, s, bus, repo, number, m, lock).await?;
             lock.confirm("recording the reviewed landing in landed.log")
                 .await?;
             append_landed(bus, repo, number, &merge, &line).await?;
@@ -1112,7 +1178,10 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
     if !p.has(progress::MAIN) {
         // The key's revision, then GitHub, then a compare-and-set: no older reading
         // overwrites a newer one.
-        store::put_fresh(bus, state::KEY_MAIN, || main_text(gh, s)).await?;
+        store::put_fresh(bus, state::KEY_MAIN, || {
+            main_text_with(gh, s, Some((repo, forge)))
+        })
+        .await?;
         p.mark(progress::MAIN);
         intent::step(bus, lock, repo, number, p).await?;
         recorded = true;
@@ -1326,7 +1395,7 @@ pub async fn plan<G: Gh>(
     }
     // The hold read before every forge call, as the run's (r5's finding 10 on #257).
     let gh = &Checked::new(gh, Guard::new(bus, None));
-    let forge = forge::for_repo(gh, s, repo)?;
+    let forge = landing_forge(gh, s, repo, bus)?;
     let held = |until: &str| {
         Ok(Landing {
             outcome: intent::held(repo, number, head, until),
@@ -1465,9 +1534,25 @@ const MAIN_TRIES: u32 = 3;
 /// a timeout, an unreadable answer) is tried again, then the whole text fails. Only a
 /// repository with no `main` at all (HTTP 404) is left out, with a warning.
 pub async fn main_text<G: Gh>(gh: &G, s: &Settings) -> Result<String> {
+    main_text_with::<G, forge::Adapter<'_, G>>(gh, s, None).await
+}
+
+/// [`main_text`], the `landed` repository's `main` read through `forge`, the provider its
+/// landing used (the one its configuration names, with the landing's context).
+async fn main_text_with<G: Gh, F: Forge>(
+    gh: &G,
+    s: &Settings,
+    landed: Option<(&str, &F)>,
+) -> Result<String> {
     let mut mains = Vec::new();
     for repo in &s.repos {
-        if let Some(sha) = main_of(gh, s, repo).await? {
+        let sha = match landed {
+            Some((r, forge)) if s.repo_name(r) == s.repo_name(repo) => {
+                main_with(forge, s, repo).await?
+            }
+            _ => main_of(gh, s, repo).await?,
+        };
+        if let Some(sha) = sha {
             mains.push((repo.clone(), sha));
         }
     }
@@ -1486,7 +1571,10 @@ pub async fn main_text<G: Gh>(gh: &G, s: &Settings) -> Result<String> {
 }
 
 async fn main_of<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<Option<String>> {
-    let forge = forge::for_repo(gh, s, repo)?;
+    main_with(&forge::for_repo(gh, s, repo)?, s, repo).await
+}
+
+async fn main_with<F: Forge>(forge: &F, s: &Settings, repo: &str) -> Result<Option<String>> {
     let mut pause = s.api_retry;
     let mut tries = 0;
     loop {

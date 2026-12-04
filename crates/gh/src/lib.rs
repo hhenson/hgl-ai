@@ -59,6 +59,7 @@ pub mod store;
 pub mod table;
 pub mod tap;
 pub mod tasks;
+pub mod thread_resolve;
 pub mod tier;
 pub mod train;
 pub mod verdict;
@@ -214,6 +215,10 @@ pub struct Settings {
     pub role_credential: forge::RoleCredential,
     /// Optional per-repository private role credential overrides (keyed by lower-case repo).
     pub repo_credentials: BTreeMap<String, forge::RoleCredential>,
+    /// The second host's mirror of each repository the forge installed here serves
+    /// (`[forge_install.backup] mirror_url`, keyed by lower-case repo): where a landing is
+    /// staged before `main` moves, and whose `main` follows the forge's (FORGE-15).
+    pub landing_mirrors: BTreeMap<String, String>,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -344,6 +349,27 @@ impl Settings {
             .get(&hgl_ai_proto::repo_key(gate::RECEIPT_CARRY_REPO))
             .map(|r| r.clone_url.clone())
             .unwrap_or_else(|| g.clone_url_for(gate::RECEIPT_CARRY_REPO));
+        // A forge installation whose configuration does not resolve stages nothing: its
+        // landings refuse (FORGE-15) rather than this host's other commands.
+        let landing_mirrors: BTreeMap<String, String> = cfg
+            .resolve_forge_install()
+            .ok()
+            .flatten()
+            .and_then(|f| {
+                let backup = f.backup.clone()?;
+                Some(
+                    f.repos
+                        .iter()
+                        .map(|repo| {
+                            (
+                                hgl_ai_proto::repo_key(repo),
+                                backup.mirror_url_for(f.owner(), repo),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         Ok(Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
@@ -355,6 +381,7 @@ impl Settings {
                 landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
             },
             repo_credentials: BTreeMap::new(),
+            landing_mirrors,
             receipt_carry_url,
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
@@ -517,6 +544,13 @@ impl Settings {
             }
         }
         out
+    }
+
+    /// The second host's mirror of `repo`, where its landings are staged (FORGE-15).
+    pub fn landing_mirror(&self, repo: &str) -> Option<&str> {
+        self.landing_mirrors
+            .get(&self.repo_name(repo))
+            .map(String::as_str)
     }
 
     /// The private role credential reference for `repo`.

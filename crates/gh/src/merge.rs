@@ -189,6 +189,8 @@ struct GateLandingChecks<'a, F> {
     main: &'a str,
     guard: Guard<'a>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
+    /// The review bot's login, for the gate's rule on which threads block.
+    review_bot: &'a str,
 }
 
 impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
@@ -242,6 +244,17 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
         }
         Ok(None)
     }
+
+    /// FORGE-5: the findings answer read from the forge now, by the gate's rule.
+    async fn check_findings(&self) -> Result<Option<String>> {
+        let checked = Guarded::new(self.forge, self.guard);
+        let list = checked
+            .review_threads(&self.target.repo, self.target.number)
+            .await?;
+        let threads = crate::gate::unresolved_threads(&list, self.review_bot);
+        let open = threads.other + threads.bot_at(&self.target.head);
+        Ok((open != 0).then(|| format!("{open} unresolved review finding(s) at landing")))
+    }
 }
 
 /// Run under the landing lock after the gate has passed at this head and main.
@@ -252,6 +265,7 @@ pub(crate) async fn approved_request<F: Forge>(
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
+    review_bot: &str,
 ) -> Result<(Submission, LandingAttempt)> {
     let guard = Guard::new(bus, lock);
     let checks = GateLandingChecks {
@@ -260,6 +274,7 @@ pub(crate) async fn approved_request<F: Forge>(
         main,
         guard,
         automatic,
+        review_bot,
     };
     forge.merge_at_head(target, main, guard, &checks).await
 }
@@ -451,7 +466,7 @@ mod tests {
         deadline: Instant,
         every: Duration,
     ) -> Result<Merge> {
-        let (asked, attempt) = approved_request(forge, target, main, bus, lock, None).await?;
+        let (asked, attempt) = approved_request(forge, target, main, bus, lock, None, "").await?;
         let result = match asked.asked {
             Asked::Done(m) => m,
             Asked::Accepted { uuid, last } => {
@@ -759,7 +774,7 @@ mod tests {
                 &json!({"ahead_by":2,"commits":[{"sha":peer},{"sha":HEAD}]}).to_string(),
             );
         let forge = GithubForge::new(&gh, "o");
-        let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None)
+        let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None, "")
             .await
             .unwrap();
         assert!(

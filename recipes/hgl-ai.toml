@@ -416,6 +416,18 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 
 [[step]]
+name = "forge-write-integration"
+# The Forgejo provider's writes and `thread resolve` against a throwaway Forgejo started from
+# `forgejo` on PATH (hgl-ai#833). Forgejo ships Linux builds only.
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- forge::tests::forgejo_live_write"
+platforms = ["linux"]
+paths = ["crates/gh/src/forge/forgejo.rs", "crates/gh/src/forge/forgejo/**", "crates/gh/src/forge/write.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/thread_resolve.rs", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo"]
+
+[[step]]
 name = "forge-dump-check"
 # The offline count and number check of a Forgejo dump, on synthetic fixtures (hgl-ai#827).
 run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_dump_check.py"

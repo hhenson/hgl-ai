@@ -10,8 +10,7 @@ use super::*;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::parse_pr as parse_forgejo_pr;
 use crate::forge::forgejo::transport::scripted::Scripted;
-use crate::forge::{DiffFileStat, LabelAction, NoLandingChecks, ReviewState};
-use crate::guard::Guard;
+use crate::forge::{DiffFileStat, LabelAction, ReviewState};
 
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
@@ -32,7 +31,7 @@ fn resolved() -> ResolvedRepo {
 
 struct Fx {
     t: Arc<Scripted>,
-    f: ForgejoForge,
+    f: ForgejoForge<'static>,
     _dir: tempfile::TempDir,
 }
 
@@ -126,12 +125,10 @@ fn sha(c: char) -> String {
 // ---------------------------------------------------------------------------------------
 
 /// PC-1, the read half (architect ruling B on #832): a moved head is refused at gate entry
-/// through the Forgejo provider. The landing half needs `merge_at_head` (slice 3c): until
-/// then a landing on Forgejo stops at `cannot satisfy merge_at_head` with no request at all,
-/// whether the head or `main` moved. The shared end-to-end cases run in 3c.
+/// through the Forgejo provider over a scripted transport. The landing half, and the shared
+/// end-to-end cases, run against a Forgejo over local Git in `forgejo_land` (slice 3c).
 #[tokio::test]
-async fn forgejo_pc1_moved_head_refused_at_the_gate_and_landing_fails_closed() {
-    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+async fn forgejo_pc1_moved_head_refused_at_the_gate() {
     let gate = forgejo(
         script()
             .ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string())
@@ -162,25 +159,6 @@ async fn forgejo_pc1_moved_head_refused_at_the_gate_and_landing_fails_closed() {
     assert_eq!(out.kind(), Kind::Blocked);
     assert!(out.line.contains("head moved"), "{}", out.line);
 
-    for main in [MAIN, MOVED_MAIN] {
-        let landing = forgejo(script());
-        let err = merge::approve_and_merge_with_forge(
-            &landing.f,
-            &target,
-            main,
-            None,
-            None,
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported(ref op) if op == "merge_at_head"),
-            "{err}"
-        );
-        assert!(landing.t.calls().is_empty(), "{:?}", landing.t.calls());
-    }
     assert!(gate.t.all_authenticated());
 }
 
@@ -1571,33 +1549,15 @@ async fn open_heads_comments_and_checks() {
     assert!(checks.iter().all(CheckRun::is_commit_status));
 }
 
+/// A landing here is finished when `merge_at_head` answers (slice 3c): there is never an
+/// accepted request to poll, and asking makes no request.
 #[tokio::test]
-async fn writes_and_landing_are_not_satisfied_in_this_slice() {
+async fn there_is_no_merge_to_poll() {
     let fx = forgejo(script());
-    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
-    let names = [
-        fx.f.post_comment("alpha", 7, "x").await.unwrap_err(),
-        fx.f.update_branch("alpha", 7, HEAD).await.unwrap_err(),
-        fx.f.merge_at_head(&target, MAIN, Guard::new(None, None), &NoLandingChecks)
-            .await
-            .unwrap_err(),
-        fx.f.poll_merge("alpha", 7, "u").await.unwrap_err(),
-    ];
-    let names: Vec<_> = names
-        .iter()
-        .map(|e| match e {
-            Error::Unsupported(op) => op.as_str(),
-            other => panic!("expected cannot satisfy, got {other}"),
-        })
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "post_comment",
-            "update_branch",
-            "merge_at_head",
-            "poll_merge"
-        ]
+    let err = fx.f.poll_merge("alpha", 7, "u").await.unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(ref op) if op == "poll_merge"),
+        "{err}"
     );
     assert!(fx.t.calls().is_empty());
 }

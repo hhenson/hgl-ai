@@ -32,7 +32,27 @@ pub struct Reply {
 
 pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Sends one `GET` to an absolute URL. `token` goes in the `Authorization` header only.
+/// A write's HTTP method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Post,
+    Patch,
+    Put,
+    Delete,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Post => "POST",
+            Self::Patch => "PATCH",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// Sends one request to an absolute URL. `token` goes in the `Authorization` header only.
 /// A body longer than `max` bytes is [`Error::ResponseTooLarge`].
 pub trait Transport: Send + Sync {
     fn get<'a>(
@@ -42,6 +62,20 @@ pub trait Transport: Send + Sync {
         token: Option<&'a str>,
         max: usize,
     ) -> Boxed<'a, Result<Reply>>;
+
+    /// One write with an optional JSON body, read as JSON. A transport that cannot write
+    /// refuses with [`Error::Unsupported`].
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        url: &'a str,
+        body: Option<&'a serde_json::Value>,
+        token: &'a str,
+        max: usize,
+    ) -> Boxed<'a, Result<Reply>> {
+        let _ = (method, url, body, token, max);
+        Box::pin(async { Err(Error::Unsupported("forge write".into())) })
+    }
 }
 
 /// The real transport: `reqwest`, no redirects (a token never follows one), a time limit.
@@ -95,42 +129,75 @@ impl Transport for Http {
             if let Some(token) = token {
                 req = req.header(reqwest::header::AUTHORIZATION, format!("token {token}"));
             }
-            let mut resp = req.send().await.map_err(|e| {
-                transport_error(if e.is_timeout() {
-                    "timed out"
-                } else if e.is_connect() {
-                    "cannot connect"
-                } else {
-                    "request failed"
-                })
-            })?;
-            let status = resp.status().as_u16();
-            let link = header(&resp, "link");
-            let total_count = header(&resp, "x-total-count");
-            if resp.content_length().is_some_and(|n| n > max as u64) {
-                return Err(Error::ResponseTooLarge);
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|_| transport_error("reading the reply failed"))?
-            {
-                if body.len() + chunk.len() > max {
-                    return Err(Error::ResponseTooLarge);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            let body =
-                String::from_utf8(body).map_err(|_| transport_error("reply is not UTF-8"))?;
-            Ok(Reply {
-                status,
-                link,
-                total_count,
-                body,
-            })
+            exchange(req, max).await
         })
     }
+
+    fn send<'a>(
+        &'a self,
+        method: Method,
+        url: &'a str,
+        body: Option<&'a serde_json::Value>,
+        token: &'a str,
+        max: usize,
+    ) -> Boxed<'a, Result<Reply>> {
+        Box::pin(async move {
+            let method = match method {
+                Method::Post => reqwest::Method::POST,
+                Method::Patch => reqwest::Method::PATCH,
+                Method::Put => reqwest::Method::PUT,
+                Method::Delete => reqwest::Method::DELETE,
+            };
+            let mut req = self
+                .client
+                .request(method, url)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .header(reqwest::header::AUTHORIZATION, format!("token {token}"));
+            if let Some(body) = body {
+                req = req
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(serde_json::to_vec(body).map_err(|_| transport_error("bad body"))?);
+            }
+            exchange(req, max).await
+        })
+    }
+}
+
+/// Send `req` and read at most `max` bytes of its reply.
+async fn exchange(req: reqwest::RequestBuilder, max: usize) -> Result<Reply> {
+    let mut resp = req.send().await.map_err(|e| {
+        transport_error(if e.is_timeout() {
+            "timed out"
+        } else if e.is_connect() {
+            "cannot connect"
+        } else {
+            "request failed"
+        })
+    })?;
+    let status = resp.status().as_u16();
+    let link = header(&resp, "link");
+    let total_count = header(&resp, "x-total-count");
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(Error::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| transport_error("reading the reply failed"))?
+    {
+        if body.len() + chunk.len() > max {
+            return Err(Error::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(body).map_err(|_| transport_error("reply is not UTF-8"))?;
+    Ok(Reply {
+        status,
+        link,
+        total_count,
+        body,
+    })
 }
 
 /// A scripted transport for tests: replies by exact URL, in order (the last one repeats).

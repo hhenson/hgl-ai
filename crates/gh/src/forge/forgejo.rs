@@ -12,8 +12,9 @@
 //!   recursive tree listings. Renames appear as a removal and an addition; line counts are
 //!   not part of the answer.
 //! - Review threads are the conversations of the pull request's code comments (one per file
-//!   and line). Their resolution is the provider's own record (FORGE-5, slice 3b); until it
-//!   exists every thread is reported unresolved.
+//!   and line). Their resolution is the provider's own record in the hub (FORGE-5,
+//!   [`findings`]), opened when a thread is first seen and closed only by
+//!   `resolve_review_thread`; without the hub every thread is reported unresolved.
 //! - Closing issues are those Forgejo itself closes on merge: the last close or reopen
 //!   action it recorded from the pull request on each referenced issue's timeline.
 //! - Line counts (`pull_diff_stats`) are answered only for the pull request's own diff
@@ -21,11 +22,17 @@
 //!   per-file counts there are histogram counts, so Git's default counts are established
 //!   file by file (`default_counts`, r5 5948) or the comparison is incomplete.
 //!
-//! Writes and the landing merge (slices 3b and 3c) return [`Error::Unsupported`] with the
-//! entry's name.
+//! Writes (slice 3b) are in `forgejo/write.rs`; landing (slice 3c: the merge made and staged
+//! by the lander, `main` moved at the exact base and head) in `forgejo/land.rs`. The Git
+//! data writes Forgejo's API lacks (a merge into a branch, a gitlink commit) return
+//! [`Error::Unsupported`] with the entry's name, as does `poll_merge`: a landing here is
+//! finished when `merge_at_head` answers, never accepted for later.
 
+pub mod findings;
+mod land;
 mod numstat;
 pub mod transport;
+mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
@@ -46,8 +53,9 @@ use super::github::continuation_in_scope;
 use super::{
     ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState,
-    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
+    ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
+    TierPullSnapshot,
 };
 use crate::guard::Guard;
 use transport::{Accept, Reply, Transport};
@@ -415,14 +423,111 @@ fn git_tree_id(entries: &[TreeEntry]) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// One code conversation: its comments in ID order, keyed by the first.
+struct Conversation {
+    id: u64,
+    path: String,
+    /// The line: positive on the new side, negative on the old.
+    signed: i64,
+    first: Value,
+    comments: Vec<Value>,
+}
+
+impl Conversation {
+    /// The first comment after `covered`, and its author when every comment after `covered`
+    /// is by one identity (one login and one seat named on the first line); `None` otherwise.
+    fn opened_after(&self, covered: u64, own: &[u64]) -> (&Value, Option<String>) {
+        let later: Vec<&Value> = self
+            .comments
+            .iter()
+            .filter(|c| {
+                c.get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| id > covered && !own.contains(&id))
+            })
+            .collect();
+        let Some(first) = later.first() else {
+            return (&self.first, None);
+        };
+        let identity = |c: &Value| {
+            let login = str_at(c, "/user/login").map(|l| l.to_ascii_lowercase());
+            let seat = str_at(c, "/body").and_then(|b| {
+                let line = b.lines().next().unwrap_or_default().to_owned();
+                let open = line.find('(')?;
+                let rest = &line[open + 1..];
+                let end = rest.find([',', ')'])?;
+                Some(rest[..end].trim().to_owned())
+            });
+            (login, seat)
+        };
+        let one = identity(first);
+        let shared = one.0.is_some() && later.iter().all(|c| identity(c) == one);
+        (
+            first,
+            if shared {
+                one.0.clone().and(str_at(first, "/user/login"))
+            } else {
+                None
+            },
+        )
+    }
+
+    /// This provider's own replies in the conversation: those the record lists, and one
+    /// carrying the marker of the record's pending claim (posted, not yet settled).
+    pub(super) fn own_replies(&self, record: Option<&findings::FindingRecord>) -> Vec<u64> {
+        let Some(record) = record else {
+            return Vec::new();
+        };
+        let mut own = record.replies.clone();
+        if let Some(p) = &record.pending {
+            let marker = findings::reply_marker(record, &p.head, &p.reply);
+            own.extend(
+                self.comments
+                    .iter()
+                    .skip(1)
+                    .filter(|m| str_at(m, "/body").is_some_and(|b| b.contains(&marker)))
+                    .filter_map(|m| m.get("id").and_then(Value::as_u64)),
+            );
+        }
+        own
+    }
+
+    /// The newest comment's ID that is not one of `own` (this provider's replies).
+    fn newest_other(&self, own: &[u64]) -> u64 {
+        self.comments
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Value::as_u64))
+            .filter(|id| !own.contains(id))
+            .max()
+            .unwrap_or(self.id)
+    }
+}
+
 /// Forgejo provider over a [`Transport`] (real HTTP or scripted).
-pub struct ForgejoForge {
+pub struct ForgejoForge<'a> {
     transport: Arc<dyn Transport>,
     resolved: ResolvedRepo,
     token: Option<String>,
+    /// FORGE-5's finding records; without them every thread reads unresolved and none
+    /// can be resolved.
+    findings: Option<&'a dyn findings::FindingStore>,
+    /// Unix seconds now, by this host's clock (scripted in tests): the age of a reply claim.
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The lander's credential file, read when a landing needs it (FORGE-4).
+    landing_token_file: Option<std::path::PathBuf>,
+    /// The second host's copy of the repository, where landings are staged (FORGE-15).
+    landing_mirror: Option<String>,
 }
 
-impl ForgejoForge {
+/// Unix seconds by this host's clock.
+fn system_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl<'a> ForgejoForge<'a> {
     /// Construct from a resolved working repository and private role credential, over HTTP.
     pub fn from_resolved(resolved: ResolvedRepo, credential: RoleCredential) -> Result<Self> {
         Self::with_transport(Arc::new(transport::Http::new()?), resolved, credential)
@@ -451,7 +556,33 @@ impl ForgejoForge {
             transport,
             resolved,
             token,
+            findings: None,
+            clock: Arc::new(system_now),
+            landing_token_file: credential.landing_token_file.clone(),
+            landing_mirror: None,
         })
+    }
+
+    /// Keep FORGE-5's finding records in `store` (the hub).
+    pub fn with_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
+        self.findings = Some(store);
+        self
+    }
+
+    /// Whether FORGE-5's records are kept (in the hub).
+    #[cfg(test)]
+    pub(crate) fn keeps_findings(&self) -> bool {
+        self.findings.is_some()
+    }
+
+    /// Read the time from `clock` (unix seconds) instead of this host's clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     pub fn resolved(&self) -> &ResolvedRepo {
@@ -1276,6 +1407,68 @@ impl ForgejoForge {
             .ok_or_else(|| resp("main branch", "no commit.id of 40 hex"))
     }
 
+    /// Every code conversation of pull request `number`, complete or an error: the code
+    /// comments grouped by file and signed line, each keyed by its first comment.
+    async fn conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
+        let api = self.repo_api(repo)?;
+        // (path, signed line) -> comments of that conversation.
+        let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
+        for c in self.code_comments(&api, number).await? {
+            let path = str_at(&c, "/path")
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| resp("review threads", "review comment without a path"))?;
+            let line = |k: &str| {
+                c.get(k)
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| resp("review threads", "review comment without a line"))
+            };
+            let (new, old) = (line("position")?, line("original_position")?);
+            let signed = if new > 0 { new as i64 } else { -(old as i64) };
+            conversations.entry((path, signed)).or_default().push(c);
+        }
+        let mut out = Vec::with_capacity(conversations.len());
+        for ((path, signed), mut comments) in conversations {
+            comments.sort_by_key(|c| c.get("id").and_then(Value::as_u64));
+            let first = comments
+                .first()
+                .cloned()
+                .expect("a conversation has a comment");
+            let id = first.get("id").and_then(Value::as_u64).unwrap_or(0);
+            out.push(Conversation {
+                id,
+                path,
+                signed,
+                first,
+                comments,
+            });
+        }
+        Ok(out)
+    }
+
+    fn thread_key(&self, repo: &str, number: u64, thread: u64) -> findings::ThreadKey {
+        findings::ThreadKey {
+            forge: self.api_base().to_owned(),
+            repo: self.full(repo),
+            pr: number,
+            thread,
+        }
+    }
+
+    /// The thread's record as seen now (opened when the thread is first seen, if this role
+    /// may write one), if any. A thread is resolved when the record covers every comment it
+    /// holds now; a later comment opens it again.
+    async fn thread_record(
+        &self,
+        repo: &str,
+        number: u64,
+        c: &Conversation,
+    ) -> Result<Option<findings::FindingRecord>> {
+        let Some(store) = self.findings else {
+            return Ok(None);
+        };
+        findings::seen(store, &self.thread_key(repo, number, c.id)).await
+    }
+
     /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
     async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
         check_sha("commit", sha)?;
@@ -1298,7 +1491,7 @@ impl ForgejoForge {
 
 /// The version-only check's reads, answered by this provider for one repository.
 struct Versions<'a> {
-    forge: &'a ForgejoForge,
+    forge: &'a ForgejoForge<'a>,
     api: String,
 }
 
@@ -1363,7 +1556,7 @@ impl VersionReader for Versions<'_> {
     }
 }
 
-impl Forge for ForgejoForge {
+impl Forge for ForgejoForge<'_> {
     fn git_read_token(&self) -> Option<&str> {
         self.token.as_deref()
     }
@@ -1573,47 +1766,46 @@ impl Forge for ForgejoForge {
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
-        let api = self.repo_api(repo)?;
-        // (path, signed line) -> comments of that conversation.
-        let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
-        for c in self.code_comments(&api, number).await? {
-            let path = str_at(&c, "/path")
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| resp("review threads", "review comment without a path"))?;
-            let line = |k: &str| {
-                c.get(k)
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| resp("review threads", "review comment without a line"))
-            };
-            let (new, old) = (line("position")?, line("original_position")?);
-            let signed = if new > 0 { new as i64 } else { -(old as i64) };
-            conversations.entry((path, signed)).or_default().push(c);
-        }
+        let conversations = self.conversations(repo, number).await?;
         let pr_url = format!(
             "{}/{}/pulls/{number}/files",
             self.web_base(),
             self.full(repo)
         );
         let mut out = Vec::with_capacity(conversations.len());
-        for comments in conversations.into_values() {
-            let first = comments
-                .iter()
-                .min_by_key(|c| c.get("id").and_then(Value::as_u64))
-                .expect("a conversation has a comment");
-            let id = first.get("id").and_then(Value::as_u64).unwrap_or(0);
+        for c in &conversations {
+            // FORGE-5: the provider's record, never the forge's `resolver`.
+            let record = self.thread_record(repo, number, c).await?;
+            let own = c.own_replies(record.as_ref());
+            let own = own.as_slice();
+            let newest = c.newest_other(own);
+            let resolved = record.as_ref().is_some_and(|r| r.covers(newest));
+            // A thread a closure covered and a later comment opened again is opened by the
+            // comments after the closure: their author, when they share one, else nobody (so
+            // only the owner or the controller may close it).
+            let reopened = record
+                .as_ref()
+                .and_then(|r| r.resolved.as_ref())
+                .filter(|_| !resolved)
+                .map(|r| r.covered);
+            let (first, author) = match reopened {
+                None => (&c.first, str_at(&c.first, "/user/login")),
+                Some(covered) => c.opened_after(covered, own),
+            };
             out.push(ReviewThread {
-                id: id.to_string(),
-                // FORGE-5: resolution is the provider's record (slice 3b), not the forge's
-                // `resolver`; until that record exists, no thread is resolved.
-                resolved: false,
+                // The starter comment names the thread, stably across reads; the newest other
+                // comment is what this read saw, which a resolve takes back and covers no further.
+                id: c.id.to_string(),
+                seen: Some(newest.to_string()),
+                resolved,
                 first_comment: Some(ReviewThreadComment {
-                    author: str_at(first, "/user/login"),
+                    author,
                     author_is_bot: false,
                     body: str_at(first, "/body").unwrap_or_default(),
                     commit: sha_at(first, "/original_commit_id")
                         .or_else(|| sha_at(first, "/commit_id"))
                         .map(str::to_owned),
-                    discussion_url: Some(format!("{pr_url}#issuecomment-{id}")),
+                    discussion_url: Some(format!("{pr_url}#issuecomment-{}", c.id)),
                 }),
             });
         }
@@ -1855,12 +2047,41 @@ impl Forge for ForgejoForge {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
-    async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
-        Err(Error::Unsupported("post_comment".into()))
+    async fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> Result<ReviewActivity> {
+        let comments = self.issue_comments(repo, number).await?;
+        let reviews = if reviews {
+            let api = self.repo_api(repo)?;
+            self.list(
+                "pull request reviews",
+                &format!("{api}/pulls/{number}/reviews"),
+            )
+            .await?
+            .iter()
+            .map(|r| ReviewEvent {
+                author: str_at(r, "/user/login").unwrap_or_default(),
+                commit: str_at(r, "/commit_id"),
+                submitted_at: str_at(r, "/submitted_at"),
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ReviewActivity { comments, reviews })
     }
 
-    async fn update_branch(&self, _repo: &str, _number: u64, _expected_head: &str) -> Result<()> {
-        Err(Error::Unsupported("update_branch".into()))
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        self.post_comment_or_fail(repo, number, body)
+            .await
+            .map(|_| ())
+    }
+
+    async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
+        self.update_at_head(repo, number, expected_head).await
     }
 
     async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
@@ -1933,16 +2154,21 @@ impl Forge for ForgejoForge {
 
     async fn merge_at_head<C: LandingChecks>(
         &self,
-        _target: &LandingTarget,
-        _main: &str,
-        _guard: Guard<'_>,
-        _checks: &C,
+        target: &LandingTarget,
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
     ) -> Result<(Submission, LandingAttempt)> {
-        Err(Error::Unsupported("merge_at_head".into()))
+        self.land_at_head(target, main, guard, checks).await
     }
 
+    /// A landing here is never accepted for later: there is nothing to poll.
     async fn poll_merge(&self, _repo: &str, _number: u64, _request_id: &str) -> Result<MergePoll> {
         Err(Error::Unsupported("poll_merge".into()))
+    }
+
+    async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
+        self.resume(target, guard).await
     }
 
     // Slice 2b's entries (#830) are #832's second pull request: until it lands each is
