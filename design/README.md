@@ -14,6 +14,8 @@ ours: that is its answer to O7.
 4. Components, one page each:
    [hub](components/hub.md),
    [bridge](components/bridge.md),
+   [seat model](components/seat-model.md),
+   [model wrapper](components/model-wrapper.md),
    [seats](components/seats.md),
    [coordinator](components/coordinator.md),
    [review](components/review.md),

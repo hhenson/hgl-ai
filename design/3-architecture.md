@@ -18,6 +18,8 @@ flowchart TB
 
     subgraph WorkHosts["Work hosts: Linux, macOS, Windows"]
         Bridge[Bridge]
+        Seat[Seat models]
+        Wrapper[Model wrapper]
         Agents[Agent turns<br/>vendor CLIs]:::tool
         Builder[Builder]
     end
@@ -30,8 +32,10 @@ flowchart TB
     Landing <--> Hub
     Hub <--> Bridge
     Hub <--> Builder
-    Bridge --> Agents
-    Bridge -- "branches, pull requests" --> Forge
+    Bridge <--> Seat
+    Seat <--> Wrapper
+    Wrapper --> Agents
+    Seat -- "branches, pull requests" --> Forge
     Coord -- "reads" --> Forge
     Landing -- "merges" --> Forge
     Builder -- "fetches" --> Forge
@@ -42,8 +46,11 @@ flowchart TB
 
 Solid boxes are ours. Dashed boxes are established tools we lean on.
 
-- Agents reach nothing but their bridge. They do not talk to each other, to the forge or to
-  the owner. They send notes through the hub and ask the bridge for everything else.
+- On a work host a turn passes through three layers. The bridge routes notes and tracks
+  seats. The seat model holds the role's logic: it prepares the task, then checks and files
+  the result. The model wrapper runs the model.
+- Agents reach nothing but their seat model. They do not talk to each other, to the forge or
+  to the owner.
 - The hub host runs the shared services. Work hosts run agents and builds. One machine can
   be both.
 - The forge is the record. The hub is transport: nothing that decides a matter lives only
@@ -57,7 +64,7 @@ flowchart LR
     Issue([Issue]) --> Triage[Triage<br/>labels and sizes it]
     Triage --> Assign(Coordinator<br/>gives it to a free seat)
     Assign --> Write[Implementor<br/>writes the change]
-    Write --> Push(Bridge<br/>pushes, opens the pull request)
+    Write --> Push(Seat model<br/>commits, pushes, opens the pull request)
     Push --> Build(Builder<br/>builds and tests)
     Build -- "fail" --> Write
     Build -- "pass" --> Route(Coordinator<br/>pre-checks, picks a reviewer)
@@ -90,7 +97,9 @@ seats.
 | Component | Purpose | Why it must exist | Leans on | Ours |
 | --- | --- | --- | --- | --- |
 | [Hub](components/hub.md) | Carries notes and shared state between hosts. | Agents on different machines and vendors must hand work over without polling or talking directly. (O1, O2, O5) | NATS JetStream | The kinds of note. What the shared state means. |
-| [Bridge](components/bridge.md) | Starts an agent turn when a note arrives. Owns its worktree and its branch. | An idle agent must cost nothing. Branch work must be done one way, not re-invented by each agent. (O1, O2) | git, the vendors' agent CLIs, systemd and launchd, OS sandboxes | When a turn starts, what it is given, what it may ask for. |
+| [Bridge](components/bridge.md) | Delivers notes to the right seat, tracks which seats are live, and starts, stops and hands them over. | Work must reach a seat without a model polling, and an upgrade must lose nothing. (O1, O2, O5) | The hub, systemd and launchd | The host's seat table. |
+| [Seat model](components/seat-model.md) | Holds each role's logic: prepares the task, then checks and files the result. | The model should only think. Branch, forge and checking work must be done one way, by tools. (O1, O2, O3, O8) | git, the forge's API | Shared steps, and one seat model per role. |
+| [Model wrapper](components/model-wrapper.md) | Runs any vendor's model behind one interface, watches it and reports how it ended. | Vendors change. Limits, failures and costs must be seen the same way for all of them. (O1, O2, O6) | The vendors' agent CLIs, OS limits and sandboxes | One adapter per vendor. |
 | [Seats](components/seats.md) | Gives each kind of work to the right model, inside a fixed role. | Strong models are scarce. Judgement belongs where it is needed and nowhere else. (O1, O3, O4) | The agent CLIs' skill files | The roles, the one skill, the controller's runbook. |
 | [Coordinator](components/coordinator.md) | Runs the routine flow by rules. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The forge's API, the hub | The routing rules. |
 | [Review](components/review.md) | Catches defects before `main`, at the least cost. | AI-written code needs a check by a different model, and that check must not repeat itself. (O3, O1) | The forge's pull-request reviews | Independence, risk tiers, pre-checks. |
