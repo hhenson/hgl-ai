@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::transport::{Accept, Boxed, Method, Reply, Transport};
+#[cfg(feature = "integration-tests")]
 use crate::forge::{
     BranchPull, BranchPulls, CommentRecord, HeadCommit, IssueSummary, OpenPull, OpenPullEvidence,
     PullIdentity,
@@ -297,6 +298,7 @@ impl Fake {
         self.set(|s| s.on_repo_read.push((n, Box::new(hook))));
     }
 
+    #[cfg(feature = "integration-tests")]
     fn on_reviews_read(&self, n: usize, hook: impl FnOnce() + Send + 'static) {
         self.set(|s| s.on_reviews_read.push((n, Box::new(hook))));
     }
@@ -1137,11 +1139,13 @@ async fn landing_errors_carry_no_credential() {
 /// The landing entries and the pull request, thread and comment reads by the Forgejo
 /// provider; the gate's other evidence (covered against Forgejo by the 3a conformance cases)
 /// by the stub.
+#[cfg(feature = "integration-tests")]
 struct Split<'a> {
     real: ForgejoForge<'a>,
     stub: StubForge,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Forge for Split<'_> {
     fn git_read_token(&self) -> Option<&str> {
         self.real.git_read_token()
@@ -1343,11 +1347,13 @@ impl Forge for Split<'_> {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn split(fx: &Fx) -> Split<'static> {
     split_over(fx, fx.forge())
 }
 
 /// The split over `real`, the lander's Forgejo provider as built for this test.
+#[cfg(feature = "integration-tests")]
 fn split_over<'a>(fx: &Fx, real: ForgejoForge<'a>) -> Split<'a> {
     let stub = StubForge::ready();
     let head = fx.repos.head(7);
@@ -1362,6 +1368,7 @@ fn split_over<'a>(fx: &Fx, real: ForgejoForge<'a>) -> Split<'a> {
     Split { real, stub }
 }
 
+#[cfg(feature = "integration-tests")]
 fn land_opts() -> LandOpts {
     LandOpts {
         timeout: Duration::from_secs(10),
@@ -1374,6 +1381,7 @@ fn land_opts() -> LandOpts {
 }
 
 /// `landed.log`'s lines for `alpha #n`.
+#[cfg(feature = "integration-tests")]
 async fn logged(bus: &Bus, n: u64) -> Vec<String> {
     bus.state_get(crate::state::KEY_LANDED)
         .await
@@ -1388,6 +1396,7 @@ async fn logged(bus: &Bus, n: u64) -> Vec<String> {
 ///
 /// Limit (#926): activating landed repository configuration still reads GitHub, so the
 /// landing ends PARTIAL at that step and only those reads reach GitHub.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landing_finishes_once() {
     let Some(h) = crate::live_tests::hub() else {
@@ -1474,6 +1483,7 @@ async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landin
 /// FORGE-5 on live JetStream: a thread the owner opens after a clean receipt blocks the
 /// landing although the hub holds no record of it yet (the forge is read, not a mirror);
 /// a thread list cut short refuses it.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_owner_thread_without_a_record_blocks_the_landing() {
     let Some(h) = crate::live_tests::hub() else {
@@ -1608,6 +1618,7 @@ async fn a_head_pushed_in_the_last_window_is_reported_and_left_open() {
 }
 
 /// r15 P1 on #931: the landing's adapter keeps FORGE-5's records in the hub.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn the_landing_adapter_keeps_finding_records_in_the_hub() {
     let Some(h) = crate::live_tests::hub() else {
@@ -1637,6 +1648,7 @@ async fn the_landing_adapter_keeps_finding_records_in_the_hub() {
 /// r15 P1 on #931, live JetStream: an owner's thread whose hub record covers its newest
 /// comment does not block (the gate's read and the read at landing); the same thread
 /// without the hub does.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_thread_its_record_resolved_does_not_block_the_landing() {
     let Some(h) = crate::live_tests::hub() else {
