@@ -1017,6 +1017,47 @@ pub(crate) async fn push_destination(
         .map_err(|_| Error::Invalid("could not resolve the push destination".into()))
 }
 
+/// Whether Git would send an `Authorization` header of its own configuration
+/// (`http.extraHeader`, plain or scoped to the URL) with a push of the repository at `path`
+/// to `url`. Such a header authenticates the push as whoever it names, whatever credential
+/// the push is given, so a caller that binds the push to a writer must refuse it.
+pub(crate) async fn push_carries_configured_authorization(
+    path: &Path,
+    url: &str,
+    extra_env: &[(String, String)],
+) -> Result<bool> {
+    // HTTP configuration applies only to HTTP(S) destinations; a local path has none.
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Ok(false);
+    }
+    let mut cmd = publication_command(path, extra_env);
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        cmd.arg("--git-dir=.")
+            .args(["config", "--get-urlmatch", "http", url])
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Invalid("reading the push's HTTP configuration timed out".into()))?
+    .map_err(|_| Error::Invalid("could not run git".into()))?;
+    match out.status.code() {
+        // No `http.*` setting applies to the URL.
+        Some(1) => Ok(false),
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            key.eq_ignore_ascii_case("http.extraheader")
+                && value
+                    .trim_start()
+                    .get(..14)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("authorization:"))
+        })),
+        _ => Err(Error::Invalid(
+            "could not read the push's HTTP configuration".into(),
+        )),
+    }
+}
+
 pub(crate) async fn push_with_lease_classified(
     path: &Path,
     url: &str,

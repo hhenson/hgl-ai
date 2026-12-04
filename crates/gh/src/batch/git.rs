@@ -219,6 +219,15 @@ impl Git {
                 "Git would push the batch to another destination than the one verified; publication refused",
             ));
         }
+        // An Authorization header from Git's own HTTP configuration would authenticate the push
+        // as whoever it names, not as the writer the batch verified.
+        if crate::train::history::push_carries_configured_authorization(self.0.path(), url, env)
+            .await?
+        {
+            return Err(invalid(
+                "Git's configuration adds its own Authorization header to the batch push; publication refused",
+            ));
+        }
         Ok(())
     }
 
@@ -277,8 +286,8 @@ mod tests {
     }
 
     /// Global Git configuration with `lines`, as the batch's environment would carry it.
-    fn global(dir: &std::path::Path, lines: &str) -> Vec<(String, String)> {
-        let file = dir.join("global.gitconfig");
+    fn global(dir: &std::path::Path, name: &str, lines: &str) -> Vec<(String, String)> {
+        let file = dir.join(format!("{name}.gitconfig"));
         std::fs::write(&file, lines).unwrap();
         vec![
             ("GIT_CONFIG_GLOBAL".into(), file.display().to_string()),
@@ -296,7 +305,7 @@ mod tests {
         let elsewhere = bare();
         let batch = Git(bare());
 
-        let plain = global(scratch.path(), "");
+        let plain = global(scratch.path(), "plain", "");
         batch.check_push_destination_in(url, &plain).await.unwrap();
 
         let rewrite = format!(
@@ -304,11 +313,15 @@ mod tests {
             elsewhere.path().display()
         );
         for (key, env) in [
-            ("pushInsteadOf", global(scratch.path(), &rewrite)),
+            (
+                "pushInsteadOf",
+                global(scratch.path(), "push-rewrite", &rewrite),
+            ),
             (
                 "insteadOf",
                 global(
                     scratch.path(),
+                    "fetch-rewrite",
                     &rewrite.replace("pushInsteadOf", "insteadOf"),
                 ),
             ),
@@ -322,7 +335,7 @@ mod tests {
         // The same configuration sends a real push elsewhere: the check and the push agree.
         let tree = git(batch.0.path(), &["mktree"]);
         let commit = git(batch.0.path(), &["commit-tree", &tree, "-m", "c"]);
-        let env = global(scratch.path(), &rewrite);
+        let env = global(scratch.path(), "push-rewrite", &rewrite);
         crate::train::history::push_with_lease_in(
             batch.0.path(),
             url,
@@ -338,5 +351,44 @@ mod tests {
             git(elsewhere.path(), &["rev-parse", "refs/heads/probe"]),
             commit
         );
+    }
+
+    /// r6 6200: an `Authorization` header from Git's own HTTP configuration would
+    /// authenticate the push as whoever it names; the batch refuses it before any write.
+    /// Other headers, and headers scoped to other URLs, do not stop publication.
+    #[tokio::test]
+    async fn a_configured_authorization_header_refuses_publication() {
+        let url = "https://github.com/owner/demo.git";
+        let scratch = tempfile::tempdir().unwrap();
+        let batch = Git(bare());
+        for (name, lines, refused) in [
+            (
+                "scoped",
+                "[http \"https://github.com/owner/demo.git\"]\n\textraHeader = Authorization: Basic eA==\n",
+                true,
+            ),
+            (
+                "unscoped",
+                "[http]\n\textraHeader = authorization: bearer other-writer\n",
+                true,
+            ),
+            (
+                "other-url",
+                "[http \"https://forge.example.test\"]\n\textraHeader = Authorization: Basic eA==\n",
+                false,
+            ),
+            (
+                "other-header",
+                "[http]\n\textraHeader = X-Trace: 1\n",
+                false,
+            ),
+        ] {
+            let env = global(scratch.path(), name, lines);
+            assert_eq!(
+                batch.check_push_destination_in(url, &env).await.is_err(),
+                refused,
+                "{name}"
+            );
+        }
     }
 }
