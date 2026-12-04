@@ -15,7 +15,7 @@ flowchart LR
     Bridge <--> Role[Role<br/>prepares, finishes, checks]
     Role <--> Seat[Seat<br/>runs the model]
     Seat <--> CLI[Vendor CLI]:::tool
-    Role -- "worktree, branch, pull request" --> Forge[(Forge)]:::tool
+    Role -- "git push" --> Forge[(Forge)]:::tool
 
     classDef tool stroke-dasharray: 5 5
 ```

@@ -17,7 +17,7 @@ Read the four parts in order.
    [coordinator](components/coordinator.md),
    [review](components/review.md),
    [builder](components/builder.md),
-   [forge](components/forge.md),
+   [forge](components/forge.md) (with the forge adaptor),
    [landing](components/landing.md),
    [owner channel](components/owner-channel.md),
    [usage](components/usage.md),
@@ -48,6 +48,7 @@ Read the four parts in order.
 | Run | A seat running its model once, inside a turn: a prompt in, an answer out. |
 | Worktree | A separate checkout of a repository, made for one task. |
 | Forge | The service that holds the repositories, issues and pull requests. |
+| Forge adaptor | The one part that writes to the forge: it records the events other parts publish, and brings the forge's own events to the hub. |
 | Ready | An author's statement that a pull request is ready for review at a named commit, made only after the builder's verdict for that commit passes. |
 | Blocked | A role's statement that a task waits on a question or a refusal. |
 | Receipt | A reviewer's result for one commit: clean, or a list of findings. |
@@ -55,5 +56,5 @@ Read the four parts in order.
 | Recipe | A repository's list of build and test steps. |
 | Verdict | A builder's result for one commit, on one `main`, under one recipe: pass, fail or not run. |
 | Train | The ordered line of approved changes, each built on those ahead of it. |
-| Lander | The service that runs the train and posts the gate status. The forge does the merge. |
+| Lander | The service that runs the train and publishes the gate status. The forge does the merge. |
 | Gate | The checks made before any merge: the forge's own, and one status from the lander for the rest. |

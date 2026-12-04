@@ -46,7 +46,7 @@ implementor asks for one.
    trio is never built twice. A build of an uncommitted worktree helps the implementor but
    gives no verdict. (O1, O3)
 7. **Only a builder states a build result.** No agent can write a verdict. The builder
-   puts each verdict on the forge as a commit status. (O3, O5)
+   publishes each verdict, and the forge adaptor records it as a commit status. (O3, O5)
 8. **Not run is not a failure.** A missing tool, a full disk or a host that is away gives
    "not run" with its reason. That goes to whoever keeps the builders, not to the author.
    (O1, O2)

@@ -38,10 +38,10 @@ flowchart LR
    Both show the same threads. (O4)
 5. **Status without asking.** A short report at a regular interval and after a notable
    event: what landed, what is in flight, what is blocked, what changed. (O1, O5)
-6. **A decision reaches the record.** An owner's answer that decides something is posted
-   once on the issue it concerns, in the owner's words, by the console, or by the operator
-   when it relays it. Until it is posted it is not a
-   rule. Once posted it is not asked again. (O4, O8)
+6. **A decision reaches the record.** An owner's answer that decides something is
+   published by the console, or by the operator when it relays it. The forge adaptor
+   records it once on the issue it concerns, in the owner's words. Until it is recorded it
+   is not a rule. Once recorded it is not asked again. (O4, O8)
 7. **Only the owner speaks as the owner.** The console needs a sign-in. No agent and no
    other service can send the owner's words. The operator only relays them (feature 12).
    (O4)
@@ -92,5 +92,5 @@ brings back what needs the owner.
 ```
 
 The owner, at the operator's prompt: "land it". The operator lands `demo #189` at its
-reviewed head, posts "owner, relayed by the operator: land" on the issue, and tells the
-controller to release its hold.
+reviewed head and publishes "owner, relayed by the operator: land", which the forge
+adaptor records on the issue. It tells the controller to release its hold.

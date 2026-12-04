@@ -14,6 +14,7 @@ flowchart TB
         Hub[(Hub<br/>NATS JetStream)]:::tool
         Coord[Coordinator]
         Landing[Landing<br/>gate and train]
+        Adaptor[Forge adaptor]
         Forge[(Forge<br/>Forgejo)]:::tool
     end
 
@@ -38,9 +39,10 @@ flowchart TB
     Bridge <--> Role
     Role <--> Seat
     Seat <--> CLI
-    Role -- "branches, pull requests" --> Forge
-    Coord -- "reads" --> Forge
-    Landing -- "readies changes" --> Forge
+    Hub <--> Adaptor
+    Adaptor -- "records; brings events back" --> Forge
+    Role -- "git push" --> Forge
+    Landing -- "updates branches" --> Forge
     Builder -- "fetches" --> Forge
     Forge -- "release" --> GitHub
 
@@ -57,7 +59,8 @@ Solid boxes are ours. Dashed boxes are established tools we lean on.
   result. The seat is the worker that runs the model.
 - Agents reach nothing but their role. They do not talk to each other, to the forge or
   to the owner.
-- The forge is the record, and it does the merges. The hub is transport.
+- The forge is the record, and it does the merges. The hub is transport. Parts publish
+  what they decide as events; the forge adaptor alone records them on the forge.
 - GitHub is the public face. It changes only when the owner releases.
 
 ## A change, from issue to `main`
@@ -109,7 +112,7 @@ AI session at the owner's side. The rest are [roles](components/roles.md), each 
 | [Coordinator](components/coordinator.md) | Runs the routine flow by rules, review included. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The forge's API, the hub | The routing rules and the review rules: independence, risk tiers, which reviewer, full or delta. |
 | [Review](components/review.md) | Catches defects before `main`, at the least cost: mechanical pre-check, an optional light-model pre-check, then a model review. | AI-written code needs a check by a different model, and that check must not repeat itself. (O1, O3) | The forge's pull-request reviews | The pre-checks, what a reviewer does, the request and the receipt. |
 | [Builder](components/builder.md) | Builds and tests every change, by tool, on every platform. Reports in a few lines. Debugs a failure on request. | A build is mechanical: an implementor never builds, and no model runs a build or reads its log unless asked to debug. (O1, O3) | Each repository's build tools and debuggers, ssh, the forge's commit statuses | Recipes, summaries, verdicts, the debug request and report. |
-| [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. Part of hgl-ai, installed and configured by it. | The fleet's volume needs a record we control, and its protections enforce our rules for `main`. (O2, O3, O4, O7) | Forgejo. GitHub for the public face and publishing. git | Its whole configuration and operation. One interface to any forge. The release back to GitHub. |
+| [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. Part of hgl-ai, installed and configured by it. | The fleet's volume needs a record we control, and its protections enforce our rules for `main`. (O2, O3, O4, O7) | Forgejo. GitHub for the public face and publishing. git | Its whole configuration and operation. The forge adaptor, which records events and brings the forge's events back, through one interface to any forge. The release back to GitHub. |
 | [Landing](components/landing.md) | Gets approved changes onto `main` in order, each proven on the `main` it lands on. The lander runs the train. The forge does the merge. | Changes that pass alone can still break `main` together. (O1, O2, O3) | Forgejo's merge at a named head, merge when checks pass, branch protection and required statuses | The lander: the train, the checks the forge cannot express, what follows a merge. |
 | [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it: the console, Slack, or the operator, a local AI session at the owner's side. | The owner must decide and see without reading logs or asking an agent to explain. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages, a local agent session | The console. The operator's inbox, skill and limits. |
 | [Usage](components/usage.md) | Knows what each subscription has left and what the work costs. | Tokens cannot be reduced if they are not counted. (O1, O5) | Each vendor CLI's own usage report | One record per account, the forecast, the cost of a landed change. |

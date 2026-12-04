@@ -31,7 +31,7 @@ rule                                     done by
 order, and building on those ahead       lander: the train
 merge at exactly the reviewed commit     forge: merge only at a named head
 builds pass on the current main          forge: required statuses
-                                         lander: posts them for the train's builds
+                                         lander: publishes them for the train's builds
 the review the risk needs                forge: required approvals
                                          lander: which approval counts
 a receipt carried over a clean merge     lander: the gate status
@@ -55,8 +55,9 @@ after the merge: pins, recipes, seats    lander
    (O1, O2)
 4. **One gate, one answer.** The lander works out the checks the forge cannot express: a
    receipt that carried over a clean merge, the review depth the risk needs, no open
-   blocking thread, the owner's bar. It posts them to the forge as one required status,
-   the gate status. The answer is "would merge", or one line saying why not. (O3, O5, O8)
+   blocking thread, the owner's bar. It publishes them as one gate status, which the forge
+   adaptor sets as a required status. The answer is "would merge", or one line saying
+   why not. (O3, O5, O8)
 5. **Authors do not chase `main`.** Bringing a change up to date is done by the lander. A
    change that merges cleanly keeps its receipt. Only a real conflict goes back to an
    author, and only for the next change in line. (O1)
