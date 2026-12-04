@@ -1898,6 +1898,7 @@ pub(crate) mod fake {
             }
         };
     }
+    #[cfg(feature = "integration-tests")]
     pub(crate) use scripted_landing;
 
     #[derive(Default)]

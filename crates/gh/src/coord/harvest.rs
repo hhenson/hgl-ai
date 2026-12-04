@@ -149,19 +149,24 @@ async fn schedule(b: &Bus, s: &Settings, now: DateTime<Utc>, lock: &LandLock) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "integration-tests")]
     use crate::live_tests::{bus, hub};
+    #[cfg(feature = "integration-tests")]
     use crate::testutil::settings;
 
+    #[cfg(feature = "integration-tests")]
     fn settings_for_harvest() -> Settings {
         let mut s = settings();
         s.repos = vec![REPO.into()];
         s
     }
 
+    #[cfg(feature = "integration-tests")]
     fn time() -> DateTime<Utc> {
         "2026-11-30T12:00:00Z".parse().unwrap()
     }
 
+    #[cfg(feature = "integration-tests")]
     async fn assignments(b: &Bus) -> Vec<Note> {
         b.read_page(&[Seat::new("architect").unwrap()], 1, 10)
             .await
@@ -181,6 +186,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn harvest_two_coordinators_share_one_schedule_and_follow_period_changes() {
         let Some(h) = hub() else { return };
@@ -232,6 +238,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn harvest_restarts_after_reservation_and_after_publish() {
         for sent in [false, true] {

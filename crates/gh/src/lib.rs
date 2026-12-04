@@ -534,7 +534,7 @@ impl Settings {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 mod live_tests;
 
 #[cfg(test)]

@@ -1058,7 +1058,7 @@ async fn finish<F: Forge, G: Gh>(
 /// their first `created_at` (so the hub drops copies) and a comment already posted is not
 /// posted again. Also returns what `main` gained.
 #[allow(clippy::too_many_arguments)]
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn after_merge<G: Gh>(
     gh: &G,
     s: &Settings,
