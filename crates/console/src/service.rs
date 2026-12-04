@@ -920,53 +920,17 @@ pub(crate) mod tests {
         }
     }
 
-    struct Server(std::process::Child, #[allow(dead_code)] tempfile::TempDir);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     /// A token hub from `PATH` on a free port; `None` (skipped) without `nats-server`.
-    fn hub() -> Option<(Server, String, String)> {
-        let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())?;
-        let d = tempfile::tempdir().unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+    fn hub() -> Option<(hgl_ai_test_hub::TestHub, String, String)> {
         let token = format!("t{}", std::process::id());
         // The installed hub's payload limit, so a note at the bus's limit goes through.
-        let conf = d.path().join("nats.conf");
-        std::fs::write(&conf, "max_payload: 4MB\n").unwrap();
-        let child = std::process::Command::new(bin)
-            .arg("-c")
-            .arg(&conf)
-            .args([
-                "-js",
-                "-a",
-                "127.0.0.1",
-                "-p",
-                &port.to_string(),
-                "--auth",
-                &token,
-                "-sd",
-            ])
-            .arg(d.path().join("store"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let s = Server(child, d);
-        assert!((0..200).any(|_| {
-            std::thread::sleep(Duration::from_millis(50));
-            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-        }));
-        Some((s, format!("nats://127.0.0.1:{port}"), token))
+        let inner = hgl_ai_test_hub::HubOptions::flags()
+            .auth_token(&token)
+            .conf_snippet("max_payload: 4MB\n")
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some((inner, url, token))
     }
 
     /// A thread past the bucket's value limit: two 600 KiB replies fold, the record stays

@@ -481,7 +481,7 @@ async fn tree_remove_waits_for_the_registry_lock() {
 }
 
 struct Hub {
-    child: Child,
+    inner: hgl_ai_test_hub::TestHub,
     url: String,
     token: String,
 }
@@ -489,67 +489,33 @@ struct Hub {
 impl Hub {
     fn start(dir: &Path) -> Option<Hub> {
         let token = format!("br{}", std::process::id());
-        let store = dir.join("store");
-        let mut args: Vec<&std::ffi::OsStr> = [
-            "-js",
-            "-a",
-            "127.0.0.1",
-            "-p",
-            "-1",
-            "--auth",
-            &token,
-            "-sd",
-        ]
-        .into_iter()
-        .map(std::ffi::OsStr::new)
-        .collect();
-        args.push(store.as_os_str());
-        Self::start_with(dir, &args, token.clone())
+        let inner = hgl_ai_test_hub::HubOptions::flags()
+            .dir(dir)
+            .auth_token(&token)
+            .log_file(dir.join("nats-test.log"))
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some(Hub { inner, url, token })
     }
 
-    fn start_with(dir: &Path, args: &[&std::ffi::OsStr], token: String) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
-        let log = dir.join("nats-test.log");
-        let mut child = Command::new(bin)
-            .args(args)
-            .arg("--ports_file_dir")
-            .arg(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.join(format!("nats-server_{}.ports", child.id()));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                child.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "nats-server did not report its port: {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        Some(Hub { child, url, token })
+    #[cfg(feature = "integration-tests")]
+    fn start_conf(dir: &Path, conf: String, token: String) -> Option<Hub> {
+        let inner = hgl_ai_test_hub::HubOptions::conf(conf)
+            .dir(dir)
+            .log_file(dir.join("nats-test.log"))
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some(Hub { inner, url, token })
     }
-}
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn pid(&self) -> u32 {
+        self.inner.pid()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop();
     }
 }
 
@@ -1275,19 +1241,19 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
                 .success()
         )
     };
-    signal("-STOP", hub.child.id());
+    signal("-STOP", hub.pid());
     let cut = Instant::now();
     let stopped = loop {
         if !running(agent) {
             break cut.elapsed();
         }
         if cut.elapsed() > Duration::from_secs(30) {
-            signal("-CONT", hub.child.id());
+            signal("-CONT", hub.pid());
             panic!("the turn outlived the partition\n{}", log());
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    signal("-CONT", hub.child.id());
+    signal("-CONT", hub.pid());
     // The last confirmed refresh was at most a sixth of max_age before the cut.
     assert!(
         stopped < max_age - max_age / 6,
@@ -1568,8 +1534,7 @@ fn bridge_shuts_down_when_the_hub_stops() {
     until("seat advertised", 20, &log, || {
         out(&hgl(&p, &["hosts"]).output().unwrap()).contains("w1 implementor/codex")
     });
-    hub.child.kill().unwrap();
-    hub.child.wait().unwrap();
+    hub.stop();
     stop_bridge(bridge, &log);
 }
 
@@ -1600,19 +1565,14 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         let cb_cred = users
             .issue("controller-bridge", HubRole::ControllerBridge, false)
             .unwrap();
-        let nats_conf = root.join("nats.conf");
         std::fs::create_dir_all(root.join("store")).unwrap();
         let auth = if accounts {
             Auth::Accounts(&users)
         } else {
             Auth::Users(&users)
         };
-        let conf = render_conf("127.0.0.1", 0, &root.join("store"), &auth)
-            .replace("port: 0\n", "port: -1\n");
-        std::fs::write(&nats_conf, conf).unwrap();
-        let Some(hub) =
-            Hub::start_with(root, &["-c".as_ref(), nats_conf.as_os_str()], String::new())
-        else {
+        let conf = render_conf("127.0.0.1", 0, &root.join("store"), &auth);
+        let Some(hub) = Hub::start_conf(root, conf, String::new()) else {
             panic!("the integration tier needs nats-server on PATH");
         };
         let admin = Bus::connect_with(&hub.url, parse_credential(&admin_cred).unwrap())

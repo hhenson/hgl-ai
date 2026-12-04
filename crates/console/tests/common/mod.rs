@@ -4,9 +4,8 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ use hgl_ai_config::{AppleOAuth, Config, Console, GithubOAuth, GoogleOAuth, Perso
 use hgl_ai_console::App;
 use hgl_ai_install::nats::{Auth, Websocket, render_conf_ws};
 use hgl_ai_install::users::{Registry, Role};
+use hgl_ai_test_hub::{HubOptions, TestHub};
 use webauthn_authenticator_rs::WebauthnAuthenticator as _;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse, Url};
@@ -505,17 +505,8 @@ pub fn path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// A `nats-server` of the test's own, stopped when dropped.
-pub struct Server(Child);
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 pub struct Hub {
-    _server: Server,
+    _inner: TestHub,
     _dir: tempfile::TempDir,
     pub url: String,
     pub creds: std::collections::BTreeMap<&'static str, Credential>,
@@ -523,14 +514,6 @@ pub struct Hub {
     pub cred_files: std::collections::BTreeMap<&'static str, PathBuf>,
     /// The WebSocket listener's port, if the hub has one.
     pub ws_port: Option<u16>,
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A hub on loopback with the `hub` (seat), `console`, `viewer` and `hub-admin` users;
@@ -541,13 +524,7 @@ pub fn start_hub() -> Option<Hub> {
 
 /// [`start_hub`] with a WebSocket listener for pages of `ws_origin`.
 pub fn start_hub_with(ws_origin: Option<&str>) -> Option<Hub> {
-    let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("nats-server"))
-        .find(|p| p.is_file());
-    let Some(bin) = bin else {
-        eprintln!("skipped: nats-server is not on PATH");
-        return None;
-    };
+    hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
     let dir = tempfile::tempdir().unwrap();
     let mut reg = Registry::default();
     let mut creds = std::collections::BTreeMap::new();
@@ -564,44 +541,31 @@ pub fn start_hub_with(ws_origin: Option<&str>) -> Option<Hub> {
         write_secret(&f, &t);
         cred_files.insert(n, f);
     }
-    let port = free_port();
     let ws = ws_origin.map(|o| Websocket {
-        port: free_port(),
+        port: 0,
         origins: vec![o.to_string()],
     });
-    let conf = dir.path().join("nats.conf");
     std::fs::create_dir_all(dir.path().join("store")).unwrap();
-    std::fs::write(
-        &conf,
-        render_conf_ws(
-            "127.0.0.1",
-            port,
-            &dir.path().join("store"),
-            &Auth::Users(&reg),
-            ws.as_ref(),
-        ),
-    )
-    .unwrap();
-    let child = Command::new(bin)
-        .arg("-c")
-        .arg(&conf)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let server = Server(child);
-    let up = (0..200).any(|_| {
-        std::thread::sleep(Duration::from_millis(50));
-        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
-    });
-    assert!(up, "nats-server did not start");
+    let conf = render_conf_ws(
+        "127.0.0.1",
+        0,
+        &dir.path().join("store"),
+        &Auth::Users(&reg),
+        ws.as_ref(),
+    );
+    let inner = HubOptions::conf(conf)
+        .dir(dir.path())
+        .require(cfg!(feature = "integration-tests"))
+        .try_start()?;
+    let url = inner.url().to_string();
+    let ws_port = inner.ws_port();
     Some(Hub {
-        _server: server,
+        _inner: inner,
         _dir: dir,
-        url: format!("nats://127.0.0.1:{port}"),
+        url,
         creds,
         cred_files,
-        ws_port: ws.map(|w| w.port),
+        ws_port,
     })
 }
 
