@@ -77,7 +77,8 @@ The watcher looks for what is stuck. The coordinator does not.
     picture and publishes a `stall` event for whatever is stuck: a pull request that waits
     too long, an idle seat beside ready work, an unread controller inbox, a disk that is
     filling, a schedule that did not run. It names no receiver. The controller subscribes
-    and acts, and the [notifier](owner-channel.md#the-notifier) alerts the owner.
+    and acts. If the stall is still there on a later tick, the
+    [notifier](owner-channel.md#the-notifier) alerts the owner.
     (O2, O5, O8)
 
 ## Never

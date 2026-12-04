@@ -48,8 +48,8 @@ implementor asks for one.
 7. **Only a builder states a build result.** No agent can write a verdict. The builder
    publishes each verdict, and the forge adaptor records it as a commit status. (O3, O5)
 8. **Not run is not a failure.** A missing tool, a full disk or a host that is away gives
-   "not run" with its reason. That goes to whoever keeps the builders, not to the author.
-   (O1, O2)
+   "not run" with its reason, published as an event. The controller and the watcher pick
+   it up; it is not sent to the author. (O1, O2)
 9. **The changed paths choose the steps.** A change to documents does not run the test
    suite. (O1)
 10. **A build stays inside limits and cleans up.** Memory and time are capped. Build output

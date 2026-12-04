@@ -86,7 +86,8 @@ knows of it.
 
 16. **Events in, notifications out.** The notifier subscribes to `question`, `stall` and
     `merged` events and to the [scheduler](scheduler.md)'s ticks. It pushes what is urgent
-    at once: a question that blocks work, a stall. On a tick it sends the digest of the
+    at once: a question that blocks work, or a stall the controller has not cleared by the
+    next tick. On a tick it sends the digest of the
     rest. On a tick, and after a notable event, it writes the status report. (O2, O4, O5)
 
 ## Never

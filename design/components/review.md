@@ -71,7 +71,8 @@ Not checked: Windows.
 9. **The receipt names its writer:** the seat and the model. (O3)
 10. **Rounds are counted.** The reviewer role publishes each receipt, and the forge adaptor
     brings each `merged` event. From these the [usage service](usage.md) counts the rounds
-    of review each landed change took. It also counts any defect that escaped. (O1, O5)
+    of review each landed change took. Triage publishes an `escaped` event when it files a
+    defect traced to a landed change, and usage counts those too. (O1, O5)
 
 ## Never
 

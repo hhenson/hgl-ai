@@ -14,8 +14,8 @@ projector.
    even if its host was off or restarting. None is lost and none is acted on twice, so a
    restart never stalls or repeats work. (O2)
 2. **Notes and events are short and typed.** A note is addressed to a seat or a service:
-   assign, review, sendback, landed. An event names no receiver: ready, receipt, verdict,
-   blocked, question, merged. Each is one of a few kinds, and one about code names the
+   assign, review, sendback. An event names no receiver: ready, receipt, verdict, blocked,
+   question, merged, escaped. Each is one of a few kinds, and one about code names the
    exact commit. A tool can act on it without a model reading prose. (O1, O8)
 3. **One shared picture.** Where `main` is, the open pull requests, who works on what, build
    results, the train and usage are each held once. The
