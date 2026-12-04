@@ -1,49 +1,63 @@
-use hgl_ai_proto::{TreeRecord, check_branch, check_head};
-use serde_json::Value;
+use hgl_ai_proto::{TreeRecord, check_branch};
 
-use crate::exec::{self, Gh};
-use crate::forge::{self, Forge as _, ForgeWrite as _, NewPullRequest};
+use crate::exec::Gh;
+use crate::forge::{self, BranchPulls, Forge, ForgeWrite as _, NewPullRequest, PullIdentity};
 use crate::{Error, Result, gate, invalid, precheck, redacted_gh_error, state, tier};
 
 use super::{Batch, Drop, LandLock, Member, MemberHead, Service};
 
-const MAX_RESPONSE: usize = 8 * 1024 * 1024;
-
 impl<G: Gh> Service<'_, G> {
-    fn repo_path(&self, suffix: &str) -> String {
-        format!("repos/{}/{suffix}", self.settings.full(self.repo))
+    fn forge(&self) -> Result<crate::forge::Adapter<'_, G>> {
+        crate::forge::for_repo(self.gh, self.settings, self.repo)
     }
 
-    async fn pages(&self, path: &str, paginate: bool) -> Result<Vec<Value>> {
-        let text = self.gh.read_bounded(path, paginate, MAX_RESPONSE).await?;
-        exec::parse_stream("batch GitHub response", &text)
-            .map_err(redacted_gh_error("invalid batch GitHub response"))
-    }
-
-    async fn get(&self, path: &str) -> Result<Value> {
-        let mut pages = self.pages(path, false).await?;
-        if pages.len() != 1 {
-            return Err(invalid("expected one batch GitHub response"));
+    /// Where the batch's Git push goes: this repository's GitHub HTTPS URL at the default API
+    /// (where Git authenticates through `gh`), or a local rehearsal path. Anything else is
+    /// refused before publication.
+    fn publication_target(&self) -> Result<()> {
+        let resolved = self.settings.resolved_repo(self.repo);
+        // The API writes are made as the repository's own credential when one is configured
+        // (#831), but the Git push authenticates through the executor: two principals.
+        if self
+            .settings
+            .role_credential_for(self.repo)
+            .token_file
+            .is_some()
+        {
+            return Err(invalid(
+                "batch publication needs the Git push and the API writes made as one principal; this repository has its own write credential",
+            ));
         }
-        Ok(pages.remove(0))
-    }
-
-    async fn list(&self, path: &str) -> Result<Vec<Value>> {
-        let pages = self.pages(path, true).await?;
-        if pages.is_empty() || pages.iter().any(|v| !v.is_array()) {
-            return Err(invalid("invalid batch GitHub list"));
+        if !resolved.is_default_github_api() {
+            return Err(invalid(
+                "batch writes reach only the default GitHub API; this repository resolves elsewhere",
+            ));
         }
-        Ok(exec::flatten(pages))
+        // The branch push goes through Git: only GitHub's HTTPS URL of this repository uses
+        // the same `gh` credential as the API writes. A local path (a rehearsal or fixture
+        // repository) has no forge principal. Any other destination, SSH included, is refused
+        // before publication.
+        let url = self.settings.clone_url_for(self.repo);
+        let same_repo = resolved.git_push_uses_api_principal(&url);
+        let local = url.starts_with('/') && !url.contains("..");
+        if !same_repo && !local {
+            return Err(invalid(
+                "batch publication pushes only to this repository's GitHub HTTPS URL, where Git uses the API writer's credential",
+            ));
+        }
+        Ok(())
     }
 
-    /// The target is on a forge this caller can read from, and the identity its writes are made
-    /// as (the repository's own credential, not the executor's) is a trusted note author.
+    /// The target is on a forge this caller can read from, the Git push reaches the verified
+    /// repository as the same principal, and the identity the writes are made as (the
+    /// repository's own credential, not the executor's) is a trusted note author.
     pub(super) async fn github_writer(&self) -> Result<()> {
         forge::require_default_profile(self.settings, self.repo, "batch")?;
+        self.publication_target()?;
         let login = forge::for_repo(self.gh, self.settings, self.repo)?
             .writer_login()
             .await?;
-        if !self.trusted_author(&serde_json::json!({ "login": login })) {
+        if !self.trusted_author(Some(&login)) {
             return Err(invalid(
                 "batch writes require an authenticated GitHub note author",
             ));
@@ -51,8 +65,8 @@ impl<G: Gh> Service<'_, G> {
         Ok(())
     }
 
-    fn trusted_author(&self, user: &Value) -> bool {
-        user["login"].as_str().is_some_and(|login| {
+    fn trusted_author(&self, login: Option<&str>) -> bool {
+        login.is_some_and(|login| {
             self.settings
                 .note_authors
                 .iter()
@@ -61,16 +75,15 @@ impl<G: Gh> Service<'_, G> {
     }
 
     pub(super) async fn main(&self) -> Result<String> {
-        let reply = self.get(&self.repo_path("git/ref/heads/main")).await?;
-        reply
-            .pointer("/object/sha")
-            .and_then(Value::as_str)
-            .filter(|sha| check_head(sha).is_ok())
-            .map(String::from)
-            .ok_or_else(|| invalid("could not verify the current main commit"))
+        self.forge()?
+            .main_head(self.repo)
+            .await
+            .map_err(redacted_gh_error(
+                "could not verify the current main commit",
+            ))
     }
 
-    async fn pull(&self, number: u64) -> Result<(gate::Pr, Value)> {
+    async fn pull(&self, number: u64) -> Result<(gate::Pr, PullIdentity)> {
         let (pr, raw) = self.read_pull(number).await?;
         if !self.is_open_main(&pr, &raw, number) {
             return Err(invalid(format!(
@@ -80,24 +93,25 @@ impl<G: Gh> Service<'_, G> {
         Ok((pr, raw))
     }
 
-    async fn read_pull(&self, number: u64) -> Result<(gate::Pr, Value)> {
-        let raw = self
-            .get(&self.repo_path(&format!("pulls/{number}")))
-            .await?;
-        let pr = gate::Pr::from_rest(&raw)
+    async fn read_pull(&self, number: u64) -> Result<(gate::Pr, PullIdentity)> {
+        let identity = self
+            .forge()?
+            .pull_identity(self.repo, number)
+            .await
             .map_err(redacted_gh_error("could not read batch pull request"))?;
-        Ok((pr, raw))
+        Ok((identity.pr.clone(), identity))
     }
 
-    fn is_open_main(&self, pr: &gate::Pr, raw: &Value, number: u64) -> bool {
+    fn is_open_main(&self, pr: &gate::Pr, raw: &PullIdentity, number: u64) -> bool {
         let full = self.settings.full(self.repo);
         pr.number == number
             && !pr.merged
             && pr.state == "open"
             && pr.base == "main"
             && pr.head_is_on(&full)
-            && raw["base"]["repo"]["full_name"]
-                .as_str()
+            && raw
+                .base_repo
+                .as_deref()
                 .is_some_and(|r| r.eq_ignore_ascii_case(&full))
     }
 
@@ -224,42 +238,11 @@ impl<G: Gh> Service<'_, G> {
     }
 
     pub(super) async fn green(&self, head: &str) -> Result<bool> {
-        let pages = self
-            .pages(
-                &self.repo_path(&format!(
-                    "commits/{head}/check-runs?per_page=100&filter=all"
-                )),
-                true,
-            )
-            .await?;
-        if pages.is_empty() || pages.iter().any(|p| !p["check_runs"].is_array()) {
-            return Err(invalid("could not verify batch check runs"));
-        }
-        if pages
-            .iter()
-            .filter_map(|p| p["check_runs"].as_array())
-            .flatten()
-            .any(|r| r["head_sha"].as_str() != Some(head) || r["id"].as_u64().is_none())
-        {
-            return Err(invalid(
-                "batch check run does not bind the requested commit",
-            ));
-        }
-        let mut checks = gate::latest_checks(&pages);
-        let statuses = self
-            .pages(
-                &self.repo_path(&format!("commits/{head}/status?per_page=100")),
-                true,
-            )
-            .await?;
-        if statuses.is_empty()
-            || statuses
-                .iter()
-                .any(|p| p["sha"].as_str() != Some(head) || !p["statuses"].is_array())
-        {
-            return Err(invalid("could not verify batch commit statuses"));
-        }
-        checks.extend(statuses.iter().flat_map(gate::commit_statuses));
+        let checks = self
+            .forge()?
+            .commit_checks(self.repo, head)
+            .await
+            .map_err(redacted_gh_error("could not verify batch check runs"))?;
         Ok(!checks.is_empty()
             && checks.iter().all(|c| !c.name.is_empty() && c.passed())
             && self
@@ -284,7 +267,7 @@ impl<G: Gh> Service<'_, G> {
         let (pr, raw) = self.pull(batch.draft()?).await?;
         if pr.branch != batch.branch(self.repo)
             || !tips.contains(&pr.head.as_str())
-            || !self.trusted_author(&raw["user"])
+            || !self.trusted_author(raw.author.as_deref())
         {
             return Err(invalid("batch pull request identity or head changed"));
         }
@@ -293,17 +276,22 @@ impl<G: Gh> Service<'_, G> {
 
     pub(super) async fn find_draft(&self, batch: &Batch) -> Result<Option<u64>> {
         let branch = batch.branch(self.repo);
-        let existing = self
-            .list(&self.repo_path(&format!(
-                "pulls?state=all&base=main&head={}:{}&per_page=100",
-                self.settings.owner_for(self.repo),
-                branch,
-            )))
-            .await?;
+        let listed = self
+            .forge()?
+            .branch_pulls(self.repo, &branch, BranchPulls::Any)
+            .await
+            .map_err(redacted_gh_error("invalid batch GitHub list"))?;
+        // A pull request of unknown base could be the draft: never report absence past it.
+        if listed.iter().any(|pr| pr.base.is_none()) {
+            return Err(invalid("could not identify the existing batch draft"));
+        }
+        let existing: Vec<_> = listed
+            .into_iter()
+            .filter(|pr| pr.base.as_deref() == Some("main"))
+            .collect();
         match existing.as_slice() {
             [] => Ok(None),
-            [pr] => pr["number"]
-                .as_u64()
+            [pr] => Some(pr.number)
                 .filter(|n| *n != 0)
                 .map(Some)
                 .ok_or_else(|| invalid("could not identify the existing batch draft")),
@@ -349,10 +337,6 @@ impl<G: Gh> Service<'_, G> {
             .map_err(redacted_gh_error(retry))
     }
 
-    fn comments_path(&self, pr: u64) -> String {
-        self.repo_path(&format!("issues/{pr}/comments?per_page=100"))
-    }
-
     pub(super) async fn sendback(&self, lock: &LandLock, batch: &Batch, drop: &Drop) -> Result<()> {
         let note = &drop.note;
         let id = note.msg_id();
@@ -370,8 +354,7 @@ impl<G: Gh> Service<'_, G> {
             .iter()
             .find(|m| m.at == drop.member)
             .ok_or_else(|| invalid("pending sendback member is absent"))?;
-        let path = self.comments_path(member.pr);
-        if !self.has_sendback(&path, &note.body).await? {
+        if !self.has_sendback(member.pr, &note.body).await? {
             let trees = self.bus.trees().await?;
             if !self
                 .drop_receipt(batch, &trees)
@@ -394,7 +377,7 @@ impl<G: Gh> Service<'_, G> {
                 .post_comment(self.repo, member.pr, &note.body)
                 .await
                 .map_err(redacted_gh_error(retry))?;
-            if !self.has_sendback(&path, &note.body).await? {
+            if !self.has_sendback(member.pr, &note.body).await? {
                 return Err(invalid("batch sendback comment is not visible yet"));
             }
         }
@@ -416,9 +399,14 @@ impl<G: Gh> Service<'_, G> {
         Ok(())
     }
 
-    async fn has_sendback(&self, path: &str, body: &str) -> Result<bool> {
-        Ok(self.list(path).await?.iter().any(|comment| {
-            self.trusted_author(&comment["user"]) && comment["body"].as_str() == Some(body)
+    async fn has_sendback(&self, pr: u64, body: &str) -> Result<bool> {
+        let comments = self
+            .forge()?
+            .comment_records(self.repo, pr)
+            .await
+            .map_err(redacted_gh_error("invalid batch GitHub list"))?;
+        Ok(comments.iter().any(|record| {
+            self.trusted_author(Some(&record.comment.author)) && record.comment.body == body
         }))
     }
 

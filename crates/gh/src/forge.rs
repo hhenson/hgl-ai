@@ -115,6 +115,15 @@ impl ResolvedRepo {
     pub(crate) fn is_default_github_api(&self) -> bool {
         github::is_default_api_base(&self.api_base)
     }
+
+    /// Whether a Git push to `url` reaches this repository under the same credential as the
+    /// forge API writes.
+    pub(crate) fn git_push_uses_api_principal(&self, url: &str) -> bool {
+        match self.provider {
+            ForgeProvider::Github => github::git_push_uses_api_principal(self, url),
+            ForgeProvider::Forgejo => false,
+        }
+    }
 }
 
 /// Private, role-scoped credential references supplied separately from public repo metadata.
@@ -443,6 +452,355 @@ pub enum MergePoll {
     },
 }
 
+/// How a pull request's head commit was made, for recognising the train's own merges.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeadCommit {
+    pub sha: String,
+    /// The first line of the commit message.
+    pub headline: Option<String>,
+    /// The forge account the commit's author email maps to.
+    pub author: Option<String>,
+    /// The signature verified.
+    pub signature_valid: Option<bool>,
+    /// The forge itself signed it (a merge made through the forge's API).
+    pub signed_by_forge: Option<bool>,
+    pub parent_count: Option<u64>,
+    pub first_parent: Option<String>,
+}
+
+/// The conversation comments read on a pull request, oldest first, each once.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Conversation {
+    pub read: Vec<Comment>,
+    /// Set when the provider could not read a run of comments between its windows.
+    pub gap: Option<ConversationGap>,
+}
+
+/// The comments after an unread run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConversationGap {
+    pub after: Vec<Comment>,
+    /// The earliest `created_at` after the unread run, if any comment follows it.
+    pub resume_at: Option<String>,
+}
+
+/// The checks at a pull request's head, summarised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckSummary {
+    pub state: crate::table::Checks,
+    /// Checks passed and in all, when the forge counts them.
+    pub counts: Option<(u64, u64)>,
+}
+
+/// One open pull request with the evidence a round or the train judges it on (FORGE-2, 2b).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenPullEvidence {
+    pub number: u64,
+    pub draft: bool,
+    pub head: String,
+    pub branch: String,
+    pub cross_repository: bool,
+    pub base: String,
+    pub url: String,
+    pub labels: Vec<String>,
+    /// False when the provider could not list every label.
+    pub labels_complete: bool,
+    pub unresolved_threads: u64,
+    pub conversation: Conversation,
+    pub reviews: Vec<crate::bot::Review>,
+    /// The head commit, when the forge returned the commit at `head`.
+    pub head_commit: Option<HeadCommit>,
+    /// `None` when the head has no checks at all.
+    pub checks: Option<CheckSummary>,
+}
+
+/// One repository's open pull requests as a round read them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepoRound {
+    pub repo: String,
+    /// The `main` commit as the forge reported it (unvalidated).
+    pub main: Option<String>,
+    /// The pull requests read; `None` when the forge returned no list.
+    pub pulls: Option<Vec<OpenPullEvidence>>,
+    /// How many pull requests the forge listed, readable or not.
+    pub listed: usize,
+    /// Every open pull request is in `pulls`.
+    pub complete: bool,
+    /// The forge has more open pull requests than `pulls`; with neither this nor
+    /// `complete`, the forge did not say.
+    pub more: bool,
+    /// How many open pull requests the forge counts, when it says.
+    pub total: Option<u64>,
+}
+
+/// One coordinator round's read of every configured repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Round {
+    /// In the order of the configured repositories; absent for those with no answer.
+    pub repos: Vec<RepoRound>,
+    /// Configured repositories the forge gave no answer for.
+    pub missing: Vec<String>,
+    /// The read allowance the provider reports after the round; a provider without one
+    /// reports [`crate::table::RateLimit::unmetered`].
+    pub allowance: crate::table::RateLimit,
+}
+
+impl Round {
+    pub fn repo(&self, repo: &str) -> Option<&RepoRound> {
+        self.repos.iter().find(|r| r.repo == repo)
+    }
+}
+
+/// An issue or pull request as an issue read reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueSummary {
+    pub number: u64,
+    pub title: Option<String>,
+    /// `open` or `closed`.
+    pub state: String,
+    pub is_pull_request: bool,
+    pub labels: Vec<String>,
+}
+
+/// A comment with the forge's stable id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentRecord {
+    pub id: u64,
+    pub comment: Comment,
+}
+
+/// Which pull requests of a branch to list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchPulls {
+    Open,
+    Merged,
+    /// Open or closed, merged or not.
+    Any,
+}
+
+/// A pull request found by its head branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchPull {
+    pub number: u64,
+    pub head: String,
+    pub branch: String,
+    pub head_repo: Option<String>,
+    /// The base branch, when the forge reported it.
+    pub base: Option<String>,
+    pub body: String,
+}
+
+/// An open pull request as a listing reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPull {
+    pub number: u64,
+    pub head: String,
+    pub branch: String,
+    pub head_repo: Option<String>,
+    pub draft: bool,
+}
+
+/// A pull request with who opened it and where it merges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullIdentity {
+    pub pr: PullRequest,
+    pub author: Option<String>,
+    /// `owner/repo` of the base branch.
+    pub base_repo: Option<String>,
+}
+
+/// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider
+/// owns its batching, paging and allowance; each answer is complete or an error.
+pub(crate) trait FleetReads: Sync {
+    /// Every configured repository's open pull requests, with each `main` head.
+    fn open_pull_requests(&self) -> impl Future<Output = Result<Round>> + Send;
+
+    /// The issues of every configured repository by work label, at `now`.
+    fn backlog(
+        &self,
+        now: DateTime<Utc>,
+    ) -> impl Future<Output = Result<crate::backlog::Reading>> + Send;
+
+    /// The issues and pull requests changed since `from`.
+    fn changed_since(
+        &self,
+        from: DateTime<Utc>,
+    ) -> impl Future<Output = Result<crate::intake::Reading>> + Send;
+
+    /// The fleet's credential can read the forge; `Error::Auth` with the fix otherwise.
+    fn check_access(&self) -> impl Future<Output = Result<()>> + Send;
+
+    /// When a refused read may resume, if the provider knows.
+    fn read_resume_at(&self) -> impl Future<Output = Option<DateTime<Utc>>> + Send;
+}
+
+/// The fleet's readers, one per provider serving some of its repositories (FORGE-2,
+/// FORGE-12): each provider reads its own subset its own way, and the answers are put back
+/// in the configured order of the repositories.
+pub(crate) struct Fleet<'a, G> {
+    /// The configured repositories, in order.
+    order: Vec<String>,
+    /// The GitHub-served repositories, read in one batch; `None` when there are none.
+    github: Option<github::GithubFleet<'a, G>>,
+    /// Repositories on a provider with no fleet reader in this build.
+    unserved: Vec<(ForgeProvider, String)>,
+}
+
+/// Construct the fleet's readers, partitioning the repositories by their provider.
+pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<Fleet<'a, G>> {
+    let mut github_repos = Vec::new();
+    let mut unserved = Vec::new();
+    let mut foreign = Vec::new();
+    let mut principal: Option<RoleCredential> = None;
+    for repo in &settings.repos {
+        let resolved = settings.resolved_repo(repo);
+        let credential = settings.role_credential_for(repo);
+        match resolved.provider {
+            // GitHub's batch serves one owner on one API under one principal.
+            ForgeProvider::Github
+                if resolved.owner.eq_ignore_ascii_case(&settings.owner)
+                    && resolved.is_default_github_api()
+                    && principal.as_ref().is_none_or(|p| *p == credential) =>
+            {
+                principal = Some(credential);
+                github_repos.push(repo.clone())
+            }
+            ForgeProvider::Github => foreign.push(repo.clone()),
+            provider => unserved.push((provider, repo.clone())),
+        }
+    }
+    if !foreign.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "fleet reads across GitHub owners, APIs or credentials ({})",
+            foreign.join(", ")
+        )));
+    }
+    let github = match principal {
+        Some(credential) => {
+            let mut subset = settings.clone();
+            subset.repos = github_repos;
+            Some(github::GithubFleet::new(gh, subset, &credential)?)
+        }
+        None => None,
+    };
+    Ok(Fleet {
+        order: settings.repos.clone(),
+        github,
+        unserved,
+    })
+}
+
+impl<G> Fleet<'_, G> {
+    /// `cannot satisfy` when a repository's provider has no fleet reader, before any read.
+    fn served(&self, entry: &str) -> Result<()> {
+        match self.unserved.first() {
+            None => Ok(()),
+            Some((provider, _)) => Err(Error::Unsupported(format!(
+                "provider:{} {entry} ({})",
+                match provider {
+                    ForgeProvider::Github => "github",
+                    ForgeProvider::Forgejo => "forgejo",
+                },
+                self.unserved
+                    .iter()
+                    .map(|(_, repo)| repo.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    fn index(&self, repo: &str) -> usize {
+        self.order
+            .iter()
+            .position(|r| r == repo)
+            .unwrap_or(self.order.len())
+    }
+}
+
+/// Providers' rounds as one, in the configured order. The allowance is the first metered
+/// one reported (only GitHub meters reads today).
+pub(crate) fn merge_rounds(order: &[String], parts: Vec<Round>) -> Round {
+    let index = |repo: &str| order.iter().position(|r| r == repo).unwrap_or(order.len());
+    let mut allowance = None;
+    let mut repos = Vec::new();
+    let mut missing = Vec::new();
+    for part in parts {
+        if allowance.is_none() && part.allowance != crate::table::RateLimit::unmetered() {
+            allowance = Some(part.allowance);
+        }
+        repos.extend(part.repos);
+        missing.extend(part.missing);
+    }
+    repos.sort_by_key(|r| index(&r.repo));
+    missing.sort_by_key(|r| index(r));
+    Round {
+        repos,
+        missing,
+        allowance: allowance.unwrap_or_else(crate::table::RateLimit::unmetered),
+    }
+}
+
+impl<G: Gh> FleetReads for Fleet<'_, G> {
+    async fn open_pull_requests(&self) -> Result<Round> {
+        self.served("open_pull_requests")?;
+        let mut parts = Vec::new();
+        if let Some(github) = &self.github {
+            parts.push(github.open_pull_requests().await?);
+        }
+        Ok(merge_rounds(&self.order, parts))
+    }
+
+    async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
+        self.served("backlog")?;
+        match &self.github {
+            Some(github) => {
+                let mut reading = github.backlog(now).await?;
+                reading.samples.sort_by_key(|s| self.index(&s.repo));
+                Ok(reading)
+            }
+            None => Err(Error::Unsupported("backlog of no repository".into())),
+        }
+    }
+
+    async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
+        self.served("changed_since")?;
+        match &self.github {
+            Some(github) => {
+                let mut reading = github.changed_since(from).await?;
+                // In the configured order of the repositories, then by number.
+                if let Some(items) = reading.items.as_mut() {
+                    items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
+                }
+                Ok(reading)
+            }
+            None => Ok(crate::intake::Reading {
+                rate: crate::table::RateLimit::unmetered(),
+                items: Some(Vec::new()),
+            }),
+        }
+    }
+
+    async fn check_access(&self) -> Result<()> {
+        self.served("check_access")?;
+        match &self.github {
+            Some(github) => github.check_access().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
+        // A fleet the forge cannot serve makes no request, not even for the reset time.
+        if self.served("read_resume_at").is_err() {
+            return None;
+        }
+        match &self.github {
+            Some(github) => github.read_resume_at().await,
+            None => None,
+        }
+    }
+}
+
 /// Functional forge port for the merge gate and the lander (FORGE-2).
 pub trait Forge: Sync {
     /// Optional token for authenticated read-only Git fetches (receipt carry, build trees).
@@ -709,6 +1067,57 @@ pub trait Forge: Sync {
         number: u64,
         request_id: &str,
     ) -> impl Future<Output = Result<MergePoll>> + Send;
+
+    // Slice 2b (#830): the train, routing, batch and bridge reads.
+
+    /// Every open pull request of `repo` with its Ready evidence (no review threads, reviews
+    /// or checks), complete.
+    fn open_pull_evidence(
+        &self,
+        repo: &str,
+    ) -> impl Future<Output = Result<Vec<OpenPullEvidence>>> + Send;
+
+    /// The commit `sha`, or `Ok(None)` when the forge has no such commit.
+    fn head_commit(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> impl Future<Output = Result<Option<HeadCommit>>> + Send;
+
+    /// Issue or pull request `number`, or `Ok(None)` when it does not exist.
+    fn issue(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Option<IssueSummary>>> + Send;
+
+    /// The pull requests whose head is `branch` of this repository, complete.
+    fn branch_pulls(
+        &self,
+        repo: &str,
+        branch: &str,
+        which: BranchPulls,
+    ) -> impl Future<Output = Result<Vec<BranchPull>>> + Send;
+
+    /// Every open pull request of `repo`, complete.
+    fn open_pulls(&self, repo: &str) -> impl Future<Output = Result<Vec<OpenPull>>> + Send;
+
+    /// Every conversation comment on issue or pull request `number` with its id, complete.
+    fn comment_records(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Vec<CommentRecord>>> + Send;
+
+    /// Pull request `number` with its author and base repository.
+    fn pull_identity(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<PullIdentity>> + Send;
+
+    /// The forge account this credential acts as.
+    fn account(&self) -> impl Future<Output = Result<String>> + Send;
 }
 
 /// The configured forge adapter for a repository (FORGE-2).
@@ -740,6 +1149,37 @@ pub fn for_resolved<'a, G: Gh>(
     }
 }
 
+/// Web URL of issue `number` of `repo` on the forge that serves it.
+pub fn issue_url(settings: &Settings, repo: &str, number: u64) -> String {
+    let resolved = settings.resolved_repo(repo);
+    match resolved.provider {
+        ForgeProvider::Github => github::issue_url(&resolved, number),
+        ForgeProvider::Forgejo => format!(
+            "{}/{}/issues/{number}",
+            resolved.web_base,
+            resolved.full_name()
+        ),
+    }
+}
+
+/// Web URL of pull request `number` of `repo` on the forge that serves it.
+pub fn pr_url(settings: &Settings, repo: &str, number: u64) -> String {
+    let resolved = settings.resolved_repo(repo);
+    match resolved.provider {
+        ForgeProvider::Github => github::pr_url(&resolved, number),
+        ForgeProvider::Forgejo => format!(
+            "{}/{}/pulls/{number}",
+            resolved.web_base,
+            resolved.full_name()
+        ),
+    }
+}
+
+/// Web URL of pull request `number`'s changed files on the forge that serves `repo`.
+pub fn pr_files_url(settings: &Settings, repo: &str, number: u64) -> String {
+    format!("{}/files", pr_url(settings, repo, number))
+}
+
 /// Construct a non-GitHub forge adapter from a resolved working repository and private role
 /// credential without requiring a [`Gh`] CLI executor (`FORGE-19`).
 pub fn for_resolved_http(
@@ -755,11 +1195,14 @@ pub fn for_repo<'a, G: Gh>(
     settings: &'a Settings,
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
-    for_resolved(
+    let adapter = for_resolved(
         Some(gh),
         settings.resolved_repo(repo),
         settings.role_credential_for(repo),
-    )
+    )?;
+    Ok(match adapter {
+        Adapter::Github(f) => Adapter::Github(f.with_reserve(settings.hold_below)),
+    })
 }
 
 /// A write whose sibling reads (what authorizes or reconciles it) have not moved to the port
@@ -824,6 +1267,45 @@ pub(crate) async fn alert_unsupported_once(
     note.head = Some(head.to_owned());
     if let Err(e) = bus.send_with_id(&note, &id).await {
         tracing::warn!("sending forge unsupported alert: {e}");
+    }
+}
+
+/// Emit one deduplicated controller alert when the fleet's reads cannot be satisfied
+/// (FORGE-2): `why` names the provider, the entry and its repositories. Best-effort: bus
+/// errors are logged and never mask the refusal.
+pub(crate) async fn alert_fleet_unsupported_once(s: &Settings, bus: &Bus, why: &str) {
+    let why_clean = hgl_ai_proto::redact::single_line(why.trim(), 200);
+    let why_id: String = why_clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let id = format!("forge-unsupported/fleet/{why_id}");
+    match bus.retained_note(Some(&s.controller), 1, &id).await {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking retained fleet unsupported alert: {e}");
+            return;
+        }
+    }
+    let note = hgl_ai_proto::Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{}] Alert: forge cannot satisfy the fleet's reads: {why_clean}; coordinator stopped.",
+            s.controller_runtime,
+        ),
+    );
+    if let Err(e) = bus.send_with_id(&note, &id).await {
+        tracing::warn!("sending fleet unsupported alert: {e}");
     }
 }
 
@@ -1095,6 +1577,59 @@ impl<G: Gh> Forge for Adapter<'_, G> {
             Self::Github(f) => f.poll_merge(repo, number, request_id).await,
         }
     }
+
+    async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<OpenPullEvidence>> {
+        match self {
+            Self::Github(f) => f.open_pull_evidence(repo).await,
+        }
+    }
+
+    async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<HeadCommit>> {
+        match self {
+            Self::Github(f) => f.head_commit(repo, sha).await,
+        }
+    }
+
+    async fn issue(&self, repo: &str, number: u64) -> Result<Option<IssueSummary>> {
+        match self {
+            Self::Github(f) => f.issue(repo, number).await,
+        }
+    }
+
+    async fn branch_pulls(
+        &self,
+        repo: &str,
+        branch: &str,
+        which: BranchPulls,
+    ) -> Result<Vec<BranchPull>> {
+        match self {
+            Self::Github(f) => f.branch_pulls(repo, branch, which).await,
+        }
+    }
+
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>> {
+        match self {
+            Self::Github(f) => f.open_pulls(repo).await,
+        }
+    }
+
+    async fn comment_records(&self, repo: &str, number: u64) -> Result<Vec<CommentRecord>> {
+        match self {
+            Self::Github(f) => f.comment_records(repo, number).await,
+        }
+    }
+
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
+        match self {
+            Self::Github(f) => f.pull_identity(repo, number).await,
+        }
+    }
+
+    async fn account(&self) -> Result<String> {
+        match self {
+            Self::Github(f) => f.account().await,
+        }
+    }
 }
 
 /// Wraps any [`Forge`] so that the landing guard checks the lease and hold before every call.
@@ -1347,7 +1882,55 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.guard.check("polling merge status").await?;
         self.forge.poll_merge(repo, number, request_id).await
     }
+
+    async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<OpenPullEvidence>> {
+        self.guard.check("reading open pull requests").await?;
+        self.forge.open_pull_evidence(repo).await
+    }
+
+    async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<HeadCommit>> {
+        self.guard.check("reading a commit").await?;
+        self.forge.head_commit(repo, sha).await
+    }
+
+    async fn issue(&self, repo: &str, number: u64) -> Result<Option<IssueSummary>> {
+        self.guard.check("reading issue details").await?;
+        self.forge.issue(repo, number).await
+    }
+
+    async fn branch_pulls(
+        &self,
+        repo: &str,
+        branch: &str,
+        which: BranchPulls,
+    ) -> Result<Vec<BranchPull>> {
+        self.guard.check("reading branch pull requests").await?;
+        self.forge.branch_pulls(repo, branch, which).await
+    }
+
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>> {
+        self.guard.check("reading open pull requests").await?;
+        self.forge.open_pulls(repo).await
+    }
+
+    async fn comment_records(&self, repo: &str, number: u64) -> Result<Vec<CommentRecord>> {
+        self.guard.check("reading issue comments").await?;
+        self.forge.comment_records(repo, number).await
+    }
+
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
+        self.guard.check("reading pull request").await?;
+        self.forge.pull_identity(repo, number).await
+    }
+
+    async fn account(&self) -> Result<String> {
+        self.guard.check("reading the forge account").await?;
+        self.forge.account().await
+    }
 }
 
+#[cfg(test)]
+#[path = "forge/conformance_2b_test.rs"]
+mod conformance_2b;
 #[cfg(test)]
 mod tests;
