@@ -87,12 +87,10 @@ fn render_tap_branch(
     let branch = branch
         .map(|b| b.replace("{version}", version))
         .unwrap_or_else(|| format!("{branch_prefix}{formula_name}-{version}"));
-    if !branch.split('/').all(|part| {
-        component(part)
-            && !part
-                .get(part.len().saturating_sub(5)..)
-                .is_some_and(|tail| tail.eq_ignore_ascii_case(".lock"))
-    }) {
+    if !branch
+        .split('/')
+        .all(|part| component(part) && !part.ends_with(".lock"))
+    {
         return Err(invalid("invalid tap branch"));
     }
     Ok(branch)
@@ -690,15 +688,22 @@ mod tests {
             render_tap_branch(None, "codex/", "beta", "1.2.4").unwrap(),
             "codex/beta-1.2.4"
         );
+        assert_eq!(
+            render_tap_branch(Some("release/{version}.LOCK"), "codex/", "beta", "1.2.4").unwrap(),
+            "release/1.2.4.LOCK"
+        );
+        assert_eq!(
+            render_tap_branch(Some("release.LOCK/{version}"), "codex/", "beta", "1.2.4").unwrap(),
+            "release.LOCK/1.2.4"
+        );
         for bad in [
             Some("release/{version}.lock"),
-            Some("release/{version}.LOCK"),
             Some("release.lock/{version}"),
             Some("nested/dir.lock/beta-{version}"),
         ] {
             assert!(
                 render_tap_branch(bad, "codex/", "beta", "1.2.4").is_err(),
-                "expected .lock tap branch {bad:?} to be rejected"
+                "expected lowercase .lock tap branch {bad:?} to be rejected"
             );
         }
         assert!(render_tap_branch(None, "codex.lock/", "beta", "1.2.4").is_err());

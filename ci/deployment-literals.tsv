@@ -24,6 +24,9 @@ README.md	hgraph	1	deployment	Operator guidance embeds a deployment value; subst
 README.md	hhenson	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 README.md	~/.config/hgl-ai/hub.token	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 README.md	~/build-1.cred	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+ci/forge-api-spike.py	127.0.0.1	1	protocol	Loopback address of the disposable forge and the stub provider that the spike starts for itself; a local test fixture, not a deployment host
+ci/forge-snapshot-to-dump.py	github.com	2	provenance	The dump's repo.yml records the GitHub repository the snapshot was taken from (clone_addr and original_url): provenance of the imported data, not a runtime default (#827)
+ci/forge-snapshot-to-dump.py	yaml.org	1	protocol	The YAML timestamp tag URI (tag:yaml.org,2002:timestamp) the dump writer names: a protocol constant
 containers/Containerfile.builder	/var/lib/hgl-builder	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 containers/Containerfile.seats	.claude/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 containers/Containerfile.seats	.codex/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
