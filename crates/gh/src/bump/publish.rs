@@ -159,7 +159,7 @@ pub(super) async fn validate_targets<G: Gh>(
     Ok(())
 }
 
-async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
+pub(super) async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
     #[derive(Deserialize)]
     struct Page {
         workflows: Vec<Workflow>,
@@ -413,15 +413,16 @@ pub(super) async fn verify<G: Gh>(
     let mut outputs = Outputs::new();
     let mut assets = Vec::new();
     let mut taps = Vec::new();
+    let mut published = None;
     for target in assets_first(&release.targets) {
         match target {
             Target::GithubRelease { .. } => {
-                let files = release_assets(gh, &api, &r.tag).await?;
+                let files = published.insert(release_assets(gh, &api, &r.tag).await?);
                 for (platform, name) in archives(target, &r.next) {
                     if !component(&name) {
                         return Err(invalid("invalid expanded release asset name"));
                     }
-                    let digest = verify_asset(&files, &name)?;
+                    let digest = verify_asset(files, &name)?;
                     assets.push(format!("{name} sha256:{digest}"));
                     outputs.insert(platform, (name, digest));
                 }
@@ -443,13 +444,25 @@ pub(super) async fn verify<G: Gh>(
                 let expected = formula(&template, repo_target, r, &outputs)?;
                 let branch =
                     render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
+                // The bottle `tap release` publishes to this release, by GitHub's digest of
+                // its uploaded bytes: a stanza on the tap pull request must name it.
+                let bottle_asset = format!(
+                    "{formula_name}-{}.{}.bottle.tar.gz",
+                    r.next, s.tap.bottle_tag
+                );
+                let bottle = published
+                    .as_ref()
+                    .and_then(|files| checksum(files, &bottle_asset).ok())
+                    .map(str::to_owned);
                 let number = verify_tap(
                     gh,
+                    s,
                     guard,
                     &tap_target,
                     &branch,
                     formula_name,
                     &expected,
+                    bottle.as_deref(),
                     merge_targets.contains(name),
                     deadline,
                     interval,
@@ -466,11 +479,13 @@ pub(super) async fn verify<G: Gh>(
 #[allow(clippy::too_many_arguments)]
 async fn verify_tap<G: Gh>(
     gh: &G,
+    s: &Settings,
     guard: Guard<'_>,
     tap_target: &BumpRepo,
     branch: &str,
     formula_name: &str,
     expected: &str,
+    bottle: Option<&str>,
     merge: bool,
     deadline: tokio::time::Instant,
     interval: Duration,
@@ -515,11 +530,8 @@ async fn verify_tap<G: Gh>(
             ));
         }
         super::files::regular_formula(gh, &api, &head, &path).await?;
-        if file_contents(gh, &api, &head, &path).await? != expected {
-            return Err(invalid(
-                "tap formula differs from the tagged template and verified asset checksums",
-            ));
-        }
+        let found = file_contents(gh, &api, &head, &path).await?;
+        tap_formula(gh, s, &api, &pr_path, &path, expected, &found, bottle).await?;
         let latest: Value = get(gh, &pr_path, 1 << 20).await?;
         check_pull(&latest, &tap, branch, &head, tap_owner)?;
         if latest["base"]["sha"] != base || latest["merged"] != pr["merged"] {
@@ -528,7 +540,8 @@ async fn verify_tap<G: Gh>(
         if pr["merged"] == true {
             let landed = sha(&pr["merge_commit_sha"])?;
             super::files::regular_formula(gh, &api, landed, &path).await?;
-            if file_contents(gh, &api, landed, &path).await? != expected {
+            let merged = file_contents(gh, &api, landed, &path).await?;
+            if merged != found {
                 return Err(invalid("merged tap formula differs from verified release"));
             }
             return Ok(number);
@@ -571,6 +584,43 @@ async fn verify_tap<G: Gh>(
             "tap CI is pending or merge is blocked; resolve the tap PR and rerun gh bump",
         )
         .await?;
+    }
+}
+
+/// FORGE-12: a tap pull request's formula is the rendered one exactly, or that plus the bottle
+/// stanza the bottle run added, with the formula commit (the pull request's first) unchanged
+/// and the stanza's digest that of the published bottle. Anything else fails.
+#[allow(clippy::too_many_arguments)]
+async fn tap_formula<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    api: &str,
+    pr_path: &str,
+    path: &str,
+    expected: &str,
+    found: &str,
+    bottle: Option<&str>,
+) -> Result<()> {
+    let differs =
+        || invalid("tap formula differs from the tagged template and verified asset checksums");
+    match crate::tap::check_formula(expected, found, &s.tap.anchor, &s.tap.bottle_tag, bottle) {
+        Ok(crate::tap::TapFormula::Exact) => Ok(()),
+        Ok(crate::tap::TapFormula::Stanza) => {
+            let commits: Vec<Value> =
+                get(gh, &format!("{pr_path}/commits?per_page=100"), 2 << 20).await?;
+            let first = commits
+                .first()
+                .map(|c| sha(&c["sha"]))
+                .transpose()?
+                .ok_or_else(differs)?;
+            if file_contents(gh, api, first, path).await? != expected {
+                return Err(invalid(
+                    "tap pull request's formula commit differs from the rendered formula",
+                ));
+            }
+            Ok(())
+        }
+        Err(_) => Err(differs()),
     }
 }
 

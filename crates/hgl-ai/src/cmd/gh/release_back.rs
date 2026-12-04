@@ -7,6 +7,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::release_back::promote::{BusAlerts, PassOpts, PassOutcome, release_pass};
+use hgl_ai_gh::release_back::version::{self, VersionOpts, VersionOutcome, publish_pass};
 use hgl_ai_gh::release_back::{
     self, History, PrepareOpts, port::providers_from_settings, store::BusReleaseStore,
 };
@@ -167,6 +168,262 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
 /// How often a waiting release looks at its candidate's checks and replies again.
 const POLL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(clap::Args)]
+pub(super) struct PublishArgs {
+    /// Fleet repository whose recorded version release to publish.
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    pub(super) repo: String,
+    /// The owner's history choice for the release back of the version (default: full).
+    #[arg(long, default_value = "full", value_name = "full|squash")]
+    pub(super) history: History,
+    /// Run one pass and exit (3 while a release back, the tag or a run is pending).
+    #[arg(long)]
+    pub(super) once: bool,
+}
+
+#[derive(clap::Args)]
+pub(super) struct SupersedeArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    pub(super) repo: String,
+    /// The version recorded as never published.
+    pub(super) version: String,
+}
+
+/// The owner's GitHub client for the public side, the repository's release entry, the
+/// providers and the hub, for FORGE-17.
+struct Owner {
+    settings: Settings,
+    bus: Bus,
+    gh: GhCli,
+    config: hgl_ai_gh::release::Config,
+    host: String,
+    providers: release_back::port::ConfiguredProviders,
+    /// The public (GitHub) repository, as the release back resolves it.
+    public: hgl_ai_gh::forge::ResolvedRepo,
+}
+
+impl Owner {
+    async fn connect(ctx: &Ctx, repo: &str) -> anyhow::Result<Self> {
+        let cfg = ctx.load_config()?;
+        let settings = Settings::from_config(&cfg)?;
+        let bus = Bus::connect(&cfg).await?;
+        let (config, _) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
+        let merge_token_file = cfg.github.merge_token_file.clone();
+        let gh_factory = Arc::new(move |token_file: Option<&str>| {
+            let mut gh = GhCli {
+                launch: GhLaunch::Operator,
+                merge_token_file: merge_token_file.clone(),
+                ..GhCli::default()
+            };
+            if let Some(p) = token_file {
+                let expanded = hgl_ai_config::expand(p).map_err(|e| Box::new(e.into()))?;
+                gh = gh.with_token_file(&expanded).map_err(Box::new)?;
+            }
+            Ok(gh)
+        });
+        let providers =
+            providers_from_settings(&settings, cfg.github.token_file.clone(), Some(gh_factory));
+        let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
+            providers.public.resolved_target(repo).map_err(lift)?,
+        );
+        let gh = super::bump::owner_client_for(
+            GhCli {
+                launch: GhLaunch::Release,
+                ..GhCli::default()
+            },
+            &public,
+        )
+        .await?;
+        Ok(Self {
+            gh,
+            settings,
+            bus,
+            config,
+            host: cfg.host.clone(),
+            providers,
+            public,
+        })
+    }
+
+    fn release(&self, repo: &str) -> anyhow::Result<&hgl_ai_gh::bump::Release> {
+        match self.config.select(repo, None).map_err(lift)? {
+            hgl_ai_gh::release::Entry::Sources(r) => Ok(r),
+            _ => anyhow::bail!("{repo}'s release needs explicit version sources"),
+        }
+    }
+
+    fn port<'a>(
+        &'a self,
+        release: &'a hgl_ai_gh::bump::Release,
+        guard: hgl_ai_gh::guard::Guard<'a>,
+    ) -> anyhow::Result<hgl_ai_gh::bump::GhVersionPort<'a, GhCli>> {
+        hgl_ai_gh::bump::GhVersionPort::new(
+            &self.gh,
+            &self.settings,
+            release,
+            guard,
+            POLL,
+            self.public.clone(),
+        )
+        .map_err(lift)
+    }
+}
+
+/// `hgl-ai gh release publish REPO`: FORGE-7's version path. Runs the release back bound to
+/// the version commit M, then tags R with the owner's credential, adopts or starts the
+/// release workflow on the tag, and verifies the assets and the tap at R (FORGE-17, FORGE-12).
+pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32> {
+    let owner = Owner::connect(ctx, &args.repo).await?;
+    let release = owner.release(&args.repo)?;
+    let providers = &owner.providers;
+    let store = BusReleaseStore::new(&owner.bus);
+    let alerts = BusAlerts {
+        bus: &owner.bus,
+        settings: &owner.settings,
+    };
+    let guard = hgl_ai_gh::guard::Guard::new(Some(&owner.bus), None);
+    let port = owner.port(release, guard)?;
+    let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
+    let repo_pins = release_back::repo_pins_from_settings(&owner.settings);
+    let release_cfg = owner.settings.release_config.clone().unwrap_or_default();
+    let checks = release_cfg
+        .repos
+        .get(&hgl_ai_proto::repo_key(&args.repo))
+        .map(|r| r.checks.clone())
+        .unwrap_or_default();
+    let holder = format!("release-publish:{}", owner.host);
+    loop {
+        guard
+            .check("a version publication pass")
+            .await
+            .map_err(lift)?;
+        let vopts = VersionOpts {
+            repo: &args.repo,
+            owner: &owner.settings.owner,
+            holder: &holder,
+            branch: "main",
+            now: Utc::now(),
+        };
+        let outcome = Box::pin(publish_pass(
+            &providers.fork,
+            &providers.public,
+            &store,
+            &port,
+            &alerts,
+            &vopts,
+        ))
+        .await
+        .map_err(lift)?;
+        let (state, detail, code) = match &outcome {
+            VersionOutcome::NeedsReleaseBack(why) => {
+                let opts = PassOpts {
+                    prepare: PrepareOpts::from_settings(
+                        &owner.settings,
+                        &args.repo,
+                        args.history,
+                        Utc::now(),
+                        &known_owners,
+                        &repo_pins,
+                    )
+                    .map_err(lift)?,
+                    checks: &checks,
+                    reply_author: release_cfg.reply_author.as_deref(),
+                    holder: &holder,
+                };
+                let pass = Box::pin(release_pass(
+                    &providers.fork,
+                    &providers.public,
+                    &providers.public,
+                    &store,
+                    &alerts,
+                    &opts,
+                ))
+                .await
+                .map_err(lift)?;
+                match pass {
+                    PassOutcome::Released { .. } => continue,
+                    // A failed candidate, a stop or nothing to release ends the command: the
+                    // fix lands on the fork, or the owner supersedes the version.
+                    other => {
+                        let (s, d, c) = describe(&other);
+                        let c = match other {
+                            PassOutcome::Waiting(_) | PassOutcome::Held(_) => c,
+                            _ => EXIT_FAIL,
+                        };
+                        (s, format!("{why}: {d}"), c)
+                    }
+                }
+            }
+            VersionOutcome::Waiting(d) => ("waiting", d.clone(), EXIT_NOT_READY),
+            VersionOutcome::Published {
+                tag,
+                release_commit,
+                proof,
+            } => {
+                let mut d = format!("{tag} at {release_commit}");
+                for line in proof.assets.iter().chain(&proof.taps) {
+                    d.push('\n');
+                    d.push_str(line);
+                }
+                ("published", d, EXIT_OK)
+            }
+            VersionOutcome::Stopped(d) => ("stopped", d.clone(), EXIT_FAIL),
+            VersionOutcome::Nothing(d) => ("nothing", d.clone(), EXIT_OK),
+        };
+        if state == "waiting" && !args.once {
+            eprintln!("{}: {detail}; next pass in {}s", args.repo, POLL.as_secs());
+            tokio::time::sleep(POLL).await;
+            continue;
+        }
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::json!({ "repo": args.repo, "state": state, "detail": detail })
+            );
+        } else {
+            println!("{}: {state}: {detail}", args.repo);
+        }
+        return Ok(code);
+    }
+}
+
+/// `hgl-ai gh release supersede REPO VERSION`: the owner alone (FORGE-17).
+pub(super) async fn supersede(ctx: &Ctx, args: SupersedeArgs) -> anyhow::Result<i32> {
+    let owner = Owner::connect(ctx, &args.repo).await?;
+    let release = owner.release(&args.repo)?;
+    let providers = &owner.providers;
+    let store = BusReleaseStore::new(&owner.bus);
+    let guard = hgl_ai_gh::guard::Guard::new(Some(&owner.bus), None);
+    guard.check("superseding a version").await.map_err(lift)?;
+    let port = owner.port(release, guard)?;
+    let holder = format!("release-supersede:{}", owner.host);
+    let vopts = VersionOpts {
+        repo: &args.repo,
+        owner: &owner.settings.owner,
+        holder: &holder,
+        branch: "main",
+        now: Utc::now(),
+    };
+    let rec = Box::pin(version::supersede(
+        &providers.fork,
+        &store,
+        &port,
+        &vopts,
+        &args.version,
+    ))
+    .await
+    .map_err(lift)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string(&rec)?);
+    } else {
+        println!(
+            "{} {} superseded: never published, tag {} not made",
+            args.repo, rec.next, rec.tag
+        );
+    }
+    Ok(EXIT_OK)
+}
 
 fn describe(outcome: &PassOutcome) -> (&'static str, String, i32) {
     match outcome {

@@ -1050,6 +1050,11 @@ impl ProfileRoutingPort {
         }
     }
 
+    /// The repository this port serves for `repo`: the fork's, or the public side's (#837).
+    pub fn resolved_target(&self, repo: &str) -> Result<ResolvedRepo> {
+        self.resolve_target(&repo_key(repo))
+    }
+
     fn resolve_target(&self, repo: &str) -> Result<ResolvedRepo> {
         let key = repo_key(repo);
         match self.role {

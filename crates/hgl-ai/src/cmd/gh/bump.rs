@@ -277,12 +277,20 @@ async fn owner_client(settings: &Settings, repo: &str) -> anyhow::Result<GhCli> 
 }
 
 async fn owner_client_with(gh: GhCli, settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
-    let resolved = settings.resolved_repo(repo);
+    owner_client_for(gh, &settings.resolved_repo(repo)).await
+}
+
+/// The owner's credential for an already resolved GitHub target, such as the public side of a
+/// released-back repository (FORGE-17's tag push and supersession).
+pub(super) async fn owner_client_for(
+    gh: GhCli,
+    resolved: &hgl_ai_gh::forge::ResolvedRepo,
+) -> anyhow::Result<GhCli> {
     anyhow::ensure!(
         resolved.provider == hgl_ai_gh::forge::ForgeProvider::Github,
         "cannot resolve the owner's GitHub credential for a non-GitHub forge profile"
     );
-    let host = hgl_ai_gh::exec::host_for_resolved(&resolved)
+    let host = hgl_ai_gh::exec::host_for_resolved(resolved)
         .map_err(|_| anyhow::anyhow!("cannot resolve the repository's GitHub hostname"))?;
     let result = gh
         .exec(
