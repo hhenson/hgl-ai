@@ -242,6 +242,9 @@ struct State {
     on_repo_read: Vec<(usize, Hook)>,
     reviews_reads: usize,
     on_reviews_read: Vec<(usize, Hook)>,
+    main_reads: usize,
+    /// Run right after the `n`th read of `main` is answered.
+    after_main_read: Vec<(usize, Hook)>,
     /// Marking merged fails (HTTP 500, nothing marked) this many more times.
     mark_fails: usize,
     marks: usize,
@@ -271,6 +274,8 @@ impl Fake {
                 on_repo_read: Vec::new(),
                 reviews_reads: 0,
                 on_reviews_read: Vec::new(),
+                main_reads: 0,
+                after_main_read: Vec::new(),
                 mark_fails: 0,
                 marks: 0,
                 updates: Vec::new(),
@@ -424,10 +429,18 @@ impl Fake {
             return Self::json(200, json!({"full_name": r, "archived": s.archived}));
         }
         if path == format!("{r}/branches/main") {
-            return Self::json(
+            let reply = Self::json(
                 200,
                 json!({"name": "main", "commit": {"id": self.repos.main()}}),
             );
+            let hooks = {
+                let mut s = self.state.lock().unwrap();
+                s.main_reads += 1;
+                let n = s.main_reads;
+                Self::run_hooks(&mut s.after_main_read, n)
+            };
+            hooks.into_iter().for_each(|h| h());
+            return reply;
         }
         let rest = path
             .strip_prefix(&format!("{r}/pulls/"))
@@ -791,6 +804,44 @@ async fn main_moved_at_the_push_is_never_overwritten() {
         .unwrap_err();
     assert!(err.to_string().contains(land_changed()), "{err}");
     assert_eq!(fx.repos.main(), *other.lock().unwrap());
+    assert_eq!(fx.fake.merged(7), None);
+}
+
+/// The exact base, not only a fast-forward: `main` moved to a commit the merge descends from
+/// (here the pull request's own head, fast-forwarded by someone else) is still another base,
+/// and the lease refuses where a plain push would accept.
+#[tokio::test]
+async fn main_moved_to_an_ancestor_of_the_merge_is_still_refused() {
+    let fx = Fx::new();
+    let repos = fx.repos.clone();
+    let head = fx.repos.head(7);
+    let h = head.clone();
+    // Right after the last check of `main` (its second read), before the push.
+    fx.fake.set(move |s| {
+        s.after_main_read.push((
+            2,
+            Box::new(move || {
+                let spec = format!("{h}:refs/heads/main");
+                git(
+                    &repos.work,
+                    &["fetch", "-q", repos.forge.to_str().unwrap(), &h],
+                );
+                git(
+                    &repos.work,
+                    &["push", "-q", repos.forge.to_str().unwrap(), &spec],
+                );
+            }),
+        ))
+    });
+    let err = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(land_changed()), "{err}");
+    assert_eq!(
+        fx.repos.main(),
+        head,
+        "main is left where the other writer put it"
+    );
     assert_eq!(fx.fake.merged(7), None);
 }
 
