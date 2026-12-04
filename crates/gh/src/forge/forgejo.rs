@@ -573,7 +573,7 @@ impl<'a> ForgejoForge<'a> {
     }
 
     /// Whether FORGE-5's records are kept (in the hub).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn keeps_findings(&self) -> bool {
         self.findings.is_some()
     }

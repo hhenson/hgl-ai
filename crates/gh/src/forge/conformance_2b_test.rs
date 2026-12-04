@@ -669,6 +669,7 @@ fn slice_2b_modules_read_only_through_the_port() {
 /// r6 5868 item 5: a fleet the forge cannot serve stops the coordinator with `cannot
 /// satisfy`, no request, and one controller alert across repeated runs (live JetStream).
 /// Since #832 every provider has a fleet reader; the fleet here spans two GitHub owners.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_unserved_fleet_alerts_the_controller_once() {
     let Some(hub) = crate::live_tests::hub() else {

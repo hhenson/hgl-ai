@@ -1,18 +1,27 @@
 use std::process::Command;
+#[cfg(feature = "integration-tests")]
 use std::sync::Mutex;
+#[cfg(feature = "integration-tests")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{
     BatchMemberVerdict, BatchReviewReceipt, HostRecord, Role, Runtime, Seat, SeatRecord, TaskKey,
 };
+#[cfg(feature = "integration-tests")]
 use serde_json::{Value, json};
 
 use super::*;
+#[cfg(feature = "integration-tests")]
 use crate::exec::Output;
+#[cfg(feature = "integration-tests")]
 use crate::live_tests::{bus, hub};
 
+#[cfg(feature = "integration-tests")]
 const REPO: &str = "hgl-ai";
+#[cfg(feature = "integration-tests")]
 const DRAFT: u64 = 99;
+#[cfg(feature = "integration-tests")]
 const SECRET: &str = concat!("ghp_", "123456789012345678901234567890123456");
 
 fn git(path: &std::path::Path, args: &[&str]) -> String {
@@ -63,6 +72,7 @@ impl Repo {
         self.dir.path().to_str().unwrap()
     }
 
+    #[cfg(feature = "integration-tests")]
     fn head(&self, branch: &str) -> Option<String> {
         let out = Command::new("git")
             .current_dir(self.dir.path())
@@ -75,6 +85,7 @@ impl Repo {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct Writes {
     draft: Option<Value>,
@@ -86,6 +97,7 @@ struct Writes {
     fail: Option<&'static str>,
 }
 
+#[cfg(feature = "integration-tests")]
 struct Github<'a> {
     git: &'a Repo,
     settings: &'a Settings,
@@ -95,6 +107,7 @@ struct Github<'a> {
     foreign_writer: AtomicBool,
 }
 
+#[cfg(feature = "integration-tests")]
 impl<'a> Github<'a> {
     fn new(git: &'a Repo, settings: &'a Settings) -> Self {
         Self {
@@ -124,6 +137,7 @@ impl<'a> Github<'a> {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl Gh for Github<'_> {
     fn git_write_token(&self) -> Result<Option<&str>> {
         Ok(None)
@@ -294,6 +308,7 @@ impl Gh for Github<'_> {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 async fn register(bus: &Bus, repo: &Repo) {
     let seat = Seat::new("w1").unwrap();
     for member in &repo.members {
@@ -345,6 +360,7 @@ async fn register(bus: &Bus, repo: &Repo) {
     .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     let reviewer = Seat::new("r1").unwrap();
     let body = serde_json::to_string(&BatchReviewReceipt {
@@ -382,6 +398,7 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
 /// Review finding 1 on #869: a batch of a repository whose forge is not the default GitHub is
 /// refused before its intent is saved or a branch is pushed, not after a push the draft's
 /// creation could not follow.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_on_another_forge_is_refused_before_any_intent_or_push() {
     let Some(hub) = hub() else { return };
@@ -412,6 +429,7 @@ async fn batch_on_another_forge_is_refused_before_any_intent_or_push() {
     assert_eq!(gh.writes.lock().unwrap().creates, 0);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_hold_preserves_until_before_github_access() {
     let Some(hub) = hub() else { return };
@@ -478,6 +496,7 @@ async fn batch_orders_two_parent_commits_and_skips_a_conflict() {
     assert!(stale.is_err());
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_restarts_and_carries_only_with_green_ci() {
     let Some(hub) = hub() else { return };
@@ -655,6 +674,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_refuses_push_between_member_checks_and_publication() {
     let Some(hub) = hub() else { return };
@@ -699,6 +719,7 @@ async fn batch_rejects_stacked_members_in_either_order() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     let Some(hub) = hub() else { return };
@@ -774,6 +795,7 @@ async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     assert_eq!(gh.writes.lock().unwrap().posts, 2);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned() {
     let Some(hub) = hub() else { return };
@@ -840,6 +862,7 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
 /// r6 5868 item 4: the account checked is the one whose writes the batch makes (the
 /// executor's own login, not a repository read credential), and a repository resolved to
 /// another API is refused before any request.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_checks_the_account_that_writes() {
     let Some(hub) = hub() else { return };

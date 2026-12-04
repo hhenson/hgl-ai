@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bus::Bus;
 use serde_json::{Value, json};
 
@@ -18,10 +19,14 @@ use crate::forge::{
 };
 use crate::gate::{self, Kind, Opts};
 use crate::guard::Guard;
+#[cfg(feature = "integration-tests")]
 use crate::intent::{self, Lander};
+#[cfg(feature = "integration-tests")]
 use crate::land::{self, LandOpts};
+#[cfg(feature = "integration-tests")]
 use crate::lock::LandLock;
 use crate::merge::{self, Asked, Merge, PollSchedule, Stop, Submission};
+#[cfg(feature = "integration-tests")]
 use crate::progress::{self, Progress};
 use crate::testutil::{fixture, settings, without_receipts};
 use crate::tier;
@@ -443,6 +448,7 @@ impl StubForge {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     fn merged_pr(number: u64, head: &str, merge_commit: &str) -> PullRequest {
         PullRequest {
             state: "closed".into(),
@@ -1194,6 +1200,7 @@ mod conformance {
     /// Provider-independent live JetStream conformance: an unsupported `fetch_pr` refuses
     /// `merge_locked_with_forge` (x2) and `land_locked_with_forge` (x2) with zero writes and
     /// emits exactly ONE deduplicated controller alert naming `fetch_pr`.
+    #[cfg(feature = "integration-tests")]
     pub(super) async fn assert_unsupported_entry_refuses_and_alerts_once<F: Forge>(
         forge: &F,
         bus: &Bus,
@@ -1254,6 +1261,7 @@ mod conformance {
     /// Provider-independent live JetStream conformance: an unsupported `poll_merge` after an
     /// accepted merge stops on the first poll, retains the submitted merge intent in JetStream
     /// for reconciliation, and emits exactly ONE deduplicated controller alert.
+    #[cfg(feature = "integration-tests")]
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn assert_unsupported_poll_retains_intent_and_alerts_once<F: Forge>(
         forge: &F,
@@ -1316,6 +1324,7 @@ mod conformance {
     /// (`post_comment`) returns a resumable `Partial` outcome, keeps the merged record with
     /// the outstanding comment step intact, and emits exactly ONE deduplicated alert across
     /// repeated retries.
+    #[cfg(feature = "integration-tests")]
     pub(super) async fn assert_unsupported_post_merge_preserves_partial_and_alerts_once<
         F: Forge,
     >(
@@ -2659,6 +2668,7 @@ esac
 /// its owner login, preserve owner credentials (never loading coordinator `role_credential` /
 /// `repo_credentials` token files, and selecting `GH_ENTERPRISE_TOKEN` vs `GH_TOKEN` when an
 /// explicit owner token is given), and refuse non-GitHub forge profiles before any CLI call.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn bot_request_binds_host_owner_and_credentials_in_real_cli_launches() {
     use crate::bot_request::{self, Request};
@@ -3044,6 +3054,7 @@ esac
 /// Real process-launch + live JetStream test exercising the production `bump::execute` entry path
 /// and `bump::push_owner_tag` credential/host binding on an enterprise GitHub profile with
 /// distinct synthetic owner and fleet credentials.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn bump_execute_and_tag_push_bind_resolved_host_owner_and_credentials() {
     use base64::Engine as _;
@@ -3741,6 +3752,7 @@ flow="workflow-pr"
 
 /// Resumed journal records must revalidate tap authorization and rendered templates BEFORE
 /// creating a PR, landing a PR, setting `tag_intent`, or pushing a release tag.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn bump_resume_revalidates_changed_tap_target_before_publication() {
     use base64::Engine as _;
@@ -4618,6 +4630,7 @@ async fn conformance_unsupported_poll_stops_immediately() {
 ///    retains submitted merge intent in JetStream, and emits 1 deduplicated alert.
 /// 3. `Unsupported("post_comment")` after merge preserves `Kind::Partial` and the merged
 ///    resumable record (with `COMMENT` unmarked) and emits 1 deduplicated alert across retries.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn conformance_unsupported_refusals_and_alerts_in_jetstream() {
     let Some(h) = crate::live_tests::hub() else {

@@ -212,6 +212,7 @@ pub(crate) mod scripted {
     #[derive(Clone)]
     pub(crate) enum Step {
         Reply(Reply),
+        #[cfg(feature = "integration-tests")]
         Unsupported(String),
     }
 
@@ -276,6 +277,7 @@ pub(crate) mod scripted {
             self
         }
 
+        #[cfg(feature = "integration-tests")]
         pub(crate) fn unsupported(self, rel: &str, op: &str) -> Self {
             self.push(rel, Step::Unsupported(op.to_owned()));
             self
@@ -325,6 +327,7 @@ pub(crate) mod scripted {
                 match step {
                     Some(Step::Reply(r)) if r.body.len() > max => Err(Error::ResponseTooLarge),
                     Some(Step::Reply(r)) => Ok(r),
+                    #[cfg(feature = "integration-tests")]
                     Some(Step::Unsupported(op)) => Err(Error::Unsupported(op)),
                     None => Ok(Reply {
                         status: 599,

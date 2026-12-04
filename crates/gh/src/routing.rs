@@ -1233,7 +1233,7 @@ impl Checkpoint {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn round<G: Gh>(
     gh: &G,
     settings: &Settings,

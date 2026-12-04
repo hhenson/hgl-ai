@@ -2205,6 +2205,7 @@ async fn a_claim_that_expires_during_the_last_wait_posts_nothing() {
 /// 6099.1 (live hub): the fence is checked after the reads that follow the claim. A hold
 /// raised while the thread is read again after the claim stops the post, and the claim is
 /// released. Scope: live NATS JetStream for the hold.
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fence_revoked_during_the_post_claim_read_posts_nothing() {
     let Some(h) = crate::live_tests::hub() else {

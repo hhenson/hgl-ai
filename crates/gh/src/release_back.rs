@@ -4,6 +4,7 @@
 //! Slice 4a implements the pure Git, result-oriented forge port, and hub-state flow with
 //! `--dry-run` (no push to the public repository). Slice 4b ([`promote`], [`checks`],
 //! [`public`], [`replies`]) adds candidate checks, promotion, recovery and release replies.
+//! Slice 4c ([`version`]) binds a version release to R and publishes it (FORGE-17, FORGE-12).
 
 pub mod checks;
 pub mod git;
@@ -13,6 +14,7 @@ pub mod promote;
 pub mod public;
 pub mod replies;
 pub mod store;
+pub mod version;
 
 #[cfg(test)]
 mod tests;

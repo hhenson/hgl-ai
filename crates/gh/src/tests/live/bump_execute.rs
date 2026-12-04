@@ -472,6 +472,43 @@ async fn recover() {
         .await
         .unwrap();
     let never_land = async |_: u64, _: &str| -> Result<bool> { panic!("repeated landing") };
+    // F3 of review r16 (#837): on a repository released back from the fork the landed version
+    // change is recorded as M and nothing is tagged; `gh release publish` tags R later.
+    let released_back = {
+        let mut s = s.clone();
+        let mut release = hgl_ai_config::ReleaseConfig::default();
+        release.repos.insert("tool".into(), Default::default());
+        s.release_config = Some(release);
+        s
+    };
+    for _ in 0..2 {
+        let client = bus(&h).await;
+        let error = Box::pin(bump::execute(
+            &gh,
+            &fleet,
+            &released_back,
+            &client,
+            options(entry, rev),
+            never_land,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("tool is released back"), "{error}");
+        assert!(error.contains("gh release publish tool"), "{error}");
+        assert_eq!(
+            gh.0.lock().unwrap().pushes,
+            0,
+            "the merge commit is never tagged"
+        );
+        let journal = b.build_get("bump.tool").await.unwrap().unwrap();
+        let journal: Value = serde_json::from_slice(&journal.value).unwrap();
+        assert_eq!(
+            (&journal["landed"], &journal["tag_intent"], &journal["done"]),
+            (&json!(MERGE), &json!(false), &json!(false)),
+            "M is recorded for FORGE-17 and the version stays open"
+        );
+    }
     for (msg, failed, bad_formula) in [
         ("tag push failed", false, false),
         ("run 5", true, false),
