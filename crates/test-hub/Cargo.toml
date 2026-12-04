@@ -9,6 +9,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+integration-tests = []
+
 [dependencies]
 libc.workspace = true
 serde_json.workspace = true

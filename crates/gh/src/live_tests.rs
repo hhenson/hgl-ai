@@ -1,6 +1,6 @@
-//! Live tests against a real `nats-server -js` on a free loopback port with a temporary
-//! store; GitHub is scripted. Skipped, with the reason printed, when `nats-server` is not on
-//! `PATH`.
+//! Live tests against a real `nats-server -js` on an ephemeral loopback port with a
+//! temporary store; GitHub is scripted. Skipped in the unit tier (fails in the integration
+//! tier) when `nats-server` is not on `PATH`.
 
 use std::process::Command;
 use std::time::{Duration, Instant};

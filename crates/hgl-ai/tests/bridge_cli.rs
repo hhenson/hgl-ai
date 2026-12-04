@@ -1,6 +1,7 @@
 //! The `seat`, `tree` and `bridge` commands, run as the binary. The bridge test runs
-//! against a live `nats-server -js` (skipped, with the reason printed, when it is not
-//! on `PATH`) with a fake `codex` first on `PATH` and a local bare "remote".
+//! against a live `nats-server -js` (skipped in the unit tier, failed in the integration
+//! tier when absent from `PATH`) with a fake `codex` first on `PATH` and a local bare
+//! "remote".
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};

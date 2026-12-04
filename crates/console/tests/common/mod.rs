@@ -517,7 +517,8 @@ pub struct Hub {
 }
 
 /// A hub on loopback with the `hub` (seat), `console`, `viewer` and `hub-admin` users;
-/// `None` (the test skips) without `nats-server` on `PATH`.
+/// `None` (skipped in the unit tier; panics in the integration tier) without `nats-server`
+/// on `PATH`.
 pub fn start_hub() -> Option<Hub> {
     start_hub_with(None)
 }

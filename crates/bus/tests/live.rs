@@ -1,5 +1,6 @@
 //! Live tests against a real nats-server with a temporary store, on both account
-//! layouts and with a shared token. Skipped when nats-server is absent from PATH.
+//! layouts and with a shared token. Skipped in the unit tier (fails in the integration tier)
+//! when nats-server is absent from PATH.
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;

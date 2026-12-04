@@ -562,9 +562,9 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn invalid_conf_reports_status_and_stderr() {
-        let Some(_) = nats_server(false) else { return };
         let res =
             std::panic::catch_unwind(|| HubOptions::conf("not_a_valid_directive: true\n").start());
         let err = res.expect_err("invalid nats.conf must fail");

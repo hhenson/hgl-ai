@@ -991,7 +991,7 @@ mod probe {
 }
 
 /// Against a real `nats-server` from `PATH` (fails if missing), started
-/// with the rendered `nats.conf` on a free port inside a temporary directory.
+/// with the rendered `nats.conf` on an ephemeral port inside a temporary directory.
 #[cfg(all(test, feature = "integration-tests"))]
 mod live {
     use super::*;
