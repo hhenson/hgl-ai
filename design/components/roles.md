@@ -71,9 +71,10 @@ Only the square box spends model tokens.
    chores. (O1, O2, O8)
 6. **Results are checked before they leave.** At the end of the turn the role takes out what
    it must produce and checks it against its form. For an implementor that is a pushed
-   commit; for a reviewer, a receipt for the exact commit. Only a checked message goes to
-   the bridge. Output that fails the check goes back to the same session once, then to the
-   controller as a failure. (O3, O8)
+   commit; for a reviewer, a receipt for the exact commit. A role sends only its own kinds
+   of message: a reviewer never sends a build result, and no role sends the owner's words.
+   Only a checked message goes to the bridge. Output that fails the check goes back to the
+   same session once, then to the controller as a failure. (O3, O4, O8)
 7. **Context is kept where it saves tokens.** Later notes on a task continue the same
    session. A review always starts fresh. (O1, O3)
 8. **Failures carry their task.** When a seat reports a crash, a limit or a spent allowance,

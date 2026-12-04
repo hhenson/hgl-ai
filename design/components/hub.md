@@ -18,8 +18,11 @@ state, across machines and vendors.
 3. **One shared picture.** Where `main` is, the open pull requests, who works on what, build
    results, the train and usage are each held once. Services, agents and the console read
    the same copy, so they cannot disagree and nobody spends a turn finding out. (O1, O5)
-4. **Each client writes only what it is allowed.** A seat cannot write a build result,
-   speak as the owner or pose as another seat. (O3, O4)
+4. **Generic limits, by credential.** Each client (a bridge, a builder, the console, a
+   service) has its own credential, and the hub lets it send only the kinds of note and
+   state that kind of client may. So a bridge cannot write a build result, and only the
+   console carries the owner's words. Which seat and role a message comes from, and what
+   that role may say, the [bridge](bridge.md) and the [role](roles.md) enforce. (O3, O4)
 5. **Transport, not record.** Notes expire. Anything that decides a matter is also on the
    forge, so losing the hub's history loses no decision. (O2, O4)
 6. **Schedules live here.** Everything that runs on a timer is registered on the hub. The

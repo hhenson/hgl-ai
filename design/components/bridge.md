@@ -38,7 +38,11 @@ flowchart LR
    killed by an upgrade. (O2)
 5. **Only checked messages go out.** The bridge sends on what a role gives it: results,
    failures, limit warnings and spent allowances. Each goes to whoever it names, the
-   controller included. The bridge adds nothing and decides nothing. (O2, O8)
+   controller included. (O2, O8)
+6. **Every message says who sent it.** The bridge stamps each message with the seat and
+   role it came from; the model cannot set them. It refuses a kind of message the role
+   may not send. So no seat can pose as another or speak as the owner. Beyond that it
+   decides nothing. (O3, O4)
 
 ## Never
 
