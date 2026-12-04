@@ -1,13 +1,16 @@
 //! `hgl-ai build` and `hgl-ai builder`, run as the binary against a live
-//! `nats-server -js` (skipped, with the reason printed, when `nats-server` is not on
-//! `PATH`): a builder service and `build run --platform P` through the hub, P this host's
-//! own platform, on a fixture repository whose recipe has a passing and a failing step.
+//! `nats-server -js` in the integration tier (`--features integration-tests`; a missing
+//! `nats-server` fails): a builder service and `build run --platform P` through the hub,
+//! P this host's own platform, on a fixture repository whose recipe has a passing and a
+//! failing step.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use hgl_ai_proto::build::{BuilderRecord, Platform};
+#[cfg(feature = "integration-tests")]
+use hgl_ai_proto::build::BuilderRecord;
+use hgl_ai_proto::build::Platform;
 
 #[cfg(feature = "integration-tests")]
 #[path = "build_cli/handoff.rs"]
@@ -51,6 +54,7 @@ impl Drop for Proc {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct Hub {
     _nats: hgl_ai_test_hub::TestHub,
     dir: Scratch,
@@ -81,6 +85,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+#[cfg(feature = "integration-tests")]
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
         hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
@@ -157,6 +162,7 @@ fn text(o: &Output) -> String {
     )
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn build_log_finds_retained_run_from_another_task() {
     let Some(hub) = Hub::start("task-log") else {
@@ -218,6 +224,7 @@ fn build_log_finds_retained_run_from_another_task() {
     assert!(err.contains("--log-dir"), "{err}");
 }
 
+#[cfg(feature = "integration-tests")]
 const RECIPE: &str = r#"
 repo = "demo"
 
@@ -239,6 +246,7 @@ name = "test"
 run = "echo never"
 "#;
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn builder_runs_a_remote_build_through_the_hub() {
     let Some(hub) = Hub::start("e2e") else { return };
@@ -1033,6 +1041,7 @@ fn local_build_from_subdirectory_discovers_dirty_checkout() {
     assert_eq!(s["dirty"], true);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     let Some(hub) = Hub::start("review-step") else {

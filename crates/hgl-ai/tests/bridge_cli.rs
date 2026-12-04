@@ -4,14 +4,23 @@
 //! "remote".
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+#[cfg(feature = "integration-tests")]
+use std::process::Child;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
+#[cfg(feature = "integration-tests")]
+use std::time::Instant;
 
-use hgl_ai_config::{Binding, Config, SeatConfig};
-use hgl_ai_proto::{Role, Runtime, Seat, TaskKey, Tier};
+use hgl_ai_config::Config;
+#[cfg(feature = "integration-tests")]
+use hgl_ai_config::{Binding, SeatConfig};
+#[cfg(feature = "integration-tests")]
+use hgl_ai_proto::{Role, Tier};
+use hgl_ai_proto::{Runtime, Seat, TaskKey};
 use hgl_ai_tree::testing::{git, remote};
 use hgl_ai_tree::{Create, Trees};
 
+#[cfg(feature = "integration-tests")]
 #[path = "bridge_cli/handover.rs"]
 mod handover;
 
@@ -131,6 +140,7 @@ fn codex_home(host: &Path) -> PathBuf {
 }
 
 /// The confined fake agent reads its response and writes turn markers in its own CLI state.
+#[cfg(feature = "integration-tests")]
 fn fake_codex(host: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     let state = codex_home(host);
@@ -150,6 +160,7 @@ fn fake_codex(host: &Path, body: &str) {
     std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 fn fake_gh(bin: &Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin).unwrap();
@@ -481,12 +492,14 @@ async fn tree_remove_waits_for_the_registry_lock() {
     assert!(!tree.dir.exists());
 }
 
+#[cfg(feature = "integration-tests")]
 struct Hub {
     inner: hgl_ai_test_hub::TestHub,
     url: String,
     token: String,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Hub {
     fn start(dir: &Path) -> Option<Hub> {
         let token = format!("br{}", std::process::id());
@@ -520,8 +533,10 @@ impl Hub {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct Daemon(Child);
 
+#[cfg(feature = "integration-tests")]
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -529,6 +544,7 @@ impl Drop for Daemon {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn until(what: &str, secs: u64, log: &dyn Fn() -> String, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(secs);
     while !f() {
@@ -541,6 +557,7 @@ fn until(what: &str, secs: u64, log: &dyn Fn() -> String, mut f: impl FnMut() ->
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn the_bridge_serves_a_seat_against_a_live_hub() {
     let d = Scratch::new("live");
@@ -771,6 +788,7 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
 
 /// Two bridges (two hosts) configured for one seat, started together against one hub:
 /// both find the seat unadvertised, and the seat lease lets only one serve it (PROTO-6).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn two_bridges_for_one_seat_only_one_serves() {
     let d = Scratch::new("two");
@@ -907,6 +925,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
 
 /// A host `name` under `root` on the hub: seat `w1` and a fake `codex` running `body`.
 /// Returns its directory and configuration file.
+#[cfg(feature = "integration-tests")]
 fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
     let dir = root.join(name);
     std::fs::create_dir_all(&dir).unwrap();
@@ -934,10 +953,12 @@ fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (P
 }
 
 /// `hgl-ai bridge run --seat w1` for the host in `dir`, logging to `dir/bridge.log`.
+#[cfg(feature = "integration-tests")]
 fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
     start_bridge_with(root, dir, p, &["--seat", "w1"])
 }
 
+#[cfg(feature = "integration-tests")]
 fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
     fake_gh(&dir.join("bin"));
     let path = format!(
@@ -963,6 +984,7 @@ fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon
 }
 
 /// SIGTERM the bridge and wait for its clean exit.
+#[cfg(feature = "integration-tests")]
 fn stop_bridge(mut daemon: Daemon, log: &dyn Fn() -> String) {
     let pid = daemon.0.id().to_string();
     assert!(
@@ -983,6 +1005,7 @@ fn stop_bridge(mut daemon: Daemon, log: &dyn Fn() -> String) {
     assert!(status.success(), "{}", log());
 }
 
+#[cfg(feature = "integration-tests")]
 fn send_w1(p: &Path, kind: &str, issue: &str, body: &str) {
     let o = hgl(
         p,
@@ -996,12 +1019,14 @@ fn send_w1(p: &Path, kind: &str, issue: &str, body: &str) {
     assert!(o.status.success(), "{}", err(&o));
 }
 
+#[cfg(feature = "integration-tests")]
 fn call_count(host: &Path) -> usize {
     std::fs::read_to_string(codex_home(host).join("calls")).map_or(0, |c| c.lines().count())
 }
 
 /// The seat moves from host-a to host-b after its task ended there: host-b's bridge finds
 /// the end in `HGL_ENDED` and acks the redelivered assignment without a turn (PROTO-14).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     let d = Scratch::new("moved");
@@ -1053,6 +1078,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
 
 /// A bridge started while `note wait` receives for the seat does not serve it until the
 /// wait returns: the wait holds the seat lease (PROTO-6).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_bridge_does_not_serve_a_seat_note_wait_holds() {
     let d = Scratch::new("held");
@@ -1194,6 +1220,7 @@ fn a_cap_inside_a_turn_is_held_to_the_turn_cap() {
 /// The bot's P1 (hgl-ai PR 1) against a live hub with a short lease `max_age` (10 s): the
 /// hub stops answering (SIGSTOP, a partition), and the bridge stops the seat's turn before
 /// its lease could expire for another host to take.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_partitioned_bridge_stops_its_seat_before_the_lease_expires() {
     let d = Scratch::new("partition");
@@ -1269,6 +1296,7 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
 }
 
 /// Whether `pid` runs: `kill -0` succeeds and it is no zombie.
+#[cfg(feature = "integration-tests")]
 fn running(pid: i32) -> bool {
     let exists = Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -1282,6 +1310,7 @@ fn running(pid: i32) -> bool {
         })
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn pending_review_priority_orders_live_turns() {
     let d = Scratch::new("priority");
@@ -1396,6 +1425,7 @@ fn pending_review_priority_orders_live_turns() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn startup_drains_live_backlog_before_dispatch() {
     let d = Scratch::new("priority-startup");
@@ -1520,6 +1550,7 @@ fn startup_drains_live_backlog_before_dispatch() {
     assert!(!got.contains("demo-88-review"), "{got}");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn bridge_shuts_down_when_the_hub_stops() {
     let d = Scratch::new("shutdown-offline");

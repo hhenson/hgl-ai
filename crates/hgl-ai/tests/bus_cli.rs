@@ -1,25 +1,34 @@
 //! The `note`, `state`, `init`, `hosts` and `cap` commands, run as the binary
-//! against a live `nats-server -js` (skipped, with the reason printed, when
-//! `nats-server` is not on `PATH`).
+//! against a live `nats-server -js`. The hub cases compile only in the integration tier
+//! (`--features integration-tests`), where a missing `nats-server` fails.
 
+#[cfg(feature = "integration-tests")]
 use std::io::Write;
+#[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(feature = "integration-tests")]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bus::{Bus, Credential, parse_credential};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_install::{
     nats::{Auth, render_conf},
     users::{Registry, Role as HubRole},
 };
+#[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{
     Family, HostRecord, KEY_DECISIONS, KV_SCREEN, KV_STATE, Role, Runtime, Seat, SeatRecord,
     screen::{ScreenAction, ScreenLog, ScreenMode, ScreenRule},
 };
 
 /// A scratch directory under cargo's target tmp dir, removed on drop.
+#[cfg(feature = "integration-tests")]
 struct Scratch(PathBuf);
 
+#[cfg(feature = "integration-tests")]
 impl Scratch {
     fn new(tag: &str) -> Scratch {
         let stamp = std::time::SystemTime::now()
@@ -33,6 +42,7 @@ impl Scratch {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -40,6 +50,7 @@ impl Drop for Scratch {
 }
 
 /// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+#[cfg(feature = "integration-tests")]
 fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
     let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
         frontier: f.into(),
@@ -74,6 +85,7 @@ fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::T
     ])
 }
 
+#[cfg(feature = "integration-tests")]
 struct Hub {
     inner: hgl_ai_test_hub::TestHub,
     url: String,
@@ -81,6 +93,7 @@ struct Hub {
     config: PathBuf,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
         hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
@@ -210,8 +223,10 @@ impl Hub {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct ProcessGroup(Child);
 
+#[cfg(feature = "integration-tests")]
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         let pgid = self.0.id() as i32;
@@ -220,6 +235,7 @@ impl Drop for ProcessGroup {
         let _ = self.0.wait();
     }
 }
+#[cfg(feature = "integration-tests")]
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -228,6 +244,7 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+#[cfg(feature = "integration-tests")]
 #[track_caller]
 fn ok(o: &Output) -> String {
     assert_eq!(
@@ -269,6 +286,7 @@ async fn train_order_cli_recovers_bad_state_and_reports_lock_contention() {
 
 /// `hgl-ai init`, the system installer's upgrade step, retires the viewer's consumers on
 /// `HGL_TREES`, which it no longer reads (hgl-ai#173), and leaves the fleet's alone.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn init_retires_the_viewers_tree_consumers() {
     let Some(hub) = Hub::start("retire") else {
@@ -412,6 +430,7 @@ fn note_send_requires_proto19_review_receipts() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
     use std::os::unix::process::CommandExt;
@@ -581,6 +600,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn notes_send_wait_peek() {
     let Some(hub) = Hub::start("notes") else {
@@ -687,6 +707,7 @@ fn notes_send_wait_peek() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn bridged_seats_refuse_interactive_waits() {
     let Some(hub) = Hub::start("bridged") else {
@@ -778,6 +799,7 @@ fn bridged_seats_refuse_interactive_waits() {
 
 /// `note wait` holds the seat lease while it waits, and gives it up when it returns, a
 /// note or a signal ending it (PROTO-6).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_interactive_wait_holds_the_seat_lease() {
     let Some(hub) = Hub::start("held") else {
@@ -941,6 +963,7 @@ async fn periodic_lookup_outcomes_as_the_binary() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn state_commands() {
     let Some(hub) = Hub::start("state") else {
@@ -1003,6 +1026,7 @@ fn state_commands() {
     assert_eq!(bad.status.code(), Some(1));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn unreachable_hub_is_status_10() {
     let Some(hub) = Hub::start("unreachable") else {
@@ -1077,6 +1101,7 @@ fn cap_passes_status_and_reports_limits() {
 
 /// `usage collect`, `show` and `label` against a live hub, the sources being the captured
 /// fixtures behind stand-in CLIs (PROTO-23, PROTO-24).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn usage_collect_show_label() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1260,6 +1285,7 @@ esac
     assert_eq!(bad.status.code(), Some(1), "{}", err(&bad));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn high_priority_is_restricted_to_controller_and_triage_assignments() {
     let Some(hub) = Hub::start("priority-auth") else {
@@ -1335,6 +1361,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
     assert_eq!(peek.matches("priority=high").count(), 3, "{peek}");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn precheck_rules_cli_validates_and_compares_revision() {
     let Some(hub) = Hub::start("precheck") else {
@@ -1377,6 +1404,7 @@ fn precheck_rules_cli_validates_and_compares_revision() {
     assert_eq!(after["revision"], rev);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn screen_commands_audit_and_read_on_both_hub_layouts() {
     for accounts in [false, true] {
@@ -1565,6 +1593,7 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context {
     let cred = parse_credential(credential).unwrap().unwrap();
     let inbox = cred.inbox_prefix().unwrap();
@@ -1581,6 +1610,7 @@ async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context
     )
 }
 
+#[cfg(feature = "integration-tests")]
 fn landing_operation(repo: &str, head: &str, timeout: u64, once: bool) -> serde_json::Value {
     let gate = serde_json::json!({"repo":repo,"pr":7,"head":head,"triaged":false,
             "hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true});
@@ -1592,6 +1622,7 @@ fn landing_operation(repo: &str, head: &str, timeout: u64, once: bool) -> serde_
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn terminated_landing_helper_releases_its_lease_before_exit() {
     let Some(hub) = Hub::start("helper-stop") else {
@@ -1849,6 +1880,7 @@ esac
 
 /// Enter gate::fill in the real binary. The PR head changes after the gate reads
 /// main, so the tier check must return WAIT and release the acquired lease.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn landing_commands_reach_the_gate_on_the_default_stack() {
     let Some(hub) = Hub::start("helper-gate") else {
@@ -1987,6 +2019,7 @@ async fn route_list_and_show_filter_before_the_limit() {
     assert!(!hub.run(&["route", "show", "missing"]).status.success());
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     let Some(hub) = Hub::start("coord-main") else {
@@ -2029,6 +2062,7 @@ async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     assert!(policy.main_node && policy.portable);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end() {
     use hgl_ai_gh::exec::{Gh, Output};
