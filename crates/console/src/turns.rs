@@ -111,6 +111,7 @@ impl Filter {
         hits.extend(r.summary.clone());
         hits.extend(r.error.clone());
         hits.extend(r.effort.clone());
+        hits.extend(r.thinking.iter().map(|t| t.text.clone()));
         hits.extend(r.trigger.iter().map(|t| t.preview.clone()));
         for a in &r.actions {
             match a {
@@ -237,7 +238,7 @@ pub async fn detail(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnTrigger};
+    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnThinking, TurnTrigger};
     use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
 
     fn record(id: &str, seat: &str, outcome: &str) -> TurnRecord {
@@ -294,6 +295,12 @@ mod tests {
             argv: "cargo test -p hgl-ai-console".into(),
             exit: Some(0),
         });
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: "checked the retention window".into(),
+            truncated: false,
+        });
         let keep = |seat: &str, role: &str, outcome: &str, task: &str, q: &str| {
             Filter::new(&TurnSearch {
                 seat: seat.into(),
@@ -313,7 +320,13 @@ mod tests {
         assert!(keep("", "", "clean", "", ""));
         assert!(keep("", "", "", "hgl-ai#728", ""));
         assert!(!keep("", "", "", "hgl-ai#729", ""));
-        for q in ["reviewed", "cargo test", "review the head", "opus"] {
+        for q in [
+            "reviewed",
+            "cargo test",
+            "review the head",
+            "opus",
+            "retention window",
+        ] {
             assert!(keep("", "", "", "", q), "{q}");
         }
         assert!(!keep("", "", "", "", "landed"));
@@ -341,13 +354,253 @@ mod tests {
             "clean",
         );
         r.summary = Some(format!("token=ghp_abcdefghijklmnop and {home}"));
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: format!(
+                "used ghp_abcdefghijklmnop under `{home}/my dir` and `/srv/private/my secret dir`; \
+                 `cargo run --dir /srv/command/file`? and `cp \"/srv/quoted file\" /srv/out`!"
+            ),
+            truncated: false,
+        });
         let payload = serde_json::to_vec(&r).unwrap();
         let subject = r.subject();
         let served = read(&payload, &subject, "20261202T150000Z").unwrap();
         let text = serde_json::to_string(&served).unwrap();
         assert!(!text.contains("ghp_") && !text.contains(&home), "{text}");
+        assert!(!text.contains("/srv/private"), "{text}");
+        assert!(
+            !text.contains("secret dir") && !text.contains("my dir"),
+            "{text}"
+        );
+        assert!(!text.contains("/srv/command/file"), "{text}");
+        assert!(!text.contains("/srv/quoted file"), "{text}");
+        assert!(!text.contains("/srv/out"), "{text}");
+        let thinking = served.thinking.as_ref().unwrap();
+        assert!(thinking.text.contains("[redacted]"), "{text}");
+        assert_eq!(
+            thinking.text.matches("[path]").count(),
+            5,
+            "quoted paths and command arguments are masked: {text}"
+        );
+        assert!(
+            thinking.text.contains("`cargo run --dir [path]`?"),
+            "{text}"
+        );
+        assert!(thinking.text.contains("`cp \"[path]\" [path]`!"), "{text}");
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
+    }
+
+    /// A comma-separated second span and an unterminated quoted path at the end of the
+    /// record are masked again on readback, not just at publication (hgl-ai#728 r6).
+    #[test]
+    fn separated_spans_and_incomplete_quotes_are_masked_on_readback() {
+        let mut r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: "run `cat /srv/first/file`,`cat /srv/second/private/file`; \
+                   see `/srv/private/my secret file"
+                .into(),
+            truncated: false,
+        });
+        let payload = serde_json::to_vec(&r).unwrap();
+        let subject = r.subject();
+        let served = read(&payload, &subject, "20261202T150000Z").unwrap();
+        let text = serde_json::to_string(&served).unwrap();
+        assert!(!text.contains("/srv/first/file"), "{text}");
+        assert!(!text.contains("/srv/second/private/file"), "{text}");
+        assert!(!text.contains("/srv/private"), "{text}");
+        assert!(
+            !text.contains("secret file"),
+            "the suffix must not survive: {text}"
+        );
+        assert!(text.contains("`cat [path]`,`cat [path]`"), "{text}");
+        assert!(text.contains("`[path]"), "{text}");
+    }
+
+    /// A compact-table cell path in a stored record is masked again on readback
+    /// (hgl-ai#728 r6).
+    #[test]
+    fn table_cell_paths_are_masked_on_readback() {
+        let mut r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: "|`inspect`|`/srv/table directory/private filename`|\n\
+                   |`cat`|`/srv/table/private/file`|\n\
+                   |`inspect`|/srv/table-private/file|\n\
+                   |`inspect`|--dir=/srv/table-keyed/file|\n\
+                   |`inspect`|/srv/table directory/plain filename|\n\
+                   --dir=\"/srv/table-private/a|b\"\n\
+                   `--dir=\"/srv/table-private/c|d\"`\n\
+                   |`inspect`|--verbose /srv/table-input/private --out=/srv/table-output/private|\n\
+                   |`inspect`|--in=/srv/table-input/private --dry-run --out=/srv/table-output/private|\n\
+                   |`inspect`|--dir=/srv/table directory/keyed filename|\n\
+                   |`inspect`|--in=/srv/private\\ client/report --dry-run --out=/srv/out\\ directory|\n\
+                   |`inspect`|--dir=/srv/quarterly - private report.pdf|\n\
+                   |`inspect`|/srv/Reports -2026/private draft.pdf|\n\
+                   |`inspect`|--dir=/srv/Reports -2026/private draft.pdf|\n\
+                   |`inspect`|curl --output=/srv/result -4 /srv/input|\n\
+                   |args|--dir=/srv/Reports -2026.pdf|ok|\n\
+                   /usr/bin/sort --reverse --unique /srv/input | wc -l\n\
+                   /usr/bin/sort --reverse --unique /srv/compact/input|wc -l\n\
+                   /srv/table directory/first|second|third\n\
+                   /srv/Team Files/private.pdf|tool --dry-run|ok\n\
+                   report|/srv/Team Files/private.pdf|ok\n\
+                   /srv/Team Meeting Notes/private.pdf|ready|ok\n\
+                   /usr/bin/grep TODO /srv/input|wc\n\
+                   /usr/bin/cat /srv/input|wc -l\n\
+                   /srv/root|--dir=/srv/Team Files/private.pdf|ok\n\
+                   /usr/bin/grep TODO input|wc -l\n\
+                   key|--dir=/srv/Team Files|ok\n\
+                   /usr/bin/grep TODO draft.txt|wc -l\n\
+                   > > dir | file\n\
+                   > > ---|---\n\
+                   > > /srv/Team Files/private.pdf | ok\n\
+                   >\t> dir | file\n\
+                   >\t> ---|---\n\
+                   >\t> /srv/Team Files/private.pdf | ok\n\
+                   > dir | file\n\
+                   > ---|---\n\
+                   > report|--dir=/srv/Team Files/private.pdf\n\
+                   > /srv/Team Files/private.pdf | ok\n\
+                   |`inspect`|`tool --in=/srv/private\\ client/report --dry-run --out=/srv/out\\ directory`|\n\
+                   |`inspect`|tool --in=/srv/input -- /srv/-draft|\n\
+                   |`inspect`|/srv/table-private/name\\|suffix file|\n\
+                   date | path | status\n\
+                   --- | --- | ---\n\
+                   /srv/table directory/first|second|third\n\
+                   name | dir\n\
+                   --- | ---\n\
+                   report | --dir=/srv/Team Files/private.pdf\n\
+                   single | dir\n\
+                   --- | ---\n\
+                   --dir=/srv/Team Files/single.pdf\n\
+                   | rows | --dir=/srv/Team Files/next.pdf |\n\
+                   ## Commands\n\
+                   /usr/bin/sort --reverse /srv/input|wc -l\n\
+                   tab | dir\n\
+                   --- | ---\n\
+                   ##\tCommands\n\
+                   /usr/bin/sort --stable /srv/tab/input|wc -l\n\
+                   ##\u{a0}draft | /srv/Team Files/private.pdf\n\
+                   --- | ---"
+                .into(),
+            truncated: false,
+        });
+        let payload = serde_json::to_vec(&r).unwrap();
+        let subject = r.subject();
+        let served = read(&payload, &subject, "20261202T150000Z").unwrap();
+        let text = serde_json::to_string(&served).unwrap();
+        assert!(!text.contains("/srv/table"), "{text}");
+        assert!(!text.contains("private filename"), "{text}");
+        assert!(!text.contains("plain filename"), "{text}");
+        let thinking = &served.thinking.as_ref().unwrap().text;
+        assert!(thinking.contains("|`inspect`|`[path]`|"), "{thinking}");
+        assert!(thinking.contains("|`cat`|`[path]`|"), "{thinking}");
+        assert!(thinking.contains("|`inspect`|[path]|"), "{thinking}");
+        assert!(thinking.contains("|`inspect`|--dir=[path]|"), "{thinking}");
+        assert!(thinking.contains("[path]|second|third"), "{thinking}");
+        assert!(thinking.contains("--dir=\"[path]\""), "{thinking}");
+        assert!(thinking.contains("`--dir=\"[path]\"`"), "{thinking}");
+        assert!(
+            thinking.contains("|`inspect`|--verbose [path] --out=[path]|"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("|`inspect`|--in=[path] --dry-run --out=[path]|"),
+            "{thinking}"
+        );
+        assert!(thinking.contains("|`inspect`|--dir=[path]|"), "{thinking}");
+        assert!(
+            thinking.contains("|`inspect`|`tool --in=[path] --dry-run --out=[path]`|"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("|`inspect`|tool --in=[path] -- [path]|"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("[path] --reverse --unique [path] | wc -l"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("[path] --reverse --unique [path]|wc -l"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("|`inspect`|curl --output=[path] -4 [path]|"),
+            "{thinking}"
+        );
+        assert!(thinking.contains("report | --dir=[path]"), "{thinking}");
+        assert!(thinking.contains("> report|--dir=[path]"), "{thinking}");
+        assert!(thinking.contains("> [path] | ok"), "{thinking}");
+        assert!(thinking.contains("> > [path] | ok"), "{thinking}");
+        assert!(thinking.contains("[path]|tool --dry-run|ok"), "{thinking}");
+        assert!(thinking.contains("report|[path]|ok"), "{thinking}");
+        assert!(thinking.contains("[path]|ready|ok"), "{thinking}");
+        assert!(thinking.contains("[path] TODO [path]|wc"), "{thinking}");
+        assert!(thinking.contains("[path] [path]|wc -l"), "{thinking}");
+        assert!(thinking.contains("[path]|--dir=[path]|ok"), "{thinking}");
+        assert!(thinking.contains("[path] TODO input|wc -l"), "{thinking}");
+        assert!(thinking.contains("key|--dir=[path]|ok"), "{thinking}");
+        assert!(
+            thinking.contains("[path] TODO draft.txt|wc -l"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("[path] --reverse [path]|wc -l"),
+            "{thinking}"
+        );
+        assert!(
+            thinking.contains("[path] --stable [path]|wc -l"),
+            "{thinking}"
+        );
+        assert!(thinking.contains(">\t> [path] | ok"), "{thinking}");
+        assert!(thinking.contains("##\u{a0}draft | [path]"), "{thinking}");
+        assert!(thinking.contains("|args|--dir=[path]|ok|"), "{thinking}");
+        assert!(thinking.contains("| rows | --dir=[path] |"), "{thinking}");
+        assert!(!thinking.contains("/usr/bin/sort"), "{thinking}");
+        assert!(!thinking.contains("/srv/input"), "{thinking}");
+        assert!(!thinking.contains("/srv/compact/input"), "{thinking}");
+        assert!(!thinking.contains("Files/private.pdf"), "{thinking}");
+        assert!(!thinking.contains("Meeting Notes"), "{thinking}");
+        assert!(!thinking.contains("/srv/tab/input"), "{thinking}");
+        assert!(!thinking.contains("-2026.pdf"), "{thinking}");
+        assert!(!thinking.contains("single.pdf"), "{thinking}");
+        assert!(!thinking.contains("next.pdf"), "{thinking}");
+        assert!(!thinking.contains("client/report"), "{thinking}");
+        assert!(!thinking.contains("out\\ directory"), "{thinking}");
+        assert!(!thinking.contains("-2026/private"), "{thinking}");
+        assert!(!thinking.contains("private draft.pdf"), "{thinking}");
+        assert!(!thinking.contains("/srv/-draft"), "{thinking}");
+        assert!(!thinking.contains("private report.pdf"), "{thinking}");
+        assert!(!thinking.contains("keyed filename"), "{thinking}");
+        assert!(!thinking.contains("suffix file"), "{thinking}");
+    }
+
+    /// The wire omits empty vectors; the web API client restores them before a view
+    /// reads `actions` or `trigger` (hgl-ai#728 r6).
+    #[test]
+    fn empty_trigger_and_action_arrays_are_omitted_from_the_wire() {
+        let r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("trigger").is_none(), "{json}");
+        assert!(json.get("actions").is_none(), "{json}");
     }
 
     #[test]

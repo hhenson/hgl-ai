@@ -79,12 +79,22 @@ pub(crate) fn check_credentials(sys: &dyn System, cfg: &Config, root: &Path) -> 
                 }
             }
             Runtime::Kimi => {
+                let managed = cfg
+                    .usage
+                    .kimi
+                    .as_ref()
+                    .map(|k| k.managed.as_str())
+                    .ok_or_else(|| {
+                        other("set [usage.kimi] managed for the Kimi CLI profile (examples/hgl-host.toml)")
+                    })?;
                 let dir = child_dir(&cli_home, hgl_ai_config::KIMI_HOME, false)?;
                 let config = read_at(&dir, "config.toml", 256 * 1024)?;
                 let credentials = child_dir(&dir, "credentials", false)?;
-                if !hgl_ai_usage::auth::kimi_file_login(&config, |name| {
-                    read_at(&credentials, name, 256 * 1024).ok()
-                }) {
+                if !hgl_ai_usage::auth::kimi_file_login(
+                    &config,
+                    |name| read_at(&credentials, name, 256 * 1024).ok(),
+                    managed,
+                ) {
                     return Err(other("missing Kimi file login"));
                 }
             }

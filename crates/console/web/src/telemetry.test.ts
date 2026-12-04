@@ -1,0 +1,70 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, expect, it, vi } from "vitest";
+import Telemetry, { resolveHash } from "./Telemetry";
+import { columnDefs } from "./Grid";
+import { OwnerTimeZone } from "./OwnerTime";
+import { Store } from "./store";
+import { GROUPS, TABS, TABLES } from "./tables";
+
+it("groups the tabs Fleet, Delivery, Insight in that order, each non-empty", () => {
+  expect(GROUPS).toEqual(["Fleet", "Delivery", "Insight"]);
+  for (const t of TABS) expect(GROUPS).toContain(t.group);
+  const order = GROUPS.map((g) => TABS.filter((t) => t.group === g).length);
+  expect(order.every((n) => n > 0)).toBe(true);
+  // The strip order is the group order: tabs of one group never interleave.
+  const groups = TABS.map((t) => t.group);
+  expect([...groups].sort((a, b) => GROUPS.indexOf(a) - GROUPS.indexOf(b))).toEqual(groups);
+});
+
+it("keeps the moved owner views out of the telemetry tabs", () => {
+  expect(TABS.some((t) => t.id === "conversations" || t.id === "reports")).toBe(false);
+  expect(TABLES.some((t) => t.id === "conversations" || t.id === "reports")).toBe(false);
+});
+
+it("redirects the moved fragments to the owner pages and keeps the rest", () => {
+  expect(resolveHash("conversations")).toEqual({ path: "/conversations" });
+  expect(resolveHash("reports")).toEqual({ path: "/status" });
+  expect(resolveHash("hosts")).toEqual({ tab: "hosts" });
+  expect(resolveHash("usage")).toEqual({ tab: "usage" });
+  expect(resolveHash("")).toEqual({ tab: TABS[0].id });
+  expect(resolveHash("nope")).toEqual({ tab: TABS[0].id });
+});
+
+it("pins the identity column of every table while it scrolls sideways", () => {
+  for (const t of TABLES) {
+    const cols = columnDefs(t, [], "UTC");
+    expect(cols[0].pinned, t.id).toBe("left");
+    for (const c of cols.slice(1)) expect(c.pinned, `${t.id}.${c.field}`).toBeUndefined();
+  }
+});
+
+it("renders the grouped strip, each label before its tabs, without the moved views", () => {
+  vi.stubGlobal("window", { location: { hash: "" } });
+  const client = new QueryClient();
+  const store = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => Date.UTC(2026, 10, 30), 1);
+  const html = renderToStaticMarkup(
+    createElement(QueryClientProvider, { client },
+      createElement(OwnerTimeZone.Provider, { value: "UTC" },
+        createElement(Telemetry, { store, sessionValid: false }))),
+  );
+  const at = (needle: string) => {
+    const i = html.indexOf(needle);
+    expect(i, needle).toBeGreaterThan(-1);
+    return i;
+  };
+  const fleet = at('class="tab-group" role="presentation">Fleet</span>');
+  const delivery = at('class="tab-group" role="presentation">Delivery</span>');
+  const insight = at('class="tab-group" role="presentation">Insight</span>');
+  expect(fleet).toBeLessThan(delivery);
+  expect(delivery).toBeLessThan(insight);
+  // Every tab of a group sits after its label and before the next label.
+  for (const t of TABS.filter((t) => t.group === "Fleet")) expect(at(`id="tab-${t.id}"`)).toBeGreaterThan(fleet);
+  expect(at('id="tab-landings"')).toBeGreaterThan(delivery);
+  expect(at('id="tab-usage"')).toBeGreaterThan(insight);
+  expect(html).not.toContain('id="tab-conversations"');
+  expect(html).not.toContain('id="tab-reports"');
+});
+
+afterEach(() => { vi.unstubAllGlobals(); });

@@ -302,7 +302,13 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
     }
     assert_eq!(
         &c.args[..5],
-        ["exec", "--json", "--strict-config", "-m", "gpt-6.2-astra"]
+        [
+            "exec",
+            "--json",
+            "--strict-config",
+            "-m",
+            "gpt-test-frontier"
+        ]
     );
     assert!(!c.args.contains(&"resume".to_string()));
     assert!(
@@ -403,7 +409,7 @@ async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
         "the prompt names the reviewed head"
     );
     for pair in [
-        ["--model", "claude-opus-5-5"],
+        ["--model", "claude-test-frontier"],
         ["--effort", "xhigh"],
         ["--permission-mode", "bypassPermissions"],
     ] {

@@ -39,6 +39,41 @@ impl Drop for Scratch {
     }
 }
 
+/// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
+    let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    std::collections::BTreeMap::from([
+        (
+            hgl_ai_proto::Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            hgl_ai_proto::Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
+
 struct Hub {
     child: Child,
     url: String,
@@ -108,6 +143,7 @@ impl Hub {
         std::fs::write(&token_file, credential).unwrap();
         let config = dir.0.join("config.toml");
         let mut cfg = hgl_ai_config::Config::new("test-host");
+        cfg.models = models();
         cfg.hub.url = url.clone();
         cfg.hub.token_file = token_file.display().to_string();
         // Seat locks and the host id stay in the scratch directory.

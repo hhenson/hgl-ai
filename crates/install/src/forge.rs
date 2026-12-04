@@ -12,14 +12,17 @@ use crate::{Result, io_at, other};
 pub mod adopt;
 pub mod api;
 pub mod attest;
+pub mod backup;
 pub mod credential;
 pub mod handoff;
 pub mod install;
 pub mod probe;
 pub mod provision;
+pub mod reconcile;
 pub mod render;
 pub mod rights;
 pub mod scopes;
+pub mod staging;
 pub mod verify;
 
 /// The forge's own command line, for the host's service account: `--config` and

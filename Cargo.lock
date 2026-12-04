@@ -1644,6 +1644,7 @@ name = "hgl-ai-usage"
 version = "2026.12.3"
 dependencies = [
  "chrono",
+ "hgl-ai-config",
  "hgl-ai-proto",
  "jiff 1.0.3",
  "libc",
