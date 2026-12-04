@@ -49,15 +49,30 @@ pub(crate) mod cases {
         assert!(forge.open_pull_evidence("alpha").await.is_err());
     }
 
-    /// Scenario C1: [`HEAD`] is a train merge (two parents, forge-signed, first parent
-    /// [`MAIN`]); [`OTHER`] does not exist.
+    /// Scenario C1: [`HEAD`] is a train merge by `fleet` headed `Train merge for #1 (own
+    /// OTHER)`, with two parents, the first [`MAIN`]; [`OTHER`] does not exist. Every
+    /// provider reads this.
     pub(crate) async fn head_commit_reads_a_commit_or_none(forge: &impl Forge) {
         let commit = forge.head_commit("alpha", HEAD).await.unwrap().unwrap();
         assert_eq!(commit.sha, HEAD);
         assert_eq!(commit.parent_count, Some(2));
         assert_eq!(commit.first_parent.as_deref(), Some(MAIN));
-        assert_eq!(commit.signed_by_forge, Some(true));
+        assert_eq!(
+            commit.headline,
+            Some(format!("Train merge for #1 (own {OTHER})"))
+        );
+        assert_eq!(commit.author.as_deref(), Some("fleet"));
         assert_eq!(forge.head_commit("alpha", OTHER).await.unwrap(), None);
+    }
+
+    /// Scenario C2: the C1 merge, made through the forge and signed by it. Applies only where
+    /// the provider makes branch merges through the forge (GitHub); not on Forgejo until
+    /// #919. Split from C1 by the architect's ruling on #832 (comment 31218), the one
+    /// accepted change to #871's suite.
+    pub(crate) async fn head_commit_reports_the_forge_signature(forge: &impl Forge) {
+        let commit = forge.head_commit("alpha", HEAD).await.unwrap().unwrap();
+        assert_eq!(commit.signature_valid, Some(true));
+        assert_eq!(commit.signed_by_forge, Some(true));
     }
 
     /// Scenario I1: issue #5 is open with label `ready`; #6 is a pull request; #7 does not
@@ -225,12 +240,31 @@ pub(crate) mod cases {
         assert!(fleet.changed_since(from).await.is_err());
     }
 
-    /// Scenario R3: a refused read may resume at `at`.
+    /// Scenario R3: a refused read may resume at `at`. Applies only where the provider
+    /// meters reads (GitHub); an unmetered provider runs U1 instead (architect ruling on
+    /// #832, comment 31289).
     pub(crate) async fn read_resume_at_reports_the_reset(
         fleet: &impl FleetReads,
         at: chrono::DateTime<chrono::Utc>,
     ) {
         assert_eq!(fleet.read_resume_at().await, Some(at));
+    }
+
+    /// Scenario U1, R3's complement for a provider that meters no reads: `alpha` answers
+    /// with nothing open and nothing changed since `now`; every reading reports
+    /// [`crate::table::RateLimit::unmetered`] and there is no reset to wait for.
+    pub(crate) async fn unmetered_reads_report_no_reset(
+        fleet: &impl FleetReads,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let unmetered = crate::table::RateLimit::unmetered();
+        assert_eq!(
+            fleet.open_pull_requests().await.unwrap().allowance,
+            unmetered
+        );
+        assert_eq!(fleet.backlog(now).await.unwrap().rate, unmetered);
+        assert_eq!(fleet.changed_since(now).await.unwrap().rate, unmetered);
+        assert_eq!(fleet.read_resume_at().await, None);
     }
 
     /// Scenario X1: `allowed` can read the forge; `denied` cannot and says so as `Auth`.
@@ -343,7 +377,9 @@ async fn github_head_commit_reads_a_commit_or_none() {
             r#"{"data":{"repository":{"object":null}}}"#,
         )
         .on("TrainMergeParent", &commit.to_string());
-    cases::head_commit_reads_a_commit_or_none(&GithubForge::new(&gh, "org-alpha")).await;
+    let forge = GithubForge::new(&gh, "org-alpha");
+    cases::head_commit_reads_a_commit_or_none(&forge).await;
+    cases::head_commit_reports_the_forge_signature(&forge).await;
 }
 
 #[tokio::test]
@@ -411,13 +447,14 @@ async fn github_comment_records_are_complete_or_an_error() {
     cases::comment_records_are_complete_or_an_error(&GithubForge::new(&gh, "org-alpha")).await;
 }
 
-/// FORGE-2: a provider that cannot satisfy the round's entry refuses the round with no
-/// request made; the coordinator publishes nothing from it.
+/// FORGE-2: a fleet the forge cannot satisfy refuses the round with no request made; the
+/// coordinator publishes nothing from it. (Every provider has a fleet reader since #832;
+/// what remains is a GitHub fleet across owners.)
 #[tokio::test]
 async fn a_round_the_provider_cannot_satisfy_is_refused() {
     let mut s = settings(&["alpha"]);
     let mut resolved = s.resolved_repo("alpha");
-    resolved.provider = ForgeProvider::Forgejo;
+    resolved.owner = "someone-else".into();
     s.resolved_repos.insert("alpha".into(), resolved);
     let gh = FakeGh::default();
     let refused = crate::coord::round(&gh, &s).await.unwrap_err();
@@ -438,31 +475,25 @@ fn an_unmetered_allowance_never_holds() {
     );
 }
 
-/// FORGE-2, FORGE-12: one fleet serves repositories on GitHub and Forgejo. Each provider reads
-/// its own subset; while a provider has no fleet reader, the entry is `cannot satisfy` for
-/// the fleet before any read, naming the provider and its repositories.
+/// FORGE-2, FORGE-12: one fleet serves repositories on GitHub and Forgejo, each provider
+/// reading its own subset: `alpha` and `gamma` through GitHub, `beta` through its Forgejo
+/// profile (here with no read credential, so it refuses as `Auth` without a request). The
+/// merged answers are `forge::tests::forgejo::two_b`'s mixed-fleet cases (#832).
 #[tokio::test]
 async fn a_mixed_fleet_partitions_by_provider() {
     let mut s = settings(&["alpha", "beta", "gamma"]);
     let mut beta = s.resolved_repo("beta");
     beta.provider = ForgeProvider::Forgejo;
     s.resolved_repos.insert("beta".into(), beta);
-    let gh = FakeGh::default();
+    let gh = FakeGh::default().on("auth status", "");
     let fleet = forge::for_fleet(&gh, &s).unwrap();
-    for refused in [
-        fleet.open_pull_requests().await.err(),
-        fleet.backlog(chrono::Utc::now()).await.err(),
-        fleet.changed_since(chrono::Utc::now()).await.err(),
-        fleet.check_access().await.err(),
-    ] {
-        let refused = refused.expect("cannot satisfy");
-        assert!(
-            matches!(&refused, Error::Unsupported(why) if why.starts_with("provider:forgejo") && why.contains("beta") && !why.contains("alpha")),
-            "{refused}"
-        );
-    }
-    assert_eq!(fleet.read_resume_at().await, None);
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    let refused = fleet.check_access().await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Auth(why) if why.contains("no forge read credential")),
+        "{refused}"
+    );
+    assert_eq!(gh.calls().len(), 1, "{:?}", gh.calls());
 }
 
 /// Providers' rounds come back as one, in the configured order of the repositories, with
@@ -637,6 +668,7 @@ fn slice_2b_modules_read_only_through_the_port() {
 
 /// r6 5868 item 5: a fleet the forge cannot serve stops the coordinator with `cannot
 /// satisfy`, no request, and one controller alert across repeated runs (live JetStream).
+/// Since #832 every provider has a fleet reader; the fleet here spans two GitHub owners.
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_unserved_fleet_alerts_the_controller_once() {
@@ -646,7 +678,7 @@ async fn an_unserved_fleet_alerts_the_controller_once() {
     let bus = crate::live_tests::bus(&hub).await;
     let mut s = settings(&["alpha", "unserved-830"]);
     let mut unserved = s.resolved_repo("unserved-830");
-    unserved.provider = ForgeProvider::Forgejo;
+    unserved.owner = "someone-else".into();
     s.resolved_repos.insert("unserved-830".into(), unserved);
     let gh = FakeGh::default();
     let opts = crate::coord::CoordOpts {
@@ -667,9 +699,7 @@ async fn an_unserved_fleet_alerts_the_controller_once() {
         .unwrap();
     let alerts = notes
         .iter()
-        .filter(|n| {
-            n.note.body.contains("provider:forgejo") && n.note.body.contains("unserved-830")
-        })
+        .filter(|n| n.note.body.contains("GitHub owners") && n.note.body.contains("unserved-830"))
         .count();
     assert_eq!(alerts, 1);
 }

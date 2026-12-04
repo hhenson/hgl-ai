@@ -1,5 +1,5 @@
 //! The Forgejo provider's writes and FORGE-5's finding records (slice 3b), over a small
-//! stateful Forgejo (threads, comments, labels, pull requests, reviews, issues, statuses)
+//! stateful Forgejo (threads, comments, labels, pull requests, reviews, issues, combined status)
 //! and an in-memory record store. The write half's shared conformance cases
 //! (`forge::write::conformance`) run unchanged through [`Forgejo`], the harness here, for
 //! every entry this provider satisfies. The merge and gitlink cases are not met: those
@@ -253,8 +253,26 @@ impl Fake {
             p if p == format!("{R}/issues/7/comments") => Self::page(s.issue_comments.clone()),
             p if p == format!("{R}/issues") => Self::page(s.issues.clone()),
             "user" => Self::json(200, json!({"login": "bridge-host"})),
-            p if p.starts_with(&format!("{R}/commits/")) && p.ends_with("/statuses") => {
-                Self::page(s.statuses.clone())
+            // The open list of `open_pull_evidence` (#832 PR 2): #7 alone, from this repository.
+            p if p == format!("{R}/pulls") => Self::page(vec![json!({
+                "number": 7, "state": "open", "draft": false, "html_url": "",
+                "head": {"sha": s.head, "ref": "codex/7", "repo": {"full_name": "org-alpha/alpha"}},
+                "base": {"ref": "main", "repo": {"full_name": "org-alpha/alpha"}},
+                "labels": [],
+            })]),
+            // No signature facts for the head.
+            p if p.starts_with(&format!("{R}/git/commits/")) => Self::json(404, json!({})),
+            // The combined status (#832 PR 2): one page naming its commit.
+            p if p.starts_with(&format!("{R}/commits/")) && p.ends_with("/status") => {
+                let head = &p[format!("{R}/commits/").len()..p.len() - "/status".len()];
+                let n = s.statuses.len();
+                Reply {
+                    total_count: (n > 0).then(|| n.to_string()),
+                    ..Self::json(
+                        200,
+                        json!({"sha": head, "total_count": n, "statuses": s.statuses.clone()}),
+                    )
+                }
             }
             _ => Self::json(599, json!({"unscripted": path})),
         }
@@ -859,6 +877,36 @@ async fn a_thread_is_opened_when_first_seen_and_unresolved_until_resolved() {
             .unwrap()[0]
             .resolved
     );
+}
+
+/// r16 F3: an open pull request's evidence counts only the threads FORGE-5 has not resolved.
+#[tokio::test]
+async fn open_pull_evidence_counts_only_unresolved_threads() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let first = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    fx.fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P2: also", "src/b.rs", 4);
+    let unresolved = async || {
+        let evidence = fx
+            .forge(Some(&store))
+            .open_pull_evidence("alpha")
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        evidence[0].unresolved_threads
+    };
+    assert_eq!(unresolved().await, 2);
+    assert_eq!(
+        fx.forge(Some(&store))
+            .resolve_review_thread("alpha", 7, HEAD, &tid(first), &none())
+            .await
+            .unwrap(),
+        ThreadResolution::Resolved
+    );
+    assert_eq!(unresolved().await, 1);
 }
 
 /// PC-10 for `thread resolve`: reply and resolution once; a restarted process's retry

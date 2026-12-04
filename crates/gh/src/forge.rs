@@ -671,16 +671,20 @@ pub(crate) trait FleetReads: Sync {
 pub(crate) struct Fleet<'a, G> {
     /// The configured repositories, in order.
     order: Vec<String>,
+    /// `github.queue_priority`, applied to the merged queue.
+    queue_priority: Vec<String>,
     /// The GitHub-served repositories, read in one batch; `None` when there are none.
     github: Option<github::GithubFleet<'a, G>>,
-    /// Repositories on a provider with no fleet reader in this build.
-    unserved: Vec<(ForgeProvider, String)>,
+    /// The Forgejo-served repositories, each through its own profile; `None` when there are
+    /// none. Boxed, as is each of its futures: every fleet read's future, and the
+    /// coordinator's, would otherwise pass the workspace's future-size threshold.
+    forgejo: Option<Box<forgejo::ForgejoFleet>>,
 }
 
 /// Construct the fleet's readers, partitioning the repositories by their provider.
 pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<Fleet<'a, G>> {
     let mut github_repos = Vec::new();
-    let mut unserved = Vec::new();
+    let mut forgejo_repos = Vec::new();
     let mut foreign = Vec::new();
     let mut principal: Option<RoleCredential> = None;
     for repo in &settings.repos {
@@ -697,7 +701,7 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
                 github_repos.push(repo.clone())
             }
             ForgeProvider::Github => foreign.push(repo.clone()),
-            provider => unserved.push((provider, repo.clone())),
+            ForgeProvider::Forgejo => forgejo_repos.push((repo.clone(), resolved, credential)),
         }
     }
     if !foreign.is_empty() {
@@ -714,33 +718,49 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
         }
         None => None,
     };
+    let forgejo = if forgejo_repos.is_empty() {
+        None
+    } else {
+        let repos = forgejo_repos
+            .into_iter()
+            .map(|(repo, resolved, credential)| {
+                Ok((
+                    repo,
+                    forgejo::ForgejoForge::from_resolved(resolved, credential)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Some(Box::new(forgejo::ForgejoFleet::new(
+            settings.clone(),
+            repos,
+        )))
+    };
     Ok(Fleet {
         order: settings.repos.clone(),
+        queue_priority: settings.queue_priority.clone(),
         github,
-        unserved,
+        forgejo,
     })
 }
 
-impl<G> Fleet<'_, G> {
-    /// `cannot satisfy` when a repository's provider has no fleet reader, before any read.
-    fn served(&self, entry: &str) -> Result<()> {
-        match self.unserved.first() {
-            None => Ok(()),
-            Some((provider, _)) => Err(Error::Unsupported(format!(
-                "provider:{} {entry} ({})",
-                match provider {
-                    ForgeProvider::Github => "github",
-                    ForgeProvider::Forgejo => "forgejo",
-                },
-                self.unserved
-                    .iter()
-                    .map(|(_, repo)| repo.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))),
+#[cfg(test)]
+impl<'a, G> Fleet<'a, G> {
+    /// A fleet over given readers (tests).
+    pub(crate) fn from_parts(
+        settings: &Settings,
+        github: Option<github::GithubFleet<'a, G>>,
+        forgejo: Option<forgejo::ForgejoFleet>,
+    ) -> Self {
+        Self {
+            order: settings.repos.clone(),
+            queue_priority: settings.queue_priority.clone(),
+            github,
+            forgejo: forgejo.map(Box::new),
         }
     }
+}
 
+impl<G> Fleet<'_, G> {
     fn index(&self, repo: &str) -> usize {
         self.order
             .iter()
@@ -749,17 +769,27 @@ impl<G> Fleet<'_, G> {
     }
 }
 
-/// Providers' rounds as one, in the configured order. The allowance is the first metered
-/// one reported (only GitHub meters reads today).
+/// The allowance of a fleet reading from its providers' (FORGE-2): the first metered one
+/// (only GitHub meters reads today), else unmetered. The one rule for the round, the
+/// backlog and intake.
+pub(crate) fn fleet_allowance<'r>(
+    rates: impl IntoIterator<Item = &'r crate::table::RateLimit>,
+) -> crate::table::RateLimit {
+    let unmetered = crate::table::RateLimit::unmetered();
+    rates
+        .into_iter()
+        .find(|r| **r != unmetered)
+        .cloned()
+        .unwrap_or(unmetered)
+}
+
+/// Providers' rounds as one, in the configured order, with [`fleet_allowance`].
 pub(crate) fn merge_rounds(order: &[String], parts: Vec<Round>) -> Round {
     let index = |repo: &str| order.iter().position(|r| r == repo).unwrap_or(order.len());
-    let mut allowance = None;
+    let allowance = fleet_allowance(parts.iter().map(|p| &p.allowance));
     let mut repos = Vec::new();
     let mut missing = Vec::new();
     for part in parts {
-        if allowance.is_none() && part.allowance != crate::table::RateLimit::unmetered() {
-            allowance = Some(part.allowance);
-        }
         repos.extend(part.repos);
         missing.extend(part.missing);
     }
@@ -768,67 +798,145 @@ pub(crate) fn merge_rounds(order: &[String], parts: Vec<Round>) -> Round {
     Round {
         repos,
         missing,
-        allowance: allowance.unwrap_or_else(crate::table::RateLimit::unmetered),
+        allowance,
     }
+}
+
+/// Providers' backlogs as one, read at `now` (one `# read` stamp): counts, labels and the
+/// screening and unassigned sets joined; one queue rebuilt through
+/// [`crate::backlog::order`] then `queue_priority`, so the bytes are those of a single read
+/// of the same issues; samples and missing repositories in the configured order; and
+/// [`fleet_allowance`]. With no configured repository answering it is an error (an empty
+/// queue would say nothing is claimable): the rule is the fleet's, not a provider's.
+pub(crate) fn merge_backlogs(
+    order: &[String],
+    queue_priority: &[String],
+    now: DateTime<Utc>,
+    parts: Vec<crate::backlog::Reading>,
+) -> Result<crate::backlog::Reading> {
+    use crate::backlog::{Backlog, Candidate, Reading};
+    let index = |repo: &str| order.iter().position(|r| r == repo);
+    let last = |repo: &str| index(repo).unwrap_or(order.len());
+    let rate = fleet_allowance(parts.iter().map(|p| &p.rate));
+    let mut b = Backlog {
+        read: hgl_ai_proto::utc_stamp(now),
+        ..Backlog::default()
+    };
+    let mut queue: Vec<Candidate> = Vec::new();
+    let mut samples = Vec::new();
+    let mut missing = Vec::new();
+    for part in parts {
+        let p = part.backlog;
+        b.open.extend(p.open);
+        b.labels.extend(p.labels);
+        b.screenable.extend(p.screenable);
+        b.unassigned.extend(p.unassigned);
+        for q in p.queue {
+            let i = index(&q.repo)
+                .ok_or_else(|| crate::invalid("a backlog row of an unconfigured repository"))?;
+            let created = hgl_ai_proto::parse_stamp(&q.created)
+                .ok_or_else(|| crate::invalid("a backlog row without its creation time"))?;
+            queue.push((i, q.number, q.priority, created, q.title));
+        }
+        samples.extend(part.samples);
+        missing.extend(part.missing);
+    }
+    if !order.is_empty() && missing.len() >= order.len() {
+        return Err(Error::Response {
+            what: "backlog".into(),
+            msg: "no repository answered".into(),
+        });
+    }
+    b.queue = crate::backlog::order(queue, order);
+    crate::backlog::prioritise(&mut b, queue_priority);
+    samples.sort_by_key(|s| last(&s.repo));
+    missing.sort_by_key(|r| last(r));
+    Ok(Reading {
+        backlog: b,
+        samples,
+        rate,
+        missing,
+    })
 }
 
 impl<G: Gh> FleetReads for Fleet<'_, G> {
     async fn open_pull_requests(&self) -> Result<Round> {
-        self.served("open_pull_requests")?;
         let mut parts = Vec::new();
         if let Some(github) = &self.github {
             parts.push(github.open_pull_requests().await?);
+        }
+        if let Some(forgejo) = &self.forgejo {
+            parts.push(Box::pin(forgejo.open_pull_requests()).await?);
         }
         Ok(merge_rounds(&self.order, parts))
     }
 
     async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
-        self.served("backlog")?;
-        match &self.github {
-            Some(github) => {
-                let mut reading = github.backlog(now).await?;
-                reading.samples.sort_by_key(|s| self.index(&s.repo));
-                Ok(reading)
-            }
-            None => Err(Error::Unsupported("backlog of no repository".into())),
+        let mut parts = Vec::new();
+        if let Some(github) = &self.github {
+            parts.push(github.backlog(now).await?);
         }
+        if let Some(forgejo) = &self.forgejo {
+            parts.push(Box::pin(forgejo.backlog(now)).await?);
+        }
+        if parts.is_empty() {
+            return Err(Error::Unsupported("backlog of no repository".into()));
+        }
+        merge_backlogs(&self.order, &self.queue_priority, now, parts)
     }
 
+    /// Every provider's changes as one: an error if any provider's read fails, and no
+    /// complete scan (`items: None`) if any provider's scan paused, never one provider's
+    /// half (the coordinator advances its watermark only on a complete scan).
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
-        self.served("changed_since")?;
-        match &self.github {
-            Some(github) => {
-                let mut reading = github.changed_since(from).await?;
-                // In the configured order of the repositories, then by number.
-                if let Some(items) = reading.items.as_mut() {
-                    items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
-                }
-                Ok(reading)
+        let parts = [
+            match &self.github {
+                Some(github) => Some(github.changed_since(from).await?),
+                None => None,
+            },
+            match &self.forgejo {
+                Some(forgejo) => Some(Box::pin(forgejo.changed_since(from)).await?),
+                None => None,
+            },
+        ];
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        let rate = fleet_allowance(parts.iter().map(|p| &p.rate));
+        let mut items = Some(Vec::new());
+        for part in parts {
+            match (items.as_mut(), part.items) {
+                (Some(all), Some(more)) => all.extend(more),
+                _ => items = None,
             }
-            None => Ok(crate::intake::Reading {
-                rate: crate::table::RateLimit::unmetered(),
-                items: Some(Vec::new()),
-            }),
         }
+        // In the configured order of the repositories, then by number.
+        if let Some(items) = items.as_mut() {
+            items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
+        }
+        Ok(crate::intake::Reading { rate, items })
     }
 
+    /// Every provider's credential must read its forge; the first refusal is returned.
     async fn check_access(&self) -> Result<()> {
-        self.served("check_access")?;
-        match &self.github {
-            Some(github) => github.check_access().await,
-            None => Ok(()),
+        if let Some(github) = &self.github {
+            github.check_access().await?;
         }
+        if let Some(forgejo) = &self.forgejo {
+            Box::pin(forgejo.check_access()).await?;
+        }
+        Ok(())
     }
 
+    /// The latest time any provider reports (only a metered one has a reset).
     async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
-        // A fleet the forge cannot serve makes no request, not even for the reset time.
-        if self.served("read_resume_at").is_err() {
-            return None;
-        }
-        match &self.github {
+        let github = match &self.github {
             Some(github) => github.read_resume_at().await,
             None => None,
-        }
+        };
+        let forgejo = match &self.forgejo {
+            Some(forgejo) => forgejo.read_resume_at().await,
+            None => None,
+        };
+        github.max(forgejo)
     }
 }
 

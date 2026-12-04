@@ -29,8 +29,11 @@
 //! finished when `merge_at_head` answers, never accepted for later.
 
 pub mod findings;
+mod fleet;
 mod land;
 mod numstat;
+pub(crate) use fleet::ForgejoFleet;
+mod reads;
 pub mod transport;
 mod write;
 
@@ -710,6 +713,8 @@ impl<'a> ForgejoForge<'a> {
             }
             let page = match serde_json::from_str::<Value>(&reply.body) {
                 Ok(Value::Array(page)) => page,
+                // An empty list some endpoints (an issue's timeline) give as `null`.
+                Ok(Value::Null) if count == 0 => Vec::new(),
                 _ => return Err(resp(what, "page is not a JSON array")),
             };
             if page.is_empty() && items.len() < count {
@@ -1812,53 +1817,105 @@ impl Forge for ForgejoForge<'_> {
         Ok(out)
     }
 
+    /// The latest status of each context at `head`, from Forgejo's combined status (it
+    /// has no check runs; its Actions report statuses). The number of contexts is the
+    /// `X-Total-Count` header: the body's `total_count` is only the page's length (Forgejo
+    /// `ToCombinedStatus`). A commit with no status answers `{}` without the header. Every
+    /// page with statuses must name `head` (#871), each context appears once, and the pages
+    /// must reach the header's count.
     async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
         check_sha("commit statuses", head)?;
         let api = self.repo_api(repo)?;
-        let list = self
-            .list("commit statuses", &format!("{api}/commits/{head}/statuses"))
-            .await?;
-        let mut latest: BTreeMap<String, CheckRun> = BTreeMap::new();
-        let mut order = Vec::new();
-        for s in &list {
-            let id = s
-                .get("id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| resp("commit status", "missing status id"))?;
-            let state = s
-                .get("status")
-                .or_else(|| s.get("state"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| resp("commit status", "missing status state"))?;
-            let name = str_at(s, "/context")
-                .ok_or_else(|| resp("commit status", "missing status context"))?;
-            let (status, conclusion) = match state {
-                "success" => ("completed", Some("success")),
-                "failure" | "error" => ("completed", Some(state)),
-                _ => ("pending", None),
+        let what = "commit statuses";
+        let mut runs: Vec<CheckRun> = Vec::new();
+        let mut contexts = BTreeSet::new();
+        let mut total: Option<usize> = None;
+        for page in 1..=exec::MAX_PAGES {
+            let url = self.url(&format!(
+                "{api}/commits/{head}/status?limit={PAGE_LIMIT}&page={page}"
+            ));
+            let reply = self
+                .fetch(&url, Accept::Json, MAX_JSON, what)
+                .await?
+                .ok_or_else(|| not_found(what))?;
+            let v: Value =
+                serde_json::from_str(&reply.body).map_err(|_| resp(what, "invalid JSON"))?;
+            let statuses = match v.get("statuses") {
+                Some(Value::Array(list)) => list.as_slice(),
+                Some(Value::Null) | None => &[],
+                _ => return Err(resp(what, "malformed statuses")),
             };
-            let run = CheckRun {
-                id,
-                name: name.clone(),
-                status: status.into(),
-                conclusion: conclusion.map(String::from),
-                commit_status: true,
+            let header = match reply.total_count.as_deref() {
+                None => None,
+                Some(t) => Some(
+                    t.trim()
+                        .parse::<usize>()
+                        .map_err(|_| resp(what, "malformed X-Total-Count"))?,
+                ),
             };
-            match latest.get(&name) {
-                None => {
-                    order.push(name.clone());
-                    latest.insert(name, run);
+            if statuses.is_empty() {
+                // No status at all: `{}` with no header (or a header of 0), and a body whose
+                // own count agrees. A page that counts statuses it does not carry is refused,
+                // never read as no checks (r6).
+                let body_count = match v.get("total_count") {
+                    None | Some(Value::Null) => 0,
+                    Some(n) => n
+                        .as_u64()
+                        .ok_or_else(|| resp(what, "malformed total_count"))?,
+                };
+                if page == 1 && header.unwrap_or(0) == 0 && body_count == 0 {
+                    return Ok(runs);
                 }
-                Some(existing) if existing.id < id => {
-                    latest.insert(name, run);
+                return Err(resp(what, "empty page before the statuses were complete"));
+            }
+            let count = header.ok_or_else(|| {
+                resp(
+                    what,
+                    "no X-Total-Count; the statuses cannot be shown complete",
+                )
+            })?;
+            if total.replace(count).is_some_and(|prev| prev != count) {
+                return Err(resp(what, "X-Total-Count changed between pages"));
+            }
+            if sha_at(&v, "/sha") != Some(head) {
+                return Err(resp(what, "a status page names another commit or none"));
+            }
+            for s in statuses {
+                let id = s
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| resp("commit status", "missing status id"))?;
+                let state = s
+                    .get("status")
+                    .or_else(|| s.get("state"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| resp("commit status", "missing status state"))?;
+                let name = str_at(s, "/context")
+                    .ok_or_else(|| resp("commit status", "missing status context"))?;
+                if !contexts.insert(name.clone()) {
+                    return Err(resp(what, "a context repeats"));
                 }
-                Some(_) => {}
+                let (status, conclusion) = match state {
+                    "success" => ("completed", Some("success")),
+                    "failure" | "error" => ("completed", Some(state)),
+                    _ => ("pending", None),
+                };
+                runs.push(CheckRun {
+                    id,
+                    name,
+                    status: status.into(),
+                    conclusion: conclusion.map(String::from),
+                    commit_status: true,
+                });
+            }
+            if runs.len() > count {
+                return Err(resp(what, "more statuses than X-Total-Count"));
+            }
+            if runs.len() == count {
+                return Ok(runs);
             }
         }
-        Ok(order
-            .into_iter()
-            .filter_map(|n| latest.remove(&n))
-            .collect())
+        Err(resp(what, "too many pages"))
     }
 
     async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
@@ -2171,47 +2228,45 @@ impl Forge for ForgejoForge<'_> {
         self.resume(target, guard).await
     }
 
-    // Slice 2b's entries (#830) are #832's second pull request: until it lands each is
-    // `cannot satisfy`, before any request.
-    async fn open_pull_evidence(&self, _repo: &str) -> Result<Vec<super::OpenPullEvidence>> {
-        Err(Error::Unsupported("open_pull_evidence".into()))
+    async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<crate::forge::OpenPullEvidence>> {
+        self.read_open_pull_evidence(repo).await
     }
 
-    async fn head_commit(&self, _repo: &str, _sha: &str) -> Result<Option<super::HeadCommit>> {
-        Err(Error::Unsupported("head_commit".into()))
+    async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<crate::forge::HeadCommit>> {
+        self.read_head_commit(repo, sha).await
     }
 
-    async fn issue(&self, _repo: &str, _number: u64) -> Result<Option<super::IssueSummary>> {
-        Err(Error::Unsupported("issue".into()))
+    async fn issue(&self, repo: &str, number: u64) -> Result<Option<crate::forge::IssueSummary>> {
+        self.read_issue(repo, number).await
     }
 
     async fn branch_pulls(
         &self,
-        _repo: &str,
-        _branch: &str,
-        _which: super::BranchPulls,
-    ) -> Result<Vec<super::BranchPull>> {
-        Err(Error::Unsupported("branch_pulls".into()))
+        repo: &str,
+        branch: &str,
+        which: crate::forge::BranchPulls,
+    ) -> Result<Vec<crate::forge::BranchPull>> {
+        self.read_branch_pulls(repo, branch, which).await
     }
 
-    async fn open_pulls(&self, _repo: &str) -> Result<Vec<super::OpenPull>> {
-        Err(Error::Unsupported("open_pulls".into()))
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<crate::forge::OpenPull>> {
+        self.read_open_pulls(repo).await
     }
 
     async fn comment_records(
         &self,
-        _repo: &str,
-        _number: u64,
-    ) -> Result<Vec<super::CommentRecord>> {
-        Err(Error::Unsupported("comment_records".into()))
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<crate::forge::CommentRecord>> {
+        self.read_comment_records(repo, number).await
     }
 
-    async fn pull_identity(&self, _repo: &str, _number: u64) -> Result<super::PullIdentity> {
-        Err(Error::Unsupported("pull_identity".into()))
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<crate::forge::PullIdentity> {
+        self.read_pull_identity(repo, number).await
     }
 
     async fn account(&self) -> Result<String> {
-        Err(Error::Unsupported("account".into()))
+        self.read_account().await
     }
 }
 

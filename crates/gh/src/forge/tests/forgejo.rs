@@ -194,64 +194,106 @@ async fn forgejo_conformance_exact_parents_and_malformed_entries() {
     conformance::assert_malformed_previous_filename_keeps_builds(&fx.f, "alpha", MAIN, HEAD).await;
 }
 
+/// One page of Forgejo's combined status at HEAD (latest status per context). As Forgejo
+/// v15 does, the body's `total_count` is the page's length; the number of contexts is the
+/// `X-Total-Count` header, which [`status_page`] scripts.
 fn statuses(range: std::ops::RangeInclusive<u64>, fail: u64) -> String {
-    Value::from(
-        range
-            .map(|i| {
-                json!({"id": i, "context": format!("ctx-{i}"),
-                       "status": if i == fail { "failure" } else { "success" }})
-            })
-            .collect::<Vec<_>>(),
-    )
-    .to_string()
+    let list: Vec<Value> = range
+        .map(|i| {
+            json!({"id": i, "context": format!("ctx-{i}"),
+                   "status": if i == fail { "failure" } else { "success" }})
+        })
+        .collect();
+    json!({"sha": HEAD, "total_count": list.len(), "statuses": list}).to_string()
 }
 
-/// The pager reads `Link` through the shared RFC 8288 parser (#959): an unquoted `rel=next`
-/// is followed, and a malformed header refuses the list rather than ending it early.
-#[tokio::test]
-async fn forgejo_pager_follows_unquoted_next_and_refuses_a_malformed_link() {
-    let st = format!("{R}/commits/{HEAD}/statuses?limit=50");
-    let p2 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=2");
-    let unquoted = forgejo(
-        script()
-            .reply(
-                &st,
-                200,
-                &statuses(1..=50, 0),
-                Some(51),
-                Some(&format!("<{p2}>; rel=next")),
-            )
-            .page(&p2[API.len() + 1..], &statuses(51..=51, 0), 51, None),
-    );
-    let checks = unquoted.f.commit_checks("alpha", HEAD).await.unwrap();
-    assert_eq!(checks.len(), 51);
+/// The combined status of a commit with none, past its last page too: `{}`, no header.
+const NO_STATUS: &str = r#"{"state":"","sha":"","total_count":0,"statuses":null,"repository":null,"commit_url":"","url":""}"#;
 
-    let malformed = forgejo(script().reply(
-        &st,
-        200,
-        &statuses(1..=50, 0),
+/// Script combined-status page `page` with `body` and the `X-Total-Count` header `total`.
+fn status_page(t: Scripted, page: usize, body: &str, total: Option<usize>) -> Scripted {
+    t.reply(&status_url(page), 200, body, total, None)
+}
+
+fn status_url(page: usize) -> String {
+    format!("{R}/commits/{HEAD}/status?limit=50&page={page}")
+}
+
+/// r16 F1: Forgejo's combined status counts its contexts only in `X-Total-Count`; the body's
+/// `total_count` is the page's length. A failing context past the first page (the oldest
+/// sort last) is read; a page of statuses without the header, a header that changes, an
+/// empty page before the count, and an empty first page whose body counts statuses (r6) are
+/// refused; a commit with no status (`{}`, no header) has none.
+#[tokio::test]
+async fn forgejo_combined_status_counts_contexts_from_the_header() {
+    let paged = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(51)),
+        2,
+        &statuses(51..=51, 51),
         Some(51),
-        Some(&format!("<{p2}; rel=\"next\"")),
     ));
-    let err = malformed.f.commit_checks("alpha", HEAD).await.unwrap_err();
-    assert!(
-        matches!(&err, Error::Response { msg, .. } if msg.contains("malformed Link header")),
-        "{err:?}"
-    );
+    let runs = paged.f.commit_checks("alpha", HEAD).await.unwrap();
+    assert_eq!(runs.len(), 51);
+    assert_eq!(runs[50].name, "ctx-51");
+    assert_eq!(runs[50].conclusion.as_deref(), Some("failure"));
+
+    // The live zero-status answer, with no header or a header of 0.
+    for header in [None, Some(0)] {
+        let none = forgejo(status_page(script(), 1, NO_STATUS, header));
+        let runs = none.f.commit_checks("alpha", HEAD).await.unwrap();
+        assert!(runs.is_empty(), "{header:?}");
+    }
+
+    // r6: an empty first page whose body counts statuses it does not carry, no header.
+    let counted = |body: Value| forgejo(status_page(script(), 1, &body.to_string(), None));
+    let counted_null = counted(json!({"sha": HEAD, "total_count": 1, "statuses": null}));
+    let counted_empty = counted(json!({"sha": HEAD, "total_count": 1, "statuses": []}));
+    let malformed_count = counted(json!({"sha": "", "total_count": "0", "statuses": null}));
+
+    let no_header = forgejo(status_page(script(), 1, &statuses(1..=2, 0), None));
+    let changed = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(51)),
+        2,
+        &statuses(51..=51, 0),
+        Some(52),
+    ));
+    let early_end = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(51)),
+        2,
+        NO_STATUS,
+        None,
+    ));
+    for (fx, why) in [
+        (&counted_null, "empty page before"),
+        (&counted_empty, "empty page before"),
+        (&malformed_count, "malformed total_count"),
+        (&no_header, "no X-Total-Count"),
+        (&changed, "X-Total-Count changed"),
+        (&early_end, "empty page before"),
+    ] {
+        let err = fx.f.commit_checks("alpha", HEAD).await.unwrap_err();
+        assert!(
+            matches!(&err, Error::Response { msg, .. } if msg.contains(why)),
+            "{why}: {err:?}"
+        );
+    }
 }
 
 /// Complete evidence: statuses over three pages, a null comment list refused, an incomplete
 /// tree listing an incomplete comparison; incomplete pages and missing metadata refused.
 #[tokio::test]
 async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
-    let st = format!("{R}/commits/{HEAD}/statuses?limit=50");
-    let p2 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=2");
-    let p3 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=3");
     let checks = forgejo(
         script()
-            .page(&st, &statuses(1..=50, 0), 101, Some(&p2))
-            .page(&p2[API.len() + 1..], &statuses(51..=100, 0), 101, Some(&p3))
-            .page(&p3[API.len() + 1..], &statuses(101..=101, 101), 101, None),
+            .reply(&status_url(1), 200, &statuses(1..=50, 0), Some(101), None)
+            .reply(&status_url(2), 200, &statuses(51..=100, 0), Some(101), None)
+            .reply(
+                &status_url(3),
+                200,
+                &statuses(101..=101, 101),
+                Some(101),
+                None,
+            ),
     );
     let reviews =
         json!([{"id": 9, "comments_count": 1, "state": "COMMENT", "user": {"login": "r5"}}]);
@@ -310,12 +352,18 @@ async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
         Err(Error::IncompleteComparison(_))
     ));
 
-    let empty_cont = forgejo(
-        script()
-            .page(&st, &statuses(1..=50, 0), 60, Some(&p2))
-            .page(&p2[API.len() + 1..], "[]", 60, None),
-    );
-    let short_total = forgejo(script().page(&st, &statuses(1..=2, 0), 3, None));
+    let empty_cont = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=50, 0), Some(60)),
+        2,
+        NO_STATUS,
+        None,
+    ));
+    let short_total = forgejo(status_page(
+        status_page(script(), 1, &statuses(1..=2, 0), Some(3)),
+        2,
+        NO_STATUS,
+        None,
+    ));
     let no_count = forgejo(script().ok(&format!("{R}/pulls/7/reviews?limit=50"), "[]"));
     let mut no_body = pr(7, HEAD);
     no_body.as_object_mut().unwrap().remove("body");
@@ -1499,12 +1547,12 @@ async fn open_heads_comments_and_checks() {
     let heads =
         json!([{"number": 7, "head": {"sha": HEAD}}, {"number": 9, "head": {"sha": OTHER_HEAD}}]);
     let comments = json!([{"id": 1, "user": {"login": "octo"}, "body": "Ready", "created_at": "t", "updated_at": "u"}]);
-    let st = json!([
-        {"id": 1, "context": "build", "status": "failure"},
+    // Forgejo's combined status: the latest status of each context, naming its commit.
+    let st = json!({"sha": HEAD, "total_count": 3, "statuses": [
         {"id": 3, "context": "build", "status": "success"},
         {"id": 2, "context": "lint", "status": "pending"},
         {"id": 4, "context": "docs", "status": "warning"}
-    ]);
+    ]});
     let fx = forgejo(
         script()
             .page(
@@ -1519,12 +1567,7 @@ async fn open_heads_comments_and_checks() {
                 1,
                 None,
             )
-            .page(
-                &format!("{R}/commits/{HEAD}/statuses?limit=50"),
-                &st.to_string(),
-                4,
-                None,
-            ),
+            .reply(&status_url(1), 200, &st.to_string(), Some(3), None),
     );
     let open = fx.f.open_pr_heads("alpha").await.unwrap();
     assert_eq!(open.iter().map(|p| p.number).collect::<Vec<_>>(), [7, 9]);
@@ -2016,4 +2059,218 @@ async fn live_forgejo_reads_agree_with_git() {
             );
         }
     }
+}
+
+mod two_b;
+
+/// Integration tier (#832 PR 2): the fleet reads (round, backlog, intake, access) of one
+/// Forgejo repository, checked against what Git and the forge's own counts say, read apart
+/// from the fleet code: `main` and each open pull request's head from `git ls-remote`, the
+/// repository's open issue count, and each label's open issue count from a filtered list's
+/// `X-Total-Count`. Read-only; the same environment as `live_forgejo_reads_agree_with_git`
+/// (`HGL_FORGEJO_WEB`, `_API`, `_OWNER`, `_REPO`, `_TOKEN_FILE`, `_CHECKOUT`, a clone whose
+/// `origin` is that repository); skipped when unset.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
+    use std::collections::BTreeMap;
+
+    use crate::forge::FleetReads;
+    use crate::forge::forgejo::ForgejoFleet;
+    use crate::forge::forgejo::transport::{Accept, Http, Transport};
+
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let (Some(web), Some(api), Some(owner), Some(repo), Some(token), Some(checkout)) = (
+        var("HGL_FORGEJO_WEB"),
+        var("HGL_FORGEJO_API"),
+        var("HGL_FORGEJO_OWNER"),
+        var("HGL_FORGEJO_REPO"),
+        var("HGL_FORGEJO_TOKEN_FILE"),
+        var("HGL_FORGEJO_CHECKOUT"),
+    ) else {
+        eprintln!("skipped: HGL_FORGEJO_* is not set");
+        return;
+    };
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&checkout)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let resolved = ResolvedRepo::new(
+        repo.clone(),
+        ForgeProvider::Forgejo,
+        owner.clone(),
+        web,
+        api.clone(),
+        String::new(),
+    );
+    let forge = ForgejoForge::from_resolved(
+        resolved,
+        RoleCredential {
+            token_file: Some(token.clone().into()),
+            ..RoleCredential::default()
+        },
+    )
+    .unwrap();
+    let mut fleet_settings = settings();
+    fleet_settings.repos = vec![repo.clone()];
+    let fleet = ForgejoFleet::new(fleet_settings.clone(), vec![(repo.clone(), forge)]);
+    fleet.check_access().await.unwrap();
+    assert_eq!(fleet.read_resume_at().await, None);
+
+    // Round: `main` and every open pull request's head as Git's refs give them.
+    let round = fleet.open_pull_requests().await.unwrap();
+    assert!(round.missing.is_empty());
+    assert_eq!(round.allowance, crate::table::RateLimit::unmetered());
+    let r = round.repo(&repo).unwrap();
+    let refs: BTreeMap<String, String> =
+        git(&["ls-remote", "origin", "refs/heads/main", "refs/pull/*/head"])
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(sha, name)| (name.to_owned(), sha.to_owned()))
+            .collect();
+    assert_eq!(
+        r.main.as_deref(),
+        refs.get("refs/heads/main").map(String::as_str)
+    );
+    let pulls = r.pulls.as_ref().unwrap();
+    assert!(r.complete && !r.more && r.listed == pulls.len());
+    for p in pulls {
+        assert_eq!(
+            refs.get(&format!("refs/pull/{}/head", p.number)),
+            Some(&p.head),
+            "#{}",
+            p.number
+        );
+        assert!(p.labels_complete && p.conversation.gap.is_none());
+    }
+    // The coordinator's `prs` table from this round: one row per open pull request, at
+    // the head Git gives, and the read-back of the rendered table is the same table.
+    let read = hgl_ai_proto::utc_stamp(chrono::Utc::now());
+    let table = crate::table::Table {
+        read: read.clone(),
+        rate: Some(round.allowance.clone()),
+        rows: crate::table::rows(
+            &round,
+            &fleet_settings.review_bot,
+            &fleet_settings.note_authors,
+            &fleet_settings.owner,
+            &read,
+        )
+        .into_iter()
+        .map(|i| i.row)
+        .collect(),
+        conflicts: None,
+    };
+    let text = table.render();
+    assert_eq!(crate::table::Table::parse(&text).render(), text);
+    let rows: BTreeMap<u64, &str> = table
+        .rows
+        .iter()
+        .map(|row| (row.number, row.head.as_str()))
+        .collect();
+    assert_eq!(rows.len(), pulls.len());
+    for p in pulls {
+        assert_eq!(
+            rows.get(&p.number).copied(),
+            Some(p.head.as_str()),
+            "#{}",
+            p.number
+        );
+    }
+    eprintln!("round: {} open pull requests", pulls.len());
+
+    // Backlog: the open issue count and each label's, from the forge's own counts.
+    let http = Http::new().unwrap();
+    let tok = std::fs::read_to_string(&token).unwrap().trim().to_owned();
+    let base = format!("{}/repos/{owner}/{repo}", api.trim_end_matches('/'));
+    let total = |url: String| {
+        let (http, tok) = (&http, &tok);
+        async move {
+            let reply = http
+                .get(&url, Accept::Json, Some(tok), 1 << 20)
+                .await
+                .unwrap();
+            assert_eq!(reply.status, 200, "{url}");
+            reply.total_count.unwrap().parse::<u64>().unwrap()
+        }
+    };
+    let now = chrono::Utc::now();
+    let reading = fleet.backlog(now).await.unwrap();
+    let b = &reading.backlog;
+    assert!(reading.missing.is_empty());
+    assert_eq!(
+        b.open.get(&repo).copied(),
+        Some(total(format!("{base}/issues?state=open&type=issues&limit=1")).await)
+    );
+    // Parity with GitHub's issue counts (r16 L1/T2): open pull requests are not counted.
+    // Read apart from the `type=issues` filter: every open item less the open pull requests.
+    let items = total(format!("{base}/issues?state=open&limit=1")).await;
+    let open_pulls = total(format!("{base}/pulls?state=open&limit=1")).await;
+    assert_eq!(open_pulls, pulls.len() as u64);
+    assert_eq!(b.open[&repo], items - open_pulls);
+    eprintln!("backlog: open issues exclude {open_pulls} open pull requests");
+    for ((_, label), n) in &b.labels {
+        let query: String = label
+            .bytes()
+            .map(|c| match c {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                    (c as char).to_string()
+                }
+                _ => format!("%{c:02X}"),
+            })
+            .collect();
+        assert_eq!(
+            *n,
+            total(format!(
+                "{base}/issues?state=open&type=issues&labels={query}&limit=1"
+            ))
+            .await,
+            "{label}"
+        );
+    }
+    // The coordinator's `backlog` as published: its open and label lines are the counts
+    // checked above.
+    let rendered = b.render();
+    assert!(
+        rendered.contains(&format!("# open {repo} {}\n", b.open[&repo])),
+        "{rendered}"
+    );
+    for ((_, label), n) in &b.labels {
+        assert!(
+            rendered.contains(&format!("# label {repo} {label} {n}\n")),
+            "{label}"
+        );
+    }
+    let sample = &reading.samples[0];
+    assert_eq!(
+        (sample.repo.as_str(), sample.open),
+        (repo.as_str(), b.open[&repo])
+    );
+    eprintln!(
+        "backlog: {} open, {} labels, {} queued, opened {} closed {} today",
+        b.open[&repo],
+        b.labels.len(),
+        b.queue.len(),
+        sample.opened,
+        sample.closed
+    );
+
+    // Intake: a complete answer, every item changed since `from`, each once.
+    let from = now - chrono::Duration::days(2);
+    let items = fleet.changed_since(from).await.unwrap().items.unwrap();
+    let mut seen = BTreeSet::new();
+    for item in &items {
+        assert!(item.node.updated_at >= from, "#{}", item.node.number);
+        assert!(seen.insert(item.node.number), "#{}", item.node.number);
+        if matches!(item.kind, crate::intake::ItemKind::Pr) {
+            assert!(item.node.head_branch.is_some(), "#{}", item.node.number);
+        }
+    }
+    eprintln!("intake: {} items changed in two days", items.len());
 }
