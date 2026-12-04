@@ -3,7 +3,8 @@
 **Purpose.** Get approved changes onto `main` in order, each proven on the `main` it lands
 on, with no model turn.
 
-**Leans on.** git merges. The forge's branch protection and its merge.
+**Leans on.** git merges. The forge's branch protection and its merge, set by hgl-ai to
+enforce the gate's rules wherever the forge can (see [forge](forge.md)).
 
 **Ours.** The gate and the train.
 

@@ -12,7 +12,8 @@ between hosts. OS accounts and sandboxes to keep secrets apart.
 
 1. **One program.** One `hgl-ai` binary is the services, the bridge with its roles and
    seats, the builder, the console and the command agents use. (O6, O8)
-2. **One command for each host.** One installs the hub host, one installs each work host.
+2. **One command for each host.** One installs the hub host, with the hub and the forge;
+   one installs each work host.
    Each shows its privileged steps before it runs them. (O2, O6)
 3. **Everything particular is configuration.** Repositories, hosts, seats, models, the
    forge, labels, gates and release targets. (O6)
