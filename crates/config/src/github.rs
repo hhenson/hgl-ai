@@ -300,6 +300,18 @@ pub struct Tap {
     pub bottle_tag: String,
     /// The formula text the stanza is placed after; it must occur exactly once.
     pub anchor: String,
+    /// The login that opens a release workflow's tap pull request: the bot login of the App
+    /// installed on the tap alone (FORGE-12), such as `<app-slug>[bot]`. Unset, the tap's
+    /// owner, as with the former owner token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_author: Option<String>,
+}
+
+impl Tap {
+    /// The login a release workflow's tap pull request must be opened by.
+    pub fn pr_author_or<'a>(&'a self, owner: &'a str) -> &'a str {
+        self.pr_author.as_deref().unwrap_or(owner)
+    }
 }
 
 impl Default for Tap {
@@ -311,6 +323,7 @@ impl Default for Tap {
             bottle_workflow: "homebrew-bottle.yml".into(),
             bottle_tag: "arm64_tahoe".into(),
             anchor: "  license \"MIT\"\n\n".into(),
+            pr_author: None,
         }
     }
 }

@@ -3789,6 +3789,9 @@ Inside these decisions, q-8b8ed2f8 (ruling posted on hgl-ai#820):
 - That a ruleset on a personal repository can name one App as its only bypass, and the
   owner's admin role as a tag bypass; that a token narrowed from an App keeps that
   App's bypass (assumed; FORGE-10 separates the Apps either way). Slice 1d's live test.
+- That the fleet App's narrowed token can start the release workflow by hand on a tag's
+  ref (FORGE-12's dispatch, `gh release publish`). #828's live checks do not cover it, and
+  #837's unit tier scripts it.
 - Forgejo: that a review comment's resolved state can be read or set by its API
   (FORGE-5); that its issue counter can be raised by a supported means (FORGE-15);
   that it can use the console as its OpenID provider (FORGE-14); its behaviour at the
