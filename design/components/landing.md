@@ -78,8 +78,9 @@ after the merge: pins, recipes, seats    responders to `merged`
    pin this one, a recipe refresher refreshes the recipe, and the coordinator closes the
    task and tells the seats. Each finishes its part even if it was interrupted. (O2, O8)
 10. **A release is a landing.** The owner asks for a release. The version change goes
-    through the same gate, the owner's tag marks the landed commit, and what was published
-    is checked. (O2, O4)
+    through the same gate, with every integration step run, whatever paths it touches.
+    The owner's tag marks the landed commit, and what was published is checked. (O2, O3,
+    O4)
 
 ## Never
 

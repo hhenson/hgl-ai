@@ -14,7 +14,9 @@ feature, each one ends with the objectives it serves.
    step covers one area and names the paths of the code it tests. (O3, O8)
 3. **An integration test runs when its code is touched.** The
    [builder](components/builder.md) runs an integration step only when a change touches the
-   paths that step names. A change elsewhere does not run it. (O1, O2)
+   paths that step names. A change elsewhere does not run it. A release is the exception:
+   before the forge releases to GitHub, every integration step runs on the commit being
+   released. (O1, O2, O3)
 4. **A flaky test is fixed, not waited out.** A test that passes and fails on the same code
    has its race fixed, or moves to the integration tier. It is not given a longer timeout
    or a retry. (O2, O3)
@@ -22,7 +24,8 @@ feature, each one ends with the objectives it serves.
 ## Never
 
 - A unit test that sleeps or reads the wall clock.
-- An integration test run for a change that does not touch its code.
+- An integration test run for a change that does not touch its code, except for a release.
+- A release to GitHub whose integration steps did not all pass.
 - A timeout widened to make a test pass.
 
 ## Example
