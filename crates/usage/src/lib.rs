@@ -49,6 +49,8 @@ pub struct Sources {
     pub agy: PathBuf,
     pub codex_home: Option<PathBuf>,
     pub agy_home: Option<PathBuf>,
+    /// Trusted Kimi usage origins; Kimi collection needs them (hgl-ai#850).
+    pub kimi: Option<hgl_ai_config::usage::KimiUsage>,
     /// Each CLI call's limit.
     pub timeout: Duration,
 }
@@ -59,6 +61,14 @@ impl Sources {
         src.credentials = src.credentials.claude_login(dir);
         src.claude_dir = Some(dir.to_path_buf());
         src
+    }
+
+    /// Attach the configured Kimi usage origins to the sources and their
+    /// credential preflight.
+    pub fn with_kimi(mut self, kimi: Option<hgl_ai_config::usage::KimiUsage>) -> Self {
+        self.credentials.kimi_managed = kimi.as_ref().map(|k| k.managed.clone());
+        self.kimi = kimi;
+        self
     }
 
     /// `claude` and `agy` on `PATH` (or `HGL_AI_USAGE_CLAUDE`, `HGL_AI_USAGE_AGY`),
@@ -78,6 +88,7 @@ impl Sources {
             agy_home: var("HGL_AI_USAGE_AGY_HOME")
                 .map(PathBuf::from)
                 .or_else(|| home.as_ref().map(|h| h.join(".gemini/antigravity-cli"))),
+            kimi: None,
             timeout: Duration::from_secs(120),
         }
     }

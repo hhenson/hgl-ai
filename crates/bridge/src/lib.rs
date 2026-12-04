@@ -149,7 +149,7 @@ impl Options {
             disk_alert_every: cfg.disk_alert_every(),
             usage_every: Duration::from_secs(15 * 60),
             usage_min_every: Duration::from_secs(60),
-            usage_sources: hgl_ai_usage::Sources::from_env(),
+            usage_sources: hgl_ai_usage::Sources::from_env().with_kimi(cfg.usage.kimi.clone()),
             seat_retry: Duration::from_secs(30),
             turn_timeout: cfg.turn_timeout(),
             shutdown_grace: Duration::from_secs(30),

@@ -22,7 +22,9 @@ function render(element: ReactElement, key: string[], data: unknown) {
 }
 
 it("shows architect conversations in the monitor and renders their Slack messages safely", () => {
-  expect(TABS.map(t => t.id)).toContain("conversations");
+  // Conversations moved to the Owner pages (hgl-ai#728 phase 5): the telemetry
+  // tabs no longer carry it; the owner page still renders the list below.
+  expect(TABS.map((t) => t.id)).not.toContain("conversations");
   const list = render(createElement(ConversationList, { filters: "kind=conversation" }), ["conversations", "kind=conversation"], { count: 1, threads: [design.thread] });
   expect(list).toContain('href="/t/c-00000001">&lt;Design&gt;</a>');
   expect(list).toContain("architect");

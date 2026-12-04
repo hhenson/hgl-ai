@@ -162,6 +162,14 @@ export type TurnTarget =
   | { kind: "inbox" }
   | { kind: "tree"; repo: string; issue: number; review: boolean };
 
+/** The thinking text a runtime exposed, redacted and bounded by the bridge (phase 4). */
+export interface TurnThinking {
+  kind: "summary" | "full" | "none" | string;
+  runtime: string;
+  text: string;
+  truncated?: boolean;
+}
+
 export interface TurnRecord {
   v: number;
   id: string;
@@ -181,6 +189,7 @@ export interface TurnRecord {
   actions: TurnAction[];
   summary?: string;
   error?: string;
+  thinking?: TurnThinking;
   runbook?: { key: string; revision: number };
   files_changed?: number;
 }
@@ -198,6 +207,19 @@ export interface TurnPage {
   entries: TurnRecord[];
 }
 
+/** The record as Rust serializes it: empty `trigger` and `actions` vectors are omitted. */
+export type TurnRecordWire = Omit<TurnRecord, "trigger" | "actions"> & {
+  trigger?: TurnTrigger[];
+  actions?: TurnAction[];
+};
+
+type TurnPageWire = Omit<TurnPage, "entries"> & { entries: TurnRecordWire[] };
+
+/** The views read arrays, so restore what the wire omits for a turn with none. */
+export function normalizeTurn(r: TurnRecordWire): TurnRecord {
+  return { ...r, trigger: r.trigger ?? [], actions: r.actions ?? [] };
+}
+
 /** Completed turns in the selected window, newest first: filters and paging are the server's. */
 export function getTurns(query: Record<string, string | number> = {}) {
   const params = new URLSearchParams();
@@ -205,10 +227,14 @@ export function getTurns(query: Record<string, string | number> = {}) {
     if (value !== "" && value !== undefined) params.set(key, String(value));
   }
   const q = params.toString();
-  return request<TurnPage>(`/api/turns${q ? `?${q}` : ""}`);
+  return request<TurnPageWire>(`/api/turns${q ? `?${q}` : ""}`).then((page) => ({
+    ...page,
+    entries: page.entries.map(normalizeTurn),
+  }));
 }
 
-export const getTurn = (id: string) => request<TurnRecord>(`/api/turns/${encodeURIComponent(id)}`);
+export const getTurn = (id: string) =>
+  request<TurnRecordWire>(`/api/turns/${encodeURIComponent(id)}`).then(normalizeTurn);
 
 export function postOwner(path: string, csrf: string, fields: Record<string, string>) {
   return request<{ id: string; filed: boolean }>(path, {

@@ -93,7 +93,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "build-signal-integration"
-run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_checkouts_sharing_a_build_root_run_their_own_tests"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
@@ -211,6 +211,17 @@ memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
+
+[[step]]
+name = "forge-backup-integration"
+# FORGE-15 restore drill against a real Forgejo, NATS JetStream hub, SQLite and Git bare mirrors (hgl-ai#826).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_backup_live && cargo test -p hgl-ai --locked --features integration-tests --test forge_restore_gate_live"
+platforms = ["linux"]
+paths = ["crates/install/**", "crates/config/**", "crates/hgl-ai/tests/forge_restore_gate_live.rs", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-server"]
 
 [[step]]
 name = "web"
@@ -402,3 +413,40 @@ memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "forge-dump-check"
+# The offline count and number check of a Forgejo dump, on synthetic fixtures (hgl-ai#827).
+run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_dump_check.py"
+platforms = ["linux", "macos"]
+paths = ["ci/forge-dump-check.py", "ci/test_forge_dump_check.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "5m"
+parser = "lines"
+needs = ["tool:python3"]
+
+[[step]]
+name = "forge-snapshot-convert"
+# The slice 0 snapshot converter on a synthetic snapshot, read back by the dump check (hgl-ai#827).
+# It needs PyYAML; a builder without it fails the step, which is a finding and not a skip.
+run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_snapshot_to_dump.py"
+platforms = ["linux", "macos"]
+paths = ["ci/forge-snapshot-to-dump.py", "ci/test_forge_snapshot_to_dump.py", "ci/forge-dump-check.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "5m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
+name = "forge-api-spike"
+# The points of design 12.11 on a disposable local forge (hgl-ai#827): its own scratch
+# directory under TMPDIR, a loopback port, nothing outside it. One JSON line per probe is the
+# evidence; a probe that finds the forge lacks a feature is a result, not a failed step.
+# Forgejo ships Linux builds only.
+run = 'rm -rf "$TMPDIR/forge-api-spike" && python3 -I ci/forge-api-spike.py "$TMPDIR/forge-api-spike"'
+platforms = ["linux"]
+paths = ["ci/forge-api-spike.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "15m"
+parser = "lines"
+needs = ["tool:python3", "tool:forgejo", "tool:git"]

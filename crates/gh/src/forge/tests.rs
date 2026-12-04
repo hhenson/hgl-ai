@@ -4096,6 +4096,76 @@ esac
         );
     }
 
+    // Previously valid uppercase `.LOCK` tap branch components (both final and intermediate)
+    // must remain accepted on resume (matching `git check-ref-format --branch`).
+    for ok_branch in ["release/{version}.LOCK", "release.LOCK/{version}"] {
+        let upper_lock_toml = format!(
+            r#"[[release]]
+[release.version]
+scheme="semver"
+tag="v{{version}}"
+sources=[{{kind="file",path="VERSION"}}]
+[release.trigger]
+kind="tag"
+workflows=["Ship"]
+timeout="10m"
+[[release.target]]
+name="archive"
+kind="github-release"
+assets=["beta-{{version}}.zip"]
+checksums="sha256"
+[[release.target]]
+name="tap"
+kind="homebrew-tap"
+repo="tap-other"
+formula="beta"
+flow="workflow-pr"
+branch="{ok_branch}"
+"#
+        );
+        let upper_cfg = crate::release::Config::parse("beta", &upper_lock_toml).unwrap();
+        let crate::release::Entry::Sources(upper_release) = upper_cfg.select("beta", None).unwrap()
+        else {
+            panic!("expected release sources");
+        };
+        let land_calls = AtomicUsize::new(0);
+        let err = crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s,
+            &bus,
+            crate::bump::Execution {
+                plan: crate::bump::PlanOpts {
+                    repo: "beta",
+                    release: upper_release,
+                    revision: rev,
+                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                    part: None,
+                    merge: None,
+                },
+                interval: Duration::from_millis(10),
+            },
+            async |_, _| {
+                land_calls.fetch_add(1, Ordering::SeqCst);
+                Err(Error::Invalid(
+                    "reached land with valid .LOCK tap branch".into(),
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("reached land with valid .LOCK tap branch"),
+            "resumed uppercase .LOCK branch {ok_branch} must pass target validation, got: {err}"
+        );
+        assert_eq!(
+            land_calls.load(Ordering::SeqCst),
+            1,
+            "resumed uppercase .LOCK branch {ok_branch} must reach landing"
+        );
+    }
+
     // Stage B: Advance the unfinished journal to post-landing / pre-tag (`landed: Some(merged)`,
     // `tag_intent: false`, `tagged: false`) and verify changed tap profiles AND a broken landed
     // template are rejected before setting `tag_intent` or pushing any tag.

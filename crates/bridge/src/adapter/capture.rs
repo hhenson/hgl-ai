@@ -1,15 +1,26 @@
-//! The capture sink beside [`super::Parser`] (hgl-ai#728 phase 3): the runtime's closing
-//! summary and the commands and file changes its tool calls made. Success and quota
-//! parsing are untouched; this only reads the same streamed lines.
+//! The capture sink beside [`super::Parser`] (hgl-ai#728): the runtime's closing summary,
+//! the commands and file changes its tool calls made, and the thinking summary it
+//! exposed (phase 4). Success and quota parsing are untouched; this only reads the same
+//! streamed lines.
 //!
-//! Thinking summaries are phase 4. Every runtime arm here is best effort: a runtime that
-//! emits a shape this does not know contributes nothing, never an error.
+//! Every runtime arm here is best effort: a runtime that emits a shape this does not
+//! know contributes nothing, never an error. Thinking text is model output and is
+//! redacted and bounded by the turn record like every other free-text field.
 
 use hgl_ai_proto::Runtime;
-use hgl_ai_proto::turns::{ACTION_MAX, TurnAction};
+use hgl_ai_proto::turns::{ACTION_MAX, THINKING_MAX, TurnAction};
 use serde_json::Value;
 
 use super::str_at;
+
+/// Thinking text one runtime exposed, before the turn record redacts and bounds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedThinking {
+    /// `summary` for the runtime's own reasoning summary, `full` for thinking text.
+    pub kind: &'static str,
+    pub text: String,
+    pub truncated: bool,
+}
 
 /// What one turn's stream yielded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -17,6 +28,7 @@ pub struct Captured {
     pub summary: Option<String>,
     pub actions: Vec<TurnAction>,
     pub files_changed: u64,
+    pub thinking: Option<CapturedThinking>,
 }
 
 pub struct Capture {
@@ -78,6 +90,62 @@ impl Capture {
         }
     }
 
+    /// A complete thinking block: appended after the previous one.
+    fn thinking(&mut self, kind: &'static str, text: &str) {
+        self.grow_thinking(kind, text, true);
+    }
+
+    /// A streamed thinking delta: a continuation of the current block.
+    fn thinking_delta(&mut self, kind: &'static str, text: &str) {
+        self.grow_thinking(kind, text, false);
+    }
+
+    /// Append thinking text, bounded at [`THINKING_MAX`]; `separate` starts a new block
+    /// with a blank line. The raw text is kept until the record's sanitizer redacts it.
+    ///
+    /// Once the bound is reached, capture stops and the trailing whitespace-delimited
+    /// token is dropped; a quoted span with spaces counts as one token. A token cut in
+    /// half can no longer be recognized as a credential or a path (a URL losing the `@`
+    /// of its authority, a quoted value losing its closing quote), so it must not reach
+    /// the sanitizer.
+    fn grow_thinking(&mut self, kind: &'static str, text: &str, mut separate: bool) {
+        if if separate {
+            text.trim().is_empty()
+        } else {
+            text.is_empty()
+        } {
+            return;
+        }
+        let t = self
+            .captured
+            .thinking
+            .get_or_insert_with(|| CapturedThinking {
+                kind,
+                text: String::new(),
+                truncated: false,
+            });
+        if t.truncated {
+            return;
+        }
+        if t.text.is_empty() {
+            separate = false;
+        }
+        let sep = if separate { "\n\n" } else { "" };
+        if t.text.len() + sep.len() + text.len() > THINKING_MAX {
+            t.truncated = true;
+            if t.text.len() + sep.len() <= THINKING_MAX {
+                t.text.push_str(sep);
+                let room = THINKING_MAX - t.text.len();
+                let end = floor_char_boundary(text, room);
+                t.text.push_str(&text[..end]);
+            }
+            trim_partial_token(&mut t.text);
+            return;
+        }
+        t.text.push_str(sep);
+        t.text.push_str(text);
+    }
+
     fn claude(&mut self, v: &Value) {
         match str_at(v, "type") {
             Some("assistant") => {
@@ -85,17 +153,31 @@ impl Capture {
                     return;
                 };
                 for block in blocks {
-                    if str_at(block, "type") != Some("tool_use") {
-                        continue;
-                    }
-                    let name = str_at(block, "name").unwrap_or("");
-                    let input = block.get("input").unwrap_or(&Value::Null);
-                    if name.eq_ignore_ascii_case("bash") {
-                        if let Some(command) = str_at(input, "command") {
-                            self.command(command, None);
+                    match str_at(block, "type") {
+                        Some("tool_use") => {
+                            let name = str_at(block, "name").unwrap_or("");
+                            let input = block.get("input").unwrap_or(&Value::Null);
+                            if name.eq_ignore_ascii_case("bash") {
+                                if let Some(command) = str_at(input, "command") {
+                                    self.command(command, None);
+                                }
+                            } else if matches!(
+                                name,
+                                "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+                            ) {
+                                self.files(1);
+                            }
                         }
-                    } else if matches!(name, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
-                        self.files(1);
+                        // The runtime's thinking display. Anthropic documents that
+                        // nonempty thinking blocks in summarized display mode hold the
+                        // runtime's summary, so this is never labelled full text.
+                        // `redacted_thinking` is encrypted and is skipped.
+                        Some("thinking") => {
+                            if let Some(text) = str_at(block, "thinking") {
+                                self.thinking("summary", text);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -138,6 +220,23 @@ impl Capture {
                     .map_or(1, |a| a.len() as u64);
                 self.files(n);
             }
+            // The CLI's reasoning summary: `text` in older versions, `summary` parts in
+            // newer ones. Both are runtime-generated summaries, never the raw chain.
+            Some("reasoning") => {
+                let mut text = str_at(item, "text").unwrap_or("").to_string();
+                if let Some(parts) = item.get("summary").and_then(Value::as_array) {
+                    for part in parts {
+                        let part = part.as_str().or_else(|| str_at(part, "text"));
+                        if let Some(part) = part.filter(|p| !p.trim().is_empty()) {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(part);
+                        }
+                    }
+                }
+                self.thinking("summary", &text);
+            }
             Some("agent_message") => {
                 if let Some(text) = str_at(item, "text") {
                     self.summary(text);
@@ -160,6 +259,15 @@ impl Capture {
                     if let Some(command) = command {
                         self.command(command, None);
                     }
+                } else if kind.contains("thinking") || kind.contains("reasoning") {
+                    // Best effort: agy may stream the step as deltas or as one text.
+                    // The step does not attest full text, so it is labelled a summary.
+                    let text = ["text_delta", "text", "content"]
+                        .iter()
+                        .find_map(|k| str_at(step, k));
+                    if let Some(text) = text {
+                        self.thinking_delta("summary", text);
+                    }
                 }
             }
             Some("result") => {
@@ -174,6 +282,12 @@ impl Capture {
     fn kimi(&mut self, v: &Value) {
         if str_at(v, "role") != Some("assistant") {
             return;
+        }
+        // Kimi exposes no reasoning field today; capture one if a stream adds it.
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(text) = str_at(v, key) {
+                self.thinking("summary", text);
+            }
         }
         if let Some(content) = str_at(v, "content") {
             self.summary(content);
@@ -206,6 +320,48 @@ impl Capture {
                 self.files(1);
             }
         }
+    }
+}
+
+/// The largest index at or below `end` that is a UTF-8 boundary of `s`.
+fn floor_char_boundary(s: &str, mut end: usize) -> usize {
+    end = end.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Whether the quote at `i` starts a span rather than sitting inside a word (an
+/// apostrophe in `don't`, say).
+fn starts_span(s: &str, i: usize) -> bool {
+    s[..i].chars().next_back().is_none_or(|previous| {
+        previous.is_whitespace() || matches!(previous, '=' | '(' | '[' | '{' | ',' | ';' | ':')
+    })
+}
+
+/// Drop the last whitespace-delimited token of `s`, where a quoted span (backticks
+/// included) is one token even when it contains spaces. A token cut at the bound can no
+/// longer be masked: a URL loses the `@` of its authority, and a quoted value loses its
+/// closing quote, so the sanitizer would see neither. Dropping the whole token is safe.
+fn trim_partial_token(s: &mut String) {
+    let mut open: Option<char> = None;
+    let mut last = None;
+    for (i, c) in s.char_indices() {
+        match open {
+            Some(q) => {
+                if c == q {
+                    open = None;
+                }
+            }
+            None if matches!(c, '"' | '\'' | '`') && starts_span(s, i) => open = Some(c),
+            None if c.is_whitespace() => last = Some(i + c.len_utf8()),
+            None => {}
+        }
+    }
+    match last {
+        Some(end) => s.truncate(end),
+        None => s.clear(),
     }
 }
 
@@ -285,6 +441,170 @@ mod tests {
         );
         assert_eq!(k.summary.as_deref(), Some("OK"));
         assert!(matches!(&k.actions[0], TurnAction::Command { argv, .. } if argv == "cargo test"));
+    }
+
+    #[test]
+    fn claude_thinking_is_captured_and_redacted_thinking_is_never() {
+        let c = capture(
+            Runtime::Claude,
+            &[
+                r#"{"type":"assistant","message":{"content":[
+                    {"type":"thinking","thinking":"first thought"},
+                    {"type":"redacted_thinking","data":"encrypted"},
+                    {"type":"text","text":"OK"}]}}"#,
+                r#"{"type":"assistant","message":{"content":[
+                    {"type":"thinking","thinking":"second thought"}]}}"#,
+            ],
+        );
+        let t = c.thinking.expect("thinking");
+        assert_eq!(t.kind, "summary");
+        assert_eq!(t.text, "first thought\n\nsecond thought");
+        assert!(!t.truncated);
+        assert!(!t.text.contains("encrypted"), "{t:?}");
+    }
+
+    #[test]
+    fn codex_reasoning_text_and_summary_parts_are_captured() {
+        let c = capture(
+            Runtime::Codex,
+            &[
+                r#"{"type":"item.completed","item":{"type":"reasoning","text":"one"}}"#,
+                r#"{"type":"item.completed","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"two"},{"type":"summary_text","text":"three"}]}}"#,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}"#,
+            ],
+        );
+        let t = c.thinking.expect("thinking");
+        assert_eq!(t.kind, "summary");
+        assert_eq!(t.text, "one\n\ntwo\nthree");
+        assert_eq!(c.summary.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn agy_thinking_deltas_and_kimi_reasoning_are_best_effort() {
+        let a = capture(
+            Runtime::Agy,
+            &[
+                r#"{"event":"step_update","step_update":{"step_type":"thinking","text_delta":"plan "}}"#,
+                r#"{"event":"step_update","step_update":{"step_type":"thinking","text_delta":"the work"}}"#,
+                r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}"#,
+            ],
+        );
+        let t = a.thinking.expect("thinking");
+        assert_eq!((t.kind, t.text.as_str()), ("summary", "plan the work"));
+        // The answer is the summary, never thinking.
+        assert_eq!(a.summary, None);
+        let k = capture(
+            Runtime::Kimi,
+            &[r#"{"role":"assistant","reasoning_content":"why","content":"OK"}"#],
+        );
+        assert_eq!(k.thinking.unwrap().text, "why");
+        assert_eq!(k.summary.as_deref(), Some("OK"));
+        // A stream with no thinking field exposes none.
+        let k = capture(Runtime::Kimi, &[r#"{"role":"assistant","content":"OK"}"#]);
+        assert_eq!(k.thinking, None);
+    }
+
+    #[test]
+    fn thinking_is_bounded_at_capture_and_marked_truncated() {
+        let mut c = Capture::new(Runtime::Claude, true);
+        let long = format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"{}"}}]}}}}"#,
+            "word ".repeat(THINKING_MAX / 2)
+        );
+        c.line(&long);
+        let t = c.finish().thinking.expect("thinking");
+        assert!(t.truncated);
+        assert!(t.text.len() <= THINKING_MAX, "{}", t.text.len());
+        assert!(t.text.starts_with("word "), "keeps the fitting prefix");
+        assert!(!t.text.ends_with('w'), "the cut token is dropped");
+    }
+
+    /// A URL credential whose authority ends past the 16 KiB bound: clipping the raw
+    /// text there would leave `https://user:password` with no `@` for the sanitizer to
+    /// recognize, so capture drops the incomplete token instead.
+    #[test]
+    fn a_url_credential_cut_at_the_thinking_boundary_is_dropped() {
+        let pad = "a".repeat(THINKING_MAX - 21);
+        let raw = format!("{pad} https://user:hunter2@example.com");
+        let mut c = Capture::new(Runtime::Codex, true);
+        c.thinking("summary", &raw);
+        let t = c.finish().thinking.expect("thinking");
+        assert!(t.truncated);
+        let stored = hgl_ai_proto::turns::sanitize_text(&t.text, None, THINKING_MAX);
+        assert!(!stored.contains("hunter2"), "password survived: {stored}");
+        assert!(!stored.contains("https://user:"), "url survived: {stored}");
+        assert!(stored.len() <= THINKING_MAX);
+    }
+
+    /// A quoted credential containing spaces: when the bound cuts before the closing
+    /// quote, the whole value is dropped, not just its last word.
+    #[test]
+    fn a_quoted_credential_cut_at_the_thinking_boundary_is_dropped() {
+        let pad = "a".repeat(THINKING_MAX - 20);
+        let raw = format!("{pad} password=\"my secret value\"");
+        let mut c = Capture::new(Runtime::Claude, true);
+        c.thinking("summary", &raw);
+        let t = c.finish().thinking.expect("thinking");
+        assert!(t.truncated);
+        let stored = hgl_ai_proto::turns::sanitize_text(&t.text, None, THINKING_MAX);
+        assert!(
+            !stored.contains("password=\""),
+            "opening value kept: {stored}"
+        );
+        assert!(
+            !stored.contains("\"my "),
+            "part of the value kept: {stored}"
+        );
+        let served = hgl_ai_proto::turns::sanitize_text(&stored, None, THINKING_MAX);
+        assert!(!served.contains("password=\""), "{served}");
+        assert!(!served.contains("\"my "), "{served}");
+    }
+
+    /// Design §5.3: every arm's thinking is model output, so the record's sanitizer must
+    /// strip credentials and home paths before the console ever sees it.
+    #[test]
+    fn every_runtime_thinking_is_redacted_on_publish() {
+        let secret = "ghp_abcdefghijklmnopqrst";
+        let home = format!("/{}/{}", "home", "someone");
+        let cases = [
+            (
+                Runtime::Claude,
+                format!(
+                    r#"{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"Bearer {secret} {home}/notes /srv/data"}}]}}}}"#
+                ),
+            ),
+            (
+                Runtime::Codex,
+                format!(
+                    r#"{{"type":"item.completed","item":{{"type":"reasoning","text":"sk-{secret} {home}/notes /srv/data"}}}}"#
+                ),
+            ),
+            (
+                Runtime::Agy,
+                format!(
+                    r#"{{"event":"step_update","step_update":{{"step_type":"thinking","text":"{secret} {home}/notes /srv/data"}}}}"#
+                ),
+            ),
+            (
+                Runtime::Kimi,
+                format!(
+                    r#"{{"role":"assistant","reasoning_content":"{secret} {home}/notes /srv/data","content":"OK"}}"#
+                ),
+            ),
+        ];
+        for (runtime, line) in cases {
+            let c = capture(runtime, &[&line]);
+            let t = c
+                .thinking
+                .unwrap_or_else(|| panic!("{runtime} captured none"));
+            let served =
+                hgl_ai_proto::turns::sanitize_text(&t.text, Some("/work/w1/r-1"), THINKING_MAX);
+            assert!(!served.contains(secret), "{runtime}: {served}");
+            assert!(!served.contains(&home), "{runtime}: {served}");
+            assert!(served.contains("[redacted]"), "{runtime}: {served}");
+            assert!(!served.contains("/srv/data"), "{runtime}: {served}");
+            assert!(served.contains("[path]"), "{runtime}: {served}");
+        }
     }
 
     #[test]
