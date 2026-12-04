@@ -426,6 +426,11 @@ fn issue(number: u64, title: &str, created: &str, labels: &[&str], assigned: boo
 /// same open issues, labels and creation times, so the same rendering. Each issue the
 /// GitHub fixture gives no assignee count for has an assignee here (neither is unassigned).
 fn backlog_fixture(now: &str, day: &str) -> Scripted {
+    backlog_fixture_of(now, day, &["alpha", "beta", "gamma"])
+}
+
+/// [`backlog_fixture`] for the repositories `only`.
+fn backlog_fixture_of(now: &str, day: &str, only: &[&str]) -> Scripted {
     let at = |d: &str| format!("{d}T00:00:00Z");
     let alpha = json!([
         issue(
@@ -554,6 +559,9 @@ fn backlog_fixture(now: &str, day: &str) -> Scripted {
         ("beta", beta, beta_day),
         ("gamma", gamma, gamma_day),
     ] {
+        if !only.contains(&repo) {
+            continue;
+        }
         let r = format!("repos/org-alpha/{repo}");
         let n = open.as_array().unwrap().len();
         let m = today.as_array().unwrap().len();
@@ -653,8 +661,7 @@ async fn forgejo_backlog_names_unassigned_and_screenable_issues() {
     assert_eq!(b.screenable, alpha(&[1, 3]));
 }
 
-/// A backlog with a failing list is an error, never a partial queue; one where no
-/// repository answers is an error too.
+/// A backlog with a failing list is an error, never a partial queue.
 #[tokio::test]
 async fn forgejo_backlog_is_complete_or_an_error() {
     let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
@@ -666,8 +673,10 @@ async fn forgejo_backlog_is_complete_or_an_error() {
         |_| {},
     );
     assert!(fx.fleet.backlog(now).await.is_err());
+    // A repository that does not answer is named missing; whether any answered is the
+    // fleet's rule (`a_mixed_fleet_backlog_answers_while_github_is_silent`).
     let fx = fleet_of(script().status(R, 404), &["alpha"], |_| {});
-    assert!(fx.fleet.backlog(now).await.is_err());
+    assert_eq!(fx.fleet.backlog(now).await.unwrap().missing, ["alpha"]);
 }
 
 const FROM: &str = "2026-01-05T12:00:00Z";
@@ -960,12 +969,15 @@ fn a_mixed_fleet_answers_the_backlog_as_one() {
         &[],
         crate::table::RateLimit::unmetered(),
     );
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
     let merged = crate::forge::merge_backlogs(
         &order,
         &["alpha".to_owned()],
+        now,
         vec![forgejo.clone(), github.clone()],
     )
     .unwrap();
+    assert_eq!(merged.backlog.read, "20260105T120000Z");
     let queue: Vec<(&str, u64)> = merged
         .backlog
         .queue
@@ -984,8 +996,284 @@ fn a_mixed_fleet_answers_the_backlog_as_one() {
     assert_eq!(merged.missing, ["delta"]);
     assert_eq!(merged.rate, metered);
 
-    // Readings of different times are not one backlog.
-    let mut later = forgejo;
-    later.backlog.read = "20260105T121500Z".into();
-    assert!(crate::forge::merge_backlogs(&order, &[], vec![github, later]).is_err());
+    // A queue row whose time does not read back is an error, not a guess.
+    let mut odd = forgejo.clone();
+    odd.backlog.queue[0].created = "yesterday".into();
+    assert!(crate::forge::merge_backlogs(&order, &[], now, vec![github.clone(), odd]).is_err());
+    // No configured repository answering is the fleet's error, whichever provider was silent.
+    let silent = |repos: &[&str]| reading(vec![], &[], repos, crate::table::RateLimit::unmetered());
+    let none = crate::forge::merge_backlogs(
+        &order,
+        &[],
+        now,
+        vec![silent(&["alpha", "gamma", "delta"]), silent(&["beta"])],
+    );
+    assert!(none.is_err());
+}
+
+/// U1 (R3's complement, architect ruling on #832, comment 31289): Forgejo meters no reads,
+/// so every reading is unmetered and there is no reset.
+#[tokio::test]
+async fn forgejo_2b_unmetered_reads_report_no_reset() {
+    let now = "2026-01-05T12:00:00Z";
+    // The round and the backlog each probe the repository; the round and intake each list
+    // its open pull requests (intake's lists come from `intake_lists`, since FROM = now).
+    let t = script()
+        .ok(R, "{}")
+        .ok(R, "{}")
+        .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+        .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
+        .page(
+            &format!("{R}/issues?state=open&type=issues&limit=50"),
+            "[]",
+            0,
+            None,
+        )
+        .page(
+            &format!("{R}/issues?state=all&type=issues&since=2026-01-05T00:00:00Z&limit=50"),
+            "[]",
+            0,
+            None,
+        );
+    let t = intake_lists(t, "alpha", json!([]), json!([]), json!([]));
+    let fx = fleet_of(t, &["alpha"], |_| {});
+    let now = crate::table::parse_time(now).unwrap();
+    cases::unmetered_reads_report_no_reset(&fx.fleet, now).await;
+}
+
+/// GitHub reading `alpha` and `gamma` of the fleet fixture, as one batch for that subset:
+/// the fixture's batches cut to those two repositories (its `r0` and `r2`).
+fn github_alpha_gamma<'g>(
+    gh: &'g FakeGh,
+    s: &crate::Settings,
+) -> crate::forge::github::GithubFleet<'g, FakeGh> {
+    let mut subset = s.clone();
+    subset.repos = ["alpha", "gamma"].map(String::from).to_vec();
+    crate::forge::github::GithubFleet::new(
+        gh,
+        subset,
+        &RoleCredential {
+            role: None,
+            token_file: None,
+            landing_token_file: None,
+        },
+    )
+    .unwrap()
+}
+
+/// The backlog fixture's GitHub batch for `alpha` and `gamma` only.
+fn backlog_batch_alpha_gamma() -> String {
+    let full: Value = serde_json::from_str(&fixture("backlog-batch.json")).unwrap();
+    let d = &full["data"];
+    json!({"data": {
+        "rateLimit": d["rateLimit"],
+        "r0": d["r0"], "opened0": d["opened0"], "closed0": d["closed0"],
+        "r1": d["r2"], "opened1": d["opened2"], "closed1": d["closed2"],
+    }})
+    .to_string()
+}
+
+/// L1 over a mixed fleet (architect's suggestion, doc2's merge rule 3): `alpha` and `gamma`
+/// on GitHub, `beta` on Forgejo, render the same bytes as the all-GitHub run of the fleet
+/// fixture.
+#[tokio::test]
+async fn a_mixed_fleet_backlog_renders_the_all_github_bytes() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let gh = FakeGh::default().on("query Backlog", &backlog_batch_alpha_gamma());
+    let fx = fleet_of(
+        backlog_fixture_of("2026-01-05T12:00:00Z", "2026-01-05", &["beta"]),
+        &["beta"],
+        |_| {},
+    );
+    let fleet =
+        crate::forge::Fleet::from_parts(&s, Some(github_alpha_gamma(&gh, &s)), Some(fx.fleet));
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    cases::backlog_renders_exactly(&fleet, now, &fixture("backlog-batch.backlog")).await;
+}
+
+/// doc2's merge rule 1: GitHub's subset is silent while Forgejo's answers: the backlog is
+/// Forgejo's, with the GitHub repositories named missing; all silent is an error.
+#[tokio::test]
+async fn a_mixed_fleet_backlog_answers_while_github_is_silent() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let silent = json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 4000, "resetAt": "2100-01-01T00:00:00Z", "limit": 5000},
+        "r0": null, "r1": null,
+    }})
+    .to_string();
+    let gh = FakeGh::default().on("query Backlog", &silent);
+    let fx = fleet_of(
+        backlog_fixture_of("2026-01-05T12:00:00Z", "2026-01-05", &["beta"])
+            .status("repos/org-alpha/beta", 404),
+        &["beta"],
+        |_| {},
+    );
+    let fleet =
+        crate::forge::Fleet::from_parts(&s, Some(github_alpha_gamma(&gh, &s)), Some(fx.fleet));
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let reading = fleet.backlog(now).await.unwrap();
+    assert_eq!(reading.missing, ["alpha", "gamma"]);
+    assert_eq!(reading.backlog.open.keys().collect::<Vec<_>>(), ["beta"]);
+    assert!(reading.backlog.queue.iter().all(|q| q.repo == "beta"));
+    // Then `beta` too is silent: no configured repository answered.
+    assert!(fleet.backlog(now).await.is_err());
+}
+
+/// PC-22 (architect ruling on #832): when the Forgejo subset fails, each entry of a mixed
+/// fleet is an error, never GitHub's part alone.
+#[tokio::test]
+async fn a_mixed_fleet_refuses_when_one_provider_fails() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta"].map(String::from).to_vec();
+    let gh = FakeGh::default()
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on(
+            "query Intake",
+            &crate::testutil::empty_intake(1).to_string(),
+        )
+        .on("auth status", "")
+        .on("graphql", &fixture("coord-batch.json"));
+    let mut subset = s.clone();
+    subset.repos = vec!["alpha".into()];
+    let github = crate::forge::github::GithubFleet::new(
+        &gh,
+        subset,
+        &RoleCredential {
+            role: None,
+            token_file: None,
+            landing_token_file: None,
+        },
+    )
+    .unwrap();
+    let beta = "repos/org-alpha/beta";
+    let fx = fleet_of(
+        script()
+            .status(beta, 500)
+            .status(beta, 500)
+            .status(&format!("{beta}/pulls?state=open&limit=50"), 500)
+            .status("user", 500),
+        &["beta"],
+        |_| {},
+    );
+    let fleet = crate::forge::Fleet::from_parts(&s, Some(github), Some(fx.fleet));
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    assert!(fleet.open_pull_requests().await.is_err());
+    assert!(fleet.backlog(now).await.is_err());
+    assert!(fleet.changed_since(now).await.is_err());
+    assert!(fleet.check_access().await.is_err());
+    // GitHub's part was read each time: the refusal is the Forgejo part's.
+    assert!(gh.calls().iter().any(|c| c.contains("auth status")));
+}
+
+/// PC-22: GitHub's intake scan pauses (its allowance ran low mid-pagination): the merged
+/// reading is no complete scan, even though Forgejo's part is complete.
+#[tokio::test]
+async fn a_mixed_fleet_intake_pauses_with_any_provider() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta"].map(String::from).to_vec();
+    let at = "2026-01-05T12:30:00Z";
+    let mut paused = crate::testutil::empty_intake(1);
+    paused["data"]["rateLimit"]["remaining"] = json!(s.hold_below);
+    paused["data"]["r0"]["items"] = json!({
+        "pageInfo": {"hasNextPage": true, "endCursor": "c1"},
+        "nodes": [crate::testutil::intake_node(
+            5,
+            crate::table::parse_time(at).unwrap(),
+            crate::table::parse_time(at).unwrap(),
+        )],
+    });
+    let gh = FakeGh::default().on("query Intake", &paused.to_string());
+    let mut subset = s.clone();
+    subset.repos = vec!["alpha".into()];
+    let github = crate::forge::github::GithubFleet::new(
+        &gh,
+        subset,
+        &RoleCredential {
+            role: None,
+            token_file: None,
+            landing_token_file: None,
+        },
+    )
+    .unwrap();
+    let t = intake_lists(
+        script(),
+        "beta",
+        json!([]),
+        json!([issue(2, "t", at, &[], false)]),
+        json!([]),
+    );
+    let t = timeline(t, "beta", 2, json!([]));
+    let fx = fleet_of(t, &["beta"], |_| {});
+    let fleet = crate::forge::Fleet::from_parts(&s, Some(github), Some(fx.fleet));
+    let reading = fleet
+        .changed_since(crate::table::parse_time(FROM).unwrap())
+        .await
+        .unwrap();
+    assert!(reading.items.is_none());
+    assert_ne!(reading.rate, crate::table::RateLimit::unmetered());
+}
+
+/// A mixed fleet's reset is the latest any provider reports: GitHub's (Forgejo has none).
+#[tokio::test]
+async fn a_mixed_fleet_resumes_at_the_metered_reset() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta"].map(String::from).to_vec();
+    let gh = FakeGh::default().on(
+        "rate_limit",
+        r#"{"resources":{"graphql":{"reset":4102444800}}}"#,
+    );
+    let mut subset = s.clone();
+    subset.repos = vec!["alpha".into()];
+    let github = crate::forge::github::GithubFleet::new(
+        &gh,
+        subset,
+        &RoleCredential {
+            role: None,
+            token_file: None,
+            landing_token_file: None,
+        },
+    )
+    .unwrap();
+    let fx = fleet_of(script(), &["beta"], |_| {});
+    let fleet = crate::forge::Fleet::from_parts(&s, Some(github), Some(fx.fleet));
+    assert_eq!(
+        fleet.read_resume_at().await,
+        crate::table::parse_time("2100-01-01T00:00:00Z")
+    );
+}
+
+/// F1 point 5 (architect ruling on #832): the Forgejo subset reads each repository under its
+/// own resolved API and role credential; GitHub's one-owner, one-API, one-credential batch
+/// limit does not apply to it.
+#[test]
+fn a_forgejo_fleet_spans_apis_owners_and_credentials() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta"].map(String::from).to_vec();
+    for (repo, owner, base) in [
+        ("alpha", "org-alpha", "https://forge.example.test/a"),
+        ("beta", "org-beta", "https://forge.example.test/b"),
+    ] {
+        let resolved = ResolvedRepo::new(
+            repo,
+            ForgeProvider::Forgejo,
+            owner,
+            base,
+            format!("{base}/api/v1"),
+            format!("{base}/{owner}/{repo}.git"),
+        );
+        s.resolved_repos.insert(repo.into(), resolved);
+        s.repo_credentials.insert(
+            repo.into(),
+            RoleCredential {
+                role: Some(format!("coordinator-{repo}")),
+                token_file: None,
+                landing_token_file: None,
+            },
+        );
+    }
+    let gh = FakeGh::default();
+    assert!(crate::forge::for_fleet(&gh, &s).is_ok());
+    assert!(gh.calls().is_empty());
 }

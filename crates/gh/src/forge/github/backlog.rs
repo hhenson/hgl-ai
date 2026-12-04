@@ -137,8 +137,9 @@ fn count(v: &Value, path: &[&str]) -> Option<u64> {
 }
 
 /// The reading of one batched response at `now` (the `# read` stamp, the samples' day and
-/// `taken_at`). A repository counts as missing unless its repository and both searches came;
-/// a response with none fails (an empty queue would say nothing is claimable).
+/// `taken_at`). A repository counts as missing unless its repository and both searches
+/// came. Whether any configured repository answered is the fleet's rule
+/// (`forge::merge_backlogs`): this provider's subset may be silent while another answers.
 /// Queue classes with more than one page: repository, label, the cursor after page one.
 type More = Vec<(String, String, String)>;
 
@@ -255,9 +256,6 @@ fn parse_batch(v: &Value, s: &Settings, now: DateTime<Utc>) -> Result<(Reading, 
             labels,
             taken_at: read.clone(),
         });
-    }
-    if !repos.is_empty() && missing.len() == repos.len() {
-        return Err(resp("no repository answered"));
     }
     b.queue = order(queue, repos);
     Ok((
@@ -773,8 +771,12 @@ mod tests {
         assert!(r.backlog.queue.iter().all(|q| q.repo == "alpha"));
         assert_eq!(r.backlog.open.keys().collect::<Vec<_>>(), ["alpha"]);
         assert!(parse_batch(&serde_json::json!({}), &with_repos(repos()), now()).is_err());
-        // A pull request batch answers none of it.
-        assert!(parse_batch(&json("coord-batch.json"), &with_repos(repos()), now()).is_err());
+        // A pull request batch answers none of it: every repository is missing (the fleet
+        // then refuses the backlog; `forge::merge_backlogs`).
+        let none = parse_batch(&json("coord-batch.json"), &with_repos(repos()), now())
+            .unwrap()
+            .0;
+        assert_eq!(none.missing, repos());
     }
 
     #[test]

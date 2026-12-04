@@ -240,12 +240,31 @@ pub(crate) mod cases {
         assert!(fleet.changed_since(from).await.is_err());
     }
 
-    /// Scenario R3: a refused read may resume at `at`.
+    /// Scenario R3: a refused read may resume at `at`. Applies only where the provider
+    /// meters reads (GitHub); an unmetered provider runs U1 instead (architect ruling on
+    /// #832, comment 31289).
     pub(crate) async fn read_resume_at_reports_the_reset(
         fleet: &impl FleetReads,
         at: chrono::DateTime<chrono::Utc>,
     ) {
         assert_eq!(fleet.read_resume_at().await, Some(at));
+    }
+
+    /// Scenario U1, R3's complement for a provider that meters no reads: `alpha` answers
+    /// with nothing open and nothing changed since `now`; every reading reports
+    /// [`crate::table::RateLimit::unmetered`] and there is no reset to wait for.
+    pub(crate) async fn unmetered_reads_report_no_reset(
+        fleet: &impl FleetReads,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let unmetered = crate::table::RateLimit::unmetered();
+        assert_eq!(
+            fleet.open_pull_requests().await.unwrap().allowance,
+            unmetered
+        );
+        assert_eq!(fleet.backlog(now).await.unwrap().rate, unmetered);
+        assert_eq!(fleet.changed_since(now).await.unwrap().rate, unmetered);
+        assert_eq!(fleet.read_resume_at().await, None);
     }
 
     /// Scenario X1: `allowed` can read the forge; `denied` cannot and says so as `Auth`.

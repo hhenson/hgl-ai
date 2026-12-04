@@ -738,17 +738,27 @@ impl<G> Fleet<'_, G> {
     }
 }
 
-/// Providers' rounds as one, in the configured order. The allowance is the first metered
-/// one reported (only GitHub meters reads today).
+/// The allowance of a fleet reading from its providers' (FORGE-2): the first metered one
+/// (only GitHub meters reads today), else unmetered. The one rule for the round, the
+/// backlog and intake.
+pub(crate) fn fleet_allowance<'r>(
+    rates: impl IntoIterator<Item = &'r crate::table::RateLimit>,
+) -> crate::table::RateLimit {
+    let unmetered = crate::table::RateLimit::unmetered();
+    rates
+        .into_iter()
+        .find(|r| **r != unmetered)
+        .cloned()
+        .unwrap_or(unmetered)
+}
+
+/// Providers' rounds as one, in the configured order, with [`fleet_allowance`].
 pub(crate) fn merge_rounds(order: &[String], parts: Vec<Round>) -> Round {
     let index = |repo: &str| order.iter().position(|r| r == repo).unwrap_or(order.len());
-    let mut allowance = None;
+    let allowance = fleet_allowance(parts.iter().map(|p| &p.allowance));
     let mut repos = Vec::new();
     let mut missing = Vec::new();
     for part in parts {
-        if allowance.is_none() && part.allowance != crate::table::RateLimit::unmetered() {
-            allowance = Some(part.allowance);
-        }
         repos.extend(part.repos);
         missing.extend(part.missing);
     }
@@ -757,36 +767,35 @@ pub(crate) fn merge_rounds(order: &[String], parts: Vec<Round>) -> Round {
     Round {
         repos,
         missing,
-        allowance: allowance.unwrap_or_else(crate::table::RateLimit::unmetered),
+        allowance,
     }
 }
 
-/// Providers' backlogs as one: the counts, labels and screening sets joined, one queue in
-/// the order of [`crate::backlog::order`] then `queue_priority`, samples and missing
-/// repositories in the configured order, and the first metered allowance.
+/// Providers' backlogs as one, read at `now` (one `# read` stamp): counts, labels and the
+/// screening and unassigned sets joined; one queue rebuilt through
+/// [`crate::backlog::order`] then `queue_priority`, so the bytes are those of a single read
+/// of the same issues; samples and missing repositories in the configured order; and
+/// [`fleet_allowance`]. With no configured repository answering it is an error (an empty
+/// queue would say nothing is claimable): the rule is the fleet's, not a provider's.
 pub(crate) fn merge_backlogs(
     order: &[String],
     queue_priority: &[String],
+    now: DateTime<Utc>,
     parts: Vec<crate::backlog::Reading>,
 ) -> Result<crate::backlog::Reading> {
     use crate::backlog::{Backlog, Candidate, Reading};
     let index = |repo: &str| order.iter().position(|r| r == repo);
     let last = |repo: &str| index(repo).unwrap_or(order.len());
-    let mut rate = None;
-    let mut b = Backlog::default();
+    let rate = fleet_allowance(parts.iter().map(|p| &p.rate));
+    let mut b = Backlog {
+        read: hgl_ai_proto::utc_stamp(now),
+        ..Backlog::default()
+    };
     let mut queue: Vec<Candidate> = Vec::new();
     let mut samples = Vec::new();
     let mut missing = Vec::new();
     for part in parts {
-        if rate.is_none() && part.rate != crate::table::RateLimit::unmetered() {
-            rate = Some(part.rate);
-        }
         let p = part.backlog;
-        if b.read.is_empty() {
-            b.read = p.read;
-        } else if b.read != p.read {
-            return Err(crate::invalid("backlog readings of different times"));
-        }
         b.open.extend(p.open);
         b.labels.extend(p.labels);
         b.screenable.extend(p.screenable);
@@ -801,6 +810,12 @@ pub(crate) fn merge_backlogs(
         samples.extend(part.samples);
         missing.extend(part.missing);
     }
+    if !order.is_empty() && missing.len() >= order.len() {
+        return Err(Error::Response {
+            what: "backlog".into(),
+            msg: "no repository answered".into(),
+        });
+    }
     b.queue = crate::backlog::order(queue, order);
     crate::backlog::prioritise(&mut b, queue_priority);
     samples.sort_by_key(|s| last(&s.repo));
@@ -808,7 +823,7 @@ pub(crate) fn merge_backlogs(
     Ok(Reading {
         backlog: b,
         samples,
-        rate: rate.unwrap_or_else(crate::table::RateLimit::unmetered),
+        rate,
         missing,
     })
 }
@@ -833,20 +848,16 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
         if let Some(forgejo) = &self.forgejo {
             parts.push(Box::pin(forgejo.backlog(now)).await?);
         }
-        match parts.len() {
-            0 => Err(Error::Unsupported("backlog of no repository".into())),
-            1 => {
-                let mut reading = parts.remove(0);
-                reading.samples.sort_by_key(|s| self.index(&s.repo));
-                Ok(reading)
-            }
-            _ => merge_backlogs(&self.order, &self.queue_priority, parts),
+        if parts.is_empty() {
+            return Err(Error::Unsupported("backlog of no repository".into()));
         }
+        merge_backlogs(&self.order, &self.queue_priority, now, parts)
     }
 
+    /// Every provider's changes as one: an error if any provider's read fails, and no
+    /// complete scan (`items: None`) if any provider's scan paused, never one provider's
+    /// half (the coordinator advances its watermark only on a complete scan).
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
-        let mut rate = None;
-        let mut items = Vec::new();
         let parts = [
             match &self.github {
                 Some(github) => Some(github.changed_since(from).await?),
@@ -857,29 +868,23 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
                 None => None,
             },
         ];
-        for part in parts.into_iter().flatten() {
-            if rate.is_none() && part.rate != crate::table::RateLimit::unmetered() {
-                rate = Some(part.rate.clone());
-            }
-            match part.items {
-                Some(more) => items.extend(more),
-                // A provider's scan stopped short: the whole scan is incomplete.
-                None => {
-                    return Ok(crate::intake::Reading {
-                        rate: part.rate,
-                        items: None,
-                    });
-                }
+        let parts: Vec<_> = parts.into_iter().flatten().collect();
+        let rate = fleet_allowance(parts.iter().map(|p| &p.rate));
+        let mut items = Some(Vec::new());
+        for part in parts {
+            match (items.as_mut(), part.items) {
+                (Some(all), Some(more)) => all.extend(more),
+                _ => items = None,
             }
         }
         // In the configured order of the repositories, then by number.
-        items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
-        Ok(crate::intake::Reading {
-            rate: rate.unwrap_or_else(crate::table::RateLimit::unmetered),
-            items: Some(items),
-        })
+        if let Some(items) = items.as_mut() {
+            items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
+        }
+        Ok(crate::intake::Reading { rate, items })
     }
 
+    /// Every provider's credential must read its forge; the first refusal is returned.
     async fn check_access(&self) -> Result<()> {
         if let Some(github) = &self.github {
             github.check_access().await?;
@@ -890,12 +895,17 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
         Ok(())
     }
 
+    /// The latest time any provider reports (only a metered one has a reset).
     async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
-        // Only a metered provider has a reset to wait for.
-        match &self.github {
+        let github = match &self.github {
             Some(github) => github.read_resume_at().await,
             None => None,
-        }
+        };
+        let forgejo = match &self.forgejo {
+            Some(forgejo) => forgejo.read_resume_at().await,
+            None => None,
+        };
+        github.max(forgejo)
     }
 }
 

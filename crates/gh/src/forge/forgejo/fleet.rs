@@ -214,9 +214,8 @@ impl FleetReads for ForgejoFleet {
                 taken_at: read.clone(),
             });
         }
-        if !self.repos.is_empty() && missing.len() == self.repos.len() {
-            return Err(resp(what, "no repository answered"));
-        }
+        // Whether any configured repository answered is the fleet's rule
+        // (`forge::merge_backlogs`).
         b.queue = order(queue, &self.order);
         prioritise(&mut b, &self.settings.queue_priority);
         samples.sort_by_key(|s: &MetricsSample| self.index(&s.repo));
