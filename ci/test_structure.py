@@ -359,9 +359,9 @@ class RecipeSkipTest(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", message)
 
-    def step(self):
+    def step(self, **env):
         return subprocess.run(
-            ["sh", "-c", self.run_script], cwd=self.root, env=ENV, capture_output=True, text=True
+            ["sh", "-c", self.run_script], cwd=self.root, env={**ENV, **env}, capture_output=True, text=True
         )
 
     def test_a_checkout_from_before_the_check_skips(self):
@@ -369,6 +369,17 @@ class RecipeSkipTest(unittest.TestCase):
         self.git("checkout", "-q", "-b", "old")
         self.commit("an old change")
         result = self.step()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("skipped: no structure check", result.stdout)
+
+    def test_an_explicit_target_that_does_not_resolve_does_not_skip(self):
+        self.commit("before the check")
+        self.git("checkout", "-q", "-b", "old")
+        self.commit("an old change")
+        result = self.step(HGL_AI_STRUCTURE_BASE="origin/release")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("skipped", result.stdout)
+        result = self.step(HGL_AI_STRUCTURE_BASE="main")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("skipped: no structure check", result.stdout)
 

@@ -23,10 +23,15 @@ needs = ["tool:python3", "tool:git"]
 [[step]]
 name = "structure"
 # The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
-# baseline at the merge base with origin/main, which the checkout must hold. Skipped only
-# for a checkout from before the check: neither it nor its merge base holds the checker.
+# baseline at the merge base with HGL_AI_STRUCTURE_BASE if set (only that ref), else
+# origin/main, then main; the checkout must hold it. Skipped only for a checkout from
+# before the check: neither it nor that merge base holds the checker.
 run = """
-base=$(git merge-base HEAD "${HGL_AI_STRUCTURE_BASE:-origin/main}" 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+else
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+fi
 if [ ! -f ci/check-structure.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']structure["'"'"']' recipes/hgl-ai.toml &&
   [ -n "$base" ] && ! git cat-file -e "$base:ci/check-structure.py" 2>/dev/null; then
   echo 'skipped: no structure check in this checkout or at its merge base'
