@@ -38,3 +38,4 @@ tempfile.workspace = true
 
 [dev-dependencies]
 async-nats.workspace = true
+hgl-ai-test-hub.workspace = true

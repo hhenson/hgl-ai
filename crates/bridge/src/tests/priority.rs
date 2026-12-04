@@ -281,6 +281,7 @@ fn high_priority_is_visible_in_bridge_headers() {
 }
 
 /// Hold a real JetStream delivery inside a fetch until the test releases it.
+#[cfg(feature = "integration-tests")]
 struct GatedInbox {
     inner: hgl_ai_bus::Inbox,
     calls: usize,
@@ -288,6 +289,7 @@ struct GatedInbox {
     release: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(feature = "integration-tests")]
 impl crate::InboxApi for GatedInbox {
     type Delivery = hgl_ai_bus::Delivery;
 
@@ -316,6 +318,7 @@ impl crate::InboxApi for GatedInbox {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 pub(super) struct LiveHub {
     #[allow(dead_code)]
     inner: hgl_ai_test_hub::TestHub,
@@ -323,8 +326,8 @@ pub(super) struct LiveHub {
     pub(super) token: String,
 }
 
+#[cfg(feature = "integration-tests")]
 impl LiveHub {
-    #[cfg(feature = "integration-tests")]
     pub(super) fn pid(&self) -> u32 {
         self.inner.pid()
     }
@@ -333,13 +336,14 @@ impl LiveHub {
         let token = format!("wake{}", std::process::id());
         let inner = hgl_ai_test_hub::HubOptions::flags()
             .auth_token(&token)
-            .require(cfg!(feature = "integration-tests"))
+            .require(true)
             .try_start()?;
         let url = inner.url().to_string();
         Some(Self { inner, url, token })
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_control_close_bounds_delivery_processing_and_returns_held_notes() {
     let Some(hub) = LiveHub::start() else { return };
@@ -425,6 +429,7 @@ async fn live_control_close_bounds_delivery_processing_and_returns_held_notes() 
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
     let Some(hub) = LiveHub::start() else { return };
@@ -499,6 +504,7 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
         .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
     let Some(hub) = LiveHub::start() else { return };
@@ -555,6 +561,7 @@ async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
     again[0].ack().await.unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_shutdown_waits_for_inflight_fetch_and_hands_back_its_delivery() {
     let Some(hub) = LiveHub::start() else { return };

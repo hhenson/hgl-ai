@@ -193,7 +193,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
-            --steps build-signal-integration,build-handoff-integration,receipt-cli-integration,gh-bot-integration,gh-gate-integration,gh-live-integration,precheck-evaluate-integration,fetch-integration,bridge-kimi-integration,controller-delivery-integration,bridge-work-integration --pr-base "$PR_BASE" \
+            --steps build-signal-integration,build-handoff-integration,build-jobs-integration,receipt-cli-integration,gh-bot-integration,gh-gate-integration,gh-live-integration,precheck-evaluate-integration,fetch-integration,bridge-proc-integration,bridge-kimi-integration,controller-delivery-integration,bridge-work-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Hub health integration
         env:
