@@ -16,8 +16,8 @@
    task, with the rounds of review each change took. The owner sees where the tokens go
    and whether the trend is down. (O1, O5)
 4. **Limits steer the work.** The owner sets which accounts are preferred for which work,
-   and when: peak or off-peak. Routing follows that. When the model wrapper reports a
-   spent account, the controller moves that seat's work to a fallback. It never picks a family
+   and when: peak or off-peak. Routing follows that. When a seat reports a spent
+   account, the controller moves that seat's work to a fallback. It never picks a family
    that would break a review's independence. With no fallback the work waits until the
    allowance returns, and the owner can see why. (O1, O2, O3)
 

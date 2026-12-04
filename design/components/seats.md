@@ -1,38 +1,67 @@
 # Seats
 
-**Purpose.** Give each kind of work to the cheapest model that does it well, and keep every
-agent inside one role.
+**Purpose.** A seat is a worker: one configured model, given as a model family, a model and
+a thinking level. It is the one way to run that model, see what it is doing and get its
+answer, whatever the vendor. A seat is not a role. A [role](roles.md) is what we want done,
+and it is bound to a seat that has the capability for it.
 
-**Leans on.** The vendors' agent CLIs and their skill files.
+**Leans on.** The vendors' agent CLIs. The operating system's limits and sandboxes.
 
-**Ours.** The roles, listed in the [architecture](../3-architecture.md#people-and-seats).
-The one skill that teaches agents the `hgl-ai` command. The controller's runbook.
+**Ours.** The seat definitions, what is known about each seat, and one adapter for each
+vendor's CLI.
+
+## A seat
+
+```text
+seat   family    model    thinking   cost         capabilities
+w5     claude    opus     high       scarce       implementor [complex; any], architect
+w17    agy       gemini   medium     plentiful    implementor [simple; low]
+r13    kimi      k2       high       plentiful    reviewer [standard; ordinary]
+```
+
+A capability is a role made finer: the role, and for an implementor or a reviewer, the
+[complexity; risk] it can take.
 
 ## Required features
 
-1. **A seat is a name, a role and a model, set by configuration.** The model behind a seat
-   can change and nobody else notices. (O6)
-2. **The size of a task picks its seat.** Triage marks each task simple, standard or complex.
-   Simple work goes to a light model and complex work to a strong one. A task sent back
-   twice for the same finding moves up one size. (O1, O3)
-3. **Work is spread across subscriptions.** Each vendor's allowance does the work it is best
-   at. The scarcest models are kept for what only they can do. (O1, O2)
-4. **One skill, one command.** Every agent, whatever its vendor, learns the same few
-   `hgl-ai` commands from one installed skill. Their output is terse. There is one way to
-   do each thing. (O1, O8)
-5. **One task and nothing else.** An implementor does what its issue lists. A defect it meets
-   on the way is filed, not fixed. (O1, O8)
-6. **Stop, do not guess.** An agent that meets a question its issue or the specification
-   does not settle, or a refusal from a tool, says Blocked and takes its next task. It
-   never works around a refusal. It never settles a question that is the owner's. (O3, O4)
-7. **The controller handles exceptions only.** Routine routing, sendbacks and landings do
-   not pass through it. It wakes for what the rules could not handle and takes those in
-   batches. Examples: a turn past its soft limit (it reads the progress and lets it go on
-   or ends it), and a crashed turn (it finds the cause before anything is retried). It follows a written runbook that the owner can read. (O1, O5)
-8. **Who did what is always known.** Every change, comment and receipt names the seat and
-   the model that made it. So independence can be checked and cost counted. (O1, O3)
+1. **A seat is family, model and thinking level, set by configuration.** Changing the model
+   behind a seat is one line. Nothing else notices. (O6)
+2. **Each seat carries what is known about it.** Its cost, its qualities, its capabilities,
+   and its record: tokens per landed change, findings against its work, failures. The
+   record comes from use, not from opinion. (O1, O3, O5)
+3. **Any agent CLI, one interface.** Run a prompt in a given worktree, in a new or continued
+   session, and get back the answer, the session and the tokens used. A new vendor is a
+   small adapter and a line of configuration. Nothing outside the seat knows the vendor.
+   (O6, O1)
+4. **The run is visible.** While a seat runs, its state is known: running, waiting on a
+   tool, done. So are the time and memory used so far. (O5)
+5. **Limits warn first; only the hard limit stops.** Each run has two limits on time, memory
+   and disk:
+   - **Soft limit:** the seat reports it, with the progress so far. The controller decides
+     whether the run goes on, with a new soft limit, or is ended.
+   - **Hard limit:** the run is stopped. This is the safety bound, so the host and the other
+     runs carry on.
+
+   So a run that is making progress is not cut off by a fixed number, and a runaway run
+   still cannot harm the host. (O1, O2, O4)
+6. **Failures are told apart.** A run says how it ended: done, crashed, stopped at a limit,
+   or refused because the account's allowance is spent (with when it comes back). It
+   retries by itself only where a written rule says the cause is passing, such as a
+   network error or a vendor's rate limit, and it reports those too. Everything else goes
+   up at once. A blind retry rarely helps. (O1, O2)
+7. **The model sees only what it is given.** The run is sandboxed to the worktree its role
+   hands it. (O3, O4)
+8. **Every run is counted.** Tokens, time and the account used are recorded for each run,
+   so the cost of a landed change can be added up and the seat's record kept. (O1, O5)
 
 ## Never
 
-- An agent merging, or approving its own work.
-- An agent speaking for the owner.
+- Vendor knowledge outside the seat.
+- A run that ends without saying how it ended.
+
+## Example
+
+The implementor role, bound to seat w5, asks it to run a prompt. After 40 minutes the run
+passes its soft time limit. w5 reports this with its last few actions, and the controller
+lets it go on for 20 more minutes. The run ends done and returns the answer, the session and
+180k tokens. Those go into w5's record.

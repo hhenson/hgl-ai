@@ -9,7 +9,7 @@
 ## Required features
 
 1. **Ready work reaches a free seat.** New issues go to triage. A task that is ready goes to
-   a suitable idle seat. No ready task sits while such a seat is free, unless the cap of
+   an idle seat with the capability it needs. No ready task sits while such a seat is free, unless the cap of
    feature 5 holds it. (O1, O2)
 2. **A Ready change gets a reviewer at once.** The reviewer is chosen by rule: another model
    family, no part in the task, the lightest load, and the same reviewer as last time where

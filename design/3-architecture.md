@@ -18,8 +18,8 @@ flowchart TB
 
     subgraph WorkHosts["Work hosts: Linux, macOS, Windows"]
         Bridge[Bridge]
-        Seat[Seat models]
-        Wrapper[Model wrapper]
+        Role[Roles]
+        Seat[Seats]
         Agents[Agent turns<br/>vendor CLIs]:::tool
         Builder[Builder]
     end
@@ -32,10 +32,10 @@ flowchart TB
     Landing <--> Hub
     Hub <--> Bridge
     Hub <--> Builder
-    Bridge <--> Seat
-    Seat <--> Wrapper
-    Wrapper --> Agents
-    Seat -- "branches, pull requests" --> Forge
+    Bridge <--> Role
+    Role <--> Seat
+    Seat --> Agents
+    Role -- "branches, pull requests" --> Forge
     Coord -- "reads" --> Forge
     Landing -- "merges" --> Forge
     Builder -- "fetches" --> Forge
@@ -47,9 +47,9 @@ flowchart TB
 Solid boxes are ours. Dashed boxes are established tools we lean on.
 
 - On a work host a turn passes through three layers. The bridge routes notes and tracks
-  seats. The seat model holds the role's logic: it prepares the task, then checks and files
-  the result. The model wrapper runs the model.
-- Agents reach nothing but their seat model. They do not talk to each other, to the forge or
+  seats. The role is what we want done: it prepares the task, then checks and files the
+  result. The seat is the worker that runs the model.
+- Agents reach nothing but their role. They do not talk to each other, to the forge or
   to the owner.
 - The hub host runs the shared services. Work hosts run agents and builds. One machine can
   be both.
@@ -61,10 +61,10 @@ Solid boxes are ours. Dashed boxes are established tools we lean on.
 
 ```mermaid
 flowchart LR
-    Issue([Issue]) --> Triage[Triage<br/>labels and sizes it]
-    Triage --> Assign(Coordinator<br/>gives it to a free seat)
+    Issue([Issue]) --> Triage[Triage<br/>sets complexity and risk]
+    Triage --> Assign(Coordinator<br/>binds it to a seat with the capability)
     Assign --> Write[Implementor<br/>writes the change]
-    Write --> Push(Seat model<br/>commits, pushes, opens the pull request)
+    Write --> Push(Implementor role<br/>commits, pushes, opens the pull request)
     Push --> Build(Builder<br/>builds and tests)
     Build -- "fail" --> Write
     Build -- "pass" --> Route(Coordinator<br/>pre-checks, picks a reviewer)
@@ -77,20 +77,20 @@ flowchart LR
 Square boxes spend model tokens. Round boxes are tools and spend none. A model sizes the
 work, a model writes it, a model reviews it. Everything between is a tool.
 
-## People and seats
+## People and roles
 
 | Who | Does | Never |
 | --- | --- | --- |
 | Owner | Sets priorities and budget, answers questions, decides the specification, tags releases. | |
 | Operator | The owner's interactive assistant. Reads the state, deploys, runs what the owner asks, steps in where the tooling cannot. | Stands in for the normal flow. |
 | Architect | Designs with the owner. Splits an agreed design into tasks. | Approves or merges. |
-| Triage | Labels, sizes and orders issues. Batches questions for the owner. | Writes code. |
+| Triage | Labels and orders issues, and sets each one's complexity and risk. Batches questions for the owner. | Writes code. |
 | Implementor | One issue at a time: code, checks, pull request. | Merges. |
 | Reviewer | Starts fresh, tries to break one commit, gives one receipt. | Reviews work its own family wrote. |
-| Controller | Handles what the rules could not. Reports to the owner. | Does the routine flow. Decides for the owner. |
+| Controller | Decides which seats have which capability. Handles what the rules could not. Reports to the owner. | Does the routine flow. Decides for the owner. |
 
 The owner is a person. The operator is a model session at the owner's side. The rest are
-seats.
+roles, each bound to a seat: a worker with the capability for it.
 
 ## Components
 
@@ -98,9 +98,8 @@ seats.
 | --- | --- | --- | --- | --- |
 | [Hub](components/hub.md) | Carries notes and shared state between hosts. | Agents on different machines and vendors must hand work over without polling or talking directly. (O1, O2, O5) | NATS JetStream | The kinds of note. What the shared state means. |
 | [Bridge](components/bridge.md) | Delivers notes to the right seat, tracks which seats are live, and starts, stops and hands them over. | Work must reach a seat without a model polling, and an upgrade must lose nothing. (O1, O2, O5) | The hub, systemd and launchd | The host's seat table. |
-| [Seat model](components/seat-model.md) | Holds each role's logic: prepares the task, then checks and files the result. | The model should only think. Branch, forge and checking work must be done one way, by tools. (O1, O2, O3, O8) | git, the forge's API | Shared steps, and one seat model per role. |
-| [Model wrapper](components/model-wrapper.md) | Runs any vendor's model behind one interface, watches it and reports how it ended. | Vendors change. Limits, failures and costs must be seen the same way for all of them. (O1, O2, O6) | The vendors' agent CLIs, OS limits and sandboxes | One adapter per vendor. |
-| [Seats](components/seats.md) | Gives each kind of work to the right model, inside a fixed role. | Strong models are scarce. Judgement belongs where it is needed and nowhere else. (O1, O3, O4) | The agent CLIs' skill files | The roles, the one skill, the controller's runbook. |
+| [Roles](components/roles.md) | What we want a worker to do: prepares the task, then checks and files the result. Bound to a seat with the capability. | The model should only think. Branch, forge and checking work must be done one way, by tools. (O1, O2, O3, O8) | git, the forge's API, the agent CLIs' skill files | The roles, their shared steps, which seats have which capability. |
+| [Seats](components/seats.md) | The workers. Each is a family, a model and a thinking level, run behind one interface, with its cost, qualities, capabilities and record. | Vendors change and strong models are scarce. Limits, failures and costs must be seen the same way for all. (O1, O2, O6) | The vendors' agent CLIs, OS limits and sandboxes | Seat definitions, one adapter per vendor. |
 | [Coordinator](components/coordinator.md) | Runs the routine flow by rules. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The forge's API, the hub | The routing rules. |
 | [Review](components/review.md) | Catches defects before `main`, at the least cost. | AI-written code needs a check by a different model, and that check must not repeat itself. (O3, O1) | The forge's pull-request reviews | Independence, risk tiers, pre-checks. |
 | [Builder](components/builder.md) | Builds and tests by tool on every platform. Reports in a few lines. | A build is mechanical. A model should neither run it nor read its log. (O1, O3) | Each repository's build tools, ssh, the forge's commit statuses | Recipes, summaries, verdicts. |
