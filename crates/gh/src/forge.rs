@@ -9,6 +9,7 @@
 //! GraphQL cursors, transport flags) cross this boundary.
 
 pub mod github;
+pub(crate) mod http;
 pub(crate) mod write;
 
 pub use write::{
