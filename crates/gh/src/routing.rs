@@ -13,6 +13,7 @@ mod watchdog;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::{self, Gh};
+use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, short, state, verdict};
@@ -818,7 +819,7 @@ impl Facts<'_> {
         };
         let MergeChain { main, merge_base } = chain;
         if let Some(base) = review_base
-            && !crate::gate::stack::on_main(gh, &self.settings.full(repo), &main, base).await?
+            && !crate::gate::review_base_on_main(gh, self.settings, repo, &main, base).await?
         {
             return Ok(None);
         }
@@ -2828,6 +2829,8 @@ async fn comment<G: Gh>(
     if posted.len() > 65_536 {
         return Ok(Posting::Refused);
     }
+    // Before the read of what was posted: it is on the default host.
+    forge::require_default_profile(s, repo, "routing")?;
     let comments = exec::get_list(gh, &format!("{path}?per_page=100")).await?;
     let comments: Vec<_> = comments.iter().map(Comment::from_rest).collect();
     let authored = bot::by_note_authors(&comments, &s.note_authors);
@@ -2862,15 +2865,15 @@ async fn comment<G: Gh>(
         return Ok(Posting::Posted);
     }
     lease.confirm("routing").await?;
-    match exec::write_json(gh, "POST", &path, &serde_json::json!({"body": posted})).await {
-        Ok(_) => Ok(Posting::Posted),
-        Err(Error::Command { msg, .. }) if msg.contains("HTTP 403") || msg.contains("HTTP 404") => {
-            tracing::warn!(
-                "{repo}#{pr}: coordinator cannot comment ({msg}); forwarding the findings"
-            );
+    match forge::for_repo(gh, s, repo)?
+        .post_comment_unless_declined(repo, pr, &posted)
+        .await?
+    {
+        CommentOutcome::Posted(_) => Ok(Posting::Posted),
+        CommentOutcome::Declined => {
+            tracing::warn!("{repo}#{pr}: coordinator cannot comment; forwarding the findings");
             Ok(Posting::Refused)
         }
-        Err(e) => Err(e),
     }
 }
 

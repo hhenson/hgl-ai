@@ -5,6 +5,22 @@ repo = "hgl-ai"
 env = { CARGO_TERM_COLOR = "never" }
 
 [[step]]
+name = "deployment-literals"
+run = """
+if [ ! -f ci/check-deployment-literals.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']deployment-literals["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no deployment-literal guard in this checkout'
+else
+  python3 -m unittest ci/test_deployment_literals.py &&
+  python3 ci/check-deployment-literals.py
+fi
+"""
+platforms = ["linux", "macos"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
@@ -77,9 +93,9 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "build-signal-integration"
-run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_checkouts_sharing_a_build_root_run_their_own_tests"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests seat_submits_a_recipe_build_under_its_profile"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -88,7 +104,8 @@ needs = ["tool:cargo"]
 [[step]]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain::"
+# Recipe sources with the host's real tar, bsdtar or GNU tar (hgl-ai#636).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
@@ -112,6 +129,21 @@ name = "author-ledger-integration"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --test users_live author_ledger_writes_require_the_coord -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "controller-release-authority-integration"
+# Live nats-server, both layouts + shared-token hub: only controller-bridge writes
+# `inbox.release.>` and headless controller bridges enforce an isolated release signer (hgl-ai#764).
+run = """
+cargo test -p hgl-ai-install --locked --features integration-tests --test users_live inbox_release_writes_require_the_controller_bridge -- --exact &&
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli headless_controller_bridge_enforces_release_authority_in_both_layouts -- --exact
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/install/**", "crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -154,6 +186,42 @@ memcap_gb = 64
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "forge-integration"
+# A real forge from the install profile (hgl-ai#825): a bridge host's token cannot move main,
+# the lander's can, a builder's cannot write; doctor fails on a version behind and on a token
+# with a right outside its row. Forgejo ships Linux builds only.
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_live"
+platforms = ["linux"]
+paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3"]
+
+[[step]]
+name = "forge-transport-integration"
+# Real sockets: the forge client reads a forge that was killed and started again on its address
+# (a kept connection to the old process must not be the first request's road; hgl-ai#825).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib forge::api::live::"
+platforms = ["linux", "macos"]
+paths = ["crates/install/src/forge/api.rs", "crates/install/Cargo.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "forge-backup-integration"
+# FORGE-15 restore drill against a real Forgejo, NATS JetStream hub, SQLite and Git bare mirrors (hgl-ai#826).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_backup_live && cargo test -p hgl-ai --locked --features integration-tests --test forge_restore_gate_live"
+platforms = ["linux"]
+paths = ["crates/install/**", "crates/config/**", "crates/hgl-ai/tests/forge_restore_gate_live.rs", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-server"]
 
 [[step]]
 name = "web"
@@ -213,7 +281,7 @@ paths = ["crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/
 memcap_gb = 64
 time = "10m"
 parser = "cargo"
-needs = ["tool:cargo"]
+needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "bridge-kimi-integration"
@@ -338,9 +406,58 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "release-import-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::bump_import bump::git::real_git_push_creates_only_a_missing_tag"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::bump_import bump::git::real_git_push_creates_only_a_missing_tag bump::git::real_git_moves_a_branch_only_from_the_expected_commit"
 platforms = ["linux", "macos"]
 paths = ["release.toml", "crates/gh/src/bump*", "crates/gh/src/bump/**", "crates/gh/src/release/**", "crates/gh/src/tests/live/bump*.rs", "crates/gh/src/tier.rs", "crates/gh/src/exec.rs", "crates/gh/src/guard.rs", "crates/bus/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "forge-dump-check"
+# The offline count and number check of a Forgejo dump, on synthetic fixtures (hgl-ai#827).
+run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_dump_check.py"
+platforms = ["linux", "macos"]
+paths = ["ci/forge-dump-check.py", "ci/test_forge_dump_check.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "5m"
+parser = "lines"
+needs = ["tool:python3"]
+
+[[step]]
+name = "forge-snapshot-convert"
+# The slice 0 snapshot converter on a synthetic snapshot, read back by the dump check (hgl-ai#827).
+# It needs PyYAML; a builder without it fails the step, which is a finding and not a skip.
+run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_snapshot_to_dump.py"
+platforms = ["linux", "macos"]
+paths = ["ci/forge-snapshot-to-dump.py", "ci/test_forge_snapshot_to_dump.py", "ci/forge-dump-check.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "5m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
+name = "forge-api-spike"
+# The points of design 12.11 on a disposable local forge (hgl-ai#827): its own scratch
+# directory under TMPDIR, a loopback port, nothing outside it. One JSON line per probe is the
+# evidence; a probe that finds the forge lacks a feature is a result, not a failed step.
+# Forgejo ships Linux builds only.
+run = 'rm -rf "$TMPDIR/forge-api-spike" && python3 -I ci/forge-api-spike.py "$TMPDIR/forge-api-spike"'
+platforms = ["linux"]
+paths = ["ci/forge-api-spike.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "15m"
+parser = "lines"
+needs = ["tool:python3", "tool:forgejo", "tool:git"]
+
+[[step]]
+name = "release-back-integration"
+# Live nats-server, real time: a release alert replayed after the hub's deduplication window
+# is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- release_back::tests::promote::live_"
+platforms = ["linux", "macos"]
+paths = ["crates/gh/src/release_back.rs", "crates/gh/src/release_back/**", "crates/gh/src/live_tests.rs", "crates/bus/**", "crates/proto/**", "Cargo.*", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"

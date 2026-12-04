@@ -183,12 +183,18 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     assert_eq!(s["stale_after_secs"], 3 * 86_400, "[limits] stale_after");
     assert_eq!(s["hosts_ttl_secs"], 120);
     assert_eq!(s["timezone"], "Asia/Dubai");
-    assert_eq!(s["github_owner"], "hhenson", "[github] owner");
     assert_eq!(
         s["github_repos"],
         serde_json::json!(h.cfg.github.repos),
         "[github] repos"
     );
+    assert_eq!(
+        s["forge_links"].as_object().unwrap().len(),
+        h.cfg.github.repos.len(),
+        "one public link entry per configured repository"
+    );
+    assert_eq!(s["forge_links"]["hgl-compiler"]["owner"], "hhenson");
+    assert_eq!(s["forge_links"]["hgl-compiler"]["web_base"], "");
 
     // The viewer credential, for this signed-in page only, never cached.
     let r = b.get("/api/viewer").await;

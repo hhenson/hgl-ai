@@ -8,14 +8,30 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::exec::{Gh, LandingWrite, MergeRequest, Output};
+use crate::exec::{
+    BranchUpdate, BranchUpdated, Gh, GraphqlEndpoint, LandingWrite, MergeRequest, Output,
+};
 use crate::guard::Guard;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
-    Exec(Vec<String>),
-    Bounded { path: String, include_headers: bool },
+    Exec {
+        token_scope: Option<u64>,
+        args: Vec<String>,
+    },
+    Bounded {
+        token_scope: Option<u64>,
+        path: String,
+        include_headers: bool,
+    },
+}
+
+fn token_scope(token: Option<&str>) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token?.hash(&mut h);
+    Some(h.finish())
 }
 
 /// Wraps a [`Gh`] runner with an in-memory cache scoped to one train pass.
@@ -138,21 +154,33 @@ fn cacheable_exec(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for PassCacheGh<'_, G> {
+    async fn update_branch_if(
+        &self,
+        update: &BranchUpdate<'_>,
+        guards: &[Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        self.inner.update_branch_if(update, guards).await
+    }
+
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         commit: &str,
         main: &str,
         guard: Guard<'_>,
     ) -> Result<()> {
         self.inner
-            .push_release_tag(full, tag, commit, main, guard)
+            .push_release_tag(resolved, tag, commit, main, guard)
             .await
     }
 
     fn git_read_token(&self) -> Option<&str> {
         self.inner.git_read_token()
+    }
+
+    fn token_host(&self) -> Option<&str> {
+        self.inner.token_host()
     }
 
     fn git_write_token(&self) -> Result<Option<&str>> {
@@ -164,10 +192,22 @@ impl<G: Gh> Gh for PassCacheGh<'_, G> {
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        self.exec_with_token(args, stdin, None).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
         if stdin.is_some() || !cacheable_exec(&args) {
-            return self.inner.exec(args, stdin).await;
+            return self.inner.exec_with_token(args, stdin, token).await;
         }
-        let key = Key::Exec(args.clone());
+        let key = Key::Exec {
+            token_scope: token_scope(token),
+            args: args.clone(),
+        };
         if let Some(hit) = self
             .exec_cache
             .lock()
@@ -177,7 +217,7 @@ impl<G: Gh> Gh for PassCacheGh<'_, G> {
         {
             return Ok(hit);
         }
-        let out = self.inner.exec(args, None).await?;
+        let out = self.inner.exec_with_token(args, None, token).await?;
         if out.ok {
             self.exec_cache
                 .lock()
@@ -187,19 +227,43 @@ impl<G: Gh> Gh for PassCacheGh<'_, G> {
         Ok(out)
     }
 
+    async fn graphql_read_with_token(
+        &self,
+        endpoint: &GraphqlEndpoint,
+        query: &str,
+        vars: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Output> {
+        self.inner
+            .graphql_read_with_token(endpoint, query, vars, token)
+            .await
+    }
+
     async fn read_bounded_page(
         &self,
         path: &str,
         include_headers: bool,
         max: usize,
     ) -> Result<String> {
+        self.read_bounded_page_with_token(path, include_headers, max, None)
+            .await
+    }
+
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
         if !cacheable_path(path, None) {
             return self
                 .inner
-                .read_bounded_page(path, include_headers, max)
+                .read_bounded_page_with_token(path, include_headers, max, token)
                 .await;
         }
         let key = Key::Bounded {
+            token_scope: token_scope(token),
             path: path.to_owned(),
             include_headers,
         };
@@ -217,7 +281,7 @@ impl<G: Gh> Gh for PassCacheGh<'_, G> {
         }
         let out = self
             .inner
-            .read_bounded_page(path, include_headers, max)
+            .read_bounded_page_with_token(path, include_headers, max, token)
             .await?;
         self.bounded_cache
             .lock()

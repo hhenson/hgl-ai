@@ -144,7 +144,49 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     } else {
         None
     };
-    let bus = Bus::connect(&cfg).await?;
+    let mut bus = Bus::connect(&cfg).await?;
+    if screen.is_none() {
+        let serves_headless = if a.seats.is_empty() {
+            cfg.default_bridge_seats().any(|s| s.headless)
+        } else {
+            a.seats
+                .iter()
+                .filter_map(|n| cfg.seat(n.as_str()))
+                .any(|s| s.headless)
+        };
+        if serves_headless {
+            let path = cfg.controller.credential_file.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "headless controller seat requires an isolated NKey credential in [controller] credential_file"
+                )
+            })?;
+            let expanded = hgl_ai_config::expand(path)?;
+            let hub_cred_path = std::env::var_os("HGL_AI_HUB_CREDENTIAL")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    let p = cfg.hub.token_file.trim();
+                    (!p.is_empty())
+                        .then(|| hgl_ai_config::expand(p).ok())
+                        .flatten()
+                });
+            if let Some(hub_path) = hub_cred_path {
+                let same = match (
+                    std::fs::canonicalize(&expanded),
+                    std::fs::canonicalize(&hub_path),
+                ) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => expanded == hub_path,
+                };
+                anyhow::ensure!(
+                    !same,
+                    "controller.credential_file must be isolated from the bridge's hub credential"
+                );
+            }
+            let cred = hgl_ai_bus::read_credential(&expanded)?;
+            bus = bus.with_release_credential(&cfg.hub.url, cred).await?;
+        }
+    }
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
         closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
@@ -685,9 +727,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"case "$2" in
-          */pulls) echo '[{"number":41,"merged_at":null,"head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}},"body":"Part of #283."}]';;
-          graphql) echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}';;
+            r#"case "$*" in
+          */pulls*) echo '[{"number":41,"merged_at":null,"head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}},"body":"Part of #283."}]';;
+          *graphql*) echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}';;
           *) exit 1;; esac"#,
         );
         let branch = "claude/spec-place-assignment";
@@ -728,7 +770,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"case "$2" in
+            r#"case "$*" in
           */issues/*) echo '{"number":41,"state":"open","pull_request":{}}';;
           */pulls/*) echo '{"state":"open","head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}';;
           *) exit 1;; esac"#,

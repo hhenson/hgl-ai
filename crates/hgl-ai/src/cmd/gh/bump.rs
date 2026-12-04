@@ -96,13 +96,8 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         merge,
     };
     if !args.dry_run {
-        let gh = owner_client().await?;
-        anyhow::ensure!(
-            cfg.github.token_file.is_some(),
-            "set github.token_file to the fleet author credential"
-        );
-        let fleet = configured_gh(&cfg, GhLaunch::Release)
-            .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
+        let gh = owner_client(&settings, &repo).await?;
+        let fleet = fleet_client(&cfg, &settings, &repo)?;
         let config = ctx.config_path()?;
         let binary = std::env::current_exe()?;
         let execution = bump::Execution {
@@ -266,16 +261,32 @@ pub(super) async fn import(ctx: &Ctx, args: ImportArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
-/// Pin the operator credential for this invocation. The library checks its login
-/// before taking the execution lease and again immediately before publishing a tag.
-async fn owner_client() -> anyhow::Result<GhCli> {
-    let mut gh = GhCli {
-        launch: GhLaunch::Release,
-        ..Default::default()
-    };
+/// Pin the operator credential for `repo`'s resolved GitHub host for this invocation. The
+/// library checks its login before taking the execution lease and again immediately before
+/// publishing a tag.
+async fn owner_client(settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
+    owner_client_with(
+        GhCli {
+            launch: GhLaunch::Release,
+            ..Default::default()
+        },
+        settings,
+        repo,
+    )
+    .await
+}
+
+async fn owner_client_with(gh: GhCli, settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
+    let resolved = settings.resolved_repo(repo);
+    anyhow::ensure!(
+        resolved.provider == hgl_ai_gh::forge::ForgeProvider::Github,
+        "cannot resolve the owner's GitHub credential for a non-GitHub forge profile"
+    );
+    let host = hgl_ai_gh::exec::host_for_resolved(&resolved)
+        .map_err(|_| anyhow::anyhow!("cannot resolve the repository's GitHub hostname"))?;
     let result = gh
         .exec(
-            ["auth", "token", "--hostname", "github.com"]
+            ["auth", "token", "--hostname", host]
                 .map(str::to_owned)
                 .to_vec(),
             None,
@@ -290,8 +301,47 @@ async fn owner_client() -> anyhow::Result<GhCli> {
             && !token.contains(char::is_whitespace),
         "cannot resolve the owner's GitHub credential"
     );
-    gh.token = Some(token.into());
-    Ok(gh)
+    Ok(gh.with_host_token(host, token))
+}
+
+/// Resolve and host-bind the fleet author credential for `repo` (honoring per-repo credential
+/// overrides before falling back to `[github] token_file`).
+fn fleet_client(
+    cfg: &hgl_ai_config::Config,
+    settings: &Settings,
+    repo: &str,
+) -> anyhow::Result<GhCli> {
+    let base = GhCli {
+        launch: GhLaunch::Release,
+        merge_token_file: cfg.github.merge_token_file.clone(),
+        ..Default::default()
+    };
+    fleet_client_with(base, settings, repo)
+}
+
+fn fleet_client_with(base: GhCli, settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
+    let resolved = settings.resolved_repo(repo);
+    anyhow::ensure!(
+        resolved.provider == hgl_ai_gh::forge::ForgeProvider::Github,
+        "cannot load the fleet author credential for a non-GitHub forge profile"
+    );
+    let host = hgl_ai_gh::exec::host_for_resolved(&resolved)
+        .map_err(|_| anyhow::anyhow!("cannot resolve the repository's GitHub hostname"))?;
+    let cred = settings.role_credential_for(repo);
+    let token_path = cred
+        .token_file
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("set github.token_file to the fleet author credential"))?;
+    let path_str = token_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("cannot load the fleet author credential"))?;
+    let expanded = hgl_ai_config::expand(path_str)
+        .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
+    let mut loaded = base
+        .with_token_file(&expanded)
+        .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
+    loaded.token_host = Some(host.to_owned());
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -325,5 +375,254 @@ mod tests {
             *landing_result(Some(3), b"untrusted output", "test", 7, &head).unwrap_err(),
             Error::LandingStopped(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn owner_client_binds_distinct_host_credentials_and_refuses_cross_host_bot_requests() {
+        use hgl_ai_gh::{
+            bot_request::{self, Request},
+            forge::{ForgeProvider, ResolvedRepo},
+        };
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let log_path = dir.path().join("release-owner.log");
+        let pull_path = dir.path().join("pull.json");
+        std::fs::write(
+            &pull_path,
+            include_str!("../../../../gh/tests/fixtures/pr-open.json"),
+        )
+        .unwrap();
+        let draft = dir.path().join("gh.draft");
+        let program = dir.path().join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+classify_slot() {{
+  case "${{1:-}}" in
+    "") printf 'empty' ;;
+    "release-pub-owner-tok") printf 'release-pub' ;;
+    "release-ent-owner-tok") printf 'release-ent' ;;
+    *) printf 'nonempty-other' ;;
+  esac
+}}
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOKEN=%s|ARGV=%s\n' \
+  "$(classify_slot "${{GH_TOKEN:-}}")" \
+  "$(classify_slot "${{GH_ENTERPRISE_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_ENTERPRISE_TOKEN:-}}")" \
+  "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
+case "$*" in
+  "auth token --hostname github.com")
+    printf 'release-pub-owner-tok\n'
+    ;;
+  "auth token --hostname forge-ent.example.test")
+    printf 'release-ent-owner-tok\n'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
+    printf '{{"login":"ent-owner"}}'
+    ;;
+  *"--hostname github.com"*" user")
+    printf '{{"login":"pub-owner"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname github.com"*"repos/pub-owner/alpha/issues/7/comments?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7/reviews?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname github.com"*"repos/pub-owner/alpha/pulls/7/reviews?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7")
+    cat "{pull}"
+    ;;
+  *"--hostname github.com"*"repos/pub-owner/alpha/pulls/7")
+    cat "{pull}"
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+            log = log_path.display(),
+            pull = pull_path.display(),
+        );
+        std::fs::write(&draft, script).unwrap();
+        assert!(
+            std::process::Command::new("cp")
+                .args([&draft, &program])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut cfg = hgl_ai_config::Config::new("fixture-host");
+        cfg.github.owner = "pub-owner".into();
+        cfg.github.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        cfg.github.review_bot = "chatgpt-codex-connector".into();
+        let mut settings = Settings::from_config(&cfg).unwrap();
+        settings.resolved_repos.insert(
+            "alpha".into(),
+            ResolvedRepo::from_legacy_github(
+                "pub-owner",
+                "alpha",
+                "https://github.com/pub-owner/alpha.git",
+            ),
+        );
+        settings.resolved_repos.insert(
+            "beta".into(),
+            ResolvedRepo::new(
+                "beta",
+                ForgeProvider::Github,
+                "ent-owner",
+                "https://forge-ent.example.test/service",
+                "https://forge-ent.example.test/service/v3",
+                "https://forge-ent.example.test/service/ent-owner/beta.git",
+            ),
+        );
+        settings.resolved_repos.insert(
+            "gamma".into(),
+            ResolvedRepo::new(
+                "gamma",
+                ForgeProvider::Forgejo,
+                "fj-owner",
+                "https://forgejo.example.test/forge",
+                "https://forgejo.example.test/forge/api/v1",
+                "https://forgejo.example.test/forge/fj-owner/gamma.git",
+            ),
+        );
+
+        let base = GhCli {
+            launch: GhLaunch::Release,
+            program: program.display().to_string(),
+            timeout: std::time::Duration::from_secs(10),
+            scrub_env: vec![
+                "GH_TOKEN".into(),
+                "GH_ENTERPRISE_TOKEN".into(),
+                "GITHUB_TOKEN".into(),
+                "GITHUB_ENTERPRISE_TOKEN".into(),
+                "GH_HOST".into(),
+            ],
+            ..Default::default()
+        };
+
+        // 1. Public release caller acquires and pins the github.com owner credential.
+        let pub_gh = owner_client_with(base.clone(), &settings, "alpha")
+            .await
+            .unwrap();
+        assert_eq!(pub_gh.token_host.as_deref(), Some("github.com"));
+        bot_request::verify_owner(&pub_gh, &settings, "alpha")
+            .await
+            .unwrap();
+        assert_eq!(
+            bot_request::check(&pub_gh, &settings, "alpha", 7, HEAD)
+                .await
+                .unwrap(),
+            Request::Needed
+        );
+        let pub_log = std::fs::read_to_string(&log_path).unwrap();
+        let pub_lines: Vec<&str> = pub_log.lines().collect();
+        assert_eq!(
+            pub_lines[0],
+            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|ARGV=auth token --hostname github.com"
+        );
+        assert!(pub_lines[1..].iter().all(|l| {
+            l.starts_with(
+                "GH_TOKEN=release-pub|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|",
+            ) && l.contains("--hostname github.com")
+        }));
+
+        // 2. Enterprise release caller acquires and pins the enterprise host owner credential.
+        std::fs::write(&log_path, "").unwrap();
+        let ent_gh = owner_client_with(base.clone(), &settings, "beta")
+            .await
+            .unwrap();
+        assert_eq!(ent_gh.token_host.as_deref(), Some("forge-ent.example.test"));
+        bot_request::verify_owner(&ent_gh, &settings, "beta")
+            .await
+            .unwrap();
+        assert_eq!(
+            bot_request::check(&ent_gh, &settings, "beta", 7, HEAD)
+                .await
+                .unwrap(),
+            Request::Needed
+        );
+        let ent_log = std::fs::read_to_string(&log_path).unwrap();
+        let ent_lines: Vec<&str> = ent_log.lines().collect();
+        assert_eq!(
+            ent_lines[0],
+            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|ARGV=auth token --hostname forge-ent.example.test"
+        );
+        assert!(ent_lines[1..].iter().all(|l| {
+            l.starts_with(
+                "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=release-ent|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|",
+            ) && l.contains("--hostname forge-ent.example.test")
+        }));
+
+        // 3. Cross-host reuse of either release owner client and non-GitHub profiles are refused
+        // before spawning gh.
+        std::fs::write(&log_path, "").unwrap();
+        assert!(matches!(
+            bot_request::verify_owner(&pub_gh, &settings, "beta").await,
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(
+            bot_request::check(&pub_gh, &settings, "beta", 7, HEAD).await,
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(
+            bot_request::verify_owner(&ent_gh, &settings, "alpha").await,
+            Err(Error::Auth(_))
+        ));
+        assert!(matches!(
+            bot_request::check(&ent_gh, &settings, "alpha", 7, HEAD).await,
+            Err(Error::Auth(_))
+        ));
+        assert!(
+            owner_client_with(base.clone(), &settings, "gamma")
+                .await
+                .is_err()
+        );
+        let refused_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            refused_log.is_empty(),
+            "cross-host release credential or non-GitHub profile must not spawn gh:\n{refused_log}"
+        );
+
+        // 4. fleet_client_with resolves per-repo credential override before global token_file,
+        // pins token_host to the resolved host, and refuses non-GitHub profiles.
+        let global_tok = dir.path().join("fleet-global.tok");
+        let ent_tok = dir.path().join("fleet-ent.tok");
+        for (p, v) in [(&global_tok, "fleet-pub-tok"), (&ent_tok, "fleet-ent-tok")] {
+            std::fs::write(p, format!("{v}\n")).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        settings.role_credential.token_file = Some(global_tok);
+        settings.repo_credentials.insert(
+            "beta".into(),
+            hgl_ai_gh::forge::RoleCredential {
+                role: Some("fleet".into()),
+                token_file: Some(ent_tok),
+                landing_token_file: None,
+            },
+        );
+        let pub_fleet = fleet_client_with(base.clone(), &settings, "alpha").unwrap();
+        assert_eq!(pub_fleet.token_host.as_deref(), Some("github.com"));
+        assert_eq!(pub_fleet.token.as_deref(), Some("fleet-pub-tok"));
+        let ent_fleet = fleet_client_with(base.clone(), &settings, "beta").unwrap();
+        assert_eq!(
+            ent_fleet.token_host.as_deref(),
+            Some("forge-ent.example.test")
+        );
+        assert_eq!(ent_fleet.token.as_deref(), Some("fleet-ent-tok"));
+        assert!(fleet_client_with(base, &settings, "gamma").is_err());
     }
 }

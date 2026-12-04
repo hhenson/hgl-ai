@@ -39,7 +39,20 @@ use serde_json::Value;
 
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
-use crate::exec::{self, Gh, MergeRequest};
+use crate::exec::Gh;
+use crate::forge::{self, Forge, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
+pub use crate::forge::{
+    CheckRun, PrFile, PullRequest as Pr,
+    github::{commit_statuses, compare_files, latest_checks, pr_files},
+};
+
+/// Files of a comparison for gate overlap checks; `whole == false` when the provider
+/// reported the comparison incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileList {
+    pub files: Vec<String>,
+    pub whole: bool,
+}
 use crate::guard::Guard;
 use crate::intent::{self, Change, Lander};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -49,28 +62,6 @@ use crate::progress::{self, Progress};
 use crate::tier::{self, LandingTier};
 use crate::{Error, GateRules, Result, Settings, short, state};
 
-/// The pull request fields the gate reads (REST `pulls/N`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Pr {
-    pub number: u64,
-    pub state: String,
-    pub merged: bool,
-    /// `mergeable_state`, upper case (`CLEAN`, `UNSTABLE`, `DIRTY`, `BLOCKED`, `BEHIND`, `UNKNOWN`, ...).
-    pub mergeable_state: String,
-    /// `mergeable`: `None` while GitHub has not computed it.
-    pub mergeable: Option<bool>,
-    pub head: String,
-    pub branch: String,
-    pub head_repo: Option<String>,
-    pub base: String,
-    pub draft: bool,
-    pub title: String,
-    pub merge_commit: Option<String>,
-    pub url: String,
-    pub(crate) review_tier: Option<u8>,
-    pub(crate) merged_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
 fn resp(what: &str, msg: &str) -> Error {
     Error::Response {
         what: what.into(),
@@ -78,221 +69,23 @@ fn resp(what: &str, msg: &str) -> Error {
     }
 }
 
-/// The values of `mergeable_state` GitHub defines; any other is a failed read.
-const MERGEABLE_STATES: [&str; 8] = [
-    "behind",
-    "blocked",
-    "clean",
-    "dirty",
-    "draft",
-    "has_hooks",
-    "unknown",
-    "unstable",
-];
-
-impl Pr {
-    pub(crate) fn head_is_on(&self, full_repo: &str) -> bool {
-        self.head_repo
-            .as_deref()
-            .is_some_and(|r| r.eq_ignore_ascii_case(full_repo))
-    }
-
-    /// A pull request read, parsed (hgl-ai#123, the fencing design's section 5): built only
-    /// when every field a verdict uses is present and well formed. `state` is `open` or
-    /// `closed`, `merged` a boolean (only when closed), `head.sha` 40 hex, `head.ref` and
-    /// `base.ref` nonempty, `merge_commit_sha` null or 40 hex. Anything else is a failed
-    /// read, never a value with an empty field.
-    pub fn from_rest(v: &Value) -> Result<Pr> {
-        let s = |path: &[&str]| {
-            let mut x = v;
-            for p in path {
-                x = x.get(p)?;
-            }
-            x.as_str().map(String::from)
-        };
-        let bad = |what: &str| resp("pull request", what);
-        let state = s(&["state"]).ok_or_else(|| bad("no state"))?;
-        if state != "open" && state != "closed" {
-            return Err(bad(&format!(
-                "state {:?}, neither open nor closed",
-                state.chars().take(20).collect::<String>()
-            )));
-        }
-        let merged = v
-            .get("merged")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| bad("no merged"))?;
-        if merged && state != "closed" {
-            return Err(bad("merged but not closed"));
-        }
-        let head = s(&["head", "sha"])
-            .filter(|h| hgl_ai_proto::check_head(h).is_ok())
-            .ok_or_else(|| bad("no head.sha of 40 hex"))?;
-        let nonempty = |path: &[&str], what: &str| {
-            s(path)
-                .filter(|x| !x.is_empty())
-                .ok_or_else(|| bad(&format!("no {what}")))
-        };
-        let branch = nonempty(&["head", "ref"], "head.ref")?;
-        let base = nonempty(&["base", "ref"], "base.ref")?;
-        // Present, and null or 40 hex: an absent member is a failed read, not "no merge
-        // commit" (r5's finding 3 on #252).
-        let merge_commit = match v.get("merge_commit_sha") {
-            Some(Value::Null) => None,
-            Some(Value::String(m)) if hgl_ai_proto::check_head(m).is_ok() => Some(m.clone()),
-            None => return Err(bad("no merge_commit_sha")),
-            Some(_) => return Err(bad("merge_commit_sha neither null nor 40 hex")),
-        };
-        // The fields the gate decides on, never defaulted (r5's finding 4 on #252): `draft`
-        // a boolean, `mergeable` a boolean or null (not computed yet), `mergeable_state` one
-        // of GitHub's values (`unknown` is the pending one).
-        let draft = v
-            .get("draft")
-            .and_then(Value::as_bool)
-            .ok_or_else(|| bad("no draft boolean"))?;
-        let mergeable = match v.get("mergeable") {
-            Some(Value::Null) => None,
-            Some(Value::Bool(b)) => Some(*b),
-            None => return Err(bad("no mergeable")),
-            Some(_) => return Err(bad("mergeable neither null nor a boolean")),
-        };
-        let mergeable_state = s(&["mergeable_state"])
-            .filter(|m| MERGEABLE_STATES.contains(&m.as_str()))
-            .ok_or_else(|| bad("no mergeable_state GitHub defines"))?
-            .to_ascii_uppercase();
-        Ok(Pr {
-            number: v
-                .get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| bad("no number"))?,
-            state,
-            merged,
-            mergeable_state,
-            mergeable,
-            head,
-            branch,
-            head_repo: s(&["head", "repo", "full_name"]),
-            base,
-            draft,
-            title: s(&["title"]).unwrap_or_default(),
-            merge_commit,
-            url: s(&["html_url"]).unwrap_or_default(),
-            review_tier: crate::review_record::label_tier(v),
-            merged_at: s(&["merged_at"])
-                .as_deref()
-                .and_then(crate::table::parse_time),
-        })
-    }
-}
-
-/// The latest run of one check (by name; a re-run has a higher id).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckRun {
-    pub id: u64,
-    pub name: String,
-    pub status: String,
-    pub conclusion: Option<String>,
-    commit_status: bool,
-}
-
-impl CheckRun {
-    /// Completed with a conclusion that does not hold a merge back.
-    pub fn passed(&self) -> bool {
-        self.status == "completed"
-            && matches!(
-                self.conclusion.as_deref(),
-                Some("success" | "neutral" | "skipped")
-            )
-    }
-    pub fn failed(&self) -> bool {
-        matches!(
-            self.conclusion.as_deref(),
-            Some("failure" | "error" | "cancelled" | "timed_out")
-        )
-    }
-}
-
-/// The commit statuses of `commits/SHA/status` (the latest per context), as checks named
-/// by their context: `pending` is not completed, `failure` and `error` failed.
-pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
-    v.get("statuses")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|s| {
-            let state = s.get("state").and_then(Value::as_str).unwrap_or("");
-            let (status, conclusion) = match state {
-                "success" => ("completed", Some("success")),
-                "failure" | "error" => ("completed", Some(state)),
-                _ => ("pending", None),
-            };
-            CheckRun {
-                id: s.get("id").and_then(Value::as_u64).unwrap_or(0),
-                name: s
-                    .get("context")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                status: status.into(),
-                conclusion: conclusion.map(String::from),
-                commit_status: true,
-            }
-        })
-        .collect()
-}
-
-/// The latest run of each check from the pages of `commits/SHA/check-runs?filter=all`.
-pub fn latest_checks(pages: &[Value]) -> Vec<CheckRun> {
-    let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
-    for page in pages {
-        for c in page
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let run = CheckRun {
-                id: c.get("id").and_then(Value::as_u64).unwrap_or(0),
-                name: c
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                status: c
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                conclusion: c
-                    .get("conclusion")
-                    .and_then(Value::as_str)
-                    .map(String::from),
-                commit_status: false,
-            };
-            if by.get(&run.name).is_none_or(|o| o.id < run.id) {
-                by.insert(run.name.clone(), run);
-            }
-        }
-    }
-    by.into_values().collect()
-}
-
-/// Report the checks at the judged head using GitHub links derived from the commit and run IDs.
-fn advisory_report(f: &Facts, rules: &GateRules, full_repo: &str) -> Option<String> {
+/// Report the checks at the judged head using forge links derived from the commit and run IDs.
+pub(crate) fn advisory_report<F: Forge>(
+    f: &Facts,
+    rules: &GateRules,
+    forge: &F,
+    repo: &str,
+) -> Option<String> {
     if !rules.hosted_advisory_after_builds() {
         return None;
     }
     let checks = f.checks.as_deref().expect("the gate read hosted checks");
-    let commit = format!("https://github.com/{full_repo}/commit/{}", f.pr.head);
+    let commit = forge.commit_url(repo, &f.pr.head);
     let mut entries = checks
         .iter()
         .filter(|c| !c.passed())
         .map(|c| {
-            let link = if c.commit_status || c.id == 0 {
-                commit.clone()
-            } else {
-                format!("https://github.com/{full_repo}/runs/{}", c.id)
-            };
+            let link = forge.check_url(repo, &f.pr.head, c);
             (&c.name, c.conclusion.as_deref().unwrap_or(&c.status), link)
         })
         .chain(
@@ -320,44 +113,22 @@ fn advisory_report(f: &Facts, rules: &GateRules, full_repo: &str) -> Option<Stri
     })
 }
 
-/// GitHub's first comparison page lists at most this many files.
-pub const COMPARE_FILE_LIMIT: usize = 300;
-
-/// Files of a comparison; a list at the API limit may have been truncated.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FileList {
-    pub files: Vec<String>,
-    pub whole: bool,
-}
-
-/// A comparison's files, parsed (the fencing design's section 5): a `files` array, every
-/// entry with a nonempty `filename`. Anything else is a failed read, never evidence that
-/// nothing changed (r5's finding 10 on hgl-ai#241: no list read as an empty, whole one).
-pub fn compare_files(v: &Value) -> Result<FileList> {
-    let bad = |what: &str| resp("comparison", what);
-    let list = v
-        .get("files")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad("no files list"))?;
-    let mut files = Vec::with_capacity(list.len());
-    for f in list {
-        let name = f
-            .get("filename")
-            .and_then(Value::as_str)
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| bad("a file with no filename"))?;
-        files.push(name.to_string());
-    }
-    let whole = files.len() < COMPARE_FILE_LIMIT;
-    files.sort();
-    files.dedup();
-    Ok(FileList { files, whole })
-}
-
 /// A capped comparison cannot establish that every changed path qualifies.
 pub(crate) async fn skip_local_verdicts<G: Gh>(
     gh: &G,
-    full_repo: &str,
+    s: &Settings,
+    repo: &str,
+    base: &str,
+    head: &str,
+    patterns: &[regex::Regex],
+) -> Result<bool> {
+    let forge = forge::for_repo(gh, s, repo)?;
+    skip_local_verdicts_with_forge(&forge, repo, base, head, patterns).await
+}
+
+pub(crate) async fn skip_local_verdicts_with_forge<F: Forge>(
+    forge: &F,
+    repo: &str,
     base: &str,
     head: &str,
     patterns: &[regex::Regex],
@@ -365,56 +136,25 @@ pub(crate) async fn skip_local_verdicts<G: Gh>(
     if patterns.is_empty() {
         return Ok(false);
     }
-    let url = format!("repos/{full_repo}/compare/{base}...{head}?per_page=1");
-    let raw = match gh.read_bounded(&url, false, 1024 * 1024).await {
-        Err(Error::ResponseTooLarge) => return Ok(false),
-        other => other?,
+    let files = match forge.compare_changes(repo, base, head).await {
+        Ok(files) => files,
+        Err(Error::IncompleteComparison(_)) => return Ok(false),
+        Err(e) => return Err(e),
     };
-    let comparison: Value =
-        serde_json::from_str(&raw).map_err(|_| resp("comparison", "invalid JSON"))?;
-    let files = comparison["files"]
-        .as_array()
-        .ok_or_else(|| resp("comparison", "no files list"))?;
-    let matches = |name: &Value| {
-        name.as_str()
-            .is_some_and(|s| !s.is_empty() && patterns.iter().any(|pattern| pattern.is_match(s)))
+    let matches = |name: Option<&str>| {
+        name.is_some_and(|s| !s.is_empty() && patterns.iter().any(|pattern| pattern.is_match(s)))
     };
     Ok(!files.is_empty()
-        && files.len() < COMPARE_FILE_LIMIT
         && files.iter().all(|f| {
-            matches(&f["filename"])
-                && match f["status"].as_str() {
-                    Some("renamed" | "copied") => matches(&f["previous_filename"]),
-                    Some("added" | "modified" | "removed" | "changed") => {
-                        f["previous_filename"].is_null() || matches(&f["previous_filename"])
+            matches(Some(&f.path))
+                && match f.status.as_str() {
+                    "renamed" | "copied" => matches(f.previous_path.as_deref()),
+                    "added" | "modified" | "removed" | "changed" => {
+                        f.previous_path.is_none() || matches(f.previous_path.as_deref())
                     }
                     _ => false,
                 }
         }))
-}
-
-/// One changed file of the pull request (`pulls/N/files`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrFile {
-    pub name: String,
-    pub status: String,
-}
-
-pub fn pr_files(list: &[Value]) -> Vec<PrFile> {
-    list.iter()
-        .map(|f| PrFile {
-            name: f
-                .get("filename")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            status: f
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        })
-        .collect()
 }
 
 /// Added lines of a unified diff that match any pattern.
@@ -1302,7 +1042,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         let what = if rules.verdicts.is_empty() {
             "checks failed"
         } else {
-            "local build passed but GitHub failed"
+            "local build passed but hosted checks failed"
         };
         return done(
             Kind::Blocked,
@@ -1485,18 +1225,23 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if repo != RECEIPT_CARRY_REPO || !rules.receipt {
         return Ok(false);
     }
-    let pr = fetch_pr(gh, s, repo, number).await?;
+    let forge = forge::for_repo(gh, s, repo)?;
+    let pr = forge.fetch_pr(repo, number).await?;
     if pr.head != head {
         return Ok(false);
     }
     let branch = pr.branch.clone();
-    let carry = carry_authors(gh, s, bus, repo, number, &branch, Some(pr), ahead).await?;
+    let carry =
+        carry_authors_with_forge(&forge, s, bus, repo, number, &branch, Some(pr), ahead).await?;
     if !carry.signed {
         return Ok(false);
     }
     let facts = Facts {
         authors: Some(Ok(carry.families)),
-        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
+        receipts: Some(Ok(receipts_on_main_with_forge(
+            &forge, s, bus, repo, number,
+        )
+        .await?)),
         ..Facts::default()
     };
     let verdicts = carry_verdicts(&facts);
@@ -1508,7 +1253,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
         head,
         &[ahead],
         &verdicts,
-        gh.git_read_token(),
+        forge.git_read_token(),
         carry::Policy::Review,
     )
     .await
@@ -1537,6 +1282,21 @@ pub(crate) async fn carry_authors<G: Gh>(
     pr: Option<Pr>,
     main: &str,
 ) -> Result<CarryAuthors> {
+    let forge = forge::for_repo(gh, s, repo)?;
+    carry_authors_with_forge(&forge, s, bus, repo, number, branch, pr, main).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn carry_authors_with_forge<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    branch: &str,
+    pr: Option<Pr>,
+    main: &str,
+) -> Result<CarryAuthors> {
     let rules = s.gate_rules(repo);
     let mut families = crate::authors::authors(bus, repo, number, branch, None).await?;
     if !rules.owner_bar {
@@ -1547,14 +1307,14 @@ pub(crate) async fn carry_authors<G: Gh>(
     }
     let pr = match pr {
         Some(pr) => pr,
-        None => fetch_pr(gh, s, repo, number).await?,
+        None => forge.fetch_pr(repo, number).await?,
     };
     let facts = Facts {
         pr,
         main: Some(main.to_owned()),
         ..Facts::default()
     };
-    let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
+    let signoff = signoff::check(forge, s, Some(bus), repo, &facts, &rules).await?;
     let signed = !matches!(
         signoff,
         signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
@@ -1573,7 +1333,8 @@ pub(crate) async fn review_base_on_main(
     main: &str,
     base: &str,
 ) -> Result<bool> {
-    stack::on_main(gh, &s.full(repo), main, base).await
+    let forge = forge::for_repo(gh, s, repo)?;
+    stack::on_main(&forge, repo, main, base).await
 }
 
 /// Whether a review of `from` still reaches `head`: each first-parent step back to `from`
@@ -1592,10 +1353,14 @@ pub(crate) async fn review_carries_to<G: Gh>(
     head: &str,
     bases: &[&str],
 ) -> Result<bool> {
+    let forge = forge::for_repo(gh, s, repo)?;
     let facts = Facts {
         authors: Some(Ok(authors)),
         // A clean delta review whose base is off `main` clears no findings, as for the gate.
-        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
+        receipts: Some(Ok(receipts_on_main_with_forge(
+            &forge, s, bus, repo, number,
+        )
+        .await?)),
         ..Facts::default()
     };
     let mut verdicts = carry_verdicts(&facts);
@@ -1610,7 +1375,7 @@ pub(crate) async fn review_carries_to<G: Gh>(
         head,
         bases,
         &verdicts,
-        gh.git_read_token(),
+        forge.git_read_token(),
         carry::Policy::Review,
     )
     .await
@@ -1676,45 +1441,12 @@ fn receipt_check<'a>(
     Err((why, at_head.is_empty()))
 }
 
-const THREADS_QUERY: &str = "query ReviewThreads($owner: String!, $name: String!, $endCursor: String) {
-  rateLimit { cost remaining resetAt limit }
-  repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
-    reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
-      isResolved
-      comments(first: 1) { nodes { author { login __typename } url body originalCommit { oid } commit { oid } } }
-    } }
-  } }
-}";
-
-fn review_threads(pages: &[Value]) -> impl Iterator<Item = &Value> {
-    pages
-        .iter()
-        .filter_map(|p| p.pointer("/data/repository/pullRequest/reviewThreads/nodes"))
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter(|t| t["isResolved"].as_bool() == Some(false))
-}
-
-fn github_bot(comment: &Value) -> bool {
-    comment
-        .pointer("/author/__typename")
-        .and_then(Value::as_str)
-        == Some("Bot")
-}
-
-fn bot_author(comment: &Value, bot_login: &str) -> bool {
-    github_bot(comment)
+fn bot_author(comment: &ReviewThreadComment, bot_login: &str) -> bool {
+    comment.author_is_bot
         && comment
-            .pointer("/author/login")
-            .and_then(Value::as_str)
+            .author
+            .as_deref()
             .is_some_and(|login| crate::bot::is_bot(login, bot_login))
-}
-
-fn original_head(comment: &Value) -> Option<&str> {
-    comment
-        .pointer("/originalCommit/oid")
-        .or_else(|| comment.pointer("/commit/oid"))
-        .and_then(Value::as_str)
 }
 
 /// Unresolved threads from other authors always block. The configured bot's
@@ -1734,40 +1466,26 @@ impl BlockingThreads {
     }
 }
 
-fn unresolved_threads(pages: &[Value], bot_login: &str) -> BlockingThreads {
+fn unresolved_threads(threads_in: &[ReviewThread], bot_login: &str) -> BlockingThreads {
     let mut threads = BlockingThreads::default();
-    for thread in review_threads(pages) {
-        let Some(comment) = thread.pointer("/comments/nodes/0") else {
+    for thread in threads_in.iter().filter(|t| !t.resolved) {
+        let Some(comment) = &thread.first_comment else {
             threads.other += 1;
             continue;
         };
         if bot_author(comment, bot_login) {
-            if let Some(commit) = original_head(comment)
-                && comment["body"]
-                    .as_str()
-                    .and_then(|body| body.lines().next())
-                    .is_some_and(|title| {
-                        title.contains("![P0 Badge](") || title.contains("![P1 Badge](")
-                    })
+            if let Some(commit) = comment.commit.as_deref()
+                && comment.body.lines().next().is_some_and(|title| {
+                    title.contains("![P0 Badge](") || title.contains("![P1 Badge](")
+                })
             {
                 *threads.bot.entry(commit.to_ascii_lowercase()).or_default() += 1;
             }
-        } else if !bot_login.is_empty() || !github_bot(comment) {
+        } else if !bot_login.is_empty() || !comment.author_is_bot {
             threads.other += 1;
         }
     }
     threads
-}
-
-async fn review_thread_pages<G: Gh>(
-    gh: &G,
-    s: &Settings,
-    repo: &str,
-    pr: u64,
-) -> Result<Vec<Value>> {
-    let vars = [("owner", s.owner.clone()), ("name", repo.into())];
-    let query = THREADS_QUERY.replace("NUMBER", &pr.to_string());
-    exec::graphql(gh, &query, &vars, true).await
 }
 
 pub(crate) async fn blocking_threads<G: Gh>(
@@ -1776,13 +1494,14 @@ pub(crate) async fn blocking_threads<G: Gh>(
     repo: &str,
     pr: &Pr,
 ) -> Result<u64> {
-    let pages = review_thread_pages(gh, s, repo, pr.number).await?;
-    let threads = unresolved_threads(&pages, &s.review_bot);
+    let forge = forge::for_repo(gh, s, repo)?;
+    let list = forge.review_threads(repo, pr.number).await?;
+    let threads = unresolved_threads(&list, &s.review_bot);
     Ok(threads.other + threads.bot_at(&pr.head))
 }
 
-/// Open exact-head bot threads for a reviewer. Rebuild the links from numeric
-/// comment IDs so untrusted review text and URLs never enter a routing note.
+/// Open exact-head bot threads for a reviewer. Links are rebuilt by the adapter
+/// from numeric comment IDs so untrusted review text and URLs never enter a routing note.
 pub(crate) async fn advisory_bot_threads<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -1793,21 +1512,24 @@ pub(crate) async fn advisory_bot_threads<G: Gh>(
     if s.review_bot.is_empty() {
         return Ok(Vec::new());
     }
-    let pages = review_thread_pages(gh, s, repo, pr).await?;
-    let pr_url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
+    let forge = forge::for_repo(gh, s, repo)?;
+    let threads = forge.review_threads(repo, pr).await?;
     let mut links = Vec::new();
-    for comment in review_threads(&pages).filter_map(|t| t.pointer("/comments/nodes/0")) {
+    for comment in threads
+        .iter()
+        .filter(|t| !t.resolved)
+        .filter_map(|t| t.first_comment.as_ref())
+    {
         if bot_author(comment, &s.review_bot)
-            && original_head(comment).is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+            && comment
+                .commit
+                .as_deref()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(head))
         {
-            let link = comment["url"]
-                .as_str()
-                .and_then(|url| url.rsplit_once("#discussion_r"))
-                .and_then(|(_, id)| id.parse::<u64>().ok())
-                .map_or_else(
-                    || format!("{pr_url}/files"),
-                    |id| format!("{pr_url}#discussion_r{id}"),
-                );
+            let link = comment
+                .discussion_url
+                .clone()
+                .unwrap_or_else(|| forge.pr_files_url(repo, pr));
             if !links.contains(&link) {
                 links.push(link);
             }
@@ -1816,22 +1538,13 @@ pub(crate) async fn advisory_bot_threads<G: Gh>(
     Ok(links)
 }
 
-/// The pull request as `pulls/N` gives it.
-/// A read naming another pull request is a failed read, never evidence about this one
-/// (r5's finding 5 on #252).
+/// The pull request read through `repo`'s configured forge adapter.
 pub async fn fetch_pr<G: Gh>(gh: &G, s: &Settings, repo: &str, number: u64) -> Result<Pr> {
-    let pr =
-        Pr::from_rest(&exec::get(gh, &format!("repos/{}/pulls/{number}", s.full(repo))).await?)?;
-    if pr.number != number {
-        return Err(resp(
-            "pull request",
-            &format!("read #{number}, got #{}", pr.number),
-        ));
-    }
-    Ok(pr)
+    let forge = forge::for_repo(gh, s, repo)?;
+    forge.fetch_pr(repo, number).await
 }
 
-/// How many times, and how far apart, a merge GitHub reported done is looked for on the
+/// How many times, and how far apart, a merge the forge reported done is looked for on the
 /// pull request, which may lag behind.
 const READ_BACK: (u32, std::time::Duration) = (5, std::time::Duration::from_secs(2));
 
@@ -1839,9 +1552,8 @@ const READ_BACK: (u32, std::time::Duration) = (5, std::time::Duration::from_secs
 /// times until it shows merged. With the hub, the hold is read right before each read
 /// (row 13): [`Error::Held`] once it holds, nothing more read; a hold that cannot be read
 /// is a failed read too.
-async fn read_back<G: Gh>(
-    gh: &G,
-    s: &Settings,
+async fn read_back<F: Forge>(
+    forge: &F,
     bus: Option<&Bus>,
     repo: &str,
     number: u64,
@@ -1859,12 +1571,12 @@ async fn read_back<G: Gh>(
         Ok(())
     };
     unheld().await?;
-    let mut pr = fetch_pr(gh, s, repo, number).await;
+    let mut pr = forge.fetch_pr(repo, number).await;
     let mut left = if reported { READ_BACK.0 } else { 0 };
     while pr.as_ref().is_ok_and(|p| !p.merged) && left > 0 {
         tokio::time::sleep(READ_BACK.1).await;
         unheld().await?;
-        pr = fetch_pr(gh, s, repo, number).await;
+        pr = forge.fetch_pr(repo, number).await;
         left -= 1;
     }
     pr
@@ -1872,22 +1584,8 @@ async fn read_back<G: Gh>(
 
 /// The head of `main` of a repository.
 pub async fn main_head<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String> {
-    let v = exec::get(gh, &format!("repos/{}/git/ref/heads/main", s.full(repo))).await?;
-    v.pointer("/object/sha")
-        .and_then(Value::as_str)
-        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-        .map(String::from)
-        .ok_or_else(|| resp("git/ref/heads/main", "no object.sha of 40 hex"))
-}
-
-async fn parents<G: Gh>(gh: &G, full: &str, head: &str) -> Result<Vec<String>> {
-    let commit = exec::get(gh, &format!("repos/{full}/git/commits/{head}")).await?;
-    Ok(commit["parents"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|parent| parent["sha"].as_str().map(String::from))
-        .collect())
+    let forge = forge::for_repo(gh, s, repo)?;
+    forge.main_head(repo).await
 }
 
 /// Notes read per pass over the controller's notes for receipts.
@@ -1896,7 +1594,12 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
-    let mut out = all_receipts(bus, s).await?;
+    let hosts = bus.hosts().await?;
+    let owner = s.owner_for(repo);
+    let mut out = read_receipts_for_owner(bus, s, owner, |r| {
+        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
+    })
+    .await?;
     out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
     Ok(out)
 }
@@ -1908,12 +1611,23 @@ pub(crate) async fn receipts_on_main(
     repo: &str,
     number: u64,
 ) -> Result<Vec<SeenReceipt>> {
+    let forge = forge::for_repo(gh, s, repo)?;
+    receipts_on_main_with_forge(&forge, s, bus, repo, number).await
+}
+
+async fn receipts_on_main_with_forge<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<SeenReceipt>> {
     let receipts = receipts(bus, s, repo, number).await?;
     if !receipts.iter().any(|r| r.receipt.review_base.is_some()) {
         return Ok(receipts);
     }
-    let main = main_head(gh, s, repo).await?;
-    stack::eligible_receipts(gh, &s.full(repo), &main, receipts).await
+    let main = forge.main_head(repo).await?;
+    stack::eligible_receipts(forge, repo, &main, receipts).await
 }
 
 /// The review receipts of every pull request, as [`receipts`] reads them.
@@ -1930,6 +1644,15 @@ async fn read_receipts(
     s: &Settings,
     eligible: impl Fn(&ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
+    read_receipts_for_owner(bus, s, &s.owner, eligible).await
+}
+
+async fn read_receipts_for_owner(
+    bus: &Bus,
+    s: &Settings,
+    owner: &str,
+    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+) -> Result<Vec<SeenReceipt>> {
     let mut out = Vec::new();
     let mut from = 1;
     let mut seats = vec![s.controller.clone()];
@@ -1944,8 +1667,7 @@ async fn read_receipts(
         };
         from = last + 1;
         for sn in got {
-            let receipt =
-                state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
+            let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt.filter(&eligible) {
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
@@ -1962,8 +1684,8 @@ async fn read_receipts(
 const NO_HUB: &str = "no hub connection";
 
 #[allow(clippy::too_many_arguments)]
-async fn fill<G: Gh>(
-    gh: &G,
+async fn fill<F: Forge>(
+    forge: &F,
     s: &Settings,
     bus: Option<&Bus>,
     repo: &str,
@@ -1974,33 +1696,29 @@ async fn fill<G: Gh>(
     requests: Requests<'_>,
     position: Option<crate::train::BuildPosition<'_>>,
 ) -> Result<()> {
-    let r = s.full(repo);
     let n = f.pr.number;
     let head = f.pr.head.clone();
     let main = f.main.as_deref().unwrap_or_default();
     match need {
-        Need::Main => f.main = Some(main_head(gh, s, repo).await?),
+        Need::Main => f.main = Some(forge.main_head(repo).await?),
         Need::Tier => {
-            f.tier = Some(tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?)
+            f.tier =
+                Some(tier::for_landing_with_forge(forge, s, repo, &f.pr, main, bus, closes).await?)
         }
         Need::Unresolved => {
-            let pages = review_thread_pages(gh, s, repo, n).await?;
-            f.threads = Some(unresolved_threads(&pages, &s.review_bot));
+            let list = forge.review_threads(repo, n).await?;
+            f.threads = Some(unresolved_threads(&list, &s.review_bot));
         }
         Need::Behind => {
-            let v = exec::get(gh, &format!("repos/{r}/compare/{head}...{main}")).await?;
-            f.behind = Some(
-                v.get("ahead_by")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| resp("compare", "no ahead_by"))?,
-            );
+            f.behind = Some(forge.commits_behind(repo, &head, main).await?);
         }
         Need::Predecessor => {
-            f.predecessor =
-                Some(stack::predecessor(gh, &r, n, &head, main, f.verdict_base.as_deref()).await?);
+            f.predecessor = Some(
+                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref()).await?,
+            );
         }
         Need::Parents => {
-            f.parents = Some(parents(gh, &r, &head).await?);
+            f.parents = Some(forge.commit_parents(repo, &head).await?);
         }
         Need::Verdicts => {
             // A stacked head includes the changes of the car ahead. Compare only
@@ -2011,9 +1729,9 @@ async fn fill<G: Gh>(
                     crate::train::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
                         .await?
                 } else {
-                    Box::pin(skip_local_verdicts(
-                        gh,
-                        &r,
+                    Box::pin(skip_local_verdicts_with_forge(
+                        forge,
+                        repo,
                         base,
                         &head,
                         &rules.verdicts_skip_paths,
@@ -2035,7 +1753,7 @@ async fn fill<G: Gh>(
                     .and_then(|p| p.projected_url())
                     .map(str::to_owned)
                     .unwrap_or_else(|| s.clone_url_for(repo)),
-                gh.git_read_token(),
+                forge.git_read_token(),
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
@@ -2055,49 +1773,26 @@ async fn fill<G: Gh>(
             f.verdicts = Some(out);
         }
         Need::Checks => {
-            let safe_error = |e| match e {
-                Error::Command { .. }
-                | Error::Response { .. }
-                | Error::Auth(_)
-                | Error::RateLimited(_) => {
-                    crate::redacted_gh_error("could not read hosted checks")(e)
-                }
-                other => other,
-            };
-            let pages = exec::get_pages(
-                gh,
-                &format!("repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"),
-            )
-            .await
-            .map_err(safe_error)?;
-            let mut checks = latest_checks(&pages);
-            let status = exec::get(gh, &format!("repos/{r}/commits/{head}/status?per_page=100"))
-                .await
-                .map_err(safe_error)?;
-            checks.extend(commit_statuses(&status));
-            f.checks = Some(checks);
+            f.checks = Some(forge.commit_checks(repo, &head).await?);
         }
         Need::CompareFiles => {
-            f.mine = Some(compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/{main}...{head}")).await?,
-            )?);
-            f.theirs = Some(compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/{head}...{main}")).await?,
-            )?);
+            let to_list = |res: Result<Vec<String>>| match res {
+                Ok(files) => Ok(FileList { files, whole: true }),
+                Err(Error::IncompleteComparison(_)) => Ok(FileList {
+                    files: Vec::new(),
+                    whole: false,
+                }),
+                Err(e) => Err(e),
+            };
+            f.mine = Some(to_list(forge.compare_files(repo, main, &head).await)?);
+            f.theirs = Some(to_list(forge.compare_files(repo, &head, main).await)?);
         }
         Need::PrFiles => {
-            f.pr_files = Some(pr_files(
-                &exec::get_list(gh, &format!("repos/{r}/pulls/{n}/files?per_page=100")).await?,
-            ));
+            f.pr_files = Some(forge.pr_files(repo, n).await?);
         }
         Need::Diff => {
-            let d = exec::get_raw(
-                gh,
-                &format!("repos/{r}/pulls/{n}"),
-                "application/vnd.github.v3.diff",
-            )
-            .await;
-            // A read the guard stopped is no answer of GitHub's: not a diff that cannot be
+            let d = forge.pr_diff(repo, n).await;
+            // A read the guard stopped is no answer of the forge's: not a diff that cannot be
             // read (r5's finding 12 on #257).
             match d {
                 Err(e) if crate::guard::not_github(&e) => return Err(e),
@@ -2111,19 +1806,23 @@ async fn fill<G: Gh>(
                 .and_then(|p| p.first())
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
-            let mine = compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/{main}...{parent}")).await?,
-            )?;
-            let theirs = compare_files(
-                &exec::get(gh, &format!("repos/{r}/compare/{parent}...{main}")).await?,
-            )?;
+            let to_list = |res: Result<Vec<String>>| match res {
+                Ok(files) => Ok(FileList { files, whole: true }),
+                Err(Error::IncompleteComparison(_)) => Ok(FileList {
+                    files: Vec::new(),
+                    whole: false,
+                }),
+                Err(e) => Err(e),
+            };
+            let mine = to_list(forge.compare_files(repo, main, &parent).await)?;
+            let theirs = to_list(forge.compare_files(repo, &parent, main).await)?;
             f.update_files = Some((mine, theirs));
         }
         Need::Receipts => {
             f.receipts = Some(match bus {
                 Some(b) => {
                     Ok(
-                        stack::eligible_receipts(gh, &r, main, receipts(b, s, repo, n).await?)
+                        stack::eligible_receipts(forge, repo, main, receipts(b, s, repo, n).await?)
                             .await?,
                     )
                 }
@@ -2131,12 +1830,12 @@ async fn fill<G: Gh>(
             });
         }
         Need::Signoff => {
-            f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules)).await?);
+            f.signoff = Some(Box::pin(signoff::check(forge, s, bus, repo, f, rules)).await?);
         }
         Need::OwnerQuestion => {
             f.owner_question = Some(
                 Box::pin(owner_questions::check(
-                    gh,
+                    forge,
                     s,
                     bus,
                     repo,
@@ -2178,7 +1877,7 @@ async fn fill<G: Gh>(
                     &head,
                     &[main],
                     &carry_verdicts(f),
-                    gh.git_read_token(),
+                    forge.git_read_token(),
                     carry::Policy::Review,
                 )
                 .await
@@ -2189,7 +1888,7 @@ async fn fill<G: Gh>(
                     .and_then(|parents| parents.first())
                     .ok_or_else(|| resp("git/commits", "no parent"))?;
                 Ok(
-                    Box::pin(matches_branch_update(gh, s, repo, parent, main, &head))
+                    Box::pin(matches_branch_update(forge, s, repo, parent, main, &head))
                         .await?
                         .then(|| vec![parent.clone()]),
                 )
@@ -2200,9 +1899,9 @@ async fn fill<G: Gh>(
     Ok(())
 }
 
-/// Confirm the tier and its comparison base before a GitHub write.
-async fn recheck_tier<G: Gh>(
-    gh: &G,
+/// Confirm the tier and its comparison base before a forge write.
+async fn recheck_tier<F: Forge>(
+    forge: &F,
     s: &Settings,
     repo: &str,
     f: &Facts,
@@ -2212,9 +1911,10 @@ async fn recheck_tier<G: Gh>(
     let (Some(tier), Some(main)) = (f.tier, f.main.as_deref()) else {
         return Ok(None);
     };
-    let current = tier::for_landing(gh, s, repo, &f.pr, main, bus, closes).await?;
+    let current = tier::for_landing_with_forge(forge, s, repo, &f.pr, main, bus, closes).await?;
     if current == tier
-        && main_head(gh, s, repo)
+        && forge
+            .main_head(repo)
             .await
             .map_err(tier::landing_read_error)?
             == main
@@ -2261,27 +1961,59 @@ pub async fn evaluate<G: Gh>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
-    if let Some(pin) = opts.pinned_main
-        && pr.head != asked
-    {
-        let main = std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
-        if !Box::pin(matches_branch_update(gh, s, repo, asked, main, &pr.head)).await? {
-            return Ok(Outcome::new(
-                Kind::Blocked,
-                "helper target changed after dispatch BLOCKED".into(),
-                false,
-                asked,
-            ));
-        }
-    }
-    evaluate_with(
-        gh, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
+    let forge = forge::for_repo(gh, s, repo)?;
+    evaluate_with_forge(
+        &forge, s, bus, repo, number, asked, pr, opts, act, lock, builds,
     )
     .await
 }
 
-/// Evaluate a train car or candidate without changing GitHub. Reviews and checks
-/// use the pull request and GitHub's main. Local builds use the proposed main.
+/// Run the gate over any [`Forge`] implementation (FORGE-2).
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_with_forge<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    number: u64,
+    asked: &str,
+    pr: Pr,
+    opts: &Opts,
+    act: bool,
+    lock: Option<&LandLock>,
+    builds: Option<&GateBuilds>,
+) -> Result<Outcome> {
+    let result = async {
+        if let Some(pin) = opts.pinned_main
+            && pr.head != asked
+        {
+            let main =
+                std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
+            if !Box::pin(matches_branch_update(forge, s, repo, asked, main, &pr.head)).await? {
+                return Ok(Outcome::new(
+                    Kind::Blocked,
+                    "helper target changed after dispatch BLOCKED".into(),
+                    false,
+                    asked,
+                ));
+            }
+        }
+        evaluate_with(
+            forge, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
+        )
+        .await
+    }
+    .await;
+    if let Err(Error::Unsupported(ref op)) = result
+        && let Some(b) = bus
+    {
+        forge::alert_unsupported_once(s, b, repo, number, asked, op).await;
+    }
+    result
+}
+
+/// Evaluate a train car or candidate without changing the forge. Reviews and checks
+/// use the pull request and the forge's main. Local builds use the proposed main.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluate_train<G: Gh>(
     gh: &G,
@@ -2295,12 +2027,13 @@ pub(crate) async fn evaluate_train<G: Gh>(
     builds: Option<(&GateBuilds, &LandLock)>,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(position.base)?;
+    let forge = forge::for_repo(gh, s, repo)?;
     let opts = Opts {
         train: true,
         ..Opts::default()
     };
     evaluate_with(
-        gh,
+        &forge,
         s,
         Some(bus),
         repo,
@@ -2316,10 +2049,10 @@ pub(crate) async fn evaluate_train<G: Gh>(
     .await
 }
 
-/// GitHub's update-branch response has no new SHA. Verify the observed commit against
+/// The update-branch response has no new SHA. Verify the observed commit against
 /// both dispatched parents and Git's clean merge tree before accepting it on retry.
-async fn matches_branch_update<G: Gh>(
-    gh: &G,
+async fn matches_branch_update<F: Forge>(
+    forge: &F,
     s: &Settings,
     repo: &str,
     asked: &str,
@@ -2330,17 +2063,17 @@ async fn matches_branch_update<G: Gh>(
         hgl_ai_proto::check_head(sha)
             .map_err(|_| crate::invalid("invalid branch update target"))?;
     }
-    let path = format!("repos/{}/git/commits/{observed}", s.full(repo));
-    let raw = gh.read_bounded(&path, false, 256 * 1024).await?;
-    let commit: Value = serde_json::from_str(&raw)
-        .map_err(|_| crate::invalid("unreadable branch update commit"))?;
-    let Some(parents) = commit["parents"].as_array() else {
-        return Ok(false);
+    let Some(commit) = forge.commit_meta(repo, observed).await? else {
+        return Err(Error::BoundedReadNotFound);
     };
-    if commit["sha"] != observed
-        || parents.len() != 2
-        || parents[0]["sha"] != asked
-        || parents[1]["sha"] != main
+    if commit.sha != observed
+        || commit.parents.len() != 2
+        || !commit
+            .parents
+            .iter()
+            .all(|p| hgl_ai_proto::check_head(p).is_ok())
+        || commit.parents[0] != asked
+        || commit.parents[1] != main
     {
         return Ok(false);
     }
@@ -2348,17 +2081,17 @@ async fn matches_branch_update<G: Gh>(
         &s.clone_url_for(repo),
         asked,
         main,
-        gh.git_read_token(),
+        forge.git_read_token(),
     )
     .await?;
     Ok(
-        matches!(expected, crate::train::history::Prediction::Clean(tree) if commit["tree"]["sha"] == tree),
+        matches!(expected, crate::train::history::Prediction::Clean(tree) if commit.tree.as_deref() == Some(tree.as_str())),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn evaluate_with<G: Gh>(
-    gh: &G,
+async fn evaluate_with<F: Forge>(
+    forge: &F,
     s: &Settings,
     bus: Option<&Bus>,
     repo: &str,
@@ -2406,7 +2139,7 @@ async fn evaluate_with<G: Gh>(
                     eprintln!("landing helper checking or requesting build verdicts");
                 }
                 let read = fill(
-                    gh,
+                    forge,
                     s,
                     bus,
                     repo,
@@ -2432,26 +2165,30 @@ async fn evaluate_with<G: Gh>(
                 {
                     // A checkout can fail because the pair conflicts. Verify it in
                     // Git so a recorded refusal cannot displace merge-only sendback.
-                    f.train_conflict = position.conflicts(gh, &f.pr.head).await?;
+                    f.train_conflict = position
+                        .conflicts(forge.git_read_token(), &f.pr.head)
+                        .await?;
                 }
             }
             Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
                 // A train requests builds only after review approval. Its initial
                 // read still catches failed builds even while review is pending.
                 if let Some(position) = position
-                    && position.conflicts(gh, &f.pr.head).await?
+                    && position
+                        .conflicts(forge.git_read_token(), &f.pr.head)
+                        .await?
                 {
                     f.train_conflict = true;
                     continue;
                 }
                 let prefix_current = match position {
                     Some(pos) => {
-                        pos.still_current(gh, s, repo, f.main.as_deref().unwrap_or_default())
+                        pos.still_current(forge, repo, f.main.as_deref().unwrap_or_default())
                             .await?
                     }
                     None => true,
                 };
-                let latest = fetch_pr(gh, s, repo, number).await?;
+                let latest = forge.fetch_pr(repo, number).await?;
                 if latest.head != f.pr.head
                     || latest.state != "open"
                     || latest.draft
@@ -2459,7 +2196,7 @@ async fn evaluate_with<G: Gh>(
                     || !latest.head_is_on(&s.full(repo))
                     || latest.base != f.pr.base
                     || !prefix_current
-                    || f.main.as_deref() != Some(main_head(gh, s, repo).await?.as_str())
+                    || f.main.as_deref() != Some(forge.main_head(repo).await?.as_str())
                 {
                     return Ok(Outcome::new(
                         Kind::Wait,
@@ -2481,7 +2218,7 @@ async fn evaluate_with<G: Gh>(
                     }
                 }
                 fill(
-                    gh,
+                    forge,
                     s,
                     bus,
                     repo,
@@ -2535,22 +2272,25 @@ async fn evaluate_with<G: Gh>(
                 .approve());
             }
             Step::Update(line) => {
-                if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
+                if let Some(outcome) = recheck_tier(forge, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
-                let path = format!("repos/{}/pulls/{number}/update-branch", s.full(repo));
                 let g = Guard::new(bus, lock);
-                let res = g
-                    .gh_write(gh, "PUT", &path, &[("expected_head_sha", &f.pr.head)])
-                    .await;
+                let res = match g
+                    .check(&format!("updating branch for {repo}#{number}"))
+                    .await
+                {
+                    Ok(()) => forge.update_branch(repo, number, &f.pr.head).await,
+                    Err(e) => Err(e),
+                };
                 return Ok(match res {
-                    Ok(_) => {
+                    Ok(()) => {
                         Outcome::new(Kind::Updated, format!("{line} UPDATED"), true, &f.pr.head)
                     }
                     Err(Error::Held { until, .. }) => {
                         intent::held(repo, number, &f.pr.head, &until)
                     }
-                    Err(e @ Error::LeaseLost(_)) => return Err(e),
+                    Err(e @ (Error::LeaseLost(_) | Error::Unsupported(_))) => return Err(e),
                     Err(e) => Outcome::new(
                         Kind::Blocked,
                         format!("{line} update failed ({e}) BLOCKED"),
@@ -2561,7 +2301,7 @@ async fn evaluate_with<G: Gh>(
                 .approve());
             }
             Step::Merge(mut line) => {
-                let advisory = advisory_report(&f, &rules, &s.full(repo));
+                let advisory = advisory_report(&f, &rules, forge, repo);
                 if let Some(report) = &advisory {
                     line.push(' ');
                     line.push_str(report);
@@ -2575,13 +2315,13 @@ async fn evaluate_with<G: Gh>(
                     )
                     .approve());
                 }
-                if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
+                if let Some(outcome) = recheck_tier(forge, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
                 if f.signoff == Some(signoff::Signoff::Owner)
                     && !merge::owner_signoff(
-                        gh,
-                        &MergeRequest::new(&s.full(repo), number, &f.pr.head)?,
+                        forge,
+                        &LandingTarget::new(s, repo, number, &f.pr.head)?,
                     )
                     .await?
                 {
@@ -2594,7 +2334,7 @@ async fn evaluate_with<G: Gh>(
                 }
                 if rules.owner_bar
                     && let Some(question) = Box::pin(owner_questions::check(
-                        gh,
+                        forge,
                         s,
                         bus,
                         repo,
@@ -2613,7 +2353,7 @@ async fn evaluate_with<G: Gh>(
                 }
                 // Every outcome of the merge step is the approved gate's.
                 let merging = merge_step(
-                    gh,
+                    forge,
                     s,
                     bus,
                     repo,
@@ -2628,7 +2368,7 @@ async fn evaluate_with<G: Gh>(
                 let r = crate::land::report_wait(
                     merging,
                     opts.pinned_main.is_some(),
-                    "GitHub approval and merge confirmation",
+                    "forge merge confirmation",
                 )
                 .await;
                 // Approved only about the head that passed: a verdict on another (a record
@@ -2645,12 +2385,12 @@ async fn evaluate_with<G: Gh>(
 /// The gate's merge, from read point 2 to the record of what it came to (hgl-ai#123, the
 /// fencing design). Every record change is fenced by the landing lock: once another holder
 /// has written its epoch, it fails ([`Error::LeaseLost`]) and nothing more is written. The
-/// hold and the lease are checked right before each GitHub call ([`Guard`]); a hold before a
+/// hold and the lease are checked right before each forge call ([`Guard`]); a hold before a
 /// read is a failed read: PARTIAL when the merge is evidenced (rule 0a), else HOLD. Hub
-/// writes are not held: they record what GitHub answered.
+/// writes are not held: they record what the forge answered.
 #[allow(clippy::too_many_arguments)]
-async fn merge_step<G: Gh>(
-    gh: &G,
+async fn merge_step<F: Forge>(
+    forge: &F,
     s: &Settings,
     bus: Option<&Bus>,
     repo: &str,
@@ -2686,26 +2426,18 @@ async fn merge_step<G: Gh>(
         Landing::Merge(_) => {}
         v => return v.outcome(repo, number, head),
     }
-    // GitHub can dismiss an approval against an old merge base even when the
-    // reviewed head is unchanged. Observe the server's test merge for this pair
-    // before writing the landing intent or asking the owner to approve.
+    // Verify the forge is ready to accept a landing merge at this exact `(main, head)`
+    // before writing the landing intent (e.g. GitHub's speculative test merge commit, or
+    // Forgejo's mergeable state against live main).
     if s.train_allowed(repo) {
-        let checked = crate::guard::Checked::new(gh, g);
-        match merge::test_merge_matches(
-            &checked,
-            &s.full(repo),
-            pr.merge_commit.as_deref(),
-            main,
-            head,
-        )
-        .await
-        {
+        let checked = Guarded::new(forge, g);
+        match checked.landing_merge_ready(repo, pr, main, head).await {
             Ok(true) => {}
             Ok(false) => {
                 return Ok(Outcome::new(
                     Kind::Wait,
                     format!(
-                        "{repo} #{number}: waiting for GitHub's test merge at current main and head WAIT"
+                        "{repo} #{number}: waiting for forge merge readiness at current main and head WAIT"
                     ),
                     true,
                     head,
@@ -2749,16 +2481,23 @@ async fn merge_step<G: Gh>(
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
     if opts.by == Lander::Coordinator {
-        let checked = crate::guard::Checked::new(gh, g);
+        let checked = Guarded::new(forge, g);
         let safe = async {
-            if main_head(&checked, s, repo).await? != main {
+            if checked.main_head(repo).await? != main {
                 return Ok(false);
             }
-            let eligible =
-                crate::tier::auto_land_block(&checked, s, repo, number, head, bus, opts.closes)
-                    .await?
-                    .is_none();
-            Ok::<_, Error>(eligible && main_head(&checked, s, repo).await? == main)
+            let eligible = crate::tier::auto_land_block_with_forge(
+                &checked,
+                s,
+                repo,
+                number,
+                head,
+                bus,
+                opts.closes,
+            )
+            .await?
+            .is_none();
+            Ok::<_, Error>(eligible && checked.main_head(repo).await? == main)
         }
         .await;
         if !matches!(safe, Ok(true)) {
@@ -2779,9 +2518,9 @@ async fn merge_step<G: Gh>(
         }
     }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
-    let target = exec::MergeRequest::new(&s.full(repo), number, head)?;
+    let target = LandingTarget::new(s, repo, number, head)?;
     let (submission, approval_id) = match merge::approved_request(
-        gh,
+        forge,
         &target,
         main,
         bus,
@@ -2812,7 +2551,7 @@ async fn merge_step<G: Gh>(
     };
     // Rows 3 and 4: a request that may be in makes the intent sent, its id with it, before
     // anything else (the poll included), so no later refusal deletes it. Not held: it
-    // records what GitHub answered. A failure to write it after GitHub reported the merge is
+    // records what the forge answered. A failure to write it after the forge reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
     if let Some(p) = rec.as_mut() {
         let c = intent::sent(p, &first, begun.fresh, failure.as_mut());
@@ -2843,13 +2582,13 @@ async fn merge_step<G: Gh>(
             let schedule = opts
                 .merge_poll_ticks
                 .map_or(schedule, |n| merge::PollSchedule::Ticks(0..n));
-            merge::poll_on(gh, bus, &s.full(repo), number, &uuid, last, schedule).await
+            merge::poll_on(forge, bus, repo, number, &uuid, last, schedule).await
         }
     };
     if let Merge::Held { until, .. } = &res {
         return held(until);
     }
-    let approval = merge::retire_stale_approval(gh, &target, lock, approval_id, &res).await;
+    let approval = merge::retire_stale_approval(forge, &target, bus, lock, approval_id, &res).await;
     if let Merge::Failed { why, uuid, .. } = &mut res
         && let Some(p) = &rec
     {
@@ -2882,7 +2621,7 @@ async fn merge_step<G: Gh>(
     // read that failed (the hold's own included): reported merged, the merge is evidenced
     // (rule 0a): PARTIAL; else a hold is HOLD (r5's finding 13 on #257).
     let reported = matches!(res, Merge::Merged { .. });
-    // The merge evidenced so far: GitHub reported it (at this head, no commit yet), or the
+    // The merge evidenced so far: the forge reported it (at this head, no commit yet), or the
     // read back shows the pull request merged as intended (its head, its commit). It is
     // carried into every failure after it: PARTIAL about that head (r5's F13 at b8b0ef2b on
     // #257).
@@ -2891,7 +2630,7 @@ async fn merge_step<G: Gh>(
         let (h, m) = seen.unwrap_or((head.to_string(), None));
         Outcome::partial(repo, number, &h, m.as_deref(), &left, e)
     };
-    let after = match read_back(gh, s, bus, repo, number, reported).await {
+    let after = match read_back(forge, bus, repo, number, reported).await {
         Err(e) if reported => return evidenced(None, e),
         Err(Error::Held { until, .. }) => {
             save_failure().await?;
@@ -2969,6 +2708,13 @@ async fn merge_step<G: Gh>(
         // A request that got no answer, or accepted and its poll stopped, waiting: the
         // intent is kept, the error the caller's (rows 3, 7, 2a).
         Landing::Wait(_) if stop.is_some() => Err(stop.expect("matched").into_error()),
+        Landing::Unread(e) if matches!(stop, Some(merge::Stop::Unsupported(_))) => {
+            if matches!(e, Error::Unsupported(_)) {
+                Err(e)
+            } else {
+                Err(stop.expect("matched").into_error())
+            }
+        }
         Landing::WaitAfterMerge { head, .. } if stop.is_some() => {
             let left = left_of(None, opts.after, &s.wrapper);
             Outcome::partial(
@@ -3207,7 +2953,8 @@ mod tests {
         assert_eq!(cmp.files, ["Cargo.lock", "crates/x/src/lib.rs"]);
         assert!(cmp.whole);
         let pages = [json("threads-page1.json"), json("threads-page2.json")];
-        assert_eq!(unresolved_threads(&pages, "").other, 2);
+        let parsed = crate::forge::github::parse_review_threads(&pages, "o/r", 7).unwrap();
+        assert_eq!(unresolved_threads(&parsed, "").other, 2);
     }
 
     #[test]
@@ -3599,7 +3346,8 @@ mod tests {
         for (login, author_type, priority, original, resolved, disabled, blocked) in cases {
             s.review_bot = if disabled { String::new() } else { bot.clone() };
             let response = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
-                "nodes":[{"isResolved":resolved,"comments":{"nodes":[{
+                "pageInfo":{"hasNextPage":false},
+                "nodes":[{"id":"PRRT_gate_1","isResolved":resolved,"comments":{"nodes":[{
                     "author":{"login":login,"__typename":author_type},
                     "body":format!("**<sub><sub>![{priority} Badge](https://img.shields.io/badge/{priority}-orange?style=flat)</sub></sub> A finding**"),
                     "originalCommit":{"oid":original},
@@ -3612,10 +3360,12 @@ mod tests {
                 blocking_threads(&gh, &s, REPO, &f.pr).await.unwrap(),
                 blocked
             );
-            let pages = review_thread_pages(&gh, &s, REPO, f.pr.number)
+            let threads = forge::for_repo(&gh, &s, REPO)
+                .unwrap()
+                .review_threads(REPO, f.pr.number)
                 .await
                 .unwrap();
-            f.threads = Some(unresolved_threads(&pages, &s.review_bot));
+            f.threads = Some(unresolved_threads(&threads, &s.review_bot));
             for train in [false, true] {
                 let opts = Opts {
                     train,
@@ -3858,7 +3608,11 @@ mod tests {
             (vec![moved], true, false),
             (vec![incomplete], true, false),
             (vec![], true, false),
-            (vec![md; COMPARE_FILE_LIMIT], true, false),
+            (
+                vec![md; crate::forge::github::COMPARE_FILE_LIMIT],
+                true,
+                false,
+            ),
         ] {
             let mut s = settings();
             let mut config = s.gates["hgl-ai"].clone();
@@ -3880,8 +3634,9 @@ mod tests {
                     &format!("compare/{base}...{HEAD}?per_page=1"),
                     &json!({"files": files}).to_string(),
                 );
+                let forge = forge::for_repo(&gh, &s, REPO).unwrap();
                 fill(
-                    &gh,
+                    &forge,
                     &s,
                     None,
                     REPO,
@@ -4232,7 +3987,7 @@ mod tests {
         let o = outcome(&f, &r, &Opts::default());
         assert!(
             o.line
-                .contains("local build passed but GitHub failed: test (windows-latest)"),
+                .contains("local build passed but hosted checks failed: test (windows-latest)"),
             "{}",
             o.line
         );
@@ -4400,9 +4155,9 @@ mod tests {
         let gh = FakeGh::default()
             .on(
                 "/status?per_page",
-                r#"{"state":"pending","statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}"#,
+                r#"{"total_count":1,"state":"pending","statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}"#,
             )
-            .on("check-runs", r#"{"check_runs":[]}"#);
+            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#);
         let gh = fake_with(gh, &["pr-open.json"]);
         let gh = crate::exec::ReadOnly(gh);
         let o = read_then_evaluate(
@@ -4624,9 +4379,9 @@ mod tests {
             .on("issues/7/comments", &fixture("comments-clean.json"))
             .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
             .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{MAIN}\"}}}}"))
-            .on("check-runs", "{\"check_runs\":[]}")
-            .on("/status?per_page", "{\"statuses\":[]}")
-            .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"isResolved\":true}]}}}}}")
+            .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+            .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
+            .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"PRRT_gate_2\",\"isResolved\":true}]}}}}}")
     }
 
     #[tokio::test]
@@ -4747,7 +4502,7 @@ mod tests {
             vec![]
         };
         let gh = first
-            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
+            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
             .on("/events?per_page=100", "[]")
             .on("issues/7/comments", &fixture("comments-clean.json"))
             .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())
@@ -5019,7 +4774,7 @@ mod tests {
         );
         let (_, body) = gh.inputs.lock().unwrap()[0].clone();
         let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(body, merge::body(HEAD));
+        assert_eq!(body, crate::forge::github::merge_body(HEAD));
         assert!(body.get("bypass_rules").is_none());
         // A merged pull request is not the gate's to judge (the landing's verdict is):
         // BLOCKED; a short head is refused before any call.

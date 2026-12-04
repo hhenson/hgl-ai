@@ -267,14 +267,34 @@ struct SlowAck {
     state: std::sync::Arc<std::sync::Mutex<SlowAckState>>,
 }
 
+struct OutboundGate {
+    pattern: String,
+    is_prefix: bool,
+    skip: usize,
+    intercepted: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 struct SlowAckState {
-    /// The subject whose next publish gets a late answer, and how late.
-    armed: Option<(String, Duration)>,
+    /// The subject whose `skip`-th (0-indexed) publish gets a late answer, and how late.
+    armed: Option<(String, usize, Duration)>,
     /// Reply subjects to hold back, with their delay.
     held: Vec<(String, Duration)>,
+    /// Answers whose delay started.
+    delayed: usize,
     /// Answers held back and then passed on.
     late: usize,
+    /// One-shot outbound frame gate: when `skip` hits 0, the proxy notifies `intercepted`
+    /// and pauses forwarding until `release`.
+    outbound_gate: Option<OutboundGate>,
+    /// Optional header filter: strip matching header name (case-insensitive) from outbound
+    /// HPUB frames addressed to `subject`.
+    strip_header: Option<(String, String)>,
+    /// Rewrite the JSON `"total"` field on the reply to the `skip`-th outbound publish on
+    /// `subject` (forcing multi-page pagination on live `STREAM.INFO` responses).
+    armed_rewrite_total: Option<(String, usize, usize)>,
+    pending_rewrite_total: Vec<(String, usize)>,
 }
 
 impl SlowAck {
@@ -286,7 +306,9 @@ impl SlowAck {
         let st = state.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let server = tokio::net::TcpStream::connect(&hub).await.unwrap();
+                let Ok(server) = tokio::net::TcpStream::connect(&hub).await else {
+                    continue;
+                };
                 tokio::spawn(Self::serve(client, server, st.clone()));
             }
         });
@@ -295,12 +317,109 @@ impl SlowAck {
 
     /// Hold back the hub's answer to the next write to this lease.
     fn delay_next_lease_write(&self, layout: Layout, name: &str, delay: Duration) {
-        let subject = format!("$KV.{KV_LOCKS}.{name}");
+        self.delay_next_kv_write(layout, KV_LOCKS, name, delay);
+    }
+
+    fn delay_next_kv_write(&self, layout: Layout, bucket: &str, key: &str, delay: Duration) {
+        let subject = format!("$KV.{bucket}.{key}");
         let subject = match layout {
             Layout::Accounts => format!("{HUB_API_PREFIX}.{subject}"),
             _ => subject,
         };
-        self.state.lock().unwrap().armed = Some((subject, delay));
+        self.delay_next_subject(subject, delay);
+    }
+
+    /// Hold back the hub's answer to the next publish on `subject`.
+    fn delay_next_subject(&self, subject: String, delay: Duration) {
+        self.delay_nth_subject(subject, 0, delay);
+    }
+
+    /// Hold back the hub's answer to the `skip`-th (0-indexed) publish on `subject`.
+    fn delay_nth_subject(&self, subject: String, skip: usize, delay: Duration) {
+        self.state.lock().unwrap().armed = Some((subject, skip, delay));
+    }
+
+    /// Pause the next outbound PUB/HPUB frame to `subject` right before forwarding it to
+    /// the hub. Returns `(intercepted_rx, release_tx)`.
+    fn hold_next_outbound(
+        &self,
+        subject: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.hold_nth_outbound(subject, 0)
+    }
+
+    /// Pause the next outbound PUB/HPUB frame whose subject starts with `prefix`.
+    fn hold_next_outbound_prefix(
+        &self,
+        prefix: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        self.hold_nth_outbound_prefix(prefix, 0)
+    }
+
+    /// Pause the `skip`-th (0-indexed) outbound PUB/HPUB frame whose subject starts with
+    /// `prefix`.
+    fn hold_nth_outbound_prefix(
+        &self,
+        prefix: String,
+        skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (intercepted_tx, intercepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().outbound_gate = Some(OutboundGate {
+            pattern: prefix,
+            is_prefix: true,
+            skip,
+            intercepted: intercepted_tx,
+            release: release_rx,
+        });
+        (intercepted_rx, release_tx)
+    }
+
+    /// Pause the `skip`-th (0-indexed) outbound PUB/HPUB frame to `subject` right before
+    /// forwarding it to the hub.
+    fn hold_nth_outbound(
+        &self,
+        subject: String,
+        skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (intercepted_tx, intercepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().outbound_gate = Some(OutboundGate {
+            pattern: subject,
+            is_prefix: false,
+            skip,
+            intercepted: intercepted_tx,
+            release: release_rx,
+        });
+        (intercepted_rx, release_tx)
+    }
+
+    /// Strip `header_name` from outbound HPUB frames whose subject starts with `subject_prefix`
+    /// (simulating a server that ignores that header).
+    fn strip_outbound_header(&self, subject_prefix: String, header_name: String) {
+        self.state.lock().unwrap().strip_header = Some((subject_prefix, header_name));
+    }
+
+    /// Rewrite the JSON `"total"` field on the hub's reply to the `skip`-th (0-indexed)
+    /// outbound publish on `subject`.
+    fn rewrite_nth_reply_total(&self, subject: String, skip: usize, new_total: usize) {
+        self.state.lock().unwrap().armed_rewrite_total = Some((subject, skip, new_total));
+    }
+
+    fn delayed(&self) -> usize {
+        self.state.lock().unwrap().delayed
     }
 
     fn late(&self) -> usize {
@@ -319,16 +438,61 @@ impl SlowAck {
             let st = st.clone();
             async move {
                 let mut cr = BufReader::new(cr);
-                while let Some((frame, words)) = read_frame(&mut cr).await {
+                while let Some((mut frame, words)) = read_frame(&mut cr).await {
+                    let mut release = None;
                     if matches!(words[0].as_str(), "PUB" | "HPUB") && words.len() >= 4 {
                         let mut s = st.lock().unwrap();
-                        if let Some((subject, delay)) = s.armed.take() {
+                        if words[0] == "HPUB"
+                            && let Some((ref subject_prefix, ref header_name)) = s.strip_header
+                            && words[1].starts_with(subject_prefix)
+                        {
+                            frame = strip_hpub_header(&frame, header_name);
+                        }
+                        if let Some((subject, mut skip, delay)) = s.armed.take() {
                             if words[1] == subject {
-                                s.held.push((words[2].clone(), delay));
+                                if skip == 0 {
+                                    s.held.push((words[2].clone(), delay));
+                                } else {
+                                    skip -= 1;
+                                    s.armed = Some((subject, skip, delay));
+                                }
                             } else {
-                                s.armed = Some((subject, delay));
+                                s.armed = Some((subject, skip, delay));
                             }
                         }
+                        if let Some((subject, mut skip, new_total)) = s.armed_rewrite_total.take() {
+                            if words[1] == subject {
+                                if skip == 0 {
+                                    s.pending_rewrite_total.push((words[2].clone(), new_total));
+                                } else {
+                                    skip -= 1;
+                                    s.armed_rewrite_total = Some((subject, skip, new_total));
+                                }
+                            } else {
+                                s.armed_rewrite_total = Some((subject, skip, new_total));
+                            }
+                        }
+                        if let Some(mut gate) = s.outbound_gate.take() {
+                            let matched = if gate.is_prefix {
+                                words[1].starts_with(&gate.pattern)
+                            } else {
+                                words[1] == gate.pattern
+                            };
+                            if matched {
+                                if gate.skip == 0 {
+                                    let _ = gate.intercepted.send(());
+                                    release = Some(gate.release);
+                                } else {
+                                    gate.skip -= 1;
+                                    s.outbound_gate = Some(gate);
+                                }
+                            } else {
+                                s.outbound_gate = Some(gate);
+                            }
+                        }
+                    }
+                    if let Some(rel) = release {
+                        let _ = rel.await;
                     }
                     if sw.write_all(&frame).await.is_err() {
                         break;
@@ -339,12 +503,26 @@ impl SlowAck {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let down = async move {
             let mut sr = BufReader::new(sr);
-            while let Some((frame, words)) = read_frame(&mut sr).await {
+            while let Some((mut frame, words)) = read_frame(&mut sr).await {
+                if words[0] == "MSG" {
+                    let rewrite = {
+                        let mut s = st.lock().unwrap();
+                        s.pending_rewrite_total
+                            .iter()
+                            .position(|(r, _)| *r == words[1])
+                            .map(|i| s.pending_rewrite_total.remove(i).1)
+                    };
+                    if let Some(new_total) = rewrite {
+                        frame = rewrite_msg_json_total(&frame, new_total);
+                    }
+                }
                 let held = matches!(words[0].as_str(), "MSG" | "HMSG")
                     .then(|| {
                         let mut s = st.lock().unwrap();
                         let i = s.held.iter().position(|(r, _)| *r == words[1])?;
-                        Some(s.held.remove(i).1)
+                        let delay = s.held.remove(i).1;
+                        s.delayed += 1;
+                        Some(delay)
                     })
                     .flatten();
                 match held {
@@ -398,8 +576,94 @@ async fn read_frame(
     Some((frame, words))
 }
 
+/// Rewrite the JSON `"total"` field in a NATS `MSG` frame, updating the payload byte
+/// length on the control line.
+fn rewrite_msg_json_total(frame: &[u8], new_total: usize) -> Vec<u8> {
+    let Some(line_end) = frame.windows(2).position(|w| w == b"\r\n") else {
+        return frame.to_vec();
+    };
+    let header_line = String::from_utf8_lossy(&frame[..line_end]);
+    let parts: Vec<&str> = header_line.split_whitespace().collect();
+    if parts.len() < 4 || parts[0] != "MSG" {
+        return frame.to_vec();
+    }
+    let body_start = line_end + 2;
+    let body_end = frame.len().saturating_sub(2);
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&frame[body_start..body_end])
+    else {
+        return frame.to_vec();
+    };
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("total".to_string(), serde_json::json!(new_total));
+    }
+    let Ok(new_body) = serde_json::to_vec(&json) else {
+        return frame.to_vec();
+    };
+    let mut out = format!(
+        "{} {}\r\n",
+        parts[..parts.len() - 1].join(" "),
+        new_body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&new_body);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+/// Remove a header line (case-insensitive name) from a NATS `HPUB` frame, updating its
+/// header-byte and total-byte lengths on the control line.
+fn strip_hpub_header(frame: &[u8], header_name: &str) -> Vec<u8> {
+    let Some(line_end) = frame.windows(2).position(|w| w == b"\r\n") else {
+        return frame.to_vec();
+    };
+    let control = std::str::from_utf8(&frame[..line_end]).unwrap_or("");
+    let parts: Vec<&str> = control.split_whitespace().collect();
+    if parts.len() < 4 || !parts[0].eq_ignore_ascii_case("HPUB") {
+        return frame.to_vec();
+    }
+    let hdr_len: usize = match parts[parts.len() - 2].parse() {
+        Ok(n) => n,
+        Err(_) => return frame.to_vec(),
+    };
+    let total_len: usize = match parts[parts.len() - 1].parse() {
+        Ok(n) => n,
+        Err(_) => return frame.to_vec(),
+    };
+    let body_start = line_end + 2;
+    if frame.len() < body_start + total_len + 2 || hdr_len > total_len {
+        return frame.to_vec();
+    }
+    let hdr_bytes = &frame[body_start..body_start + hdr_len];
+    let payload = &frame[body_start + hdr_len..body_start + total_len];
+    let hdr_text = String::from_utf8_lossy(hdr_bytes);
+    let mut new_hdr = String::new();
+    for line in hdr_text.split("\r\n") {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, _)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case(header_name)
+        {
+            continue;
+        }
+        new_hdr.push_str(line);
+        new_hdr.push_str("\r\n");
+    }
+    new_hdr.push_str("\r\n");
+    let new_hdr_len = new_hdr.len();
+    let new_total_len = new_hdr_len + payload.len();
+    let prefix = parts[..parts.len() - 2].join(" ");
+    let mut out = format!("{prefix} {new_hdr_len} {new_total_len}\r\n").into_bytes();
+    out.extend_from_slice(new_hdr.as_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 #[path = "live/accounts.rs"]
 mod accounts;
+#[path = "live/builder.rs"]
+mod builder;
 #[path = "live/feeds.rs"]
 mod feeds;
 #[path = "live/hub.rs"]
@@ -410,6 +674,8 @@ mod lease;
 mod notes;
 #[path = "live/state.rs"]
 mod state;
+#[path = "live/timers.rs"]
+mod timers;
 #[path = "live/usage.rs"]
 mod usage;
 

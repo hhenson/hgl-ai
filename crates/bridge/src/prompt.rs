@@ -397,9 +397,19 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
     }
     s.push_str(
         "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send`.\n\
-         Never request `@codex review`; the bot is advisory. If it posts a P0/P1 thread, \
-         fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.\n\
-         Report failures that match known open issues as validation limits and continue.\n\
+         Never request `@codex review`; the bot is advisory. ",
+    );
+    // The controller's runbook and fleet policy may give bot threads their own
+    // disposition (hgl-ai#756); the generic rule must not override it.
+    s.push_str(if c.role == Role::Controller {
+        "Where the runbook or fleet policy gives a bot thread a disposition, follow it; \
+         otherwise a P0/P1 bot thread is a reviewer finding and P2/P3 bot threads go to the reviewer.\n"
+    } else {
+        "If it posts a P0/P1 thread, \
+         fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.\n"
+    });
+    s.push_str(
+        "Report failures that match known open issues as validation limits and continue.\n\
          Do not remove worktrees; the bridge does that. Keep all scratch inside $HGL_AI_TASK_DIR \
          (TMPDIR and CARGO_TARGET_DIR point there), never /tmp.\n",
     );
@@ -1028,8 +1038,11 @@ note = "console phases"
             "Controller runbook (OWN-7",
             "Tick checklist:",
             "take the first matching work preference's first eligible seat",
-            "or one whose action is `escalate`",
+            "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
+            "Call `gh` only for a fact the hub lacks, at most once per fact per turn",
+            "Never the author's family.",
+            "prepare the owner's exact force-merge command",
             "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",
             "not `train status`",
@@ -1043,6 +1056,33 @@ note = "console phases"
         w.controller_runbook = Some(&policy);
         let p = build(&w, &[(1, 1, &tick)]);
         assert!(!p.contains("Controller runbook") && !p.contains("Fleet policy"));
+    }
+
+    #[test]
+    fn the_hgl_controller_prompt_gives_old_bot_threads_one_disposition() {
+        let s = seat("claude");
+        let mut cfg = policy_config();
+        let example: toml::Table =
+            toml::from_str(include_str!("../../../examples/hgl-fleet.toml")).unwrap();
+        cfg.fleet = example["fleet"].clone().try_into().unwrap();
+        let policy = controller_runbook(None, &cfg).text;
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        c.controller_runbook = Some(&policy);
+        let ready = Note::new(seat("w1"), seat("claude"), Kind::Ready, "[codex] Ready");
+        let p = build(&c, &[(1, 1, &ready)]);
+        for needle in [
+            "old bot threads on every PR, routine or substantive, go where any `review:` row's note says",
+            "routine changes and merge checks: models kimi-code/k3.1-pro (prefer DeepSeek off-peak (hgl-ai#545); review bot off: old bot threads go to hgl-ai#756)",
+            "old bot threads go to hgl-ai#756",
+            "land on architect sign-off or exact-head owner approval, all its owner questions cleared",
+            "Where the runbook or fleet policy gives a bot thread a disposition, follow it; \
+             otherwise a P0/P1 bot thread is a reviewer finding",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        // The unscoped seat rule would override the #756 deferral.
+        assert!(!p.contains("If it posts a P0/P1 thread"), "{p}");
     }
 
     #[test]

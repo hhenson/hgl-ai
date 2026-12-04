@@ -186,6 +186,10 @@ host = "hub"
 [paths]
 work_root = "~/work"
 data_dir = "~/.local/share/hgl-ai"
+[models.claude]
+frontier = "claude-test-frontier"
+balanced = "claude-test-balanced"
+fast = "claude-test-fast"
 [[seat]]
 name = "claude"
 role = "controller"
@@ -215,7 +219,7 @@ effort = "high"
             &format!("-e HGL_AI_CONFIG={h}/.config/hgl-ai/config.toml"),
             &format!("-e HGL_AI_TASK_DIR={td} -e TMPDIR={td}/tmp"),
             &format!("-e PATH={h}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"),
-            "/usr/bin/claude --model claude-opus-5-5 --effort high",
+            "/usr/bin/claude --model claude-test-frontier --effort high",
         ]
         .join(" ");
         assert_eq!(l.cmd.line(), want);

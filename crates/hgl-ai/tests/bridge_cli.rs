@@ -75,8 +75,44 @@ fn err(o: &Output) -> String {
 
 /// A configuration in `dir`: work root, data dir, and clone URLs pointing into it. The
 /// free-disk gate is off, so the result does not depend on the machine's free space.
+/// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
+    let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    std::collections::BTreeMap::from([
+        (
+            hgl_ai_proto::Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            hgl_ai_proto::Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
+
 fn config(dir: &Path, hub_url: &str, token_file: &Path) -> (Config, PathBuf) {
     let mut cfg = Config::new("test-host");
+    cfg.models = models();
     cfg.hub.url = hub_url.into();
     cfg.hub.token_file = token_file.display().to_string();
     cfg.paths.work_root = dir.join("work").display().to_string();
@@ -231,7 +267,7 @@ fn seats_are_added_listed_and_removed() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o).trim(),
-        "added w1 implementor codex gpt/gpt-6.2-astra effort high; fallback agy claude/claude-opus-5-5 effort high; restart the bridge service to serve it"
+        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high; restart the bridge service to serve it"
     );
     let o = add(&[
         "w1",
@@ -284,8 +320,8 @@ fn seats_are_added_listed_and_removed() {
     let o = hgl(&p, &["--json", "seat", "list"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
     assert_eq!(v[0]["seat"], "w1");
-    assert_eq!(v[0]["model"], "gpt-6.2-astra");
-    assert_eq!(v[0]["fallback"][0]["model"], "claude-opus-5-5");
+    assert_eq!(v[0]["model"], "gpt-test-frontier");
+    assert_eq!(v[0]["fallback"][0]["model"], "claude-test-frontier");
     assert_eq!(v[1]["family"], "claude");
     assert_eq!(Config::load(&p).unwrap().seats.len(), 2);
 
@@ -1534,5 +1570,469 @@ fn bridge_shuts_down_when_the_hub_stops() {
     });
     hub.child.kill().unwrap();
     hub.child.wait().unwrap();
+    stop_bridge(bridge, &log);
+}
+
+/// hgl-ai#764: `hgl-ai bridge run` for a headless controller requires an isolated
+/// bridge-only release identity in `[controller] credential_file` (on both NKey hub
+/// layouts and legacy shared-token hubs), refuses admin/seat reuse, does not load it for
+/// non-headless bridge processes, ignores forged/unsigned release records, and honors
+/// authenticated ones. Integration tier (hgl-ai#305): requires `nats-server`.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn headless_controller_bridge_enforces_release_authority_in_both_layouts() {
+    use hgl_ai_bus::{
+        Bus, Credential, InboxRelease, ReleaseDecision, ReleaseEntry, generate_release_seed,
+        inbox_release_key, parse_credential,
+    };
+    use hgl_ai_install::{
+        nats::{Auth, render_conf},
+        users::{Registry, Role as HubRole},
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for accounts in [false, true] {
+        let scratch = Scratch::new(if accounts { "cb-acct" } else { "cb-single" });
+        let root = &scratch.0;
+        let mut users = Registry::default();
+        let admin_cred = users.issue("admin", HubRole::Admin, false).unwrap();
+        let seat_cred = users.issue("host", HubRole::Seat, false).unwrap();
+        let cb_cred = users
+            .issue("controller-bridge", HubRole::ControllerBridge, false)
+            .unwrap();
+        let nats_conf = root.join("nats.conf");
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&users)
+        } else {
+            Auth::Users(&users)
+        };
+        let conf = render_conf("127.0.0.1", 0, &root.join("store"), &auth)
+            .replace("port: 0\n", "port: -1\n");
+        std::fs::write(&nats_conf, conf).unwrap();
+        let Some(hub) =
+            Hub::start_with(root, &["-c".as_ref(), nats_conf.as_os_str()], String::new())
+        else {
+            panic!("the integration tier needs nats-server on PATH");
+        };
+        let admin = Bus::connect_with(&hub.url, parse_credential(&admin_cred).unwrap())
+            .await
+            .unwrap();
+        admin.provision().await.unwrap();
+        let authority = Bus::connect_with(&hub.url, parse_credential(&cb_cred).unwrap())
+            .await
+            .unwrap();
+
+        let save = |name: &str, text: &str| {
+            let p = root.join(name);
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+        let admin_token = save("admin.cred", &admin_cred);
+        let host_token = save("host.cred", &seat_cred);
+        let cb_token = save("cb.cred", &cb_cred);
+
+        let dir = root.join("host");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut cfg, cfg_path) = config(&dir, &hub.url, &host_token);
+        let binding = Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+            profile: None,
+        };
+        cfg.seats = vec![
+            SeatConfig {
+                name: Seat::new("claude").unwrap(),
+                role: Role::Controller,
+                headless: true,
+                binding: binding.clone(),
+                fallback: vec![],
+                memcap_gb: None,
+            },
+            SeatConfig {
+                name: Seat::new("w1").unwrap(),
+                role: Role::Implementor,
+                headless: false,
+                binding,
+                fallback: vec![],
+                memcap_gb: None,
+            },
+        ];
+        cfg.save(&cfg_path).unwrap();
+
+        // 1. Missing [controller] credential_file on an NKey hub is refused at startup.
+        let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "accounts {accounts}: {}", out(&o));
+        assert!(
+            err(&o).contains("credential_file"),
+            "accounts {accounts}: {}",
+            err(&o)
+        );
+
+        // 2. Even when the bridge itself connects as admin, omitting [controller]
+        //    credential_file (or passing admin there) is refused: release signing must
+        //    stay isolated from the hub credential turns inherit.
+        cfg.hub.token_file = admin_token.display().to_string();
+        cfg.save(&cfg_path).unwrap();
+        let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+            .output()
+            .unwrap();
+        assert!(
+            !o.status.success(),
+            "accounts {accounts}: admin fallback refused"
+        );
+        cfg.hub.token_file = host_token.display().to_string();
+        cfg.controller.credential_file = Some(admin_token.display().to_string());
+        cfg.save(&cfg_path).unwrap();
+        let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+            .output()
+            .unwrap();
+        assert!(
+            !o.status.success(),
+            "accounts {accounts}: admin role refused"
+        );
+        assert!(
+            err(&o).contains("controller-bridge"),
+            "accounts {accounts}: {}",
+            err(&o)
+        );
+
+        // 3. Passing a seat credential in [controller] credential_file is refused.
+        cfg.controller.credential_file = Some(host_token.display().to_string());
+        cfg.save(&cfg_path).unwrap();
+        let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "accounts {accounts}: {}", out(&o));
+        assert!(
+            err(&o).contains("isolated") || err(&o).contains("controller-bridge"),
+            "accounts {accounts}: {}",
+            err(&o)
+        );
+
+        // 4. A non-headless bridge process (`--seat w1`) does NOT load [controller]
+        //    credential_file at all, even if it points to a nonexistent path.
+        cfg.controller.credential_file = Some(root.join("missing.cred").display().to_string());
+        cfg.save(&cfg_path).unwrap();
+        let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+        let worker_bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "w1"]);
+        let end = Instant::now() + Duration::from_secs(15);
+        while !admin
+            .hosts()
+            .await
+            .unwrap()
+            .iter()
+            .any(|h| h.seats.iter().any(|s| s.seat.as_str() == "w1"))
+        {
+            assert!(Instant::now() < end, "non-headless seat failed: {}", log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop_bridge(worker_bridge, &log);
+
+        // 5. Configure the dedicated controller-bridge credential.
+        cfg.controller.credential_file = Some(cb_token.display().to_string());
+        cfg.save(&cfg_path).unwrap();
+
+        let controller = Seat::new("claude").unwrap();
+        let must_run = admin
+            .send(&hgl_ai_proto::Note::new(
+                Seat::new("coord").unwrap(),
+                controller.clone(),
+                hgl_ai_proto::Kind::Note,
+                "[coord] Alert: forged release must not drop me",
+            ))
+            .await
+            .unwrap()
+            .seq;
+        let now = chrono::Utc::now();
+        let forged = InboxRelease {
+            fence: None,
+            decisions: [(
+                must_run,
+                ReleaseEntry {
+                    decision: ReleaseDecision::Ack,
+                    decided_at: now,
+                },
+            )]
+            .into(),
+            notices: Default::default(),
+            reserved_slots: Default::default(),
+            purge_slots: Default::default(),
+        };
+        admin
+            .inbox_release_update(&controller, &forged, 0)
+            .await
+            .unwrap();
+
+        let prompts = codex_home(&dir).join("prompts");
+        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
+        let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+        until("forged record ignored and note ran", 25, &log, || {
+            std::fs::read_to_string(&prompts)
+                .map(|c| c.contains("forged release must not drop me"))
+                .unwrap_or(false)
+                && log().contains(&format!("turn ended seat=claude seqs=[{must_run}]"))
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while !authority
+            .inbox_release_get(&controller)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+            || admin
+                .inbox_held(&controller)
+                .await
+                .unwrap()
+                .0
+                .owed
+                .contains(&must_run)
+        {
+            assert!(Instant::now() < end, "must_run never settled: {}", log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop_bridge(bridge, &log);
+
+        // 6. Persist an authenticated Ack decision via `controller-bridge`: the
+        //    restarted bridge acks `handled` without invoking codex.
+        let handled = admin
+            .send(&hgl_ai_proto::Note::new(
+                Seat::new("coord").unwrap(),
+                controller.clone(),
+                hgl_ai_proto::Kind::Note,
+                "[coord] Alert: authenticated release drops me without running",
+            ))
+            .await
+            .unwrap()
+            .seq;
+        let (_, rev) = authority.inbox_release_get(&controller).await.unwrap();
+        let legit = InboxRelease {
+            fence: None,
+            decisions: [(
+                handled,
+                ReleaseEntry {
+                    decision: ReleaseDecision::Ack,
+                    decided_at: chrono::Utc::now(),
+                },
+            )]
+            .into(),
+            notices: Default::default(),
+            reserved_slots: Default::default(),
+            purge_slots: Default::default(),
+        };
+        authority
+            .inbox_release_update(&controller, &legit, rev)
+            .await
+            .unwrap();
+        let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+        let end = Instant::now() + Duration::from_secs(20);
+        while !authority
+            .inbox_release_get(&controller)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < end,
+                "handled release decision never cleared: {}",
+                log()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            log().contains(&format!(
+                "carrying out saved release decision seat=claude seq={handled} action=Ack"
+            )),
+            "accounts {accounts}: {}",
+            log()
+        );
+        let called = std::fs::read_to_string(&prompts).unwrap_or_default();
+        assert!(
+            !called.contains("authenticated release drops me without running"),
+            "accounts {accounts}: authenticated Ack ran a turn: {called}"
+        );
+        stop_bridge(bridge, &log);
+    }
+
+    // 7. Legacy shared-token hub: headless bridge still refuses missing [controller]
+    //    credential_file, and with an isolated NKey signer ignores unsigned records
+    //    written by another shared-token client while honoring signed decisions.
+    let scratch = Scratch::new("cb-shared-token");
+    let root = &scratch.0;
+    let Some(hub) = Hub::start(root) else {
+        panic!("the integration tier needs nats-server on PATH");
+    };
+    let shared_bus = Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    shared_bus.provision().await.unwrap();
+
+    let dir = root.join("host");
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_path = root.join("shared.token");
+    std::fs::write(&token_path, &hub.token).unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (mut cfg, cfg_path) = config(&dir, &hub.url, &token_path);
+    cfg.seats = vec![SeatConfig {
+        name: Seat::new("claude").unwrap(),
+        role: Role::Controller,
+        headless: true,
+        binding: Binding {
+            runtime: Runtime::Codex,
+            family: None,
+            tier: Some(Tier::Fast),
+            model: None,
+            effort: None,
+            profile: None,
+        },
+        fallback: vec![],
+        memcap_gb: None,
+    }];
+    cfg.save(&cfg_path).unwrap();
+
+    // Refused on shared-token hub without [controller] credential_file.
+    let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+        .output()
+        .unwrap();
+    assert!(
+        !o.status.success(),
+        "shared-token hub must require release signer"
+    );
+    assert!(err(&o).contains("credential_file"), "{}", err(&o));
+
+    // Configure an isolated NKey signing key on the shared-token hub.
+    let seed = generate_release_seed();
+    let signer_path = root.join("release.nk");
+    std::fs::write(
+        &signer_path,
+        Credential::render_nkey("controller-bridge", "controller-bridge", &seed),
+    )
+    .unwrap();
+    std::fs::set_permissions(&signer_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    cfg.controller.credential_file = Some(signer_path.display().to_string());
+    cfg.save(&cfg_path).unwrap();
+
+    let controller = Seat::new("claude").unwrap();
+    let unsigned_seq = shared_bus
+        .send(&hgl_ai_proto::Note::new(
+            Seat::new("coord").unwrap(),
+            controller.clone(),
+            hgl_ai_proto::Kind::Note,
+            "[coord] Alert: unsigned on shared token must run",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    // Another shared-token client writes an unsigned release record directly to HGL_STATE.
+    shared_bus
+        .state_put(
+            &inbox_release_key(&controller),
+            &format!(
+                r#"{{"seat":"claude","payload":"{{\"decisions\":{{\"{unsigned_seq}\":{{\"decision\":{{\"action\":\"ack\"}},\"decided_at\":\"2026-12-03T00:00:00Z\"}}}},\"notices\":{{}}}}"}}"#
+            ),
+        )
+        .await
+        .unwrap();
+
+    let prompts = codex_home(&dir).join("prompts");
+    fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+    until(
+        "unsigned record ignored on shared-token hub",
+        25,
+        &log,
+        || {
+            std::fs::read_to_string(&prompts)
+                .map(|c| c.contains("unsigned on shared token must run"))
+                .unwrap_or(false)
+                && log().contains(&format!("turn ended seat=claude seqs=[{unsigned_seq}]"))
+        },
+    );
+    let signed_bus = shared_bus.with_release_signer_seed(&seed).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while !signed_bus
+        .inbox_release_get(&controller)
+        .await
+        .unwrap()
+        .0
+        .is_empty()
+        || signed_bus
+            .inbox_held(&controller)
+            .await
+            .unwrap()
+            .0
+            .owed
+            .contains(&unsigned_seq)
+    {
+        assert!(
+            Instant::now() < end,
+            "unsigned_seq never settled: {}",
+            log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop_bridge(bridge, &log);
+
+    // Now write a legitimately signed Ack decision using the isolated signer: honored
+    // without invoking codex.
+    let signed_seq = signed_bus
+        .send(&hgl_ai_proto::Note::new(
+            Seat::new("coord").unwrap(),
+            controller.clone(),
+            hgl_ai_proto::Kind::Note,
+            "[coord] Alert: signed on shared token drops cleanly",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    let (_, rev) = signed_bus.inbox_release_get(&controller).await.unwrap();
+    let legit = InboxRelease {
+        fence: None,
+        decisions: [(
+            signed_seq,
+            ReleaseEntry {
+                decision: ReleaseDecision::Ack,
+                decided_at: chrono::Utc::now(),
+            },
+        )]
+        .into(),
+        notices: Default::default(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    signed_bus
+        .inbox_release_update(&controller, &legit, rev)
+        .await
+        .unwrap();
+    let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+    let end = Instant::now() + Duration::from_secs(20);
+    while !signed_bus
+        .inbox_release_get(&controller)
+        .await
+        .unwrap()
+        .0
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < end,
+            "signed decision never cleared: {}",
+            log()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let called = std::fs::read_to_string(&prompts).unwrap_or_default();
+    assert!(
+        !called.contains("signed on shared token drops cleanly"),
+        "signed Ack on shared-token hub ran a turn: {called}"
+    );
     stop_bridge(bridge, &log);
 }

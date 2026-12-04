@@ -43,6 +43,7 @@ struct Entry {
 /// GraphQL. `include` is whether the caller asked for the headers in the output.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PlainGet<'a> {
+    pub host: &'a str,
     pub path: &'a str,
     /// The caller's `Accept` header: a diff and the JSON of one path are different answers.
     pub accept: Option<&'a str>,
@@ -55,8 +56,8 @@ pub struct PlainGet<'a> {
 impl PlainGet<'_> {
     fn key(&self) -> String {
         match self.accept {
-            Some(a) => format!("{:x}\n{}\n{a}", self.scope, self.path),
-            None => format!("{:x}\n{}", self.scope, self.path),
+            Some(a) => format!("{:x}\n{}\n{}\n{a}", self.scope, self.host, self.path),
+            None => format!("{:x}\n{}\n{}", self.scope, self.host, self.path),
         }
     }
 }
@@ -81,13 +82,18 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
     let mut include = false;
     let mut path = None;
     let mut accept = None;
+    let mut explicit_host: Option<&str> = None;
     while let Some(a) = it.next() {
         match a {
             "--include" => include = true,
             "--method" if it.next()? != "GET" => return None,
             "--method" => {}
-            "--hostname" if it.next()? != "github.com" => return None,
-            "--hostname" => {}
+            "--hostname" => {
+                let h = it.next()?;
+                if h.is_empty() || h.contains(['\n', '\r']) || explicit_host.replace(h).is_some() {
+                    return None;
+                }
+            }
             "-H" | "--header" if accept.is_none() => {
                 let h = it.next()?;
                 let value = h
@@ -110,8 +116,25 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
             _ => return None,
         }
     }
-    let path = path.filter(|p| !p.is_empty() && *p != "graphql" && !p.contains(['\n', '\r']))?;
+    let path = path.filter(|p| {
+        !p.is_empty() && *p != "graphql" && !p.ends_with("/graphql") && !p.contains(['\n', '\r'])
+    })?;
+    let host = match super::cli_hostname(path) {
+        Some(url_host) => {
+            if explicit_host.is_some_and(|eh| !eh.eq_ignore_ascii_case(url_host)) {
+                return None;
+            }
+            url_host
+        }
+        None => {
+            if explicit_host.is_some_and(|eh| !eh.eq_ignore_ascii_case("github.com")) {
+                return None;
+            }
+            "github.com"
+        }
+    };
     Some(PlainGet {
+        host,
         path,
         accept,
         include,
@@ -119,13 +142,14 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
     })
 }
 
-/// `args` with the headers requested and, when `etag` is known, its `If-None-Match`, sent to
-/// github.com whatever `GH_HOST` or the sign-ins in `hosts.yml` would pick: a relative path
-/// and a pinned one are then the same origin, which is the origin a held answer is from.
+/// `args` with the headers requested and, when `etag` is known, its `If-None-Match`, pinned to
+/// the request's resolved host (`github.com` for relative/default paths, or the enterprise URL's
+/// host) whatever `GH_HOST` or `hosts.yml` would pick.
 pub fn request_args(args: &[String], etag: Option<&str>) -> Vec<String> {
     let mut out = vec!["api".to_string()];
-    if !args.iter().any(|a| a == "--hostname") {
-        out.extend(["--hostname".into(), "github.com".into()]);
+    if !super::has_hostname_flag(args) {
+        let host = super::target_host(args);
+        out.extend(["--hostname".into(), host.to_owned()]);
     }
     if let Some(etag) = etag {
         out.extend(["-H".into(), format!("If-None-Match: {etag}")]);
@@ -287,6 +311,7 @@ mod tests {
 
     fn held(path: &str) -> PlainGet<'_> {
         PlainGet {
+            host: "github.com",
             path,
             accept: None,
             include: false,
@@ -394,12 +419,14 @@ mod tests {
     fn a_not_modified_returns_the_held_answer_in_the_shape_asked() {
         let cache = Etags::default();
         let plain = PlainGet {
+            host: "github.com",
             path: "p",
             accept: None,
             include: false,
             scope: 0,
         };
         let with = PlainGet {
+            host: "github.com",
             path: "p",
             accept: None,
             include: true,
@@ -426,6 +453,7 @@ mod tests {
     fn a_changed_answer_replaces_the_held_one() {
         let cache = Etags::default();
         let get = PlainGet {
+            host: "github.com",
             path: "p",
             accept: None,
             include: false,
@@ -444,6 +472,7 @@ mod tests {
     fn failures_read_as_they_did_without_headers() {
         let cache = Etags::default();
         let get = PlainGet {
+            host: "github.com",
             path: "p",
             accept: None,
             include: false,

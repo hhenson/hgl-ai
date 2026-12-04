@@ -7,6 +7,7 @@
 
 pub(crate) mod fetch;
 pub mod local;
+pub(crate) mod source;
 pub mod ssh;
 pub(crate) mod toolchain;
 
@@ -202,14 +203,18 @@ pub trait Executor: Send + Sync {
     /// never inside a step's profile, with network, and running no project code (no
     /// build scripts, no package scripts, no checkout configuration). Its logs go into
     /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
+    /// It also stages `sources` (hgl-ai#636) and returns each one's variable and
+    /// directory; an executor that does not stage them returns none, and a step that
+    /// needs one is not run.
     fn fetch_dependencies(
         &self,
         _ws: &Workspace,
         _cargo: Option<&CargoPaths>,
+        _sources: &[crate::recipe::Source],
         _log_dir: &Path,
         _cancel: &Cancel,
-    ) -> Result<(), String> {
-        Ok(())
+    ) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
     }
     /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
     fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {

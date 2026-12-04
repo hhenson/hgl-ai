@@ -16,10 +16,16 @@ use crate::table::Table;
 use crate::testutil::{empty_intake, fixture, intake_node, settings, without_receipts};
 use crate::{Error, land, state, store};
 
-pub(super) struct Hub {
+pub(crate) struct Hub {
     child: Child,
     _dir: tempfile::TempDir,
     url: String,
+}
+
+impl Hub {
+    pub(crate) fn url_for_test(&self) -> &str {
+        &self.url
+    }
 }
 
 impl Drop for Hub {
@@ -35,7 +41,7 @@ fn on_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-pub(super) fn hub() -> Option<Hub> {
+pub(crate) fn hub() -> Option<Hub> {
     let Some(bin) = on_path("nats-server") else {
         eprintln!("skipped: nats-server is not on PATH");
         return None;
@@ -219,15 +225,15 @@ fn mergeable() -> FakeGh {
         .on("pulls/7", &fixture("pr-open.json"))
         .on("issues/7/comments", &fixture("comments-clean.json"))
         .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
-        .on("check-runs", "{\"check_runs\":[]}")
-        .on("/status?per_page", "{\"statuses\":[]}")
+        .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+        .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
         .on(
             "git/ref/heads/main",
             "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}",
         )
         .on(
             "graphql",
-            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
+            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}",
         )
 }
 
@@ -402,11 +408,11 @@ fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
         )
         .on("issues/7/comments", &fixture("comments-clean.json"))
         .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
-        .on("check-runs", "{\"check_runs\":[]}")
-        .on("/status?per_page", "{\"statuses\":[]}")
+        .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+        .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
         .on(
             "graphql",
-            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
+            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}",
         );
     for _ in 0..open {
         gh = gh.once("pulls/7", &fixture("pr-open.json"));
@@ -740,6 +746,8 @@ mod buildwatch;
 mod carried;
 #[path = "tests/live/disk.rs"]
 mod disk;
+#[path = "tests/live/forge_write.rs"]
+mod forge_write;
 #[path = "tests/live/gate.rs"]
 mod gate;
 #[path = "tests/live/inbox_held.rs"]

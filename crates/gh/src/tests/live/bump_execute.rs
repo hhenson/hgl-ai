@@ -123,14 +123,18 @@ impl Gh for Github {
     }
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         commit: &str,
         _main: &str,
         _guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
         assert_eq!(self.1, "hhenson");
-        assert_eq!((full, tag, commit), ("hhenson/tool", "v1.2.4", MERGE));
+        let full = format!("{}/{}", resolved.owner, resolved.repo);
+        assert_eq!(
+            (full.as_str(), tag, commit),
+            ("hhenson/tool", "v1.2.4", MERGE)
+        );
         let mut r = self.0.lock().unwrap();
         r.pushes += 1;
         Err(lost())

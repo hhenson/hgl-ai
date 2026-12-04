@@ -9,6 +9,10 @@ pub enum Role {
     Seat,
     /// The delegated landing service: a seat's rights and active repository configuration writes.
     Lander,
+    /// A controller process's own credential on a shared host (hgl-ai#866): a seat's rights
+    /// and review recipe imports, never the active gate recipe. Distinct from
+    /// `ControllerBridge`, which owns only release decisions.
+    Controller,
     /// The coordinator service: a seat's rights and `HGL_METRICS`.
     Coord,
     /// A builder service (`builder run`, docs/build.md BUILD-15): a seat's rights and the
@@ -33,14 +37,18 @@ pub enum Role {
     PrecheckRules,
     /// Runs judgement models for the coordinator.
     Precheck,
+    /// Durable release decisions for a headless controller's bridge (hgl-ai#764).
+    #[serde(rename = "controller-bridge")]
+    ControllerBridge,
     /// Everything: provisioning the stream and buckets (`hgl-ai init`, `server install`).
     Admin,
 }
 
 impl Role {
-    pub const ALL: [Role; 12] = [
+    pub const ALL: [Role; 14] = [
         Role::Seat,
         Role::Lander,
+        Role::Controller,
         Role::Coord,
         Role::Builder,
         Role::Console,
@@ -50,6 +58,7 @@ impl Role {
         Role::ScreenRules,
         Role::PrecheckRules,
         Role::Precheck,
+        Role::ControllerBridge,
         Role::Admin,
     ];
 
@@ -57,6 +66,7 @@ impl Role {
         match self {
             Role::Seat => "seat",
             Role::Lander => "lander",
+            Role::Controller => "controller",
             Role::Coord => "coord",
             Role::Builder => "builder",
             Role::Console => "console",
@@ -66,6 +76,7 @@ impl Role {
             Role::ScreenRules => "screen-rules",
             Role::PrecheckRules => "precheck-rules",
             Role::Precheck => "precheck",
+            Role::ControllerBridge => "controller-bridge",
             Role::Admin => "admin",
         }
     }
@@ -85,7 +96,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck or admin"
+                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge or admin"
                 )
             })
     }

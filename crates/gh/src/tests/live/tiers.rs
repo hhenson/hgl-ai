@@ -49,7 +49,7 @@ fn batch(head: &str, comment_head: &str, author: &str, at: &str) -> FakeGh {
         .on("query Intake", &empty_intake(1).to_string())
         .on(
             "closingIssuesReferences",
-            r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("/events?per_page=100", "[]")
         .on("query CoordinatorScan(", &snapshot.to_string())

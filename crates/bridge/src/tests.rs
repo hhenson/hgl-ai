@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use hgl_ai_config::{Binding, Config, SeatConfig};
+use hgl_ai_config::{Binding, Config, SeatConfig, TierModels};
 use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, Tier};
 use hgl_ai_tree::testing::{commit, git, remote};
 use hgl_ai_tree::{Git, Layout, Trees};
@@ -114,12 +114,49 @@ pub(super) fn scripted_seat(work: &Path, root: &Path) -> std::io::Result<hgl_ai_
     Ok(run)
 }
 
+/// Tier models for the harness: synthetic fixture slugs only, never live
+/// deployment names (hgl-ai#850).
+fn models() -> std::collections::BTreeMap<Family, TierModels> {
+    let m = |f: &str, b: &str, s: &str| TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    std::collections::BTreeMap::from([
+        (
+            Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
+
 fn harness() -> H {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let git = git(&root);
     let (_bare, seed) = remote(&git, &root, "demo");
     let mut cfg = Config::new("build-1");
+    cfg.models = models();
     cfg.github.controller = "claude".into();
     cfg.paths.work_root = root.join("work").display().to_string();
     cfg.paths.data_dir = root.join("data").display().to_string();
@@ -189,6 +226,7 @@ fn harness() -> H {
         agy: bin.join("agy-usage"),
         codex_home: Some(root.join(".codex")),
         agy_home: Some(root.join("agy-home")),
+        kimi: None,
         timeout: Duration::from_secs(10),
     };
     opts.seat_retry = Duration::from_millis(100);

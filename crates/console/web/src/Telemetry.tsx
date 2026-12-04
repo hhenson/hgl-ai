@@ -1,19 +1,19 @@
-// The telemetry page: the console's header, a tab per status area (the selected tab is
-// the URL fragment), and the grids, kept current from the hub.
+// The telemetry page: the console's header, the tabs grouped into Fleet, Delivery and
+// Insight (the selected tab is the URL fragment), and the grids, kept current from the
+// hub. Conversations and Status reports moved to the Owner pages; their old fragments
+// redirect there (hgl-ai#728 phase 5).
 
 import * as Tabs from "@radix-ui/react-tabs";
 import { useQuery } from "@tanstack/react-query";
-import { useContext, useEffect, useState, useSyncExternalStore } from "react";
+import { Fragment, useContext, useEffect, useState, useSyncExternalStore } from "react";
 import { getViewer, type Session } from "./api";
 import { BacklogBars, UsageMeters } from "./Charts";
-import { StatusReports } from "./StatusReports";
 import { Grid } from "./Grid";
 import { start } from "./hub";
 import type { Connection, Store } from "./store";
-import { ConversationList } from "./OwnerPages";
 import { OwnerTimeZone, Stamp } from "./OwnerTime";
 import { relative } from "./parse";
-import { TABS, type TabNote } from "./tables";
+import { GROUPS, TABS, type TabNote } from "./tables";
 import { PageHeader } from "./ui";
 
 const LABEL: Record<Connection, string> = {
@@ -24,9 +24,17 @@ const LABEL: Record<Connection, string> = {
   failed: "Cannot reach the hub; retrying",
 };
 
-function tabFromHash(): string {
-  const h = window.location.hash.slice(1);
-  return TABS.some((t) => t.id === h) ? h : TABS[0].id;
+/** Where a tab's old fragment goes now that its view moved to the Owner pages. */
+const MOVED: Record<string, string> = {
+  conversations: "/conversations",
+  reports: "/status",
+};
+
+/** What a hash resolves to: a tab id, or the page a moved view now lives on. */
+export function resolveHash(hash: string): { tab: string } | { path: string } {
+  const moved = MOVED[hash];
+  if (moved) return { path: moved };
+  return { tab: TABS.some((t) => t.id === hash) ? hash : TABS[0].id };
 }
 
 function Reading({ note }: { note: TabNote }) {
@@ -43,11 +51,24 @@ function Reading({ note }: { note: TabNote }) {
 export default function Telemetry({ store, session, sessionValid }: { store: Store; session?: Session; sessionValid: boolean }) {
   const timezone = useContext(OwnerTimeZone);
   const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, enabled: sessionValid, staleTime: Infinity, gcTime: Infinity });
-  const meta = useSyncExternalStore(store.onMeta, store.getMeta);
-  const [tab, setTab] = useState(tabFromHash);
+  const meta = useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
+  const [tab, setTab] = useState(() => {
+    const r = resolveHash(window.location.hash.slice(1));
+    return "tab" in r ? r.tab : TABS[0].id;
+  });
 
   useEffect(() => {
-    const on = () => setTab(tabFromHash());
+    const on = () => {
+      const r = resolveHash(window.location.hash.slice(1));
+      if ("path" in r) {
+        // A moved view: follow it and leave no fragment behind.
+        history.replaceState(null, "", r.path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+        return;
+      }
+      setTab(r.tab);
+    };
+    on();
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
   }, []);
@@ -55,7 +76,7 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
     const d = session;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
-      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, githubOwner: d.github_owner, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
+      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, forgeLinks: d.forge_links, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
     });
   }, [store, session]);
   useEffect(() => {
@@ -91,20 +112,23 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
         {status}
       </p>
       <Tabs.Root value={tab} onValueChange={select} activationMode="manual">
-        <Tabs.List aria-label="Telemetry" className="tabs mt-2 flex gap-1 overflow-x-auto border-b border-line bg-bg">
-          {TABS.map((t) => (
-            <Tabs.Trigger key={t.id} value={t.id} id={`tab-${t.id}`} className="tab">
-              {t.label}
-              {t.count && meta.counts[t.id] !== undefined ? <span className="count">{meta.counts[t.id]}</span> : null}
-            </Tabs.Trigger>
+        <Tabs.List aria-label="Telemetry" className="tabs mt-2 flex items-center gap-1 overflow-x-auto border-b border-line bg-bg">
+          {GROUPS.map((group) => (
+            <Fragment key={group}>
+              <span className="tab-group" role="presentation">{group}</span>
+              {TABS.filter((t) => t.group === group).map((t) => (
+                <Tabs.Trigger key={t.id} value={t.id} id={`tab-${t.id}`} className="tab">
+                  {t.label}
+                  {t.count && meta.counts[t.id] !== undefined ? <span className="count">{meta.counts[t.id]}</span> : null}
+                </Tabs.Trigger>
+              ))}
+            </Fragment>
           ))}
         </Tabs.List>
         {TABS.map((t) => (
           // Every panel stays mounted, so a grid keeps its sort, filter and scroll.
           <Tabs.Content key={t.id} value={t.id} forceMount className="panel">
             {meta.notes[t.id] ? <Reading note={meta.notes[t.id]} /> : null}
-            {t.id === "reports" && tab === t.id && sessionValid ? <StatusReports /> : null}
-            {t.id === "conversations" && tab === t.id && sessionValid ? <ConversationList filters="kind=conversation" /> : null}
             {t.chart === "usage" ? <UsageMeters store={store} /> : t.chart === "backlog" ? <BacklogBars store={store} /> : null}
             {t.tables.map((d) => (
               <section key={d.id} aria-label={d.caption}>

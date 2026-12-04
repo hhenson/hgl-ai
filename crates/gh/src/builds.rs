@@ -1244,14 +1244,8 @@ pub async fn gate<G: crate::exec::Gh>(
     }
     let main = crate::gate::main_head(gh, s, repo).await?;
     let mut out = Vec::new();
-    if crate::gate::skip_local_verdicts(
-        gh,
-        &s.full(repo),
-        &main,
-        &p.head,
-        &rules.verdicts_skip_paths,
-    )
-    .await?
+    if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
+        .await?
     {
         return Ok((p.head, main, out));
     }
