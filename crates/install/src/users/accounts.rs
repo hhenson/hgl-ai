@@ -94,13 +94,12 @@ impl Target {
                     out.push(api(&format!("STREAM.MSG.GET.{s}")));
                     out.push(api_stream(&format!("DIRECT.GET.{s}.$KV.{bucket}.>")));
                 }
-                Target::StreamCreate(_) | Target::Subjects(_) => {}
+                Target::Subjects(_) => {}
             }
         }
         if access.writes() {
             match self {
                 Target::Keys { bucket, keys } => out.push(plain(format!("$KV.{bucket}.{keys}"))),
-                Target::StreamCreate(stream) => out.push(api(&format!("STREAM.CREATE.{stream}"))),
                 Target::Subjects(s) => out.push(plain(s.clone())),
                 _ => {}
             }

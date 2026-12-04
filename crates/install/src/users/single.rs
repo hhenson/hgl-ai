@@ -175,7 +175,6 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     let mut deny = Vec::new();
     match role {
         Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder => {
-            allow.push(format!("$JS.API.STREAM.CREATE.{}", kv(KV_HOSTS)));
             allow.push(format!("$KV.{KV_SCREEN}.intake.>"));
             allow.push(format!("{SUBJECT_PREFIX}.*"));
             allow.push(format!("{CONSOLE_PREFIX}.>"));
@@ -234,6 +233,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             ));
             deny.extend(
                 [
+                    "$JS.API.STREAM.CREATE.>",
                     "$JS.API.STREAM.UPDATE.>",
                     "$JS.API.STREAM.DELETE.>",
                     "$JS.API.STREAM.PURGE.>",

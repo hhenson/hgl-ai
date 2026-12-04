@@ -953,11 +953,11 @@ earlier one; a record outlives the notes stream by a day.
 ## 9. Host record
 
 Each bridge writes `HGL_HOSTS/bridge.<host>.<id>` every 30 s, and at once when it
-takes or releases a seat, starts or ends a turn, or begins a handover. A bridge or
-builder whose write finds the memory-backed bucket missing recreates it with the
-standard TTL before writing; this also restores registration after a hub restart.
-The grant permits creating `KV_HGL_HOSTS` only, not updating or creating another
-stream.
+takes or releases a seat, starts or ends a turn, or begins a handover. The hub
+service supervises NATS with `hgl-ai server run`, which provisions the streams and
+buckets as the admin on every start. After a hub restart restores the memory-backed
+bucket with its standard TTL, the next bridge or builder heartbeat registers again;
+clients have no stream-creation grant.
 
 ```json
 {

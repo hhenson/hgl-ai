@@ -1,52 +1,6 @@
 use super::*;
 
 impl Bus {
-    /// Open `HGL_HOSTS` for a write, restoring the memory bucket a hub restart dropped.
-    pub(super) async fn hosts_store_for_write(&self) -> Result<&kv::Store> {
-        let info = self.api_subject(&format!("STREAM.INFO.KV_{KV_HOSTS}"));
-        let absent = self
-            .guarded(&info, async {
-                match self.js.get_key_value(KV_HOSTS).await {
-                    Ok(_) => Ok(false),
-                    Err(e) if is_unreachable_kv_open(&e) => Err(BusError::Unreachable {
-                        url: self.url.clone(),
-                        reason: format!("opening bucket {KV_HOSTS}: {e}"),
-                    }),
-                    Err(e) if e.to_string().contains(STREAM_NOT_FOUND) => Ok(true),
-                    Err(e) => Err(missing(&format!("bucket {KV_HOSTS}"), e)),
-                }
-            })
-            .await?;
-        if absent {
-            let create = self.api_subject(&format!("STREAM.CREATE.KV_{KV_HOSTS}"));
-            let created = self
-                .guarded(&create, async {
-                    self.js
-                        .create_key_value(hosts_config())
-                        .await
-                        .map(drop)
-                        .map_err(|e| nats(&format!("recreating bucket {KV_HOSTS}"), e))
-                })
-                .await;
-            if let Err(create_error) = created {
-                // A peer may have recreated it first, or the create reply may have been lost.
-                let recovered = self
-                    .guarded(&info, async {
-                        self.js
-                            .get_key_value(KV_HOSTS)
-                            .await
-                            .map(drop)
-                            .map_err(|e| missing(&format!("bucket {KV_HOSTS}"), e))
-                    })
-                    .await;
-                if recovered.is_err() {
-                    return Err(create_error);
-                }
-            }
-        }
-        self.store(&self.hosts, KV_HOSTS).await
-    }
-
     /// Write this bridge's heartbeat; it expires [`HOSTS_TTL`] after the last write.
     pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         if rec.policy.main_node && (rec.policy.can_sleep || !rec.power.awake()) {
@@ -54,7 +8,7 @@ impl Bus {
                 "main node cannot declare sleep capability or park work".into(),
             ));
         }
-        let store = self.hosts_store_for_write().await?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
         put_json(store, &rec.key(), rec).await
     }
 

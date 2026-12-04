@@ -179,8 +179,6 @@ pub enum Target {
     /// Stream metadata (including subject names, used to list the screen log), without
     /// message or consumer access.
     StreamInfo(String),
-    /// Create this one missing stream. No update, delete or other stream administration.
-    StreamCreate(String),
     /// The keys of `bucket` matching `keys` (`>`: all). Read: get by key (a direct get
     /// by subject), and, for all keys, the stream's state, by sequence and through pull
     /// consumers. Write: put, create, update, delete.
@@ -822,8 +820,7 @@ mod tests {
                     "{subject}"
                 );
             }
-            // Never an admin's operation beyond the one-bucket recovery grant, never all of the API.
-            let hosts_recovery = format!("$JS.API.STREAM.CREATE.KV_{KV_HOSTS}");
+            // Never an admin's operation, never all of the API.
             for admin in [
                 ".STREAM.CREATE",
                 ".STREAM.UPDATE",
@@ -832,9 +829,6 @@ mod tests {
                 ".STREAM.MSG.DELETE",
                 ".CONSUMER.DELETE",
             ] {
-                if subject == &hosts_recovery && admin == ".STREAM.CREATE" {
-                    continue;
-                }
                 assert!(!subject.contains(admin), "{subject}");
             }
             assert!(
@@ -922,33 +916,28 @@ mod tests {
         for row in access_table() {
             for a in row.access {
                 match row.target {
-                    Target::StreamCreate(_) | Target::Subjects(_) => assert!(!a.reads(), "{row:?}"),
+                    Target::Subjects(_) => assert!(!a.reads(), "{row:?}"),
                     Target::Keys { .. } => {}
                     _ => assert!(!a.writes(), "{row:?}"),
                 }
             }
         }
         let has = |r: Role, s: &str| role_services(r).iter().any(|x| x.subject == s);
-        let hosts_create = format!("$JS.API.STREAM.CREATE.KV_{KV_HOSTS}");
         for role in Role::ALL {
-            let may_recover = matches!(
-                role,
-                Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder
-            );
             if role != Role::Admin && role != Role::Viewer {
-                assert_eq!(has(role, &hosts_create), may_recover, "{role}");
+                assert!(!has(role, "$JS.API.STREAM.CREATE.KV_HGL_HOSTS"), "{role}");
             }
             let Some(p) = permissions(role) else {
                 continue;
             };
-            for (subject, expected) in [
-                (hosts_create.as_str(), may_recover),
-                ("$JS.API.STREAM.CREATE.KV_HGL_STATE", false),
-                ("$JS.API.STREAM.UPDATE.KV_HGL_HOSTS", false),
+            for subject in [
+                "$JS.API.STREAM.CREATE.KV_HGL_HOSTS",
+                "$JS.API.STREAM.CREATE.KV_HGL_STATE",
+                "$JS.API.STREAM.UPDATE.KV_HGL_HOSTS",
             ] {
                 let granted = p.publish_allow.iter().any(|a| nats_match(a, subject))
                     && !p.publish_deny.iter().any(|d| nats_match(d, subject));
-                assert_eq!(granted, expected, "{role}: {subject}");
+                assert!(!granted, "{role}: {subject}");
             }
         }
         let writes = |r: Role| -> Vec<String> {

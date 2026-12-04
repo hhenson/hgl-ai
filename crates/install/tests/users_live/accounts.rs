@@ -215,14 +215,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "{what}"
                         );
                     }
-                    Target::StreamCreate(_) | Target::Subjects(_) => unreachable!(),
+                    Target::Subjects(_) => unreachable!(),
                 }
             }
             if a.writes() {
-                // The restart test exercises this grant by recreating the bucket.
-                if matches!(row.target, Target::StreamCreate(_)) {
-                    continue;
-                }
                 let subject = sample(&write_pattern(&row.target).unwrap(), &format!("ok-{role}"));
                 match &row.target {
                     Target::Keys { bucket, keys }
