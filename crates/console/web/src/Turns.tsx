@@ -14,6 +14,7 @@ import {
   type TurnRecord,
   type TurnTrigger,
 } from "./api";
+import { LiveList } from "./newentries";
 import { Link, navigate } from "./navigation";
 import { Stamp } from "./OwnerTime";
 import { forgeLinks } from "./forge";
@@ -213,11 +214,19 @@ export function Turns({ search, session }: { search: string; session?: Session }
         {!data && !query.isError ? <p role="status">Loading turns…</p> : null}
         {data && !data.total ? <p className="empty">No turn matches these filters.</p> : null}
         {data && data.total ? (
-          <ol className="turn-list">
-            {data.entries.map((record) => (
-              <Row key={record.id} record={record} session={session} />
-            ))}
-          </ol>
+          <LiveList
+            key={`${window}|${page}|${filters.seat}|${filters.outcome}|${filters.task}|${filters.q}`}
+            entries={data.entries}
+            enabled={page === 0}
+          >
+            {(shown) => (
+              <ol className="turn-list">
+                {shown.map((record) => (
+                  <Row key={record.id} record={record} session={session} />
+                ))}
+              </ol>
+            )}
+          </LiveList>
         ) : null}
         {data && data.truncated ? (
           <p role="status" className="banner">

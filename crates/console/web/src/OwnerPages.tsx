@@ -43,13 +43,13 @@ export function Questions() {
           <h2 id="questions-open">Open</h2>
           {data ? <span className="count">{data.open.length}</span> : null}
         </div>
-        {!data ? <p className="empty">Loading questions…</p> : <ThreadList rows={data.open} empty="No open question." />}
+        {!data ? <p role="status">Loading questions…</p> : <ThreadList rows={data.open} empty="No open question." />}
       </section>
       <section className="card" aria-labelledby="questions-done">
         <div className="card-heading">
           <h2 id="questions-done">Answered or withdrawn</h2>
         </div>
-        {!data ? <p className="empty">Loading questions…</p> : <ThreadList rows={data.done} empty="No answered or withdrawn question." />}
+        {!data ? <p role="status">Loading questions…</p> : <ThreadList rows={data.done} empty="No answered or withdrawn question." />}
       </section>
     </>
   );
@@ -89,7 +89,7 @@ function OwnerForm({ path, csrf, children, submit, onSent, start = false }: {
 export function ConversationList({ filters }: { filters: string }) {
   const { data, isError } = useQuery({ queryKey: ["conversations", filters], queryFn: () => getConversations(filters), refetchInterval: refresh });
   if (isError) return <p role="alert">Could not read the conversations.</p>;
-  if (!data) return <p className="empty">Loading threads…</p>;
+  if (!data) return <p role="status">Loading threads…</p>;
   return <>
     <p className="meta">{data.count} found{data.count > data.threads.length && `, showing ${data.threads.length}`}</p>
     <ThreadList rows={data.threads} empty="No conversation found." />

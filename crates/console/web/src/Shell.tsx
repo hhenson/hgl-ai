@@ -103,6 +103,28 @@ export function Shell({ path, user, csrf, openCount, children }: {
       if (event.key === "Escape") {
         setOpen(false);
         menu.current?.focus();
+        return;
+      }
+      // The open drawer holds focus: Tab cycles inside it, so the reader cannot
+      // wander into the page behind the backdrop.
+      if (event.key !== "Tab") return;
+      const box = sidebar.current;
+      if (!box) return;
+      const nodes = Array.from(
+        box.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (!nodes.length) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && (active === first || !box.contains(active))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (active === last || !box.contains(active))) {
+        event.preventDefault();
+        first.focus();
       }
     };
     document.addEventListener("keydown", onKey);
