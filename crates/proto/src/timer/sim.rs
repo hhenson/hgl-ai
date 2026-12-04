@@ -77,6 +77,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct Stale {
         view: View,
+        created: Created,
         chain: u64,
         pending: Vec<Effect>,
     }
@@ -255,7 +256,7 @@ mod tests {
                 }
                 Who::Stale => {
                     let s = self.stale.as_ref().expect("stale");
-                    (s.view.clone(), s.view.created, s.chain)
+                    (s.view.clone(), s.created, s.chain)
                 }
             };
             let effects = step(&view, &self.env(), ev);
@@ -265,7 +266,7 @@ mod tests {
         /// The former holder resumes the event it was paused in.
         fn stale_resume(&mut self) -> Run {
             let s = self.stale.as_ref().expect("stale");
-            let (pending, ident) = (s.pending.clone(), (s.view.created, s.chain));
+            let (pending, ident) = (s.pending.clone(), (s.created, s.chain));
             self.exec(Who::Stale, None, pending, ident, None)
         }
 
@@ -289,7 +290,7 @@ mod tests {
                     }
                     Some(Cut::Pause(k)) if k == done => {
                         assert_eq!(who, Who::Current);
-                        self.pause_holder(rest.collect(), chain);
+                        self.pause_holder(rest.collect(), created, chain);
                         return Run::Paused;
                     }
                     _ => {}
@@ -663,15 +664,16 @@ mod tests {
         /// and it starts (TIMER-10's recovery runs at a new lease). The former one keeps
         /// what it read and may resume.
         fn takeover(&mut self) {
-            let chain = self.store.seq;
-            self.pause_holder(Vec::new(), chain);
+            let (created, chain) = self.lease.expect("the holder in office has no lease");
+            self.pause_holder(Vec::new(), created, chain);
         }
 
         /// The holder in office pauses with `pending` effects of its event still to carry
         /// out, and a successor takes the lease.
-        fn pause_holder(&mut self, pending: Vec<Effect>, chain: u64) {
+        fn pause_holder(&mut self, pending: Vec<Effect>, created: Created, chain: u64) {
             self.stale = Some(Stale {
                 view: self.store.clone(),
+                created,
                 chain,
                 pending,
             });
@@ -3460,6 +3462,59 @@ mod tests {
         assert_eq!(w.start(true), Run::Done);
         assert_eq!(w.tick(), Run::Done);
         assert!(w.fire().is_some());
+
+        // Bucket recreated as B at sequence n - 1 between events, then the old holder
+        // (still bound to (A, n)) starts a Put and pauses at Cut::Pause(0), where the
+        // successor epoch moves B to n: stale_resume still carries (A, n) and is fenced.
+        let mut w = World::new(call_spec(180));
+        let n = w.store.seq;
+        w.store = View {
+            created: CREATED + 3_000_000,
+            seq: n - 1,
+            ..View::default()
+        };
+        let k = w.client(Command::Put {
+            r#gen: None,
+            spec: call_spec(240),
+        });
+        let r = w.intake[0].clone();
+        assert_eq!(
+            w.run_cut(
+                Who::Current,
+                &Event::Request(r.clone()),
+                Some(Cut::Pause(0))
+            ),
+            Run::Paused
+        );
+        assert_eq!(w.store.seq, n);
+        assert_eq!(w.stale_resume(), Run::Fenced);
+        assert_eq!(w.refused_writes, 1);
+        assert!(
+            w.store.def.is_none() && w.store.st.is_none() && w.answer(&k).is_none(),
+            "nothing landed from stale_resume"
+        );
+
+        // Same ordering through the other stale execution path (`takeover` + `Who::Stale`).
+        let mut w = World::new(call_spec(180));
+        let n = w.store.seq;
+        w.store = View {
+            created: CREATED + 4_000_000,
+            seq: n - 1,
+            ..View::default()
+        };
+        let k = w.client(Command::Put {
+            r#gen: None,
+            spec: call_spec(240),
+        });
+        let r = w.intake[0].clone();
+        w.takeover();
+        assert_eq!(w.store.seq, n);
+        assert_eq!(w.run(Who::Stale, &Event::Request(r), None), Run::Fenced);
+        assert_eq!(w.refused_writes, 1);
+        assert!(
+            w.store.def.is_none() && w.store.st.is_none() && w.answer(&k).is_none(),
+            "nothing landed from Who::Stale"
+        );
     }
 
     /// Review r5 on #816 (delayed receipt): a `deferred` outcome clears an active failure
