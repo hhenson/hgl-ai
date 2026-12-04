@@ -668,7 +668,7 @@ async fn run_restores_sessions_before_the_first_request() {
 #[tokio::test]
 async fn a_turn_record_is_read_by_the_console_only() {
     use hgl_ai_proto::turns::{
-        RECORD_VERSION, TurnAction, TurnRecord, TurnRunbook, TurnTarget, TurnTrigger,
+        RECORD_VERSION, TurnAction, TurnRecord, TurnRunbook, TurnTarget, TurnThinking, TurnTrigger,
     };
     use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
 
@@ -725,7 +725,12 @@ async fn a_turn_record_is_read_by_the_console_only() {
         }],
         summary: Some("Landed #712.".into()),
         error: None,
-        thinking: None,
+        thinking: Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: "Weighed the two receipts.".into(),
+            truncated: false,
+        }),
         runbook: Some(TurnRunbook::new(0)),
         files_changed: 0,
     };

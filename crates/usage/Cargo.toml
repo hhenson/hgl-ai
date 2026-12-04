@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 libc.workspace = true
 hgl-ai-proto.workspace = true
+hgl-ai-config.workspace = true
 chrono.workspace = true
 jiff.workspace = true
 regex.workspace = true

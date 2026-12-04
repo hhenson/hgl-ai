@@ -75,8 +75,44 @@ fn err(o: &Output) -> String {
 
 /// A configuration in `dir`: work root, data dir, and clone URLs pointing into it. The
 /// free-disk gate is off, so the result does not depend on the machine's free space.
+/// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
+    let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    std::collections::BTreeMap::from([
+        (
+            hgl_ai_proto::Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            hgl_ai_proto::Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            hgl_ai_proto::Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
+
 fn config(dir: &Path, hub_url: &str, token_file: &Path) -> (Config, PathBuf) {
     let mut cfg = Config::new("test-host");
+    cfg.models = models();
     cfg.hub.url = hub_url.into();
     cfg.hub.token_file = token_file.display().to_string();
     cfg.paths.work_root = dir.join("work").display().to_string();
@@ -231,7 +267,7 @@ fn seats_are_added_listed_and_removed() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o).trim(),
-        "added w1 implementor codex gpt/gpt-6.2-astra effort high; fallback agy claude/claude-opus-5-5 effort high; restart the bridge service to serve it"
+        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high; restart the bridge service to serve it"
     );
     let o = add(&[
         "w1",
@@ -284,8 +320,8 @@ fn seats_are_added_listed_and_removed() {
     let o = hgl(&p, &["--json", "seat", "list"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
     assert_eq!(v[0]["seat"], "w1");
-    assert_eq!(v[0]["model"], "gpt-6.2-astra");
-    assert_eq!(v[0]["fallback"][0]["model"], "claude-opus-5-5");
+    assert_eq!(v[0]["model"], "gpt-test-frontier");
+    assert_eq!(v[0]["fallback"][0]["model"], "claude-test-frontier");
     assert_eq!(v[1]["family"], "claude");
     assert_eq!(Config::load(&p).unwrap().seats.len(), 2);
 

@@ -275,6 +275,20 @@ pub trait System {
     fn remove_file(&self, p: &Path) -> io::Result<()>;
     /// Remove a directory tree; absent is fine.
     fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
+    /// Atomically rename `from` to `to`.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(from, to)
+    }
+    /// Copy file `from` to `to` (creating parent directories).
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(from, to).map(drop)
+    }
     /// Hold an exclusive lock on `p` until the returned guard is dropped; `WouldBlock` when
     /// another holder has it. A directory is locked itself (opened read-only, so every path to
     /// it names the same lock); anything else is a file, made when absent.
@@ -624,6 +638,22 @@ impl System for DryRun<'_> {
         if self.inner.exists(p) {
             self.say(&format!("would remove {}/", p.display()));
         }
+        Ok(())
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.say(&format!(
+            "would move {} to {}",
+            from.display(),
+            to.display()
+        ));
+        Ok(())
+    }
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.say(&format!(
+            "would copy {} to {}",
+            from.display(),
+            to.display()
+        ));
         Ok(())
     }
     fn owner_uid(&self, p: &Path) -> io::Result<u32> {
@@ -1293,6 +1323,22 @@ pub(crate) mod fake {
                 return Err(io::Error::from(io::ErrorKind::NotFound));
             }
             Ok(PathBuf::from(text))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.guard(from);
+            self.guard(to);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(from, to)
+        }
+        fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.guard(from);
+            self.guard(to);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(from, to).map(drop)
         }
         fn create_secret_file(
             &self,

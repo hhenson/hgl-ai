@@ -145,6 +145,61 @@ pub enum SeatAccess {
     Confined,
 }
 
+fn default_max_dump_age_secs() -> u64 {
+    2 * 3600
+}
+
+/// Off-host backup, landing staging, and restore configuration (`[forge_install.backup]`, FORGE-15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeBackup {
+    /// Git remote URL template on the second host for each repository's mirror
+    /// (for example `ssh://<backup-user>@<backup-host>/<backup-root>/{repo}.git` or a local
+    /// bare repository path `<mirror-root>/{repo}.git`). Supports `{owner}` and `{repo}`.
+    pub mirror_url: String,
+    /// Optional public Git remote URL template synced on release (`release-back.<repo>`,
+    /// for example `ssh://<public-user>@<public-host>/{owner}/{repo}.git` or `<public-root>/{repo}.git`).
+    /// Supports `{owner}` and `{repo}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    /// Where dumps (and the hub store copy when on this host) are sent on the second host:
+    /// a local directory path (`/path`) or a remote target (`user@host:/path`).
+    pub off_host_dir: String,
+    /// Local staging and metadata directory on the forge host (absent: `<data_dir>/backup`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dump_dir: Option<String>,
+    /// Hub JetStream `store_dir` when the hub runs on the same host as the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_store_dir: Option<String>,
+    /// Maximum age of the newest dump in seconds before `doctor` fails (default 7200 = 2 hours).
+    #[serde(default = "default_max_dump_age_secs")]
+    pub max_dump_age_secs: u64,
+}
+
+impl ForgeBackup {
+    /// The mirror remote URL for `owner/repo` (`mirror_url` with `{owner}` and `{repo}` filled in).
+    pub fn mirror_url_for(&self, owner: &str, repo: &str) -> String {
+        self.mirror_url
+            .replace("{owner}", owner)
+            .replace("{repo}", repo)
+    }
+
+    /// The optional public remote URL for `owner/repo` (`public_url` with `{owner}` and `{repo}` filled in).
+    pub fn public_url_for(&self, owner: &str, repo: &str) -> Option<String> {
+        self.public_url
+            .as_deref()
+            .map(|u| u.replace("{owner}", owner).replace("{repo}", repo))
+    }
+
+    /// Local directory where dumps and `latest.json` are staged.
+    pub fn dump_dir_for(&self, s: &ForgeServer) -> std::path::PathBuf {
+        match &self.dump_dir {
+            Some(d) => std::path::PathBuf::from(d),
+            None => std::path::PathBuf::from(s.data_dir.trim_end_matches('/')).join("backup"),
+        }
+    }
+}
+
 impl ForgeServer {
     /// The service manager's command: `systemctl` unless configured.
     pub fn manager(&self) -> &str {
@@ -241,6 +296,9 @@ pub struct ForgeInstall {
     /// This host's own token, checked by `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<ForgeCredential>,
+    /// Off-host backup, landing staging, and restore configuration (FORGE-15).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<ForgeBackup>,
 }
 
 fn default_main() -> String {
@@ -420,6 +478,61 @@ impl ForgeInstall {
             && (!name_ok(&c.user) || c.file.trim().is_empty())
         {
             return bad("credential", "a user and a token file are required");
+        }
+        if let Some(b) = &self.backup {
+            let has_bad_chars = |s: &str| {
+                s.is_empty()
+                    || s.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || s.contains("/../")
+            };
+            let bad_remote_template = |s: &str| {
+                has_bad_chars(s)
+                    || !s.contains("{repo}")
+                    || s.split_once("://").is_some_and(|(_, rest)| {
+                        rest.split('/').next().is_some_and(|a| {
+                            a.contains('@') && a.split('@').next().is_some_and(|u| u.contains(':'))
+                        })
+                    })
+            };
+            if bad_remote_template(&b.mirror_url) {
+                return bad(
+                    "backup.mirror_url",
+                    "expected a template containing {repo} with no whitespace, /../ or embedded password",
+                );
+            }
+            if let Some(p) = &b.public_url
+                && bad_remote_template(p)
+            {
+                return bad(
+                    "backup.public_url",
+                    "expected a template containing {repo} with no whitespace, /../ or embedded password",
+                );
+            }
+            if has_bad_chars(&b.off_host_dir) {
+                return bad(
+                    "backup.off_host_dir",
+                    "expected a path or user@host:/path with no whitespace or /../",
+                );
+            }
+            if let Some(d) = &b.dump_dir
+                && (!d.starts_with('/') || has_bad_chars(d))
+            {
+                return bad(
+                    "backup.dump_dir",
+                    "expected an absolute path with no whitespace or /../",
+                );
+            }
+            if let Some(h) = &b.hub_store_dir
+                && (!h.starts_with('/') || has_bad_chars(h))
+            {
+                return bad(
+                    "backup.hub_store_dir",
+                    "expected an absolute path with no whitespace or /../",
+                );
+            }
+            if b.max_dump_age_secs == 0 {
+                return bad("backup.max_dump_age_secs", "expected a positive duration");
+            }
         }
         Ok(())
     }
@@ -813,6 +926,53 @@ role = "bridge"
             assert_eq!(r.as_str().parse::<ForgeRole>().unwrap(), r);
         }
         assert!("root".parse::<ForgeRole>().is_err());
+    }
+
+    #[test]
+    fn backup_profile_validates_and_expands_mirror_url() {
+        let mut f = sample();
+        f.backup = Some(ForgeBackup {
+            mirror_url: "ssh://backup@second/srv/backup/{owner}/{repo}.git".into(),
+            public_url: Some("ssh://git@public/{owner}/{repo}.git".into()),
+            off_host_dir: "backup@second:/srv/dumps".into(),
+            dump_dir: Some("/var/lib/forgejo/backup".into()),
+            hub_store_dir: Some("/var/lib/hgl-ai/nats".into()),
+            max_dump_age_secs: 7200,
+        });
+        f.validate().unwrap();
+        let b = f.backup.as_ref().unwrap();
+        assert_eq!(
+            b.mirror_url_for("fleet", "hgl-ai"),
+            "ssh://backup@second/srv/backup/fleet/hgl-ai.git"
+        );
+        assert_eq!(
+            b.public_url_for("fleet", "hgl-ai").as_deref(),
+            Some("ssh://git@public/fleet/hgl-ai.git")
+        );
+        assert_eq!(
+            b.dump_dir_for(f.server.as_ref().unwrap()),
+            std::path::PathBuf::from("/var/lib/forgejo/backup")
+        );
+
+        let mut bad = f.clone();
+        bad.backup.as_mut().unwrap().mirror_url = "https://user:pw@second/{repo}.git".into();
+        assert!(bad.validate().unwrap_err().contains("backup.mirror_url"));
+
+        let mut bad = f.clone();
+        bad.backup.as_mut().unwrap().public_url = Some("/srv/public/fixed.git".into());
+        assert!(bad.validate().unwrap_err().contains("backup.public_url"));
+
+        let mut bad = f.clone();
+        bad.backup.as_mut().unwrap().mirror_url = "/srv/backup/fixed.git".into();
+        assert!(bad.validate().unwrap_err().contains("backup.mirror_url"));
+
+        let mut bad = f.clone();
+        bad.backup.as_mut().unwrap().max_dump_age_secs = 0;
+        assert!(
+            bad.validate()
+                .unwrap_err()
+                .contains("backup.max_dump_age_secs")
+        );
     }
 
     /// A configuration with the shared `[forge]` profiles (#847) and this install section.
