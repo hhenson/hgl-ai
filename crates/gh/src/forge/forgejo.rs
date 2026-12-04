@@ -595,10 +595,13 @@ impl ForgejoForge {
             if items.len() > count {
                 return Err(resp(what, "more items than X-Total-Count"));
             }
-            next = reply
-                .link
-                .as_deref()
-                .and_then(|link| exec::next_link(&format!("link: {link}")));
+            next = match reply.link.as_deref() {
+                Some(link) => crate::forge::http::parse_next_links(link)
+                    .map_err(|_| resp(what, "malformed Link header"))?
+                    .into_iter()
+                    .next(),
+                None => None,
+            };
             if let Some(n) = &next
                 && !continuation_in_scope(self.api_base(), n)
             {
