@@ -638,8 +638,9 @@ pub(crate) struct Fleet<'a, G> {
     /// The GitHub-served repositories, read in one batch; `None` when there are none.
     github: Option<github::GithubFleet<'a, G>>,
     /// The Forgejo-served repositories, each through its own profile; `None` when there are
-    /// none.
-    forgejo: Option<forgejo::ForgejoFleet>,
+    /// none. Boxed, as is each of its futures: every fleet read's future, and the
+    /// coordinator's, would otherwise pass the workspace's future-size threshold.
+    forgejo: Option<Box<forgejo::ForgejoFleet>>,
 }
 
 /// Construct the fleet's readers, partitioning the repositories by their provider.
@@ -691,7 +692,10 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        Some(forgejo::ForgejoFleet::new(settings.clone(), repos))
+        Some(Box::new(forgejo::ForgejoFleet::new(
+            settings.clone(),
+            repos,
+        )))
     };
     Ok(Fleet {
         order: settings.repos.clone(),
@@ -713,7 +717,7 @@ impl<'a, G> Fleet<'a, G> {
             order: settings.repos.clone(),
             queue_priority: settings.queue_priority.clone(),
             github,
-            forgejo,
+            forgejo: forgejo.map(Box::new),
         }
     }
 }
@@ -802,8 +806,6 @@ pub(crate) fn merge_backlogs(
     })
 }
 
-// The Forgejo reader's futures are boxed: inline, they would make every fleet read's
-// future (and the coordinator's) larger than the workspace's future-size threshold.
 impl<G: Gh> FleetReads for Fleet<'_, G> {
     async fn open_pull_requests(&self) -> Result<Round> {
         let mut parts = Vec::new();
