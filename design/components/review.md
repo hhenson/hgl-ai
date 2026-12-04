@@ -6,8 +6,8 @@
 
 **Ours.** The pre-checks, what a reviewer does, and the review request and receipt.
 
-When a review happens, at what depth and by which seat is decided by the
-[coordinator's review rules](coordinator.md#review-rules). This page is the review itself.
+This page is the review itself. When one happens, how deep it goes and which seat does it
+are set by the [coordinator's review rules](coordinator.md#review-rules).
 
 ## Flow
 
@@ -23,7 +23,9 @@ flowchart LR
 
 Square boxes spend model tokens. Each stage stops the change before the dearer one runs.
 
-## Pre-checks
+## Required features
+
+### Pre-checks
 
 1. **Known mistakes are caught before review.** A finding that recurs becomes a pre-check
    rule, mechanical wherever it can be. The author gets the result at no reviewer cost.
@@ -32,19 +34,19 @@ Square boxes spend model tokens. Each stage stops the change before the dearer o
    checks the change against a short list (the issue's acceptance, the named rules) before
    a strong reviewer is asked. (O1)
 
-## Model review: what a reviewer does
+### Model review: what a reviewer does
 
-1. **Full review.** The first review of a change reports everything it finds at once. (O1)
-2. **Delta review.** A re-review checks the named findings and their fix, nothing more. A new
-   minor finding becomes a follow-up issue and does not hold the change. (O1)
-3. **Reviewers read, they do not build.** The builder's summary is the evidence that the
+3. **Full review.** The first review of a change reports everything it finds at once. (O1)
+4. **Delta review.** A re-review checks the named findings and their fix, nothing more. A
+   new minor finding becomes a follow-up issue and does not hold the change. (O1)
+5. **Reviewers read, they do not build.** The builder's summary is the evidence that the
    change builds and passes. (O1)
-4. **Starts fresh, tries to break it.** A reviewer has no context from the author's
+6. **Starts fresh, tries to break it.** A reviewer has no context from the author's
    session. It looks for what is wrong, not for what is right. (O3)
-5. **Says what it did not check.** A platform, a path or a claim it could not verify is
+7. **Says what it did not check.** A platform, a path or a claim it could not verify is
    named, not passed over. (O3, O5)
 
-## Protocol
+### Protocol: the request and the receipt
 
 **The request** gives the reviewer:
 
@@ -64,10 +66,11 @@ P3  docs/guide.md:12    old command name (filed as a follow-up)
 Not checked: Windows.
 ```
 
-- The result is clean or findings. Each finding has a place and a severity: P1 blocks, P3 is
-  minor. (O3, O8)
-- It names the seat and the model that wrote it. (O3)
-- Each landing records its rounds of review and any defect that escaped. (O1, O5)
+8. **The result is clean or findings.** Each finding has a place and a severity: P1 blocks,
+   P3 is minor. (O3, O8)
+9. **The receipt names its writer:** the seat and the model. (O3)
+10. **Rounds are recorded.** Each landing records its rounds of review and any defect that
+    escaped. (O1, O5)
 
 ## Never
 

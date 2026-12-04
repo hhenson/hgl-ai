@@ -12,15 +12,17 @@ vendor's CLI.
 
 ## A seat
 
+Three made-up seats:
+
 ```text
 seat   family    model    thinking   cost         capabilities
 w5     claude    opus     high       scarce       implementor [complex; any], architect
-w17    agy       gemini   medium     plentiful    implementor [simple; low]
+w17    gemini    flash    medium     plentiful    implementor [simple; low]
 r13    kimi      k2       high       plentiful    reviewer [standard; ordinary]
 ```
 
-A capability is a role made finer: the role, and for an implementor or a reviewer, the
-[complexity; risk] it can take.
+A capability is a role made finer: the role and, for an implementor or a reviewer, the
+[complexity; risk] it can take. The [roles](roles.md#which-seat) page says who sets them.
 
 ## Required features
 
@@ -32,7 +34,7 @@ A capability is a role made finer: the role, and for an implementor or a reviewe
 3. **Any agent CLI, one interface.** Run a prompt in a given worktree, in a new or continued
    session, and get back the answer, the session and the tokens used. A new vendor is a
    small adapter and a line of configuration. Nothing outside the seat knows the vendor.
-   (O6, O1)
+   (O1, O6)
 4. **The run is visible.** While a seat runs, its state is known: running, waiting on a
    tool, done. So are the time and memory used so far. (O5)
 5. **Limits warn first; only the hard limit stops.** Each run has two limits on time, memory
@@ -45,10 +47,10 @@ A capability is a role made finer: the role, and for an implementor or a reviewe
    So a run that is making progress is not cut off by a fixed number, and a runaway run
    still cannot harm the host. (O1, O2, O4)
 6. **Failures are told apart.** A run says how it ended: done, crashed, stopped at a limit,
-   or refused because the account's allowance is spent (with when it comes back). It
-   retries by itself only where a written rule says the cause is passing, such as a
-   network error or a vendor's rate limit, and it reports those too. Everything else goes
-   up at once. A blind retry rarely helps. (O1, O2)
+   or refused because the account's allowance is spent (with when it comes back). The seat
+   retries by itself only where a written rule says the cause is passing, such as a network
+   error or a vendor's rate limit, and it reports those too. Everything else is reported
+   at once: a blind retry rarely helps. (O1, O2)
 7. **The model sees only what it is given.** The run is sandboxed to the worktree its role
    hands it. (O3, O4)
 8. **Every run is counted.** Tokens, time and the account used are recorded for each run,

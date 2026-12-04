@@ -1,13 +1,13 @@
 # Bridge
 
-**Purpose.** On each host, deliver notes to the right seat, know which seats are live, and
-start, stop and hand over seats. It holds almost no logic of its own.
+**Purpose.** On each host, deliver notes to the right seat, know the state of the host's
+seats, and start, stop and hand over seats. It holds almost no logic of its own.
 
 **Leans on.** The hub for notes. systemd and launchd to run it as a service.
 
 **Ours.** The host's seat table and the delivery of notes to it.
 
-A turn on a work host passes through three layers. The bridge is the bottom one.
+On a work host a turn passes through three layers. The bridge is the outer one.
 
 ```mermaid
 flowchart LR
@@ -20,16 +20,16 @@ flowchart LR
     classDef tool stroke-dasharray: 5 5
 ```
 
-- **[Role](roles.md):** what we want done. It gets the task ready, runs one iteration on
-  its seat, then checks and files the result.
+- **[Role](roles.md):** what we want done. It prepares the task, runs its seat once, then
+  checks and files the result.
 - **[Seat](seats.md):** the worker. One way to run any model and see what it is doing.
 
 ## Required features
 
 1. **Notes reach the right seat.** A note for a seat on this host goes to the role bound to
    that seat, in order. A note for a seat that is not here waits on the hub. (O2)
-2. **An idle seat costs nothing.** The bridge starts a seat's turn only when notes arrive.
-   One batch of notes starts one turn, and a seat runs one turn at a time. (O1)
+2. **An idle seat costs nothing.** A turn starts only when notes arrive. One batch of notes
+   starts one turn, and a seat runs one turn at a time. (O1)
 3. **The host's seats are always known.** Every seat on the host is listed with its state:
    idle, in a turn on which task, waiting, or stopped and why. The owner and the controller
    see it on the hub. (O5)
@@ -37,8 +37,8 @@ flowchart LR
    another host. An upgraded bridge takes over as the running turns finish. No turn is
    killed by an upgrade. (O2)
 5. **Only checked messages go out.** The bridge sends on what a role gives it: results,
-   failures, limit warnings and spent allowances. It sends each to whoever the message
-   names, the controller included. It adds nothing and decides nothing. (O2, O8)
+   failures, limit warnings and spent allowances. Each goes to whoever it names, the
+   controller included. The bridge adds nothing and decides nothing. (O2, O8)
 
 ## Never
 
@@ -48,5 +48,5 @@ flowchart LR
 ## Example
 
 A `review` note arrives on the hub for seat r3. The bridge sees r3 is idle on this host and
-gives the note to the reviewer role bound to r3. When the role hands back a receipt, the bridge
-sends it on. Then it marks r3 idle again.
+gives the note to the reviewer role bound to r3. When the role hands back a receipt, the
+bridge sends it on. Then it marks r3 idle again.

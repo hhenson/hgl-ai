@@ -6,7 +6,7 @@ Each objective has a test the owner can apply by looking, not by reading code.
 
 The fleet spends as few model tokens as it can for each change that reaches `main`.
 
-- **Met when:** the cost of a landed change is measured and falls. An idle agent costs
+- **Met when:** the cost of a landed change is measured and falls. An idle seat costs
   nothing. Routing, building and merging use no model. A typical change lands after one or
   two reviews.
 - **Broken when:** a model does what a rule or a tool could do. A change is reviewed again

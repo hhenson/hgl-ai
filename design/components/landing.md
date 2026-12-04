@@ -3,13 +3,13 @@
 **Purpose.** Get approved changes onto `main` in order, each proven on the `main` it lands
 on, with no model turn.
 
-**Leans on.** The forge's own merge. Forgejo merges a pull request at an exact head commit,
-merges it by itself once its required checks pass, refuses a branch that is behind `main`,
-and holds the right to merge to named identities. hgl-ai sets all of these from its
-configuration (see [forge](forge.md)).
+**Leans on.** The forge's own merge. Forgejo merges a pull request at a named head commit,
+merges it once its required checks pass, refuses a branch that is behind `main`, and gives
+the right to merge to named identities. hgl-ai sets all of these from its configuration
+(see [forge](forge.md)).
 
-**Ours.** The lander: the train, and the checks the forge cannot express. The forge does the
-merge.
+**Ours.** The lander: the train, the checks the forge cannot express, and what follows a
+merge. The forge does the merge.
 
 ## The train
 
@@ -27,34 +27,36 @@ train demo                                   main 9b1c2d0
 ## What does what
 
 ```text
-rule                                        done by
-order, and building on those ahead          lander: the train
-merge at exactly the reviewed commit        forge: merge only at a named head
-builds pass on the current main             forge: required statuses; the lander posts them for the train's builds
-the review the risk needs                   forge: required approvals; lander: which approval counts
-a receipt that carries over a clean merge   lander
-the owner's bar (no open question)          lander, posted as a required status
-the merge itself                            forge
-only the landing identity merges            forge: merge rights on the protected branch
-after the merge: pins, recipes, seats       lander
+rule                                     done by
+order, and building on those ahead       lander: the train
+merge at exactly the reviewed commit     forge: merge only at a named head
+builds pass on the current main          forge: required statuses
+                                         lander: posts them for the train's builds
+the review the risk needs                forge: required approvals
+                                         lander: which approval counts
+a receipt carried over a clean merge     lander: the gate status
+the owner's bar (no open question)       lander: the gate status
+the merge itself                         forge
+only the landing identity merges         forge: merge rights on the protected branch
+after the merge: pins, recipes, seats    lander
 ```
 
 ## Required features
 
-1. **The forge merges.** The lander does not reimplement a merge the forge already does. It
-   readies each change and keeps its statuses and approvals current; the forge merges
-   when they are met. (O1, O7, O8)
+1. **The forge merges.** The lander does not redo a merge the forge can do. It readies each
+   change and keeps its statuses and approvals current. The forge merges when they are
+   met. (O1, O7, O8)
 2. **A train, in Ready order.** Approved changes line up. Each is merged on top of those
    ahead of it and built there. So `main` only gains a change that was built with
    everything ahead of it. The owner can reorder the line. (O2, O3)
-3. **Building ahead.** While the front change waits, the ones behind it are already being
+3. **Building ahead.** While the front change waits, those behind it are already being
    built on the `main` they will land on. When the change ahead lands, the next one is
    brought up to date to exactly the tree it was built as, and its statuses carry over.
    (O1, O2)
-4. **One gate, one answer.** The checks the forge cannot express (a receipt that carried over
-   a clean merge, the review depth its risk needs, no open blocking thread, the owner's
-   bar) are worked out by the lander and posted to the forge as one required status. The
-   answer is "would merge", or one line saying why not. (O3, O5, O8)
+4. **One gate, one answer.** The lander works out the checks the forge cannot express: a
+   receipt that carried over a clean merge, the review depth the risk needs, no open
+   blocking thread, the owner's bar. It posts them to the forge as one required status,
+   the gate status. The answer is "would merge", or one line saying why not. (O3, O5, O8)
 5. **Authors do not chase `main`.** Bringing a change up to date is done by the lander. A
    change that merges cleanly keeps its receipt. Only a real conflict goes back to an
    author, and only for the next change in line. (O1)
@@ -69,8 +71,8 @@ after the merge: pins, recipes, seats       lander
    updated, the recipe is refreshed, the seats are told) is done even if it was
    interrupted. (O2)
 10. **A release is a landing.** The owner asks for a release. The version change goes
-   through the same gate, the owner's tag marks the landed commit, and what was published
-   is checked. (O4, O2)
+    through the same gate, the owner's tag marks the landed commit, and what was published
+    is checked. (O2, O4)
 
 ## Never
 

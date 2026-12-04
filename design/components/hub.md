@@ -12,13 +12,13 @@ state, across machines and vendors.
 1. **A note always arrives, once.** A note sent to a seat is there when the seat next runs,
    even if its host was off or restarting. None is lost and none is acted on twice, so a
    restart never stalls or repeats work. (O2)
-2. **Notes are short and typed.** A note is one of a few kinds: assign, ready, review,
-   receipt, sendback, blocked, question, landed. A note about code names the exact commit.
-   A tool can act on it without a model reading prose. (O1, O8)
+2. **Notes are short and typed.** A note is one of a few kinds, such as assign, ready,
+   review, receipt, sendback, blocked, question and landed. A note about code names the
+   exact commit. A tool can act on it without a model reading prose. (O1, O8)
 3. **One shared picture.** Where `main` is, the open pull requests, who works on what, build
    results, the train and usage are each held once. Services, agents and the console read
    the same copy, so they cannot disagree and nobody spends a turn finding out. (O1, O5)
-4. **Each client writes only what its role allows.** A seat cannot write a build result,
+4. **Each client writes only what it is allowed.** A seat cannot write a build result,
    speak as the owner or pose as another seat. (O3, O4)
 5. **Transport, not record.** Notes expire. Anything that decides a matter is also on the
    forge, so losing the hub's history loses no decision. (O2, O4)

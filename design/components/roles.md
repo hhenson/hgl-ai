@@ -1,28 +1,32 @@
 # Roles
 
 **Purpose.** A role is what we want a worker to do. It holds that work's logic and is bound
-to a [seat](seats.md) with the capability for it. The role gets the task ready before the
-model runs, and checks and files what it produced afterwards. The seat only does the
-thinking.
+to a [seat](seats.md) with the capability for it. The role prepares the task before the
+model runs, then checks and files what the model produced. The seat only does the thinking.
 
 **Leans on.** git for worktrees and branches. The forge's API. The vendors' skill files.
 
-**Ours.** The roles: architect, triage, implementor, reviewer, debugger, controller. The shared steps
-they are built from. Each capability's list of seats. The one skill that teaches agents the
-`hgl-ai` command, and the controller's runbook.
+**Ours.** The roles: architect, triage, implementor, reviewer, debugger, controller. The
+shared steps they are built from. Which seats have which capability. The one skill that
+teaches agents the `hgl-ai` command, and the controller's runbook.
+
+What each role does, and never does, is in the
+[people and roles](../3-architecture.md#people-and-roles) table.
 
 ## Which seat
 
-Triage gives each task its complexity and risk. That names the capability the task needs.
+Triage gives each task its complexity and risk. Those name the capability the task needs.
 The controller decides which seats have each implementor and reviewer capability, and may
 add model family as a further rule. The coordinator then binds the task's role to a free
 seat with that capability.
 
+A made-up grid, to show the shape only (seats shown by family):
+
 ```text
-implementor      low risk       ordinary          sensitive
-simple           agy, kimi      kimi, deepseek    codex
-standard         kimi, codex    codex, claude     claude
-complex          claude         claude            claude (opus)
+implementor      low risk        ordinary          sensitive
+simple           gemini, kimi    kimi, deepseek    gpt
+standard         kimi, gpt       gpt, claude       claude
+complex          claude          claude            claude (opus)
 
 reviewer: the same grid, plus the rule "never the family that wrote it"
 ```
@@ -33,11 +37,13 @@ A task sent back twice for the same finding moves up one complexity.
 
 ```mermaid
 flowchart LR
-    Note([Note from the bridge]) --> Prepare[Prepare<br/>task, branch, context]
-    Prepare --> Run[Run<br/>the bound seat, one iteration]
-    Run --> Finish[Finish<br/>extract, check, commit, clean up]
+    Note([Note from the bridge]) --> Prepare(Prepare<br/>worktree, branch, context)
+    Prepare --> Run[Run<br/>the bound seat, once]
+    Run --> Finish(Finish<br/>extract, check, commit, clean up)
     Finish --> Out([Checked message to the bridge])
 ```
+
+Only the square box spends model tokens.
 
 ## Required features
 
@@ -46,19 +52,18 @@ flowchart LR
 2. **Built from shared steps.** Getting a worktree, updating a branch, gathering an issue's
    context, committing and pushing, opening a pull request and checking output are shared
    steps. A role is those steps in its own order, plus what only it needs. A new role
-   adds a role, not a new bridge. (O6, O8)
-3. **Prepared before the model runs.** The role gets everything ready first, and the seat
-   spends no tokens on it. For an implementor: read the issue, check out its branch in the
-   task's own worktree and bring it up to date. Then add the issue, the notes and the last
-   build summary to the prompt. A reviewer gets a fresh worktree at the exact commit to
-   review. (O1, O2)
+   needs no new bridge. (O6, O8)
+3. **Prepared before the model runs.** The role gets everything ready first, so the seat
+   spends no tokens on it. For an implementor it reads the issue, checks out its branch in
+   the task's own worktree and brings it up to date. Then it adds the issue, the notes and
+   the last build summary to the prompt. A reviewer gets a fresh worktree at the exact
+   commit to review. (O1, O2)
 4. **One worktree for each task.** It is made before the first turn and kept between turns.
    It is removed when the task lands or closes. Work that was not pushed is saved first,
    never thrown away. (O1, O2)
-5. **The role does the forge work.** Commit, push, open the pull request and say Ready are
-   done by the role, not by the model. The model holds no forge credential. So branch
-   names, commits and Ready statements are always right, and no tokens go on forge
-   chores. (O1, O2, O8)
+5. **The role does the forge work.** The role commits, pushes, opens the pull request and
+   says Ready. The model does not, and holds no forge credential. So branch names, commits
+   and Ready statements are always right, and no tokens go on forge chores. (O1, O2, O8)
 6. **Results are checked before they leave.** At the end of the turn the role takes out what
    it must produce and checks it against its form. For an implementor that is a commit and
    a Ready; for a reviewer, a receipt for the exact commit. Only a checked message goes to
@@ -69,19 +74,19 @@ flowchart LR
 8. **Failures carry their task.** When a seat reports a crash, a limit or a spent allowance,
    the role adds the task, the note and what was done so far, and sends it to the
    controller at once. (O2, O5)
-9. **One task and nothing else.** An implementor does what its issue lists, and never
-   builds or tests the code itself: a [builder](builder.md) does. A defect it meets
-   on the way is filed, not fixed. (O1, O8)
+9. **One task and nothing else.** An implementor does what its issue lists. It never builds
+   or tests the code itself: a [builder](builder.md) does. A defect it meets on the way is
+   filed, not fixed. (O1, O8)
 10. **Stop, do not guess.** A role that meets a question its issue or the specification does
-   not settle, or a refusal from a tool, says Blocked and takes its next task. It never
-   works around a refusal. It never settles a question that is the owner's. (O3, O4)
-11. **The controller handles exceptions only.** Beyond deciding which seats have which
-   capability, routine routing, sendbacks and landings do not pass through it. It wakes
-   for what the rules could not handle and takes those in batches: a turn past its soft
-   limit, a crashed turn, a spent allowance. It follows a written runbook that the owner
-   can read. (O1, O5)
+    not settle, or a refusal from a tool, says Blocked and takes its next task. It never
+    works around a refusal. It never settles a question that is the owner's. (O3, O4)
+11. **The controller handles exceptions only.** It decides which seats have which
+    capability. Beyond that, routine routing, sendbacks and landings do not pass through
+    it. It wakes for what the rules could not handle and takes those in batches: a run past
+    its soft limit, a crashed run, a spent allowance. It follows a written runbook that the
+    owner can read. (O1, O5)
 12. **Who did what is always known.** Every change, comment and receipt names the role and
-   the seat that made it. So independence can be checked and cost counted. (O1, O3)
+    the seat that made it. So independence can be checked and cost counted. (O1, O3)
 
 ## Never
 
@@ -92,9 +97,9 @@ flowchart LR
 
 ## Example
 
-Triage marks `demo #42` [standard; ordinary], so it needs the capability implementor
-[standard; ordinary]. The coordinator finds codex seat w9 free with that capability and
-binds the implementor role to it. The role makes the worktree, checks out branch `demo-42`,
-writes a prompt with the issue text and runs w9. The model edits code and ends. The role
-commits, pushes and opens the pull request, checks it has one commit on `demo-42`, and hands
-the bridge one message: `Ready: demo#57 at 4f2a9c1`.
+Triage marks issue `demo #40` [standard; ordinary], so it needs the capability implementor
+[standard; ordinary]. The coordinator finds GPT seat w9 free with that capability and binds
+the implementor role to it. The role makes the worktree, checks out branch `demo-40`, writes
+a prompt with the issue text and runs w9. The model edits code and ends. The role commits,
+pushes and opens pull request `demo #42`, checks it has one commit on `demo-40`, and hands
+the bridge one message: `Ready: demo #42 at 4f2a9c1`.

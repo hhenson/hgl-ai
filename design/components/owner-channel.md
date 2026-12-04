@@ -42,7 +42,7 @@ flowchart LR
    once on the issue it concerns, in the owner's words. Until it is posted it is not a
    rule. Once posted it is not asked again. (O4, O8)
 7. **Only the owner speaks as the owner.** The console needs a sign-in. No agent and no
-   other service can send the owner's words, except the operator relaying them as below.
+   other service can send the owner's words. The operator only relays them (feature 12).
    (O4)
 8. **Design goes to the architect.** A design conversation reaches the architect. Any other
    reaches the controller. (O4)
@@ -55,7 +55,7 @@ flowchart LR
 ## The operator
 
 The operator is a local AI session the owner works with, on the owner's own machine. The
-owner talks to it in plain words; it reads the fleet, does the owner's routine work and
+owner talks to it in plain words. It reads the fleet, does the owner's routine work and
 brings back what needs the owner.
 
 11. **Works the system as the owner's hand.** It reads the state, lands what the rules have

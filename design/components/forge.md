@@ -4,8 +4,8 @@
 merges) at any volume. It is part of hgl-ai, as the hub's NATS is: hgl-ai installs,
 configures and runs it.
 
-**Leans on.** Forgejo, self-hosted, for all of the above. GitHub for the public face, outside
-contributions and publishing. git.
+**Leans on.** Forgejo, self-hosted, for all of the above. GitHub for the public face,
+outside contributions and publishing. git.
 
 **Ours.** The forge's whole configuration and operation. One interface to "a forge". The
 release back to GitHub.
@@ -23,7 +23,7 @@ release back to GitHub.
    what a merge needs, in what order. Wherever the forge can enforce a rule (protected
    branches, required statuses and approvals, merge rights held by one identity), hgl-ai
    sets it to, so a rule holds even if hgl-ai has a bug. What the forge cannot enforce,
-   the landing gate does. (O3, O4, O7)
+   the [landing](landing.md) gate does. (O3, O4, O7)
 4. **On the owner's hardware, at the fleet's volume.** No outside service can throttle, hide
    or suspend the fleet's work. (O2, O4)
 5. **One interface, any forge.** hgl-ai asks a forge for the result it needs: "the open pull
@@ -52,4 +52,4 @@ release back to GitHub.
 The owner sets, in hgl-ai's configuration, that `hgl_spec` needs the owner's approval to
 land. hgl-ai turns that into the forge's branch protection for `hgl_spec`'s `main`:
 required approval, required build status, merge only by the landing identity. Someone later
-loosens the protection by hand; the next `doctor` reports it and puts it back.
+loosens the protection by hand. The next `doctor` reports it and puts it back.
