@@ -2,11 +2,11 @@
 
 Status: agreed by the owner as proposed at 4469ef4c, quoted on hgl-ai#860: HPH,
 2026-12-04: "accept a: Agree as proposed." (thread `q-a27f9b7a`). Not live. Text
-marked *after agreement* answers r6's three findings on that head and its two on
-d06f3712, and was not before the owner; it narrows the three decisions and reverses
-none. Split from hgl-ai#755 (PR #783) on 2026-12-03. `ACCESS-n` and "step n" refer to
-docs/design.md §11; "catalogue" is its §11.4 table. "Forge" is the provider behind the
-port of §12.
+marked *after agreement* answers r6's three findings on that head, its two on
+d06f3712 and its two on c7c65591, and was not before the owner; it narrows the three
+decisions and reverses none. Split from hgl-ai#755 (PR #783) on 2026-12-03. `ACCESS-n`
+and "step n" refer to docs/design.md §11; "catalogue" is its §11.4 table. "Forge" is
+the provider behind the port of §12.
 
 ## Why
 
@@ -79,28 +79,56 @@ no implementor role of a repository with a train switches to `deny` (step 10).
 
 ## What this adds to #755's operations
 
-*After agreement.* One record and no grant: `op.<user>.dec.<repo>.<n>`, under the hub
-user of the bridge that serves the controller's seat, which that user alone writes
-(ACCESS-24). It holds the decisions that bridge took on the pull request, in the order
-it took them: for each the kind (`approve`, `sendback`, `blocked`), the full head, the
-invocation id (for a Blocked, its note's id) and the time. The last entry is the last
-decision.
+*After agreement.* One record, one field and no grant. The record is
+`op.<user>.dec.<repo>.<n>`, under the hub user of the bridge that serves the
+controller's seat, which that user alone writes (ACCESS-24). It holds the decisions
+that bridge took on the pull request, in the order it took them: for each the kind
+(`approve`, `sendback`, `blocked`), the full head, the invocation id (for a Blocked,
+its note's id) and the time. The last entry is the last decision.
 
-A write adds one entry at the end, at the revision just read, and only where the
-record holds no entry with that id. An entry is never written a second time, moved or
-taken out (r6, on d06f3712): a decision once registered keeps its place, whatever was
-registered after it. The record grows by one entry a decision and is not trimmed
-while the pull request is open.
+A write adds one entry at the end, and only where the record holds no entry with that
+id. An entry is never written a second time, moved or taken out (r6, on d06f3712): a
+decision once entered keeps its place, whatever was entered after it. The record
+grows by one entry a decision and is not trimmed while the pull request is open.
 
-| Decision | Written |
+**The invariant** (r6, on c7c65591). An approval is never entered after a decision
+its request did not read. A sendback and a Blocked can only refuse, so either may be
+entered late. The field is `seen`: the bridge that takes an `approve` request up reads
+the record's revision, or that there is no record, and stores it in the request's
+`op.<user>.<id>` (ACCESS-12) before any other write of the operation.
+
+| Decision | Entered |
 | --- | --- |
-| `approve`, `sendback` | with the operation's registration in `it.` (ACCESS-12), before its first forge step. Whoever makes a forge step of it or writes its claim `done` first looks for its id in the whole record under its own user, and adds the entry only where there is none. An operation refused before it registers writes nothing |
-| Blocked | when the controller's bridge admits the signed `blocked` note for that pull request's task, before it acknowledges the note. A note delivered again finds its entry and adds none |
+| `approve` | once its claim is held and before its registration in `it.` (ACCESS-12), in the record `seen` was read from, by a write at `seen` exactly: a create where there was no record |
+| `sendback` | after its rule's check (ACCESS-13) and before its registration in `it.`, at the revision just read, read and written again where the revision has moved |
+| Blocked | when the controller's bridge admits the signed `blocked` note for that pull request's task, before it acknowledges the note, written as a sendback's is. A note delivered again finds its entry and adds none |
+
+Whoever goes on with an `approve` or a `sendback`, its holder or a successor, first
+looks for its entry in the whole record. With none, nothing is registered in `it.` and
+no forge step is made. So the entry is the first write that takes the decision, and no
+stop leaves a registration without one. An operation its rule refuses enters nothing.
+An entry says a decision was taken; its invocation's result says whether it finished.
+
+*An approval the record moved under.* The record is not at `seen` and holds no entry
+of the approval: a decision was entered after the request's read. The approval's place
+against it cannot be proved, so it gets none. Nothing is entered, registered in `it.`
+or posted. The claim's holder ends it `superseded` (ACCESS-12), the result is
+`refused` with `decision-moved`, and the controller is told once. This holds however
+long the stop before the entry lasted. A successor going on with a stored request
+writes at that request's `seen`, never at a revision it read itself; under another hub
+user it cannot write that record and ends the approval the same way. A second command
+that takes the claim over is its own request (ACCESS-11), with its own `seen` and its
+own id in the entry. A sendback with no entry is entered by whoever goes on with it,
+under its own user.
 
 An entry found is left where it is, last or not. So an approval stopped after its
-entry and resumed after a Blocked was admitted adds nothing. It goes on to its forge
-steps and its result as ACCESS-12 has them, since a Blocked sets no field, and its
-`done` permits nothing: the last entry is the Blocked.
+entry and resumed after a Blocked was admitted adds nothing. It goes on to its
+registration, its forge steps and its result as ACCESS-12 has them, since a Blocked
+sets no field, and its `done` permits nothing: the last entry is the Blocked.
+
+Limit, stated and not closed here: the order is the bridge's. A Blocked admitted
+before `seen` was read is before the approval, whether or not the controller's turn
+had read its note. The record does not hold what a turn read.
 
 This is the record that orders an approval, a sendback and a Blocked of one pull
 request: by the order in which the controller's bridge took them, with no sequence
@@ -318,24 +346,34 @@ confirmation and none can cause one:
 - the draft state in the pull request's `it.` is wanted by another
   operation than that approval;
 - the forge shows a Blocked that the approval does not follow (r6, on
-  d06f3712). The pull request's note comments (`note_line`, by
-  `note_authors`, crates/gh/src/bot.rs) are read from the approval's own
-  comment on: the one whose id its invocation record holds (ACCESS-11).
-  A Blocked among them created at or after that comment's time refuses,
-  whatever was posted after it. The latest note comment is not the test:
-  `note_state` gives the last of any kind, and a Ready posted after a
-  Blocked would hide it and approves nothing. Only that approval's
-  comment, named by the controller's record with result `done`, ends the
-  effect of a Blocked before it; an `Approved` comment with no such
-  record ends none. A read that does not find that comment, or is not
-  whole from it on (a long pull request is read from both ends,
-  `comment_gap`, crates/gh/src/table.rs), refuses. A Blocked is posted
-  before its note, and this covers it until the controller's bridge
-  admits the note; from then the record does.
+  d06f3712 and c7c65591). The approval's own comment is the one whose id
+  its invocation record holds (ACCESS-11). The forge gives a comment's
+  creation time in whole seconds, so the test is by second, with times
+  compared as instants. The pull request's note comments (`note_line`,
+  by `note_authors`, crates/gh/src/bot.rs) are read from the last
+  comment created before that comment's second, or from the pull
+  request's first comment, to the end. A Blocked among them created in
+  that second or after it refuses, listed before the approval's comment
+  or after it, and whatever was posted since. Within one second neither
+  the listing nor a comment's id is taken for order. The latest note
+  comment is not the test: `note_state` gives the last of any kind, and
+  a Ready posted after a Blocked would hide it and approves nothing.
+  Only that approval's comment, named by the controller's record with
+  result `done`, ends the effect of a Blocked, and only of one created
+  in an earlier second; an `Approved` comment with no such record ends
+  none. The read refuses where it does not find that comment, where it
+  reaches neither a comment created before that second nor the first
+  comment, and where it is not whole from there on (a long pull request
+  is read from both ends, `comment_gap`, crates/gh/src/table.rs): an
+  unread run could hold a Blocked of that second. It refuses too where
+  the comments read are not in order of creation, which that reach
+  relies on. A Blocked is posted before its note, and this covers it
+  until the controller's bridge admits the note; from then the record
+  does.
 
-The two orders can differ for one pair: a Blocked posted before the
-approval's comment, whose note the controller's bridge admits after that
-approval registered. On the forge the approval follows it, as it follows
+The two orders can differ for one pair: a Blocked posted in a second
+before the approval's comment, whose note the controller's bridge admits
+after that approval was entered. On the forge the approval follows it, as it follows
 any Blocked it answers; in the record the Blocked is last from its
 admission, and from then the confirmation is refused. Each order only
 adds a refusal to the other's.
@@ -354,12 +392,12 @@ one line:
   entry is that approval and its invocation record or its claim is
   absent;
 - `superseded`: the last entry is a sendback or a Blocked, `it.` names a
-  later operation, or the forge shows a Blocked at or after the
-  approval's comment;
+  later operation, or the forge shows a Blocked created in the second of
+  the approval's comment or after it;
 - `not-approved`: anything else. The last entry is an approval at
   another head, the invocation's result or the claim is not `done`, two
   users' records differ, or the approval's comment is not found or the
-  read after it is not whole.
+  read does not cover its second and all after it.
 
 Decision 2 keeps the first and the third from arising in a train that
 was switched as step 10 requires, and the handoff (below) is the way out
@@ -566,12 +604,22 @@ Scripted time and a scripted forge unless marked live (NATS JetStream).
   forge account, with no record of it: `superseded`.
 - A Blocked the approval answers: a Blocked posted and admitted, then a Ready, then the
   approval at `to`, finished: the record's last entry is the approval, the Blocked
-  comment precedes the approval's, and one `reset-confirm` is sent.
-- A Blocked created in the same second as the approval's comment: `superseded`. The
-  approval's comment absent from the comments read, and a read with an unread run after
-  it: `not-approved`. None is sent in each.
-- A Blocked posted before the approval's comment, its note admitted after the approval
-  finished: a refusal handled before the admission gets one `reset-confirm`; one
+  comment was created a second before the approval's, and one `reset-confirm` is sent.
+- The tied second (r6, on c7c65591): a Blocked posted and its note not admitted, listed
+  immediately before the approval's comment and created in the same second:
+  `superseded`, zero sent by the counter. With the read begun at the approval's comment
+  one is sent, which fails the case. The same Blocked listed immediately after the
+  approval's comment: `superseded`. A Blocked, a Ready and the approval's comment all of
+  one second: `superseded`.
+- The reach of the read: the approval's comment is the first of the late comments read
+  and those before it are unread: `not-approved`, with no Blocked among the comments
+  read. The same where the late comments begin with a Ready of the approval's second,
+  where the approval's comment is absent from the comments read, with an unread run
+  after it, and with comments read out of order of creation. None is sent in each.
+- With an unread run that ends at a comment of an earlier second, and the read whole
+  from that comment on with no Blocked in it, one `reset-confirm` is sent.
+- A Blocked posted a second before the approval's comment, its note admitted after the
+  approval finished: a refusal handled before the admission gets one `reset-confirm`; one
   handled after it finds the Blocked last in the record, `superseded`, and none is
   sent.
 - What only refuses: with both permitting records in place, a claim that is absent
@@ -579,16 +627,45 @@ Scripted time and a scripted forge unless marked live (NATS JetStream).
   operation wants (`superseded`): none is sent in each.
 - Two users accepted for the controller's seat, one whose record ends with the approval
   and one whose record ends with an older sendback: `not-approved`, none is sent.
-- The decision record's order, by a stop after each write: an `approve` stopped after
-  its registration in `it.` and before its entry makes no forge step on restart until
-  the entry is written; a successor that finishes the claim finds or writes the entry
-  first; an `approve` refused for a head that is not the pull request's writes none
-  and leaves the earlier entry.
+- The decision record's order, by a stop after each write of an `approve`, nothing else
+  entered meanwhile: stopped after its request with `seen` and before its entry, the
+  restart enters it at `seen`, registers in `it.` and goes on to `done`, and one
+  `reset-confirm` is sent. Stopped after its entry and before its registration, the
+  restart finds the entry, adds none and registers. With the entry's write held back
+  by the scripted store, no registration and no forge step is made. An `approve`
+  refused for a head that is not the pull request's enters nothing and leaves the
+  earlier entry.
+- The Blocked in the first gap (r6, on c7c65591): an `approve` stopped after its request
+  and its claim and before its entry; a `blocked` note for the pull request's task is
+  then admitted and entered, with the draft state unchanged; the approval is resumed.
+  The record is not at `seen`: the approval enters nothing, registers nothing in `it.`,
+  posts no comment and sets no label, its claim ends `superseded`, its result is
+  `refused` with `decision-moved`, and the controller is told once. The record ends
+  with the Blocked and holds no entry of the approval. With a `not-last-pushed`
+  refusal for a reset of that pull request to that head then admitted, zero
+  `reset-confirm` are sent, by the counter: `superseded`.
+- That case fails, the approval ending `done` as the last entry with its comment after
+  the Blocked and one `reset-confirm` sent, under each of: the entry written at the
+  revision read on resuming; the registration made before the entry, with the stop
+  between the two.
+- The same result as that case: with a sendback entered in the gap; with a successor
+  bridge of that user resuming; with a successor under another accepted user, which
+  enters nothing in either record; with the Blocked entered between the read of `seen`
+  and the write that stores it.
+- A second `approve` command at that head, asked after the Blocked was entered, takes
+  over a claim whose holder stopped before its entry: its entry carries its own id at
+  its own `seen` and follows the Blocked, it ends `done`, and one `reset-confirm` is
+  sent, as for any Blocked the approval answers.
+- An approval and a Blocked at once, live for the revision: the `approve`'s entry and
+  the admission of a Blocked both write at revision n. With the Blocked's write first
+  the approval's fails and the approval ends `decision-moved`. With the approval's
+  first the Blocked's fails, is read again and is entered after it. Zero
+  `reset-confirm` in both.
 - The approval recovered after a Blocked (r6, on d06f3712): an `approve` stopped after
-  its entry and before its first forge step; a `blocked` note for the pull request's
-  task is then admitted, so the record holds the approval and after it the Blocked,
-  with the draft state unchanged; the approval is resumed. It finds its entry, adds
-  none, makes its forge steps and ends `done`. Its comment follows the Blocked on the
+  its entry, before its registration and then before its first forge step; a `blocked`
+  note for the pull request's task is then admitted, so the record holds the approval
+  and after it the Blocked, with the draft state unchanged; the approval is resumed. It
+  finds its entry, adds none, makes its forge steps and ends `done`. Its comment follows the Blocked on the
   forge, so the record alone refuses: it still ends with the Blocked, `superseded`,
   none is sent. With the entry written again where it is not the last, one is sent,
   which fails the case. The same result with a successor bridge of that user finishing
