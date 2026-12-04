@@ -5,8 +5,43 @@ use crate::{Output, System};
 use hgl_ai_config::{Binding, SeatConfig, SingleUser};
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+/// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+fn models() -> BTreeMap<Family, hgl_ai_config::TierModels> {
+    let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    BTreeMap::from([
+        (
+            Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
 
 #[derive(Default)]
 struct Jobs {
@@ -95,6 +130,7 @@ impl Fixture {
             .unwrap();
         }
         let mut cfg = Config::new("client");
+        cfg.models = models();
         cfg.github.note_authors.push("fleet".into());
         cfg.single_user = Some(SingleUser {
             fleet_bot: "fleet".into(),
@@ -178,6 +214,63 @@ async fn install_and_reinstall_keep_the_host_power_policy() {
             let staged = Config::load(&state(&f.sys).join("config.toml")).unwrap();
             assert_eq!(staged.power, power);
             assert_eq!(staged.node_policy(), source.node_policy());
+        }
+    }
+}
+
+#[tokio::test]
+async fn install_stages_named_forge_profiles_through_both_config_writers() {
+    for explicit_legacy in [false, true] {
+        let f = Fixture::new();
+        let mut source = crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
+        source.github.repos = vec!["hgl-compiler".into()];
+        let clone_url = "https://forge.example.test/root/{owner}/{repo}.git";
+        source.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("internal".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "internal".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "acme".into(),
+                    web_base: "https://forge.example.test/root".into(),
+                    api_base: "https://forge.example.test/root/api/v1".into(),
+                    clone_url: clone_url.into(),
+                },
+            )]),
+            repos: std::collections::BTreeMap::new(),
+        });
+        if explicit_legacy {
+            source.github.owner = "acme".into();
+            source.github.clone_url = clone_url.into();
+            source.github.web_url = "https://forge.example.test/root".into();
+        } else {
+            source.github.owner = hgl_ai_config::default_legacy_owner();
+            source.github.clone_url = hgl_ai_config::default_clone_url();
+            source.github.web_url.clear();
+            source.github.legacy_presence = Default::default();
+        }
+        crate::save_config(&f.sys, f.sys.env(), &source).unwrap();
+        crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
+
+        f.install(false).await.unwrap();
+        let path = state(&f.sys).join("config.toml");
+        let staged = Config::load(&path).unwrap();
+        let resolved = staged.resolve_forge_repo("hgl-compiler").unwrap();
+        assert_eq!(resolved.owner, "acme");
+        assert_eq!(
+            resolved.clone_url,
+            "https://forge.example.test/root/acme/hgl-compiler.git"
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        if explicit_legacy {
+            assert!(text.contains("owner = \"acme\""));
+            assert!(
+                text.contains("clone_url = \"https://forge.example.test/root/{owner}/{repo}.git\"")
+            );
+            assert_eq!(staged.github.web_url, "https://forge.example.test/root");
+        } else {
+            assert!(!text.contains("owner = \"hhenson\""));
+            assert!(!text.contains("clone_url = \"https://github.com/{owner}/{repo}.git\""));
         }
     }
 }
@@ -267,6 +360,15 @@ async fn single_user_checks_all_file_logins_including_fallbacks() {
     fs::remove_file(config).unwrap();
     f.install(false).await.unwrap();
     cfg.seats[0].fallback.push(binding(Runtime::Kimi));
+    cfg.usage.kimi = Some(hgl_ai_config::usage::KimiUsage {
+        managed: "managed:kimi-code".into(),
+        default_region: "mainland".into(),
+        regions: vec![hgl_ai_config::usage::KimiRegion {
+            name: "mainland".into(),
+            base: "https://api.kimi.example.test/coding/v1".into(),
+            oauth_host: None,
+        }],
+    });
     crate::save_config(&f.sys, f.sys.env(), &cfg).unwrap();
     assert!(f.install(false).await.is_err());
     let kimi = root.join("cli-home/.kimi-code");

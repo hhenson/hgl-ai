@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod fleet;
+pub mod forge;
+pub mod forge_install;
 pub mod github;
+pub mod release;
 pub mod turns;
 mod work_labels;
 pub use work_labels::{WorkLabel, WorkLabels};
@@ -18,14 +21,23 @@ mod owner;
 pub mod provider;
 pub mod screen;
 pub mod slack;
+pub mod usage;
 pub use builder::{Builder, Remote};
 pub use console::{
     AppleOAuth, Console, GithubOAuth, GoogleOAuth, Identity, Ids, LinkedEntry, Member, Notify,
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
+pub use forge::{
+    Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ResolvedProfile, ResolvedRepo,
+};
+pub use forge_install::{
+    ForgeBackup, ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser,
+    InstallTarget, SeatAccess, parse_version,
+};
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
+pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};
 pub use turns::Turns;
 
 #[derive(Debug, thiserror::Error)]
@@ -108,11 +120,18 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "Power::is_default")]
     pub power: Power,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_github")]
     pub github: Github,
+    /// Named forge destinations and per-repository selection. Absent retains legacy `[github]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Forge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseConfig>,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
-    #[serde(default = "default_models")]
+    /// The tier models each family may run; deployment values live in
+    /// `examples/hgl-host.toml`, never in code (hgl-ai#850).
+    #[serde(default)]
     pub models: BTreeMap<Family, TierModels>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile: BTreeMap<String, Profile>,
@@ -139,6 +158,14 @@ pub struct Config {
     /// The Slack Q&A adapter (server side only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<slack::Slack>,
+    /// How this host installs, provisions and checks the internal forge
+    /// (docs/install-profiles.md, Forge; design §12). Private to the install: the shared
+    /// `[forge]` profiles belong to the resolver (hgl-ai#847).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_install: Option<forge_install::ForgeInstall>,
+    /// Usage collector origins (PROTO-23); Kimi's are required to collect Kimi.
+    #[serde(default)]
+    pub usage: usage::Usage,
     /// On a hub host whose server side runs as its own OS user (the client's
     /// configuration): that user, for `server status` and `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,7 +381,8 @@ pub struct Limits {
     /// dry first.
     #[serde(default)]
     pub reclaim: Reclaim,
-    /// Decimal GB a task tree's idle `build` directory may use before the pass selects it.
+    /// Decimal GB a task tree's `build` directory may use before disk alerts name it and
+    /// the idle reclaim pass selects it.
     #[serde(default = "default_target_budget_gb")]
     pub target_budget_gb: u64,
 }
@@ -396,9 +424,31 @@ impl Default for Limits {
     }
 }
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct LegacyGithubPresence {
+    owner: bool,
+    clone_url: bool,
+    web_url: bool,
+}
+
+// Presence is deserialization bookkeeping, not a configuration value. Values and their
+// resolved behavior are what Config/Github equality compares.
+impl PartialEq for LegacyGithubPresence {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for LegacyGithubPresence {}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Github {
+    /// Legacy fleet owner. Omitted values retain compatibility; `[forge]` overrides resolution.
+    #[serde(
+        default = "default_legacy_owner",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub owner: String,
     pub repos: Vec<String>,
     pub branch_prefix: String,
@@ -501,12 +551,13 @@ pub struct Github {
     pub release: ReleaseWatch,
     #[serde(default = "github::tap", skip_serializing_if = "github::is_tap")]
     pub tap: Tap,
-    /// Clone URL template; `{owner}` and `{repo}` are replaced.
-    #[serde(default = "default_clone_url")]
+    /// Legacy clone URL template; `{owner}` and `{repo}` are replaced.
+    #[serde(
+        default = "default_clone_url",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub clone_url: String,
-    /// The forge's web root: issue, pull request and commit links are built under it.
-    /// Empty means the console links nothing. `examples/hgl-github.toml` records today's
-    /// value.
+    /// Legacy forge web root. Empty when migrated to `[forge]` or when console links are disabled.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub web_url: String,
     /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
@@ -519,10 +570,32 @@ pub struct Github {
     /// Delegate agent-initiated landings to the fixed, separately installed sudo helper.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landing_via_sudo: bool,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub legacy_presence: LegacyGithubPresence,
 }
 
 pub fn default_clone_url() -> String {
     "https://github.com/{owner}/{repo}.git".into()
+}
+
+pub fn default_legacy_owner() -> String {
+    "hhenson".into()
+}
+
+fn deserialize_github<'de, D>(deserializer: D) -> std::result::Result<Github, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = toml::Value::deserialize(deserializer)?;
+    let legacy_presence = LegacyGithubPresence {
+        owner: value.get("owner").is_some(),
+        clone_url: value.get("clone_url").is_some(),
+        web_url: value.get("web_url").is_some(),
+    };
+    let mut github = Github::deserialize(value).map_err(serde::de::Error::custom)?;
+    github.legacy_presence = legacy_presence;
+    Ok(github)
 }
 
 impl Github {
@@ -601,7 +674,7 @@ fn is_default_controller_inbox_overdue(value: &str) -> bool {
 impl Default for Github {
     fn default() -> Self {
         Github {
-            owner: "hhenson".into(),
+            owner: default_legacy_owner(),
             repos: [
                 "hgl-compiler",
                 "hgl_spec",
@@ -640,6 +713,7 @@ impl Default for Github {
             token_file: None,
             merge_token_file: None,
             landing_via_sudo: false,
+            legacy_presence: LegacyGithubPresence::default(),
         }
     }
 }
@@ -661,33 +735,6 @@ impl TierModels {
             Tier::Fast => &self.fast,
         }
     }
-}
-
-pub fn default_models() -> BTreeMap<Family, TierModels> {
-    let m = |f: &str, b: &str, s: &str| TierModels {
-        frontier: f.into(),
-        balanced: b.into(),
-        fast: s.into(),
-    };
-    BTreeMap::from([
-        (
-            Family::Claude,
-            m("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
-        ),
-        (Family::Gpt, m("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna")),
-        (
-            Family::Gemini,
-            m("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"),
-        ),
-        (
-            Family::Kimi,
-            m(
-                "kimi-code/k3.1-pro",
-                "kimi-code/k3",
-                "kimi-code/kimi-for-coding",
-            ),
-        ),
-    ])
 }
 
 /// Named model provider used by a seat.
@@ -750,29 +797,9 @@ impl SeatConfig {
 #[serde(deny_unknown_fields)]
 pub struct Screen {
     pub credential_file: String,
-    #[serde(default = "screen_bindings")]
+    /// The screen's runtime/model bindings; deployment values live in
+    /// `examples/hgl-host.toml`, never in code (hgl-ai#850).
     pub bindings: Vec<Binding>,
-}
-
-fn screen_bindings() -> Vec<Binding> {
-    vec![
-        Binding {
-            profile: None,
-            runtime: Runtime::Codex,
-            family: None,
-            tier: None,
-            model: Some("gpt-6.1-terra".into()),
-            effort: Some("low".into()),
-        },
-        Binding {
-            profile: None,
-            runtime: Runtime::Claude,
-            family: None,
-            tier: Some(Tier::Fast),
-            model: None,
-            effort: None,
-        },
-    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -958,6 +985,72 @@ fn toml_str(s: &str) -> String {
 }
 
 impl Config {
+    /// `[forge_install]` resolved against the shared forge profiles (hgl-ai#847): the profile it
+    /// serves gives the owner and the address, and the repositories are those of `[github] repos`
+    /// that resolve to that profile (all of them with no `[forge]`, as the legacy inventory).
+    /// `Ok(None)` when this host installs no forge.
+    pub fn resolve_forge_install(&self) -> Result<Option<forge_install::ForgeInstall>> {
+        let Some(f) = &self.forge_install else {
+            return Ok(None);
+        };
+        let target = match (&f.profile, &self.forge) {
+            (Some(id), Some(_)) => {
+                let p = self.resolve_forge_profile(id)?;
+                if p.provider != forge::ForgeProvider::Forgejo {
+                    return Err(ConfigError::Invalid(format!(
+                        "forge_install.profile: {id} is a {} profile; the install makes a Forgejo",
+                        p.provider.as_str()
+                    )));
+                }
+                let mut repos = Vec::new();
+                let mut clone_urls = std::collections::BTreeMap::new();
+                for repo in &self.github.repos {
+                    let r = self.resolve_forge_repo(repo)?;
+                    if r.profile_id != *id {
+                        continue;
+                    }
+                    if r.owner != p.owner {
+                        return Err(ConfigError::Invalid(format!(
+                            "forge.repos.{repo}: owner {} differs from profile {id}'s {}; one installation serves one owner",
+                            r.owner, p.owner
+                        )));
+                    }
+                    clone_urls.insert(repo.clone(), r.clone_url.clone());
+                    repos.push(repo.clone());
+                }
+                forge_install::InstallTarget {
+                    owner: p.owner,
+                    web_base: p.web_base,
+                    api_base: p.api_base,
+                    clone_urls,
+                    repos,
+                    bounded: true,
+                }
+            }
+            (Some(id), None) => {
+                return Err(ConfigError::Invalid(format!(
+                    "forge_install.profile {id} needs a [forge] table"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "[forge] is configured: set forge_install.profile to the profile this installation serves".into(),
+                ));
+            }
+            (None, None) => forge_install::InstallTarget {
+                owner: self.github.owner.clone(),
+                repos: self.github.repos.clone(),
+                ..forge_install::InstallTarget::default()
+            },
+        };
+        f.resolve(&target).map(Some).map_err(ConfigError::Invalid)
+    }
+
+    /// [`Config::resolve_forge_install`], or `None` when there is none or it does not resolve.
+    pub fn forge_install_resolved(&self) -> Option<forge_install::ForgeInstall> {
+        self.resolve_forge_install().ok().flatten()
+    }
+
     /// A fresh configuration for `host` with defaults everywhere else.
     pub fn new(host: impl Into<String>) -> Self {
         Config {
@@ -968,8 +1061,10 @@ impl Config {
             limits: Limits::default(),
             power: Power::default(),
             github: Github::default(),
+            forge: None,
+            release: None,
             precheck: Precheck::default(),
-            models: default_models(),
+            models: BTreeMap::new(),
             profile: BTreeMap::new(),
             seats: Vec::new(),
             controller: Default::default(),
@@ -980,6 +1075,8 @@ impl Config {
             turns: Turns::default(),
             console: None,
             slack: None,
+            forge_install: None,
+            usage: usage::Usage::default(),
             server_user: None,
             builder: Builder::default(),
             bridge: Bridge::default(),
@@ -1012,10 +1109,27 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Validate and serialize, omitting legacy defaults that a named profile replaces.
+    pub fn to_toml(&self) -> Result<String> {
+        self.validate()?;
+        let mut output = self.clone();
+        if output.forge.is_some() {
+            if !output.github.legacy_presence.owner && output.github.owner == default_legacy_owner()
+            {
+                output.github.owner.clear();
+            }
+            if !output.github.legacy_presence.clone_url
+                && output.github.clone_url == default_clone_url()
+            {
+                output.github.clone_url.clear();
+            }
+        }
+        toml::to_string_pretty(&output).map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+
     /// Write atomically (temporary file, then rename), creating the directory.
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
-        let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        let text = self.to_toml()?;
         let w = |source| ConfigError::Write {
             path: path.into(),
             source,
@@ -1089,6 +1203,29 @@ impl Config {
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
+        if let Some(release) = &self.release {
+            release.validate().map_err(ConfigError::Invalid)?;
+            if let Some(profile_id) = &release.profile {
+                let exists = self
+                    .forge
+                    .as_ref()
+                    .is_some_and(|f| f.profiles.contains_key(profile_id));
+                if !exists {
+                    return Err(ConfigError::Invalid(format!(
+                        "release.profile references unknown forge profile {profile_id:?}"
+                    )));
+                }
+            }
+            if let Some(forge) = &self.forge {
+                for profile_id in release.credentials.keys() {
+                    if !forge.profiles.contains_key(profile_id) {
+                        return Err(ConfigError::Invalid(format!(
+                            "release.credentials.{profile_id} references unknown forge profile {profile_id:?}"
+                        )));
+                    }
+                }
+            }
+        }
         self.turns.validate().map_err(ConfigError::Invalid)?;
         fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
@@ -1129,10 +1266,20 @@ impl Config {
                 ));
             }
             let bot = &policy.fleet_bot;
+            let legacy_owner_selected = self.forge.is_none()
+                || self.github.legacy_presence.owner
+                || self.github.owner != default_legacy_owner();
+            let bot_is_owner = (legacy_owner_selected
+                && !self.github.owner.is_empty()
+                && bot.eq_ignore_ascii_case(&self.github.owner))
+                || self
+                    .resolve_forge_repos()?
+                    .values()
+                    .any(|repo| bot.eq_ignore_ascii_case(&repo.owner));
             if bot.is_empty()
                 || bot.len() > 39
                 || !bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                || bot.eq_ignore_ascii_case(&self.github.owner)
+                || bot_is_owner
                 || !self
                     .github
                     .note_authors
@@ -1245,6 +1392,7 @@ impl Config {
         self.github
             .validate_repo_names()
             .map_err(ConfigError::Invalid)?;
+        self.validate_forge()?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
@@ -1266,6 +1414,11 @@ impl Config {
         if let Some(s) = &self.slack {
             s.validate().map_err(ConfigError::Invalid)?;
         }
+        if let Some(f) = &self.forge_install {
+            f.validate().map_err(ConfigError::Invalid)?;
+            self.resolve_forge_install()?;
+        }
+        self.usage.validate().map_err(ConfigError::Invalid)?;
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [
             &self.limits.stale_after,
@@ -1500,6 +1653,26 @@ host = "build-1"
 url = "nats://hub:4222"
 token_file = "~/.config/hgl-ai/hub.token"
 
+[models.claude]
+frontier = "claude-test-frontier"
+balanced = "claude-test-balanced"
+fast = "claude-test-fast"
+
+[models.gpt]
+frontier = "gpt-test-frontier"
+balanced = "gpt-test-balanced"
+fast = "gpt-test-fast"
+
+[models.gemini]
+frontier = "gemini-test-frontier"
+balanced = "gemini-test-balanced"
+fast = "gemini-test-fast"
+
+[models.kimi]
+frontier = "kimi-test/frontier"
+balanced = "kimi-test/balanced"
+fast = "kimi-test/fast"
+
 [[seat]]
 name = "w1"
 role = "implementor"
@@ -1512,7 +1685,7 @@ fallback = [{ runtime = "agy", family = "claude", tier = "frontier" }]
 name = "r1"
 role = "reviewer"
 runtime = "agy"
-model = "claude-opus-5-5-high"
+model = "claude-test-frontier-high"
 "#;
 
     #[test]
@@ -1567,11 +1740,14 @@ model = "deepseek-flash[1m]"
         assert_eq!(c.paths, Paths::default());
         let w1 = c.seat("w1").unwrap();
         let r = c.resolve(&w1.binding).unwrap();
-        assert_eq!((r.family, r.model.as_str()), (Family::Gpt, "gpt-6.2-astra"));
+        assert_eq!(
+            (r.family, r.model.as_str()),
+            (Family::Gpt, "gpt-test-frontier")
+        );
         let f = c.resolve(&w1.fallback[0]).unwrap();
         assert_eq!(
             (f.runtime, f.family, f.model.as_str()),
-            (Runtime::Agy, Family::Claude, "claude-opus-5-5")
+            (Runtime::Agy, Family::Claude, "claude-test-frontier")
         );
         let r1 = c.resolve(&c.seat("r1").unwrap().binding).unwrap();
         assert_eq!(
@@ -1678,7 +1854,7 @@ model = "deepseek-flash[1m]"
 
     #[test]
     fn headless_is_for_a_controller() {
-        let t = "host = \"h\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"fast\"\nheadless = true\n";
+        let t = "host = \"h\"\n[models.gpt]\nfrontier = \"gpt-test-frontier\"\nbalanced = \"gpt-test-balanced\"\nfast = \"gpt-test-fast\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"fast\"\nheadless = true\n";
         let c: Config = toml::from_str(t).unwrap();
         assert!(c.validate().is_err());
         let c: Config = toml::from_str(&t.replace("implementor", "controller")).unwrap();
@@ -1747,7 +1923,7 @@ model = "deepseek-flash[1m]"
     }
 
     #[test]
-    fn clone_url_default_and_template() {
+    fn clone_url_legacy_default_and_template() {
         let g: Github = toml::from_str(
             "owner = \"hhenson\"\nrepos = []\nbranch_prefix = \"codex/\"\nwrapper = \"w\"\n",
         )
@@ -1907,7 +2083,6 @@ anchor = "x"
         cfg.validate().unwrap();
         let mut expected = Github {
             spec_repos: vec!["hgl_spec".into(), "hgl_core".into()],
-            web_url: "https://github.com".into(),
             ..Github::default()
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
@@ -1922,5 +2097,118 @@ anchor = "x"
         assert!(
             saved.contains("pin_branch") && saved.contains("pins") && saved.contains("tier3_paths")
         );
+    }
+
+    #[test]
+    fn hgl_host_example_carries_models_screen_slack_and_kimi_origins() {
+        let text = format!(
+            "host = \"example\"\n{}",
+            include_str!("../../../examples/hgl-host.toml")
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        let tier = Binding {
+            profile: None,
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(cfg.resolve(&tier).unwrap().model, "claude-opus-5-5");
+        let screen = cfg.screen.as_ref().unwrap();
+        assert_eq!(screen.bindings.len(), 2);
+        assert_eq!(screen.bindings[0].model.as_deref(), Some("gpt-6.1-terra"));
+        let slack = cfg.slack.as_ref().unwrap();
+        assert_eq!(slack.api_base, "https://slack.com/api");
+        assert_eq!(slack.permalink_origins, [".slack.com"]);
+        let kimi = cfg.usage.kimi.as_ref().unwrap();
+        assert_eq!(kimi.managed, "managed:kimi-code");
+        assert_eq!(
+            kimi.origin(Some("https://api.kimi.com/coding/v1"), None)
+                .unwrap(),
+            "https://api.kimi.com/coding/v1"
+        );
+        assert_eq!(
+            kimi.origin(None, Some("https://auth.kimi.ai")).unwrap(),
+            "https://api.kimi.ai/coding/v1"
+        );
+    }
+
+    #[test]
+    fn another_fleet_selects_its_own_models_screen_bindings_and_origins() {
+        let text = r#"
+host = "fleet-b"
+[models.claude]
+frontier = "b-frontier"
+balanced = "b-balanced"
+fast = "b-fast"
+[models.kimi]
+frontier = "kimi-b/frontier"
+balanced = "kimi-b/balanced"
+fast = "kimi-b/fast"
+[screen]
+credential_file = "unused"
+bindings = [
+  { runtime = "codex", model = "b-screen-model" },
+  { runtime = "kimi", tier = "frontier" },
+]
+[slack]
+team = "TB"
+channel = "CB"
+user = "UB"
+handle = "B Owner"
+api_base = "https://api.example.test/slack"
+permalink_origins = ["fleet-a.example.test", "fleet-b.example.test"]
+[usage.kimi]
+managed = "managed:kimi-b"
+default_region = "b"
+[[usage.kimi.regions]]
+name = "b"
+base = "https://api.kimi-b.example.test/coding/v1"
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let tier = Binding {
+            profile: None,
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Balanced),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(cfg.resolve(&tier).unwrap().model, "b-balanced");
+        let screen = cfg.screen.as_ref().unwrap();
+        assert_eq!(screen.bindings[0].model.as_deref(), Some("b-screen-model"));
+        let kimi_binding = Binding {
+            profile: None,
+            runtime: Runtime::Kimi,
+            family: None,
+            tier: Some(Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(cfg.resolve(&kimi_binding).unwrap().model, "kimi-b/frontier");
+        let kimi = cfg.usage.kimi.as_ref().unwrap();
+        assert_eq!(
+            kimi.origin(Some("https://api.kimi-b.example.test/coding/v1"), None)
+                .unwrap(),
+            "https://api.kimi-b.example.test/coding/v1"
+        );
+        assert!(
+            kimi.origin(Some("https://api.kimi.com/coding/v1"), None)
+                .is_err()
+        );
+        let slack = cfg.slack.as_ref().unwrap();
+        for link in [
+            "https://fleet-a.example.test/archives/CB/p1",
+            "https://fleet-b.example.test/archives/CB/p2",
+        ] {
+            assert!(slack::valid_permalink(link, &slack.permalink_origins));
+        }
+        assert!(!slack::valid_permalink(
+            "https://qa.example.test/archives/CB/p1",
+            &slack.permalink_origins
+        ));
     }
 }

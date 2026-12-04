@@ -8,13 +8,21 @@ use regex::Regex;
 
 use super::{Found, Outcome, Parsed, Severity, TestCase, clip, lines};
 
+/// `N/M Test #k: name <dot padding>[reason]***Status[ reason] <time> sec`. The name can
+/// hold spaces and a failure can carry text on either side of the `***` (a signal, a
+/// `FAIL_REGULAR_EXPRESSION` reason), so the line splits at its dot padding and the tail
+/// is classified fail-open: only `Passed` is a pass, a `Skipped`/`Disabled` status a
+/// skip, and everything else a failure. The time is optional because CTest splits a long
+/// reason over lines.
 static RESULT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*\d+/\d+ Test\s+#\d+: (?P<name>\S+) \.*\s*(?P<status>.*?)\s+[\d.]+ sec\s*$")
-        .unwrap()
+    Regex::new(r"^\s*\d+/\d+ Test\s+#\d+:\s+(?P<name>.+)\s+\.{3,}\s*(?P<tail>.*)$").unwrap()
 });
+static TIME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+[\d.]+\s+sec\s*$").unwrap());
 static START: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*Start\s+\d+: ").unwrap());
+/// Both forms: `99% tests passed, 1 tests failed out of 2803` and, with no failure,
+/// `100% tests passed out of 2802`.
 static TOTAL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d+% tests passed, \d+ tests? failed out of \d+").unwrap());
+    LazyLock::new(|| Regex::new(r"^\d+% tests passed(?:, \d+ tests? failed)? out of \d+").unwrap());
 static TELLING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(error|fail|assert|expected|abort|exception|segmentation|sanitizer)").unwrap()
 });
@@ -27,13 +35,25 @@ pub fn parse(log: &[u8]) -> Parsed {
         let l = &all[i];
         let t = l.text.as_ref();
         if let Some(c) = RESULT.captures(t) {
-            let status = c["status"].trim_start_matches('*').trim().to_string();
-            let outcome = if status == "Passed" {
+            let tail = TIME.replace(&c["tail"], "");
+            let (reason, word) = match tail.find("***") {
+                Some(at) => (tail[..at].trim(), tail[at + 3..].trim()),
+                None => ("", tail.trim()),
+            };
+            let outcome = if word == "Passed" {
                 Outcome::Pass
-            } else if status.contains("Skipped") || status.contains("Disabled") {
+            } else if word.starts_with("Skipped")
+                || word.starts_with("Disabled")
+                || word.starts_with("Not Run (Disabled)")
+            {
                 Outcome::Skip
             } else {
                 Outcome::Fail
+            };
+            let status = if reason.is_empty() {
+                word.to_string()
+            } else {
+                format!("{reason} {word}")
             };
             let mut tc = TestCase {
                 name: c["name"].to_string(),
@@ -85,4 +105,61 @@ pub fn parse(log: &[u8]) -> Parsed {
         i += 1;
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The status words, reasons and signal prefixes CTest 4.2 prints; the regex-failure
+    /// rows are from a live probe with `FAIL_REGULAR_EXPRESSION` and
+    /// `PASS_REGULAR_EXPRESSION`, the last one split over lines.
+    #[test]
+    fn statuses_reasons_and_signals() {
+        let log = b"\
+1/9 Test #1: a passing test with no failures ....................   Passed    0.01 sec
+2/9 Test #2: a failed regular expression ..........***Failed  Error regular expression found in output. Regex=[boom]  0.01 sec
+boom
+3/9 Test #3: a missing regular expression ...***Failed  Required regular expression not found. Regex=[needle
+]  0.01 sec
+hay
+4/9 Test #4: killed by SIGQUIT ...................SIGQUIT***Exception:   0.11 sec
+5/9 Test #5: killed by SIGHUP ....................SIGHUP***Exception:   0.00 sec
+6/9 Test #6: aborted .............................Subprocess aborted***Exception:   1.15 sec
+7/9 Test #7: a disabled test ....................***Not Run (Disabled)   0.00 sec
+8/9 Test #8: a skipped test ....................***Skipped   0.00 sec
+9/9 Test #9: a test out of resources ....................***Skipped (Resource error)   0.00 sec
+";
+        let p = parse(log);
+        let t: Vec<_> = p
+            .tests
+            .iter()
+            .map(|t| (t.name.as_str(), t.outcome))
+            .collect();
+        assert_eq!(
+            t,
+            [
+                ("a passing test with no failures", Outcome::Pass),
+                ("a failed regular expression", Outcome::Fail),
+                ("a missing regular expression", Outcome::Fail),
+                ("killed by SIGQUIT", Outcome::Fail),
+                ("killed by SIGHUP", Outcome::Fail),
+                ("aborted", Outcome::Fail),
+                ("a disabled test", Outcome::Skip),
+                ("a skipped test", Outcome::Skip),
+                ("a test out of resources", Outcome::Skip),
+            ]
+        );
+        assert_eq!(
+            p.tests[1].message,
+            "Failed  Error regular expression found in output. Regex=[boom]"
+        );
+        assert_eq!(
+            p.tests[2].message,
+            "Failed  Required regular expression not found. Regex=[needle"
+        );
+        assert_eq!(p.tests[3].message, "SIGQUIT Exception:");
+        assert_eq!(p.tests[4].message, "SIGHUP Exception:");
+        assert_eq!(p.tests[5].message, "Subprocess aborted Exception:");
+    }
 }

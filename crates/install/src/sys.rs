@@ -275,6 +275,105 @@ pub trait System {
     fn remove_file(&self, p: &Path) -> io::Result<()>;
     /// Remove a directory tree; absent is fine.
     fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
+    /// Atomically rename `from` to `to`.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(from, to)
+    }
+    /// Copy file `from` to `to` (creating parent directories).
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(from, to).map(drop)
+    }
+    /// Hold an exclusive lock on `p` until the returned guard is dropped; `WouldBlock` when
+    /// another holder has it. A directory is locked itself (opened read-only, so every path to
+    /// it names the same lock); anything else is a file, made when absent.
+    fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn std::any::Any>> {
+        let file = if p.is_dir() {
+            std::fs::File::open(p)?
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(p)?
+        };
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        Ok(Box::new(file))
+    }
+    /// `root/rel` gets `mode` and the owner `uid:gid` on its open descriptor: it must be one
+    /// regular file reached through no link (a directory the new owner controls can swap what a
+    /// name means, and a pathname `chown` follows the swap).
+    fn hand_over_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        crate::forge::handoff::hand_over_in(root, rel, mode, uid, gid)
+    }
+    /// `root/rel` is created (it must not exist), filled with `contents`, given `mode` and the
+    /// owner `uid:gid`, all on its open descriptor, reached through no link.
+    fn create_secret_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        contents: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        crate::forge::handoff::create_in(root, rel, contents, mode, uid, gid)
+    }
+    /// The contents of the one regular file with one name at `root/rel` (at most `max` bytes),
+    /// read through its verified descriptor; `None` when absent. A link, a FIFO, a directory or
+    /// a second name is an error, never a hang.
+    fn read_secret_file(&self, root: &Path, rel: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
+        crate::forge::handoff::read_in(root, rel, max)
+    }
+    /// Remove the regular file at `root/rel` through its verified parent directory.
+    fn remove_secret_file(&self, root: &Path, rel: &Path) -> io::Result<()> {
+        crate::forge::handoff::remove_in(root, rel)
+    }
+    /// Whether `p` itself is there, as an entry: a link counts without being followed, and
+    /// absence is `Ok(false)` while anything else that goes wrong is an error.
+    fn entry_exists(&self, p: &Path) -> io::Result<bool> {
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    /// Whether `a` and `b` name one directory entry: once every link is resolved, the same final
+    /// name in one directory. A path that follows a file through its atomic replacement (a
+    /// spelling with `.` or `..`, a symbolic link, a bind mount, which reaches one directory by
+    /// two names) is the same entry; a separate hard link is the same file today and not after
+    /// the replacement. An error when either does not exist.
+    fn same_entry(&self, a: &Path, b: &Path) -> io::Result<bool> {
+        same_entry_by(
+            &std::fs::canonicalize(a)?,
+            &std::fs::canonicalize(b)?,
+            &same_directory,
+        )
+    }
+    /// `p` with every link resolved, as an OS path (no text decoding, no trimming); an error when
+    /// it does not exist.
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(p)
+    }
+    /// What the link at `p` says, byte for byte; `InvalidInput` when `p` is not a link.
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        std::fs::read_link(p)
+    }
     /// Run a command that changes the host.
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
     /// Ask the person at the terminal; `false` without one.
@@ -499,10 +598,62 @@ impl System for DryRun<'_> {
         }
         Ok(())
     }
+    fn lock_exclusive(&self, _p: &Path) -> io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+    fn remove_secret_file(&self, root: &Path, rel: &Path) -> io::Result<()> {
+        self.say(&format!("would remove {}", root.join(rel).display()));
+        Ok(())
+    }
+    fn create_secret_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        _contents: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        self.say(&format!(
+            "would create {} ({mode:o}, {uid}:{gid})",
+            root.join(rel).display()
+        ));
+        Ok(())
+    }
+    fn hand_over_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        self.say(&format!(
+            "would hand over {} ({mode:o}, {uid}:{gid})",
+            root.join(rel).display()
+        ));
+        Ok(())
+    }
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
         if self.inner.exists(p) {
             self.say(&format!("would remove {}/", p.display()));
         }
+        Ok(())
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.say(&format!(
+            "would move {} to {}",
+            from.display(),
+            to.display()
+        ));
+        Ok(())
+    }
+    fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.say(&format!(
+            "would copy {} to {}",
+            from.display(),
+            to.display()
+        ));
         Ok(())
     }
     fn owner_uid(&self, p: &Path) -> io::Result<u32> {
@@ -646,6 +797,36 @@ pub(crate) fn file_mode(p: &Path) -> io::Result<u32> {
         } else {
             0o644
         })
+    }
+}
+
+/// Whether `a` and `b` are one directory: the same device and inode.
+pub(crate) fn same_directory(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
+    }
+}
+
+/// Whether two resolved paths are one directory entry: equal, or the same final name in one
+/// directory that two paths reach (`same_dir` says so), as a bind mount does.
+pub(crate) fn same_entry_by(
+    a: &Path,
+    b: &Path,
+    same_dir: &dyn Fn(&Path, &Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    match (a.file_name(), b.file_name(), a.parent(), b.parent()) {
+        (Some(x), Some(y), Some(pa), Some(pb)) if x == y => same_dir(pa, pb),
+        _ => Ok(false),
     }
 }
 
@@ -929,7 +1110,14 @@ pub(crate) mod fake {
         pub cmds: RefCell<Vec<(bool, Cmd)>>,
         pub said: RefCell<Vec<String>>,
         pub respond: RefCell<Responder>,
+        /// The paths `lock_exclusive` holds, in memory: a real lock is shared by a forked child
+        /// of any other test until it execs, and would fail a sequential second holder now and then.
+        pub held_locks: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         pub ports_open: std::cell::Cell<bool>,
+        /// When set, only these hosts accept a connection (and only while `ports_open` is true).
+        pub only_hosts: RefCell<Option<Vec<String>>>,
+        /// Pairs of directories `same_entry` treats as one (a bind mount, which a test cannot make).
+        pub same_dirs: RefCell<Vec<(PathBuf, PathBuf)>>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
         /// How often [`System::sleep`] was asked for; nothing waits.
@@ -963,7 +1151,10 @@ pub(crate) mod fake {
                 cmds: RefCell::new(Vec::new()),
                 said: RefCell::new(Vec::new()),
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
+                held_locks: Default::default(),
                 ports_open: std::cell::Cell::new(true),
+                only_hosts: RefCell::new(None),
+                same_dirs: RefCell::new(Vec::new()),
                 confirms: std::cell::Cell::new(true),
                 slept: Default::default(),
                 present: Default::default(),
@@ -1080,8 +1271,27 @@ pub(crate) mod fake {
             }
             true
         }
-        fn port_open(&self, _host: &str, _port: u16) -> bool {
+        fn port_open(&self, host: &str, _port: u16) -> bool {
             self.ports_open.get()
+                && self
+                    .only_hosts
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|hosts| hosts.iter().any(|h| h == host))
+        }
+        fn same_entry(&self, a: &Path, b: &Path) -> io::Result<bool> {
+            same_entry_by(
+                &std::fs::canonicalize(a)?,
+                &std::fs::canonicalize(b)?,
+                &|p, q| {
+                    let said = self
+                        .same_dirs
+                        .borrow()
+                        .iter()
+                        .any(|(x, y)| (x == p && y == q) || (x == q && y == p));
+                    if said { Ok(true) } else { same_directory(p, q) }
+                },
+            )
         }
         fn hub_serves(&self, url: &str, _seed: &str) -> bool {
             self.cmds
@@ -1103,6 +1313,102 @@ pub(crate) mod fake {
         fn chmod(&self, p: &Path, mode: u32) -> io::Result<()> {
             self.guard(p);
             set_mode(p, mode)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            let cmd = Cmd::new("readlink").args(["-f".to_string(), p.display().to_string()]);
+            let out = (self.respond.borrow())(&cmd);
+            // Only the line's own newline is dropped: a name may end in a space.
+            let text = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+            if !out.ok() || text.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(PathBuf::from(text))
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.guard(from);
+            self.guard(to);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::rename(from, to)
+        }
+        fn copy_file(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.guard(from);
+            self.guard(to);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(from, to).map(drop)
+        }
+        fn create_secret_file(
+            &self,
+            root: &Path,
+            rel: &Path,
+            contents: &[u8],
+            mode: u32,
+            uid: u32,
+            gid: u32,
+        ) -> io::Result<()> {
+            let p = root.join(rel);
+            self.guard(&p);
+            let cmd = Cmd::new("create-secret").args([
+                p.display().to_string(),
+                format!("{mode:o}"),
+                format!("{uid}:{gid}"),
+            ]);
+            self.cmds.borrow_mut().push((true, cmd.clone()));
+            let out = (self.respond.borrow())(&cmd);
+            if !out.ok() {
+                return Err(io::Error::other(out.detail()));
+            }
+            // The create is exclusive: a name that exists (a link, a file) is never reused.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)?;
+            io::Write::write_all(&mut f, contents)?;
+            set_mode(&p, mode)
+        }
+        fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn std::any::Any>> {
+            self.guard(p);
+            struct Held(
+                std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
+                PathBuf,
+            );
+            impl Drop for Held {
+                fn drop(&mut self) {
+                    self.0.borrow_mut().remove(&self.1);
+                }
+            }
+            if !self.held_locks.borrow_mut().insert(p.to_path_buf()) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(Box::new(Held(self.held_locks.clone(), p.to_path_buf())))
+        }
+        fn hand_over_file(
+            &self,
+            root: &Path,
+            rel: &Path,
+            mode: u32,
+            uid: u32,
+            gid: u32,
+        ) -> io::Result<()> {
+            let p = root.join(rel);
+            self.guard(&p);
+            let cmd = Cmd::new("handover").args([
+                p.display().to_string(),
+                format!("{mode:o}"),
+                format!("{uid}:{gid}"),
+            ]);
+            self.cmds.borrow_mut().push((true, cmd.clone()));
+            let out = (self.respond.borrow())(&cmd);
+            if !out.ok() {
+                return Err(io::Error::other(out.detail()));
+            }
+            if !std::fs::symlink_metadata(&p)?.file_type().is_file() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            set_mode(&p, mode)
         }
         fn remove_file(&self, p: &Path) -> io::Result<()> {
             self.guard(p);
@@ -1162,6 +1468,19 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_real_lock_is_exclusive_until_its_holder_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = RealSystem::new(fake::env(dir.path(), crate::Os::Linux));
+        let p = dir.path().join("x.lock");
+        let held = sys.lock_exclusive(&p).unwrap();
+        assert_eq!(
+            sys.lock_exclusive(&p).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        drop(held);
+    }
 
     #[test]
     fn quoting() {

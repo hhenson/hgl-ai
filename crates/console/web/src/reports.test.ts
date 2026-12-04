@@ -21,7 +21,9 @@ function renderReport(body: string, links: ForgeLinks | null = LINKS) {
 }
 
 it("renders status Markdown, including GFM tables and disabled tasks", () => {
-  expect(TABS.map((tab) => tab.id)).toContain("reports");
+  // Status reports moved to the Owner pages (hgl-ai#728 phase 5); the reports
+  // themselves still render the same Markdown below.
+  expect(TABS.map((tab) => tab.id)).not.toContain("reports");
   const html = renderReport("## Ready\n\n**Landed** [PR](https://forge.example/root/acme/widgets/pull/7)\n\n- [x] Test\n\n|a|b|\n|:-|-:|\n|1|2|");
   expect(html).toContain('title="2026-11-30T02:00:00.000Z">2026-11-30 06:00 +04:00</time>');
   expect(html).not.toContain(" style=");

@@ -182,8 +182,13 @@ impl<B: BusApi> Bridge<B> {
             );
         };
         let root = self.trees.layout().root().to_path_buf();
-        let largest = tokio::task::spawn_blocking(move || {
-            crate::disk_alert::largest(&root, crate::disk_alert::LARGEST)
+        let budget_gb = self.cfg.limits.target_budget_gb;
+        let budget = budget_gb.saturating_mul(crate::disk::GB);
+        let (largest, over_budget) = tokio::task::spawn_blocking(move || {
+            (
+                crate::disk_alert::largest(&root, crate::disk_alert::LARGEST),
+                crate::disk_alert::over_budget(&root, budget, crate::disk_alert::LARGEST),
+            )
         })
         .await
         .unwrap_or_default();
@@ -196,8 +201,9 @@ impl<B: BusApi> Bridge<B> {
             }
         };
         format!(
-            "[bridge] {host}: {what}. Largest under work_root: {}. (hgl-ai#538)",
-            crate::disk_alert::render_largest(&largest)
+            "[bridge] {host}: {what}. Largest under work_root: {}. Build output over {budget_gb} GB: {}. (hgl-ai#538)",
+            crate::disk_alert::render_largest(&largest),
+            crate::disk_alert::render_largest(&over_budget)
         )
     }
 

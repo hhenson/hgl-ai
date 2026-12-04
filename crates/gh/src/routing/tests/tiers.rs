@@ -43,7 +43,7 @@ fn script(gh: FakeGh, s: &Settings, head: &str, path: &str, labels: &[&str]) -> 
         "number": 980, "labels": [],
         "repository_url": format!("https://api.github.com/repos/{}", s.full("alpha"))
     });
-    let links = json!({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}});
+    let links = json!({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}});
     gh.on(
         "git/ref/heads/main",
         &json!({"object": {"sha": MAIN}}).to_string(),

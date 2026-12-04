@@ -5,6 +5,7 @@
 import { useContext } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getDecisions, type DecisionEntry, type Session } from "./api";
+import { LiveList } from "./newentries";
 import { Link, navigate } from "./navigation";
 import { OwnerTimeZone } from "./OwnerTime";
 import { forgeLinks } from "./forge";
@@ -39,6 +40,8 @@ function pageParam(value: string | null): number {
   const n = Number(value ?? 0);
   return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
+
+const decisionKey = (entry: DecisionEntry) => entry.ordinal;
 
 function tone(source: DecisionEntry["source"]): BadgeTone {
   return source === "owner" ? "accent" : source === "controller" ? "ok" : "neutral";
@@ -98,7 +101,7 @@ export interface DecisionGroup {
 /** Consecutive entries grouped by their owner-time day. A label may repeat when an
  *  undated line sits between dated ones or a stamp goes backwards, so a group is keyed
  *  by its first entry, never by the label. */
-export function decisionGroups(entries: DecisionEntry[], timezone: string): DecisionGroup[] {
+export function decisionGroups(entries: readonly DecisionEntry[], timezone: string): DecisionGroup[] {
   const groups: DecisionGroup[] = [];
   for (const entry of entries) {
     const ms = entry.at ? stampMs(entry.at) : null;
@@ -110,7 +113,7 @@ export function decisionGroups(entries: DecisionEntry[], timezone: string): Deci
   return groups;
 }
 
-function Grouped({ entries, session }: { entries: DecisionEntry[]; session: Session | undefined }) {
+function Grouped({ entries, session }: { entries: readonly DecisionEntry[]; session: Session | undefined }) {
   const timezone = useContext(OwnerTimeZone);
   return (
     <>
@@ -202,7 +205,16 @@ export function Decisions({ search, session }: { search: string; session: Sessio
         {data && !data.total ? (
           <p className="empty">No decision matches these filters.</p>
         ) : null}
-        {data && data.total ? <Grouped entries={data.entries} session={session} /> : null}
+        {data && data.total ? (
+          <LiveList
+            key={`${selected}|${page}|${filters.q}|${filters.issue}|${filters.since}|${filters.until}`}
+            entries={data.entries}
+            keyOf={decisionKey}
+            enabled={page === 0}
+          >
+            {(shown) => <Grouped entries={shown} session={session} />}
+          </LiveList>
+        ) : null}
         {data && data.total && data.total > data.limit ? (
           <nav className="pager" aria-label="Decision pages">
             {data.page > 0 ? (

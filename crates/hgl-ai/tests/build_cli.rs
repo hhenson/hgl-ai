@@ -1270,8 +1270,17 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
+        let guard = steps
+            .iter()
+            .find(|s| s["name"] == "deployment-literals")
+            .unwrap();
+        assert_eq!(guard["status"], "pass", "{path} deployment-literals");
         if selected.is_empty() {
-            assert!(steps.iter().all(|s| s["status"] == "skipped"));
+            assert!(
+                steps
+                    .iter()
+                    .all(|s| s["name"] == "deployment-literals" || s["status"] == "skipped")
+            );
         }
     }
 }
@@ -1777,6 +1786,92 @@ test "$CARGO_BUILD_BUILD_DIR" = "${{CARGO_TARGET_DIR%/target}}/intermediates"
         );
         std::fs::remove_file(conf).unwrap();
     }
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn repeated_local_builds_reuse_one_cargo_output() {
+    let dir = Scratch::new("repeated-builds");
+    let task = dir.0.join("task");
+    let src = dir.0.join("src");
+    let build = task.join("build");
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::create_dir(&task).unwrap();
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    std::fs::write(
+        src.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname='probe'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("src/lib.rs"), "#[test] fn first() {}\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "first"]);
+    let cargo = Path::new(env!("CARGO"));
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"repo = "demo"
+env = {{ FIXTURE_CARGO = {}, RUSTC = {} }}
+[[step]]
+name = "test"
+run = 'printf "%s\n" "$CARGO_TARGET_DIR" && "$FIXTURE_CARGO" test --lib --locked --offline'
+parser = "cargo"
+"#,
+            toml::Value::String(cargo.display().to_string()),
+            toml::Value::String(cargo.with_file_name("rustc").display().to_string())
+        ),
+    )
+    .unwrap();
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--dir")
+            .arg(&src)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", dir.0.join("empty-home"))
+            .env("CARGO_BUILD_BUILD_DIR", dir.0.join("inherited"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let log = std::fs::read_to_string(
+            task.join("build-logs")
+                .join(summary["id"].as_str().unwrap())
+                .join("test.log"),
+        )
+        .unwrap();
+        (PathBuf::from(log.lines().next().unwrap()), summary)
+    };
+
+    let (target, summary) = run();
+    assert_eq!(summary["tests"]["passed"], 1);
+    std::fs::write(
+        src.join("src/lib.rs"),
+        "#[test] fn first() {}\n#[test] fn second() {}\n",
+    )
+    .unwrap();
+    git(&src, &["add", "src/lib.rs"]);
+    git(&src, &["commit", "-qm", "second"]);
+    let (committed, summary) = run();
+    assert_eq!(summary["tests"]["passed"], 2);
+    std::fs::write(
+        src.join("src/lib.rs"),
+        "#[test] fn first() {}\n#[test] fn second() {}\n#[test] fn third() {}\n",
+    )
+    .unwrap();
+    let (dirty, summary) = run();
+    assert_eq!(summary["tests"]["passed"], 3);
+    assert_eq!(committed, target);
+    assert_eq!(dirty, target);
+    assert_eq!(std::fs::read_dir(build.join("cargo")).unwrap().count(), 1);
 }
 
 #[cfg(feature = "integration-tests")]

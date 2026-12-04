@@ -20,7 +20,7 @@ fn scripted(s: &crate::Settings, head: &str, path: &str) -> FakeGh {
         .on("pulls/7/reviews", "[]")
         .on("pulls/7", &pr.to_string())
         .on(&format!("compare/{MAIN}...{head}?per_page=1"), &json!({"files": [{"filename": path, "status": "modified", "additions": 1, "deletions": 0}]}).to_string())
-        .on("closingIssuesReferences", &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}).to_string())
+        .on("closingIssuesReferences", &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}).to_string())
         .on("/events?per_page=100", "[]")
         .on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{}", s.full("alpha"))}).to_string())
 }
