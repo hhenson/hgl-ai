@@ -952,19 +952,6 @@ pub(super) async fn push_reset(
     push_reset_from_dir(dir.path(), url, branch, from, own, None, guard, token).await
 }
 
-pub(crate) async fn push_with_lease(
-    path: &Path,
-    url: &str,
-    branch: &str,
-    from: &str,
-    to: &str,
-    token: Option<&str>,
-) -> Result<()> {
-    push_with_lease_classified(path, url, branch, from, to, token)
-        .await
-        .map_err(|failure| Error::Invalid(failure.reason().into()))
-}
-
 /// The `git` command a push and its destination check share. Both inherit the host's
 /// Git configuration (global, system and environment, URL rewrites included) alike, so
 /// the destination the check resolves is the one the push reaches. `extra_env` is empty
@@ -1017,45 +1004,26 @@ pub(crate) async fn push_destination(
         .map_err(|_| Error::Invalid("could not resolve the push destination".into()))
 }
 
-/// Whether Git would send an `Authorization` header of its own configuration
-/// (`http.extraHeader`, plain or scoped to the URL) with a push of the repository at `path`
-/// to `url`. Such a header authenticates the push as whoever it names, whatever credential
-/// the push is given, so a caller that binds the push to a writer must refuse it.
-pub(crate) async fn push_carries_configured_authorization(
-    path: &Path,
-    url: &str,
-    extra_env: &[(String, String)],
-) -> Result<bool> {
-    // HTTP configuration applies only to HTTP(S) destinations; a local path has none.
+/// The `-c` setting that clears every `http.extraHeader` the host's Git configuration would
+/// add to a push to `url`, or `None` for a destination without HTTP configuration (a local
+/// path). Git sends every applicable extra header, from every configuration level, and an
+/// empty value clears those read before it. A URL-scoped value outranks a less specific one,
+/// so a plain `http.extraHeader=` would leave scoped headers in place; the reset is scoped to
+/// `url` itself, which nothing outranks, and `-c` is read after every other source. A header
+/// such as `Authorization` would otherwise authenticate the push as whoever it names, not as
+/// the writer the caller verified.
+pub(crate) fn http_header_reset(url: &str) -> Result<Option<String>> {
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("https://") && !lower.starts_with("http://") {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut cmd = publication_command(path, extra_env);
-    let out = tokio::time::timeout(
-        Duration::from_secs(30),
-        cmd.arg("--git-dir=.")
-            .args(["config", "--get-urlmatch", "http", url])
-            .output(),
-    )
-    .await
-    .map_err(|_| Error::Invalid("reading the push's HTTP configuration timed out".into()))?
-    .map_err(|_| Error::Invalid("could not run git".into()))?;
-    match out.status.code() {
-        // No `http.*` setting applies to the URL.
-        Some(1) => Ok(false),
-        Some(0) => Ok(String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
-            key.eq_ignore_ascii_case("http.extraheader")
-                && value
-                    .trim_start()
-                    .get(..14)
-                    .is_some_and(|name| name.eq_ignore_ascii_case("authorization:"))
-        })),
-        _ => Err(Error::Invalid(
-            "could not read the push's HTTP configuration".into(),
-        )),
+    // `-c` splits its argument at the first `=`.
+    if url.contains('=') || url.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "the push destination cannot be isolated from configured HTTP headers".into(),
+        ));
     }
+    Ok(Some(format!("http.{url}.extraHeader=")))
 }
 
 pub(crate) async fn push_with_lease_classified(
@@ -1066,9 +1034,11 @@ pub(crate) async fn push_with_lease_classified(
     to: &str,
     token: Option<&str>,
 ) -> std::result::Result<(), PushFailure> {
-    push_with_lease_in(path, url, branch, from, to, token, &[]).await
+    push_with_lease_in(path, url, branch, from, to, token, None, &[]).await
 }
 
+/// `header_reset` comes from [`http_header_reset`] for a push bound to a verified writer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn push_with_lease_in(
     path: &Path,
     url: &str,
@@ -1076,6 +1046,7 @@ pub(crate) async fn push_with_lease_in(
     from: &str,
     to: &str,
     token: Option<&str>,
+    header_reset: Option<&str>,
     extra_env: &[(String, String)],
 ) -> std::result::Result<(), PushFailure> {
     let target = format!("refs/heads/{branch}");
@@ -1084,6 +1055,9 @@ pub(crate) async fn push_with_lease_in(
     // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
     let mut cmd = publication_command(path, extra_env);
     configure_git_auth(&mut cmd, Some(url), is_github_https(url), token);
+    if let Some(reset) = header_reset {
+        cmd.args(["-c", reset]);
+    }
     let result = tokio::time::timeout(
         Duration::from_secs(60),
         cmd.arg("--git-dir=.")
