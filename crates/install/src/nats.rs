@@ -376,14 +376,13 @@ authorization {
         assert_eq!(websocket_of(&cfg), None, "not asked for");
     }
 
-    /// The rendered file is a valid `nats-server` configuration (when one is installed).
+    /// The rendered file is a valid `nats-server` configuration (integration tier; a
+    /// missing `nats-server` fails).
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn conf_parses_with_nats_server() {
-        let Some(bin) =
-            crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
-        else {
-            return;
-        };
+        let bin = crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
+            .expect("nats-server is required on PATH in the integration tier");
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("nats.conf");
         std::fs::write(

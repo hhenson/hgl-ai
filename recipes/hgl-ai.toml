@@ -124,6 +124,22 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "install-hub-integration"
+# Live nats-server tests for hgl-ai-install (hgl-ai#937, hgl-ai#305): every hub-user
+# case on both layouts, and the rendered confs read back by nats-server. Fails without
+# nats-server.
+run = """
+cargo test -p hgl-ai-install --locked --features integration-tests --test users_live &&
+cargo test -p hgl-ai-install --locked --features integration-tests --lib -- nats::tests::conf_parses_with_nats_server users::tests::authorization_parses_with_nats_server users::tests::accounts_parse_with_nats_server
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "author-ledger-integration"
 # Live nats-server, both layouts: only the coordinator writes `authors.>` (hgl-ai#736).
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --test users_live author_ledger_writes_require_the_coord -- --exact"
