@@ -200,17 +200,21 @@ impl Git {
     /// repository and the principal that receive the write, so the destination the batch
     /// verified must be the one Git uses, under the same configuration as the push.
     pub async fn check_push_destination(&self, url: &str) -> Result<()> {
-        // The disposable repository records the destination as a remote; Git then resolves
-        // it with every rewrite in its configuration, as the push would.
+        self.check_push_destination_in(url, &[]).await
+    }
+
+    async fn check_push_destination_in(&self, url: &str, env: &[(String, String)]) -> Result<()> {
+        // The disposable repository records the destination as a remote; Git resolves it
+        // with the very command setup the push uses (`history::push_destination`), so global,
+        // system and environment rewrites apply to both alike.
         const PROBE: &str = "hgl-ai-batch-destination";
         let _ = run(self.0.path(), &["remote", "remove", PROBE], None).await?;
         let added = run(self.0.path(), &["remote", "add", PROBE, url], None).await?;
         if !added.status.success() {
             return Err(invalid("could not record the batch destination"));
         }
-        let out = run(self.0.path(), &["remote", "get-url", "--push", PROBE], None).await?;
-        let resolved = std::str::from_utf8(&out.stdout).map(str::trim);
-        if !out.status.success() || resolved != Ok(url) {
+        let resolved = crate::train::history::push_destination(self.0.path(), PROBE, env).await?;
+        if resolved != url {
             return Err(invalid(
                 "Git would push the batch to another destination than the one verified; publication refused",
             ));
@@ -246,7 +250,22 @@ fn sha(bytes: &[u8]) -> Result<String> {
 mod tests {
     use super::*;
 
-    async fn bare(config: &[(&str, &str)]) -> Git {
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg(format!("--git-dir={}", dir.display()))
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn bare() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let ok = std::process::Command::new("git")
             .args(["init", "-q", "--bare", "--template="])
@@ -254,29 +273,70 @@ mod tests {
             .status()
             .unwrap();
         assert!(ok.success());
-        for (key, value) in config {
-            let ok = std::process::Command::new("git")
-                .arg(format!("--git-dir={}", dir.path().display()))
-                .args(["config", key, value])
-                .status()
-                .unwrap();
-            assert!(ok.success());
-        }
-        Git(dir)
+        dir
     }
 
-    /// r6 6171 (5984 item 2): the batch publishes only where Git really pushes the
-    /// verified URL; a URL rewrite in Git's configuration refuses publication.
+    /// Global Git configuration with `lines`, as the batch's environment would carry it.
+    fn global(dir: &std::path::Path, lines: &str) -> Vec<(String, String)> {
+        let file = dir.join("global.gitconfig");
+        std::fs::write(&file, lines).unwrap();
+        vec![
+            ("GIT_CONFIG_GLOBAL".into(), file.display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+    }
+
+    /// r6 6183 (5984 item 2): a rewrite in the *global* configuration, as on a fleet host,
+    /// is seen by the destination check exactly as by the push. The push does land at the
+    /// rewritten destination, and the check refuses that destination before any write.
     #[tokio::test]
-    async fn a_rewritten_push_destination_refuses_publication() {
+    async fn a_global_rewrite_is_refused_where_the_push_would_follow_it() {
         let url = "https://github.com/owner/demo.git";
-        bare(&[]).await.check_push_destination(url).await.unwrap();
-        for key in [
-            "url.https://forge.example.test/mirror/.insteadOf",
-            "url.https://forge.example.test/mirror/.pushInsteadOf",
+        let scratch = tempfile::tempdir().unwrap();
+        let elsewhere = bare();
+        let batch = Git(bare());
+
+        let plain = global(scratch.path(), "");
+        batch.check_push_destination_in(url, &plain).await.unwrap();
+
+        let rewrite = format!(
+            "[url \"{}\"]\n\tpushInsteadOf = https://github.com/owner/demo.git\n",
+            elsewhere.path().display()
+        );
+        for (key, env) in [
+            ("pushInsteadOf", global(scratch.path(), &rewrite)),
+            (
+                "insteadOf",
+                global(
+                    scratch.path(),
+                    &rewrite.replace("pushInsteadOf", "insteadOf"),
+                ),
+            ),
         ] {
-            let git = bare(&[(key, "https://github.com/")]).await;
-            assert!(git.check_push_destination(url).await.is_err(), "{key}");
+            assert!(
+                batch.check_push_destination_in(url, &env).await.is_err(),
+                "{key}"
+            );
         }
+
+        // The same configuration sends a real push elsewhere: the check and the push agree.
+        let tree = git(batch.0.path(), &["mktree"]);
+        let commit = git(batch.0.path(), &["commit-tree", &tree, "-m", "c"]);
+        let env = global(scratch.path(), &rewrite);
+        crate::train::history::push_with_lease_in(
+            batch.0.path(),
+            url,
+            "probe",
+            "",
+            &commit,
+            None,
+            &env,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git(elsewhere.path(), &["rev-parse", "refs/heads/probe"]),
+            commit
+        );
     }
 }
