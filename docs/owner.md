@@ -188,7 +188,10 @@ The controller log (`/decisions`) lists `decisions.log` newest first, parsed int
 source (an owner ruling, the configured controller's judgement, or other), author,
 thread and issue. The source, date, issue and text filters are in the URL; it shows 50
 rows at a time, two lines each until expanded. An owner ruling links to its thread, and
-a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The runbook page
+a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The list polls
+every 15 s while the tab is visible: new rows appear at once at the top; scrolled
+down, the list holds still and a New entries pill reveals them on click or scroll-up.
+The runbook page
 (`/runbook`) shows the controller's current runbook and fleet policy
 (`HGL_STATE/controller.runbook`) and each kept revision (`controller.runbook.r<N>`)
 with a diff from the one before it; it reads `GET /api/runbook` and
@@ -198,10 +201,11 @@ field is redacted and bounded before display. The lander writes the runbook with
 
 Agent activity (`/turns`) lists the completed controller, architect and triage turns
 from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
-outcome and closing summary, filtered by seat, outcome, task and text in the URL. A
-turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes, GitHub writes,
-commands, judgements and status posts), its summary and error, and the runbook revision
-it ran under. A collapsed Thinking panel shows the thinking or reasoning text the
+outcome and closing summary, filtered by seat, outcome, task and text in the URL. Like
+the controller log it polls every 15 s and holds still behind a New entries pill while
+scrolled. A turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes,
+GitHub writes, commands, judgements and status posts), its summary and error, and the
+runbook revision it ran under. A collapsed Thinking panel shows the thinking or reasoning text the
 runtime exposed: Claude thinking blocks, Codex reasoning summaries and, best effort,
 agy thinking steps; Kimi exposes none today, and the panel says so. It is labelled
 with the runtime, model and effort and described as a runtime-provided summary, not a
@@ -213,7 +217,8 @@ Every page shares one shell: a sidebar with the owner sections and the operation
 sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS
 until the owner chooses System, Light or Dark; the choice is kept in the browser, and a
 small same-origin script applies it before first paint. On a narrow screen the sidebar
-is a drawer; wide telemetry tables scroll sideways.
+is a drawer: focus stays inside it while it is open, Escape closes it back to the menu
+button, and wide telemetry tables scroll sideways with their identity column pinned.
 
 The telemetry page (`/telemetry`, React, TypeScript and AG Grid) reads the hub itself:
 it watches the telemetry buckets over the hub's WebSocket
@@ -231,8 +236,12 @@ repositories included, as before this page
 (titles of public repositories only follow in hgl-ai#173). The header names
 the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install-profiles.md, Hub users;
 docs/design.md §9). The console hands its credential to a signed-in page
-(`GET /api/viewer`), which keeps it in memory only. A tab per area; the selected tab
-is the URL fragment (`/telemetry#prs`):
+(`GET /api/viewer`), which keeps it in memory only. One tab per area, grouped into
+Fleet, Delivery and Insight in the strip; the selected tab is the URL fragment
+(`/telemetry#prs`). Conversations and Status reports are the Owner pages above; their
+old telemetry fragments redirect there.
+
+**Fleet** — what runs now:
 
 | Tab | Shows | Source |
 | --- | --- | --- |
@@ -240,12 +249,20 @@ is the URL fragment (`/telemetry#prs`):
 | Tasks | issue and its open PR, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS`, `HGL_STATE/prs` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
 | Queue | ordered claimable issues, open ready-labelled issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
-| Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show the issue beside its PR when the task association is known, tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). The rows are the train's own, published with its state as each step changes (`view.rows` in `train.<repo>`), so a step appears at once; the coordinator's snapshot fills only the fields a train's read lacks (tier, author), and each row's Source column gives the age of that part. A car disappears as soon as `landed.log` names it. Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/train.<repo>`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log`; `HGL_STATE/prs` for fields a train does not carry and for repositories without a train |
-| Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
-| Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
+
+**Delivery** — what lands and builds:
+
+| Tab | Shows | Source |
+| --- | --- | --- |
+| Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show the issue beside its PR when the task association is known, tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). The rows are the train's own, published with its state as each step changes (`view.rows` in `train.<repo>`), so a step appears at once; the coordinator's snapshot fills only the fields a train's read lacks (tier, author), and each row's Source column gives the age of that part. A car disappears as soon as `landed.log` names it. Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/train.<repo>`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log`; `HGL_STATE/prs` for fields a train does not carry and for repositories without a train |
 | Builds | the newest 40 runs; live builders: platform, executor, state, reachable, slots and busy, free disk, toolchains | `HGL_BUILD/run.*`, `HGL_HOSTS/builder.*` |
+
+**Insight** — backlog and usage:
+
+| Tab | Shows | Source |
+| --- | --- | --- |
+| Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Usage | per login and limit: a bar of percent used, reset, and run-out risk (the window's burn rate so far against the time to reset; "no forecast" early in a window; a reading from a window that has since reset says so); runtime, host, plan, observed | `HGL_USAGE` |
 
 A put or delete in a bucket changes rows, never the page: per table, the rows it

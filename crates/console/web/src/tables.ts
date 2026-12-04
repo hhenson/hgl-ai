@@ -64,12 +64,20 @@ export interface TableDef {
 export interface Tab {
   id: string;
   label: string;
+  /** The tab's group in the strip: Fleet (what runs now), Delivery (what lands and
+   *  builds), Insight (backlog and usage). The owner's Conversations and Status
+   *  reports moved to the Owner pages (hgl-ai#728 phase 5). */
+  group: Group;
   tables: TableDef[];
   /** The tab's label shows its first table's row count. */
   count?: boolean;
   /** A figure above the tables. */
   chart?: "usage" | "backlog";
 }
+
+/** The tab groups, in strip order. */
+export const GROUPS = ["Fleet", "Delivery", "Insight"] as const;
+export type Group = (typeof GROUPS)[number];
 
 const c = (field: string, header: string, kind: Kind = "text", more: Partial<Column> = {}): Column => ({
   field,
@@ -250,17 +258,15 @@ export const USAGE: TableDef = {
 };
 
 export const TABS: Tab[] = [
-  { id: "hosts", label: "Hosts and seats", tables: [HOSTS] },
-  { id: "tasks", label: "Tasks", tables: [TASKS], count: true },
-  { id: "prs", label: "Pull requests", tables: [PRS, TRAIN], count: true },
-  { id: "queue", label: "Queue", tables: [QUEUE, UNASSIGNED, IDLE_IMPLEMENTORS], count: true },
-  { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
-  { id: "conversations", label: "Conversations", tables: [] },
-  { id: "reports", label: "Status reports", tables: [] },
-  { id: "landings", label: "Landings", tables: [SCHEDULED, ADMISSION, LANDINGS] },
-  { id: "fleet", label: "Fleet", tables: [FLEET] },
-  { id: "builds", label: "Builds", tables: [RUNS, BUILDERS] },
-  { id: "usage", label: "Usage", tables: [USAGE], chart: "usage" },
+  { id: "hosts", label: "Hosts and seats", group: "Fleet", tables: [HOSTS] },
+  { id: "tasks", label: "Tasks", group: "Fleet", tables: [TASKS], count: true },
+  { id: "prs", label: "Pull requests", group: "Fleet", tables: [PRS, TRAIN], count: true },
+  { id: "queue", label: "Queue", group: "Fleet", tables: [QUEUE, UNASSIGNED, IDLE_IMPLEMENTORS], count: true },
+  { id: "fleet", label: "Fleet", group: "Fleet", tables: [FLEET] },
+  { id: "landings", label: "Landings", group: "Delivery", tables: [SCHEDULED, ADMISSION, LANDINGS] },
+  { id: "builds", label: "Builds", group: "Delivery", tables: [RUNS, BUILDERS] },
+  { id: "backlog", label: "Backlog", group: "Insight", tables: [LABELS, BURNDOWN], chart: "backlog" },
+  { id: "usage", label: "Usage", group: "Insight", tables: [USAGE], chart: "usage" },
 ];
 
 export const TABLES: TableDef[] = TABS.flatMap((t) => t.tables);
