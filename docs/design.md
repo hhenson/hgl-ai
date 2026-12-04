@@ -149,7 +149,7 @@ turn_timeout = "2h"
 failover_cooldown = "1h"               # back to the primary binding after a failover
 disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
 reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
-target_budget_gb = 50                  # decimal GB an idle task tree's build dir may use
+target_budget_gb = 50                  # decimal GB before a task tree's build dir is named in disk alerts
 
 # [bridge]
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge
@@ -354,14 +354,17 @@ the shared token of an older hub. `HGL_AI_HUB_CREDENTIAL` overrides it for one
 process; the coordinator and console services set it to their own users.
 
 A model's family comes from the `[models.<family>]` table that names it; an
-`agy` seat with a Claude slug is family `claude`.
+`agy` seat with a Claude slug is family `claude`. There is no compiled default:
+a `tier` binding needs its family's table, and the fleet's current values live
+in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen]`
+`bindings` list, likewise set per fleet.
 
 ## 4. Runtime adapters
 
 | Runtime | Turn | Resume | Model and effort |
 | --- | --- | --- | --- |
 | `claude` | `claude -p --output-format stream-json --verbose` | `--resume ID` from the last turn's `session_id` | `--model`, `--effort` |
-| `codex` | `codex exec --json --strict-config -` | `codex exec resume --json --strict-config ID -` | `-m`, `-c model_reasoning_effort=E` |
+| `codex` | `codex exec --json --strict-config -` | `codex exec resume --json --strict-config ID -` | `-m`, `-c model_reasoning_effort=E`, `-c model_reasoning_summary=concise` |
 | `agy` | `agy --input-format stream-json --output-format stream-json` | `--conversation ID` | `--model SLUG-EFFORT`, `--effort` |
 | `kimi` | `kimi --output-format stream-json --prompt=PROMPT` | `--session=ID` from `session.resume_hint` | `-m`, `KIMI_MODEL_THINKING_EFFORT` |
 

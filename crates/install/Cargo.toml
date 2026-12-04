@@ -31,6 +31,7 @@ nkeys = "0.4"
 libc.workspace = true
 futures.workspace = true
 tokio.workspace = true
+chrono.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 
@@ -38,5 +39,4 @@ rustls.workspace = true
 hgl-ai-build.workspace = true
 tempfile.workspace = true
 hgl-ai-owner.workspace = true
-chrono.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

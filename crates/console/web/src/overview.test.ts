@@ -52,6 +52,17 @@ it("shows what needs the owner, with links to the full pages", () => {
   expect(html).toContain('href="/decisions"');
   // The log's tail arrives newest first.
   expect(html.indexOf("newer")).toBeLessThan(html.indexOf("older"));
+  // Fleet links into the telemetry page's groups and tabs.
+  expect(html).toContain("Fleet");
+  expect(html).toContain('href="/telemetry"');
+  expect(html).toContain('href="/telemetry#hosts"');
+  expect(html).toContain('href="/telemetry#landings"');
+  expect(html).toContain('href="/telemetry#usage"');
+  expect(html).toContain("Delivery");
+  expect(html).toContain("Insight");
+  // The moved owner views are not telemetry tabs.
+  expect(html).not.toContain('href="/telemetry#conversations"');
+  expect(html).not.toContain('href="/telemetry#reports"');
 });
 
 it("has empty states before any data arrives", () => {

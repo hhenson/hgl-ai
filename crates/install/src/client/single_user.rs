@@ -267,6 +267,7 @@ pub async fn install(
     };
     cfg.seats = source.seats;
     cfg.models = source.models;
+    cfg.usage = source.usage;
     cfg.limits = source.limits;
     // The bridge, builder and doctor read sleep, grace and main-node policy here.
     cfg.power = source.power;

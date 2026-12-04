@@ -165,6 +165,29 @@ pub fn render_largest(l: &[(String, u64)]) -> String {
         .join(", ")
 }
 
+/// Task trees whose real `build` directory exceeds `budget`, largest first. Names are
+/// relative to `root`. Blocking: run it off the runtime.
+pub fn over_budget(root: &Path, budget: u64, n: usize) -> Vec<(String, u64)> {
+    let mut sizes = Vec::new();
+    for seat in dirs(root) {
+        for tree in dirs(&seat) {
+            let build = tree.join(crate::reclaim::BUILD_DIR);
+            if !std::fs::symlink_metadata(&build)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                continue;
+            }
+            let bytes = hgl_ai_tree::dir_size(&build);
+            if bytes > budget {
+                sizes.push((rel(root, &tree), bytes));
+            }
+        }
+    }
+    sizes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sizes.truncate(n);
+    sizes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +273,28 @@ mod tests {
             ["calibration", "w1/demo-1"]
         );
         assert!(render_largest(&l).starts_with("calibration 5 kB, w1/demo-1"));
+    }
+
+    #[test]
+    fn budget_pressure_measures_only_task_build_output() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        for (tree, dir, bytes) in [
+            ("w1/demo-1", "src", 9000),
+            ("w1/demo-1", "build", 3000),
+            ("w1/demo-2", "build", 1000),
+            ("w2/demo-3", "build", 4000),
+        ] {
+            let dir = r.join(tree).join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("f"), vec![0u8; bytes]).unwrap();
+        }
+        std::fs::create_dir_all(r.join("w1/demo-4")).unwrap();
+        std::os::unix::fs::symlink(r.join("w2/demo-3/build"), r.join("w1/demo-4/build")).unwrap();
+        assert_eq!(
+            over_budget(r, 1500, 2),
+            [("w2/demo-3".into(), 4000), ("w1/demo-1".into(), 3000)]
+        );
+        assert_eq!(over_budget(r, 0, 8).len(), 3);
     }
 }
