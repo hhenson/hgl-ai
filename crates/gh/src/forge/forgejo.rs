@@ -24,7 +24,9 @@
 //! Writes and the landing merge (slices 3b and 3c) return [`Error::Unsupported`] with the
 //! entry's name.
 
+mod fleet;
 mod numstat;
+pub(crate) use fleet::ForgejoFleet;
 mod reads;
 pub mod transport;
 

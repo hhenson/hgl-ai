@@ -428,13 +428,14 @@ async fn github_comment_records_are_complete_or_an_error() {
     cases::comment_records_are_complete_or_an_error(&GithubForge::new(&gh, "org-alpha")).await;
 }
 
-/// FORGE-2: a provider that cannot satisfy the round's entry refuses the round with no
-/// request made; the coordinator publishes nothing from it.
+/// FORGE-2: a fleet the forge cannot satisfy refuses the round with no request made; the
+/// coordinator publishes nothing from it. (Every provider has a fleet reader since #832;
+/// what remains is a GitHub fleet across owners.)
 #[tokio::test]
 async fn a_round_the_provider_cannot_satisfy_is_refused() {
     let mut s = settings(&["alpha"]);
     let mut resolved = s.resolved_repo("alpha");
-    resolved.provider = ForgeProvider::Forgejo;
+    resolved.owner = "someone-else".into();
     s.resolved_repos.insert("alpha".into(), resolved);
     let gh = FakeGh::default();
     let refused = crate::coord::round(&gh, &s).await.unwrap_err();
@@ -455,31 +456,25 @@ fn an_unmetered_allowance_never_holds() {
     );
 }
 
-/// FORGE-2, FORGE-12: one fleet serves repositories on GitHub and Forgejo. Each provider reads
-/// its own subset; while a provider has no fleet reader, the entry is `cannot satisfy` for
-/// the fleet before any read, naming the provider and its repositories.
+/// FORGE-2, FORGE-12: one fleet serves repositories on GitHub and Forgejo, each provider
+/// reading its own subset: `alpha` and `gamma` through GitHub, `beta` through its Forgejo
+/// profile (here with no read credential, so it refuses as `Auth` without a request). The
+/// merged answers are `forge::tests::forgejo::two_b`'s mixed-fleet cases (#832).
 #[tokio::test]
 async fn a_mixed_fleet_partitions_by_provider() {
     let mut s = settings(&["alpha", "beta", "gamma"]);
     let mut beta = s.resolved_repo("beta");
     beta.provider = ForgeProvider::Forgejo;
     s.resolved_repos.insert("beta".into(), beta);
-    let gh = FakeGh::default();
+    let gh = FakeGh::default().on("auth status", "");
     let fleet = forge::for_fleet(&gh, &s).unwrap();
-    for refused in [
-        fleet.open_pull_requests().await.err(),
-        fleet.backlog(chrono::Utc::now()).await.err(),
-        fleet.changed_since(chrono::Utc::now()).await.err(),
-        fleet.check_access().await.err(),
-    ] {
-        let refused = refused.expect("cannot satisfy");
-        assert!(
-            matches!(&refused, Error::Unsupported(why) if why.starts_with("provider:forgejo") && why.contains("beta") && !why.contains("alpha")),
-            "{refused}"
-        );
-    }
-    assert_eq!(fleet.read_resume_at().await, None);
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    let refused = fleet.check_access().await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Auth(why) if why.contains("no forge read credential")),
+        "{refused}"
+    );
+    assert_eq!(gh.calls().len(), 1, "{:?}", gh.calls());
 }
 
 /// Providers' rounds come back as one, in the configured order of the repositories, with
@@ -654,6 +649,7 @@ fn slice_2b_modules_read_only_through_the_port() {
 
 /// r6 5868 item 5: a fleet the forge cannot serve stops the coordinator with `cannot
 /// satisfy`, no request, and one controller alert across repeated runs (live JetStream).
+/// Since #832 every provider has a fleet reader; the fleet here spans two GitHub owners.
 #[tokio::test]
 async fn an_unserved_fleet_alerts_the_controller_once() {
     let Some(hub) = crate::live_tests::hub() else {
@@ -662,7 +658,7 @@ async fn an_unserved_fleet_alerts_the_controller_once() {
     let bus = crate::live_tests::bus(&hub).await;
     let mut s = settings(&["alpha", "unserved-830"]);
     let mut unserved = s.resolved_repo("unserved-830");
-    unserved.provider = ForgeProvider::Forgejo;
+    unserved.owner = "someone-else".into();
     s.resolved_repos.insert("unserved-830".into(), unserved);
     let gh = FakeGh::default();
     let opts = crate::coord::CoordOpts {
@@ -683,9 +679,7 @@ async fn an_unserved_fleet_alerts_the_controller_once() {
         .unwrap();
     let alerts = notes
         .iter()
-        .filter(|n| {
-            n.note.body.contains("provider:forgejo") && n.note.body.contains("unserved-830")
-        })
+        .filter(|n| n.note.body.contains("GitHub owners") && n.note.body.contains("unserved-830"))
         .count();
     assert_eq!(alerts, 1);
 }

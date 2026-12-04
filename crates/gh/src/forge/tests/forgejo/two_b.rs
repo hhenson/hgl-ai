@@ -261,3 +261,725 @@ async fn forgejo_2b_head_commit_reads_a_commit_or_none() {
     };
     assert!(crate::table::TrainMerge::from_head(&forged, 1, C_HEAD, &authors).is_some());
 }
+
+// ---------------------------------------------------------------------------------------
+// The fleet-wide cases (`FleetReads`) over Forgejo-served repositories
+// ---------------------------------------------------------------------------------------
+
+use crate::forge::FleetReads;
+use crate::forge::forgejo::ForgejoFleet;
+
+struct FleetFx {
+    t: Arc<Scripted>,
+    fleet: ForgejoFleet,
+    _dir: tempfile::TempDir,
+}
+
+/// A Forgejo fleet of `repos` under `org-alpha`, every repository on the one scripted forge.
+fn fleet_of(t: Scripted, repos: &[&str], tweak: impl FnOnce(&mut crate::Settings)) -> FleetFx {
+    let dir = tempfile::tempdir().unwrap();
+    let tok = write_secret_file(dir.path(), "forgejo.tok", TOKEN);
+    let t = Arc::new(t);
+    let mut s = settings();
+    s.repos = repos.iter().map(|r| r.to_string()).collect();
+    tweak(&mut s);
+    let forges = repos
+        .iter()
+        .map(|repo| {
+            let resolved = ResolvedRepo::new(
+                *repo,
+                ForgeProvider::Forgejo,
+                "org-alpha",
+                WEB,
+                API,
+                format!("{WEB}/org-alpha/{repo}.git"),
+            );
+            let credential = RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(tok.clone()),
+                landing_token_file: None,
+            };
+            let forge = ForgejoForge::with_transport(t.clone(), resolved, credential).unwrap();
+            (repo.to_string(), forge)
+        })
+        .collect();
+    FleetFx {
+        t,
+        fleet: ForgejoFleet::new(s, forges),
+        _dir: dir,
+    }
+}
+
+/// An open pull request's evidence reads with nothing on it: no comments, reviews,
+/// signature facts or statuses.
+fn quiet_evidence(t: Scripted, repo: &str, number: u64, head: &str) -> Scripted {
+    let r = format!("repos/org-alpha/{repo}");
+    // Reviews are listed twice: once for the reviews, once for their code comments.
+    t.page(
+        &format!("{r}/issues/{number}/comments?limit=50"),
+        "[]",
+        0,
+        None,
+    )
+    .page(
+        &format!("{r}/pulls/{number}/reviews?limit=50"),
+        "[]",
+        0,
+        None,
+    )
+    .page(
+        &format!("{r}/pulls/{number}/reviews?limit=50"),
+        "[]",
+        0,
+        None,
+    )
+    .status(
+        &format!("{r}/git/commits/{head}?stat=false&verification=true&files=false"),
+        404,
+    )
+    .ok(
+        &format!("{r}/commits/{head}/status?limit=50&page=1"),
+        &json!({"sha": head, "total_count": 0, "statuses": []}).to_string(),
+    )
+}
+
+/// R1: `alpha` answers with #1 (tier-2) and #2 and `main` at MAIN; `beta` does not exist.
+#[tokio::test]
+async fn forgejo_2b_round_lists_each_answer_and_names_the_silent() {
+    let open = json!([
+        pull(
+            1,
+            "b1",
+            C_HEAD,
+            "org-alpha/alpha",
+            json!({"labels": [{"name": "tier-2"}]})
+        ),
+        pull(2, "b2", C_OTHER, "org-alpha/alpha", json!({"labels": []})),
+    ]);
+    let t = script()
+        .ok(R, "{}")
+        .status("repos/org-alpha/beta", 404)
+        .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+        .page(
+            &format!("{R}/pulls?state=open&limit=50"),
+            &open.to_string(),
+            2,
+            None,
+        );
+    let t = quiet_evidence(t, "alpha", 1, C_HEAD);
+    let t = quiet_evidence(t, "alpha", 2, C_OTHER);
+    let fx = fleet_of(t, &["alpha", "beta"], |_| {});
+    cases::round_lists_each_answer_and_names_the_silent(&fx.fleet).await;
+    assert!(fx.t.all_authenticated());
+}
+
+/// R1's allowance: Forgejo meters no reads, so a round never sets `hold`.
+#[tokio::test]
+async fn forgejo_2b_round_is_unmetered() {
+    let fx = fleet_of(
+        script()
+            .ok(R, "{}")
+            .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+            .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None),
+        &["alpha"],
+        |_| {},
+    );
+    let round = fx.fleet.open_pull_requests().await.unwrap();
+    assert_eq!(round.allowance, crate::table::RateLimit::unmetered());
+    let alpha = round.repo("alpha").unwrap();
+    assert_eq!((alpha.listed, alpha.total), (0, Some(0)));
+}
+
+/// R2: the open list spans two pages and the second fails: the round is an error.
+#[tokio::test]
+async fn forgejo_2b_round_refuses_a_page_that_fails() {
+    let p2 = format!("{API}/{R}/pulls?state=open&limit=50&page=2");
+    let fx = fleet_of(
+        script()
+            .ok(R, "{}")
+            .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+            .page(
+                &format!("{R}/pulls?state=open&limit=50"),
+                &json!([pull(1, "b1", C_HEAD, "org-alpha/alpha", json!({}))]).to_string(),
+                2,
+                Some(&p2),
+            )
+            .status(&p2[API.len() + 1..], 500),
+        &["alpha"],
+        |s| s.gates.entry("alpha".into()).or_default().train = true,
+    );
+    cases::round_refuses_a_page_that_fails(&fx.fleet).await;
+}
+
+/// One open issue as Forgejo lists it.
+fn issue(number: u64, title: &str, created: &str, labels: &[&str], assigned: bool) -> Value {
+    json!({
+        "id": 1000 + number, "number": number, "title": title, "state": "open",
+        "created_at": created, "updated_at": created, "closed_at": null,
+        "user": {"login": "someone"}, "pull_request": null,
+        "labels": labels.iter().map(|l| json!({"name": l})).collect::<Vec<_>>(),
+        "assignees": if assigned { json!([{"login": "fleet"}]) } else { Value::Null },
+    })
+}
+
+/// L1: the backlog fixture of the GitHub run (`backlog-batch`), as Forgejo lists it: the
+/// same open issues, labels and creation times, so the same rendering. Each issue the
+/// GitHub fixture gives no assignee count for has an assignee here (neither is unassigned).
+fn backlog_fixture(now: &str, day: &str) -> Scripted {
+    let at = |d: &str| format!("{d}T00:00:00Z");
+    let alpha = json!([
+        issue(
+            101,
+            "Fix the parser\tfor tabs",
+            "2026-01-01T10:00:00Z",
+            &["codex"],
+            true
+        ),
+        issue(
+            102,
+            "Claimed already",
+            "2026-01-02T09:00:00Z",
+            &["codex", "codex-claimed"],
+            true
+        ),
+        issue(
+            103,
+            "Starter one",
+            &at("2025-12-01"),
+            &["good first issue"],
+            false
+        ),
+        issue(
+            104,
+            "Starter two",
+            &at("2025-12-02"),
+            &["good first issue"],
+            false
+        ),
+        issue(
+            105,
+            "Priority work",
+            "2026-01-03T08:00:00Z",
+            &["codex-priority", "codex"],
+            true
+        ),
+        issue(106, "Unlabelled", &at("2025-12-03"), &[], false),
+        issue(
+            107,
+            "Document the loop",
+            "2026-01-04T12:00:00Z",
+            &["codex", "documentation"],
+            true
+        ),
+        issue(108, "Unlabelled", &at("2025-12-04"), &[], false),
+        issue(109, "Unlabelled", &at("2025-12-05"), &[], false),
+    ]);
+    let beta = json!([
+        issue(
+            3,
+            "Opened with alpha 101",
+            "2026-01-01T10:00:00Z",
+            &["codex"],
+            true
+        ),
+        issue(
+            4,
+            "Waits on another issue",
+            &at("2026-01-02"),
+            &["codex", "codex-blocked"],
+            true
+        ),
+        issue(
+            6,
+            "Waits on the owner",
+            &at("2026-01-05"),
+            &["codex-priority", "needs-owner"],
+            false
+        ),
+        issue(
+            8,
+            "Priority without codex",
+            &at("2026-01-06"),
+            &["codex-priority"],
+            false
+        ),
+        issue(9, "Unlabelled", &at("2025-12-06"), &[], false),
+    ]);
+    let gamma = json!([
+        issue(
+            20,
+            "Ready at a head",
+            "2025-12-31T23:00:00Z",
+            &["codex", "codex-ready"],
+            true
+        ),
+        issue(
+            21,
+            "Line one\r\nline two",
+            "2026-01-01T10:00:00Z",
+            &["codex"],
+            true
+        ),
+        issue(22, "Unlabelled", &at("2025-12-07"), &[], false),
+    ]);
+    // The day's issues: alpha opened two and closed one; beta closed three; gamma opened one.
+    let closed = |number: u64, created: &str| {
+        let mut i = issue(number, "x", created, &[], false);
+        i["state"] = json!("closed");
+        i["closed_at"] = json!(now);
+        i
+    };
+    let alpha_day = json!([
+        issue(110, "x", now, &[], false),
+        issue(111, "x", now, &[], false),
+        closed(90, &at("2025-11-01")),
+        // Updated today, opened and closed earlier: neither.
+        issue(
+            103,
+            "Starter one",
+            &at("2025-12-01"),
+            &["good first issue"],
+            false
+        ),
+    ]);
+    let beta_day = json!([
+        closed(1, &at("2025-11-01")),
+        closed(2, &at("2025-11-02")),
+        closed(5, &at("2025-11-03")),
+    ]);
+    let gamma_day = json!([issue(23, "x", now, &[], false)]);
+    let mut t = script();
+    for (repo, open, today) in [
+        ("alpha", alpha, alpha_day),
+        ("beta", beta, beta_day),
+        ("gamma", gamma, gamma_day),
+    ] {
+        let r = format!("repos/org-alpha/{repo}");
+        let n = open.as_array().unwrap().len();
+        let m = today.as_array().unwrap().len();
+        t = t
+            .ok(&r, "{}")
+            .page(
+                &format!("{r}/issues?state=open&type=issues&limit=50"),
+                &open.to_string(),
+                n,
+                None,
+            )
+            .page(
+                &format!("{r}/issues?state=all&type=issues&since={day}T00:00:00Z&limit=50"),
+                &today.to_string(),
+                m,
+                None,
+            );
+    }
+    t
+}
+
+#[tokio::test]
+async fn forgejo_2b_backlog_renders_exactly() {
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let fx = fleet_of(
+        backlog_fixture("2026-01-05T12:00:00Z", "2026-01-05"),
+        &["alpha", "beta", "gamma"],
+        |_| {},
+    );
+    cases::backlog_renders_exactly(&fx.fleet, now, &fixture("backlog-batch.backlog")).await;
+}
+
+/// The day's samples, from the issues updated since the day began.
+#[tokio::test]
+async fn forgejo_backlog_samples_count_the_day() {
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let fx = fleet_of(
+        backlog_fixture("2026-01-05T12:00:00Z", "2026-01-05"),
+        &["alpha", "beta", "gamma"],
+        |_| {},
+    );
+    let reading = fx.fleet.backlog(now).await.unwrap();
+    let got: Vec<_> = reading
+        .samples
+        .iter()
+        .map(|m| (m.repo.as_str(), m.date.as_str(), m.open, m.opened, m.closed))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("alpha", "20260105", 9, 2, 1),
+            ("beta", "20260105", 5, 0, 3),
+            ("gamma", "20260105", 3, 1, 0),
+        ]
+    );
+    assert_eq!(reading.rate, crate::table::RateLimit::unmetered());
+    assert_eq!(reading.samples[0].labels.get("good first issue"), Some(&2));
+}
+
+/// Unassigned ready issues and the screening set (`screen_intake`): the most recently
+/// updated open issues, less any with a security label.
+#[tokio::test]
+async fn forgejo_backlog_names_unassigned_and_screenable_issues() {
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let open = json!([
+        issue(1, "a", "2026-01-01T00:00:00Z", &["codex"], false),
+        issue(
+            2,
+            "b",
+            "2026-01-02T00:00:00Z",
+            &["codex", "Security"],
+            false
+        ),
+        issue(3, "c", "2026-01-03T00:00:00Z", &["codex"], true),
+    ]);
+    let fx = fleet_of(
+        script()
+            .ok(R, "{}")
+            .page(
+                &format!("{R}/issues?state=open&type=issues&limit=50"),
+                &open.to_string(),
+                3,
+                None,
+            )
+            .page(
+                &format!("{R}/issues?state=all&type=issues&since=2026-01-05T00:00:00Z&limit=50"),
+                "[]",
+                0,
+                None,
+            ),
+        &["alpha"],
+        |s| s.screen_intake = true,
+    );
+    let b = fx.fleet.backlog(now).await.unwrap().backlog;
+    let alpha = |ns: &[u64]| ns.iter().map(|n| ("alpha".to_owned(), *n)).collect();
+    assert_eq!(b.unassigned, alpha(&[1, 2]));
+    assert_eq!(b.screenable, alpha(&[1, 3]));
+}
+
+/// A backlog with a failing list is an error, never a partial queue; one where no
+/// repository answers is an error too.
+#[tokio::test]
+async fn forgejo_backlog_is_complete_or_an_error() {
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let fx = fleet_of(
+        script()
+            .ok(R, "{}")
+            .status(&format!("{R}/issues?state=open&type=issues&limit=50"), 500),
+        &["alpha"],
+        |_| {},
+    );
+    assert!(fx.fleet.backlog(now).await.is_err());
+    let fx = fleet_of(script().status(R, 404), &["alpha"], |_| {});
+    assert!(fx.fleet.backlog(now).await.is_err());
+}
+
+const FROM: &str = "2026-01-05T12:00:00Z";
+
+/// The intake lists of `repo` since [`FROM`]: open pull requests, then changed issues and
+/// pull requests.
+fn intake_lists(t: Scripted, repo: &str, pulls: Value, issues: Value, prs: Value) -> Scripted {
+    let r = format!("repos/org-alpha/{repo}");
+    let n = |v: &Value| v.as_array().unwrap().len();
+    t.page(
+        &format!("{r}/pulls?state=open&limit=50"),
+        &pulls.to_string(),
+        n(&pulls),
+        None,
+    )
+    .page(
+        &format!("{r}/issues?state=open&type=issues&since={FROM}&limit=50"),
+        &issues.to_string(),
+        n(&issues),
+        None,
+    )
+    .page(
+        &format!("{r}/issues?state=open&type=pulls&since={FROM}&limit=50"),
+        &prs.to_string(),
+        n(&prs),
+        None,
+    )
+}
+
+fn timeline(t: Scripted, repo: &str, number: u64, events: Value) -> Scripted {
+    let n = events.as_array().unwrap().len();
+    t.page(
+        &format!("repos/org-alpha/{repo}/issues/{number}/timeline?limit=50"),
+        &events.to_string(),
+        n,
+        None,
+    )
+}
+
+/// N1 and N2.
+#[tokio::test]
+async fn forgejo_2b_changes_are_complete_or_refused() {
+    let from = crate::table::parse_time(FROM).unwrap();
+    let fx = fleet_of(
+        intake_lists(script(), "alpha", json!([]), json!([]), json!([])),
+        &["alpha"],
+        |_| {},
+    );
+    cases::nothing_changed_is_a_complete_answer(&fx.fleet, from).await;
+
+    // N2: the second page repeats the first; the list does not advance.
+    let first = format!("{R}/issues?state=open&type=issues&since={FROM}&limit=50");
+    let again = format!("{API}/{first}&page=2");
+    let row = json!([issue(1, "a", "2026-01-05T12:30:00Z", &[], false)]).to_string();
+    let fx = fleet_of(
+        script()
+            .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
+            .page(&first, &row, 2, Some(&again))
+            .page(&again[API.len() + 1..], &row, 2, None),
+        &["alpha"],
+        |_| {},
+    );
+    cases::changes_that_do_not_advance_are_refused(&fx.fleet, from).await;
+}
+
+/// N3: changes come back in the configured order of the repositories, then by number.
+#[tokio::test]
+async fn forgejo_2b_changes_follow_the_configured_order() {
+    let at = "2026-01-05T12:30:00Z";
+    let t = intake_lists(
+        script(),
+        "zulu",
+        json!([]),
+        json!([issue(9, "t", at, &[], false)]),
+        json!([]),
+    );
+    let t = timeline(t, "zulu", 9, json!([]));
+    let t = intake_lists(
+        t,
+        "alpha",
+        json!([]),
+        json!([issue(3, "t", at, &[], false), issue(1, "t", at, &[], false)]),
+        json!([]),
+    );
+    let t = timeline(t, "alpha", 3, json!([]));
+    let t = timeline(t, "alpha", 1, json!([]));
+    let fx = fleet_of(t, &["zulu", "alpha"], |_| {});
+    let from = crate::table::parse_time(FROM).unwrap();
+    cases::changes_follow_the_configured_order(
+        &fx.fleet,
+        from,
+        &[("zulu", 9), ("alpha", 1), ("alpha", 3)],
+    )
+    .await;
+}
+
+/// Intake's view of a changed pull request and a reopened issue: the pull request's branch,
+/// source and requested reviewers; the issue's latest reopening.
+#[tokio::test]
+async fn forgejo_changes_carry_pull_and_reopen_facts() {
+    let at = "2026-01-05T12:30:00Z";
+    let mut pr_item = issue(4, "A change", at, &["tier-2"], false);
+    // Opened long ago, reopened since FROM: updated within the window.
+    let mut reopened = issue(2, "Again", "2026-01-01T00:00:00Z", &[], false);
+    reopened["updated_at"] = json!(at);
+    pr_item["pull_request"] = json!({"merged": false});
+    let pulls = json!([pull(
+        4,
+        "codex/q4",
+        C_HEAD,
+        "org-fork/alpha",
+        json!({"requested_reviewers": [{"login": "r6"}]})
+    )]);
+    let t = intake_lists(
+        script(),
+        "alpha",
+        pulls,
+        json!([reopened]),
+        json!([pr_item]),
+    );
+    let t = timeline(
+        t,
+        "alpha",
+        2,
+        json!([
+            {"id": 70, "type": "reopen", "created_at": "2026-01-03T00:00:00Z"},
+            {"id": 71, "type": "close", "created_at": "2026-01-04T00:00:00Z"},
+            {"id": 72, "type": "reopen", "created_at": "2026-01-05T12:15:00Z"},
+        ]),
+    );
+    let t = timeline(t, "alpha", 4, json!([]));
+    let fx = fleet_of(t, &["alpha"], |_| {});
+    let from = crate::table::parse_time(FROM).unwrap();
+    let items = fx.fleet.changed_since(from).await.unwrap().items.unwrap();
+    let (issue2, pr4) = (&items[0], &items[1]);
+    assert_eq!(issue2.node.number, 2);
+    let reopened = issue2.node.reopened.as_ref().unwrap();
+    assert_eq!(reopened.id, "forgejo-reopen-72");
+    assert_eq!(
+        reopened.at,
+        crate::table::parse_time("2026-01-05T12:15:00Z").unwrap()
+    );
+    assert!(matches!(pr4.kind, crate::intake::ItemKind::Pr));
+    assert_eq!(pr4.node.head_branch.as_deref(), Some("codex/q4"));
+    assert!(pr4.node.cross_repository && pr4.node.review_requested);
+    assert_eq!(pr4.node.labels, ["tier-2"]);
+    assert_eq!(pr4.node.created.id, "forgejo-issue-1004");
+}
+
+/// X1: an accepted credential reads the account; a refused one is `Auth`.
+#[tokio::test]
+async fn forgejo_2b_access_is_checked() {
+    let allowed = fleet_of(
+        script().ok("user", &json!({"login": "fleet"}).to_string()),
+        &["alpha"],
+        |_| {},
+    );
+    let denied = fleet_of(script().status("user", 401), &["alpha"], |_| {});
+    cases::access_is_checked(&allowed.fleet, &denied.fleet).await;
+}
+
+/// R3 does not apply: Forgejo meters no reads, so there is no reset to report, and no
+/// request is made for one.
+#[tokio::test]
+async fn forgejo_read_resume_at_is_none() {
+    let fx = fleet_of(script(), &["alpha"], |_| {});
+    assert_eq!(fx.fleet.read_resume_at().await, None);
+    assert!(fx.t.calls().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// A mixed fleet: GitHub and Forgejo subsets answering as one
+// ---------------------------------------------------------------------------------------
+
+/// FORGE-2, FORGE-12: `alpha` and `gamma` on GitHub, `beta` on Forgejo. Intake's changes
+/// come back as one answer in the configured order, whichever provider read them.
+#[tokio::test]
+async fn a_mixed_fleet_answers_intake_as_one() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let at = "2026-01-05T12:30:00Z";
+    let node = |number: u64| {
+        json!({"id": format!("I_{number}"), "number": number, "title": "t",
+            "createdAt": at, "updatedAt": at, "author": {"login": "someone"},
+            "assignees": {"totalCount": 0}, "labels": {"nodes": []},
+            "timelineItems": {"nodes": []}})
+    };
+    // r0, r1: alpha's issues and pull requests; r2, r3: gamma's.
+    let mut changes = crate::testutil::empty_intake(2);
+    changes["data"]["r0"]["items"]["nodes"] = json!([node(5)]);
+    changes["data"]["r2"]["items"]["nodes"] = json!([node(1)]);
+    let gh = FakeGh::default().on("query Intake", &changes.to_string());
+    let mut subset = s.clone();
+    subset.repos = ["alpha", "gamma"].map(String::from).to_vec();
+    let github = crate::forge::github::GithubFleet::new(
+        &gh,
+        subset,
+        &RoleCredential {
+            role: None,
+            token_file: None,
+            landing_token_file: None,
+        },
+    )
+    .unwrap();
+    let t = intake_lists(
+        script(),
+        "beta",
+        json!([]),
+        json!([issue(2, "t", at, &[], false), issue(7, "t", at, &[], false)]),
+        json!([]),
+    );
+    let t = timeline(t, "beta", 2, json!([]));
+    let t = timeline(t, "beta", 7, json!([]));
+    let fx = fleet_of(t, &["beta"], |_| {});
+    let fleet = crate::forge::Fleet::from_parts(&s, Some(github), Some(fx.fleet));
+    let from = crate::table::parse_time(FROM).unwrap();
+    cases::changes_follow_the_configured_order(
+        &fleet,
+        from,
+        &[("alpha", 5), ("beta", 2), ("beta", 7), ("gamma", 1)],
+    )
+    .await;
+}
+
+/// The backlogs of a mixed fleet as one: one queue (priority, then ready, oldest first,
+/// then `queue_priority`), every count and set joined, samples and missing repositories in
+/// the configured order, and the metered allowance.
+#[test]
+fn a_mixed_fleet_answers_the_backlog_as_one() {
+    use crate::backlog::{Backlog, QueueRow, Reading};
+    use hgl_ai_proto::MetricsSample;
+    let order = ["alpha", "beta", "gamma", "delta"]
+        .map(String::from)
+        .to_vec();
+    let row = |repo: &str, number: u64, priority: bool, created: &str| QueueRow {
+        repo: repo.into(),
+        number,
+        priority,
+        created: created.into(),
+        title: format!("{repo} {number}"),
+    };
+    let sample = |repo: &str| MetricsSample {
+        repo: repo.into(),
+        date: "20260105".into(),
+        open: 1,
+        opened: 0,
+        closed: 0,
+        labels: Default::default(),
+        taken_at: "20260105T120000Z".into(),
+    };
+    let metered = crate::table::RateLimit {
+        limit: 5000,
+        cost: 1,
+        remaining: 4000,
+        reset_at: "2100-01-01T00:00:00Z".into(),
+    };
+    let reading = |rows: Vec<QueueRow>, repos: &[&str], missing: &[&str], rate| Reading {
+        backlog: Backlog {
+            read: "20260105T120000Z".into(),
+            open: repos.iter().map(|r| (r.to_string(), 1)).collect(),
+            queue: rows,
+            unassigned: repos.iter().map(|r| (r.to_string(), 1)).collect(),
+            ..Backlog::default()
+        },
+        samples: repos.iter().rev().map(|r| sample(r)).collect(),
+        rate,
+        missing: missing.iter().map(|r| r.to_string()).collect(),
+    };
+    let github = reading(
+        vec![
+            row("gamma", 1, true, "20260103T000000Z"),
+            row("alpha", 3, false, "20260102T000000Z"),
+        ],
+        &["alpha", "gamma"],
+        &["delta"],
+        metered.clone(),
+    );
+    let forgejo = reading(
+        vec![
+            row("beta", 4, true, "20260104T000000Z"),
+            row("beta", 2, false, "20260101T000000Z"),
+        ],
+        &["beta"],
+        &[],
+        crate::table::RateLimit::unmetered(),
+    );
+    let merged = crate::forge::merge_backlogs(
+        &order,
+        &["alpha".to_owned()],
+        vec![forgejo.clone(), github.clone()],
+    )
+    .unwrap();
+    let queue: Vec<(&str, u64)> = merged
+        .backlog
+        .queue
+        .iter()
+        .map(|q| (q.repo.as_str(), q.number))
+        .collect();
+    assert_eq!(
+        queue,
+        [("gamma", 1), ("beta", 4), ("alpha", 3), ("beta", 2)]
+    );
+    assert_eq!(merged.backlog.priority, ["alpha"]);
+    assert_eq!(merged.backlog.open.len(), 3);
+    assert_eq!(merged.backlog.unassigned.len(), 3);
+    let samples: Vec<&str> = merged.samples.iter().map(|m| m.repo.as_str()).collect();
+    assert_eq!(samples, ["alpha", "beta", "gamma"]);
+    assert_eq!(merged.missing, ["delta"]);
+    assert_eq!(merged.rate, metered);
+
+    // Readings of different times are not one backlog.
+    let mut later = forgejo;
+    later.backlog.read = "20260105T121500Z".into();
+    assert!(crate::forge::merge_backlogs(&order, &[], vec![github, later]).is_err());
+}
