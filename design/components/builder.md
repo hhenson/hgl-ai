@@ -56,7 +56,8 @@ implementor asks for one.
    "not run" with its reason, published as an event. The controller and the watcher pick
    it up; it is not sent to the author. (O1, O2)
 9. **The changed paths choose the steps.** A change to documents does not run the test
-   suite. (O1)
+   suite. An integration step runs only for a change to the paths it names (see the
+   [non-functional requirements](../4-non-functional.md)). (O1)
 10. **A build stays inside limits and cleans up.** Memory and time are capped. Build output
     is removed when the job is done, so disks do not fill. (O2)
 11. **Debugging on request.** When a summary is not enough, the implementor asks for a debug

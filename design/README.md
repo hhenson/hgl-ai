@@ -4,12 +4,14 @@ This folder is the short statement of what hgl-ai is for and what it must do. Ev
 document, rule and line of code answers to it. A rule or feature that cannot be traced to an
 objective here has no reason to exist.
 
-Read the four parts in order.
+Read the five parts in order.
 
 1. [Mission](1-mission.md): why hgl-ai exists.
 2. [Objectives](2-objectives.md): what it must achieve, O1 to O8, each with a plain test.
 3. [Architecture](3-architecture.md): the parts, in pictures, and why each one exists.
-4. Components, one page each:
+4. [Non-functional requirements](4-non-functional.md): what holds for every part, such as
+   how tests are written and when they run.
+5. Components, one page each:
    [hub](components/hub.md) (with the state projector),
    [bridge](components/bridge.md),
    [roles](components/roles.md),
