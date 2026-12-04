@@ -1277,3 +1277,147 @@ fn a_forgejo_fleet_spans_apis_owners_and_credentials() {
     assert!(crate::forge::for_fleet(&gh, &s).is_ok());
     assert!(gh.calls().is_empty());
 }
+
+/// T2 over a mixed fleet (architect's suggestion; controller seq 24603): the coordinator
+/// fixture fleet with `beta` on Forgejo renders the all-GitHub table, row for row. The one
+/// difference is two detail lines: the GitHub fixture gives beta's checks as a rollup state
+/// without counts, where Forgejo's statuses carry them (1 of 1 passed for #3, 0 of 1 for #5).
+#[tokio::test]
+async fn a_mixed_fleet_round_renders_the_all_github_rows() {
+    let mut s = settings();
+    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    s.review_bot = "chatgpt-codex-connector".into();
+    s.note_authors = vec!["octo".into()];
+    // GitHub: the fixture batch cut to `alpha` and `gamma` (its `r0` and `r2`).
+    let full: Value = serde_json::from_str(&fixture("coord-batch.json")).unwrap();
+    let d = &full["data"];
+    let cut = json!({"data": {"rateLimit": d["rateLimit"], "r0": d["r0"], "r1": d["r2"]}});
+    let gh = FakeGh::default().on("graphql", &cut.to_string());
+    // Forgejo: `beta` as the fixture has it, through Forgejo's REST shapes.
+    let b = "repos/org-alpha/beta";
+    let bot = "chatgpt-codex-connector";
+    let state = |sha: &str, status: &str, findings: &str| {
+        format!(
+            "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {{\"code_review\":{{\"commit_sha\":\"{sha}\",\"has_any_findings\":{findings},\"has_unresolved_findings\":{findings},\"status\":\"{status}\"}},\"security_review\":{{\"commit_sha\":null,\"has_any_findings\":null,\"has_unresolved_findings\":null,\"status\":null}}}} -->\n"
+        )
+    };
+    let comment = |id: u64, body: String, at: &str| {
+        json!({"id": id, "user": {"login": bot}, "body": body,
+               "created_at": at, "updated_at": at})
+    };
+    let pull = |number: u64, head: &str| {
+        json!({
+            "number": number, "state": "open", "draft": false, "merged": false,
+            "head": {"ref": format!("codex/{number}-x"), "sha": head,
+                     "repo": {"full_name": "org-alpha/beta"}},
+            "base": {"ref": "main", "repo": {"full_name": "org-alpha/beta"}},
+            "labels": [], "body": "",
+            "html_url": format!("{WEB}/org-alpha/beta/pulls/{number}"),
+        })
+    };
+    let (h3, h5) = ("a3".repeat(20), "b5".repeat(20));
+    let prs = [
+        (
+            3,
+            h3.clone(),
+            json!([
+                comment(106, state(&"9".repeat(40), "completed", "false"), "2026-01-05T08:00:00Z"),
+                comment(
+                    107,
+                    "You have reached your Codex usage limits for code reviews. You can see your limits in the Codex usage dashboard.".into(),
+                    "2026-01-05T08:05:00Z",
+                ),
+            ]),
+            "success",
+        ),
+        (
+            5,
+            h5.clone(),
+            json!([comment(108, state(&h5, "running", "null"), "2026-01-05T10:00:00Z")]),
+            "pending",
+        ),
+    ];
+    let mut t = script()
+        .ok(b, "{}")
+        .status(&format!("{b}/branches/main"), 404)
+        .page(
+            &format!("{b}/pulls?state=open&limit=50"),
+            &json!([pull(3, &h3), pull(5, &h5)]).to_string(),
+            2,
+            None,
+        );
+    for (number, head, comments, status) in prs {
+        let n = comments.as_array().unwrap().len();
+        t = t
+            .page(
+                &format!("{b}/issues/{number}/comments?limit=50"),
+                &comments.to_string(),
+                n,
+                None,
+            )
+            .page(
+                &format!("{b}/pulls/{number}/reviews?limit=50"),
+                "[]",
+                0,
+                None,
+            )
+            .page(
+                &format!("{b}/pulls/{number}/reviews?limit=50"),
+                "[]",
+                0,
+                None,
+            )
+            .status(
+                &format!("{b}/git/commits/{head}?stat=false&verification=true&files=false"),
+                404,
+            )
+            .ok(
+                &format!("{b}/commits/{head}/status?limit=50&page=1"),
+                &json!({"sha": head, "total_count": 1,
+                        "statuses": [{"id": number, "context": "ci", "status": status}]})
+                .to_string(),
+            );
+    }
+    let fx = fleet_of(t, &["beta"], |_| {});
+    let mut subset = s.clone();
+    subset.repos = ["alpha", "gamma"].map(String::from).to_vec();
+    let github = crate::forge::github::GithubFleet::new(
+        &gh,
+        subset,
+        &RoleCredential {
+            role: None,
+            token_file: None,
+            landing_token_file: None,
+        },
+    )
+    .unwrap();
+    let fleet = crate::forge::Fleet::from_parts(&s, Some(github), Some(fx.fleet));
+    let mut expected = String::new();
+    for line in fixture("coord-batch.prs").lines() {
+        expected.push_str(line);
+        expected.push('\n');
+        if line.starts_with(&format!("beta\t3\t{h3}\t")) {
+            expected.push_str("# pr\tbeta\t3\t1\t1\n");
+        }
+        if line.starts_with(&format!("beta\t5\t{h5}\t")) {
+            expected.push_str("# pr\tbeta\t5\t0\t1\n");
+        }
+    }
+    cases::round_renders_exactly(&fleet, &s, "20260105T120000Z", &expected).await;
+}
+
+/// Found by the live fleet comparison: a round with no metered allowance (Forgejo alone)
+/// publishes no `# cost`/`# limit` lines, rather than `remaining 18446744073709551615`,
+/// and the table reads back as written.
+#[test]
+fn an_unmetered_round_publishes_no_allowance() {
+    let table = crate::table::Table {
+        read: "20260105T120000Z".into(),
+        rate: Some(crate::table::RateLimit::unmetered()),
+        rows: Vec::new(),
+        conflicts: None,
+    };
+    let text = table.render();
+    assert_eq!(text, "# read 20260105T120000Z\n");
+    assert_eq!(crate::table::Table::parse(&text).render(), text);
+}

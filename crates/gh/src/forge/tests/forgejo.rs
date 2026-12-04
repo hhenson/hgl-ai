@@ -2064,9 +2064,9 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
         },
     )
     .unwrap();
-    let mut s = settings();
-    s.repos = vec![repo.clone()];
-    let fleet = ForgejoFleet::new(s, vec![(repo.clone(), forge)]);
+    let mut fleet_settings = settings();
+    fleet_settings.repos = vec![repo.clone()];
+    let fleet = ForgejoFleet::new(fleet_settings.clone(), vec![(repo.clone(), forge)]);
     fleet.check_access().await.unwrap();
     assert_eq!(fleet.read_resume_at().await, None);
 
@@ -2095,6 +2095,40 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
             p.number
         );
         assert!(p.labels_complete && p.conversation.gap.is_none());
+    }
+    // The coordinator's `prs` table from this round: one row per open pull request, at
+    // the head Git gives, and the read-back of the rendered table is the same table.
+    let read = hgl_ai_proto::utc_stamp(chrono::Utc::now());
+    let table = crate::table::Table {
+        read: read.clone(),
+        rate: Some(round.allowance.clone()),
+        rows: crate::table::rows(
+            &round,
+            &fleet_settings.review_bot,
+            &fleet_settings.note_authors,
+            &fleet_settings.owner,
+            &read,
+        )
+        .into_iter()
+        .map(|i| i.row)
+        .collect(),
+        conflicts: None,
+    };
+    let text = table.render();
+    assert_eq!(crate::table::Table::parse(&text).render(), text);
+    let rows: BTreeMap<u64, &str> = table
+        .rows
+        .iter()
+        .map(|row| (row.number, row.head.as_str()))
+        .collect();
+    assert_eq!(rows.len(), pulls.len());
+    for p in pulls {
+        assert_eq!(
+            rows.get(&p.number).copied(),
+            Some(p.head.as_str()),
+            "#{}",
+            p.number
+        );
     }
     eprintln!("round: {} open pull requests", pulls.len());
 
@@ -2137,6 +2171,19 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
                 "{base}/issues?state=open&type=issues&labels={query}&limit=1"
             ))
             .await,
+            "{label}"
+        );
+    }
+    // The coordinator's `backlog` as published: its open and label lines are the counts
+    // checked above.
+    let rendered = b.render();
+    assert!(
+        rendered.contains(&format!("# open {repo} {}\n", b.open[&repo])),
+        "{rendered}"
+    );
+    for ((_, label), n) in &b.labels {
+        assert!(
+            rendered.contains(&format!("# label {repo} {label} {n}\n")),
             "{label}"
         );
     }

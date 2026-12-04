@@ -267,7 +267,9 @@ pub struct Table {
 impl Table {
     pub fn render(&self) -> String {
         let mut s = format!("# read {}\n", self.read);
-        if let Some(r) = &self.rate {
+        // An unmetered provider (Forgejo) reports no allowance: nothing to publish, and the
+        // table reads back without one.
+        if let Some(r) = self.rate.as_ref().filter(|r| **r != RateLimit::unmetered()) {
             s.push_str(&format!(
                 "# cost {} remaining {} resetAt {}\n",
                 r.cost, r.remaining, r.reset_at
