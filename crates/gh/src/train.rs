@@ -1728,9 +1728,6 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
 ) -> Result<history::Prediction> {
     use crate::gate;
     key(repo)?;
-    // Before any read or change of state: the reads beside these writes are on the default
-    // host, so a repository on another forge is refused here, not after a read found a comment.
-    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -2369,12 +2366,14 @@ async fn rebuild_reset_inner<G: crate::exec::Gh>(
         ));
     }
     lock.confirm("train branch reset").await?;
-    let token = gh.git_write_token().map_err(|_| {
-        Error::Train(ClassifiedError::for_pr(
+    // As the repository provider's writer, the principal of the train's API writes.
+    let token = crate::forge::push_credential(gh, settings, repo, url).map_err(|e| match e {
+        e @ Error::Unsupported(_) => e,
+        _ => Error::Train(ClassifiedError::for_pr(
             "reset",
             car.pr,
             "git write not permitted",
-        ))
+        )),
     })?;
     history::push_reset_from_dir(
         dir.path(),
@@ -2384,7 +2383,7 @@ async fn rebuild_reset_inner<G: crate::exec::Gh>(
         &car.own,
         Some(car.pr),
         Some((bus, lock)),
-        token,
+        token.as_deref(),
     )
     .await?;
     // On the next pass read GitHub back before clearing the intent.
@@ -2427,7 +2426,6 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
     use crate::{bot, gate, land, state};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
-    crate::forge::require_default_profile(settings, repo, "train")?;
     hgl_ai_proto::check_head(ahead).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
@@ -3260,7 +3258,6 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     use crate::{bot, gate};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
-    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -3939,7 +3936,6 @@ async fn release_merge_branch<G: crate::exec::Gh>(
         message: String::new(),
     };
     let result = async {
-        crate::forge::require_default_profile(settings, repo, "train")?;
         crate::forge::for_repo(gh, settings, repo)?
             .finish_branch_merge(
                 repo,
@@ -4034,8 +4030,6 @@ pub async fn resume<G: crate::exec::Gh>(
     let Some(pending) = snapshot.train.pending.clone() else {
         return Ok(false);
     };
-    // Recovery too: its reads of what was done are on the default host.
-    crate::forge::require_default_profile(settings, repo, "train")?;
     let mut failed_pr = None;
     match resume_inner(
         gh,

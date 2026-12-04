@@ -11,56 +11,27 @@ impl<G: Gh> Service<'_, G> {
         crate::forge::for_repo(self.gh, self.settings, self.repo)
     }
 
-    /// Where the batch's Git push goes: this repository's GitHub HTTPS URL at the default API
-    /// (where Git authenticates through `gh`), or a local rehearsal path. Anything else is
-    /// refused before publication.
-    fn publication_target(&self) -> Result<()> {
-        let resolved = self.settings.resolved_repo(self.repo);
-        // The API writes are made as the repository's own credential when one is configured
-        // (#831), but the Git push authenticates through the executor: two principals.
-        if self
-            .settings
-            .role_credential_for(self.repo)
-            .token_file
-            .is_some()
-        {
-            return Err(invalid(
-                "batch publication needs the Git push and the API writes made as one principal; this repository has its own write credential",
-            ));
-        }
-        if !resolved.is_default_github_api() {
-            return Err(invalid(
-                "batch writes reach only the default GitHub API; this repository resolves elsewhere",
-            ));
-        }
-        // The branch push goes through Git: only GitHub's HTTPS URL of this repository uses
-        // the same `gh` credential as the API writes. A local path (a rehearsal or fixture
-        // repository) has no forge principal. Any other destination, SSH included, is refused
-        // before publication.
-        let url = self.settings.clone_url_for(self.repo);
-        let same_repo = resolved.git_push_uses_api_principal(&url);
-        let local = url.starts_with('/') && !url.contains("..");
-        if !same_repo && !local {
-            return Err(invalid(
-                "batch publication pushes only to this repository's GitHub HTTPS URL, where Git uses the API writer's credential",
-            ));
-        }
-        Ok(())
+    /// The credential the batch's Git push is made with: the repository provider's answer for
+    /// the configured clone URL, the principal of its API writes and of its writer login
+    /// ([`forge::push_credential`]). A remote the provider cannot push to as that principal
+    /// is refused (`cannot satisfy`) before publication.
+    pub(super) fn push_credential(&self) -> Result<Option<String>> {
+        forge::push_credential(
+            self.gh,
+            self.settings,
+            self.repo,
+            &self.settings.clone_url_for(self.repo),
+        )
     }
 
-    /// The target is on a forge this caller can read from, the Git push reaches the verified
-    /// repository as the same principal, and the identity the writes are made as (the
-    /// repository's own credential, not the executor's) is a trusted note author.
-    pub(super) async fn github_writer(&self) -> Result<()> {
-        forge::require_default_profile(self.settings, self.repo, "batch")?;
-        self.publication_target()?;
-        let login = forge::for_repo(self.gh, self.settings, self.repo)?
-            .writer_login()
-            .await?;
+    /// Before any batch write: the Git push reaches the repository as the provider's writer,
+    /// and that writer's login (the one the preflight, the push and the API writes share) is a
+    /// trusted note author. Both are the repository's provider's answers, whichever forge.
+    pub(super) async fn writer_preflight(&self) -> Result<()> {
+        self.push_credential()?;
+        let login = self.forge()?.writer_login().await?;
         if !self.trusted_author(Some(&login)) {
-            return Err(invalid(
-                "batch writes require an authenticated GitHub note author",
-            ));
+            return Err(invalid("batch writes require an authenticated note author"));
         }
         Ok(())
     }
@@ -313,7 +284,6 @@ impl<G: Gh> Service<'_, G> {
             draft: true,
         };
         let open = redacted_gh_error("could not open batch draft; retry the same command");
-        forge::require_default_profile(self.settings, self.repo, "batch")?;
         forge::for_repo(self.gh, self.settings, self.repo)
             .map_err(redacted_gh_error(
                 "could not open batch draft; retry the same command",
@@ -329,7 +299,6 @@ impl<G: Gh> Service<'_, G> {
 
     pub(super) async fn rename_draft(&self, batch: &Batch) -> Result<()> {
         let retry = "could not update batch draft title; retry the same drop";
-        forge::require_default_profile(self.settings, self.repo, "batch")?;
         forge::for_repo(self.gh, self.settings, self.repo)
             .map_err(redacted_gh_error(retry))?
             .retitle_pull_request(self.repo, batch.draft()?, &batch.title())
@@ -371,7 +340,6 @@ impl<G: Gh> Service<'_, G> {
             }
             self.guard(lock).await?;
             let retry = "could not post batch sendback; retry the same drop";
-            forge::require_default_profile(self.settings, self.repo, "batch")?;
             forge::for_repo(self.gh, self.settings, self.repo)
                 .map_err(redacted_gh_error(retry))?
                 .post_comment(self.repo, member.pr, &note.body)

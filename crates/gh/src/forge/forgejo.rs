@@ -2265,8 +2265,8 @@ impl Forge for ForgejoForge<'_> {
         self.read_pull_identity(repo, number).await
     }
 
-    async fn account(&self) -> Result<String> {
-        self.read_account().await
+    async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
+        self.read_gitlink(repo, path, rev).await
     }
 }
 

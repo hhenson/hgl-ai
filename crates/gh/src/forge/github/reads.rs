@@ -1,5 +1,6 @@
 //! The GitHub provider's REST reads for slice 2b (#830): issues, pull requests by branch or
-//! state, conversation comments with ids, pull request identity and the acting account.
+//! state, conversation comments with ids, pull request identity, and (slice 2d) a submodule's
+//! pinned commit.
 //! Paths, `per_page`, bounded reads and response schemas stay here.
 
 use serde_json::Value;
@@ -224,14 +225,39 @@ pub(super) async fn pull_identity<G: Gh>(
     })
 }
 
-pub(super) async fn account<G: Gh>(forge: &GithubForge<'_, G>) -> Result<String> {
-    let text = forge.read_bounded("user", 1 << 20).await?;
-    let v: Value = serde_json::from_str(&text).map_err(|_| invalid("invalid account response"))?;
-    v["login"]
-        .as_str()
-        .filter(|login| !login.is_empty())
-        .map(String::from)
-        .ok_or_else(|| invalid("invalid account response"))
+pub(super) async fn gitlink<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    repo: &str,
+    path: &str,
+    rev: &str,
+) -> Result<Option<String>> {
+    crate::forge::check_gitlink_query(path, rev)?;
+    let v = match forge
+        .get(&format!(
+            "repos/{}/contents/{path}?ref={rev}",
+            forge.full(repo)
+        ))
+        .await
+    {
+        Ok(v) => v,
+        Err(e) if exec::is_not_found(&e) => return Ok(None),
+        Err(Error::Command { msg, .. }) if msg.contains("404") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    gitlink_of(&v)
+}
+
+/// A contents entry's pinned commit (the GitHub and Forgejo contents APIs share the shape): a submodule's full commit id, `None` for another kind of
+/// entry; a submodule without a commit id is refused.
+pub(crate) fn gitlink_of(v: &Value) -> Result<Option<String>> {
+    if v.get("type").and_then(Value::as_str) != Some("submodule") {
+        return Ok(None);
+    }
+    v.get("sha")
+        .and_then(Value::as_str)
+        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        .map(|sha| Some(sha.to_owned()))
+        .ok_or_else(|| invalid("invalid submodule entry"))
 }
 
 #[cfg(test)]

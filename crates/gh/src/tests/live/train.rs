@@ -1783,33 +1783,19 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 
 struct AllowMerge;
 
-/// Review finding 2 on #869: a train write of a repository whose forge is not the default
-/// GitHub is refused before any read or recorded change, not after a read of the default host
-/// found the comment it would have posted. The scripted executor has no answer to give, so
-/// any call would show as an error of another kind.
+/// #920 (was review finding 2 on #869): a train step of a repository on a second GitHub
+/// profile or on Forgejo is no longer refused for being off the default GitHub: its first
+/// read goes to that repository's provider (unscripted here, so the step stops there with
+/// that provider's error), and nothing goes to the default GitHub or is recorded.
 #[tokio::test]
-async fn a_repository_on_another_forge_is_refused_before_any_read_or_record() {
+async fn a_train_step_reaches_each_repositorys_provider() {
+    use crate::forge::forgejo::transport::scripted::Scripted;
+    use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let mut s = settings();
-    s.resolved_repos.insert(
-        s.repo_name("alpha"),
-        crate::forge::ResolvedRepo::new(
-            "alpha",
-            crate::forge::ForgeProvider::Github,
-            "hhenson",
-            "https://ghe.example/web",
-            "https://ghe.example/service/v3",
-            "https://ghe.example/web/hhenson/alpha.git",
-        ),
-    );
     let head = "a".repeat(40);
     let ahead = "b".repeat(40);
-    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
-        .await
-        .unwrap();
-    let mut snap = train::read(&b, "alpha").await.unwrap();
-    snap.train.cars.push(train::Car {
+    let car = train::Car {
         pr: 7,
         own: head.clone(),
         ready_at: "20261129T000000Z".into(),
@@ -1825,42 +1811,75 @@ async fn a_repository_on_another_forge_is_refused_before_any_read_or_record() {
         rebuild: false,
         unproven: false,
         tool_merges: vec![],
-    });
-    let gh = FakeGh::default();
-    let unsupported = |r: Result<(), Error>| {
-        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
     };
-    unsupported(
-        train::sendback(
-            &gh,
-            &s,
-            &b,
-            "alpha",
-            &lock,
-            &mut snap,
-            0,
-            &ahead,
-            &AllowMerge,
-        )
-        .await,
-    );
-    unsupported(train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 0, &AllowMerge).await);
-    unsupported(
-        train::merge_car(
-            &gh,
-            &s,
-            &b,
-            "alpha",
-            &lock,
-            &mut snap,
-            0,
-            &ahead,
-            "unused",
-            false,
-            &AllowMerge,
-        )
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
-        .map(|_| ()),
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(car);
+    let steps = async |gh: &FakeGh, s: &crate::Settings, snap: &mut train::Snapshot| {
+        let mut results = vec![
+            train::sendback(gh, s, &b, "alpha", &lock, snap, 0, &ahead, &AllowMerge).await,
+            train::leave_failed(gh, s, &b, "alpha", &lock, snap, 0, &AllowMerge).await,
+        ];
+        results.push(
+            train::merge_car(
+                gh,
+                s,
+                &b,
+                "alpha",
+                &lock,
+                snap,
+                0,
+                &ahead,
+                "unused",
+                false,
+                &AllowMerge,
+            )
+            .await
+            .map(|_| ()),
+        );
+        results
+    };
+    let reached = |results: Vec<Result<(), Error>>| {
+        for r in results {
+            assert!(
+                r.is_err(),
+                "unscripted, so the step stops at its first read"
+            );
+            assert!(!matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = settings();
+    crate::testutil::on_second_github_profile(&mut s, "alpha", dir.path());
+    let gh = FakeGh::default();
+    reached(steps(&gh, &s, &mut snap).await);
+    let calls = gh.recorded_tokens();
+    assert!(calls.len() >= 3, "{calls:?}");
+    for (call, token) in &calls {
+        assert!(call.contains(PROFILE_API), "{call}");
+        assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{call}");
+    }
+    assert!(snap.train.pending.is_none(), "nothing was recorded");
+
+    let mut s = settings();
+    crate::testutil::on_forgejo(&mut s, "alpha", dir.path());
+    let gh = FakeGh::default();
+    let forgejo = std::sync::Arc::new(Scripted::new(FORGEJO_API));
+    let results = crate::forge::test_transport::CURRENT
+        .scope(forgejo.clone(), steps(&gh, &s, &mut snap))
+        .await;
+    reached(results);
+    let owner = s.owner_for("alpha").to_owned();
+    let asked = forgejo.calls();
+    assert!(asked.len() >= 3, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|u| u.starts_with(&format!("repos/{owner}/alpha/"))),
+        "{asked:?}"
     );
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
     assert!(snap.train.pending.is_none(), "nothing was recorded");

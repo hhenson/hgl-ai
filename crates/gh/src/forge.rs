@@ -116,15 +116,6 @@ impl ResolvedRepo {
     pub(crate) fn is_default_github_api(&self) -> bool {
         github::is_default_api_base(&self.api_base)
     }
-
-    /// Whether a Git push to `url` reaches this repository under the same credential as the
-    /// forge API writes.
-    pub(crate) fn git_push_uses_api_principal(&self, url: &str) -> bool {
-        match self.provider {
-            ForgeProvider::Github => github::git_push_uses_api_principal(self, url),
-            ForgeProvider::Forgejo => false,
-        }
-    }
 }
 
 /// Private, role-scoped credential references supplied separately from public repo metadata.
@@ -1277,8 +1268,16 @@ pub trait Forge: Sync {
         number: u64,
     ) -> impl Future<Output = Result<PullIdentity>> + Send;
 
-    /// The forge account this credential acts as.
-    fn account(&self) -> impl Future<Output = Result<String>> + Send;
+    // Slice 2d (#920): the pin reads.
+
+    /// The commit the submodule at `path` pins at `rev` (a commit or a branch) of `repo`, or
+    /// `Ok(None)` when `path` is not a submodule there (absent, or another kind of entry).
+    fn gitlink(
+        &self,
+        repo: &str,
+        path: &str,
+        rev: &str,
+    ) -> impl Future<Output = Result<Option<String>>> + Send;
 }
 
 /// The configured forge adapter for a repository (FORGE-2).
@@ -1304,9 +1303,27 @@ pub fn for_resolved<'a, G: Gh>(
                 gh, resolved, credential,
             )?))
         }
-        ForgeProvider::Forgejo => Ok(Adapter::Forgejo(forgejo::ForgejoForge::from_resolved(
-            resolved, credential,
-        )?)),
+        ForgeProvider::Forgejo => {
+            #[cfg(test)]
+            if let Ok(scripted) = test_transport::CURRENT.try_with(std::sync::Arc::clone) {
+                return Ok(Adapter::Forgejo(forgejo::ForgejoForge::with_transport(
+                    scripted, resolved, credential,
+                )?));
+            }
+            Ok(Adapter::Forgejo(forgejo::ForgejoForge::from_resolved(
+                resolved, credential,
+            )?))
+        }
+    }
+}
+
+/// Tests: a Forgejo repository resolved from settings ([`for_repo`]) is served over the
+/// scripted transport in [`test_transport::CURRENT`] while it is set, so a caller's whole
+/// path to its provider runs without a network.
+#[cfg(test)]
+pub(crate) mod test_transport {
+    tokio::task_local! {
+        pub(crate) static CURRENT: std::sync::Arc<dyn super::forgejo::transport::Transport>;
     }
 }
 
@@ -1388,18 +1405,45 @@ impl<'a, G> Adapter<'a, G> {
     }
 }
 
-/// A write whose sibling reads (what authorizes or reconciles it) have not moved to the port
-/// goes to the host those reads use, which is the default GitHub. For a repository whose
-/// profile names another forge, such a caller refuses before acting (FORGE-2: the typed
-/// error) rather than write to one host and read from another; slice 2b moves the reads.
-pub(crate) fn require_default_profile(settings: &Settings, repo: &str, caller: &str) -> Result<()> {
-    if settings.resolved_repo(repo).is_default_github_api() {
-        Ok(())
-    } else {
-        Err(Error::Unsupported(format!(
-            "{caller} on a repository whose forge is not the default GitHub"
-        )))
+/// The credential a Git push of `repo`'s branch to `url` is made with: the repository
+/// provider's answer ([`ForgeWrite::push_credential`]), so the push, the API writes and
+/// [`ForgeWrite::writer_login`] are one principal. A local path (a rehearsal or fixture
+/// repository) has no forge principal: the executor's, which must permit a Git write.
+pub(crate) fn push_credential<G: Gh>(
+    gh: &G,
+    settings: &Settings,
+    repo: &str,
+    url: &str,
+) -> Result<Option<String>> {
+    if url.starts_with('/') && !url.contains("..") {
+        return Ok(gh.git_write_token()?.map(str::to_owned));
     }
+    Ok(for_repo(gh, settings, repo)?
+        .push_credential(repo, url)?
+        .map(str::to_owned))
+}
+
+/// A submodule path and revision a [`Forge::gitlink`] read may put in a request: relative path
+/// segments of `[A-Za-z0-9._-]` (no `.` or `..` segment), and a commit id or a branch name of
+/// `[A-Za-z0-9._/-]`, so neither needs escaping in a URL.
+pub(crate) fn check_gitlink_query(path: &str, rev: &str) -> Result<()> {
+    let segment = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if path.len() > 512 || !path.split('/').all(segment) {
+        return Err(crate::invalid("invalid submodule path"));
+    }
+    let plain = rev
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
+    if !plain || hgl_ai_proto::check_branch(rev).is_err() {
+        return Err(crate::invalid("invalid submodule revision"));
+    }
+    Ok(())
 }
 
 /// Emit one deduplicated controller alert when a provider cannot satisfy a required
@@ -1872,10 +1916,10 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn account(&self) -> Result<String> {
+    async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         match self {
-            Self::Github(f) => f.account().await,
-            Self::Forgejo(f) => f.account().await,
+            Self::Github(f) => f.gitlink(repo, path, rev).await,
+            Self::Forgejo(f) => f.gitlink(repo, path, rev).await,
         }
     }
 }
@@ -2186,9 +2230,9 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.pull_identity(repo, number).await
     }
 
-    async fn account(&self) -> Result<String> {
-        self.guard.check("reading the forge account").await?;
-        self.forge.account().await
+    async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
+        self.guard.check("reading a submodule pin").await?;
+        self.forge.gitlink(repo, path, rev).await
     }
 }
 

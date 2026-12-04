@@ -933,8 +933,8 @@ impl Forge for StubForge {
         Err(Error::Unsupported("pull_identity".into()))
     }
 
-    async fn account(&self) -> Result<String> {
-        Err(Error::Unsupported("account".into()))
+    async fn gitlink(&self, _repo: &str, _path: &str, _rev: &str) -> Result<Option<String>> {
+        Err(Error::Unsupported("gitlink".into()))
     }
 }
 

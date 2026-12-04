@@ -214,6 +214,29 @@ impl ForgejoForge<'_> {
         })
     }
 
+    pub(super) async fn read_gitlink(
+        &self,
+        repo: &str,
+        path: &str,
+        rev: &str,
+    ) -> Result<Option<String>> {
+        crate::forge::check_gitlink_query(path, rev)?;
+        let api = self.repo_api(repo)?;
+        match self
+            .get_opt(
+                "submodule",
+                &format!("{api}/contents/{path}?ref={rev}"),
+                ITEM_MAX,
+            )
+            .await?
+        {
+            None => Ok(None),
+            Some(v) => crate::forge::github::gitlink_of(&v),
+        }
+    }
+
+    /// The login of this provider's own credential: the principal its writes are made as
+    /// (FORGE-2, one writer identity; [`crate::forge::ForgeWrite::writer_login`]).
     pub(super) async fn read_account(&self) -> Result<String> {
         let v = self.get("account", "user", ITEM_MAX).await?;
         v["login"]

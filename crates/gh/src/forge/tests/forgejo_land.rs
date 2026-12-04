@@ -1342,8 +1342,8 @@ impl Forge for Split<'_> {
     async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
         self.real.pull_identity(repo, number).await
     }
-    async fn account(&self) -> Result<String> {
-        self.real.account().await
+    async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
+        self.real.gitlink(repo, path, rev).await
     }
 }
 

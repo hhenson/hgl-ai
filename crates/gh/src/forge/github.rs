@@ -28,6 +28,7 @@ use super::{
 mod backlog;
 mod intake;
 mod reads;
+pub(crate) use reads::gitlink_of;
 pub(crate) mod round;
 mod write;
 
@@ -101,16 +102,6 @@ pub(crate) fn issue_url(resolved: &ResolvedRepo, number: u64) -> String {
         resolved.web_base.trim_end_matches('/'),
         resolved.full_name()
     )
-}
-
-/// Git uses the `gh` credential (the API writer's) only for GitHub's HTTPS URL of the
-/// repository on the default API; SSH and other hosts use an identity of their own.
-pub(crate) fn git_push_uses_api_principal(resolved: &ResolvedRepo, url: &str) -> bool {
-    resolved.is_default_github_api()
-        && url
-            .strip_prefix(&format!("{DEFAULT_WEB_BASE}/"))
-            .map(|path| path.strip_suffix(".git").unwrap_or(path))
-            .is_some_and(|path| path.eq_ignore_ascii_case(&resolved.full_name()))
 }
 
 /// Web URL of a pull request on GitHub.
@@ -1103,11 +1094,6 @@ impl<G: Gh> GithubForge<'_, G> {
             }
         }
         Ok(pages)
-    }
-
-    pub(crate) async fn authenticated_login(&self) -> Result<String> {
-        let user = self.get("user").await?;
-        Ok(user["login"].as_str().unwrap_or("").to_owned())
     }
 
     pub(crate) async fn issue_comments_raw(&self, repo: &str, number: u64) -> Result<Vec<Value>> {
@@ -2314,8 +2300,8 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         reads::pull_identity(self, repo, number).await
     }
 
-    async fn account(&self) -> Result<String> {
-        reads::account(self).await
+    async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
+        reads::gitlink(self, repo, path, rev).await
     }
 }
 

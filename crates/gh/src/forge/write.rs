@@ -244,6 +244,13 @@ pub trait ForgeWrite: Forge {
     /// whichever one a caller's executor happens to hold.
     fn writer_login(&self) -> impl Future<Output = Result<String>> + Send;
 
+    /// The credential a Git push of `repo`'s branches to `url` is made with: this client's own,
+    /// the principal of its API writes and of [`ForgeWrite::writer_login`] (`None`: the
+    /// executor's ambient one, which those writes use too). [`crate::Error::Unsupported`]
+    /// (cannot satisfy) when no push to `url` can be made as that principal: another remote,
+    /// or a provider whose branches this client does not push with Git.
+    fn push_credential(&self, repo: &str, url: &str) -> Result<Option<&str>>;
+
     /// Remove what a merge of this operation left behind, if it is still the operation's own
     /// (a conditional removal: a replacement made meanwhile survives). Recovery calls it after
     /// settling a merge it did not see finish, so nothing stays behind a merge that was
@@ -398,6 +405,13 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         match self {
             Self::Github(f) => f.writer_login().await,
             Self::Forgejo(f) => f.writer_login().await,
+        }
+    }
+
+    fn push_credential(&self, repo: &str, url: &str) -> Result<Option<&str>> {
+        match self {
+            Self::Github(f) => f.push_credential(repo, url),
+            Self::Forgejo(f) => f.push_credential(repo, url),
         }
     }
 
@@ -611,6 +625,10 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
     async fn writer_login(&self) -> Result<String> {
         self.guard().check("reading the writer").await?;
         self.forge().writer_login().await
+    }
+
+    fn push_credential(&self, repo: &str, url: &str) -> Result<Option<&str>> {
+        self.forge().push_credential(repo, url)
     }
 
     async fn finish_branch_merge(

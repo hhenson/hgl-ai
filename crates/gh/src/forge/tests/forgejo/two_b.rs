@@ -151,7 +151,7 @@ async fn forgejo_2b_pull_identity_account_and_comments() {
     cases::pull_identity_refuses_another_number(&fx.f).await;
 
     let fx = forgejo(script().ok("user", &json!({"login": "fleet"}).to_string()));
-    cases::account_names_the_acting_login(&fx.f).await;
+    cases::writer_login_names_the_acting_login(&fx.f).await;
 
     let comment = |id: Option<u64>| {
         let mut c = json!({"user": {"login": "fleet"}, "body": "x",
@@ -1585,4 +1585,26 @@ async fn forgejo_pager_follows_unquoted_next_and_refuses_a_malformed_link() {
         matches!(&err, Error::Response { msg, .. } if msg.contains("malformed Link header")),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn forgejo_2d_gitlink() {
+    let at = |path: &str| format!("{R}/contents/{path}?ref={C_HEAD}");
+    let fx = forgejo(
+        script()
+            .ok(
+                &at("lib/sub"),
+                &json!({"type": "submodule", "sha": C_OTHER}).to_string(),
+            )
+            .ok(
+                &at("README"),
+                &json!({"type": "file", "sha": C_MAIN}).to_string(),
+            )
+            .status(&at("gone"), 404)
+            .ok(&at("bad"), &json!({"type": "submodule"}).to_string()),
+    );
+    cases::gitlink_reads_a_submodule_pin(&fx.f).await;
+    let fx = forgejo(script());
+    cases::gitlink_refuses_an_unsafe_query(&fx.f).await;
+    assert!(fx.t.calls().is_empty(), "{:?}", fx.t.calls());
 }

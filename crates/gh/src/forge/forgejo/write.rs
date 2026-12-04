@@ -421,15 +421,17 @@ fn moved_away(what: &str) -> Error {
 }
 
 impl ForgeWrite for ForgejoForge<'_> {
-    /// The login of this provider's own credential.
+    /// This client's Git transport authenticates through `gh` only: no push to a Forgejo
+    /// remote is made as this provider's credential.
+    fn push_credential(&self, _repo: &str, _url: &str) -> Result<Option<&str>> {
+        Err(Error::Unsupported(
+            "a Git push as the Forgejo writer".into(),
+        ))
+    }
+
+    /// The login of this provider's own credential, the one entry for it (FORGE-2).
     async fn writer_login(&self) -> Result<String> {
-        self.get("user", "user", MAX_JSON)
-            .await?
-            .get("login")
-            .and_then(Value::as_str)
-            .filter(|login| !login.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| resp("user", "no login"))
+        self.read_account().await
     }
 
     /// Forgejo makes no merge into a branch here, so there is nothing of one to finish.

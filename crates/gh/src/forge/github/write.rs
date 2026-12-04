@@ -375,6 +375,29 @@ impl<G: Gh> GithubForge<'_, G> {
 }
 
 impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
+    /// A push to the profile's own HTTPS remote of `repo` ([`GithubForge::git_url`]), as the
+    /// repository's own credential, or else the executor's at the default API (where the API
+    /// writes use the executor's too). An executor that permits no Git write refuses.
+    fn push_credential(&self, repo: &str, url: &str) -> Result<Option<&str>> {
+        let bare = |u: &str| {
+            let u = u.trim_end_matches('/');
+            u.strip_suffix(".git").unwrap_or(u).to_ascii_lowercase()
+        };
+        if bare(url) != bare(&self.git_url(repo)?) {
+            return Err(Error::Unsupported(
+                "a Git push to another remote than the repository's own".into(),
+            ));
+        }
+        let executor = self.gh.git_write_token()?;
+        match self.read_token.as_deref() {
+            Some(own) => Ok(Some(own)),
+            None if self.resolved.is_default_github_api() => Ok(executor),
+            None => Err(Error::Unsupported(
+                "a Git push to a GitHub profile without its own credential".into(),
+            )),
+        }
+    }
+
     async fn writer_login(&self) -> Result<String> {
         self.get("user").await?["login"]
             .as_str()
