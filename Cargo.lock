@@ -1579,6 +1579,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hex",
+ "nkeys",
  "regex",
  "serde",
  "serde_json",

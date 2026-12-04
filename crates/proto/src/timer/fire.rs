@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::schedule::{Level, Schedule, Secs, next_after};
+use super::wire::{BODY_MAX, DATA_MAX};
 
 /// How long a request result is kept (TIMER-22).
 pub const RESULT_KEEP: Secs = 3600;
@@ -111,6 +112,21 @@ impl Spec {
         if self.not_after > self.max_run {
             return Err("not_after must be no later than max_run".into());
         }
+        match &self.delivery {
+            Delivery::Call { data } if data.len() > DATA_MAX => {
+                return Err(format!(
+                    "call data is {} bytes; at most {DATA_MAX}",
+                    data.len()
+                ));
+            }
+            Delivery::Note { body, .. } if body.len() > BODY_MAX => {
+                return Err(format!(
+                    "note body is {} bytes; at most {BODY_MAX}",
+                    body.len()
+                ));
+            }
+            _ => {}
+        }
         match &self.schedule {
             Schedule::Every { period, .. } | Schedule::After { period, .. } if *period <= 0 => {
                 return Err("period must be positive".into());
@@ -141,6 +157,8 @@ pub struct Def {
     /// when `st` is written later by reconciliation (TIMER-6).
     pub at: Secs,
     pub last_request: Option<Marker>,
+    /// The request's signer: the hub user who registered this generation (§10.3).
+    pub signer: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
@@ -426,10 +444,13 @@ pub enum Refusal {
     Fire,
 }
 
-/// A signed request (TIMER-4). The hub checked that `signer` published it.
+/// A signed request (TIMER-4). The hub checked that `signer` published it and is the
+/// `requester`. `owner` is whose timer the request is for (`--for`, TIMER-16); the
+/// generator routes by it, so `step` is given only requests for [`Env::owner`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct Request {
     pub key: ReqKey,
+    pub owner: String,
     pub signer: String,
     pub signed_at: Secs,
     pub command: Command,
@@ -1528,6 +1549,7 @@ impl Ctx<'_> {
                 answer: answer.clone(),
                 at: self.now(),
             }),
+            signer: r.signer.clone(),
         };
         self.write(Write::Def(def.clone()));
         debug_assert_eq!(self.v.seq, new_gen.rev);
