@@ -202,6 +202,16 @@ impl Hub {
     }
 }
 
+struct ProcessGroup(Child);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let pgid = self.0.id() as i32;
+        // SAFETY: this test spawned the supervisor as a new process-group leader.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = self.0.wait();
+    }
+}
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -392,6 +402,184 @@ fn note_send_requires_proto19_review_receipts() {
         ok(&send("controller", "650", &head, &review.to_string())),
         "seq 4\n"
     );
+}
+
+#[tokio::test]
+async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
+    use std::os::unix::process::CommandExt;
+
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let seat = registry.issue("test-seat", HubRole::Seat, false).unwrap();
+        let builder = registry
+            .issue("test-builder", HubRole::Builder, false)
+            .unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let nats_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join("nats-server"))
+            .find(|p| p.is_file());
+        let Some(nats_bin) = nats_bin else {
+            eprintln!("skipped: nats-server is not on PATH");
+            return;
+        };
+        let Some(mut hub) = Hub::launch("startup-provisioning", &admin, |cmd, dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            std::fs::write(
+                dir.join("nats.conf"),
+                render_conf("127.0.0.1", port, &store, &auth),
+            )
+            .unwrap();
+            cmd.arg("-c").arg(dir.join("nats.conf"));
+        }) else {
+            return;
+        };
+        ok(&hub.run(&["init"]));
+
+        let bridge = Bus::connect_with(&hub.url, parse_credential(&seat).unwrap())
+            .await
+            .unwrap();
+        let builder_bus = Bus::connect_with(&hub.url, parse_credential(&builder).unwrap())
+            .await
+            .unwrap();
+        let host = HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
+            host: "build-1".into(),
+            seats: vec![],
+            memcap_gb: 64,
+            work_root_free_gb: 812,
+            min_free_gb: None,
+            free_measured: false,
+            updated_at: "20261204T090000Z".into(),
+            bridge: Some(hgl_ai_proto::BridgeInstance {
+                id: "machine.instance".into(),
+                pid: 1234,
+                upgrading: false,
+            }),
+            accounts_capable: true,
+        };
+        let builder_record = hgl_ai_proto::build::BuilderRecord {
+            projected_bases: false,
+            power: Default::default(),
+            label: "lab1".into(),
+            inbox: hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            platform: hgl_ai_proto::build::Platform::Linux,
+            arch: "x86_64".into(),
+            image_digest: None,
+            executor: "local".into(),
+            proxy: None,
+            reachable: true,
+            reason: None,
+            state: "active".into(),
+            slots: 1,
+            busy: 0,
+            free_gb: Some(500),
+            toolchains: Default::default(),
+            updated_at: "20261204T090000Z".into(),
+        };
+        bridge.host_put(&host).await.unwrap();
+        builder_bus.builder_put(&builder_record).await.unwrap();
+
+        hub.child.kill().unwrap();
+        hub.child.wait().unwrap();
+        let supervisor_log = hub.dir.0.join(format!("supervisor-{accounts}.log"));
+        let log = std::fs::File::create(&supervisor_log).unwrap();
+        let mut command = hub.cmd(&[
+            "server",
+            "run",
+            "--nats-server",
+            &nats_bin.display().to_string(),
+            "--nats-conf",
+            &hub.dir.0.join("nats.conf").display().to_string(),
+        ]);
+        command
+            .process_group(0)
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        let mut supervisor = ProcessGroup(command.spawn().unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (host_result, builder_result) = tokio::join!(
+                bridge.host_put(&host),
+                builder_bus.builder_put(&builder_record)
+            );
+            if host_result.is_ok() && builder_result.is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "re-registration failed on accounts={accounts}: bridge {host_result:?}; builder {builder_result:?}\n{}",
+                std::fs::read_to_string(&supervisor_log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(supervisor.0.try_wait().unwrap().is_none());
+
+        let admin_js = nats_for(&hub, &admin).await;
+        let config = admin_js
+            .get_stream("KV_HGL_HOSTS")
+            .await
+            .unwrap()
+            .cached_info()
+            .config
+            .clone();
+        assert_eq!(
+            config.storage,
+            async_nats::jetstream::stream::StorageType::Memory
+        );
+        assert_eq!(config.max_age, Duration::from_secs(120));
+        assert_eq!(config.max_messages_per_subject, 1);
+        assert_eq!(config.description.as_deref(), Some("hgl-ai live hosts"));
+        let admin_bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(admin_bus.hosts().await.unwrap(), vec![host]);
+        assert_eq!(admin_bus.builders().await.unwrap(), vec![builder_record]);
+
+        admin_js.delete_key_value("HGL_HOSTS").await.unwrap();
+        let credential = parse_credential(&seat).unwrap().unwrap();
+        let Credential::Nkey { seed, .. } = credential else {
+            unreachable!()
+        };
+        let inbox = parse_credential(&seat)
+            .unwrap()
+            .unwrap()
+            .inbox_prefix()
+            .unwrap();
+        let client = async_nats::ConnectOptions::with_nkey(seed)
+            .custom_inbox_prefix(inbox)
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        let writer_js = if accounts {
+            async_nats::jetstream::with_prefix(client, hgl_ai_proto::HUB_API_PREFIX)
+        } else {
+            async_nats::jetstream::new(client)
+        };
+        let created = writer_js
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: "HGL_HOSTS".into(),
+                storage: async_nats::jetstream::stream::StorageType::Memory,
+                history: 1,
+                max_age: Duration::ZERO,
+                ..Default::default()
+            })
+            .await;
+        assert!(created.is_err(), "a host writer created HGL_HOSTS");
+        assert!(admin_js.get_key_value("HGL_HOSTS").await.is_err());
+    }
 }
 
 #[test]
@@ -1853,6 +2041,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
             Ok(Output {
                 ok: true,
                 stdout: serde_json::json!({
+                    "number": 467,
                     "state": "open",
                     "labels": [{"name": "ready"}]
                 })

@@ -5,7 +5,6 @@ use crate::gate;
 use crate::precheck::{self, Rules};
 use crate::review_record::precheck::{self as ledger, Observation};
 use hgl_ai_proto::precheck::{Kind as RuleKind, Status};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -140,53 +139,38 @@ pub(super) fn is_precheck_comment(c: &Comment) -> bool {
         .is_some_and(|seq| seq.parse::<u64>().is_ok())
 }
 
-async fn pages(gh: &impl Gh, path: &str) -> Result<Vec<Value>> {
-    let raw =
-        gh.read_bounded(path, true, 2 * 1024 * 1024)
-            .await
-            .map_err(crate::redacted_gh_error(
-                "could not read bounded pre-check evidence",
-            ))?;
-    let mut items = Vec::new();
-    let mut seen = false;
-    for page in serde_json::Deserializer::from_str(&raw).into_iter::<Vec<Value>>() {
-        items.extend(page.map_err(|_| invalid("invalid pre-check evidence"))?);
-        seen = true;
-    }
-    if !seen {
-        return Err(invalid("missing pre-check evidence"));
-    }
-    Ok(items)
-}
-
 struct Comments {
     entries: Vec<(u64, Comment)>,
 }
 
 impl Comments {
-    async fn read(gh: &impl Gh, path: &str) -> Result<Self> {
-        Self::read_filtered(gh, path, |_| true).await
+    async fn read(gh: &impl Gh, settings: &Settings, repo: &str, pr: u64) -> Result<Self> {
+        Self::read_filtered(gh, settings, repo, pr, |_| true).await
     }
 
     async fn read_filtered(
         gh: &impl Gh,
-        path: &str,
+        settings: &Settings,
+        repo: &str,
+        pr: u64,
         keep: impl Fn(&Comment) -> bool + Send,
     ) -> Result<Self> {
+        let records = crate::forge::for_repo(gh, settings, repo)?
+            .comment_records(repo, pr)
+            .await
+            .map_err(crate::redacted_gh_error(
+                "could not read bounded pre-check evidence",
+            ))?;
         let mut entries = Vec::new();
-        for v in pages(gh, &format!("{path}?per_page=100")).await? {
-            let comment = Comment::from_rest(&v);
+        for record in records {
+            let comment = record.comment;
             if !keep(&comment) {
                 continue;
             }
-            let id = v["id"]
-                .as_u64()
-                .ok_or_else(|| invalid("missing comment id"))?;
-            if comment.author.is_empty() || comment.created_at.is_empty() || !v["body"].is_string()
-            {
+            if comment.author.is_empty() || comment.created_at.is_empty() {
                 return Err(invalid("incomplete pre-check comment"));
             }
-            entries.push((id, comment));
+            entries.push((record.id, comment));
         }
         entries.sort_by(|(a, x), (b, y)| (&x.created_at, a).cmp(&(&y.created_at, b)));
         Ok(Self { entries })
@@ -266,8 +250,7 @@ pub(super) async fn merge_ready_mirrored(
     pr: u64,
     head: &str,
 ) -> Result<bool> {
-    let path = format!("repos/{}/issues/{pr}/comments", settings.full(repo));
-    let comments = Comments::read_filtered(gh, &path, |comment| {
+    let comments = Comments::read_filtered(gh, settings, repo, pr, |comment| {
         bot::is_note_author(&comment.author, &settings.note_authors)
     })
     .await?;
@@ -608,8 +591,7 @@ impl<G: Gh> Job<'_, G> {
         if self.owner().await?.is_none() {
             return Ok(true);
         }
-        let path = format!("repos/{}/issues/{pr}/comments", s.full(repo));
-        let comments = Comments::read(gh, &path).await?;
+        let comments = Comments::read(gh, s, repo, pr).await?;
         let (mut book, mut revision) = match bus.state_get(&key(&s.full(repo), pr)).await? {
             Some(e) => (
                 serde_json::from_str::<Book>(&e.value)
@@ -683,7 +665,7 @@ impl<G: Gh> Job<'_, G> {
                 && last.ready == stamp
                 && last.rules_version.is_none_or(|saved| saved == version)
             {
-                return self.sendback(&path, &mut book, &mut revision).await;
+                return self.sendback(&mut book, &mut revision).await;
             }
             // The posted comment used an older snapshot. Its slot stays charged,
             // but the current Ready still needs an explicit recipient.
@@ -757,7 +739,7 @@ impl<G: Gh> Job<'_, G> {
                 .cloned()
                 .collect(),
         );
-        let latest = Comments::read(gh, &path).await?;
+        let latest = Comments::read(gh, s, repo, pr).await?;
         let (latest_id, latest_body) = latest.snapshot(s, head, seq);
         if ready_digest(latest_id, latest_body) != stamp
             || latest.withdrawn(s, seq, &item.note.created_at)
@@ -797,7 +779,7 @@ impl<G: Gh> Job<'_, G> {
                 posted: false,
             });
             self.save(&book, &mut revision).await?;
-            return self.sendback(&path, &mut book, &mut revision).await;
+            return self.sendback(&mut book, &mut revision).await;
         }
         if matches!(action, Action::AlreadyRouted) {
             return Ok(true);
@@ -827,7 +809,7 @@ impl<G: Gh> Job<'_, G> {
                 state: state.after_review(previous),
             });
             self.save(&book, &mut revision).await?;
-            if !self.still_current(&path, &request).await? {
+            if !self.still_current(&request).await? {
                 return Ok(false);
             }
             let line = ready_forward_line(&note, Some(&route));
@@ -848,7 +830,7 @@ impl<G: Gh> Job<'_, G> {
                 seq,
                 state: state.after_review(previous),
             });
-            if !self.still_current(&path, &request).await? {
+            if !self.still_current(&request).await? {
                 return Ok(false);
             }
             let pending = Pending::new(item, action);
@@ -878,7 +860,7 @@ impl<G: Gh> Job<'_, G> {
                 .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
                 .await;
         }
-        let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
+        let url = crate::forge::pr_url(s, repo, pr);
         let mut note = review_note(&s.coord_seat, &action, &item.note, &url);
         note.body.push_str(judgement_note.unwrap_or_default());
         state.append_review_details(&mut note.body);
@@ -890,7 +872,7 @@ impl<G: Gh> Job<'_, G> {
             state: state.after_review(previous),
         });
         self.save(&book, &mut revision).await?;
-        if !self.still_current(&path, &request).await? {
+        if !self.still_current(&request).await? {
             return Ok(false);
         }
         self.deliver_observed(note).await?;
@@ -918,8 +900,8 @@ impl<G: Gh> Job<'_, G> {
         Ok(true)
     }
 
-    async fn still_current(&self, path: &str, request: &CheckRequest) -> Result<bool> {
-        let comments = Comments::read(self.gh, path).await?;
+    async fn still_current(&self, request: &CheckRequest) -> Result<bool> {
+        let comments = Comments::read(self.gh, self.s, self.repo, self.pr).await?;
         let (id, body) = comments.snapshot(self.s, self.head, request.seq);
         Ok(ready_digest(id, body) == request.ready_digest
             && !comments.withdrawn(self.s, request.seq, &self.item.note.created_at)
@@ -1006,9 +988,9 @@ impl<G: Gh> Job<'_, G> {
         Ok(Some(assessment))
     }
 
-    async fn sendback(&self, path: &str, book: &mut Book, revision: &mut u64) -> Result<bool> {
+    async fn sendback(&self, book: &mut Book, revision: &mut u64) -> Result<bool> {
         let last = book.rounds.last().expect("reserved sendback");
-        let comments = Comments::read(self.gh, path).await?;
+        let comments = Comments::read(self.gh, self.s, self.repo, self.pr).await?;
         let (id, body) = comments.snapshot(self.s, self.head, last.seq);
         if ready_digest(id, body) != last.ready
             || comments.withdrawn(self.s, last.seq, &self.item.note.created_at)
@@ -1085,7 +1067,7 @@ impl<G: Gh> Job<'_, G> {
             self.save(book, revision).await?;
         }
         let delivered = book.rounds.last().unwrap();
-        let current = Comments::read(self.gh, path).await?;
+        let current = Comments::read(self.gh, self.s, self.repo, self.pr).await?;
         let (id, body) = current.snapshot(self.s, self.head, delivered.seq);
         if current.withdrawn(self.s, delivered.seq, &self.item.note.created_at)
             || self.owner().await? != Some((issue, branch))
