@@ -585,7 +585,7 @@ async fn lagging_pr_file_count_cannot_prove_a_capped_comparison_complete() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
     seed(&bus).await;
-    let limit = hgl_ai_gh::gate::COMPARE_FILE_LIMIT;
+    let limit = hgl_ai_gh::forge::github::COMPARE_FILE_LIMIT;
     let files: Vec<_> = (0..limit)
         .map(|i| {
             json!({

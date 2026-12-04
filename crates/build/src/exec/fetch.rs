@@ -440,8 +440,10 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
 }
 
 /// Whether `name` is a fetch log's name in a build's log directory, as [`plan`],
-/// [`run`] and [`prepare_shared`] name them: `fetch-cargo`, `fetch-npm-N` (each also
-/// with `-offline`) and `fetch-prepare`, then `.log` (hgl-ai#611: `build log` reads them).
+/// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`,
+/// `fetch-npm-N` (each also with `-offline`), `fetch-prepare`, and a source's
+/// `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611: `build log`
+/// reads them).
 pub(crate) fn is_fetch_log(name: &str) -> bool {
     let Some(stem) = name
         .strip_prefix("fetch-")
@@ -451,6 +453,16 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     };
     if stem == "prepare" {
         return true;
+    }
+    if let Some(source) = stem
+        .strip_prefix("download-")
+        .or_else(|| stem.strip_prefix("extract-"))
+    {
+        return !source.is_empty()
+            && source.len() <= 40
+            && source
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
     }
     let stem = stem.strip_suffix("-offline").unwrap_or(stem);
     stem == "cargo"
@@ -534,7 +546,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
 }
 
 /// Why a fetch did not succeed, from its run and the end of its log.
-fn failure(r: &StepRun, log: &Path) -> Option<String> {
+pub(crate) fn failure(r: &StepRun, log: &Path) -> Option<String> {
     if r.stopped {
         return Some("stopped".into());
     }
@@ -752,7 +764,7 @@ fn set_aside(dir: &Fd, name: &str) -> Result<(), String> {
         .map_err(|e| format!("the step Cargo home: moving {name} aside: {e}"))?;
     tracing::warn!("the step Cargo home's {name} was not the fetch cache's; replaced");
     let aside = std::ffi::CString::new(aside).expect("no NUL in a generated name");
-    if let Err(e) = hgl_ai_seatbelt::remove_at(dir, &aside, 0) {
+    if let Err(e) = hgl_ai_seatbelt::remove_at(dir, &aside) {
         tracing::warn!("the step Cargo home: removing the replaced {name}: {e}");
     }
     Ok(())

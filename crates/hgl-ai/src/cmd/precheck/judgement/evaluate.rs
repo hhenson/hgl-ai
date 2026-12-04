@@ -718,7 +718,7 @@ pub(super) async fn evaluate_at(
     let complete_list = if original.pull.base.sha.eq_ignore_ascii_case(main) {
         files.len() == original.pull.changed_files
     } else {
-        files.len() < hgl_ai_gh::gate::COMPARE_FILE_LIMIT
+        files.len() < hgl_ai_gh::forge::github::COMPARE_FILE_LIMIT
     };
     if !complete_list || files.iter().any(|f| !f.complete()) {
         return Err(UnusableEvidence("incomplete comparison for judgement pre-check").into());

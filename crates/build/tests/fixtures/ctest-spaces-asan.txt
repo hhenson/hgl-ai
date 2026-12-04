@@ -1,0 +1,10 @@
+  28/2801 Test   #35: CHECK_OUTPUT passes when an eval_node result matches the expected sequence .....................................   Passed    0.06 sec
+          Start   36: CHECK_OUTPUT also compares against an existing vector
+  29/2801 Test   #34: hgraph.arrow_dependencies.pyarrow.all ..........................................................................   Passed    0.19 sec
+          Start   37: testing::values builds typed optional sequences
+  30/2801 Test   #36: CHECK_OUTPUT also compares against an existing vector ..........................................................   Passed    0.06 sec
+2801/2801 Test #2786: table type ops: registering operators does not strand a pre-reset override .....................................   Passed    1.67 sec
+
+100% tests passed out of 2801
+
+Total Test time (real) =  61.25 sec

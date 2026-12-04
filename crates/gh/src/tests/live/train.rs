@@ -10,7 +10,7 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
     let Some(r) = GateRig::start(false).await else {
         return;
     };
-    let mut s = settings();
+    let mut s = without_receipts(settings(), &["demo"]);
     s.repos = vec!["demo".into()];
     s.gates
         .entry("demo".into())
@@ -18,6 +18,7 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
         .auto_land_block_labels
         .push("manual-only".into());
     let pr = json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let comments = fixture("comments-clean.json").replace(HEAD, &r.head);
     let candidate = Candidate {
         repo: "demo".into(),
         number: 7,
@@ -26,6 +27,42 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
         ready_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
         url: String::new(),
     };
+    let build_gh = |labels: &str| {
+        auto_land_fixture(
+            FakeGh::default()
+                .on(
+                    "reviewThreads",
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
+                )
+                .on("issues/7/labels?per_page=100", labels)
+                .on("issues/7/comments?", &comments)
+                .on("pulls/7/files?", &fixture("pr-files.json"))
+                .on("pulls/7 -H Accept:", "+fn ok() {}\n")
+                .on("pulls/7", &pr)
+                .on("pulls?state=open", "[]")
+                .on("compare/", r#"{"ahead_by":0}"#)
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":r.m1}}).to_string(),
+                ),
+            &s.full("demo"),
+            &r.m1,
+        )
+    };
+    // Control: with no blocking label, the candidate is admitted.
+    let clear_gh = build_gh("[]");
+    let clear_gate = train::GateAdapter {
+        gh: &clear_gh,
+        settings: &s,
+        bus: &r.b,
+        repo: "demo",
+        url: "unused",
+        builds: None,
+    };
+    assert!(clear_gate.approved(&candidate, &r.m1).await.unwrap());
+
     for labels in [
         r#"[{"name":"risk-high"}]"#,
         r#"[{"name":"hold"}]"#,
@@ -33,13 +70,7 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
         r#"[{"name":"manual-only"}]"#,
         "{}",
     ] {
-        let gh = auto_land_fixture(
-            FakeGh::default()
-                .on("issues/7/labels?per_page=100", labels)
-                .on("pulls/7", &pr),
-            &s.full("demo"),
-            &r.m1,
-        );
+        let gh = build_gh(labels);
         let gate = train::GateAdapter {
             gh: &gh,
             settings: &s,
@@ -80,7 +111,7 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
     let gh = FakeGh::default()
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &batch)
         .on("pulls/7", &pr(7))
@@ -93,8 +124,8 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
         .on("issues/7/comments?", &comments)
         .on("issues/8/comments?", &comments)
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let pass = train::step(
@@ -149,7 +180,7 @@ async fn coordinator_admits_unlisted_ready_on_next_page_after_clean_receipt() {
         .on("endCursor=page2", &page(json!([node]), false))
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &page(json!([]), true))
         .on("pulls/7", &pr.to_string())
@@ -158,8 +189,8 @@ async fn coordinator_admits_unlisted_ready_on_next_page_after_clean_receipt() {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let pass = async || {
@@ -281,7 +312,7 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
             FakeGh::default()
                 .on(
                     "pullRequest(number:",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch(main).to_string())
                 .on("pulls/7", &pr.to_string())
@@ -294,8 +325,8 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
                     &fixture("comments-clean.json").replace(HEAD, &merged),
                 )
                 .on("compare/", r#"{"ahead_by":0}"#)
-                .on("/check-runs?", r#"{"check_runs":[]}"#)
-                .on("/status?", r#"{"statuses":[]}"#),
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#),
             &s.full("demo"),
             main,
         )
@@ -430,7 +461,7 @@ async fn conflicting_train_pair() {
             FakeGh::default()
                 .on(
                     "pullRequest(number:",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch)
                 .on("pulls/7", &pr(7, &r.head, "feature"))
@@ -441,8 +472,8 @@ async fn conflicting_train_pair() {
                 )
                 .on("issues/7/comments?", &review(&r.head))
                 .on("compare/", r#"{"ahead_by":0}"#)
-                .on("/check-runs?", r#"{"check_runs":[]}"#)
-                .on("/status?", r#"{"statuses":[]}"#),
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#),
             &s.full("demo"),
             &r.m1,
         )
@@ -682,9 +713,10 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
             FakeGh::default()
                 .on(
                     "pullRequest(number:",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch)
+                .on("/files?", "[]")
                 .on("pulls/7", &pr(7, head, branch, head != old))
                 .on("pulls/8", &pr(8, &tail, "tail", true))
                 .on(
@@ -696,8 +728,8 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
                     &fixture("comments-clean.json").replace(HEAD, &tail),
                 )
                 .on("compare/", r#"{"status":"ahead","ahead_by":0}"#)
-                .on("/check-runs?", r#"{"check_runs":[]}"#)
-                .on("/status?", r#"{"statuses":[]}"#),
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#),
             &s.full("demo"),
             &main,
         )
@@ -1131,15 +1163,16 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
         FakeGh::default()
         .on(
             "pullRequest(number: 7)",
-            &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
-                {"isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
+            &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
+                {"id":"PRRT_train_1","isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
             ]}}}}}).to_string(),
         )
                 .on(
                     "pullRequest(number: 8)",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch.to_string())
+                .on("pulls/7/files", "[]")
                 .on("pulls/8/files", "[]")
                 .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
         .on("pulls/7", &pr(7))
@@ -1149,8 +1182,8 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", &json!({"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
-        .on("/status?", r#"{"statuses":[]}"#)
+        .on("/check-runs?", &json!({"total_count":1,"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .once("issues/7/comments?", &reviewed)
         .on("issues/7/comments?", &json!(posted).to_string())
         .on("issues/8/comments?", &reviewed)
@@ -1288,15 +1321,15 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     let mut gh = FakeGh::default()
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on(
             "git/ref/heads/main",
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#)
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .on("Accept: application/vnd.github.v3.diff", "");
     for pr in [7, 8, 9, 10, 3] {
         let branch = format!("car-{pr}");
@@ -1588,7 +1621,7 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
     let gh = FakeGh::default()
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &batch.to_string())
         .on("pulls/7/files", "[]")
@@ -1617,8 +1650,8 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         .on("issues/8/comments?", &reviewed(&follower))
         .on("issues/10/comments?", &reviewed(&follower))
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
@@ -1743,6 +1776,90 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 }
 
 struct AllowMerge;
+
+/// Review finding 2 on #869: a train write of a repository whose forge is not the default
+/// GitHub is refused before any read or recorded change, not after a read of the default host
+/// found the comment it would have posted. The scripted executor has no answer to give, so
+/// any call would show as an error of another kind.
+#[tokio::test]
+async fn a_repository_on_another_forge_is_refused_before_any_read_or_record() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.resolved_repos.insert(
+        s.repo_name("alpha"),
+        crate::forge::ResolvedRepo::new(
+            "alpha",
+            crate::forge::ForgeProvider::Github,
+            "hhenson",
+            "https://ghe.example/web",
+            "https://ghe.example/service/v3",
+            "https://ghe.example/web/hhenson/alpha.git",
+        ),
+    );
+    let head = "a".repeat(40);
+    let ahead = "b".repeat(40);
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        head: head.clone(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    let gh = FakeGh::default();
+    let unsupported = |r: Result<(), Error>| {
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    };
+    unsupported(
+        train::sendback(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &ahead,
+            &AllowMerge,
+        )
+        .await,
+    );
+    unsupported(train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 0, &AllowMerge).await);
+    unsupported(
+        train::merge_car(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &ahead,
+            "unused",
+            false,
+            &AllowMerge,
+        )
+        .await
+        .map(|_| ()),
+    );
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    assert!(snap.train.pending.is_none(), "nothing was recorded");
+    lock.release().await;
+}
 
 #[tokio::test]
 async fn sendback_refuses_a_retargeted_predecessor_before_recording_or_posting() {
@@ -2163,7 +2280,13 @@ async fn refused_merge_response_is_durable_and_cancels_immediately() {
     let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":own,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string();
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let gh = FakeGh::default()
+        .on("git/refs --input", "{}")
         .on("-X POST", "")
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("pulls/7", &pr)
         .on("git/ref/heads/main", &main);
     let lock = LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
@@ -2221,6 +2344,99 @@ async fn refused_merge_response_is_durable_and_cancels_immediately() {
     .await
     .unwrap();
     assert!(snap.train.pending.is_none());
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn a_car_branch_that_moved_before_the_merge_is_not_merged_into() {
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let output = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":own,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "")
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":ahead}}).to_string(),
+        )
+        .on("pulls/7", &pr)
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        ready_at: "20261129T000000Z".into(),
+        head: own,
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let e = train::merge_car(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        0,
+        &ahead,
+        dir.path().to_str().unwrap(),
+        false,
+        &AllowMerge,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("train heads changed before merge"),
+        "{e}"
+    );
+    assert!(
+        gh.calls().iter().all(|c| !c.contains("-X POST")),
+        "no merge was sent: {:?}",
+        gh.calls()
+    );
     lock.release().await;
 }
 
@@ -2927,7 +3143,15 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     };
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let before = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":own},{"sha":ahead}]}).to_string(),
+        )
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("pulls/7", &pr(&own))
         .on("git/ref/heads/main", &main);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -2979,7 +3203,13 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     let commit =
         serde_json::json!({"tree":{"sha":tree},"parents":[{"sha":own},{"sha":ahead}]}).to_string();
     let moved_main = serde_json::json!({"object":{"sha":"c".repeat(40)}}).to_string();
+    // The branch the merge was made on is still there: recovery removes it, as its own.
     let after = FakeGh::default()
+        .on("git-delete-if", "")
+        .on(
+            "git/ref/heads/hgl-merge/",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("git/commits/", &commit)
         .on("pulls/7", &pr(&merged))
         .on("git/ref/heads/main", &moved_main);
@@ -3007,6 +3237,14 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     assert_eq!(snap.train.cars[0].head, merged);
     assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Author));
     assert_eq!(snap.train.cars[0].tool_merges.len(), 1);
+    assert!(
+        after
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("git-delete-if hgl-merge/") && c.ends_with(&own)),
+        "the settled merge's temporary branch is removed by recovery: {:?}",
+        after.calls()
+    );
     assert!(!after.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }
@@ -3055,7 +3293,15 @@ async fn unproven_merge_is_never_reset_or_propagated() {
     };
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let before = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":own},{"sha":ahead}]}).to_string(),
+        )
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("pulls/7", &pr(&own))
         .on("git/ref/heads/main", &main);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -4625,11 +4871,13 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     );
     assert_eq!(snap.train.left[0].pr, 2);
     let calls = gh.calls();
+    let bodies = gh.sent_bodies("issues/2/comments");
     assert!(calls.iter().all(|call| !call.contains("untrusted secret")));
+    assert!(bodies.iter().all(|body| !body.contains("untrusted secret")));
     assert!(
-        calls
+        bodies
             .iter()
-            .any(|call| call.contains(&format!("https://github.com/{}/alpha/pull/2", s.owner)))
+            .any(|body| body.contains(&format!("https://github.com/{}/alpha/pull/2", s.owner)))
     );
     assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
     lock.release().await;
@@ -4782,11 +5030,16 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     let batch = batch.to_string();
     let gh = FakeGh::default()
         .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/files?", "[]")
         .on("/comments?", "[]")
         .on("/reviews?", "[]")
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#)
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .on("git/commits/", r#"{"parents":[]}"#)
+        .on(
+            "reviewThreads",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
+        )
         .on("api graphql", &batch)
         .on("pulls/1", &pr(1, &one))
         .on("pulls/2", &pr(2, &two))
@@ -5354,7 +5607,15 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":one},{"sha":main}]}).to_string(),
+        )
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/one",
+            &serde_json::json!({"object":{"sha":one}}).to_string(),
+        )
         .on("pulls/1", &pr(1, &one))
         .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -5539,7 +5800,15 @@ async fn changed_gate_refuses_merge_before_post() {
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":one},{"sha":main}]}).to_string(),
+        )
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":one}}).to_string(),
+        )
         .on("pulls/1", &pr(1, &one))
         .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -5947,8 +6216,26 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
         serde_json::json!({"tree":{"sha":tree_two},"parents":[{"sha":two},{"sha":merge_one}]})
             .to_string();
     let mut gh = FakeGh::default()
-        .once("-X POST", &serde_json::json!({"sha":merge_one}).to_string())
-        .on("-X POST", &serde_json::json!({"sha":merge_two}).to_string())
+        .on("git/refs --input", "{}")
+        .once(
+            "-X POST",
+            &serde_json::json!({"sha":merge_one,"parents":[{"sha":one},{"sha":main}]}).to_string(),
+        )
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merge_two,"parents":[{"sha":two},{"sha":merge_one}]})
+                .to_string(),
+        )
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/one",
+            &serde_json::json!({"object":{"sha":one}}).to_string(),
+        )
+        .on("git-push-if", "")
+        .on(
+            "git/ref/heads/two",
+            &serde_json::json!({"object":{"sha":two}}).to_string(),
+        )
         .on(&format!("git/commits/{merge_one}"), &commit_one)
         .on(&format!("git/commits/{merge_two}"), &commit_two)
         .on("git/ref/heads/main", &main_json);
@@ -6027,8 +6314,12 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
     assert_eq!(snap.train.cars[0].head, merge_one);
     assert_eq!(snap.train.cars[1].head, merge_two);
     assert_eq!(
-        gh.calls().iter().filter(|c| c.contains("-X POST")).count(),
-        2
+        gh.calls()
+            .iter()
+            .filter(|c| c.contains("-X POST") && c.ends_with("/merges --input -"))
+            .count(),
+        2,
+        "one merge request for each car, however often the pass was resumed"
     );
     lock.release().await;
 }
@@ -6108,10 +6399,10 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
             )
             .on(
                 "reviewThreads",
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
             )
-            .on("check-runs", r#"{"check_runs":[]}"#)
-            .on("/status?", r#"{"statuses":[]}"#)
+            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
             .on("/files?", &fixture("pr-files.json"))
             .on(
                 "Accept: application/vnd.github.v3.diff",
@@ -6718,8 +7009,8 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     };
     let owner_signoff =
         json!([{"user":{"login":"owner"},"state":"APPROVED","commit_id":r.head}]).to_string();
-    let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#;
-    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#;
+    let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#;
+    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_train_2","isResolved":false}]}}}}}"#;
     let compare_for = |head: &str, files: serde_json::Value| {
         json!({
             "ahead_by": 1,
@@ -6772,8 +7063,8 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
         .on(&format!("compare/{}...{}", r.m1, unresolved_head), &compare_for(&unresolved_head, json!([])))
         .on(&format!("compare/{}...{}", r.m1, risk_head), &compare_for(&risk_head, doc_files))
         .on("compare/", r#"{"ahead_by":0,"commits":[],"files":[]}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
     let builds = controller_builds();
@@ -7037,8 +7328,8 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
                 &serde_json::json!({"number":2,"labels":[],"pull_request":{},"repository_url":format!("https://api.github.com/repos/{full}")}).to_string(),
             )
             .on("compare/", r#"{"ahead_by":0,"commits":[],"files":[]}"#)
-            .on("/check-runs?", r#"{"check_runs":[]}"#)
-            .on("/status?", r#"{"statuses":[]}"#);
+            .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
         auto_land_fixture(gh, &full, &main_sha)
     };
     let gh_failing = make_gh(&merged_sha);

@@ -90,7 +90,7 @@ impl Flow {
         )
         .on(
             "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("pulls/7/reviews", "[]")
         .on(
@@ -393,7 +393,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
             )
             .on(
                 "closingIssuesReferences",
-                &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}).to_string(),
+                &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}).to_string(),
             )
             .on("/events?per_page=100", "[]")
             .on(
@@ -1042,7 +1042,7 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
     };
     let seq = f.ready("unit tests").await;
     let thread = |id, login, author_type, sha, resolved, priority| {
-        json!({"isResolved":resolved,"comments":{"nodes":[{
+        json!({"id":format!("PRRT_{id}"),"isResolved":resolved,"comments":{"nodes":[{
             "author":{"login":login,"__typename":author_type},
             "originalCommit":{"oid":sha},
             "commit":{"oid":HEAD},
@@ -1059,7 +1059,7 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
         thread(500, "stranger", "Bot", HEAD, false, "P1"),
         thread(600, "testbot", "User", HEAD, false, "P1"),
     ];
-    let response = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":nodes}}}}});
+    let response = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}});
     let gh = f.gh(FakeGh::default().on("reviewThreads", &response.to_string()));
     f.run(&gh, &()).await.unwrap();
     let sent = f.outputs(seq).await;

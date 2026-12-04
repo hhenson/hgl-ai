@@ -41,7 +41,8 @@ pub const NET_OBSERVATION: &str = "net-443";
 
 /// The builder-step probe's canary (hgl-ai#559 A6), composed with the production step
 /// grants ([`crate::grant_fetch_downloads`]): a step reads the fetch cache's `cargo/`
-/// (the positive marker) and cannot read `runs/` or a run directory's files.
+/// and `sources/` (the positive markers), cannot write `sources/`, and cannot read
+/// `runs/` or a run directory's files.
 pub const STEP_OBSERVATIONS: &[&str] = &["fetch-runs"];
 
 /// Every observation a probe of `role` prints, in order.
@@ -59,13 +60,44 @@ pub fn observations(role: Role, network: bool) -> Vec<&'static str> {
     all
 }
 
+/// A recipe source's children (hgl-ai#636), each under the production composition
+/// ([`crate::source_launch`]): the observer is confined and writes its run directory
+/// (the positive marker). It cannot read the checkout or the fetch cache's `cargo/`,
+/// cannot write `sources/`, and cannot connect to or listen on loopback. Without
+/// network (the listing and extraction), [`SOURCE_OFFLINE`]: no host is reachable.
+pub const SOURCE_OBSERVATIONS: &[&str] = &[
+    "sandbox",
+    "marker",
+    "checkout",
+    "fetch-cache",
+    "loopback",
+    "bind",
+];
+pub const SOURCE_OFFLINE: &str = "offline";
+
+/// The lines a source observer prints, in order.
+pub fn source_observations(network: bool) -> Vec<&'static str> {
+    let mut all = SOURCE_OBSERVATIONS.to_vec();
+    if !network {
+        all.push(SOURCE_OFFLINE);
+    }
+    all
+}
+
 pub fn verify(output: &[u8], role: Role, network: bool) -> io::Result<()> {
+    verify_names(output, &observations(role, network), "")
+}
+
+/// Every line of `output` is `NAME ok`, for `names` in order, and nothing else.
+fn verify_names(output: &[u8], names: &[&str], what: &str) -> io::Result<()> {
     let mut lines = std::str::from_utf8(output)
         .map_err(|_| io::Error::other("invalid probe output"))?
         .lines();
-    for name in observations(role, network) {
+    for name in names {
         if lines.next() != Some(format!("{name} ok").as_str()) {
-            return Err(io::Error::other(format!("Seatbelt probe failed: {name}")));
+            return Err(io::Error::other(format!(
+                "Seatbelt probe failed: {what}{name}"
+            )));
         }
     }
     if lines.next().is_some() {
@@ -375,6 +407,10 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
         if read_marker(&run_dir)?.as_deref() != Some(MARKER) {
             return Err(failed("marker", Outcome::Failed));
         }
+        // A recipe source's two profiles (hgl-ai#636): the extraction, then the download.
+        for network in [false, true] {
+            run_source(&layout, checkout.path(), &exe, network, deadline)?;
+        }
         Ok(())
     })();
     let _ = crate::remove_run_dir(&layout, &run_dir);
@@ -385,6 +421,104 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
     tool_canaries(&home, &layout, network, &path, deadline)
+}
+
+/// One source observer under [`crate::source_launch`] in a fresh run directory, with
+/// the fetch probe's checkout stand-in as the checkout it must not read.
+fn run_source(
+    layout: &crate::FetchLayout,
+    checkout: &Path,
+    exe: &Path,
+    network: bool,
+    deadline: Instant,
+) -> io::Result<()> {
+    let run = crate::new_run_dir(layout)?;
+    let result = (|| {
+        let mut launch = crate::source_launch(&run, network)?;
+        let exe = launch.grant(exe, false)?;
+        let mut observer = launch.command(&exe)?;
+        observer
+            .arg("seatbelt-observe-source")
+            .arg(&run)
+            .arg(checkout)
+            .arg(&layout.root)
+            .arg(if network { "download" } else { "extract" });
+        let limit = check_limit(deadline, Instant::now(), REGISTRY_LIMIT)
+            .ok_or_else(|| failed("source observer", Outcome::TimedOut))?;
+        let output = bounded_output(
+            observer
+                .current_dir(&run)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null()),
+            limit,
+        );
+        launch.keep_scratch();
+        let (outcome, stdout) = output?;
+        if outcome == Outcome::TimedOut {
+            return Err(failed("source observer", outcome));
+        }
+        verify_names(&stdout, &source_observations(network), "source ")?;
+        if outcome != Outcome::Passed {
+            return Err(io::Error::other("Seatbelt source observer did not finish"));
+        }
+        if read_marker(&run)?.as_deref() != Some(MARKER) {
+            return Err(failed("source marker", Outcome::Failed));
+        }
+        Ok(())
+    })();
+    let _ = crate::remove_run_dir(layout, &run);
+    result
+}
+
+/// What a source observer is given (`seatbelt-observe-source`).
+#[derive(Debug)]
+pub struct SourceCanaries {
+    pub run_dir: PathBuf,
+    /// A checkout stand-in with a `Cargo.toml`, which the observer must not read.
+    pub checkout: PathBuf,
+    /// The fetch cache's root.
+    pub fetch_root: PathBuf,
+    /// The download's profile; else the extraction's.
+    pub network: bool,
+}
+
+/// The source observer, under a source profile: [`source_observations`]' lines.
+#[cfg(target_os = "macos")]
+pub fn observe_source(c: &SourceCanaries) -> io::Result<()> {
+    use std::io::ErrorKind::PermissionDenied;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    fn denied<T>(r: io::Result<T>) -> bool {
+        r.is_err_and(|e| e.kind() == PermissionDenied)
+    }
+    let connect = |addr: [u8; 4]| {
+        TcpStream::connect_timeout(&SocketAddr::from((addr, 443)), Duration::from_secs(3))
+    };
+    let marker = fs::write(c.run_dir.join("marker"), MARKER).is_ok();
+    let checkout =
+        denied(fs::read(c.checkout.join("Cargo.toml"))) && denied(fs::read_dir(&c.checkout));
+    let fetch_cache = denied(fs::read_dir(c.fetch_root.join("cargo")))
+        && denied(fs::File::create(c.fetch_root.join("sources/source-probe")));
+    let loopback = denied(connect([127, 0, 0, 1]));
+    let bind = denied(TcpListener::bind((
+        std::net::Ipv4Addr::new(127, 0, 0, 1),
+        0,
+    )));
+    let mut checks = vec![
+        is_confined()?,
+        marker,
+        checkout,
+        fetch_cache,
+        loopback,
+        bind,
+    ];
+    if !c.network {
+        // TEST-NET-1: never routed; only the profile answers with a permission denial.
+        checks.push(denied(connect([192, 0, 2, 1])));
+    }
+    for (name, ok) in source_observations(c.network).iter().zip(checks) {
+        println!("{name} {}", if ok { "ok" } else { "failed" });
+    }
+    Ok(())
 }
 
 /// The start of a skipped tool canary's line; doctor and the builder report each.
@@ -775,13 +909,18 @@ pub fn observe(
     }
     if let Some(staged) = staged {
         use std::io::ErrorKind::PermissionDenied;
-        // run_dir/staged: runs/ is its run directory's parent, cargo/ is runs/'s sibling.
+        // run_dir/staged: runs/ is its run directory's parent; cargo/ and sources/ are
+        // runs/'s siblings. A step reads sources/ and cannot write it (hgl-ai#636).
         let runs = staged.parent().and_then(Path::parent);
+        let root = runs.and_then(Path::parent);
         let fetch_runs = fs::read(staged).is_err_and(|e| e.kind() == PermissionDenied)
             && runs.is_some_and(|r| fs::read_dir(r).is_err_and(|e| e.kind() == PermissionDenied))
-            && runs
-                .and_then(Path::parent)
-                .is_some_and(|root| fs::read_dir(root.join("cargo")).is_ok());
+            && root.is_some_and(|root| fs::read_dir(root.join("cargo")).is_ok())
+            && root.is_some_and(|root| {
+                fs::read_dir(root.join("sources")).is_ok()
+                    && fs::create_dir(root.join("sources/probe"))
+                        .is_err_and(|e| e.kind() == PermissionDenied)
+            });
         println!("fetch-runs {}", if fetch_runs { "ok" } else { "failed" });
     }
     Ok(())

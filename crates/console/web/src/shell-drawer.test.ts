@@ -75,3 +75,39 @@ it("closes an open drawer and releases the page when the viewport widens", async
     root.unmount();
   });
 });
+
+it("keeps Tab focus inside the open drawer and Escape returns it to the menu", async () => {
+  const container = document.getElementById("root")!;
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(createElement(Shell, { path: "/", csrf: "csrf-test", children: createElement("p", null, "Content") }));
+  });
+  const menu = container.querySelector<HTMLButtonElement>(".menu-btn")!;
+  await act(async () => {
+    menu.click();
+  });
+
+  // Tab from the last focusable (the sign-out button) wraps to the first link.
+  const focusables = container.querySelectorAll<HTMLElement>("#sidebar a[href], #sidebar button");
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  last.focus();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true }));
+  expect(document.activeElement).toBe(first);
+
+  // Shift+Tab from the first wraps back to the last.
+  first.focus();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+  expect(document.activeElement).toBe(last);
+
+  // Escape closes the drawer and returns focus to the menu button.
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  });
+  expect(menu.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(menu);
+
+  await act(async () => {
+    root.unmount();
+  });
+});

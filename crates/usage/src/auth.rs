@@ -18,6 +18,9 @@ pub struct ProbeCredentials {
     codex: Option<PathBuf>,
     agy: Option<PathBuf>,
     pub(crate) kimi: Option<PathBuf>,
+    /// The Kimi CLI managed profile name from `[usage.kimi]`; set by
+    /// [`Sources::with_kimi`]. Without it Kimi is never reported signed in.
+    pub(crate) kimi_managed: Option<String>,
     gh: Option<PathBuf>,
     claude_env: bool,
     codex_env: bool,
@@ -65,6 +68,7 @@ impl ProbeCredentials {
             gh: dir("GH_CONFIG_DIR")
                 .or_else(|| dir("XDG_CONFIG_HOME").map(|d| d.join("gh")))
                 .or_else(|| home.map(|h| h.join(".config/gh"))),
+            kimi_managed: None,
             claude_env: has("CLAUDE_CODE_OAUTH_TOKEN")
                 || has("ANTHROPIC_API_KEY")
                 || has("ANTHROPIC_AUTH_TOKEN"),
@@ -99,7 +103,11 @@ impl ProbeCredentials {
                     || (self.gemini_env
                         && json(&dir.join("settings.json"))["modelProvider"] == "gemini")
             }),
-            Runtime::Kimi => self.kimi.as_deref().is_some_and(crate::kimi::signed_in),
+            Runtime::Kimi => self
+                .kimi
+                .as_deref()
+                .zip(self.kimi_managed.as_deref())
+                .is_some_and(|(home, managed)| crate::kimi::signed_in(home, managed)),
         }
     }
 

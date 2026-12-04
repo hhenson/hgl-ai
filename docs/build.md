@@ -72,12 +72,51 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
-  passing. A missing SDK or tool is *not run*, not a failure.
+  passing; `source:NAME` by a staged `[[source]]`. A missing SDK, tool or source is
+  *not run*, not a failure.
+- `[[source]]` (hgl-ai#636) pins an archive that a step reads offline. It has a
+  `name`, an `https:` `url` and the archive's `sha256`. Before the first step, the
+  dependency fetch stages each source a selected step needs, in fresh run
+  directories:
+  - The archive is downloaded, or comes from this host's cache. The supervisor checks
+    its digest before anything parses it.
+  - A list child (the same `tar`, no network) lists it. Before extraction, the
+    supervisor refuses entry types other than file, directory, link or hard link,
+    names that are absolute or climb with `..`, and a link line without exactly one
+    separator between name and target. It also refuses more than 200,000 entries
+    (counting the parent directories tar creates), 4 GiB or 32 path components.
+  - An extract child unpacks it, without network.
+  - The supervisor walks the tree through handles. It refuses anything but
+    directories, regular files and links, and a file hard-linked outside the tree. It
+    also refuses a link that does not resolve to an entry of the tree, following the
+    tree's own links, or that looks up through a file (`file/.`). Every component
+    must match an entry byte for byte, so another spelling that APFS would accept
+    (case, Unicode form) fails closed. A refused tree is removed at any depth.
+  - The supervisor then moves the tree through directory handles into its store.
+
+  Every step sees `HGL_AI_SOURCE_NAME` (`-` becomes `_`). Logs:
+  `fetch-download-NAME.log` and `fetch-extract-NAME.log`.
+  - Profiled macOS builder: the children run under the fetch profile with only their
+    run directory, which is also their work root. The download alone has network; the
+    listing and extraction have none, loopback included. The fetch probe checks both
+    profiles. The tree goes to the fetch cache's `sources/<sha256>`, which only the
+    supervisor writes and steps read read-only. Later builds reuse it.
+  - Other local modes: steps can write what the builder can, so no tree is shared.
+    The verified archive is cached in `<builder root>/sources/archives/`, checked again
+    on every use, and fetched again when it no longer matches. Each build extracts its
+    own tree into a directory it claims, `$HGL_AI_BUILD_DIR/hgl-ai-sources/b-*/<sha256>`,
+    staged on that filesystem. Builds sharing a build directory keep their own; a
+    later build removes those of builds that ended.
+  - A Windows remote does not stage sources.
+
+  A digest mismatch, a refused archive or a failed download returns `not-run`.
+  An older hgl-ai cannot parse a recipe with `[[source]]`. Deploy before importing.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR`. The runner sets both `CARGO_TARGET_DIR` and
-  `CARGO_BUILD_BUILD_DIR` per checkout path and Git tree. Dirty and unidentified
-  local checkouts start cold. Local Cargo outputs live under `--build-dir`
-  (by default the task build directory). Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
+  directory per checkout path and selected toolchain, across commits and dirty edits.
+  Cargo fingerprints source changes and locks outputs shared by concurrent runs. Local
+  Cargo outputs live under `--build-dir` (by default the task build directory). Values in
+  `env` expand `$VAR` from these variables.
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
@@ -123,9 +162,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   may omit it.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
-  To review a proposed step before changing the gate, an admin inspects its commands
-  and runs `hgl-ai build recipe import --review FILE`. This returns a revision in
-  `review-recipe.<repo>`. From the review checkout, run
+  To review a proposed step before changing the gate, an admin, the lander or the controller inspects
+  its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
+  revision in `review-recipe.<repo>`, whose first line records the importing seat
+  (`# imported-by: SEAT`). From the review checkout, run
   `hgl-ai build run REPO --recipe-rev REV --steps STEP`. Add `--platform P --head SHA
   --base BASE_SHA` to have a builder prepare the merge. Explicit revision selection
   runs the named steps even if their path filters would skip them. The summary records
@@ -496,6 +536,7 @@ label, which holds the same label and the same delivery sequence:
     | Git on the shared clone | the clone |
     | the toolchain installer of a profiled macOS builder (`exec/toolchain.rs`) | the toolchain root: the rustup home and its install lock |
     | the dependency fetch of a profiled macOS builder (`exec/fetch.rs`) | the fetch cache: `cargo/`, `npm/` and its run directory |
+    | a recipe source's download, listing and extraction (`exec/source.rs`) | its run directory; the supervisor moves the tree into its store |
     | `clean_all`, cache cleaning and eviction | the whole parent: `jobs/`, the cache |
 
     Each root is a directory the lane names itself (`jobs.<n>`, a slot id, `clone.<n>`,

@@ -250,7 +250,12 @@ pub async fn run(
     cfg.validate().map_err(anyhow::Error::msg)?;
     let app = secret(secret_dir, APP_TOKEN_FILE, "xapp-")?;
     let bot = secret(secret_dir, BOT_TOKEN_FILE, "xoxb-")?;
-    let web = Web::new("https://slack.com/api".into(), app, bot)?;
+    let web = Web::new(
+        cfg.api_base.trim_end_matches('/').into(),
+        cfg.permalink_origins.clone(),
+        app,
+        bot,
+    )?;
     let mut hub_retry = Backoff::default();
     let bus = loop {
         match Bus::connect_with(hub_url, Some(credential.clone())).await {

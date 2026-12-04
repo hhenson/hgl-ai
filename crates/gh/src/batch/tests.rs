@@ -167,7 +167,7 @@ impl Gh for Github<'_> {
                 if fail(&mut writes, "draft-created") {
                     return error();
                 }
-                json!({"number": DRAFT})
+                json!({"number": DRAFT, "head": {"sha": "1".repeat(40), "ref": input()["head"]}})
             }
             (Some("PATCH"), "pulls/99") => {
                 if fail(&mut writes, "before-title") {
@@ -196,7 +196,7 @@ impl Gh for Github<'_> {
                 json!({"login": if self.foreign_writer.load(Ordering::SeqCst) { SECRET } else { &self.settings.owner }})
             }
             (None, "graphql") => {
-                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}})
+                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}})
             }
             (None, path) if path.starts_with("pulls?") => {
                 if fail(&mut writes, "branch-pushed") {
@@ -373,6 +373,39 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     note.issue = DRAFT;
     note.head = Some(batch.tip.clone());
     note
+}
+
+/// Review finding 1 on #869: a batch of a repository whose forge is not the default GitHub is
+/// refused before its intent is saved or a branch is pushed, not after a push the draft's
+/// creation could not follow.
+#[tokio::test]
+async fn batch_on_another_forge_is_refused_before_any_intent_or_push() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let repo = Repo::new(&["one", "two", "three"]);
+    register(&bus, &repo).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    s.clone_url = repo.url().into();
+    s.resolved_repos.insert(
+        s.repo_name(REPO),
+        crate::forge::ResolvedRepo::new(
+            REPO,
+            crate::forge::ForgeProvider::Github,
+            s.owner.clone(),
+            "https://ghe.example/web",
+            "https://ghe.example/service/v3",
+            repo.url(),
+        ),
+    );
+    let gh = Github::new(&repo, &s);
+    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    assert!(read(&bus, REPO, 1).await.is_err(), "no intent was saved");
+    assert!(repo.head("codex/batch-hgl-ai-1").is_none(), "no push");
+    assert_eq!(gh.writes.lock().unwrap().creates, 0);
 }
 
 #[tokio::test]

@@ -38,8 +38,9 @@ needed to keep server-side credentials from agents.
    hgl-ai doctor
    ```
 
-   Set `[github] owner` and `repos` in `~/.config/hgl-ai/config.toml` to your
-   GitHub owner and repositories; the defaults name this fleet. Leave
+   Set `[github] owner`, `repos` and `web_url` (the forge's web root for console
+   links) in `~/.config/hgl-ai/config.toml`; the owner and repository defaults
+   name this fleet, and no links are made until `web_url` is set. Leave
    `[github] token_file` unset so the coordinator and seats use the same `gh`
    machine sign-in. Solo shares this configuration: setting `token_file` also
    changes every seat's `hgl-ai gh` calls and bridge lookups to use that token.
@@ -58,6 +59,11 @@ needed to keep server-side credentials from agents.
    existing settings, preserving intentional overrides. Include `spec_repos = ["hgl_spec", "hgl_core"]`
    in `[github]` on every installation before upgrading past the built-in owner-merged list.
    Preserve any additional specification repositories already listed. Restart services after changes.
+
+   Model tables, screen bindings, the Slack API base and permalink origins and
+   Kimi usage origins have no compiled defaults either (hgl-ai#850); merge
+   [the host example](../examples/hgl-host.toml) with each host's configuration
+   the same way.
 
 ## Profiles and boundaries
 

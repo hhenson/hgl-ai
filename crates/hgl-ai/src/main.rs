@@ -26,6 +26,8 @@ struct Cli {
 enum Command {
     /// Install and run the hub (NATS server) on this host.
     Server(cmd::server::Args),
+    /// Install, provision and upgrade the fleet's internal forge on this host.
+    Forge(cmd::forge::Args),
     /// Configure this host as a client of a hub.
     Client(cmd::client::Args),
     /// Provision the stream and buckets on the hub (idempotent).
@@ -70,6 +72,16 @@ enum Command {
         control: std::path::PathBuf,
         link_source: std::path::PathBuf,
         net_host: String,
+    },
+    /// A recipe source's profile canaries (hgl-ai#636), run by the fetch probe.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    SeatbeltObserveSource {
+        run_dir: std::path::PathBuf,
+        checkout: std::path::PathBuf,
+        fetch_root: std::path::PathBuf,
+        /// `download` (with network) or `extract`.
+        phase: String,
     },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
@@ -230,6 +242,7 @@ fn dispatch(
 ) -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<i32>> + '_>> {
     match command {
         Command::Server(a) => Box::pin(cmd::server::run(ctx, a)),
+        Command::Forge(a) => Box::pin(cmd::forge::run(ctx, a)),
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
         #[cfg(target_os = "macos")]
@@ -300,6 +313,21 @@ fn dispatch(
                 control,
                 link_source,
                 net_host,
+            })?;
+            Ok(0)
+        }),
+        #[cfg(target_os = "macos")]
+        Command::SeatbeltObserveSource {
+            run_dir,
+            checkout,
+            fetch_root,
+            phase,
+        } => Box::pin(async move {
+            hgl_ai_seatbelt::probe::observe_source(&hgl_ai_seatbelt::probe::SourceCanaries {
+                run_dir,
+                checkout,
+                fetch_root,
+                network: phase == "download",
             })?;
             Ok(0)
         }),

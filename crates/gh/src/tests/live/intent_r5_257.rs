@@ -482,21 +482,35 @@ async fn f10_a_locked_scan_checks_the_lease_before_each_read() {
     }
 }
 
-/// f11: with the real `gh`, a paginated read is one request per page, each checked: three
-/// pages followed by their `Link` headers; a hold raised while page one is served stops
-/// page two (no request reaches the server under the hold).
+/// f11: with a loopback HTTP `gh` fixture, a paginated read is one request per page, each
+/// checked: three pages followed by their `Link` headers; a hold raised while page one is
+/// served stops page two (no request reaches the server under the hold).
 #[tokio::test]
 async fn f11_each_page_is_checked() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    if std::process::Command::new("gh")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
     let Some((h, b, _s)) = setup().await else {
         return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let program = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let draft = dir.path().join("gh.draft");
+        let program = dir.path().join("gh");
+        std::fs::write(
+            &draft,
+            "#!/bin/sh\nset -eu\n[ \"${1:-}\" = api ] && [ \"${2:-}\" = --hostname ] && [ \"${3:-}\" = 127.0.0.1 ] && [ \"${4:-}\" = --include ] && [ \"$#\" -eq 5 ]\nexec curl --noproxy '*' -fsSi \"$5\"\n",
+        )
+        .unwrap();
+        // Avoid a parallel fork inheriting an open writer to the executable.
+        assert!(
+            std::process::Command::new("cp")
+                .args([&draft, &program])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        program
     };
     for hold in [false, true] {
         let other = bus(&h).await;
@@ -556,6 +570,7 @@ async fn f11_each_page_is_checked() {
             .await
             .unwrap();
         let cli = crate::exec::GhCli {
+            program: program.display().to_string(),
             token: Some("fixture".into()),
             ..Default::default()
         };
@@ -1206,6 +1221,53 @@ async fn f13_r3_entry_merge_then_unreadable_hold_is_partial() {
     assert!(!l.outcome.approved());
     assert_eq!(gh.gh.calls().len(), 1);
     assert!(record(&b).await.is_some());
+}
+
+/// Review finding 1 on #869: the pull request the forge opens for the pin branch is judged by
+/// the head it reports. One that holds another commit than the one published is not landed.
+#[tokio::test]
+async fn a_pin_pull_request_opened_at_another_head_is_not_landed() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.pins.truncate(1);
+    let pin = "c".repeat(40);
+    let main = "a".repeat(40);
+    use serde_json::json;
+    let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
+    let gh = FakeGh::default()
+        .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
+        .fail(
+            &format!("contents/hgl-compiler?ref={main}"),
+            "gh: Not Found (HTTP 404)",
+        )
+        .on("pulls?state=open", "[]")
+        .on("hgl-project/git/ref/heads/main", &git_ref(&main))
+        .fail("git/ref/heads/codex/", "gh: Not Found (HTTP 404)")
+        .on(
+            &format!("git/commits/{main}"),
+            &json!({"tree":{"sha":"1".repeat(40)}}).to_string(),
+        )
+        .on(
+            "git/trees --input",
+            &json!({"sha":"3".repeat(40)}).to_string(),
+        )
+        .on(
+            "git/commits --input",
+            &json!({"sha":"4".repeat(40)}).to_string(),
+        )
+        .on("git/refs --input", "{}")
+        .on(
+            "pulls --input",
+            &json!({"number": 9, "head": {"sha": "5".repeat(40)}}).to_string(),
+        );
+    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    assert!(
+        matches!(r, Err(Error::Invalid(ref why)) if why.contains("not at the pin commit")),
+        "{r:?}"
+    );
+    assert_eq!(posts(&gh, "pulls --input"), 1, "{:?}", gh.calls());
+    assert_eq!(posts(&gh, "merge-async"), 0, "not landed: {:?}", gh.calls());
 }
 
 /// The branch has the desired gitlink, but got it by renaming another gitlink on main.

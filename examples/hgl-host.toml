@@ -1,0 +1,62 @@
+# HGL host-level deployment settings (hgl-ai#850). Merge into each host's
+# configuration; the compiled defaults are retired, so these tables carry the
+# fleet's current values. Merge with examples/hgl-github.toml for [github] and
+# examples/hgl-fleet.toml for the controller's fleet policy. Explicit empty
+# lists/maps disable a feature.
+
+# Tier models each family may run (docs/design.md §3). A seat binding with a
+# `tier` resolves through these tables; pin `model` on the binding instead.
+[models.claude]
+frontier = "claude-opus-5-5"
+balanced = "claude-sonnet-5-5"
+fast = "claude-haiku-5-5"
+
+[models.gpt]
+frontier = "gpt-6.2-astra"
+balanced = "gpt-6.2-sol"
+fast = "gpt-6-luna"
+
+[models.gemini]
+frontier = "gemini-4-neon"
+balanced = "gemini-4-hydrogen"
+fast = "gemini-3.8-flash"
+
+[models.kimi]
+frontier = "kimi-code/k3.1-pro"
+balanced = "kimi-code/k3"
+fast = "kimi-code/kimi-for-coding"
+
+# The tool-free controller screen (controller host only). credential_file names
+# the screen's own hub credential; bindings pick its runtimes and models.
+[screen]
+credential_file = "~/.config/hgl-ai/screen.nk"
+bindings = [
+  { runtime = "codex", model = "gpt-6.1-terra", effort = "low" },
+  { runtime = "claude", tier = "fast" },
+]
+
+# The Slack Q&A adapter (server host only; docs/install-profiles.md). The
+# team/channel/user IDs are deployment-specific placeholders: replace them.
+[slack]
+team = "T12345678"
+channel = "C12345678"
+user = "U12345678"
+handle = "Owner"
+api_base = "https://slack.com/api"
+permalink_origins = [".slack.com"]
+
+# The subscription usage collector's trusted Kimi origins (PROTO-23). The
+# managed profile is what Kimi's own CLI writes to its config.toml; a saved
+# login must name one of these regions or the default region below.
+[usage.kimi]
+managed = "managed:kimi-code"
+default_region = "mainland"
+
+[[usage.kimi.regions]]
+name = "mainland"
+base = "https://api.kimi.com/coding/v1"
+
+[[usage.kimi.regions]]
+name = "global"
+base = "https://api.kimi.ai/coding/v1"
+oauth_host = "https://auth.kimi.ai"
