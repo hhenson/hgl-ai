@@ -117,9 +117,9 @@ async fn landing_imports_merged_configuration_once_across_restart() {
         assert!(resumed.after.contains(&line));
         assert!(landed.iter().all(|n| n.note.body.contains(&line)));
         assert!(
-            gh.calls()
+            gh.sent_bodies("issues/7/comments")
                 .iter()
-                .any(|args| args.contains("issues/7/comments") && args.contains(&line))
+                .any(|body| body.contains(&line))
         );
     }
     for key in ["recipe.alpha", "release.alpha"] {
@@ -822,9 +822,12 @@ async fn delegated_landing_uses_advisory_gate_when_the_table_reports_failed_chec
     assert!(landed.outcome.line.contains("hosted checks advisory"));
     assert!(landed.outcome.line.contains("`images` (`failure`)"));
     assert_eq!(posts(&advisory, "merge-async"), 1);
-    assert!(advisory.calls().iter().any(|call| {
-        call.contains("issues/7/comments -f body") && call.contains("hosted checks advisory")
-    }));
+    assert!(
+        advisory
+            .sent_bodies("issues/7/comments")
+            .iter()
+            .any(|body| body.contains("hosted checks advisory"))
+    );
 }
 
 #[tokio::test]
@@ -1642,14 +1645,14 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     s.pins = vec![];
     let o = land::LandOpts::default();
     let gh = merge_once_gh(|g| {
-        g.push_fail_once("issues/7/comments -f body", "gh: Server Error (HTTP 502)")
+        g.push_fail_once("issues/7/comments --input -", "gh: Server Error (HTTP 502)")
     });
     // Ahead of the rule that answers every comments call.
     {
         let mut rules = gh.rules.lock().unwrap();
         let i = rules
             .iter()
-            .position(|r| r.0 == "issues/7/comments -f body")
+            .position(|r| r.0 == "issues/7/comments --input -")
             .unwrap();
         let r = rules.remove(i);
         rules.insert(0, r);
@@ -1716,9 +1719,8 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     );
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
     assert!(
-        gh.calls()
-            .iter()
-            .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
+        gh.sent_bodies("issues/7/comments")
+            .last()
             .unwrap()
             .contains("Heads are in state/main.")
     );

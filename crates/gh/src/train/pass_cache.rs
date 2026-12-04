@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::exec::{Gh, GraphqlEndpoint, LandingWrite, MergeRequest, Output};
+use crate::exec::{
+    BranchUpdate, BranchUpdated, Gh, GraphqlEndpoint, LandingWrite, MergeRequest, Output,
+};
 use crate::guard::Guard;
 use crate::{Error, Result};
 
@@ -152,6 +154,14 @@ fn cacheable_exec(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for PassCacheGh<'_, G> {
+    async fn update_branch_if(
+        &self,
+        update: &BranchUpdate<'_>,
+        guards: &[Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        self.inner.update_branch_if(update, guards).await
+    }
+
     async fn push_release_tag(
         &self,
         resolved: &crate::forge::ResolvedRepo,

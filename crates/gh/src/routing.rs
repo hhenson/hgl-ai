@@ -12,8 +12,8 @@ pub(crate) mod events;
 mod watchdog;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
-use crate::exec::{self, Gh};
-use crate::forge::Forge as _;
+use crate::exec::Gh;
+use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, Result, Settings, invalid, short, state, verdict};
@@ -2811,12 +2811,13 @@ async fn comment<G: Gh>(
 ) -> Result<Posting> {
     let repo = state::receipt_repo(&s.owner, item.note.repo.as_deref().unwrap_or(""))?;
     let head = item.note.head.as_deref().expect("sendback has a head");
-    let path = format!("repos/{}/issues/{pr}/comments", s.full(repo));
     let marker = format!("<!-- hgl-ai coordinator sendback {head} {} -->", item.seq);
     let posted = format!("{}\n{marker}\n", note.body);
     if posted.len() > 65_536 {
         return Ok(Posting::Refused);
     }
+    // Before the read of what was posted: it is on the default host.
+    forge::require_default_profile(s, repo, "routing")?;
     let comments = crate::forge::for_repo(gh, s, repo)?
         .issue_comments(repo, pr)
         .await?;
@@ -2852,15 +2853,15 @@ async fn comment<G: Gh>(
         return Ok(Posting::Posted);
     }
     lease.confirm("routing").await?;
-    match exec::write_json(gh, "POST", &path, &serde_json::json!({"body": posted})).await {
-        Ok(_) => Ok(Posting::Posted),
-        Err(Error::Command { msg, .. }) if msg.contains("HTTP 403") || msg.contains("HTTP 404") => {
-            tracing::warn!(
-                "{repo}#{pr}: coordinator cannot comment ({msg}); forwarding the findings"
-            );
+    match forge::for_repo(gh, s, repo)?
+        .post_comment_unless_declined(repo, pr, &posted)
+        .await?
+    {
+        CommentOutcome::Posted(_) => Ok(Posting::Posted),
+        CommentOutcome::Declined => {
+            tracing::warn!("{repo}#{pr}: coordinator cannot comment; forwarding the findings");
             Ok(Posting::Refused)
         }
-        Err(e) => Err(e),
     }
 }
 

@@ -549,6 +549,8 @@ impl<G: Gh> Job<'_, G> {
             pr,
             head,
         } = *self;
+        // Before anything is read or recorded: what was posted is read from the default host.
+        crate::forge::require_default_profile(s, repo, "routing")?;
         let seq = item.seq;
         let task = TaskKey {
             repo: repo.into(),
@@ -589,8 +591,6 @@ impl<G: Gh> Job<'_, G> {
         if self.owner().await?.is_none() {
             return Ok(true);
         }
-        // Where a sendback is posted (#831 moves the write behind the port).
-        let path = format!("repos/{}/issues/{pr}/comments", s.full(repo));
         let comments = Comments::read(gh, s, repo, pr).await?;
         let (mut book, mut revision) = match bus.state_get(&key(&s.full(repo), pr)).await? {
             Some(e) => (
@@ -665,7 +665,7 @@ impl<G: Gh> Job<'_, G> {
                 && last.ready == stamp
                 && last.rules_version.is_none_or(|saved| saved == version)
             {
-                return self.sendback(&path, &mut book, &mut revision).await;
+                return self.sendback(&mut book, &mut revision).await;
             }
             // The posted comment used an older snapshot. Its slot stays charged,
             // but the current Ready still needs an explicit recipient.
@@ -779,7 +779,7 @@ impl<G: Gh> Job<'_, G> {
                 posted: false,
             });
             self.save(&book, &mut revision).await?;
-            return self.sendback(&path, &mut book, &mut revision).await;
+            return self.sendback(&mut book, &mut revision).await;
         }
         if matches!(action, Action::AlreadyRouted) {
             return Ok(true);
@@ -988,7 +988,7 @@ impl<G: Gh> Job<'_, G> {
         Ok(Some(assessment))
     }
 
-    async fn sendback(&self, path: &str, book: &mut Book, revision: &mut u64) -> Result<bool> {
+    async fn sendback(&self, book: &mut Book, revision: &mut u64) -> Result<bool> {
         let last = book.rounds.last().expect("reserved sendback");
         let comments = Comments::read(self.gh, self.s, self.repo, self.pr).await?;
         let (id, body) = comments.snapshot(self.s, self.head, last.seq);
@@ -1053,7 +1053,11 @@ impl<G: Gh> Job<'_, G> {
             if !comments.posted(&self.s.note_authors, last.seq) {
                 self.lease.confirm("pre-check comment").await?;
                 let posted = format!("{}{}", note.body, marker(last.seq));
-                exec::write_json(self.gh, "POST", path, &serde_json::json!({"body":posted}))
+                crate::forge::for_repo(self.gh, self.s, self.repo)
+                    .map_err(crate::redacted_gh_error(
+                        "could not confirm pre-check comment",
+                    ))?
+                    .post_comment(self.repo, self.pr, &posted)
                     .await
                     .map_err(crate::redacted_gh_error(
                         "could not confirm pre-check comment",

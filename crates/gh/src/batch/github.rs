@@ -1,26 +1,33 @@
 use hgl_ai_proto::{TreeRecord, check_branch};
-use serde_json::json;
 
-use crate::exec::{self, Gh};
-use crate::forge::{BranchPulls, Forge, PullIdentity};
-use crate::{Result, gate, invalid, precheck, redacted_gh_error, state, tier};
+use crate::exec::Gh;
+use crate::forge::{self, BranchPulls, Forge, ForgeWrite as _, NewPullRequest, PullIdentity};
+use crate::{Error, Result, gate, invalid, precheck, redacted_gh_error, state, tier};
 
 use super::{Batch, Drop, LandLock, Member, MemberHead, Service};
 
 impl<G: Gh> Service<'_, G> {
-    fn repo_path(&self, suffix: &str) -> String {
-        format!("repos/{}/{suffix}", self.settings.full(self.repo))
-    }
-
     fn forge(&self) -> Result<crate::forge::Adapter<'_, G>> {
         crate::forge::for_repo(self.gh, self.settings, self.repo)
     }
 
-    /// The forge as the batch's writes reach it: the executor's own principal at the default
-    /// GitHub API, where `repo_path` and the push go. Any other resolved API is refused
-    /// before a write (#831 moves the writes behind the port).
-    fn writer(&self) -> Result<crate::forge::Adapter<'_, G>> {
+    /// Where the batch's Git push goes: this repository's GitHub HTTPS URL at the default API
+    /// (where Git authenticates through `gh`), or a local rehearsal path. Anything else is
+    /// refused before publication.
+    fn publication_target(&self) -> Result<()> {
         let resolved = self.settings.resolved_repo(self.repo);
+        // The API writes are made as the repository's own credential when one is configured
+        // (#831), but the Git push authenticates through the executor: two principals.
+        if self
+            .settings
+            .role_credential_for(self.repo)
+            .token_file
+            .is_some()
+        {
+            return Err(invalid(
+                "batch publication needs the Git push and the API writes made as one principal; this repository has its own write credential",
+            ));
+        }
         if !resolved.is_default_github_api() {
             return Err(invalid(
                 "batch writes reach only the default GitHub API; this repository resolves elsewhere",
@@ -38,21 +45,19 @@ impl<G: Gh> Service<'_, G> {
                 "batch publication pushes only to this repository's GitHub HTTPS URL, where Git uses the API writer's credential",
             ));
         }
-        crate::forge::for_resolved(
-            Some(self.gh),
-            resolved,
-            crate::forge::RoleCredential::default(),
-        )
+        Ok(())
     }
 
-    /// The principal that performs the batch's writes is a trusted note author.
+    /// The target is on a forge this caller can read from, the Git push reaches the verified
+    /// repository as the same principal, and the identity the writes are made as (the
+    /// repository's own credential, not the executor's) is a trusted note author.
     pub(super) async fn github_writer(&self) -> Result<()> {
-        let user = self
-            .writer()?
-            .account()
-            .await
-            .map_err(redacted_gh_error("invalid batch GitHub response"))?;
-        if !self.trusted_author(Some(&user)) {
+        forge::require_default_profile(self.settings, self.repo, "batch")?;
+        self.publication_target()?;
+        let login = forge::for_repo(self.gh, self.settings, self.repo)?
+            .writer_login()
+            .await?;
+        if !self.trusted_author(Some(&login)) {
             return Err(invalid(
                 "batch writes require an authenticated GitHub note author",
             ));
@@ -297,39 +302,39 @@ impl<G: Gh> Service<'_, G> {
     }
 
     pub(super) async fn create_draft(&self, batch: &Batch) -> Result<u64> {
-        let body = json!({
-            "title": batch.title(),
-            "body": format!(
+        let request = NewPullRequest {
+            title: batch.title(),
+            body: format!(
                 "Batch {} from `{}`. Review the integration diff and report one verdict per member.",
                 batch.id, batch.main,
             ),
-            "head": batch.branch(self.repo),
-            "base": "main",
-            "draft": true,
-        });
-        let response = exec::write_json(self.gh, "POST", &self.repo_path("pulls"), &body)
-            .await
+            branch: batch.branch(self.repo),
+            base: "main".into(),
+            draft: true,
+        };
+        let open = redacted_gh_error("could not open batch draft; retry the same command");
+        forge::require_default_profile(self.settings, self.repo, "batch")?;
+        forge::for_repo(self.gh, self.settings, self.repo)
             .map_err(redacted_gh_error(
                 "could not open batch draft; retry the same command",
-            ))?;
-        response["number"]
-            .as_u64()
-            .filter(|n| *n != 0)
-            .ok_or_else(|| invalid("could not identify the new batch draft"))
+            ))?
+            .open_pull_request(self.repo, &request)
+            .await
+            .map_err(|e| match e {
+                Error::Response { .. } => invalid("could not identify the new batch draft"),
+                e => open(e),
+            })
+            .map(|opened| opened.number)
     }
 
     pub(super) async fn rename_draft(&self, batch: &Batch) -> Result<()> {
-        exec::write_json(
-            self.gh,
-            "PATCH",
-            &self.repo_path(&format!("pulls/{}", batch.draft()?)),
-            &json!({"title": batch.title()}),
-        )
-        .await
-        .map_err(redacted_gh_error(
-            "could not update batch draft title; retry the same drop",
-        ))?;
-        Ok(())
+        let retry = "could not update batch draft title; retry the same drop";
+        forge::require_default_profile(self.settings, self.repo, "batch")?;
+        forge::for_repo(self.gh, self.settings, self.repo)
+            .map_err(redacted_gh_error(retry))?
+            .retitle_pull_request(self.repo, batch.draft()?, &batch.title())
+            .await
+            .map_err(redacted_gh_error(retry))
     }
 
     pub(super) async fn sendback(&self, lock: &LandLock, batch: &Batch, drop: &Drop) -> Result<()> {
@@ -365,16 +370,13 @@ impl<G: Gh> Service<'_, G> {
                 return Err(invalid("batch sendback head, branch or recipient changed"));
             }
             self.guard(lock).await?;
-            exec::write_json(
-                self.gh,
-                "POST",
-                &self.repo_path(&format!("issues/{}/comments", member.pr)),
-                &json!({"body": note.body}),
-            )
-            .await
-            .map_err(redacted_gh_error(
-                "could not post batch sendback; retry the same drop",
-            ))?;
+            let retry = "could not post batch sendback; retry the same drop";
+            forge::require_default_profile(self.settings, self.repo, "batch")?;
+            forge::for_repo(self.gh, self.settings, self.repo)
+                .map_err(redacted_gh_error(retry))?
+                .post_comment(self.repo, member.pr, &note.body)
+                .await
+                .map_err(redacted_gh_error(retry))?;
             if !self.has_sendback(member.pr, &note.body).await? {
                 return Err(invalid("batch sendback comment is not visible yet"));
             }
