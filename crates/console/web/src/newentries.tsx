@@ -84,7 +84,9 @@ export function LiveList<T>({ entries, children, keyOf, enabled = true }: {
       seen.current = newest;
       setShown(entries);
     } else {
-      setPending((p) => p + n);
+      // The count is measured from the last reveal, so it replaces, never adds:
+      // two polls bringing 2 then 1 more row show 3, not 5.
+      setPending(n);
     }
   }, [entries, enabled]);
 

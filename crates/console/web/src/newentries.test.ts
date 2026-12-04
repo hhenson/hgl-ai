@@ -106,6 +106,25 @@ it("holds still while scrolled and offers the new rows behind the pill", async (
   root.unmount();
 });
 
+it("counts consecutive polls from the last reveal, never twice", async () => {
+  const { container, root } = await render([{ id: 3, text: "c" }]);
+  fire(false); // scrolled down
+  await act(async () => {
+    root.render(list([{ id: 5, text: "e" }, { id: 4, text: "d" }, { id: 3, text: "c" }]));
+  });
+  expect(container.querySelector<HTMLButtonElement>(".new-entries-pill")!.textContent).toContain("2 new entries");
+  await act(async () => {
+    root.render(list([{ id: 6, text: "f" }, { id: 5, text: "e" }, { id: 4, text: "d" }, { id: 3, text: "c" }]));
+  });
+  // One more row arrived: 3 in total since the last reveal, not 2 + 3.
+  expect(container.querySelector<HTMLButtonElement>(".new-entries-pill")!.textContent).toContain("3 new entries");
+  await act(async () => {
+    fire(true);
+  });
+  expect(container.querySelector(".new-entries-pill")).toBeNull();
+  root.unmount();
+});
+
 it("renders plain rows when disabled (an older page)", async () => {
   const { container, root } = await render([{ id: 3, text: "c" }], false);
   expect(container.textContent).toContain("c");
