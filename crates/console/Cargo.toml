@@ -26,6 +26,7 @@ chrono.workspace = true
 sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
+url.workspace = true
 reqwest = { workspace = true, features = ["json", "form", "query"] }
 rustls.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form", "json", "query", "matched-path"] }
@@ -37,8 +38,12 @@ ring = "0.17"
 include_dir = "0.7.4"
 pulldown-cmark-escape = "=0.11.0"
 
+[features]
+integration-tests = []
+
 [dev-dependencies]
 tempfile.workspace = true
 hgl-ai-install.workspace = true
+hgl-ai-test-hub.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }

@@ -13,7 +13,31 @@ use crate::{Error, Result};
 mod conditional;
 pub use conditional::Etags;
 mod controller_merge;
+#[cfg(test)]
+pub(crate) use controller_merge::submit_under as submit_landing_under;
 pub use controller_merge::{LandingWrite, MergeRequest};
+
+/// A conditional update of one branch of a repository's remote ([`Gh::update_branch_if`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BranchUpdate<'a> {
+    pub url: &'a str,
+    pub branch: &'a str,
+    /// The commit the branch becomes; `None` removes the branch.
+    pub commit: Option<&'a str>,
+    /// The commit the branch must still hold for the update to be made.
+    pub expected: &'a str,
+    pub token: Option<&'a str>,
+}
+
+/// What a conditional branch update did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchUpdated {
+    /// This call changed the branch.
+    Done,
+    /// The branch already held the commit asked for (another writer made the same update, or
+    /// an earlier attempt did): nothing was done by this call.
+    AlreadyThere,
+}
 
 /// What one `gh` run returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,7 +52,7 @@ pub trait Gh: Sync {
     /// Publish a create-only tag using the same authenticated owner as the API calls.
     fn push_release_tag(
         &self,
-        _full: &str,
+        _resolved: &crate::forge::ResolvedRepo,
         _tag: &str,
         _commit: &str,
         _main: &str,
@@ -37,7 +61,30 @@ pub trait Gh: Sync {
         async { Err(crate::invalid("this runner cannot publish release tags")) }
     }
 
+    /// Move `update.branch` of the repository at `update.url` from `update.expected` to
+    /// `update.commit` (or remove it) only if it still holds `expected`: the Git protocol's own
+    /// old-value check, made by the server, so a push between the caller's read and this
+    /// update cannot be overwritten. Every guard is checked again after the commit was
+    /// fetched and right before the push. `Err` when the branch was not changed (it holds
+    /// something else, or the push failed); [`BranchUpdated::AlreadyThere`] when it already
+    /// held the commit, so nothing was done by this call.
+    fn update_branch_if(
+        &self,
+        _update: &BranchUpdate<'_>,
+        _guards: &[crate::guard::Guard<'_>],
+    ) -> impl Future<Output = Result<BranchUpdated>> + Send {
+        async {
+            Err(crate::invalid(
+                "this runner cannot update a branch conditionally",
+            ))
+        }
+    }
+
     fn git_read_token(&self) -> Option<&str> {
+        None
+    }
+    /// Issuing hostname for an explicit token when pinned to a single GitHub host.
+    fn token_host(&self) -> Option<&str> {
         None
     }
     /// Whether this runner permits a Git branch write. Read-only wrappers and
@@ -51,6 +98,31 @@ pub trait Gh: Sync {
         args: Vec<String>,
         stdin: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<Output>> + Send;
+
+    /// Run `gh` with an explicit private role credential override when `Some`,
+    /// falling back to the executor's own credential when `None`.
+    fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        _token: Option<&str>,
+    ) -> impl Future<Output = Result<Output>> + Send {
+        self.exec(args, stdin)
+    }
+
+    /// Execute a read-only GraphQL query against a resolved [`GraphqlEndpoint`].
+    /// `ReadOnly` validates that `query` is a single read-only query operation with no
+    /// `operationName` override, bound to the resolved endpoint without path-suffix guessing.
+    fn graphql_read_with_token(
+        &self,
+        endpoint: &GraphqlEndpoint,
+        query: &str,
+        vars: &[(&str, String)],
+        token: Option<&str>,
+    ) -> impl Future<Output = Result<Output>> + Send {
+        let args = graphql_args(endpoint.as_str(), query, vars);
+        self.exec_with_token(args, None, token)
+    }
 
     /// Only a runner with an explicit controller transport may approve or merge.
     fn landing_write(
@@ -94,7 +166,7 @@ pub trait Gh: Sync {
                     return Err(crate::invalid("empty bounded GitHub page"));
                 }
                 text.push_str(body);
-                let Some(url) = headers.and_then(next_link) else {
+                let Some(url) = next_link(headers)? else {
                     return Ok(text);
                 };
                 if origin_of(&url) != Some(API_ORIGIN) {
@@ -115,9 +187,20 @@ pub trait Gh: Sync {
         include_headers: bool,
         max: usize,
     ) -> impl Future<Output = Result<String>> + Send {
+        self.read_bounded_page_with_token(path, include_headers, max, None)
+    }
+
+    /// One bounded GET using an explicit private role credential override when `Some`.
+    fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> impl Future<Output = Result<String>> + Send {
         async move {
             let out = self
-                .exec(read_args(path, include_headers), None)
+                .exec_with_token(read_args(path, include_headers), None, token)
                 .await
                 .map_err(crate::redacted_gh_error(
                     "could not read bounded GitHub response",
@@ -157,8 +240,124 @@ fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
     }
 }
 
+/// Default public GitHub web base URL for legacy `[github]` profiles without `web_url`.
+pub(crate) const GITHUB_WEB_BASE: &str = "https://github.com";
+/// Default public GitHub REST API base URL for legacy `[github]` profiles.
+pub(crate) const GITHUB_API_BASE: &str = "https://api.github.com";
+/// Default public GitHub CLI hostname.
+pub(crate) const GITHUB_HOST: &str = "github.com";
+
+pub(crate) fn is_github_api_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case(&GITHUB_API_BASE["https://".len()..])
+}
+
+/// CLI `--hostname` value for an absolute URL (normalizing the default GitHub API host).
+pub(crate) fn cli_hostname(url: &str) -> Option<&str> {
+    let host = url_host(url)?;
+    if is_github_api_host(host) {
+        Some(GITHUB_HOST)
+    } else {
+        Some(host)
+    }
+}
+
+/// Resolved GitHub CLI hostname for a [`crate::forge::ResolvedRepo`] (normalizing the default
+/// public API host). Fails closed when `api_base` has no valid origin.
+pub fn host_for_resolved(resolved: &crate::forge::ResolvedRepo) -> Result<&str> {
+    cli_hostname(&resolved.api_base)
+        .ok_or_else(|| crate::invalid("invalid resolved forge api_base"))
+}
+
+pub(crate) fn has_hostname_flag(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--hostname" || arg.starts_with("--hostname=") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Target CLI hostname for `args`: explicit `--hostname`, else the host of an absolute
+/// `gh api` endpoint URL, else the default public host.
+pub(crate) fn target_host(args: &[String]) -> &str {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "--hostname" {
+            if let Some(h) = args.get(i + 1) {
+                return if is_github_api_host(h) {
+                    GITHUB_HOST
+                } else {
+                    h.as_str()
+                };
+            }
+            break;
+        }
+        if let Some(h) = a.strip_prefix("--hostname=") {
+            return if is_github_api_host(h) {
+                GITHUB_HOST
+            } else {
+                h
+            };
+        }
+        i += 1;
+    }
+    if args.first().map(String::as_str) == Some("api") {
+        let mut idx = 1;
+        let mut after_dash = false;
+        while idx < args.len() {
+            let a = args[idx].as_str();
+            if !after_dash {
+                if a == "--" {
+                    after_dash = true;
+                    idx += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "-X" | "--method"
+                        | "-H"
+                        | "--header"
+                        | "-f"
+                        | "-F"
+                        | "--field"
+                        | "--raw-field"
+                        | "--input"
+                        | "--hostname"
+                        | "-q"
+                        | "--jq"
+                        | "-t"
+                        | "--template"
+                        | "--cache"
+                        | "-p"
+                        | "--preview"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+            }
+            if let Some(h) = cli_hostname(a) {
+                return h;
+            }
+            break;
+        }
+    }
+    GITHUB_HOST
+}
+
 fn read_args(path: &str, include_headers: bool) -> Vec<String> {
-    let mut args = s(&["api", "--method", "GET", "--hostname", "github.com"]);
+    let host = cli_hostname(path).unwrap_or(GITHUB_HOST);
+    let mut args = s(&["api", "--method", "GET", "--hostname", host]);
     if include_headers {
         args.push("--include".into());
     }
@@ -204,10 +403,15 @@ pub struct GhCli {
     pub timeout: Duration,
     /// `GH_TOKEN` for every run (`[github] token_file`), else `gh`'s own sign-in.
     pub token: Option<String>,
+    /// Issuing hostname for `token` when pinned to one host (refuses mismatched hosts before launch).
+    pub token_host: Option<String>,
     /// Path only. The controller credential is never cached on the runner.
     pub merge_token_file: Option<String>,
     /// Answers kept for conditional reads (hgl-ai#753), shared by clones of this runner.
     pub etags: std::sync::Arc<conditional::Etags>,
+    /// Environment variables removed from spawned `gh` processes (used to isolate test fixtures).
+    #[doc(hidden)]
+    pub scrub_env: Vec<String>,
 }
 
 impl Default for GhCli {
@@ -217,19 +421,46 @@ impl Default for GhCli {
             program: "gh".into(),
             timeout: Duration::from_secs(90),
             token: None,
+            token_host: None,
             merge_token_file: None,
             etags: Default::default(),
+            scrub_env: Vec::new(),
         }
     }
 }
 
 impl GhCli {
-    fn command(&self) -> Result<tokio::process::Command> {
+    /// Pin an explicit token to its issuing hostname, clearing cached ETags.
+    pub fn with_host_token(mut self, host: impl Into<String>, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self.token_host = Some(host.into());
+        self.etags = Default::default();
+        self
+    }
+
+    fn command_for_host(&self, host: &str) -> Result<tokio::process::Command> {
+        if self.token.is_some()
+            && let Some(bound_host) = &self.token_host
+            && !bound_host.eq_ignore_ascii_case(host)
+        {
+            return Err(Error::Auth(format!(
+                "pinned GitHub credential for {bound_host} cannot be used for {host}"
+            )));
+        }
         let mut cmd = tokio::process::Command::from(self.launch.command(&self.program, || {
             self.token.is_some() || hgl_ai_usage::auth::ProbeCredentials::from_env().github()
         })?);
+        for key in &self.scrub_env {
+            cmd.env_remove(key);
+        }
         if let Some(token) = &self.token {
-            cmd.env("GH_TOKEN", token);
+            cmd.env_remove("GITHUB_TOKEN")
+                .env_remove("GITHUB_ENTERPRISE_TOKEN");
+            if host.eq_ignore_ascii_case(GITHUB_HOST) {
+                cmd.env("GH_TOKEN", token).env_remove("GH_ENTERPRISE_TOKEN");
+            } else {
+                cmd.env("GH_ENTERPRISE_TOKEN", token).env_remove("GH_TOKEN");
+            }
         }
         cmd.kill_on_drop(true);
         Ok(cmd)
@@ -268,13 +499,25 @@ impl GhCli {
 impl Gh for GhCli {
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         commit: &str,
         main: &str,
         guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
-        crate::bump::push_owner_tag(self, full, tag, commit, main, guard).await
+        crate::bump::push_owner_tag(self, resolved, tag, commit, main, guard).await
+    }
+
+    async fn update_branch_if(
+        &self,
+        update: &BranchUpdate<'_>,
+        guards: &[crate::guard::Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        let token = update
+            .token
+            .or(self.token.as_deref())
+            .ok_or_else(|| crate::invalid("a branch update requires a fixed credential"))?;
+        crate::bump::update_branch_if(update, token, guards).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -283,6 +526,9 @@ impl Gh for GhCli {
 
     fn git_read_token(&self) -> Option<&str> {
         self.token.as_deref()
+    }
+    fn token_host(&self) -> Option<&str> {
+        self.token_host.as_deref()
     }
     fn git_write_token(&self) -> Result<Option<&str>> {
         Ok(self.token.as_deref())
@@ -294,16 +540,38 @@ impl Gh for GhCli {
         include_headers: bool,
         max: usize,
     ) -> Result<String> {
+        self.read_bounded_page_with_token(path, include_headers, max, None)
+            .await
+    }
+
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        let scoped;
+        let cli = match token {
+            Some(tok) => {
+                let mut cloned = self.clone();
+                cloned.token = Some(tok.to_owned());
+                cloned.token_host = None;
+                scoped = cloned;
+                &scoped
+            }
+            None => self,
+        };
         let args = read_args(path, include_headers);
         // The headers a conditional run asks for are not the caller's bytes.
-        let settled = match self.conditional_get(&args) {
+        let settled = match cli.conditional_get(&args) {
             Some(get) => {
-                self.conditional(&args, get, Some(max + HEADER_ALLOWANCE))
+                cli.conditional(&args, get, Some(max + HEADER_ALLOWANCE))
                     .await?
             }
             // Not a plain GET (an empty or multi-line path, GraphQL) or no fixed credential.
             None => {
-                let out = match self.run_bounded(&args, max).await {
+                let out = match cli.run_bounded(&args, max).await {
                     Ok(out) => out,
                     Err(e) => {
                         meter::record(&args, meter::Outcome::Failed);
@@ -324,6 +592,21 @@ impl Gh for GhCli {
             return Err(Error::ResponseTooLarge);
         }
         Ok(settled.stdout)
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
+        if let Some(tok) = token {
+            let mut scoped = self.clone();
+            scoped.token = Some(tok.to_owned());
+            scoped.token_host = None;
+            return scoped.exec(args, stdin).await;
+        }
+        self.exec(args, stdin).await
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
@@ -421,7 +704,8 @@ impl GhCli {
     /// One bounded run of `gh`: at most `limit` bytes of output.
     async fn run_bounded(&self, args: &[String], limit: usize) -> Result<Output> {
         let failed = || crate::invalid("could not read bounded GitHub response");
-        let mut cmd = self.command()?;
+        let host = target_host(args);
+        let mut cmd = self.command_for_host(host)?;
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -460,13 +744,11 @@ impl GhCli {
     /// One `gh` run, unconditionally.
     async fn run(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
-        let mut cmd = self.command()?;
-        if matches!(self.launch, GhLaunch::Release)
-            && args.first().is_some_and(|a| a == "api")
-            && !args.iter().any(|a| a == "--hostname")
-        {
-            cmd.args(["api", "--hostname", "github.com"])
-                .args(&args[1..]);
+        let host = target_host(&args);
+        let mut cmd = self.command_for_host(host)?;
+        let pin_host = args.first().is_some_and(|a| a == "api") && !has_hostname_flag(&args);
+        if pin_host {
+            cmd.args(["api", "--hostname", host]).args(&args[1..]);
         } else {
             cmd.args(&args);
         }
@@ -507,40 +789,390 @@ impl GhCli {
 }
 
 /// Refuses every run that could change GitHub: `gh api` with a method other than `GET`
-/// (a GraphQL query is allowed, a mutation is not) and every other subcommand except
-/// downloads and `run view`.
+/// (a validated single-operation GraphQL query is allowed, a mutation is not) and every other
+/// subcommand except downloads and `run view`.
 #[derive(Debug, Clone)]
 pub struct ReadOnly<G>(pub G);
 
-/// Whether these `gh` arguments only read.
+/// A GraphQL endpoint bound either to default GitHub (`"graphql"`) or to a validated
+/// [`crate::forge::ResolvedRepo`]. Callers cannot construct arbitrary endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphqlEndpoint {
+    url: String,
+}
+
+impl GraphqlEndpoint {
+    pub(crate) fn default_github() -> Self {
+        Self {
+            url: "graphql".to_owned(),
+        }
+    }
+
+    pub(crate) fn for_resolved(resolved: &crate::forge::ResolvedRepo) -> Result<Self> {
+        if resolved.is_default_github_api() {
+            return Ok(Self::default_github());
+        }
+        let api_base = resolved.api_base.trim_end_matches('/');
+        if origin_of(api_base).is_none() || api_base.contains(['?', '#', ' ', '\t', '\r', '\n']) {
+            return Err(crate::invalid("invalid resolved forge api_base"));
+        }
+        let url = if let Some(prefix) = api_base.strip_suffix("/v3") {
+            format!("{prefix}/graphql")
+        } else {
+            format!("{api_base}/graphql")
+        };
+        Ok(Self { url })
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.url
+    }
+}
+
+fn graphql_args(endpoint: &str, query: &str, vars: &[(&str, String)]) -> Vec<String> {
+    let mut args = s(&["api", endpoint, "--include"]);
+    args.push("-f".into());
+    args.push(format!("query={query}"));
+    for (k, v) in vars {
+        args.push("-f".into());
+        args.push(format!("{k}={v}"));
+    }
+    args
+}
+
+/// Validate that `doc` is a GraphQL document containing exactly one read-only `query`
+/// operation (plus optional fragment definitions), with no `mutation`, `subscription`,
+/// second operation, or malformed tokens.
+pub(crate) fn is_single_read_only_graphql_query(doc: &str) -> bool {
+    let bytes = doc.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    let skip_ignored = |i: &mut usize| {
+        while *i < len {
+            if bytes[*i..].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                *i += 3;
+                continue;
+            }
+            match bytes[*i] {
+                b' ' | b'\t' | b'\r' | b'\n' | b',' => *i += 1,
+                b'#' => {
+                    while *i < len && bytes[*i] != b'\n' && bytes[*i] != b'\r' {
+                        *i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    };
+
+    let skip_string = |i: &mut usize| -> bool {
+        if bytes[*i..].starts_with(b"\"\"\"") {
+            *i += 3;
+            while *i < len {
+                if bytes[*i..].starts_with(b"\\\"\"\"") {
+                    *i += 4;
+                    continue;
+                }
+                if bytes[*i..].starts_with(b"\"\"\"") {
+                    *i += 3;
+                    return true;
+                }
+                *i += 1;
+            }
+            return false;
+        }
+        *i += 1;
+        while *i < len {
+            match bytes[*i] {
+                b'\\' => {
+                    *i += 2;
+                    if *i > len {
+                        return false;
+                    }
+                }
+                b'"' => {
+                    *i += 1;
+                    return true;
+                }
+                b'\n' | b'\r' => return false,
+                _ => *i += 1,
+            }
+        }
+        false
+    };
+
+    let skip_balanced = |i: &mut usize, open: u8, close: u8| -> bool {
+        if *i >= len || bytes[*i] != open {
+            return false;
+        }
+        let mut depth = 0usize;
+        while *i < len {
+            skip_ignored(i);
+            if *i >= len {
+                return false;
+            }
+            match bytes[*i] {
+                b'"' => {
+                    if !skip_string(i) {
+                        return false;
+                    }
+                }
+                b if b == open => {
+                    depth += 1;
+                    *i += 1;
+                }
+                b if b == close => {
+                    depth -= 1;
+                    *i += 1;
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                _ => *i += 1,
+            }
+        }
+        false
+    };
+
+    let read_name = |i: &mut usize| -> Option<&str> {
+        let start = *i;
+        if *i >= len || !(bytes[*i].is_ascii_alphabetic() || bytes[*i] == b'_') {
+            return None;
+        }
+        *i += 1;
+        while *i < len && (bytes[*i].is_ascii_alphanumeric() || bytes[*i] == b'_') {
+            *i += 1;
+        }
+        std::str::from_utf8(&bytes[start..*i]).ok()
+    };
+
+    let skip_directives = |i: &mut usize| -> bool {
+        loop {
+            skip_ignored(i);
+            if *i < len && bytes[*i] == b'@' {
+                *i += 1;
+                if read_name(i).is_none() {
+                    return false;
+                }
+                skip_ignored(i);
+                if *i < len && bytes[*i] == b'(' && !skip_balanced(i, b'(', b')') {
+                    return false;
+                }
+            } else {
+                return true;
+            }
+        }
+    };
+
+    let mut operations = 0usize;
+    let mut shorthand = false;
+    let mut definitions = 0usize;
+
+    loop {
+        skip_ignored(&mut i);
+        if i >= len {
+            break;
+        }
+        definitions += 1;
+        if bytes[i] == b'{' {
+            if !skip_balanced(&mut i, b'{', b'}') {
+                return false;
+            }
+            operations += 1;
+            shorthand = true;
+            continue;
+        }
+        let Some(kw) = read_name(&mut i) else {
+            return false;
+        };
+        match kw {
+            "query" => {
+                operations += 1;
+                skip_ignored(&mut i);
+                let _ = read_name(&mut i);
+                skip_ignored(&mut i);
+                if i < len && bytes[i] == b'(' && !skip_balanced(&mut i, b'(', b')') {
+                    return false;
+                }
+                if !skip_directives(&mut i) {
+                    return false;
+                }
+                skip_ignored(&mut i);
+                if !skip_balanced(&mut i, b'{', b'}') {
+                    return false;
+                }
+            }
+            "fragment" => {
+                skip_ignored(&mut i);
+                let Some(name) = read_name(&mut i) else {
+                    return false;
+                };
+                if name == "on" {
+                    return false;
+                }
+                skip_ignored(&mut i);
+                if read_name(&mut i) != Some("on") {
+                    return false;
+                }
+                skip_ignored(&mut i);
+                if read_name(&mut i).is_none() {
+                    return false;
+                }
+                if !skip_directives(&mut i) {
+                    return false;
+                }
+                skip_ignored(&mut i);
+                if !skip_balanced(&mut i, b'{', b'}') {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    operations == 1 && (!shorthand || definitions == 1)
+}
+
+fn is_valid_graphql_var_name(key: &str) -> bool {
+    !key.is_empty()
+        && !key.eq_ignore_ascii_case("query")
+        && !key.eq_ignore_ascii_case("operationName")
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether these `gh` arguments only read. Fails closed on unrecognized or ambiguous CLI option forms.
 pub fn is_read_only(args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.first() {
         Some(&"api") => {
-            let mut method = None;
+            let mut method: Option<String> = None;
+            let mut hostname: Option<&str> = None;
             let mut has_fields = false;
+            let mut raw_fields: Vec<&str> = Vec::new();
+            let mut typed_fields: Vec<&str> = Vec::new();
+            let mut endpoint: Option<&str> = None;
+            let mut after_dash = false;
             let mut i = 1;
             while i < a.len() {
-                match a[i] {
+                let arg = a[i];
+                if after_dash {
+                    if endpoint.replace(arg).is_some() {
+                        return false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match arg {
+                    "--" => after_dash = true,
+                    "--include" | "--paginate" => {}
                     "-X" | "--method" => {
-                        method = a.get(i + 1).map(|m| m.to_ascii_uppercase());
+                        let Some(val) = a.get(i + 1) else {
+                            return false;
+                        };
+                        if method.replace(val.to_ascii_uppercase()).is_some() {
+                            return false;
+                        }
                         i += 1;
                     }
-                    "-f" | "-F" | "--field" | "--raw-field" | "--input" => {
+                    s if s.starts_with("--method=") => {
+                        let val = &s[9..];
+                        if val.is_empty() || method.replace(val.to_ascii_uppercase()).is_some() {
+                            return false;
+                        }
+                    }
+                    "-H" | "--header" => {
+                        if a.get(i + 1).is_none_or(|v| v.is_empty()) {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    s if s.starts_with("--header=") => {
+                        if s.split_once('=').is_none_or(|(_, v)| v.is_empty()) {
+                            return false;
+                        }
+                    }
+                    "--hostname" => {
+                        let Some(val) = a.get(i + 1).copied() else {
+                            return false;
+                        };
+                        if val.is_empty() || hostname.replace(val).is_some() {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    s if s.starts_with("--hostname=") => {
+                        let val = &s[11..];
+                        if val.is_empty() || hostname.replace(val).is_some() {
+                            return false;
+                        }
+                    }
+                    "-f" | "--raw-field" => {
+                        let Some(val) = a.get(i + 1) else {
+                            return false;
+                        };
                         has_fields = true;
+                        raw_fields.push(val);
                         i += 1;
                     }
-                    s if s.starts_with("--method=") => method = Some(s[9..].to_ascii_uppercase()),
-                    _ => {}
+                    s if s.starts_with("--raw-field=") => {
+                        has_fields = true;
+                        raw_fields.push(&s[12..]);
+                    }
+                    "-F" | "--field" => {
+                        let Some(val) = a.get(i + 1) else {
+                            return false;
+                        };
+                        has_fields = true;
+                        typed_fields.push(val);
+                        i += 1;
+                    }
+                    s if s.starts_with("--field=") => {
+                        has_fields = true;
+                        typed_fields.push(&s[8..]);
+                    }
+                    // Fail closed on --input, attached short flags (-XDELETE, -fbody=x), or any unknown flag.
+                    s if s.starts_with('-') => return false,
+                    pos => {
+                        if endpoint.replace(pos).is_some() {
+                            return false;
+                        }
+                    }
                 }
                 i += 1;
             }
-            if a.get(1) == Some(&"graphql") {
-                let query = a
-                    .iter()
-                    .find_map(|s| s.strip_prefix("query="))
-                    .unwrap_or("");
-                return !query.trim_start().starts_with("mutation");
+            let Some(endpoint) = endpoint else {
+                return false;
+            };
+            // Raw `gh api` GraphQL exception is bound strictly to the default provider's
+            // `"graphql"` endpoint; resolved non-default GraphQL endpoints use
+            // `Gh::graphql_read_with_token`.
+            if endpoint == "graphql"
+                && hostname.is_none_or(|h| h.eq_ignore_ascii_case(GITHUB_HOST))
+                && matches!(method.as_deref(), None | Some("POST"))
+            {
+                if typed_fields.iter().any(|f| {
+                    f.split_once('=').is_some_and(|(k, _)| {
+                        k.eq_ignore_ascii_case("query") || k.eq_ignore_ascii_case("operationName")
+                    })
+                }) {
+                    return false;
+                }
+                let mut query: Option<&str> = None;
+                for field in &raw_fields {
+                    let Some((key, val)) = field.split_once('=') else {
+                        return false;
+                    };
+                    if key.eq_ignore_ascii_case("operationName") {
+                        return false;
+                    }
+                    if key.eq_ignore_ascii_case("query")
+                        && (key != "query" || query.replace(val).is_some())
+                    {
+                        return false;
+                    }
+                }
+                return query.is_some_and(is_single_read_only_graphql_query);
             }
             match method.as_deref() {
                 Some("GET") => true,
@@ -559,6 +1191,9 @@ impl<G: Gh> Gh for ReadOnly<G> {
     fn git_read_token(&self) -> Option<&str> {
         self.0.git_read_token()
     }
+    fn token_host(&self) -> Option<&str> {
+        self.0.token_host()
+    }
     async fn read_bounded_page(
         &self,
         path: &str,
@@ -568,14 +1203,55 @@ impl<G: Gh> Gh for ReadOnly<G> {
         self.0.read_bounded_page(path, include_headers, max).await
     }
 
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        self.0
+            .read_bounded_page_with_token(path, include_headers, max, token)
+            .await
+    }
+
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
-        if !is_read_only(&args) {
+        self.exec_with_token(args, stdin, None).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
+        if stdin.is_some() || !is_read_only(&args) {
             return Err(Error::Invalid(format!(
                 "dry run: refused `gh {}`",
                 args.join(" ")
             )));
         }
-        self.0.exec(args, stdin).await
+        self.0.exec_with_token(args, stdin, token).await
+    }
+
+    async fn graphql_read_with_token(
+        &self,
+        endpoint: &GraphqlEndpoint,
+        query: &str,
+        vars: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Output> {
+        if !vars.iter().all(|(k, _)| is_valid_graphql_var_name(k))
+            || !is_single_read_only_graphql_query(query)
+        {
+            return Err(Error::Invalid(format!(
+                "dry run: refused GraphQL read at `{}`",
+                endpoint.as_str()
+            )));
+        }
+        self.0
+            .graphql_read_with_token(endpoint, query, vars, token)
+            .await
     }
 }
 
@@ -815,7 +1491,7 @@ pub async fn get_list<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
 }
 
 /// The most pages one paginated read follows.
-const MAX_PAGES: usize = 1000;
+pub(crate) const MAX_PAGES: usize = 1000;
 
 /// Every page of a paginated read (GET), each as returned: one `gh api --include` per page,
 /// the next named by the answer's `Link` header, so a runner that checks before each call
@@ -837,7 +1513,7 @@ pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
         let t = text(gh, s(&["api", "--include", &p])).await?;
         let (headers, body) = split_included(&t);
         pages.extend(parse_stream(path, body)?);
-        next = headers.and_then(next_link);
+        next = next_link(headers)?;
         // A next page that is not followed leaves the read incomplete: a failed read, never
         // the pages so far as the whole (r5's F11 at b8b0ef2b on #257).
         if let Some(n) = &next
@@ -856,20 +1532,49 @@ pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
 }
 
 /// GitHub's REST API, where a relative path goes.
-const API_ORIGIN: &str = "https://api.github.com";
+const API_ORIGIN: &str = GITHUB_API_BASE;
 
-/// `scheme://host[:port]` of an absolute URL.
-fn origin_of(url: &str) -> Option<&str> {
+/// `https://host[:port]` of an HTTPS URL (rejecting `http://`, userinfo, empty authority).
+pub(crate) fn https_origin_of(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(&url[..url.len() - rest.len() + end])
+}
+
+/// `scheme://host[:port]` of an absolute URL (rejecting userinfo).
+pub(crate) fn origin_of(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let end = rest.find('/').unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     Some(&url[..url.len() - rest.len() + end])
+}
+
+/// Host (without port) of an absolute URL, rejecting userinfo.
+pub(crate) fn url_host(url: &str) -> Option<&str> {
+    let origin = origin_of(url)?;
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 /// The status line and headers `gh api --include` prints, and the body after them. Output
 /// without them (a runner that does not print them) is all body.
-fn split_included(t: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_included(t: &str) -> (Option<&str>, &str) {
     if !t.starts_with("HTTP/") {
         return (None, t);
     }
@@ -883,25 +1588,22 @@ fn split_included(t: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// The `rel="next"` target of a `Link` header among `headers`.
-fn next_link(headers: &str) -> Option<String> {
-    headers
+/// The first target with a `next` relation among the included Link headers.
+pub(crate) fn next_link(headers: Option<&str>) -> Result<Option<String>> {
+    for (name, value) in headers
+        .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_once(':'))
-        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("link"))
-        .flat_map(|(_, v)| v.split(','))
-        .find_map(|part| {
-            let (url, params) = part.split_once(';')?;
-            params
-                .split(';')
-                .any(|p| p.trim().eq_ignore_ascii_case("rel=\"next\""))
-                .then(|| {
-                    url.trim()
-                        .trim_start_matches('<')
-                        .trim_end_matches('>')
-                        .to_string()
-                })
-        })
+    {
+        if name.trim().eq_ignore_ascii_case("link")
+            && let Some(next) = crate::forge::http::parse_next_links(value)?
+                .into_iter()
+                .next()
+        {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
 }
 
 /// The first `pageInfo` of a GraphQL page: whether there is a next page, and its cursor.
@@ -983,11 +1685,37 @@ pub async fn graphql<G: Gh>(
     vars: &[(&str, String)],
     paginate: bool,
 ) -> Result<Vec<Value>> {
-    Box::pin(graphql_pages(gh, query, vars, paginate, None)).await
+    let endpoint = GraphqlEndpoint::default_github();
+    Box::pin(graphql_pages_at(gh, &endpoint, query, vars, paginate, None)).await
+}
+
+pub(crate) async fn graphql_at<G: Gh>(
+    gh: &G,
+    endpoint: &GraphqlEndpoint,
+    query: &str,
+    vars: &[(&str, String)],
+    paginate: bool,
+) -> Result<Vec<Value>> {
+    Box::pin(graphql_pages_at(gh, endpoint, query, vars, paginate, None)).await
 }
 
 pub(crate) async fn graphql_pages<G: Gh>(
     gh: &G,
+    query: &str,
+    vars: &[(&str, String)],
+    paginate: bool,
+    reserve: Option<u64>,
+) -> Result<Vec<Value>> {
+    let endpoint = GraphqlEndpoint::default_github();
+    Box::pin(graphql_pages_at(
+        gh, &endpoint, query, vars, paginate, reserve,
+    ))
+    .await
+}
+
+pub(crate) async fn graphql_pages_at<G: Gh>(
+    gh: &G,
+    endpoint: &GraphqlEndpoint,
     query: &str,
     vars: &[(&str, String)],
     paginate: bool,
@@ -1015,14 +1743,14 @@ pub(crate) async fn graphql_pages<G: Gh>(
             vars.retain(|(k, _)| *k != "endCursor");
             vars.push(("endCursor", c.clone()));
         }
-        let pages = graphql_page(gh, query, &vars, reserve).await?;
+        let pages = graphql_page(gh, endpoint, query, &vars, reserve).await?;
         let next = pages.last().and_then(page_info);
         if paginate
             && matches!(next, Some((true, _)))
             && let Some(floor) = reserve
             && let Some(page) = pages.last()
         {
-            crate::table::parse_rate(&page["data"])?.before_next_page(floor)?;
+            crate::forge::github::round::parse_rate(&page["data"])?.before_next_page(floor)?;
         }
         all.extend(pages);
         // A next page that cannot be asked for (no cursor, or one already asked) leaves the
@@ -1066,18 +1794,14 @@ fn numeric_header(headers: Option<&str>, name: &str) -> Option<u64> {
 /// One GraphQL request ([`graphql`]).
 async fn graphql_page<G: Gh>(
     gh: &G,
+    endpoint: &GraphqlEndpoint,
     query: &str,
     vars: &[(&str, String)],
     reserve: Option<u64>,
 ) -> Result<Vec<Value>> {
-    let mut args = s(&["api", "graphql", "--include"]);
-    args.push("-f".into());
-    args.push(format!("query={query}"));
-    for (k, v) in vars {
-        args.push("-f".into());
-        args.push(format!("{k}={v}"));
-    }
-    let out = gh.exec(args, None).await?;
+    let out = gh
+        .graphql_read_with_token(endpoint, query, vars, None)
+        .await?;
     let (headers, body) = split_included(&out.stdout);
     let mut pages = parse_stream("graphql", body).unwrap_or_default();
     for page in &mut pages {
@@ -1183,6 +1907,10 @@ pub(crate) mod fake {
         pub calls: Mutex<Vec<String>>,
         /// (joined arguments, standard input) of each run given one.
         pub inputs: Mutex<Vec<(String, String)>>,
+        /// (joined arguments, role token override) recorded for each run.
+        pub tokens: Mutex<Vec<(String, Option<String>)>>,
+        /// The remote (URL) of each conditional branch update, in order.
+        pub remotes: Mutex<Vec<String>>,
     }
 
     impl FakeGh {
@@ -1257,17 +1985,86 @@ pub(crate) mod fake {
         pub fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+        /// The `body` field of the JSON each run sent on standard input, for runs whose
+        /// arguments contain `fragment` (a comment posted through the forge port).
+        pub fn sent_bodies(&self, fragment: &str) -> Vec<String> {
+            self.inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(args, _)| args.contains(fragment))
+                .filter_map(|(_, input)| serde_json::from_str::<serde_json::Value>(input).ok())
+                .filter_map(|v| v["body"].as_str().map(str::to_owned))
+                .collect()
+        }
+        pub fn recorded_tokens(&self) -> Vec<(String, Option<String>)> {
+            self.tokens.lock().unwrap().clone()
+        }
     }
 
     impl Gh for FakeGh {
         scripted_landing!();
+        /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` (or `git-delete-if BRANCH
+        /// EXPECTED`) is answered by the rules, after the guards; an answer that says
+        /// "up-to-date" is [`BranchUpdated::AlreadyThere`] and a refusal is an error, as the
+        /// real push's would be.
+        async fn update_branch_if(
+            &self,
+            update: &BranchUpdate<'_>,
+            guards: &[crate::guard::Guard<'_>],
+        ) -> Result<BranchUpdated> {
+            let args = match update.commit {
+                Some(commit) => vec![
+                    "git-push-if".to_string(),
+                    update.branch.to_string(),
+                    commit.to_string(),
+                    update.expected.to_string(),
+                ],
+                None => vec![
+                    "git-delete-if".to_string(),
+                    update.branch.to_string(),
+                    update.expected.to_string(),
+                ],
+            };
+            let shown = args.join(" ");
+            for guard in guards {
+                guard.check(&shown).await?;
+            }
+            self.remotes.lock().unwrap().push(update.url.to_owned());
+            let out = self.exec_with_token(args, None, update.token).await?;
+            if !out.ok {
+                return Err(Error::Command {
+                    args: shown,
+                    msg: out.stderr,
+                });
+            }
+            Ok(if out.stdout.contains("up-to-date") {
+                BranchUpdated::AlreadyThere
+            } else {
+                BranchUpdated::Done
+            })
+        }
+
         fn git_write_token(&self) -> Result<Option<&str>> {
             Ok(None)
         }
 
         async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+            self.exec_with_token(args, stdin, None).await
+        }
+
+        async fn exec_with_token(
+            &self,
+            args: Vec<String>,
+            stdin: Option<Vec<u8>>,
+            token: Option<&str>,
+        ) -> Result<Output> {
             let joined = args.join(" ");
             self.calls.lock().unwrap().push(joined.clone());
+            self.tokens
+                .lock()
+                .unwrap()
+                .push((joined.clone(), token.map(str::to_owned)));
             if let Some(i) = stdin {
                 let i = String::from_utf8_lossy(&i).into_owned();
                 self.inputs.lock().unwrap().push((joined.clone(), i));
@@ -1352,23 +2149,24 @@ mod tests {
     /// on the same origin), GraphQL from `pageInfo`; output without headers is one page.
     #[tokio::test]
     async fn pages_one_request_each() {
-        let included = |body: &str, next: Option<&str>| {
-            let link = next
-                .map(|n| format!("Link: <{n}>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"\r\n"))
-                .unwrap_or_default();
-            format!("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n{link}\r\n{body}")
+        let page_two = "https://api.github.com/repositories/5/issues?page=2";
+        let last = "<https://api.github.com/x?page=9>; rel=last";
+        let included = |body: &str, links: &str| {
+            format!(
+                "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\nLink: {links}\r\n\r\n{body}"
+            )
         };
         let gh = fake::FakeGh::default()
             .once(
                 "--include repos/o/r/issues",
-                &included(
-                    "[1]",
-                    Some("https://api.github.com/repositories/5/issues?page=2"),
-                ),
+                &included("[1]", &format!("<{page_two}>; rel=\"next\"")),
             )
             .once(
-                "--include https://api.github.com/repositories/5/issues?page=2",
-                &included("[2]", Some("https://elsewhere.example/issues?page=3")),
+                &format!("--include {page_two}"),
+                &included(
+                    "[2]",
+                    "<https://elsewhere.example/issues?page=3>; rel=\"next\"",
+                ),
             );
         // r5's F11 at b8b0ef2b: a next page off GitHub is not followed, and the read is
         // incomplete: an error, not the pages so far.
@@ -1380,20 +2178,17 @@ mod tests {
             "not followed off GitHub: {:?}",
             gh.calls()
         );
-        let gh = fake::FakeGh::default()
-            .once(
-                "--include repos/o/r/issues",
-                &included(
-                    "[1]",
-                    Some("https://api.github.com/repositories/5/issues?page=2"),
-                ),
-            )
-            .once(
-                "--include https://api.github.com/repositories/5/issues?page=2",
-                &included("[2]", None),
-            );
-        let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
-        assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+        for relation in ["next", r#""next""#] {
+            let gh = fake::FakeGh::default()
+                .once(
+                    "--include repos/o/r/issues",
+                    &included("[1]", &format!("{last}, <{page_two}>; rel={relation}")),
+                )
+                .once(&format!("--include {page_two}"), &included("[2]", last));
+            let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
+            assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+            assert_eq!(gh.calls().len(), 2, "rel={relation}");
+        }
         // A runner that prints no headers: one page.
         let gh = fake::FakeGh::default().on("--include", "[1][2]");
         assert_eq!(get_list(&gh, "p").await.unwrap().len(), 2);

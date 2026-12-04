@@ -76,6 +76,7 @@ fn sources(dir: &Path) -> Sources {
         agy: fake_cli(dir, "agy", None, "agy-usage.json"),
         codex_home: Some(codex),
         agy_home: Some(agy_home),
+        kimi: None,
         timeout: Duration::from_secs(30),
     }
 }

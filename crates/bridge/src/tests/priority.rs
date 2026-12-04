@@ -317,63 +317,26 @@ impl crate::InboxApi for GatedInbox {
 }
 
 pub(super) struct LiveHub {
-    child: std::process::Child,
-    _dir: tempfile::TempDir,
+    #[allow(dead_code)]
+    inner: hgl_ai_test_hub::TestHub,
     pub(super) url: String,
     pub(super) token: String,
 }
 
 impl LiveHub {
-    pub(super) fn start() -> Option<Self> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|p| p.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let token = format!("wake{}", std::process::id());
-        let child = std::process::Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-            .arg("-sd")
-            .arg(dir.path().join("store"))
-            .arg("--ports_file_dir")
-            .arg(dir.path())
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v["nats"][0].as_str().map(str::to_owned));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "nats-server did not report its port"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        Some(Self {
-            child,
-            _dir: dir,
-            url,
-            token,
-        })
+    #[cfg(feature = "integration-tests")]
+    pub(super) fn pid(&self) -> u32 {
+        self.inner.pid()
     }
-}
 
-impl Drop for LiveHub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    pub(super) fn start() -> Option<Self> {
+        let token = format!("wake{}", std::process::id());
+        let inner = hgl_ai_test_hub::HubOptions::flags()
+            .auth_token(&token)
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some(Self { inner, url, token })
     }
 }
 

@@ -117,9 +117,9 @@ async fn landing_imports_merged_configuration_once_across_restart() {
         assert!(resumed.after.contains(&line));
         assert!(landed.iter().all(|n| n.note.body.contains(&line)));
         assert!(
-            gh.calls()
+            gh.sent_bodies("issues/7/comments")
                 .iter()
-                .any(|args| args.contains("issues/7/comments") && args.contains(&line))
+                .any(|body| body.contains(&line))
         );
     }
     for key in ["recipe.alpha", "release.alpha"] {
@@ -435,7 +435,7 @@ async fn split_pr_landing_tier_uses_registered_task_and_closes() {
     let gh = FakeGh::default()
         .on("pulls/7", &raw.to_string())
         .on("/events?per_page=100", "[]")
-        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
         .on("issues/53", &issue(53, "risk-high"))
         .on("issues/54", &issue(54, "bug"))
         .on("issues/980", &issue(980, "bug"))
@@ -530,13 +530,13 @@ async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
             .on("/events?per_page=100", "[]")
             .on("issues/7", &format!(r#"{{"number":7,"labels":[],"pull_request":{{}},"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
             .on("issues/980", &format!(r#"{{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/{}"}}"#, s.full(repo)))
-            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
-            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
             .on("compare/", r#"{"ahead_by":0}"#)
-            .once("check-runs", r#"{"check_runs":[]}"#)
-            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .once("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("check-runs", &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":HEAD,"name":"lint","status":"completed","conclusion":"success"}]}).to_string())
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
             .on("git/ref/heads/main", &format!(r#"{{"object":{{"sha":"{main}"}}}}"#));
         // Each tier assessment reads the PR twice, in addition to the landing entry reads.
         let open_reads = if full_landing { 9 } else { 8 };
@@ -607,8 +607,8 @@ async fn delegated_bump_landing_requires_the_recorded_exact_head() {
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
             .on("issues/7/comments", "[]")
             .on("/events?per_page=100", "[]")
-            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
-            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string())
             .on(&format!("contents/release.toml?ref={main}"), &config_file('a', config))
             .on(&format!("git/trees/{main}"), &tree(main))
@@ -617,8 +617,8 @@ async fn delegated_bump_landing_requires_the_recorded_exact_head() {
             .on(&format!("contents/docs/version.txt?ref={HEAD}"), &config_file('c', "1.2.4"))
             .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/version.txt","status":"modified","additions":1,"deletions":1}]}"#)
             .on("compare/", r#"{"ahead_by":0}"#)
-            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#);
+            .on("check-runs", &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":HEAD,"name":"lint","status":"completed","conclusion":"success"}]}).to_string())
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#);
         if merge {
             // Two entry reads and two tier assessments, with two reads each.
             (0..6)
@@ -661,7 +661,7 @@ async fn delegated_bump_landing_requires_the_recorded_exact_head() {
 
     save_intent(HEAD).await;
     let missing_check = fake(
-        FakeGh::default().on("check-runs", r#"{"check_runs":[]}"#),
+        FakeGh::default().on("check-runs", r#"{"total_count":0,"check_runs":[]}"#),
         false,
     );
     let waiting = land::land(&missing_check, &s, &b, repo, 7, HEAD, &opts)
@@ -759,7 +759,7 @@ async fn delegated_landing_uses_advisory_gate_when_the_table_reports_failed_chec
             &gh,
             FakeGh::default().on(
                 &format!("commits/{HEAD}/check-runs"),
-                r#"{"check_runs":[{"id":82,"name":"images","status":"completed","conclusion":"failure"}]}"#,
+                &serde_json::json!({"total_count":1,"check_runs":[{"id":82,"head_sha":HEAD,"name":"images","status":"completed","conclusion":"failure"}]}).to_string(),
             ),
         );
         gh
@@ -822,9 +822,12 @@ async fn delegated_landing_uses_advisory_gate_when_the_table_reports_failed_chec
     assert!(landed.outcome.line.contains("hosted checks advisory"));
     assert!(landed.outcome.line.contains("`images` (`failure`)"));
     assert_eq!(posts(&advisory, "merge-async"), 1);
-    assert!(advisory.calls().iter().any(|call| {
-        call.contains("issues/7/comments -f body") && call.contains("hosted checks advisory")
-    }));
+    assert!(
+        advisory
+            .sent_bodies("issues/7/comments")
+            .iter()
+            .any(|body| body.contains("hosted checks advisory"))
+    );
 }
 
 #[tokio::test]
@@ -852,15 +855,15 @@ async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
     let hosted = || {
         let gh = entry_reads_gh(1, |gh| gh);
         let name = format!("@someone`\nghp_{}", "x".repeat(240));
-        let checks = json!({"check_runs": [
-            {"id": 82, "name": "images (linux/amd64)", "status": "completed", "conclusion": "failure"},
-            {"id": 83, "name": name, "status": "queued", "html_url": "https://untrusted.invalid/private"}
+        let checks = json!({"total_count": 2, "check_runs": [
+            {"id": 82, "head_sha": HEAD, "name": "images (linux/amd64)", "status": "completed", "conclusion": "failure"},
+            {"id": 83, "head_sha": HEAD, "name": name, "status": "queued", "html_url": "https://untrusted.invalid/private"}
         ]});
         put_first(
             &gh,
             FakeGh::default().on(&format!("commits/{HEAD}/check-runs"), &checks.to_string()),
         );
-        let statuses = json!({"statuses": [{"id": 84, "context": "docs", "state": "pending"}]});
+        let statuses = json!({"total_count": 1, "sha": HEAD, "statuses": [{"id": 84, "context": "docs", "state": "pending"}]});
         put_first(
             &gh,
             FakeGh::default().on(&format!("commits/{HEAD}/status?"), &statuses.to_string()),
@@ -1642,14 +1645,14 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     s.pins = vec![];
     let o = land::LandOpts::default();
     let gh = merge_once_gh(|g| {
-        g.push_fail_once("issues/7/comments -f body", "gh: Server Error (HTTP 502)")
+        g.push_fail_once("issues/7/comments --input -", "gh: Server Error (HTTP 502)")
     });
     // Ahead of the rule that answers every comments call.
     {
         let mut rules = gh.rules.lock().unwrap();
         let i = rules
             .iter()
-            .position(|r| r.0 == "issues/7/comments -f body")
+            .position(|r| r.0 == "issues/7/comments --input -")
             .unwrap();
         let r = rules.remove(i);
         rules.insert(0, r);
@@ -1716,9 +1719,8 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
     );
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1, "not merged again");
     assert!(
-        gh.calls()
-            .iter()
-            .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
+        gh.sent_bodies("issues/7/comments")
+            .last()
             .unwrap()
             .contains("Heads are in state/main.")
     );
@@ -1785,14 +1787,14 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     gate.verdicts.clear();
     let scripted_gate = |nodes: &[serde_json::Value]| {
         FakeGh::default()
-        .on("reviewThreads", &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":nodes}}}}}).to_string())
+        .on("reviewThreads", &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string())
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
         .on("pulls/7", &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
         .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
         .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
         .on("/events?per_page=100", "[]")
         .on("issues/980", &json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
         .on(
@@ -1805,9 +1807,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         )
         .on(
             &format!("commits/{head}/check-runs"),
-            r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#,
+            &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":&head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string(),
         )
-        .on(&format!("commits/{head}/status?"), r#"{"statuses":[]}"#)
+        .on(&format!("commits/{head}/status?"), r#"{"total_count":0,"statuses":[]}"#)
     };
     let gh = scripted_gate(&[]);
     let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
@@ -1889,13 +1891,13 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
             .on("issues/7/comments", &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]))
             .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
             .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
-            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on("/events?per_page=100", "[]")
             .on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{}",s.full(repo))}).to_string())
-            .on("graphql", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on("graphql", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on(&format!("git/commits/{head}"), &json!({"parents": [{"sha": middle}, {"sha": main}]}).to_string())
-            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?", r#"{"statuses":[]}"#)
+            .on("check-runs", &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":&head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string())
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
             .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
         // The entry and pre-merge tier checks each read the PR twice.
         for _ in 0..if use_land { 6 } else { 5 } {
@@ -1941,7 +1943,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let thread = |commit: &str, priority, resolved| {
         json!({
-            "isResolved":resolved,"comments":{"nodes":[{
+            "id":"PRRT_land_1","isResolved":resolved,"comments":{"nodes":[{
                 "author":{"login":s.review_bot,"__typename":"Bot"},
                 "originalCommit":{"oid":commit},
                 "commit":{"oid":head},
@@ -3986,12 +3988,12 @@ async fn delegated_landing_finishes_its_own_branch_update() {
             .on("v3.diff", &fixture("pr.diff"))
             .on("/events?per_page=100", "[]")
             .on("issues/980", r#"{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/hgl-ai"}"#)
-            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
-            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on(&format!("compare/{candidate}...{main}"), r#"{"ahead_by":0}"#)
             .on("compare/", files)
-            .on(&format!("commits/{candidate}/check-runs"), r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .on(&format!("commits/{candidate}/check-runs"), &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":candidate,"name":"lint","status":"completed","conclusion":"success"}]}).to_string())
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
             .on("update-branch", "{}")
             .on("reviews?per_page", "[]")
             .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
@@ -4120,13 +4122,13 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
         .on("v3.diff", &fixture("pr.diff"))
         .on("/events?per_page=100", "[]")
         .on("issues/980", r#"{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/hgl-ai"}"#)
-        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
-        .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#)
-        .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
+        .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_land_2","isResolved":false}]}}}}}"#)
+        .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
         .on("compare/", files)
-        .once("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"in_progress","conclusion":null}]}"#)
-        .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-        .on("/status?per_page", r#"{"statuses":[]}"#)
+        .once("check-runs", &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":head,"name":"lint","status":"in_progress","conclusion":null}]}).to_string())
+        .on("check-runs", &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string())
+        .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
         .on("reviews?per_page", "[]")
         .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
         .on("merge-async", MERGED_ASYNC);

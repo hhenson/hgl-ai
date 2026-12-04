@@ -1,6 +1,9 @@
 //! Build approved followers on the complete clean prefix without changing PR branches.
-use super::{BuildPosition, Car, GateAdapter, Inspect, Operation, history, predecessor_head};
-use crate::{Result, Settings, exec::Gh};
+use super::{
+    BuildPosition, Car, GateAdapter, Inspect, Operation, history, predecessor_head,
+    predecessor_head_with_forge,
+};
+use crate::{Result, exec::Gh};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -16,8 +19,7 @@ impl Prefix<'_> {
 
     pub(super) async fn current(
         self,
-        gh: &impl Gh,
-        s: &Settings,
+        forge: &impl crate::forge::Forge,
         repo: &str,
         main: &str,
     ) -> Result<bool> {
@@ -25,7 +27,10 @@ impl Prefix<'_> {
             return Ok(false);
         }
         for car in self.cars {
-            if predecessor_head(gh, s, repo, car).await?.is_none() {
+            if predecessor_head_with_forge(forge, repo, car)
+                .await?
+                .is_none()
+            {
                 return Ok(false);
             }
         }
@@ -237,7 +242,7 @@ pub(super) async fn schedule(gate: &GateAdapter<'_, impl Gh>) -> Result<Vec<Stri
             if gate.builds.is_some() {
                 free = crate::builds::free_builders(gate.bus, &rules.verdicts).await?;
             } else if !outcome.missing_platforms.is_empty() {
-                if position.conflicts(gate.gh, head).await? {
+                if position.conflicts(gate.gh.git_read_token(), head).await? {
                     break;
                 }
                 for platform in outcome.missing_platforms {

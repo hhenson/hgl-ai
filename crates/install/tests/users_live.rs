@@ -1,8 +1,9 @@
-//! Hub users against a real `nats-server` from `PATH` (skipped without one), started with
-//! the rendered `nats.conf`: each role's permissions hold, and no seat can make a note or
-//! thread event that a seat's inbox or the console accepts as the owner's (OWN-5).
+//! Hub users against a real `nats-server` from `PATH` (skipped in the unit tier without one;
+//! fails in the integration tier), started with the rendered `nats.conf`: each role's
+//! permissions hold, and no seat can make a note or thread event that a seat's inbox or the
+//! console accepts as the owner's (OWN-5).
 
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -10,14 +11,7 @@ use hgl_ai_bus::{Bus, BusError, Credential};
 use hgl_ai_install::nats::{Auth, Websocket, render_conf_ws};
 use hgl_ai_install::users::{Registry, Role};
 use hgl_ai_proto::{KV_SCREEN, Kind, MetricsSample, Note, Seat};
-
-struct Server(Child, #[allow(dead_code)] tempfile::TempDir);
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use hgl_ai_test_hub::{HubOptions, TestHub};
 
 /// The conf line that has nats-server write its ports file into `dir`.
 fn ports_file_dir(dir: &std::path::Path) -> String {
@@ -25,7 +19,8 @@ fn ports_file_dir(dir: &std::path::Path) -> String {
 }
 
 struct Hub {
-    _server: Server,
+    _inner: TestHub,
+    _dir: tempfile::TempDir,
     url: String,
     creds: std::collections::BTreeMap<&'static str, Credential>,
     reg: std::sync::Mutex<Registry>,
@@ -74,19 +69,14 @@ impl Hub {
         omit: &[&str],
         edit: impl Fn(&Registry, String) -> String,
     ) -> Option<Hub> {
-        let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file());
-        let Some(bin) = bin else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let d = tempfile::tempdir().unwrap();
         let mut reg = Registry::default();
         let mut creds = std::collections::BTreeMap::new();
         for (name, role) in [
             ("build-1", Role::Seat),
             ("hub-lander", Role::Lander),
+            ("hub-controller", Role::Controller),
             ("hub-coord", Role::Coord),
             ("lab1-builder", Role::Builder),
             ("console", Role::Console),
@@ -98,6 +88,7 @@ impl Hub {
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
             ("precheck", Role::Precheck),
+            ("controller-bridge", Role::ControllerBridge),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -105,89 +96,40 @@ impl Hub {
         for name in omit {
             assert!(reg.remove(name), "{name}");
         }
-        // -1 asks nats-server to bind an ephemeral port itself.
         let mut ws = Websocket {
             port: 0,
             origins: vec!["http://localhost".into()],
         };
-        let conf = d.path().join("nats.conf");
-        std::fs::create_dir_all(d.path().join("store")).unwrap();
-        std::fs::write(
-            &conf,
-            edit(
-                &reg,
-                render_conf_ws(
-                    "127.0.0.1",
-                    0,
-                    &d.path().join("store"),
-                    &Hub::auth(accounts, &reg),
-                    Some(&ws),
-                ),
-            )
-            .replace("port: 0\n", "port: -1\n")
-                // In the file, not on argv: the hub's argv is exactly `-c CONF`.
-                + &ports_file_dir(d.path()),
-        )
-        .unwrap();
-        let stderr_path = d.path().join("stderr.log");
-        let stderr = std::fs::File::create(&stderr_path).unwrap();
-        let child = Command::new(&bin)
-            .arg("-c")
-            .arg(&conf)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap();
         let store = d.path().join("store");
-        let conf_path = conf.clone();
-        let ports_dir = d.path().to_path_buf();
-        let mut server = Server(child, d);
-        let ports_path = server
-            .1
-            .path()
-            .join(format!("nats-server_{}.ports", server.0.id()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let ports = loop {
-            let status = server.0.try_wait().expect("check nats-server status");
-            if status.is_some() || Instant::now() >= deadline {
-                if status.is_none() {
-                    let _ = server.0.kill();
-                }
-                let status =
-                    status.unwrap_or_else(|| server.0.wait().expect("wait for nats-server"));
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                panic!(
-                    "nats-server startup failed (status: {status}; timeout: {}):\n{stderr}",
-                    Instant::now() >= deadline
-                );
-            }
-            if let Ok(contents) = std::fs::read(&ports_path)
-                && let Ok(ports) = serde_json::from_slice::<serde_json::Value>(&contents)
-            {
-                break ports;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let port_from = |key: &str| -> u16 {
-            ports[key][0]
-                .as_str()
-                .expect("listener URL")
-                .rsplit_once(':')
-                .expect("listener port")
-                .1
-                .parse()
-                .expect("valid listener port")
-        };
-        let port = port_from("nats");
-        ws.port = port_from("websocket");
+        std::fs::create_dir_all(&store).unwrap();
+        let rendered = edit(
+            &reg,
+            render_conf_ws(
+                "127.0.0.1",
+                0,
+                &store,
+                &Hub::auth(accounts, &reg),
+                Some(&ws),
+            ),
+        );
+        let inner = HubOptions::conf(rendered)
+            .dir(d.path())
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        let port = inner.port();
+        ws.port = inner.ws_port().expect("websocket listener port");
+        let conf_path = inner.conf_path().to_path_buf();
+        let ports_dir = inner.ports_dir().to_path_buf();
         Some(Hub {
-            _server: server,
-            url: format!("nats://127.0.0.1:{port}"),
+            _inner: inner,
+            _dir: d,
+            url,
             creds,
             reg: std::sync::Mutex::new(reg),
             conf: conf_path,
             store,
-            ports_dir: ports_dir.clone(),
+            ports_dir,
             port,
             accounts,
             ws,
@@ -308,6 +250,8 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
         admin.provision().await.unwrap();
         let lander = hub.bus("hub-lander").await;
         let seat = hub.bus("build-1").await;
+        let controller = hub.bus("hub-controller").await;
+        let bridge = hub.bus("controller-bridge").await;
         for key in ["recipe.alpha", "release.alpha"] {
             let first = lander.build_update(key, b"initial", 0).await.unwrap();
             let second = lander.build_update(key, b"updated", first).await.unwrap();
@@ -316,16 +260,68 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
                 Err(hgl_ai_bus::BusError::Conflict { .. })
             ));
             assert!(seat.build_update(key, b"seat", second).await.is_err());
+            // The controller's review grant never reaches the active configuration.
+            for who in [&controller, &bridge] {
+                assert!(who.build_update(key, b"other", second).await.is_err());
+                assert!(who.build_del(key).await.is_err());
+            }
             assert_eq!(
                 admin.build_get(key).await.unwrap().unwrap().value,
                 b"updated"
             );
         }
-        assert!(
-            lander
-                .build_put("review-recipe.alpha", b"unreviewed")
+        // A review import is the lander's and the controller's (hgl-ai#866). A seat's, the
+        // controller bridge's and the other roles' are refused, and the active gate recipe
+        // is untouched by any of them.
+        for (who, text) in [
+            (&lander, &b"by lander"[..]),
+            (&controller, b"by controller"),
+        ] {
+            who.build_put("review-recipe.alpha", text).await.unwrap();
+        }
+        for (who, name) in [
+            (&seat, "seat"),
+            (&bridge, "controller-bridge"),
+            (&hub.bus("hub-coord").await, "coord"),
+            (&hub.bus("lab1-builder").await, "builder"),
+        ] {
+            assert!(
+                who.build_put("review-recipe.alpha", b"unreviewed")
+                    .await
+                    .is_err(),
+                "accounts {accounts}: {name} wrote a review recipe"
+            );
+        }
+        assert_eq!(
+            admin
+                .build_get("review-recipe.alpha")
                 .await
-                .is_err()
+                .unwrap()
+                .unwrap()
+                .value,
+            b"by controller"
+        );
+        // Everyone still reads review recipes by revision.
+        let rev = admin
+            .build_get("review-recipe.alpha")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        assert!(
+            seat.build_get_revision("review-recipe.alpha", rev)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            admin
+                .build_get("recipe.alpha")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            b"updated"
         );
         admin
             .build_put("review-recipe.alpha", b"review")
@@ -452,6 +448,354 @@ async fn controller_runbook_writes_require_the_lander() {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+/// hgl-ai#764 (r6 6159253333, r5 6163310921): only the `controller-bridge` hub role writes
+/// durable release decisions and notice payloads (`HGL_STATE/inbox.release.>`), in both
+/// install layouts, updates are CAS-fenced by revision, and its reader rejects records not
+/// signed by its own key. Integration tier (hgl-ai#305): it needs `nats-server`, which the
+/// recipe step `controller-release-authority-integration` declares, so a missing broker is
+/// not a pass.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn inbox_release_writes_require_the_controller_bridge() {
+    use hgl_ai_bus::{
+        BusError, InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry,
+        ReleaseFence, inbox_release_key, inbox_release_notice_slot_key,
+    };
+
+    let controller = Seat::new("controller").unwrap();
+    let key = inbox_release_key(&controller);
+    let other_key = inbox_release_key(&Seat::new("other").unwrap());
+    let now =
+        chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
+    let notice_id = hgl_ai_proto::dead_letter_notice_id(&controller, 7);
+    let notice_key = inbox_release_notice_slot_key(&controller, 0);
+    let notice = PendingNotice {
+        id: notice_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [7].into(),
+        after_seq: 7,
+        from: controller.clone(),
+        task: None,
+        body: format!("[bridge] Dead letter: {}", "x".repeat(60 * 1024)),
+        created_at: now,
+    };
+    let rec = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 1,
+            lease_token: "token-gen-1".into(),
+        }),
+        decisions: [(
+            7,
+            ReleaseEntry {
+                decision: ReleaseDecision::Ack,
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: [(notice.id.clone(), notice.meta(0, 0))].into(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    let rec2 = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "token-gen-2".into(),
+        }),
+        decisions: [(
+            8,
+            ReleaseEntry {
+                decision: ReleaseDecision::Ack,
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: Default::default(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    let forged = InboxRelease {
+        fence: None,
+        decisions: [(
+            99,
+            ReleaseEntry {
+                decision: ReleaseDecision::DeadLetter { notice_id: None },
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: Default::default(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    let notice2_id = hgl_ai_proto::dead_letter_notice_id(&controller, 8);
+    let notice2 = PendingNotice {
+        id: notice2_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [8].into(),
+        after_seq: 8,
+        from: controller.clone(),
+        task: None,
+        body: "[bridge] Dead letter: replacement reused slot 0".into(),
+        created_at: now,
+    };
+
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            panic!("the integration tier needs nats-server on PATH");
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let authority = hub.bus("controller-bridge").await;
+
+        let (initial, rev0) = authority.inbox_release_get(&controller).await.unwrap();
+        assert_eq!((initial, rev0), (InboxRelease::default(), 0));
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 0)
+                .await
+                .unwrap(),
+            (false, 0)
+        );
+
+        // CAS purge at expected_revision = 0 on an unwritten reserved slot advances the
+        // slot revision so a delayed predecessor put at rev 0 fails with Conflict.
+        let fenced_slot1 = authority
+            .inbox_release_notice_purge(&controller, 1, 0)
+            .await
+            .unwrap();
+        assert!(fenced_slot1 > 0);
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 1)
+                .await
+                .unwrap(),
+            (false, fenced_slot1)
+        );
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_notice_put(&controller, 1, 0, &notice)
+                    .await,
+                Err(BusError::Conflict { expected: 0, .. })
+            ),
+            "accounts {accounts}: delayed put at rev 0 must conflict after CAS purge"
+        );
+
+        // Notice payload round-trip + CAS slot revision, and CAS index update.
+        let put_seq = authority
+            .inbox_release_notice_put(&controller, 0, 0, &notice)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 0)
+                .await
+                .unwrap(),
+            (true, put_seq)
+        );
+        assert_eq!(
+            authority
+                .inbox_release_notice_get(&controller, 0, &notice_id)
+                .await
+                .unwrap(),
+            (Some(notice.clone()), put_seq),
+            "accounts {accounts}: controller-bridge reads back its signed notice"
+        );
+        let mut rec_live = rec.clone();
+        rec_live.notices.get_mut(&notice_id).unwrap().slot_rev = put_seq;
+        let rev1 = authority
+            .inbox_release_update(&controller, &rec_live, rev0)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            (rec_live.clone(), rev1),
+            "accounts {accounts}: controller-bridge reads back its signed record"
+        );
+
+        // Two live bus clients racing on the same revision: second writer advances rev1 ->
+        // rev2, and a stale writer submitting expected_revision = rev1 gets Conflict without
+        // erasing rev2.
+        let authority_b = hub.bus("controller-bridge").await;
+        let rev2 = authority_b
+            .inbox_release_update(&controller, &rec2, rev1)
+            .await
+            .unwrap();
+        assert!(rev2 > rev1);
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_update(&controller, &rec_live, rev1)
+                    .await,
+                Err(BusError::Conflict { expected, .. }) if expected == rev1
+            ),
+            "accounts {accounts}: stale CAS write must fail with Conflict"
+        );
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            (rec2.clone(), rev2),
+            "accounts {accounts}: replacement decision stays intact after stale write conflict"
+        );
+
+        // Purging slot 0 via CAS reclaims the 60 KiB payload from KV_HGL_STATE immediately
+        // and advances the slot revision so delayed puts or purges from a displaced writer
+        // fail with Conflict without clobbering a reused slot.
+        let purge_seq = authority
+            .inbox_release_notice_purge(&controller, 0, put_seq)
+            .await
+            .unwrap();
+        assert!(purge_seq > put_seq);
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 0)
+                .await
+                .unwrap(),
+            (false, purge_seq),
+            "accounts {accounts}: purged slot is no longer live and records purge revision"
+        );
+        assert_eq!(
+            authority
+                .inbox_release_notice_get(&controller, 0, &notice_id)
+                .await
+                .unwrap(),
+            (None, purge_seq),
+            "accounts {accounts}: purged notice is gone"
+        );
+        let admin_seed = match hub.creds.get("hub-admin").unwrap() {
+            Credential::Nkey { seed, .. } => seed.clone(),
+            _ => panic!("expected admin NKey"),
+        };
+        let raw = async_nats::ConnectOptions::new()
+            .nkey(admin_seed)
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(raw);
+        let kv_stream = js
+            .get_stream(format!("KV_{}", hgl_ai_proto::KV_STATE))
+            .await
+            .unwrap();
+        assert!(
+            kv_stream.get_raw_message(put_seq).await.is_err(),
+            "accounts {accounts}: purged 60 KiB notice payload must be reclaimed from KV_HGL_STATE stream (seq {put_seq})"
+        );
+        // Replacement reuses slot 0 at `purge_seq`; stale put and stale purge both Conflict.
+        let reused_seq = authority_b
+            .inbox_release_notice_put(&controller, 0, purge_seq, &notice2)
+            .await
+            .unwrap();
+        assert!(reused_seq > purge_seq);
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_notice_put(&controller, 0, purge_seq, &notice)
+                    .await,
+                Err(BusError::Conflict { expected, .. }) if expected == purge_seq
+            ),
+            "accounts {accounts}: delayed slot put fails with Conflict"
+        );
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_notice_purge(&controller, 0, put_seq)
+                    .await,
+                Err(BusError::Conflict { expected, .. }) if expected == put_seq
+            ),
+            "accounts {accounts}: delayed slot purge fails with Conflict"
+        );
+        assert_eq!(
+            authority_b
+                .inbox_release_notice_get(&controller, 0, &notice2_id)
+                .await
+                .unwrap(),
+            (Some(notice2.clone()), reused_seq),
+            "accounts {accounts}: reused slot payload stays intact after stale put and purge"
+        );
+
+        // The controller-bridge cannot write any other HGL_STATE key.
+        assert!(
+            authority.state_put("mode", "drain").await.is_err(),
+            "accounts {accounts}: controller-bridge cannot write mode"
+        );
+        assert!(
+            authority
+                .state_put(&hgl_ai_bus::inbox_held_key(&controller), "{}")
+                .await
+                .is_err(),
+            "accounts {accounts}: controller-bridge cannot write inbox.held"
+        );
+
+        let (_, rev) = admin.state_last(&key).await.unwrap();
+        for who in [
+            "build-1",
+            "lab2",
+            "lab1-builder",
+            "hub-coord",
+            "hub-lander",
+            "console",
+        ] {
+            let b = hub.bus(who).await;
+            let what = format!("accounts {accounts}: {who}");
+            let wrote = [
+                b.inbox_release_update(&controller, &forged, rev)
+                    .await
+                    .is_ok(),
+                b.inbox_release_notice_put(&controller, 0, reused_seq, &notice)
+                    .await
+                    .is_ok(),
+                b.inbox_release_notice_purge(&controller, 0, reused_seq)
+                    .await
+                    .is_ok(),
+                b.state_put(&key, "forged").await.is_ok(),
+                b.state_put(&notice_key, "forged").await.is_ok(),
+                b.state_update(&key, "forged", rev).await.is_ok(),
+                b.state_create(&other_key, "forged").await.is_ok(),
+                b.state_del(&key).await.is_ok(),
+            ];
+            assert_eq!(wrote, [false; 8], "{what}");
+            let (_, after_rev) = admin.state_last(&key).await.unwrap();
+            assert_eq!(after_rev, rev, "{what}: record untouched");
+            assert!(
+                admin.state_get(&other_key).await.unwrap().is_none(),
+                "{what}: other key absent"
+            );
+            if who != "console" {
+                b.state_put("mode", "normal").await.unwrap();
+            }
+        }
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            (rec2.clone(), rev2),
+            "accounts {accounts}: record still intact"
+        );
+
+        // Even if a privileged writer plants an unsigned or differently-signed record
+        // directly at the key, the controller-bridge refuses to act on it (while still
+        // returning the broker revision so it can safely replace it via CAS).
+        let forged_rev = admin
+            .inbox_release_update(&controller, &forged, rev2)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            (InboxRelease::default(), forged_rev),
+            "accounts {accounts}: wrong-key record ignored"
+        );
+        let unsigned_rev = admin
+            .state_put(
+                &key,
+                r#"{"seat":"controller","payload":"{\"decisions\":{}}"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            (InboxRelease::default(), unsigned_rev),
+            "accounts {accounts}: unsigned record ignored"
         );
     }
 }
@@ -737,7 +1081,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 9] = [
+const ROLE_USERS: [(Role, &str); 10] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -747,6 +1091,7 @@ const ROLE_USERS: [(Role, &str); 9] = [
     (Role::ScreenRules, "screen-rules"),
     (Role::PrecheckRules, "precheck-rules"),
     (Role::Precheck, "precheck"),
+    (Role::ControllerBridge, "controller-bridge"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -843,6 +1188,8 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "authors.seed",
                 "controller.runbook",
                 "controller.runbook.r1",
+                "forge.findings.seed",
+                "inbox.release.seed",
             ] {
                 store.put(k, "seed".into()).await.unwrap();
             }
@@ -954,42 +1301,19 @@ impl Hub {
 /// included: the probe proves nothing there and must say so (hgl-ai#407, r5).
 #[tokio::test]
 async fn a_hub_that_admits_anyone_does_not_pass_the_probe() {
-    let Some(bin) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("nats-server"))
-        .find(|p| p.is_file())
+    let Some(hub) = HubOptions::conf("port: -1\n")
+        .require(cfg!(feature = "integration-tests"))
+        .try_start()
     else {
-        eprintln!("skipped: nats-server is not on PATH");
         return;
-    };
-    let d = tempfile::tempdir().unwrap();
-    let conf = d.path().join("open.conf");
-    std::fs::write(&conf, format!("port: -1\n{}", ports_file_dir(d.path()))).unwrap();
-    let child = Command::new(&bin)
-        .arg("-c")
-        .arg(&conf)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = d.path().join(format!("nats-server_{}.ports", child.id()));
-    let _server = Server(child, d);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let url = loop {
-        if let Ok(text) = std::fs::read(&ports)
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
-        {
-            break v["nats"][0].as_str().unwrap().to_string();
-        }
-        assert!(Instant::now() < deadline, "nats-server did not start");
-        std::thread::sleep(Duration::from_millis(50));
     };
     let any = nkeys::KeyPair::new_user().seed().unwrap();
     async_nats::ConnectOptions::with_nkey(any.clone())
-        .connect(&url)
+        .connect(hub.url())
         .await
         .expect("this endpoint admits any key");
     assert!(!hgl_ai_install::sys::probe_hub(
-        &url,
+        hub.url(),
         &any,
         Duration::from_secs(2)
     ));

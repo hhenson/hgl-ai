@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildStatus, StepSelection, StepStatus, StepSummary, Summary, Tests,
+    BUILD_VERSION, BuildStatus, NotRunCause, StepSelection, StepStatus, StepSummary, Summary, Tests,
 };
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
@@ -75,6 +75,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         requester: meta.requester.clone(),
         status,
         reason: None,
+        not_run_cause: None,
         recipe_rev: meta.recipe_rev,
         started_at: utc_now_stamp(),
         ended_at: None,
@@ -121,27 +122,50 @@ pub fn build_env(id: &str, ws: &Workspace) -> Vec<(String, String)> {
     ]
 }
 
-/// A slot can recreate different trees at the same path. Local builds can also
-/// point several worktrees at one output root. Bind Cargo's two directories to
-/// both identities, and start cold when Git cannot describe the working files.
+/// Local Cargo outputs are stable for a checkout and its selected toolchain. Cargo
+/// fingerprints source changes and serializes concurrent users of the same target.
+fn local_cargo_key(ws: &Workspace) -> String {
+    let toolchain = std::env::var("RUSTUP_TOOLCHAIN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            crate::exec::toolchain::read_pin(Path::new(&ws.src))
+                .ok()
+                .flatten()
+                .map(|pin| pin.channel)
+        })
+        .unwrap_or_else(|| "default".into());
+    let mut hash = Sha256::new();
+    hash.update(ws.src.as_bytes());
+    hash.update([0]);
+    hash.update(toolchain.as_bytes());
+    hex::encode(&hash.finalize()[..16])
+}
+
+/// Builder cache slots remain partitioned by checkout and prepared Git tree: a slot can
+/// recreate different trees at the same path, and parallel heads must not reuse each
+/// other's intermediates.
+fn builder_cache_key(ws: &Workspace, tree: Option<&str>) -> String {
+    let Some(tree) = tree else {
+        return hgl_ai_proto::build::new_build_id();
+    };
+    let mut hash = Sha256::new();
+    hash.update(ws.src.as_bytes());
+    hash.update([0]);
+    hash.update(tree.as_bytes());
+    hex::encode(&hash.finalize()[..16])
+}
+
 fn cargo_outputs(
     ws: &Workspace,
     cargo: Option<&CargoPaths>,
     tree: Option<&str>,
 ) -> [(String, String); 2] {
-    let key = match tree {
-        Some(tree) => {
-            let mut hash = Sha256::new();
-            hash.update(ws.src.as_bytes());
-            hash.update([0]);
-            hash.update(tree.as_bytes());
-            hex::encode(&hash.finalize()[..16])
-        }
-        None => hgl_ai_proto::build::new_build_id(),
-    };
-    let root = format!("{}/cargo/{key}", ws.build);
+    let root = format!("{}/cargo/{}", ws.build, local_cargo_key(ws));
     let intermediates = match cargo {
-        Some(CargoPaths::BuilderLease(slot)) => format!("{}/{key}", slot.display()),
+        Some(CargoPaths::BuilderLease(slot)) => {
+            format!("{}/{}", slot.display(), builder_cache_key(ws, tree))
+        }
         _ => format!("{root}/intermediates"),
     };
     // The builder recreates its entire job directory on each checkout.
@@ -216,6 +240,11 @@ pub fn drive(
         }
         Ok(p) => p,
         Err(e) => {
+            // A rejected request names its own steps; a blocked valid step is a
+            // `StepStatus::NotRun` entry in `steps` instead.
+            if opts.only.is_some() {
+                s.not_run_cause = Some(NotRunCause::InvalidRequest);
+            }
             return Driven {
                 summary: not_run(
                     s,
@@ -252,14 +281,31 @@ pub fn drive(
     let runs_a_step = planned
         .iter()
         .any(|(_, sel)| *sel != Some(StepSelection::Unrelated));
-    if runs_a_step
-        && !cancel.is_cancelled()
-        && let Err(why) = exec.fetch_dependencies(ws, opts.cargo.as_ref(), log_dir, cancel)
-    {
-        return Driven {
-            summary: not_run(s, format!("dependency fetch: {why}")),
-            unreachable: false,
-        };
+    // The recipe sources a step that runs needs (hgl-ai#636).
+    let sources: Vec<_> = recipe
+        .sources
+        .iter()
+        .filter(|src| {
+            planned.iter().any(|(step, sel)| {
+                *sel != Some(StepSelection::Unrelated)
+                    && step
+                        .needs()
+                        .iter()
+                        .any(|n| matches!(n, Need::Source(x) if *x == src.name))
+            })
+        })
+        .cloned()
+        .collect();
+    if runs_a_step && !cancel.is_cancelled() {
+        match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+            Ok(staged) => build_env.extend(staged),
+            Err(why) => {
+                return Driven {
+                    summary: not_run(s, format!("dependency fetch: {why}")),
+                    unreachable: false,
+                };
+            }
+        }
     }
     if runs_a_step
         && !cancel.is_cancelled()
@@ -318,6 +364,13 @@ pub fn drive(
                         ))
                     }
                 },
+                Need::Source(n) => {
+                    let var = crate::recipe::source_var(n);
+                    if !env.iter().any(|(k, _)| *k == var) {
+                        missing =
+                            Some(format!("needs {need}: this builder does not stage sources"));
+                    }
+                }
                 Need::Tool(t) => match exec.has_tool(t) {
                     Ok(true) => {}
                     Ok(false) => missing = Some(format!("needs {need}: not on PATH")),

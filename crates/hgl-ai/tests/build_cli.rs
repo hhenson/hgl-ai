@@ -52,7 +52,7 @@ impl Drop for Proc {
 }
 
 struct Hub {
-    _nats: Proc,
+    _nats: hgl_ai_test_hub::TestHub,
     dir: Scratch,
     config: PathBuf,
 }
@@ -83,48 +83,19 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let dir = Scratch::new(tag);
         let token = format!("build{}", std::process::id());
-        let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-            .arg("-sd")
-            .arg(dir.0.join("store"))
-            .arg("--ports_file_dir")
-            .arg(&dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.0.join(format!("nats-server_{}.ports", child.id()));
-        let nats = Proc(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "nats-server did not report its port"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let nats = hgl_ai_test_hub::HubOptions::flags()
+            .dir(&dir.0)
+            .auth_token(&token)
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
         let token_file = dir.0.join("hub.token");
         std::fs::write(&token_file, format!("{token}\n")).unwrap();
         let config = dir.0.join("config.toml");
         let mut cfg = hgl_ai_config::Config::new("lab1");
-        cfg.hub.url = url;
+        cfg.hub.url = nats.url().to_string();
         cfg.hub.token_file = token_file.display().to_string();
         cfg.paths.work_root = dir.0.join("work").display().to_string();
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
@@ -1076,27 +1047,49 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     let head = git(&src, &["rev-parse", "HEAD"]);
     let file = hub.dir.0.join("review.toml");
     std::fs::write(&file, "run = fixture-sensitive-data").unwrap();
-    let bad = hub.run(&[
-        "build",
-        "recipe",
-        "import",
-        "--review",
-        file.to_str().unwrap(),
-    ]);
+    let bad = hub
+        .cmd(&[
+            "build",
+            "recipe",
+            "import",
+            "--review",
+            file.to_str().unwrap(),
+        ])
+        .env("HGL_AI_SEAT", "w11")
+        .output()
+        .unwrap();
     assert!(!bad.status.success());
+    assert!(
+        text(&bad).contains("invalid review recipe"),
+        "{}",
+        text(&bad)
+    );
     assert!(!text(&bad).contains("fixture-sensitive-data"));
     std::fs::write(
         &file,
         "repo='demo'\n[[step]]\nname='new-step'\npaths=['tests/**']\nrun='true'\n",
     )
     .unwrap();
-    let o = hub.run(&[
-        "build",
-        "recipe",
-        "import",
-        "--review",
-        file.to_str().unwrap(),
-    ]);
+    // A review import records its seat: the host name is no substitute (hgl-ai#866).
+    let review_import = |seat: Option<&str>, file: &std::path::Path| {
+        let mut c = hub.cmd(&[
+            "build",
+            "recipe",
+            "import",
+            "--review",
+            file.to_str().unwrap(),
+        ]);
+        if let Some(seat) = seat {
+            c.env("HGL_AI_SEAT", seat);
+        }
+        c.output().unwrap()
+    };
+    let unattributed = review_import(None, &file);
+    assert!(!unattributed.status.success());
+    assert!(text(&unattributed).contains("HGL_AI_SEAT"));
+    let invalid = review_import(Some("Not A Seat"), &file);
+    assert!(!invalid.status.success());
+    let o = review_import(Some("w11"), &file);
     assert!(o.status.success(), "{}", text(&o));
     let output = String::from_utf8(o.stdout).unwrap();
     let rev: u64 = output
@@ -1105,6 +1098,54 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
         .unwrap()
         .parse()
         .unwrap();
+    let show = |rev: u64| {
+        let shown = hub.run(&[
+            "--json",
+            "build",
+            "recipe",
+            "show",
+            "demo",
+            "--rev",
+            &rev.to_string(),
+        ]);
+        assert!(shown.status.success(), "{}", text(&shown));
+        serde_json::from_slice::<serde_json::Value>(&shown.stdout).unwrap()
+    };
+    let shown = show(rev);
+    assert_eq!(shown["imported_by"], "w11", "{shown}");
+    assert!(shown["text"].as_str().unwrap().contains("new-step"));
+    // A leading byte-order mark still leaves a revision that reads back (hgl-ai#866).
+    let bom = hub.dir.0.join("bom.toml");
+    std::fs::write(
+        &bom,
+        "\u{feff}repo='demo'\n[[step]]\nname='bom-step'\nrun='true'\n",
+    )
+    .unwrap();
+    let o = review_import(Some("controller"), &bom);
+    assert!(o.status.success(), "{}", text(&o));
+    let bom_rev: u64 = String::from_utf8(o.stdout)
+        .unwrap()
+        .trim()
+        .strip_prefix("review-recipe.demo revision ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let shown = show(bom_rev);
+    assert_eq!(shown["imported_by"], "controller", "{shown}");
+    assert!(shown["text"].as_str().unwrap().contains("bom-step"));
+    // An active import of a file that starts with the marker records no importer.
+    let active = hub.dir.0.join("active.toml");
+    std::fs::write(
+        &active,
+        "# imported-by: prior\nrepo='marked'\n[[step]]\nname='t'\nrun='true'\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", active.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+    let shown = hub.run(&["--json", "build", "recipe", "show", "marked"]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(shown["imported_by"].is_null(), "{shown}");
     let o = hub
         .cmd(&[
             "--json",
@@ -1200,8 +1241,17 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
+        let guard = steps
+            .iter()
+            .find(|s| s["name"] == "deployment-literals")
+            .unwrap();
+        assert_eq!(guard["status"], "pass", "{path} deployment-literals");
         if selected.is_empty() {
-            assert!(steps.iter().all(|s| s["status"] == "skipped"));
+            assert!(
+                steps
+                    .iter()
+                    .all(|s| s["name"] == "deployment-literals" || s["status"] == "skipped")
+            );
         }
     }
 }
@@ -1711,6 +1761,92 @@ test "$CARGO_BUILD_BUILD_DIR" = "${{CARGO_TARGET_DIR%/target}}/intermediates"
 
 #[cfg(feature = "integration-tests")]
 #[test]
+fn repeated_local_builds_reuse_one_cargo_output() {
+    let dir = Scratch::new("repeated-builds");
+    let task = dir.0.join("task");
+    let src = dir.0.join("src");
+    let build = task.join("build");
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::create_dir(&task).unwrap();
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    std::fs::write(
+        src.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname='probe'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("src/lib.rs"), "#[test] fn first() {}\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "first"]);
+    let cargo = Path::new(env!("CARGO"));
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"repo = "demo"
+env = {{ FIXTURE_CARGO = {}, RUSTC = {} }}
+[[step]]
+name = "test"
+run = 'printf "%s\n" "$CARGO_TARGET_DIR" && "$FIXTURE_CARGO" test --lib --locked --offline'
+parser = "cargo"
+"#,
+            toml::Value::String(cargo.display().to_string()),
+            toml::Value::String(cargo.with_file_name("rustc").display().to_string())
+        ),
+    )
+    .unwrap();
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--dir")
+            .arg(&src)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", dir.0.join("empty-home"))
+            .env("CARGO_BUILD_BUILD_DIR", dir.0.join("inherited"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let log = std::fs::read_to_string(
+            task.join("build-logs")
+                .join(summary["id"].as_str().unwrap())
+                .join("test.log"),
+        )
+        .unwrap();
+        (PathBuf::from(log.lines().next().unwrap()), summary)
+    };
+
+    let (target, summary) = run();
+    assert_eq!(summary["tests"]["passed"], 1);
+    std::fs::write(
+        src.join("src/lib.rs"),
+        "#[test] fn first() {}\n#[test] fn second() {}\n",
+    )
+    .unwrap();
+    git(&src, &["add", "src/lib.rs"]);
+    git(&src, &["commit", "-qm", "second"]);
+    let (committed, summary) = run();
+    assert_eq!(summary["tests"]["passed"], 2);
+    std::fs::write(
+        src.join("src/lib.rs"),
+        "#[test] fn first() {}\n#[test] fn second() {}\n#[test] fn third() {}\n",
+    )
+    .unwrap();
+    let (dirty, summary) = run();
+    assert_eq!(summary["tests"]["passed"], 3);
+    assert_eq!(committed, target);
+    assert_eq!(dirty, target);
+    assert_eq!(std::fs::read_dir(build.join("cargo")).unwrap().count(), 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
 fn local_checkouts_sharing_a_build_root_run_their_own_tests() {
     let dir = Scratch::new("checkout-tests");
     let task = dir.0.join("task");
@@ -1836,6 +1972,129 @@ printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
     assert_eq!(Path::new(tmp), run.join("tmp"));
     assert!(Path::new(target).starts_with(build.join("cargo")));
     assert!(Path::new(target).ends_with("target"));
+}
+
+/// hgl-ai#843: a confined seat submits a recipe build. The seat profile passes the
+/// configuration, the configuration directory's handle (the shared client-relabel
+/// lock) and the hub credential; a file in the configuration directory without its
+/// own grant stays unreadable, and the run's summary reaches the hub. Composing a
+/// seat profile is a supervisor operation: an already confined harness (a builder's
+/// test step) cannot determine the console user and skips.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn seat_submits_a_recipe_build_under_its_profile() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipped: the seat profile runs under sandbox-exec on macOS");
+        return;
+    }
+    use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
+    let mode = match hgl_ai_seatbelt::is_console_developer() {
+        Ok(true) => Mode::SingleUser,
+        Ok(false) => Mode::MultiUser,
+        Err(e) => {
+            eprintln!(
+                "skipped: cannot determine the console user to compose the seat \
+                 profile: {e}"
+            );
+            return;
+        }
+    };
+    let Some(hub) = Hub::start("seat-build") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let dir = &hub.dir.0;
+    let task = dir.join("work/w1/demo-1");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+    // A sibling of the configuration, in the same directory, with no grant.
+    let secret = dir.join("secret.token");
+    std::fs::write(&secret, "fixture\n").unwrap();
+    // The recipe lives under the task directory (the seat's work grant); the
+    // sibling token stays in the configuration directory without a grant.
+    let recipe = task.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\nenv = {{ SECRET = {} }}\n[[step]]\nname = \"submit\"\nrun = '''\nset -eu\nif cat \"$SECRET\" >/dev/null 2>&1; then\n  echo \"read an un-granted file\" >&2; exit 1\nfi\nprintf submitted\n'''\n",
+            toml::Value::String(secret.display().to_string())
+        ),
+    )
+    .unwrap();
+    // The seat launch, as the bridge composes it (crates/bridge/src/seatbelt.rs): the
+    // configuration and its directory handle, the hub credential, the toolchain, and
+    // the task directory as the work grant.
+    let cache = dir.join("seat-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let port = hgl_ai_config::Config::load(&hub.config)
+        .unwrap()
+        .hub
+        .url
+        .parse::<async_nats::ServerAddr>()
+        .unwrap()
+        .port();
+    let mut run = match Launch::new(
+        Role::Seat,
+        Network::Seat(port),
+        mode,
+        &task,
+        &cache,
+        dir,
+        None,
+    ) {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("skipped: composing the seat profile: {e}");
+            return;
+        }
+    };
+    run.grant_program(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
+        .unwrap();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone());
+    run.toolchain(&home).unwrap();
+    let config = run.grant(&hub.config, false).unwrap();
+    run.set_env("HGL_AI_CONFIG", config);
+    run.grant_dir_open(hub.config.parent().unwrap()).unwrap();
+    let token = run.grant(&dir.join("hub.token"), false).unwrap();
+    run.set_env("HGL_AI_HUB_CREDENTIAL", token);
+    run.set_env("CARGO_HOME", cache.join("cargo"));
+    let mut cmd = run
+        .command(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
+        .unwrap();
+    cmd.args(["--json", "build", "run", "demo", "--recipe"])
+        .arg(&recipe)
+        .current_dir(&task)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("HGL_AI_TURN")
+        .env_remove("HGL_AI_LOG");
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["status"], "pass", "{}", text(&o));
+    assert_eq!(s["requester"], "w1");
+    let id = s["id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(task.join("build-logs").join(id).join("submit.log"))
+            .unwrap()
+            .trim(),
+        "submitted"
+    );
+    // The summary reached the hub through the seat's own credential.
+    let o = hub.run(&["--json", "build", "status", id]);
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["status"], "pass");
+    assert_eq!(s["requester"], "w1");
 }
 
 #[test]

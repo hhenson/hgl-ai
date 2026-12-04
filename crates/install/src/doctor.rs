@@ -9,7 +9,7 @@ use std::time::Duration;
 use hgl_ai_bus::{InboxCheck, InboxCheckResult};
 use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE};
 use hgl_ai_config::{CODEX_PROFILE, Config, ServerUser, codex_profile};
-use hgl_ai_proto::Runtime;
+use hgl_ai_proto::{KV_HOSTS, Runtime};
 use serde::Serialize;
 
 use crate::hub::Hub;
@@ -59,13 +59,21 @@ impl Check {
             fix,
         }
     }
-    fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    fn warn(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub(crate) fn warn(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    fn fail(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub(crate) fn fail(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Check::new(name, Level::Fail, detail, Some(fix.into()))
     }
     pub fn line(&self) -> String {
@@ -92,6 +100,11 @@ const PROBE: Duration = Duration::from_secs(20);
 mod codex;
 mod console;
 mod deps;
+mod forge;
+pub use forge::{
+    checks as forge_checks, checks_at as forge_checks_at, checks_for as forge_checks_for,
+    checks_for_at as forge_checks_for_at,
+};
 mod host;
 mod macos;
 mod podman;
@@ -223,6 +236,26 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             None
         }
     };
+    match cfg.as_ref().map(|c| c.resolve_forge_install()) {
+        Some(Ok(Some(f))) => match crate::forge::api::Client::for_install(&f) {
+            Ok(client) => {
+                let hub_store = cfg
+                    .as_ref()
+                    .and_then(|c| c.server.as_ref())
+                    .map(|srv| env.expand(&srv.store_dir));
+                out.extend(forge::checks_for(sys, &f, &client, hub_store.as_deref()).await);
+            }
+            Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
+        },
+        // A [forge_install] that does not resolve against the shared [forge] profiles is a
+        // failure to report, not a forge to skip.
+        Some(Err(e)) => out.push(Check::fail(
+            "forge install",
+            e.to_string(),
+            "check [forge_install] profile against [forge.profiles]",
+        )),
+        _ => {}
+    }
     let reinstall = cfg.as_ref().map_or_else(
         || "`hgl-ai client install`".to_string(),
         |c| {
@@ -342,7 +375,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             Ok(m) if !m.is_empty() => Check::fail(
                 "hub",
                 format!("{} missing {}", c.hub.url, m.join(", ")),
-                "`hgl-ai init`",
+                if m.len() == 1 && m[0] == KV_HOSTS {
+                    "`hgl-ai server install` installs startup provisioning; restart the hub service to recreate HGL_HOSTS as admin (or run `hgl-ai init` as admin)"
+                } else {
+                    "`hgl-ai init`"
+                },
             ),
             Ok(_) => Check::ok("hub", format!("{} (stream and buckets present)", c.hub.url)),
         });
@@ -1315,7 +1352,14 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .iter()
             .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
     {
-        out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
+        match cfg.resolve_forge_repo("hgl-ai") {
+            Ok(resolved) => out.push(github_tier_labels(sys, &gh, &resolved.owner, token)),
+            Err(_) => out.push(Check::fail(
+                "github tier labels",
+                "could not resolve the hgl-ai forge owner",
+                "configure hgl-ai in github.repos and its forge profile",
+            )),
+        }
     }
     out
 }
@@ -1356,9 +1400,16 @@ fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
 fn github_defaults_check(text: &str, cfg: &Config) -> Check {
     let parsed = text.parse::<toml::Value>().ok();
     let github = parsed.as_ref().and_then(|v| v.get("github"));
+    let forge_supplies_owner = cfg
+        .forge
+        .as_ref()
+        .is_some_and(|forge| forge.default_profile.is_some() || !cfg.github.repos.is_empty())
+        && cfg.resolve_forge_repos().is_ok();
     let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
         .into_iter()
-        .filter(|key| github.and_then(|g| g.get(key)).is_none())
+        .filter(|key| {
+            github.and_then(|g| g.get(key)).is_none() && (*key != "owner" || !forge_supplies_owner)
+        })
         .collect();
     if (cfg.github.repos.iter().any(|r| r == "hgl-ai") || cfg.github.gate.contains_key("hgl-ai"))
         && github
@@ -1375,7 +1426,7 @@ fn github_defaults_check(text: &str, cfg: &Config) -> Check {
         Check::warn(
             "github defaults",
             format!("compiled defaults in use: {}", missing.join(", ")),
-            "set these [github] keys explicitly; see examples/hgl-github.toml for the HGL fleet",
+            "set these [github] keys explicitly, or owner in the selected forge profiles; see examples/hgl-github.toml for the HGL fleet",
         )
     }
 }
@@ -1569,6 +1620,26 @@ mod tests {
         let cfg: Config = toml::from_str(&example).unwrap();
         assert_eq!(github_defaults_check(&example, &cfg).level, Level::Ok);
 
+        let no_default = example.replace("default_profile = \"github\"\n", "");
+        let cfg: Config = toml::from_str(&no_default).unwrap();
+        let check = github_defaults_check(&no_default, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("owner"));
+
+        let mut per_repo = example.replace("default_profile = \"github\"\n", "");
+        for repo in [
+            "hgl-compiler",
+            "hgl_spec",
+            "hgl_core",
+            "hgl-project",
+            "homebrew-hgraph",
+        ] {
+            per_repo.push_str(&format!("[forge.repos.{repo}]\nprofile = \"github\"\n"));
+        }
+        let cfg: Config = toml::from_str(&per_repo).unwrap();
+        assert_eq!(github_defaults_check(&per_repo, &cfg).level, Level::Ok);
+
+        let cfg: Config = toml::from_str(&example).unwrap();
         let missing_tier = example.replace("tier3_paths = [", "other_paths = [");
         let check = github_defaults_check(&missing_tier, &cfg);
         assert_eq!(check.level, Level::Warn);
@@ -1580,6 +1651,42 @@ mod tests {
     use crate::hub::fake::FakeHub;
     use crate::sys::fake::Fake;
     use crate::{Os, Output};
+
+    /// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+    pub(super) fn models()
+    -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
+        let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+            frontier: f.into(),
+            balanced: b.into(),
+            fast: s.into(),
+        };
+        std::collections::BTreeMap::from([
+            (
+                hgl_ai_proto::Family::Claude,
+                m(
+                    "claude-test-frontier",
+                    "claude-test-balanced",
+                    "claude-test-fast",
+                ),
+            ),
+            (
+                hgl_ai_proto::Family::Gpt,
+                m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+            ),
+            (
+                hgl_ai_proto::Family::Gemini,
+                m(
+                    "gemini-test-frontier",
+                    "gemini-test-balanced",
+                    "gemini-test-fast",
+                ),
+            ),
+            (
+                hgl_ai_proto::Family::Kimi,
+                m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+            ),
+        ])
+    }
 
     const DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 976762584 100 524288000 47% /home\n";
 
@@ -1768,6 +1875,7 @@ mod tests {
         )
         .unwrap();
         let mut cfg = Config::new("build-1");
+        cfg.models = models();
         cfg.github.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(hgl_ai_config::github::default_tier3_paths("hgl-ai"));
         cfg.seats = toml::from_str::<Config>(
@@ -2109,6 +2217,8 @@ mod tests {
             status_channel: None,
             user: "UQA".into(),
             handle: "Owner".into(),
+            api_base: "https://api.example.test".into(),
+            permalink_origins: vec![".example.test".into()],
         });
         for (channel, level, detail) in [
             (None, Level::Warn, "unset"),
@@ -2779,6 +2889,8 @@ mod tests {
             status_channel: None,
             user: "UTEST".into(),
             handle: "Owner".into(),
+            api_base: "https://api.example.test".into(),
+            permalink_origins: vec![".example.test".into()],
         });
         let checks = separation_checks(&f, &cfg, None, false);
         let slack = |file| {
@@ -3146,7 +3258,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
         let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
-        cfg.github.owner = "example".into();
+        cfg.github.owner = hgl_ai_config::default_legacy_owner();
+        cfg.github.legacy_presence = Default::default();
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("github".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "github".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Github,
+                    owner: "example".into(),
+                    web_base: "https://github.com".into(),
+                    api_base: "https://api.github.com".into(),
+                    clone_url: hgl_ai_config::default_clone_url(),
+                },
+            )]),
+            repos: std::collections::BTreeMap::new(),
+        });
         cfg.github.repos = vec!["hgl-ai".into()];
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
@@ -3190,7 +3317,8 @@ mod tests {
                 }
             });
             let checks = run(&f, &FakeHub::up()).await;
-            let result = check(&checks, "github tier labels").unwrap();
+            let result = check(&checks, "github tier labels")
+                .unwrap_or_else(|| panic!("missing github tier labels check: {checks:?}"));
             if allowed {
                 assert_eq!(result.level, Level::Ok);
             } else {
@@ -3732,6 +3860,22 @@ mod tests {
         assert_eq!(auth.level, Level::Warn);
         assert!(auth.detail.contains("publish as the owner"), "{auth:?}");
         assert!(!any_fail(&cs));
+    }
+
+    #[tokio::test]
+    async fn missing_hosts_bucket_has_the_startup_provisioning_fix() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut hub = FakeHub::up();
+        hub.missing = vec![KV_HOSTS.into()];
+        let cs = run(&f, &hub).await;
+        let check = cs.iter().find(|c| c.name == "hub").unwrap();
+        assert_eq!(check.level, Level::Fail);
+        assert!(check.detail.contains("missing HGL_HOSTS"));
+        let fix = check.fix.as_deref().unwrap();
+        assert!(fix.contains("startup provisioning"), "{fix}");
+        assert!(fix.contains("restart the hub service"), "{fix}");
+        assert!(fix.contains("`hgl-ai init`"), "{fix}");
     }
 
     #[cfg(unix)]

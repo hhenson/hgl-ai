@@ -14,6 +14,14 @@ pub struct Args {
 enum Sub {
     /// Install nats-server, its configuration and token, and the hub service; provision the hub.
     Install(Box<InstallArgs>),
+    /// Run and provision the hub under its service manager.
+    #[command(hide = true)]
+    Run {
+        #[arg(long, value_name = "FILE")]
+        nats_server: std::path::PathBuf,
+        #[arg(long, value_name = "FILE")]
+        nats_conf: std::path::PathBuf,
+    },
     /// Start the hub services.
     Start {
         /// Print the root steps of a system install; run none.
@@ -52,7 +60,7 @@ enum UserCmd {
     Add {
         /// The user: a host label for a seat user.
         name: String,
-        /// seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck or admin.
+        /// seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge or admin.
         #[arg(long, value_parser = |s: &str| s.parse::<install::users::Role>())]
         role: install::users::Role,
         /// Register this public NKey (U...) instead of making a credential: the
@@ -300,6 +308,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             server::install(pick(a.dry_run), &BusHub, &o)
                 .await
                 .map_err(lift)?;
+        }
+        Sub::Run {
+            nats_server,
+            nats_conf,
+        } => {
+            server::run_hub(
+                &BusHub,
+                &ctx.load_config()?,
+                &nats_server,
+                &nats_conf,
+                std::time::Duration::from_secs(install::HUB_WAIT_SECS),
+            )
+            .await
+            .map_err(lift)?;
         }
         Sub::Start { print_root_steps } if server_user(&real).is_some() => {
             if let Some(s) =

@@ -1,12 +1,13 @@
 use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
-    KEY_DECISIONS, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_STATE, KV_THREADS, KV_TREES, SLACK_STATUS_FEED,
-    STREAM_OWNER,
+    INBOX_RELEASE_KEYS, KEY_DECISIONS, KEY_FORGE_FINDINGS, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_STATE,
+    KV_THREADS, KV_TREES, SLACK_STATUS_FEED, STREAM_OWNER,
 };
 
 use hgl_ai_proto::runbook::KEY as RUNBOOK_KEY;
 
-// `RUNBOOK_KEY` rows are listed in `accounts::WRITE_NARROWED`, which the accounts layout denies.
+// `RUNBOOK_KEY` and `INBOX_RELEASE_KEYS` rows are listed in `accounts::WRITE_NARROWED`,
+// which the accounts layout denies.
 
 use super::{Access, Row, Target, all, keys, kv, row};
 
@@ -32,6 +33,24 @@ pub(super) fn rows() -> Vec<Row> {
                 keys(KV_STATE, &format!("{RUNBOOK_KEY}.>")),
                 [R, R, R, R, No, R, No, No, No],
             )
+        },
+        // The forge providers' finding records (FORGE-5): opened when a thread is first seen
+        // and closed by `thread resolve`, which checks the opener, owner or controller rule:
+        // only the roles that run it (the controller, the lander, the coordinator) write them.
+        // A seat, a builder, the console and the screen read them, as they read the bucket.
+        Row {
+            controller: RW,
+            lander: RW,
+            ..row(
+                keys(KV_STATE, &format!("{KEY_FORGE_FINDINGS}.>")),
+                [R, RW, R, R, No, R, No, No, No],
+            )
+        },
+        // Durable release decisions and pending notices for headless controller seats
+        // (hgl-ai#764): only the controller-bridge role may read and write them.
+        Row {
+            controller_bridge: RW,
+            ..row(keys(KV_STATE, INBOX_RELEASE_KEYS), [No; 9])
         },
         row(
             keys(KV_STATE, KEY_DECISIONS),

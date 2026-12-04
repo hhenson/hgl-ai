@@ -106,7 +106,8 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
 2. Give the lander a dedicated hub user with the `lander` role. This role adds
-   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*` to the
+   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*`, and to
+   review imports `HGL_BUILD/review-recipe.*`, to the
    existing landing permissions. Register it with
    `hgl-ai server user add LANDER_LABEL --role lander` on the hub and install
    its credential for the helper. Refresh the hub configuration before
@@ -382,6 +383,8 @@ team = "T12345678"
 channel = "C12345678"
 user = "U12345678"
 handle = "Owner Handle"
+api_base = "https://slack.com/api"
+permalink_origins = [".slack.com"]   # trusted workspace link hosts; empty: no links
 ```
 
 In the app settings, generate an app-level token with `connections:write` under
@@ -445,6 +448,8 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
+| `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
@@ -453,8 +458,39 @@ hgl-ai server user ...`).
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
+| `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+Review recipe imports (`build recipe import --review`) are written by the `lander`,
+`controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
+credential cannot, and no role but the lander and admin writes the active
+`recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+
+The `controller` role is for one controller process, not for a host. Seats on a
+shared host use one `seat` credential (`hub.token`), so installing a `controller`
+credential there would let every seat on the host import review recipes. Give it
+its own credential, readable only by the controller's OS user, and select it for
+that user with `HGL_AI_HUB_CREDENTIAL`; keep the host's `hub.token` a `seat`. It is
+separate from `controller-bridge`, which holds only release decisions
+(`[controller] credential_file`); the two are different users and credentials.
+
+Re-provisioning after upgrading to the release with this grant (operator, on the hub):
+1. Refresh the hub configuration so the lander's user carries
+   `HGL_BUILD/review-recipe.*`. Its credential and registration stay as they are.
+2. `hgl-ai server user add controller-review --role controller` (or `--nkey U...`),
+   copy the credential to the controller host for the controller's OS user, and set
+   `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
+   is refused as before.
+
+A review import validates the exact text it stores. That text is the recipe, without a
+leading byte-order mark, under `# imported-by: <seat>` on its first line, so each
+revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
+gives `imported_by` for review revisions only). The import requires `HGL_AI_SEAT` to
+hold a valid seat name and refuses without it; there is no fallback to the host name,
+because seats share a host. An operator running the import by hand sets it
+(`HGL_AI_SEAT=operator hgl-ai build recipe import --review FILE`). The seat is the
+caller's own claim, not the hub's authentication of the credential.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
@@ -538,12 +574,30 @@ defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
 The bridge holds deferred originals on the durable inbox until a successful
 console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
-It lists held deliveries and owed ones (queued, deferred or running). The bridge
-acks or terminates a delivery only after a confirmed write has dropped it from
-the record. Until then the delivery waits where no turn can start it; a stop before the
-ack replays it after the restart. The record only dates watchdog alerts and
-never decides what happens to a delivery. A dead letter, or the notice for notes
-that cannot start, is sent once the notes are terminated. Before a tick's acks, the record moves the batch to settling,
+It lists held deliveries and owed ones (queued, deferred or running). The watchdog
+record only dates watchdog alerts and never authorizes discarding a delivery.
+Durable release decisions and pending dead-letter or cannot-start notices live
+separately in `HGL_STATE/inbox.release.>`, writable only by the dedicated
+`controller-bridge` hub role (`[controller] credential_file`) in both NKey hub layouts
+and always authenticated with an isolated Ed25519 NKey signature (including on legacy
+shared-token hubs). Only bridge processes serving a headless controller seat load
+`[controller] credential_file`, which must be isolated from the bridge's ordinary hub
+credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
+generation and updated with JetStream compare-and-set so a paused predecessor cannot
+overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
+in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so large dead-letter
+batches stay within the KV value limit and completed slots are purged via subject rollup
+to reclaim stream storage. Before a handled delivery leaves the watchdog record or
+is acknowledged or terminated, the bridge persists its release decision (and any pending
+notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
+delivery waits where no turn can start it. Both acknowledgements and terminations wait
+for consumer confirmation before clearing their decision; a failed or unconfirmed
+settlement keeps its decision pending for redelivery, restart, or ongoing consumer
+`ack_floor` reconciliation without running the note again. Dead-letter and cannot-start
+reasons stay distinct; each pending notice stays persisted across termination and
+restart until publication is confirmed, reconciling prior publication against
+`HGL_NOTES` retention beyond the 24-hour duplicate window.
+Before a tick's acks, the record moves the batch to settling,
 which is owed from the tick's publish time. If that write fails, nothing is acked
 and the tick returns. An ack whose confirmation is lost stays settling. A later
 handle of a note whose ack was confirmed is not held again while handles fetched
@@ -579,9 +633,9 @@ Set `[github] screen_intake = "screen"` and provision the hub to subscribe the
 screen to the controller's notes. Give `[screen] credential_file` the screen
 role's NKey credential and run `hgl-ai bridge run --seat screen` alongside
 the ordinary bridge. The ordinary host credential records usage and holds
-the screen lease. The screen runs Claude Haiku with tools disabled. The
-configured Terra primary is skipped until the Codex CLI can enforce an empty
-tool list.
+the screen lease. The screen runs the `[screen]` `bindings` with tools
+disabled; set them explicitly (the compiled defaults are retired, hgl-ai#850;
+see `examples/hgl-host.toml`).
 Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
 `action` (`close` or `answer`), `reply` for an answer, `cites`
 (`repo#number` or an exact decision line), and `expires` (UTC
@@ -991,6 +1045,340 @@ service when moving it to the separate account.
 `client uninstall` removes the services and the skills, keeping the
 configuration unless `--purge`. Both installers take `--dry-run`, and
 `--linger` to run `loginctl enable-linger` on Linux so services survive logout.
+
+## Forge (hub host)
+
+The fleet's internal forge (docs/design.md §12, FORGE-3, FORGE-4 and FORGE-19; hgl-ai#820):
+Forgejo on its LTS line, on the hub's hardware, with no public address (the owner's decision
+A on #820). The product, its address, the owner account and the download source are
+configuration, not code. Linux only (a systemd service). Backup, restore and the import are
+separate (hgl-ai#826, #827).
+
+This section's `[forge_install]` is private to the install: how this host installs,
+provisions and checks the forge, and which token it holds. The shared `[forge]` profiles
+(endpoints, owners and the per-repository selection; hgl-ai#839, #847) are not defined here.
+`profile` names the `[forge.profiles.<id>]` this installation serves (a Forgejo profile): its
+owner and `web_base` are this forge's owner and address, and its repositories are those of
+`[github] repos` that resolve to it (`forge.repos.<repo>.profile`), or the subset `repos`
+names. A repository of that profile with another owner is refused: one installation, one
+owner, and a `[forge_install] owner` that differs from the profile's is refused too. The web,
+API and Git routes stay the profile's own, each used for what it serves: the service's
+`ROOT_URL` is the profile's `web_base`, the API checks use its `api_base`, and Git (the probe's
+fetch, the credential helper's origin) uses each repository's clone URL. `url`, when given, is
+the one address this host connects to: it replaces the API and Git routes, never `ROOT_URL`.
+With no `[forge]` table (the legacy fleet), `owner`, `url` and `[github] repos` are what
+remain, and an explicit `repos` list stands as given. A `[forge]` table with no `profile` here, or a `profile`
+with no `[forge]`, or a GitHub profile, is refused.
+
+```toml
+[forge_install]
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
+profile = "local"              # the [forge.profiles.local] this installation serves
+url = "http://<host>:<port>"  # optional: the address the install uses (default: its web_base)
+binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the release in bin_dir
+code_owner = "<login>"           # optional: the repository code owner (CODEOWNERS)
+seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
+seat_launcher = ["/usr/bin/env"]  # how a turn is run on this host; see Contexts
+attestation_key = "U..."       # the issuer's public key, on a host that holds a credential
+
+[forge_install.server]         # the forge's host only
+listen = "<host>:<port>"        # not a public address
+run_user = "forgejo"
+data_dir = "/var/lib/<product>"  # the service's: database, repositories, tokens
+bin_dir = "/opt/forgejo"       # root's: releases, apart from data_dir
+database = "sqlite3"
+download_base = "https://releases.example/download"      # <base>/v<version>/<asset>
+releases_url = "https://releases.example/api/releases"   # JSON array with `tag_name`
+admin_token_file = "/var/lib/<product>/admin.token"   # under data_dir
+# service_manager = "systemctl"     # the command that asks the manager about the unit
+
+[[forge_install.user]]         # one per row of the table below
+name = "lander"
+role = "lander"
+[[forge_install.user]]
+name = "bridge-host1"
+role = "bridge"
+
+[forge_install.credential]     # on a host that holds a token (a bridge host, a builder)
+user = "bridge-host1"
+role = "bridge"
+file = "<home>/.config/<name>/forge.token"
+
+[forge_install.backup]         # off-host backup, landing staging and reconcile (FORGE-15)
+mirror_url = "ssh://<backup-user>@<backup-host>/<backup-root>/{repo}.git"
+# public_url = "ssh://<public-user>@<public-host>/{owner}/{repo}.git"
+off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
+# dump_dir = "<data_dir>/backup"
+# hub_store_dir = "<hub-store-dir>"
+# max_dump_age_secs = 7200
+```
+
+1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service
+   user, downloads the release and checks its SHA-256 against the one published beside it
+   (nothing runs from where it was downloaded), installs it under `bin_dir` with the hash
+   recorded beside it (a release found there later is used only while it still matches),
+   generates the secrets once, writes `app.ini` and the unit, migrates, starts, and makes
+   the owner's administrator account and its token. Everything from `/` down to `bin_dir` and
+   to the directory that holds `binary` must be root's and not group- or world-writable. The
+   path is walked one component at a time as the kernel walks it: every directory passed through
+   is checked, each one that holds a link and each one a link leads through, however long the
+   chain (a cycle or more than sixteen links is refused). Each entry is looked at without being
+   followed and a link's target is taken byte for byte as the kernel would follow it (a trailing
+   space is part of the name); a dangling link, an unreadable link and unreadable metadata are
+   refused, not skipped. Whoever owns or can write a directory
+   can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
+   otherwise, and also when metadata or a link cannot be read, or when the binary that runs now
+   has a path no command line can carry (not valid UTF-8): it is refused, never altered. One
+   install or upgrade runs at a time per unit and per INI: a lock file in `unit_dir` (root's,
+   under checked parents; named for the unit) and a lock on `data_dir` itself (the INI lives
+   under it, so two configurations that name one INI share the lock whatever their `unit_dir` or
+   `bin_dir`) are taken before the install decides whether the host is fresh or adopted, so a
+   second installer sees what the first made. Nothing that already exists (the release
+   directory, `unit_dir`, `data_dir`) is changed until the locks are held and the preflight has
+   passed; a directory the install itself creates is made 0755.
+   `--dry-run` lists every step.
+   - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
+     It checks that the file says what `[forge_install]` says (run user, work path, address,
+     `ROOT_URL`, database type, a locked, closed service, every secret present as a value or a
+     `*_URI` file reference) and stops before the first write with the differences when it
+     does not. A custom database or repository root stays where it is, and the unit may write
+     it; a path with whitespace or quoting cannot be listed in the unit's `ReadWritePaths`
+     and is refused before any write. A unit file staged on disk and not yet loaded (awaiting a reload) counts as installed, and one
+     that cannot be read is refused; an installed unit that runs from another configuration
+     file, one that names no `--config` at all (the forge would then choose its own), or one whose
+     `app.ini` is missing, is not a fresh install and is refused; the unit is what the service
+     manager has loaded (`systemctl show`: its state, its `ExecStart` with drop-ins merged,
+     and the command line of the running process), not the files on disk. A manager that cannot
+     answer is not a unit that is absent: the install refuses. The running process must have been
+     started with the same `--config`. The files on disk with their drop-ins (`systemctl cat`,
+     which a reload would load) must say it too: a pending drop-in that changes the profile is
+     refused before any write, and nothing staged is written over. The effective command is read
+     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines (the
+     next line's white space kept), comment lines, the `@-:+!` prefixes, quoting, C escapes
+     (`\x2f`, `\057`, `\s`, `\u00e9`, ...) decoded as systemd decodes them, a reset by an empty
+     `ExecStart=`; a command that cannot be read with certainty is refused: a `%` specifier or
+     `$` variable in the path (also one an escape spells), unbalanced quotes, an unknown or
+     truncated escape, bytes that are not UTF-8, a second command after `;`, a comment that ends
+     in a backslash or sits inside a continuation, a continuation that ends the text, and any
+     list of more than one start command (the loaded list and the staged files are each
+     validated whole). The
+     binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
+     rollback target.
+   - **Restart owed.** Before the link or the unit of a running forge changes, a marker
+     (`bin_dir/.restart-pending`) is written; the service is restarted onto the files and the
+     marker removed only once the process the manager reports runs the installed release. A
+     run stopped between the two is finished by the next, even with nothing left to change.
+   - **Owner token.** A token issuance interrupted between the forge making the token and
+     the file holding it leaves a token nobody can read; the next run issues another under a
+     new name. A file written (root's, 0600) and not yet handed to the service user is handed
+     over on every run, through its open descriptor: it must be one regular file under
+     `data_dir` with one name, reached through no link (the service user owns that directory),
+     and its mode and owner are set on that descriptor, not on a pathname. A new token file is
+     created exclusively, filled, and given its mode and owner on one descriptor, never by
+     pathname, so nothing the service user does to the name in between changes where it goes;
+     a leftover that is empty or not a token is replaced. An existing token file is looked at the
+     same way before it is read: opened without blocking and without following a link beneath
+     `data_dir`, checked to be one regular file with one name, read within a bound; a leftover is
+     removed through its verified parent directory. A link, a FIFO, a directory or a second name
+     at the name is refused as it is, never read, replaced or removed. So
+     `admin_token_file` must be under `data_dir`.
+2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
+   with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
+   permission on each repository, gives the code owner admin, and protects the main branch.
+   A new rule asks for the landing fields only; an existing rule is changed in those fields
+   alone (pushes and merges for the lander only, no team, no deploy key, administrators
+   bound): its approvals, status checks and signing are somebody's policy and stay. A
+   repository the import has not made yet is skipped; run it again after the import. Each
+   step looks first, so a run stopped anywhere is finished by the next; two runs cannot
+   overlap.
+3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
+   install --from - --attest FILE` takes the token on standard input (never as an argument) and
+   the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the
+   forge's own record of the scopes it issued the token with, read back from its table and
+   bound to the token by its SHA-256, its last eight characters (the forge's handle for the
+   row), its user and its role, all under an Ed25519 signature of the hub's issuer key. `provision`
+   makes the key once (`attest.seed`, the service user's, 0600; its public half `attest.pub` is
+   published from the seed again on every run) and prints the public half, which
+   each host that holds a credential sets as `attestation_key`; nothing is accepted that the key
+   did not sign, so editing the scopes breaks it. It holds no secret. A token whose attestation
+   is missing or no longer verifies (a run stopped before it, a table that could not be read, a
+   token from before attestations) is attested by the next `provision`, found by its last eight
+   characters.
+   The command refuses, and writes nothing, unless the attestation names this token, this user
+   and role and lists nothing beyond the row. It then checks that the token is that user's and
+   has its row's rights and no others, and only then writes it to
+   `[forge_install.credential] file` (mode 0600) and makes Git read it through a credential
+   helper in an included configuration file: no token is in a Git configuration or a process
+   argument. The include has one section for the Git origin of each configured
+   repository's clone URL (repositories on other hosts or prefixes each get their own). A host
+   that installed with an earlier version has its include under another name, and a token may
+   have moved to another path: once the new include is in place, each section of another listed
+   include that this command wrote (its first line says so) is retired when it is for one of
+   these origins or its helper reads this token file; the include is unlisted and removed when
+   every section goes, and rewritten with the rest when some are for other origins that read
+   other tokens. A listed include is read where Git reads it: `~/` is the
+   home directory and a relative path is relative to the configuration file that lists it
+   (`git config --show-origin`), not the working directory; one whose file is not known, or
+   `~user/`, stops the install. A path that follows the destination through its atomic
+   replacement (`dir/./name`, a symbolic link, the same directory under another name such as a
+   bind mount, with the same final name) is the destination and is kept; a separate hard
+   link to it is the same file only until the replacement, so it is retired like any earlier
+   include. The Git value that was listed is the one unset, and it is kept exactly: the listing is read
+   NUL-delimited (`git config -z --show-origin`), so a value that ends in a newline or white
+   space, or differs from another only by that, names the file it names. A section is retired for its token
+   only when a `helper` value, parsed as Git parses it (quotes, escapes, comments), reads the
+   token file: text in a comment or another key does not count. A listed include that is
+   absent is skipped (Git skips it), and one that cannot be read or decoded stops the install
+   before the token is placed. Sections are split as Git reads them: a line that starts (indented or not) with
+   `[` opens one, and only `[credential "<origin>"]` sections of `name = value` lines are
+   understood. A file this command wrote that holds anything else (another section, a comment,
+   a continued line) refuses the install before anything is written, naming the file. The
+   include already at the destination pathname is read the same way before it is replaced:
+   one this command did not write, or one it cannot split, refuses; sections in it that the
+   new include does not replace are carried across. If the global Git configuration cannot be
+   read (anything other than the key being unset), the install stops before it changes a file. A file that merely shares a
+   name prefix, an include for another token and origin, and any file this command did not write
+   stay. A confined turn has neither the file nor the configuration.
+4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
+   forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
+   service, switches, restarts, and checks that the process answering is the new executable. On
+   any failure after the stop it links the previous binary back, restarts the service (so a new
+   process left running is replaced) and checks that the process answering is the previous
+   executable; the error says whether that worked (`ROLLBACK FAILED` when it did not). A new LTS line is the owner's
+   decision.
+5. **Backup and reconcile (FORGE-15).** When `[forge_install.backup]` is configured:
+   - `hgl-ai forge backup` takes a consistent database snapshot (and archives the hub's
+     JetStream store when on the same host), copies both to `off_host_dir`, and records
+     `latest.json`. `hgl-ai forge backup --install-timer` installs an hourly systemd timer
+     (`<product>-backup.timer`).
+   - `doctor` checks `latest.json` and fails when the newest dump is missing, corrupt,
+     or older than `max_dump_age_secs` (default two hours).
+   - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the
+     commit on the second host (`mirror_url`) as `refs/landing/<pr>`. It then moves the
+     forge's `main` from the exact base the gate passed, with the lander's token
+     (`merge_token_file`). It moves the second host's `main` and marks the pull request
+     merged by that commit (`manually-merged`, which each repository must allow). It deletes
+     `refs/landing/<pr>`, since both `main`s now hold the commit. Only then does it
+     acknowledge (`landed.log`, `landed`). A landing stopped after the forge's `main` moved
+     is finished by the next `gh land` of that head. Without `[forge_install.backup]`
+     nothing lands.
+   - After a restore, `hgl-ai forge reconcile` keeps landing fenced until it finishes:
+     ensures issue/PR numbering is above every hub record, task tree and staged ref (stopping
+     with `cannot satisfy` when the provider cannot), sets forge `main` to the second host's,
+     verifies recorded landings in Git, closes open PRs whose head is in `main`, reconciles
+     `public` and the release record against GitHub's `main`, takes up staged refs (opening
+     `recovered/<change>` PRs for orphans), and lists missing hub-recorded items for the
+     controller.
+
+What each user's token holds (FORGE-4). Every token also reads its own user.
+
+| Role | Scopes | Repository permission | Moves `main` |
+| --- | --- | --- | --- |
+| `bridge` (one per bridge host), `coordinator`, `service` | `write:repository`, `write:issue` | write | no |
+| `builder` | `read:repository`, `read:issue` | read | no |
+| `lander` (exactly one) | `write:repository`, `write:issue` | write | yes |
+| `release` | `write:repository` | write | no |
+| the owner (`[forge_install] owner`) | all, in `admin_token_file` | administrator | by the lander's rule only |
+
+**Contexts (FORGE-19).** The provider owns its address and credential delivery on each host.
+`doctor` runs the provider's probe, `hgl-ai forge probe` (can the credential file be opened,
+does it hold a token the install accepts, can a fleet repository be fetched with the host's
+own Git configuration, can the port be read, can a connection be made to the forge's address at all, below HTTP and with no
+credential), in each context that consumes the forge on the
+host: always the bridge's own, and a turn's through `seat_launcher`, the command line that
+runs a program the way a turn is run (an unconfined host: `["/usr/bin/env"]`). The bridge's
+probe runs as the caller, so the caller must be the user the credential belongs to; a
+privileged `doctor` reads what the bridge cannot, and fails the identity check instead of
+passing for it (`sudo -u <user> env HOME=<its home> hgl-ai doctor`).
+
+| `seat_access` | The bridge cannot open its credential, hold an acceptable token, fetch or read the port | A turn cannot fetch | A turn can open the credential, fetch or read the port | No `seat_launcher` |
+| --- | --- | --- | --- | --- |
+| `interim` (a turn fetches) | fails | fails | healthy | fails |
+| `confined` (after cut-over) | fails | healthy, when the bridge's probe passes | fails (also if it only reaches the address) | fails |
+
+A credential file that can be opened but holds no acceptable token (mode, form) is reported
+as that, not as unreadable; a turn that can open the file fails the confined host whatever the
+file holds. A host that configures the forge and has neither a server nor a credential fails.
+Reachability is measured on its own, so a turn that reaches a private forge but cannot log
+in is not mistaken for one with no route; a connection to the web address, the API
+address or any repository's Git address (HTTP, `ssh://` or scp-style SSH, or `git://`) is a
+route, so a confined turn that reaches any of them fails; a Git address is measured where Git would go in
+that context (its `url.<base>.insteadOf` rewrites applied, read with `git ls-remote
+--get-url`); an SSH address is measured where SSH's own configuration
+takes it (`HostName` and `Port`, read with `ssh -G` in that context, given the port, the target and
+the remote command Git gives ssh, `git-upload-pack '<path>'`, so a `Match` on the command reads
+as it will in the fetch); one Git does not
+expand, a remote-helper address (`<transport>::<address>`), an ssh:// address with a `%` (Git decodes only an ssh:// URL, before it splits it)
+or a `/~user` path (an scp-style address is read as it stands, `host:/~user/x` being
+`~user/x`; an scp-style address is always SSH, never taken at its literal host), a replaced ssh program (`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a jump host or proxy command, or an
+`ssh -G` that does not answer, has no known destination. An address of a kind the probe cannot test, with nothing else
+connecting, is "route UNKNOWN", which fails a confined host as well. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
+the bridge's prompts for the install's keys, the credential's file names, the API path and
+the product's names. The real seat sandbox launchers (macOS Seatbelt, a Linux container) are
+wired through `seat_launcher` and are not exercised by this repository's tests.
+
+`doctor` fails when:
+
+- the service does not answer the owner's token, or runs another LTS line than `lts_line`;
+- its version is behind the latest of the line in `releases_url` (a warning when the
+  listing cannot be read);
+- `main` is not protected for the lander alone; the code owner does not administer a
+  repository; a user is missing, is an administrator without being the owner, or has another
+  permission than its row, or the forge has no permission record for it on a repository
+  that exists;
+- a token is refused, belongs to another user, or has a right outside its row, or a probe
+  gets an answer that is not the scope's own (a missing resource, a throttle, a server error:
+  ambiguous means failed);
+- a context fails as the table says.
+
+A token's scopes cannot be read back with the token (the forge lists them only against the
+user's password), and no request can show every scope without risk of changing something. So
+there are three checks. On the forge's host `doctor` reads the forge's own record, the
+`access_token` table of its SQLite database (read-only, by `sqlite3`): every token of every
+provisioned user, wherever it is held, may hold its row's scopes and nothing beyond, and an
+empty scope list (the forge's oldest `all`) fails. That is the authoritative check; when it
+cannot be made (another database, no `sqlite3`, an unreadable file) it fails and does not
+pass. On a token's holder, and in `credential install` before a token is placed, the
+attestation above supplies the whole scope list and `doctor` fails a token that has none that
+names it (a holder cannot read the table, and the probes alone never establish the full list).
+Probes then ask the forge: for each scope, one request that is refused for want of the scope (403) and
+otherwise answered in one way (a read: 200; a write: a rejected empty body, or a thing that
+cannot exist). They cover the read scopes of repository, issue, organization, notification
+and package, and the write scopes of repository, issue, organization, user, admin and
+notification. The scopes `read:admin`, `write:package`, `misc` and `activitypub` have no
+probe that cannot change anything (a delete of a package that exists would succeed), so the
+probes say nothing of them: only the table and the attestation do, and the probe result names
+them as unprobed. The owner's token is never used for a probe.
+
+**API limits.** Nothing limits a fleet user's requests: `[quota]` (storage) is off, and
+the 15.0.12 binary has no setting for a request limit.
+
+**Database: SQLite, WAL.** `ci/forge-sqlite-bench.py DIR` measures write transactions
+(one issue, comment and action row each, `synchronous=FULL`, a full fsync per commit) in
+one and in several processes. On the development Mac, SQLite 3.54.1, one writer took
+235 per second (median 4.2 ms, p99 6.0 ms), four 229, sixteen 215. The fleet's load is
+tens of pull requests and hundreds of comments a day, under one write a minute. At
+one write a second (86,400 a day, about a hundred times that) SQLite would be at under
+half a percent of what it took. With sixteen writers saturating it, one waited up to 5.5 s:
+contention shows only at the saturation point, which the fleet is far from. This measures the
+engine on that Mac's disk, not the forge on the hub's: rerun the script on the hub's data
+filesystem before relying on the figure, and the integration tier measures the forge
+itself. Choose another database (`database = "postgres"`, whose connection settings
+are the owner's to add to `app.ini`) when the measured rate of the hub's own load
+approaches a tenth of the saturation figure.
+
+The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
+hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
+generation with each role's scopes, and `dump`. The integration tier (`forge-integration`,
+needs `forgejo`, `git` and `sqlite3`) covers real pushes for each row, `doctor` departures,
+the token table read by the scope check (clean, then failing on an over-scoped token), and an
+adopted forge with a custom database and repository root through a restart (the repository
+read back through its API record and a clone). The `access_token` table's columns are those
+of Forgejo 15's schema as the check expects them, and are confirmed only by that test. Not
+exercised by any test: the seat sandbox launchers, and `forge credential install` against a
+real Git (its credential helper is written, not run).
 
 ## Console (hub host)
 

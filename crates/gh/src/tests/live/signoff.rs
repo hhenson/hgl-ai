@@ -77,6 +77,7 @@ fn github_at(
         .on("issues/7/labels?", "[]")
         .on("issues/980/labels?", "[]")
         .on("pulls/7/reviews?", &reviews.to_string())
+        .on("issues/7/comments?", "[]")
         .on("issues/7/comments", "{}")
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on(
@@ -93,11 +94,11 @@ fn github_at(
         )
         .on(
             "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
-        .on("check-runs", r#"{"check_runs":[]}"#)
-        .on("/status?per_page", r#"{"statuses":[]}"#)
+        .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
         .on(
             "git/commits/",
             &json!({"sha":head, "parents":parents, "tree":{"sha":tree}}).to_string(),
@@ -205,7 +206,7 @@ async fn command_accepts_a_handed_off_architect_author_and_refuses_non_architect
     assert_eq!(
         gh.calls()
             .iter()
-            .filter(|call| call.contains("issues/7/comments"))
+            .filter(|call| call.contains("-X POST") && call.contains("issues/7/comments"))
             .count(),
         1
     );

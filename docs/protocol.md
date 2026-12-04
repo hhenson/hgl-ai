@@ -422,9 +422,10 @@ standing Ready while it is retained.
      most once per `[limits] disk_alert_every` (default 1 h) while a low or critical level
      holds. No reading of free space is no alert; the heartbeat says whether
      `work_root_free_gb` is one (`free_measured`) and carries `min_free_gb`.
-  2. The bridge tells the controller, naming the largest directories under `work_root`.
-     The alert is recorded in `<data_dir>/bridge/disk-alert.json` before it is sent and
-     marked delivered once the hub took it; a failed send is sent again, a failed write
+  2. The bridge tells the controller, naming the largest directories under `work_root` and
+     the task trees whose `build` directory exceeds `[limits] target_budget_gb`, largest
+     first. The alert is recorded in `<data_dir>/bridge/disk-alert.json` before it is sent
+     and marked delivered once the hub took it; a failed send is sent again, a failed write
      of the record is written again at every beat, and a restart sends a recorded alert as
      the same message. The alert goes out even when the record cannot be written.
   3. The coordinator checks the heartbeats every minute and posts the same levels as
@@ -952,7 +953,11 @@ earlier one; a record outlives the notes stream by a day.
 ## 9. Host record
 
 Each bridge writes `HGL_HOSTS/bridge.<host>.<id>` every 30 s, and at once when it
-takes or releases a seat, starts or ends a turn, or begins a handover:
+takes or releases a seat, starts or ends a turn, or begins a handover. The hub
+service supervises NATS with `hgl-ai server run`, which provisions the streams and
+buckets as the admin on every start. After a hub restart restores the memory-backed
+bucket with its standard TTL, the next bridge or builder heartbeat registers again;
+clients have no stream-creation grant.
 
 ```json
 {
@@ -1184,8 +1189,19 @@ processes. A record has `v` 1, `id`, `host`, `seat`, `role`, `runtime`, `family`
 128: `note`, `github`, `command`, `decision` or `status`, each with `at`), optional
 `summary` (8 KiB), `error` (512 B) and `thinking`, optional `runbook`
 (`{"key":"controller.runbook","revision":N}`, revision 0 the built-in fallback, absent
-before prompt construction), and `files_changed`. Writers redact every free-text
-field (credentials, home paths, the turn directory as `$TASK`, other absolute paths as
-`[path]`), bound the whole record to 64 KiB and publish it at the turn's end; a
-publish failure never fails the turn. The console redacts again before serving.
-Thinking capture (runtime summaries with provenance) is a later phase.
+before prompt construction), and `files_changed`. `thinking` is
+`{"kind":"summary"|"full"|"none","runtime","text","truncated"}`: the thinking or
+reasoning text the runtime exposed (at most 16 KiB), `summary` for runtime-provided
+summary text (Claude's summarized thinking display, Codex reasoning summaries), `full`
+only when the stream explicitly attests full text, and `none` when it exposed nothing
+(the console renders that state). Capture stops at the bound and drops the incomplete
+trailing token or unfinished quoted value, so a credential cut at the boundary cannot
+reach the sanitizer as an unrecognizable fragment. Writers redact every free-text
+field (credentials, home paths, the turn directory as `$TASK`, other absolute paths
+as `[path]`; a quoted span, inline code included, is one value, so a path with spaces
+is masked whole), bound the whole record to 64 KiB and publish it at the turn's end; a
+publish failure never fails the turn. The console redacts again before serving. Codex
+turns request
+`model_reasoning_summary=concise` only when the seat's turns are captured; Claude
+thinking blocks and agy thinking steps are read from the supervised stream, never from
+a CLI session directory, and encrypted `redacted_thinking` is skipped.

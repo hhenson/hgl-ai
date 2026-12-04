@@ -31,7 +31,8 @@
 use hgl_ai_bus::Bus;
 
 use crate::exec::Gh;
-use crate::gate::{self, Kind, Outcome, Pr};
+use crate::forge::{self, Forge};
+use crate::gate::{Kind, Outcome, Pr};
 use crate::progress::{self, Progress};
 use crate::{Error, Result, Settings, short, state};
 
@@ -184,7 +185,29 @@ pub async fn assess<G: Gh>(
     number: u64,
     asked: &str,
 ) -> Assessed {
-    let pr = gate::fetch_pr(gh, s, repo, number).await;
+    match forge::for_repo(gh, s, repo) {
+        Ok(forge) => assess_with_forge(&forge, bus, repo, number, asked).await,
+        Err(error) => {
+            let (verdict, record) =
+                assess_read(bus, repo, number, asked, Err(error), Put::NotSent).await;
+            Assessed {
+                verdict,
+                pr: None,
+                record,
+            }
+        }
+    }
+}
+
+/// The entry read point over any [`Forge`] implementation (FORGE-2).
+pub async fn assess_with_forge<F: Forge>(
+    forge: &F,
+    bus: Option<&Bus>,
+    repo: &str,
+    number: u64,
+    asked: &str,
+) -> Assessed {
+    let pr = forge.fetch_pr(repo, number).await;
     let shown = pr.as_ref().ok().cloned();
     let (verdict, record) = assess_read(bus, repo, number, asked, pr, Put::NotSent).await;
     Assessed {

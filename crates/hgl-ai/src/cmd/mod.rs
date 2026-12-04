@@ -10,6 +10,7 @@ pub mod cap;
 pub mod client;
 pub mod console;
 pub mod doctor;
+pub mod forge;
 pub mod gh;
 pub mod note;
 pub mod owner;

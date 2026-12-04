@@ -388,7 +388,14 @@ pub fn specs(sys: &dyn System, o: &SystemOpts) -> Vec<Spec> {
     let os = sys.env().os;
     let mut out = vec![Spec {
         log: service::system_log_path(os, Service::Hub),
-        ..Spec::hub(&nats_for(sys, &layout), &data.join("nats.conf"), &data)
+        ..Spec::hub(
+            &nats_for(sys, &layout),
+            &exe,
+            &data.join("nats.conf"),
+            &data,
+            &layout.config(),
+        )
+        .with_credential(Some(&layout.creds().join(format!("{}-admin.cred", o.host))))
     }];
     let host = &o.host;
     let svc = |s: Service, args: &[&str], cred: PathBuf| Spec {
@@ -1181,7 +1188,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            hub.contains("-c /var/lib/hgl-ai/.local/share/hgl-ai/nats.conf"),
+            hub.contains("--nats-conf /var/lib/hgl-ai/.local/share/hgl-ai/nats.conf"),
+            "{hub}"
+        );
+        assert!(
+            hub.contains("Environment=\"HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred\""),
             "{hub}"
         );
         // The journal, not a file root opens in the server user's home (hgl-ai#63).
@@ -1640,7 +1651,10 @@ mod tests {
             script.contains("--nats-server /usr/local/bin/nats-server "),
             "{script}"
         );
-        assert!(hub_unit(&f).contains("ExecStart=/usr/local/bin/nats-server -c "));
+        assert!(
+            hub_unit(&f)
+                .contains("server run --nats-server /usr/local/bin/nats-server --nats-conf ")
+        );
         // Only under the installer's home, which the server user cannot reach: the
         // pinned release in its data directory, for both.
         let mut f = fake(d.path(), Os::Linux, true);
@@ -1653,7 +1667,7 @@ mod tests {
             script.contains(&format!("--nats-server {ours} ")),
             "{script}"
         );
-        assert!(hub_unit(&f).contains(&format!("ExecStart={ours} -c ")));
+        assert!(hub_unit(&f).contains(&format!("server run --nats-server {ours} --nats-conf ")));
     }
 
     /// The coordinator's token: asked here without echo, piped to the server user, who

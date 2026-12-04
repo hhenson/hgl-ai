@@ -4,6 +4,7 @@
 
 import type { Session } from "./api";
 import type { Row } from "./diff";
+import { forgeLinks, type ForgeLinks } from "./forge";
 import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrain, parseTrees, relative, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
@@ -63,12 +64,20 @@ export interface TableDef {
 export interface Tab {
   id: string;
   label: string;
+  /** The tab's group in the strip: Fleet (what runs now), Delivery (what lands and
+   *  builds), Insight (backlog and usage). The owner's Conversations and Status
+   *  reports moved to the Owner pages (hgl-ai#728 phase 5). */
+  group: Group;
   tables: TableDef[];
   /** The tab's label shows its first table's row count. */
   count?: boolean;
   /** A figure above the tables. */
   chart?: "usage" | "backlog";
 }
+
+/** The tab groups, in strip order. */
+export const GROUPS = ["Fleet", "Delivery", "Insight"] as const;
+export type Group = (typeof GROUPS)[number];
 
 const c = (field: string, header: string, kind: Kind = "text", more: Partial<Column> = {}): Column => ({
   field,
@@ -249,31 +258,18 @@ export const USAGE: TableDef = {
 };
 
 export const TABS: Tab[] = [
-  { id: "hosts", label: "Hosts and seats", tables: [HOSTS] },
-  { id: "tasks", label: "Tasks", tables: [TASKS], count: true },
-  { id: "prs", label: "Pull requests", tables: [PRS, TRAIN], count: true },
-  { id: "queue", label: "Queue", tables: [QUEUE, UNASSIGNED, IDLE_IMPLEMENTORS], count: true },
-  { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
-  { id: "conversations", label: "Conversations", tables: [] },
-  { id: "reports", label: "Status reports", tables: [] },
-  { id: "landings", label: "Landings", tables: [SCHEDULED, ADMISSION, LANDINGS] },
-  { id: "fleet", label: "Fleet", tables: [FLEET] },
-  { id: "builds", label: "Builds", tables: [RUNS, BUILDERS] },
-  { id: "usage", label: "Usage", tables: [USAGE], chart: "usage" },
+  { id: "hosts", label: "Hosts and seats", group: "Fleet", tables: [HOSTS] },
+  { id: "tasks", label: "Tasks", group: "Fleet", tables: [TASKS], count: true },
+  { id: "prs", label: "Pull requests", group: "Fleet", tables: [PRS, TRAIN], count: true },
+  { id: "queue", label: "Queue", group: "Fleet", tables: [QUEUE, UNASSIGNED, IDLE_IMPLEMENTORS], count: true },
+  { id: "fleet", label: "Fleet", group: "Fleet", tables: [FLEET] },
+  { id: "landings", label: "Landings", group: "Delivery", tables: [SCHEDULED, ADMISSION, LANDINGS] },
+  { id: "builds", label: "Builds", group: "Delivery", tables: [RUNS, BUILDERS] },
+  { id: "backlog", label: "Backlog", group: "Insight", tables: [LABELS, BURNDOWN], chart: "backlog" },
+  { id: "usage", label: "Usage", group: "Insight", tables: [USAGE], chart: "usage" },
 ];
 
 export const TABLES: TableDef[] = TABS.flatMap((t) => t.tables);
-
-/** GitHub links of `owner`'s repositories; none while the owner is not known. */
-export function github(owner: string | undefined) {
-  const base = (repo: string) => (owner && repo ? `https://github.com/${owner}/${repo}` : null);
-  return {
-    /** An issue, or a pull request: GitHub sends an issue link of a pull request on. */
-    issue: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/issues/${n}` : null),
-    pull: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/pull/${n}` : null),
-    commit: (repo: string, sha: string) => (base(repo) && sha ? `${base(repo)}/commit/${sha}` : null),
-  };
-}
 
 /** What the review bot's state of a head says. */
 export const BOT: Record<string, string> = {
@@ -363,8 +359,8 @@ export interface Context {
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
   hostsRevisions?: Map<string, number>;
-  /** `[github] owner`, for links (from the console's API). */
-  githubOwner?: string;
+  /** Resolved public per-repository link metadata (from the console's API). */
+  forgeLinks?: ForgeLinks;
   workLabels?: Session["work_labels"];
   /** `[github] repos` (from the console's API): a landing of another is no row; none are
    *  shown while these are not known. */
@@ -507,7 +503,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const out: Record<string, Row[]> = {};
   const state = (k: string) => raw.HGL_STATE.get(k) ?? "";
 
-  const gh = github(ctx.githubOwner);
+  const gh = forgeLinks(ctx.forgeLinks);
   const prs = parsePrs(state("prs"));
   const taskPr = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.issue}`, p.pr]));
   const prTask = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.pr}`, p.issue]));

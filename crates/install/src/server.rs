@@ -129,6 +129,76 @@ fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
     }
 }
 
+#[cfg(unix)]
+async fn shutdown_requested() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("install SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Run NATS under the hub service, provisioning it as the configured admin on every start.
+/// Startup retries until `wait`; failure stops NATS so the service manager can retry.
+pub async fn run_hub(
+    hub: &impl Hub,
+    cfg: &Config,
+    nats_server: &Path,
+    nats_conf: &Path,
+    wait: Duration,
+) -> Result<()> {
+    let mut nats = tokio::process::Command::new(nats_server)
+        .arg("-c")
+        .arg(nats_conf)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(io_at(nats_server))?;
+    let started = Instant::now();
+    let provisioning = async {
+        loop {
+            match hub.provision(cfg).await {
+                Ok(()) => return Ok(()),
+                Err(e) if started.elapsed() >= wait => return Err(Error::Bus(e)),
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    };
+    let startup = tokio::select! {
+        status = nats.wait() => {
+            let status = status.map_err(|e| other(format!("waiting for nats-server: {e}")))?;
+            Err(other(format!("nats-server exited before provisioning: {status}")))
+        }
+        result = provisioning => result,
+    };
+    if let Err(e) = startup {
+        let _ = nats.kill().await;
+        let _ = nats.wait().await;
+        return Err(e);
+    }
+
+    let status = tokio::select! {
+        status = nats.wait() => status.map_err(|e| other(format!("waiting for nats-server: {e}")))?,
+        _ = shutdown_requested() => {
+            #[cfg(unix)]
+            if let Some(pid) = nats.id() {
+                // SAFETY: `pid` is the live NATS child spawned above; SIGTERM asks it to stop.
+                unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            }
+            if tokio::time::timeout(Duration::from_secs(5), nats.wait()).await.is_err() {
+                let _ = nats.kill().await;
+            }
+            let _ = nats.wait().await;
+            return Ok(());
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        Err(other(format!("nats-server exited: {status}")))
+    }
+}
+
 /// Install `nats-server`, its configuration, the clients' credentials and the hub
 /// service; start it, provision the stream and buckets, install the coordinator and
 /// console services, and print the client command.
@@ -327,7 +397,17 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         return Ok(cfg);
     }
 
-    service::install(sys, &Spec::hub(&nats_bin, &conf, &data_dir))?;
+    service::install(
+        sys,
+        &Spec::hub(
+            &nats_bin,
+            &env.service_exe(sys),
+            &conf,
+            &data_dir,
+            &env.config_path,
+        )
+        .with_credential(creds.admin.as_deref()),
+    )?;
     done(
         sys,
         &format!("service: {} started", service_name(sys, Service::Hub)),
@@ -663,6 +743,16 @@ pub fn user_add(
                     "copy {shown} to the builder's host, readable only by the OS user that runs `hgl-ai builder run`; there set [builder] credential = <copied file>"
                 ));
             }
+            if role == Role::Controller {
+                sys.say(&format!(
+                    "copy {shown} to the controller host, readable only by the controller's OS user; set HGL_AI_HUB_CREDENTIAL to it for that user's `hgl-ai build recipe import --review`. Do not install it as the host's shared hub.token"
+                ));
+            }
+            if role == Role::ControllerBridge {
+                sys.say(&format!(
+                    "copy {shown} to the controller host, readable only by the bridge service; there set [controller] credential_file = <copied file>"
+                ));
+            }
             Some(cred)
         }
     };
@@ -919,9 +1009,14 @@ mod tests {
             std::fs::read_to_string(home.join(format!(".config/systemd/user/hgl-ai-{n}.service")))
                 .unwrap()
         };
-        assert!(unit("hub").contains(&format!(
-            "ExecStart=/usr/bin/nats-server -c {}",
+        let hub_unit = unit("hub");
+        assert!(hub_unit.contains(&format!(
+            "server run --nats-server /usr/bin/nats-server --nats-conf {}",
             conf_path.display()
+        )));
+        assert!(hub_unit.contains(&format!(
+            "Environment=\"HGL_AI_HUB_CREDENTIAL={}\"",
+            creds.join("hub-admin.cred").display()
         )));
         let coord = unit("coord");
         assert!(coord.contains("hgl-ai gh coord run"));

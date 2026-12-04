@@ -12,8 +12,13 @@ use crate::{Error, Result};
 /// command-line options or an arbitrary request body.
 pub struct MergeRequest {
     pub(crate) pull: String,
+    pub(crate) hostname: String,
+    pub(crate) credential_file: Option<String>,
+    #[cfg(test)]
     pub(crate) full: String,
+    #[cfg(test)]
     pub(crate) number: u64,
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) owner: String,
     pub(crate) head: String,
 }
@@ -37,12 +42,41 @@ impl MergeRequest {
             return Err(crate::invalid("invalid pull request merge target"));
         }
         Ok(Self {
+            #[cfg(test)]
             number,
+            #[cfg(test)]
             full: full.to_owned(),
-            pull: format!("repos/{full}/pulls/{number}"),
+            #[cfg(all(test, feature = "integration-tests"))]
             owner: owner.to_owned(),
+            pull: format!("repos/{full}/pulls/{number}"),
+            hostname: super::GITHUB_HOST.to_owned(),
+            credential_file: None,
             head: head.to_owned(),
         })
+    }
+
+    /// Construct a landing write request bound to a resolved working repository and private
+    /// role credential (`#847` contract).
+    pub(crate) fn with_resolved(
+        resolved: &crate::forge::ResolvedRepo,
+        number: u64,
+        head: &str,
+        credential: &crate::forge::RoleCredential,
+    ) -> Result<Self> {
+        let full = resolved.full_name();
+        let mut req = Self::new(&full, number, head)?;
+        let api_base = resolved.api_base.trim_end_matches('/');
+        if !resolved.is_default_github_api() {
+            let host = super::cli_hostname(api_base)
+                .ok_or_else(|| crate::invalid("invalid resolved forge api_base"))?;
+            req.hostname = host.to_owned();
+            req.pull = format!("{api_base}/repos/{full}/pulls/{number}");
+        }
+        req.credential_file = credential
+            .landing_token_file
+            .as_ref()
+            .map(|p| p.display().to_string());
+        Ok(req)
     }
 
     pub(crate) fn args(&self, write: LandingWrite) -> Vec<String> {
@@ -57,9 +91,9 @@ impl MergeRequest {
 
     pub(crate) fn body(&self, write: LandingWrite) -> Vec<u8> {
         match write {
-            LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head, "body": crate::merge::APPROVAL_BODY}),
+            LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head, "body": crate::forge::github::APPROVAL_BODY}),
             LandingWrite::Dismiss(_) => serde_json::json!({"message":"Gated head changed before landing."}),
-            LandingWrite::Merge => crate::merge::body(&self.head),
+            LandingWrite::Merge => crate::forge::github::merge_body(&self.head),
         }
         .to_string()
         .into_bytes()
@@ -140,7 +174,34 @@ pub(super) async fn submit(
     request: &MergeRequest,
     write: LandingWrite,
 ) -> Result<Output> {
-    let token = read_token(gh.merge_token_file.as_deref())?;
+    let token = read_token(
+        request
+            .credential_file
+            .as_deref()
+            .or(gh.merge_token_file.as_deref()),
+    )?;
+    send(gh, request, write, &token).await
+}
+
+#[cfg(test)]
+pub(crate) async fn submit_under(
+    gh: &GhCli,
+    root: &std::path::Path,
+    request: &MergeRequest,
+    write: LandingWrite,
+) -> Result<Output> {
+    let path = request
+        .credential_file
+        .as_deref()
+        .or(gh.merge_token_file.as_deref())
+        .ok_or_else(credential_error)?;
+    let rel = std::path::Path::new(path)
+        .strip_prefix(root)
+        .map_err(|_| credential_error())?;
+    let token = read_beneath(
+        std::fs::File::open(root).map_err(|_| credential_error())?,
+        rel,
+    )?;
     send(gh, request, write, &token).await
 }
 
@@ -169,24 +230,27 @@ async fn send_inner(
     token: &str,
 ) -> Result<Output> {
     let failed = || crate::invalid("could not complete the controller merge request");
-    let mut child = tokio::process::Command::from(
+    let mut cmd = tokio::process::Command::from(
         hgl_ai_usage::unattended::command(&gh.program).map_err(|_| failed())?,
-    )
-    .args(request.args(write))
-    .args(["--hostname", "github.com"])
-    .env_clear()
-    .envs(hgl_ai_usage::unattended::ENV.iter().copied())
-    .current_dir("/")
-    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-    .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
-    .env("GH_TOKEN", token)
-    .env("GH_PROMPT_DISABLED", "1")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true)
-    .spawn()
-    .map_err(|_| failed())?;
+    );
+    cmd.args(request.args(write))
+        .args(["--hostname", &request.hostname])
+        .env_clear()
+        .envs(hgl_ai_usage::unattended::ENV.iter().copied())
+        .current_dir("/")
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if request.hostname.eq_ignore_ascii_case(super::GITHUB_HOST) {
+        cmd.env("GH_TOKEN", token);
+    } else {
+        cmd.env("GH_ENTERPRISE_TOKEN", token);
+    }
+    let mut child = cmd.spawn().map_err(|_| failed())?;
 
     // A closed pipe or timeout can follow an accepted PUT. Leave the intent for
     // read-back on retry. Never report the child environment or its raw diagnostics.

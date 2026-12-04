@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_config::{Config, ImplementorPool, TierModels};
 use hgl_ai_proto::{Family, HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
 use crate::bot::{self, Comment};
-use crate::exec::{self, Gh};
+use crate::exec::Gh;
+use crate::forge::{Forge, OpenPull};
 use crate::{Result, Settings, invalid, redacted_gh_error, state};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -309,42 +309,36 @@ fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
     }
 }
 
-async fn list(gh: &impl Gh, path: &str) -> Result<Vec<Value>> {
-    const ERROR: &str = "could not read pull requests or review comments for the worker picker";
-    let raw = gh
-        .read_bounded(path, true, 16 << 20)
-        .await
-        .map_err(redacted_gh_error(ERROR))?;
-    let pages = exec::parse_stream("worker picker", &raw).map_err(|_| invalid(ERROR))?;
-    if pages.is_empty() || pages.iter().any(|page| !page.is_array()) {
-        return Err(invalid(ERROR));
-    }
-    Ok(exec::flatten(pages))
-}
+const LIST_ERROR: &str = "could not read pull requests or review comments for the worker picker";
 
-fn matches_branch(pr: &Value, full: &str, branch: &str) -> bool {
-    pr["state"] == "open"
-        && pr["draft"] == false
-        && pr["head"]["ref"] == branch
-        && pr["head"]["repo"]["full_name"]
-            .as_str()
+fn matches_branch(pr: &OpenPull, full: &str, branch: &str) -> bool {
+    !pr.draft
+        && pr.branch == branch
+        && pr
+            .head_repo
+            .as_deref()
             .is_some_and(|r| r.eq_ignore_ascii_case(full))
 }
 
 async fn head_still_open(
-    gh: &impl Gh,
+    forge: &impl Forge,
+    repo: &str,
     full: &str,
     number: u64,
     branch: &str,
     head: &str,
 ) -> Result<bool> {
     const ERROR: &str = "could not confirm the open pull request for the worker picker";
-    let raw = gh
-        .read_bounded(&format!("repos/{full}/pulls/{number}"), false, 1 << 20)
+    let pr = forge
+        .pull_identity(repo, number)
         .await
-        .map_err(redacted_gh_error(ERROR))?;
-    let pr: Value = serde_json::from_str(&raw).map_err(|_| invalid(ERROR))?;
-    Ok(matches_branch(&pr, full, branch) && pr["head"]["sha"] == head)
+        .map_err(redacted_gh_error(ERROR))?
+        .pr;
+    Ok(pr.state == "open"
+        && !pr.draft
+        && pr.branch == branch
+        && pr.head_is_on(full)
+        && pr.head == head)
 }
 
 async fn waiting_on_review<'a>(
@@ -376,50 +370,38 @@ async fn waiting_on_review<'a>(
     }
     for (repo, branches) in by_repo {
         let full = settings.full(repo);
-        let pulls = list(gh, &format!("repos/{full}/pulls?state=open&per_page=100")).await?;
+        let forge = crate::forge::for_repo(gh, settings, repo)?;
+        let pulls = forge
+            .open_pulls(repo)
+            .await
+            .map_err(redacted_gh_error(LIST_ERROR))?;
         for branch in branches {
             let mut matching = pulls.iter().filter(|pr| matches_branch(pr, &full, branch));
             let Some(pr) = matching.next() else { continue };
             if matching.next().is_some() {
                 continue;
             }
-            let (Some(number), Some(head)) = (pr["number"].as_u64(), pr["head"]["sha"].as_str())
-            else {
-                continue;
-            };
+            let (number, head) = (pr.number, pr.head.as_str());
             if number == 0 || hgl_ai_proto::check_head(head).is_err() {
                 continue;
             }
-            let comments = list(
-                gh,
-                &format!("repos/{full}/issues/{number}/comments?per_page=100"),
-            )
-            .await?;
-            let trusted: Vec<_> = comments
-                .iter()
-                .map(Comment::from_rest)
+            let comments = forge
+                .comment_records(repo, number)
+                .await
+                .map_err(redacted_gh_error(LIST_ERROR))?;
+            let trusted: Vec<Comment> = comments
+                .into_iter()
+                .map(|record| record.comment)
                 .filter(|c| bot::is_note_author(&c.author, &settings.note_authors))
                 .collect();
             if bot::ready_mark(&trusted, head).at.is_some()
-                && head_still_open(gh, &full, number, branch, head).await?
+                && head_still_open(&forge, repo, &full, number, branch, head).await?
             {
                 waiting.insert((repo, branch));
             }
         }
     }
     Ok(waiting)
-}
-
-#[derive(Deserialize)]
-struct Issue {
-    state: String,
-    labels: Vec<Label>,
-    #[serde(default)]
-    pull_request: Option<serde_json::Value>,
-}
-#[derive(Deserialize)]
-struct Label {
-    name: String,
 }
 
 /// Fetch a bounded issue snapshot and live fleet state; no writes or reservations.
@@ -435,13 +417,14 @@ pub async fn recommend(
     if issue == 0 || !settings.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) {
         return Err(invalid("issue must be in a configured repository"));
     }
-    let path = format!("repos/{}/issues/{issue}", settings.full(repo));
-    let text = gh.read_bounded(&path, false, 1024 * 1024).await?;
-    let item: Issue = serde_json::from_str(&text).map_err(|_| invalid("invalid issue response"))?;
-    if item.state != "open" || item.pull_request.is_some() {
+    let item = crate::forge::for_repo(gh, settings, repo)?
+        .issue(repo, issue)
+        .await?
+        .ok_or_else(|| invalid("expected an open issue"))?;
+    if item.state != "open" || item.is_pull_request {
         return Err(invalid("expected an open issue"));
     }
-    let labels = item.labels.into_iter().map(|l| l.name).collect::<Vec<_>>();
+    let labels = item.labels;
     let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
     let held_by = live_holders(bus, &trees, &hosts, repo, issue).await?;
     if !held_by.is_empty() {
@@ -562,6 +545,14 @@ mod tests {
 
     fn fixtures() -> (Config, Vec<HostRecord>) {
         let mut cfg = Config::new("test");
+        cfg.models = BTreeMap::from([(
+            Family::Gpt,
+            TierModels {
+                frontier: "gpt-test-frontier".into(),
+                balanced: "gpt-test-balanced".into(),
+                fast: "gpt-test-fast".into(),
+            },
+        )]);
         cfg.github.implementor_pool.seats = ["frontier", "balanced", "excluded", "reviewer"]
             .into_iter()
             .map(|s| Seat::new(s).unwrap())
@@ -571,10 +562,10 @@ mod tests {
         let host: HostRecord = serde_json::from_value(json!({
             "host": "test", "memcap_gb": 1, "work_root_free_gb": 1, "updated_at": "now",
             "seats": [
-                {"seat":"frontier", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-astra"},
-                {"seat":"balanced", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-sol"},
-                {"seat":"excluded", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-sol"},
-                {"seat":"reviewer", "role":"reviewer", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-sol"}
+                {"seat":"frontier", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-test-frontier"},
+                {"seat":"balanced", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-test-balanced"},
+                {"seat":"excluded", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-test-balanced"},
+                {"seat":"reviewer", "role":"reviewer", "runtime":"codex", "family":"gpt", "model":"gpt-test-balanced"}
             ]
         })).unwrap();
         (cfg, vec![host])
@@ -705,7 +696,7 @@ mod tests {
                 "reason": "no eligible free seat",
                 "candidates": [
                     {"seat":"frontier", "excluded_by":"in_turn"},
-                    {"seat":"balanced", "family":"gpt", "model":"gpt-6.2-sol", "excluded_by":"task_limit"},
+                    {"seat":"balanced", "family":"gpt", "model":"gpt-test-balanced", "excluded_by":"task_limit"},
                     {"seat":"excluded", "excluded_by":"configured_exclusion"},
                     {"seat":"reviewer", "excluded_by":"wrong_role"},
                     {"seat":"offline", "excluded_by":"no_live_record"},
@@ -728,14 +719,16 @@ mod tests {
         let head = "1".repeat(40);
         let pushed = "2".repeat(40);
         let pull = |sha: &str| {
-            json!({"state":"open", "draft":false, "number":7,
-            "head":{"ref":"work/issue-1", "sha":sha, "repo":{"full_name":"owner/demo"}}})
+            json!({"state":"open", "draft":false, "number":7, "merged":false, "merge_commit_sha":null,
+            "mergeable":null, "mergeable_state":"unknown",
+            "head":{"ref":"work/issue-1", "sha":sha, "repo":{"full_name":"owner/demo"}},
+            "base":{"ref":"main"}})
         };
         let ready = |login: &str| {
-            json!({"user":{"login":login},
+            json!({"id":1, "user":{"login":login},
             "body":format!("[codex] Ready: demo#7 at {head}"), "created_at":"2026-01-01T00:00:00Z"})
         };
-        let sendback = json!({"user":{"login":"owner"},
+        let sendback = json!({"id":2, "user":{"login":"owner"},
             "body":"[codex] Sent back", "created_at":"2026-01-02T00:00:00Z"});
         let pull_path = "repos/owner/demo/pulls?state=open";
         let comments_path = "repos/owner/demo/issues/7/comments";
@@ -803,8 +796,20 @@ mod tests {
                 "/comments",
                 r#"{"title":"private title","body":"private body"}"#,
             );
-        for path in ["/pulls", "/comments"] {
-            let error = list(&gh, path).await.unwrap_err().to_string();
+        let (mut cfg, _) = fixtures();
+        cfg.github.owner = "owner".into();
+        cfg.github.repos = vec!["demo".into()];
+        let settings = Settings::from_config(&cfg).unwrap();
+        let forge = crate::forge::for_repo(&gh, &settings, "demo").unwrap();
+        let errors = [
+            forge.open_pulls("demo").await.map(|_| ()),
+            forge.comment_records("demo", 7).await.map(|_| ()),
+        ];
+        for error in errors {
+            let error = error
+                .map_err(redacted_gh_error(LIST_ERROR))
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("could not read pull requests or review comments"));
             assert!(!error.contains("private"));
         }
@@ -813,7 +818,7 @@ mod tests {
     #[test]
     fn configured_model_alias_can_be_preferred() {
         let (mut cfg, mut hosts) = fixtures();
-        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        hosts[0].seats[1].model = "gpt-test-terra".into();
         assert_eq!(
             selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
             "frontier"
@@ -821,7 +826,7 @@ mod tests {
         cfg.github
             .implementor_pool
             .balanced_models
-            .push("gpt-6.1-terra".into());
+            .push("gpt-test-terra".into());
         assert_eq!(
             selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
             "balanced"
@@ -832,12 +837,12 @@ mod tests {
     #[test]
     fn eligible_candidates_carry_their_live_family_and_model() {
         let (cfg, mut hosts) = fixtures();
-        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        hosts[0].seats[1].model = "gpt-test-terra".into();
         let json = serde_json::to_value(selected(&cfg, &hosts, &[])).unwrap();
         let candidates = json["candidates"].as_array().unwrap();
         let by_seat = |s: &str| candidates.iter().find(|c| c["seat"] == s).unwrap();
-        assert_eq!(by_seat("frontier")["model"], "gpt-6.2-astra");
-        assert_eq!(by_seat("balanced")["model"], "gpt-6.1-terra");
+        assert_eq!(by_seat("frontier")["model"], "gpt-test-frontier");
+        assert_eq!(by_seat("balanced")["model"], "gpt-test-terra");
         assert_eq!(by_seat("balanced")["family"], "gpt");
         assert!(by_seat("balanced")["excluded_by"].is_null());
         assert!(

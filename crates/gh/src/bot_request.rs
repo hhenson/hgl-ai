@@ -2,10 +2,14 @@
 use std::time::Duration;
 
 use crate::{
-    Result, Settings,
+    Error, Result, Settings,
     bot::{self, BotView, Comment, Review},
     exec::{self, Gh},
-    gate, invalid,
+    forge::{
+        CommentOutcome, Forge as _, ForgeProvider, ForgeWrite as _, RoleCredential,
+        github::GithubForge,
+    },
+    invalid,
     lock::{LandLock, holder},
 };
 use hgl_ai_bus::Bus;
@@ -60,17 +64,59 @@ pub fn body(head: &str) -> String {
     format!("{}\n\n<!-- hgl-ai-bot-request:v1 {head} -->", bot::REQUEST)
 }
 
-/// Reject a fleet or other credential before any owner action or decision record.
-pub async fn verify_owner<G: Gh>(gh: &G, s: &Settings) -> Result<()> {
-    let user = exec::get(gh, "user").await?;
-    let login = user["login"].as_str().unwrap_or("");
-    if login.is_empty() || !login.eq_ignore_ascii_case(&s.owner) {
+fn fleet_repo<'a>(s: &'a Settings, repo: &str) -> Result<&'a str> {
+    s.repos
+        .iter()
+        .find(|r| r.eq_ignore_ascii_case(repo))
+        .map(String::as_str)
+        .ok_or_else(|| invalid("repository is not in the fleet"))
+}
+
+/// Build an owner-authenticated GitHub adapter bound to `repo`'s resolved host and owner,
+/// refusing non-GitHub forge profiles or host-mismatched/unbound explicit owner credentials
+/// before any CLI call.
+fn owner_forge<'a, G: Gh>(gh: &'a G, s: &Settings, repo: &str) -> Result<GithubForge<'a, G>> {
+    let resolved = s.resolved_repo(repo);
+    if resolved.provider != ForgeProvider::Github {
+        return Err(Error::Unsupported("bot_request".into()));
+    }
+    let target_host = exec::host_for_resolved(&resolved)?;
+    if gh.git_read_token().is_some() {
+        match gh.token_host() {
+            Some(bound) if bound.eq_ignore_ascii_case(target_host) => {}
+            Some(bound) => {
+                return Err(Error::Auth(format!(
+                    "pinned owner GitHub credential for {bound} cannot be used for {target_host}"
+                )));
+            }
+            None => {
+                return Err(Error::Auth(format!(
+                    "explicit owner GitHub credential must be bound to {target_host}"
+                )));
+            }
+        }
+    }
+    // Bot requests intentionally use the owner's `gh` login rather than the coordinator role token.
+    GithubForge::from_resolved(gh, resolved, RoleCredential::default())
+}
+
+async fn verify_owner_with_forge<G: Gh>(forge: &GithubForge<'_, G>) -> Result<()> {
+    let login = forge.authenticated_login().await?;
+    let expected = forge.resolved().owner.as_str();
+    if login.is_empty() || !login.eq_ignore_ascii_case(expected) {
         return Err(invalid(format!(
-            "authenticated GitHub login {login:?} is not configured owner {:?}",
-            s.owner
+            "authenticated GitHub login {login:?} is not configured owner {expected:?}"
         )));
     }
     Ok(())
+}
+
+/// Reject a fleet or other credential before any owner action or decision record, bound to
+/// `repo`'s resolved host and owner login (or refuse unsupported profiles before acting).
+pub async fn verify_owner<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<()> {
+    let repo = fleet_repo(s, repo)?;
+    let forge = owner_forge(gh, s, repo)?;
+    verify_owner_with_forge(&forge).await
 }
 
 fn validate<'a>(s: &'a Settings, repo: &str, pr: u64, head: &str) -> Result<&'a str> {
@@ -107,8 +153,13 @@ pub(crate) async fn enqueue(
     }
 }
 
-async fn still_open<G: Gh>(gh: &G, s: &Settings, repo: &str, pr: u64, head: &str) -> Result<bool> {
-    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
+async fn still_open_with_forge<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    let pull = forge.fetch_pr(repo, pr).await?;
     Ok(!pull.merged && pull.state == "open" && !pull.draft && pull.head == head)
 }
 
@@ -116,6 +167,46 @@ fn refused(repo: &str, pr: u64) -> Request {
     Request::Refused(format!(
         "{repo}#{pr} is closed, merged, a draft, or its head moved"
     ))
+}
+
+async fn check_with_forge<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Request> {
+    let comments: Vec<Comment> = forge
+        .issue_comments_raw(repo, pr)
+        .await?
+        .iter()
+        .map(Comment::from_rest)
+        .collect();
+    let owner = forge.resolved().owner.as_str();
+    let marker = format!("<!-- hgl-ai-bot-request:v1 {head} -->");
+    if let Some(c) = comments
+        .iter()
+        .find(|c| c.author.eq_ignore_ascii_case(owner) && c.body.contains(&marker))
+    {
+        if c.created_at.is_empty() {
+            return Err(invalid("owner request comment lacks created_at"));
+        }
+        return Ok(Request::Recorded(c.created_at.clone()));
+    }
+    let reviews: Vec<Review> = forge
+        .pull_reviews_raw(repo, pr)
+        .await?
+        .iter()
+        .map(Review::from_rest)
+        .collect();
+    let view = BotView::of(&s.review_bot, &comments, &reviews);
+    if view.clean_on(head) || view.findings_on(head) || view.running_on(head) {
+        return Ok(Request::Already);
+    }
+    if !still_open_with_forge(forge, repo, pr, head).await? {
+        return Ok(refused(repo, pr));
+    }
+    Ok(Request::Needed)
 }
 
 pub async fn check<G: Gh>(
@@ -129,36 +220,8 @@ pub async fn check<G: Gh>(
         return Ok(Request::Refused("review bot is disabled".into()));
     }
     let repo = validate(s, repo, pr, head)?;
-    let path = format!("repos/{}/issues/{pr}/comments?per_page=100", s.full(repo));
-    let comments: Vec<Comment> = exec::get_list(gh, &path)
-        .await?
-        .iter()
-        .map(Comment::from_rest)
-        .collect();
-    let marker = format!("<!-- hgl-ai-bot-request:v1 {head} -->");
-    if let Some(c) = comments
-        .iter()
-        .find(|c| c.author.eq_ignore_ascii_case(&s.owner) && c.body.contains(&marker))
-    {
-        if c.created_at.is_empty() {
-            return Err(invalid("owner request comment lacks created_at"));
-        }
-        return Ok(Request::Recorded(c.created_at.clone()));
-    }
-    let path = format!("repos/{}/pulls/{pr}/reviews?per_page=100", s.full(repo));
-    let reviews: Vec<Review> = exec::get_list(gh, &path)
-        .await?
-        .iter()
-        .map(Review::from_rest)
-        .collect();
-    let view = BotView::of(&s.review_bot, &comments, &reviews);
-    if view.clean_on(head) || view.findings_on(head) || view.running_on(head) {
-        return Ok(Request::Already);
-    }
-    if !still_open(gh, s, repo, pr, head).await? {
-        return Ok(refused(repo, pr));
-    }
-    Ok(Request::Needed)
+    let forge = owner_forge(gh, s, repo)?;
+    check_with_forge(&forge, s, repo, pr, head).await
 }
 
 /// Do not use GitHub while the coordinator's rate-limit hold is active.
@@ -188,8 +251,9 @@ pub async fn request<G: Gh>(
         return Ok(Request::Refused("review bot is disabled".into()));
     }
     let repo = validate(s, repo, pr, head)?;
+    let forge = owner_forge(gh, s, repo)?;
     check_hold(bus).await?;
-    verify_owner(gh, s).await?;
+    verify_owner_with_forge(&forge).await?;
     let lock = LandLock::acquire_named(
         bus,
         &format!("lock.bot.{repo}.{pr}"),
@@ -199,24 +263,34 @@ pub async fn request<G: Gh>(
     .await?;
     let result = async {
         check_hold(bus).await?;
-        let state = check(gh, s, repo, pr, head).await?;
+        let state = check_with_forge(&forge, s, repo, pr, head).await?;
         let (created, outcome) = match state {
             Request::Recorded(created) => (created, Request::Already),
             Request::Needed => {
                 lock.confirm("bot review request intent").await?;
                 enqueue(bus, s, repo, pr, head).await?;
                 check_hold(bus).await?;
-                if !still_open(gh, s, repo, pr, head).await? {
+                if !still_open_with_forge(&forge, repo, pr, head).await? {
                     lock.confirm("obsolete bot request intent removal").await?;
                     bus.state_del(&intent_key(repo, pr, head)).await?;
                     return Ok(refused(repo, pr));
                 }
                 check_hold(bus).await?;
                 lock.confirm("bot review request").await?;
-                let posted = exec::write(gh, "POST", &format!("repos/{}/issues/{pr}/comments", s.full(repo)), &[("body", &body(head))]).await?;
-                let created = posted["created_at"].as_str().filter(|s| !s.is_empty())
-                    .ok_or_else(|| invalid("request posted but response lacks created_at; retry to recover its decision record"))?;
-                (created.to_string(), Request::Posted)
+                let created = match forge
+                    .post_comment_unless_declined(repo, pr, &body(head))
+                    .await?
+                {
+                    CommentOutcome::Posted(posted) => posted.created_at.ok_or_else(|| {
+                        invalid(
+                            "request posted but response lacks created_at; retry to recover its decision record",
+                        )
+                    })?,
+                    CommentOutcome::Declined => {
+                        return Err(invalid("the forge declined the bot review request comment"));
+                    }
+                };
+                (created, Request::Posted)
             }
             other => {
                 lock.confirm("obsolete bot request intent removal").await?;
@@ -225,8 +299,15 @@ pub async fn request<G: Gh>(
             }
         };
         lock.confirm("bot request decision record").await?;
-        let line = format!("{created} {}: bot review request for {repo}#{pr} at {head} (owner action)", s.controller);
-        hgl_ai_owner::decision_once(bus, &line).await.map_err(|e| invalid(format!("request posted but decision log failed; retry to recover: {e}")))?;
+        let line = format!(
+            "{created} {}: bot review request for {repo}#{pr} at {head} (owner action)",
+            s.controller
+        );
+        hgl_ai_owner::decision_once(bus, &line).await.map_err(|e| {
+            invalid(format!(
+                "request posted but decision log failed; retry to recover: {e}"
+            ))
+        })?;
         lock.confirm("bot request intent removal").await?;
         bus.state_del(&intent_key(repo, pr, head)).await?;
         Ok(outcome)
@@ -275,7 +356,7 @@ pub async fn pass<G: Gh>(
         pending.insert((intent.repo.clone(), intent.pr, intent.head.clone()));
         check_hold(bus).await?;
         let result = if dry_run {
-            match verify_owner(gh, s).await {
+            match verify_owner(gh, s, &intent.repo).await {
                 Ok(()) => check(gh, s, &intent.repo, intent.pr, &intent.head).await,
                 Err(e) => Err(e),
             }
@@ -308,7 +389,7 @@ pub async fn pass<G: Gh>(
         }
         check_hold(bus).await?;
         let result = if dry_run {
-            match verify_owner(gh, s).await {
+            match verify_owner(gh, s, &row.repo).await {
                 Ok(()) => check(gh, s, &row.repo, row.number, &row.head).await,
                 Err(e) => Err(e),
             }
@@ -367,10 +448,10 @@ mod tests {
     async fn rejects_other_authentication() {
         let (s, _) = setup("[]", "[]");
         let gh = FakeGh::default().on("api user", r#"{"login":"fleet"}"#);
-        assert!(verify_owner(&gh, &s).await.is_err());
+        assert!(verify_owner(&gh, &s, "alpha").await.is_err());
         assert_eq!(gh.calls().len(), 1);
         let gh = FakeGh::default().on("api user", r#"{"login":"Owner"}"#);
-        verify_owner(&gh, &s).await.unwrap();
+        verify_owner(&gh, &s, "alpha").await.unwrap();
     }
     #[tokio::test]
     async fn exact_owner_marker_only() {

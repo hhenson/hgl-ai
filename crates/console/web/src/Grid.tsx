@@ -93,13 +93,15 @@ function Link(p: ICellRendererParams<Row> & { href: string; secondary?: { field:
 }
 
 export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef<Row>[] {
-  return def.columns.map((c) => {
+  return def.columns.map((c, index) => {
     const numeric = c.kind === "num" || c.kind === "rank" || c.kind === "age";
     const col: ColDef<Row> = {
       field: c.field,
       headerName: c.header,
       headerTooltip: c.tip,
       minWidth: width(c, rows),
+      // The identity column stays in view while a wide grid scrolls sideways.
+      pinned: index === 0 ? "left" : undefined,
       // A position or an age moves without the value being news.
       enableCellChangeFlash: c.kind !== "rank" && c.kind !== "age",
       filter: numeric ? "agNumberColumnFilter" : "agTextColumnFilter",

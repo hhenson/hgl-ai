@@ -2,6 +2,14 @@
 
 import type { Viewer } from "./hub";
 
+/** One repository's resolved public link metadata from the server. */
+export interface ForgeLink {
+  /** The repository's owner on its forge. */
+  owner: string;
+  /** The forge's web root; issue, pull request and commit links are built under it. */
+  web_base: string;
+}
+
 export interface Session {
   user: string;
   csrf: string;
@@ -11,10 +19,11 @@ export interface Session {
   hosts_ttl_secs: number;
   /** `[owner] timezone`: IANA zone for display. */
   timezone?: string;
-  /** `[github] owner`: the page links issues and pull requests there. */
-  github_owner?: string;
   /** `[github] repos`: the page shows a landing only of one of these. */
   github_repos?: string[];
+  /** Resolved public per-repository link metadata: `<repo>` -> owner and web root.
+   *  Repositories absent here, or with an empty web root, link nothing. */
+  forge_links?: Record<string, ForgeLink>;
   work_labels?: Record<string, Partial<Record<"ready" | "priority" | "blocked" | "claimed" | "pr-ready", string>>>;
 }
 
@@ -153,6 +162,14 @@ export type TurnTarget =
   | { kind: "inbox" }
   | { kind: "tree"; repo: string; issue: number; review: boolean };
 
+/** The thinking text a runtime exposed, redacted and bounded by the bridge (phase 4). */
+export interface TurnThinking {
+  kind: "summary" | "full" | "none" | string;
+  runtime: string;
+  text: string;
+  truncated?: boolean;
+}
+
 export interface TurnRecord {
   v: number;
   id: string;
@@ -172,6 +189,7 @@ export interface TurnRecord {
   actions: TurnAction[];
   summary?: string;
   error?: string;
+  thinking?: TurnThinking;
   runbook?: { key: string; revision: number };
   files_changed?: number;
 }
@@ -189,6 +207,19 @@ export interface TurnPage {
   entries: TurnRecord[];
 }
 
+/** The record as Rust serializes it: empty `trigger` and `actions` vectors are omitted. */
+export type TurnRecordWire = Omit<TurnRecord, "trigger" | "actions"> & {
+  trigger?: TurnTrigger[];
+  actions?: TurnAction[];
+};
+
+type TurnPageWire = Omit<TurnPage, "entries"> & { entries: TurnRecordWire[] };
+
+/** The views read arrays, so restore what the wire omits for a turn with none. */
+export function normalizeTurn(r: TurnRecordWire): TurnRecord {
+  return { ...r, trigger: r.trigger ?? [], actions: r.actions ?? [] };
+}
+
 /** Completed turns in the selected window, newest first: filters and paging are the server's. */
 export function getTurns(query: Record<string, string | number> = {}) {
   const params = new URLSearchParams();
@@ -196,10 +227,14 @@ export function getTurns(query: Record<string, string | number> = {}) {
     if (value !== "" && value !== undefined) params.set(key, String(value));
   }
   const q = params.toString();
-  return request<TurnPage>(`/api/turns${q ? `?${q}` : ""}`);
+  return request<TurnPageWire>(`/api/turns${q ? `?${q}` : ""}`).then((page) => ({
+    ...page,
+    entries: page.entries.map(normalizeTurn),
+  }));
 }
 
-export const getTurn = (id: string) => request<TurnRecord>(`/api/turns/${encodeURIComponent(id)}`);
+export const getTurn = (id: string) =>
+  request<TurnRecordWire>(`/api/turns/${encodeURIComponent(id)}`).then(normalizeTurn);
 
 export function postOwner(path: string, csrf: string, fields: Record<string, string>) {
   return request<{ id: string; filed: boolean }>(path, {

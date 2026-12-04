@@ -148,6 +148,13 @@ fn profile(
             .ok_or_else(|| io::Error::other("missing seat configuration path"))?,
         false,
     )?;
+    // hgl-ai#843: `hgl-ai build` opens the configuration's directory for the shared
+    // client-relabel lock and stats the journal beside the file. Grant the directory
+    // handle and the entries' metadata; every file's data keeps its own grant.
+    let config_dir = config
+        .parent()
+        .ok_or_else(|| io::Error::other("seat configuration has no parent directory"))?;
+    run.grant_dir_open(config_dir)?;
     run.set_env("HGL_AI_CONFIG", config);
     let token = cfg.token_file().map_err(io::Error::other)?;
     let token = run.grant(&token, false)?;
