@@ -169,7 +169,8 @@ pub(crate) mod cases {
     }
 
     /// Scenario G1 (slice 2d, #920): at [`HEAD`] of `alpha`, `lib/sub` is a submodule pinned
-    /// at [`OTHER`], `README` a file, `gone` absent, and `bad` a submodule without a commit.
+    /// at [`OTHER`], `README` a file, `gone` absent, and `bad` a submodule without a full
+    /// commit id: only `lib/sub` is a pin.
     pub(crate) async fn gitlink_reads_a_submodule_pin(forge: &impl Forge) {
         assert_eq!(
             forge
@@ -181,7 +182,7 @@ pub(crate) mod cases {
         );
         assert_eq!(forge.gitlink("alpha", "README", HEAD).await.unwrap(), None);
         assert_eq!(forge.gitlink("alpha", "gone", HEAD).await.unwrap(), None);
-        assert!(forge.gitlink("alpha", "bad", HEAD).await.is_err());
+        assert_eq!(forge.gitlink("alpha", "bad", HEAD).await.unwrap(), None);
     }
 
     /// Scenario G2: a path or revision that could leave the contents read is refused before

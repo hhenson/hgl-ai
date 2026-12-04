@@ -354,17 +354,20 @@ async fn an_open_pin_pull_request_landed_by_another_sync_is_done() {
     let head = "d".repeat(40);
     bot_limit_row(&b, 60).await;
     let stale = format!("{{\"type\":\"submodule\",\"sha\":\"{}\"}}", "b".repeat(40));
-    let open = format!("[{{\"number\":60,\"head\":{{\"sha\":\"{head}\"}}}}]");
+    let open = serde_json::json!([{"number": 60, "base": {"ref": "main"}, "head": {
+        "ref": "codex/pins-compiler-cccccccc", "sha": head,
+        "repo": {"full_name": s.full("hgl-project")}}}])
+    .to_string();
     // First match wins: the wrapper's main holds an old compiler pin; the open pull
     // request's head holds the wanted ones.
-    let gh = FakeGh::default().on("pulls?state=open", &open).on(
+    let gh = FakeGh::default().on("hgl-project/pulls?head=", &open).on(
         &format!("hgl-project/contents/hgl-compiler?ref={}", "c".repeat(40)),
         &stale,
     );
     let more = pins_current_gh(60, pin_merge);
     let r = std::mem::take(&mut *more.rules.lock().unwrap());
     gh.rules.lock().unwrap().extend(r);
-    let gh = Racing::new(gh, bus(&h).await, pin_merge, "pulls?state=open", 60);
+    let gh = Racing::new(gh, bus(&h).await, pin_merge, "hgl-project/pulls?head=", 60);
     let r = crate::pins::sync(&gh, &s, Some(&b), &crate::pins::PinOpts::default(), false)
         .await
         .unwrap();

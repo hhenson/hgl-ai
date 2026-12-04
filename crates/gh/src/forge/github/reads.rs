@@ -247,17 +247,17 @@ pub(super) async fn gitlink<G: Gh>(
     gitlink_of(&v)
 }
 
-/// A contents entry's pinned commit (the GitHub and Forgejo contents APIs share the shape): a submodule's full commit id, `None` for another kind of
-/// entry; a submodule without a commit id is refused.
+/// A contents entry's pinned commit (the GitHub and Forgejo contents APIs share the shape):
+/// a submodule's full commit id; `None` for another kind of entry or a submodule entry
+/// without one, which is no pin evidence.
 pub(crate) fn gitlink_of(v: &Value) -> Result<Option<String>> {
     if v.get("type").and_then(Value::as_str) != Some("submodule") {
         return Ok(None);
     }
-    v.get("sha")
+    Ok(v.get("sha")
         .and_then(Value::as_str)
         .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-        .map(|sha| Some(sha.to_owned()))
-        .ok_or_else(|| invalid("invalid submodule entry"))
+        .map(str::to_owned))
 }
 
 #[cfg(test)]

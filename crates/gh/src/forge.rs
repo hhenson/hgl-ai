@@ -1271,7 +1271,8 @@ pub trait Forge: Sync {
     // Slice 2d (#920): the pin reads.
 
     /// The commit the submodule at `path` pins at `rev` (a commit or a branch) of `repo`, or
-    /// `Ok(None)` when `path` is not a submodule there (absent, or another kind of entry).
+    /// `Ok(None)` when no pin is read there: `path` absent, another kind of entry, or a
+    /// submodule entry without a full commit id (no evidence).
     fn gitlink(
         &self,
         repo: &str,
