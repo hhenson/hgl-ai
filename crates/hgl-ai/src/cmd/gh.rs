@@ -1,7 +1,7 @@
 //! `hgl-ai gh`: GitHub services and gates (crates/gh). Gates exit 3 with one line when they
 //! are not satisfied; every command has `--dry-run`, which reads GitHub and changes nothing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
@@ -289,6 +289,8 @@ struct VerdictArgs {
     /// The task's issue (default: the tree registered for the PR head branch, else PR).
     #[arg(long)]
     issue: Option<u64>,
+    /// The body as text. A body that is only a path to an existing file is refused: pass
+    /// the text itself, or read a file with `--body-file`.
     #[arg(long)]
     body: Option<String>,
     /// A file with the body; `-` reads standard input.
@@ -319,9 +321,27 @@ struct SignoffArgs {
 }
 
 impl VerdictArgs {
+    /// The body from `--body` (literal text) or `--body-file` (`-` reads standard input).
+    /// Reading a file is explicit: a literal body that is only the name of an existing
+    /// file is refused, because it is almost always a file meant for `--body-file`.
     fn body(&self) -> anyhow::Result<String> {
+        self.body_from(Path::new(""))
+    }
+
+    fn body_from(&self, base: &Path) -> anyhow::Result<String> {
         match (&self.body, &self.body_file) {
-            (Some(b), _) => Ok(b.clone()),
+            (Some(b), _) => {
+                if let Some(path) = existing_path(b, base) {
+                    anyhow::bail!(
+                        "--body is the path of an existing file ({}): it is posted literally. \
+                         Pass the text itself, or read the file with --body-file {} \
+                         (or --body-file - for standard input)",
+                        path.display(),
+                        path.display()
+                    );
+                }
+                Ok(b.clone())
+            }
             (None, Some(p)) if p.as_os_str() == "-" => {
                 Ok(std::io::read_to_string(std::io::stdin())?)
             }
@@ -330,6 +350,18 @@ impl VerdictArgs {
             (None, None) => anyhow::bail!("give --body or --body-file"),
         }
     }
+}
+
+/// The path `body` names when the whole body is one line and that line names an existing
+/// file or directory. Relative names resolve against `base`; production passes the working
+/// directory, and the tests pass a temporary one.
+fn existing_path(body: &str, base: &Path) -> Option<PathBuf> {
+    let line = body.trim();
+    if line.is_empty() || line.contains('\n') {
+        return None;
+    }
+    let path = base.join(line);
+    path.exists().then_some(path)
 }
 
 #[derive(Clone, Copy, clap::Subcommand)]
@@ -2151,5 +2183,51 @@ mod tests {
             .is_err(),
             "--dry-run and --write-baseline must be mutually exclusive"
         );
+    }
+
+    fn verdict_args(body: Option<&str>, body_file: Option<&Path>) -> VerdictArgs {
+        VerdictArgs {
+            repo: "alpha".into(),
+            pr: 7,
+            head: "1f461fa77bba922fe81383df4c475feb58b7c233".into(),
+            to: Vec::new(),
+            issue: None,
+            body: body.map(str::to_string),
+            body_file: body_file.map(Path::to_path_buf),
+            class: None,
+            no_comment: false,
+            dry_run: true,
+        }
+    }
+
+    /// hgl-ai#1074: a `--body` that is only a relative path to an existing file is
+    /// refused with the option that reads it. `--body-file` reads the same path
+    /// explicitly; a normal one-line body, a multi-line body and a missing path pass
+    /// through as text.
+    #[test]
+    fn a_literal_body_that_is_a_file_path_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("review.md");
+        std::fs::write(&file, "Findings: one at src/lib.rs:10\n").unwrap();
+        let refused = verdict_args(Some("review.md"), None)
+            .body_from(d.path())
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("--body-file"), "{refused}");
+        assert!(refused.contains("review.md"), "{refused}");
+        assert_eq!(
+            verdict_args(None, Some(&file)).body_from(d.path()).unwrap(),
+            "Findings: one at src/lib.rs:10\n"
+        );
+        for body in [
+            "One finding at src/lib.rs:10",
+            "review.md\nand a second line",
+            "missing.md",
+        ] {
+            assert_eq!(
+                verdict_args(Some(body), None).body_from(d.path()).unwrap(),
+                body
+            );
+        }
     }
 }

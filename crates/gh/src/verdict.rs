@@ -472,6 +472,23 @@ mod tests {
         assert_eq!(b, "[claude] Sent back: two findings\n");
     }
 
+    /// hgl-ai#1074: a normal one-line body is posted as written, so the guard against a
+    /// path-shaped body neither rewrites nor drops text.
+    #[tokio::test]
+    async fn a_normal_one_line_body_is_posted_unchanged() {
+        let s = settings();
+        let text = "[claude] Sent back: one finding at src/lib.rs:10";
+        let gh = FakeGh::default()
+            .on("issues/7/comments?", "[]")
+            .on("-X POST", "{}");
+        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+        post_once(&forge, &s, "alpha", 7, "Sent back", HEAD, text)
+            .await
+            .unwrap();
+        let posted = gh.sent_bodies("issues/7/comments").pop().unwrap();
+        assert!(posted.starts_with(text), "{posted}");
+    }
+
     fn opts(kind: Kind) -> VerdictOpts {
         VerdictOpts {
             kind,
