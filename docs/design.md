@@ -1310,11 +1310,17 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   period) for each repository with `train = true` and without `coordinator_lands`, and
   on a fire runs the one pass `gh train <repo>` runs today. Not the server user: the
   console is a web service of that user and should not gain a path to the lander.
+  A single-user install has no account to give it (*proposed*, TIMER-17.5): there the
+  runner is a login item of the owner's login, outside Seatbelt. It calls the helper
+  directly (a new `landing_via`, accepted only on a single-user install; sudo stays the
+  rule elsewhere) and refuses a pass while the profile check has not passed.
 - **Unchanged** (*agreed*, docs/protocol.md §8): the lander account, its merge token,
   the root-owned helper and `landing.toml`, the gate under the landing lock, and the
   approval and merge at the exact gated head. The helper takes only repository, PR, head
   and main, and decides everything itself, so its caller needs no trust beyond being
-  named in sudoers.
+  named in sudoers. A single-user install has no lander account, no root-owned file and
+  no sudoers line; TIMER-17.5 has what stands in their place. The helper's interface and
+  the gate are the same there.
 - **Owner-approved changes** (*agreed*, thread `q-48e3329e`):
   1. An OS account `hgl-train`, home mode 0700.
   2. One sudoers line: `hgl-train ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND`. The
@@ -1328,10 +1334,14 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   requirement is the owner's, thread `q-48e3329e`: "the Mac single user option needs to
   have appropriate controls in place since we don't have user accounts to manage this
   with there"). On the attended single-user Mac (docs/install-profiles.md) every process
-  shares one UID, and Seatbelt around each seat and builder step is the boundary.
-  1. **No lander, no train runner** (pending the owner's confirmation in `q-48e3329e`)**.** A merge token must not share a UID with a seat.
-     `train run` refuses to start on a single-user install, and `doctor` fails a merge
-     token or a landing sudoers rule there. Trains stay on a host with accounts.
+  shares one UID, and Seatbelt around each seat and builder step is the boundary. The
+  dedicated-account decision of `q-48e3329e` is unchanged on every host that has
+  accounts.
+  1. *Withdrawn.* It read "no lander, no train runner". Thread `q-d14383b0`, HPH,
+     2026-12-03: "A Mac-only fleet needs automatic trains. Have the architect propose
+     controls for that setup.", with the note "When run in single user Mac will accept
+     some level of compromise, but it needs to be fully functional." Item 5 has the
+     controls. The number stays so that 17.2 to 17.4 read as cited.
   2. **Keys are private state.** The generator's signing key (when the hub is that Mac)
      and each service's hub credential are files of mode 0600 under the single-user
      private directory, one per service, run as login items outside Seatbelt.
@@ -1345,8 +1355,41 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
      (TIMER-16); a worker or reviewer on the same Mac cannot sign
      as the controller. The hub runs role accounts, which single-user clients already
      require.
-  5. **Fires stay harmless.** With no train runner there, a fire on this host starts
-     only a tick, a note or a builder's own action inside its Seatbelt step.
+  5. **Trains run there under seven controls** (thread `q-2a8bbe4a`, HPH, 2026-12-03:
+     "accept a: Seatbelt only: lander and runner as login items, token as private state
+     denied to every profile, a Mac-only token with an expiry, an alert on any
+     unrecorded merge. No sudo, no account."). The merge token approves as the owner,
+     and on this Mac only the Seatbelt profile stands between a seat and it; §11.8 has
+     the compromises accepted with that.
+     1. **Lander and runner are login items outside Seatbelt**, each its own process
+        with its own hub user, as the other services are (17.2). No sudo, no account
+        and no listening socket: they are reached only through the hub.
+     2. **Lander state is private state.** The merge token, the lander's hub
+        credential, `landing.toml` and the runner's copy of the bot token are files of
+        mode 0600 in a lander directory, mode 0700, under the single-user private
+        directory. The helper alone reads the token, and it is never in an argument
+        list.
+     3. **The profiles deny it, and the check proves it.** Seat and builder-step
+        profiles deny reading that directory, writing `landing.toml`, the installed
+        binary, the helper and the launch items, and signalling or inspecting the
+        helper and the runner. The profile check has a probe line for each, also
+        through `asuser`. A failed check stops the launcher and stops the runner: no
+        pass runs on an unproven profile.
+     4. **The hub's store and signing seeds are private state too** when the hub is
+        this Mac, since the gate reads its receipts and verdicts from them.
+     5. **The runner calls the helper directly** (§10.6, "Where train steps run"). The
+        helper is unchanged: it takes repository, PR, head and main and applies the
+        gate under the landing lock itself. A controller seat's `gh land` goes to the
+        runner as a request through the hub; a worker's is refused (ACCESS-20).
+     6. **A token for this Mac only**: a fine-grained PAT of its own, for the fleet's
+        repositories only, with an expiry. `doctor` fails on a token with no expiry,
+        one a profile can read, or one outside the lander directory.
+     7. **Detection.** The coordinator matches every merge on `main` and every owner
+        approval to a landing record and alerts the owner's feed on one without. This
+        is the check on a token used outside the helper.
+
+     A fire on this host starts a tick, a note, a builder's own action inside its
+     Seatbelt step, or a train pass under these controls.
 
 ### 10.7 Observability and alerts
 
@@ -1609,8 +1652,33 @@ Unit, on scripted time:
   actions refused; a fire signed by another key ignored (PC-12);
 - bodies and `detail` bounded and redacted (PC-4);
 - misfire rules: `once`, `skip`, a late one-shot;
-- TIMER-17: `train run` refuses a single-user install; the profile check
-  lists each denial (the denials themselves run in the macOS integration tier);
+- TIMER-17: the profile check lists each denial of 17.3 and of 17.5 control 3 (the
+  denials themselves run in the macOS integration tier); the runner refuses a pass
+  while the check has not passed; the direct call is refused on an install that is not
+  single-user; `doctor` fails a token with no expiry, one a profile can read and one
+  outside the lander directory; a worker seat's `gh land` request is refused and a
+  controller seat's reaches the runner; a merge on `main` with no landing record
+  raises the alert of control 7;
+- TIMER-17, the native Mac check, live in the owner's login (the service user cannot
+  test the launchd lines):
+  1. `hgl-ai doctor` passes with the new probe lines, none SKIP, in the seat and the
+     builder-step profile and through `asuser`.
+  2. From inside a seat profile: reading the token fails, running the helper fails
+     closed and prints no secret (PC-4), and writing `landing.toml`, the binary or a
+     launch item fails.
+  3. A train end to end on a test repository: an agent's PR with a clean receipt from
+     another family and a macOS verdict. `timer list` shows `train-<repo>` armed;
+     within one period the PR is merged, the approval's `commit_id` is the head,
+     `landed.log` has the line and the landing names the fire's `seq`.
+  4. Refusals: a PR with no receipt does not land; a push after the gate is refused
+     (PC-1); `hold` defers; a receipt sent from a worker's profile in a reviewer's
+     name does not count (PC-12), or is recorded as the hgl-ai#141 limit.
+  5. Restart: log out and in; the items return, the timer is armed, at most one
+     catch-up fire. Kill the runner in a pass: one merge, the lease recovers (PC-10).
+  6. The controller seat's `gh land` lands through the runner; a worker seat's request
+     is refused.
+  7. `timer fire`, `pause` and `resume` on `train-<repo>`; a merge made by hand with
+     the token raises the alert of control 7;
 - the bridge: an expired timer note takes no turn; several fires of one timer give one;
   a `tick` from `timer` releases the deferred batch;
 - the runner with scripted GitHub: a fire gives one pass; a pass past `max_run` gives
@@ -2006,9 +2074,11 @@ duplicate pushes.
   - A live `gh bump` needs the owner's sign-in (`owner_client`,
     crates/hgl-ai/src/cmd/gh/bump.rs) and stays the owner's own command.
   - Train steps on a timer stay the train runner's (§10.6).
-  - A single-user Mac has no lander (TIMER-17.1). A controller served there has
-    every verb but `land`, `merge-if-clean` and the train's; they need a host with
-    the lander.
+  - On a single-user Mac the train runner alone calls the lander's helper
+    (TIMER-17.5, control 5). A controller seat's `gh land` there goes to the runner
+    as a request through the hub, and a worker's is refused. `merge-if-clean` and
+    the train's edits reach the same helper and take the same route; the ruling
+    names `land` alone, so that sentence is this section's proposal.
 - **ACCESS-24 — Grants** (*proposed*). Every path is the JetStream API through a
   service the `HUB` account exports (crates/install/src/users/accounts.rs); no
   stream export, object store or push consumer is used. A KV read is a direct get
@@ -2787,11 +2857,35 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 | Provisioning at every hub start (TIMER-20, hgl-ai#749) | also makes `HGL_GH_OPS` and `HGL_GH_LEDGER` (step 2), and `HGL_GH` and `HGL_GH_REQ` with `gh-reads` (step 8) |
 | Train runner under `hgl-train` (§10.6) | unchanged by this design; it adds its calls to the ledger |
 | Alerts (TIMER-14) | the same form and the owner's feed |
-| Single-user Mac (TIMER-17) | holds no merge token and runs no train runner (TIMER-17.1). Its bridge, and the coordinator where that Mac is the hub, are login items outside Seatbelt; their tokens are private state as TIMER-17.2 and 17.3 have the services' keys, denied to every seat and builder-step profile from step 11 |
+| Single-user Mac (TIMER-17) | holds a merge token of its own and runs the train runner under the seven controls of TIMER-17.5 (17.1 is withdrawn). The lander, the runner, its bridge, and the coordinator where that Mac is the hub, are login items outside Seatbelt; their tokens are private state as TIMER-17.2, 17.3 and 17.5 have it, denied to every seat and builder-step profile from step 11. The compromises accepted with it are below |
 | Timers | the mirror's passes are service loops and stay internal (§10's migration); a controller's "look again later" is its own timer |
 
 Neither service is built inside the other, and the mirror is not sliced before
 hgl-ai#749.
+
+**Compromises on a single-user Mac** (*agreed* as part of option a, thread
+`q-2a8bbe4a`; the requirement's note, thread `q-d14383b0`: "will accept some level of
+compromise, but it needs to be fully functional").
+
+- One layer. The hgl-ai#404 verdict stands as written: "none found", not "none
+  exists". A Seatbelt escape, or any other program run in the owner's login, can read
+  the merge token and then approve and merge in the listed repositories, from any
+  machine, until the token is revoked.
+- The helper, its configuration and the hub's store are writable by the owner's UID.
+  Their integrity rests on the same layer.
+- Detection (TIMER-17.5, control 7) is after the fact, and a process that has escaped
+  could stop the coordinator.
+- Seats on one Mac share a bridge and a hub credential. Whether a worker profile can
+  publish another seat's receipt there is the existing limit of hgl-ai#141 and §11; a
+  train on this Mac makes it reachable to a merge. Line 4 of the native Mac check
+  (§10.9) measures it.
+- Attended only: trains run while the owner is logged in and the Mac is awake (the
+  main-node rule of hgl-ai#412).
+- The profile probe is rerun in the owner's login after every macOS update (the
+  hgl-ai#412 rule). Until it passes, no seat and no train pass starts.
+
+Not taken: the lander alone in a hidden role account (option b of hgl-ai#799). The
+helper's interface is the same in both, so it can follow without a redesign.
 
 ### 11.9 Decisions (owner)
 
@@ -2837,7 +2931,7 @@ integration tier (hgl-ai#305).
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; a worker's comment on another task's issue is posted, stamped with its seat, and the eleventh in an hour on one item is refused; with nine slots taken, two commands at once (live for the compare-and-set): one posts the tenth and the other is refused with nothing posted; a bridge stopped after reserving and before posting, replaced by another: the command asked again posts once on the reserved slot, and stopped after posting it finds the marker and posts nothing; under scripted time: a slot reserved at minute 0 and posted at minute 9 counts until minute 69, so with ten such an eleventh command at minute 61 is refused and one at minute 70 is admitted; a `reserved` slot never sent is gone after 10 min and its command reserves again; a `sending` slot counts while unresolved, with one alert at 10 min, and becomes `posted` at the comment's creation time when the marker is found; with nine posted and the tenth `sending` from minute 0, a command at minute 11 is refused, the original is published at minute 12, and the seat has ten comments in the hour, not eleven; that slot frees at minute 72; one `released` by a refused call does not count; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs; `work reply` and `work rerun` from a seat holding two trees act on the turn's task; a batch receipt whose signed `review` note lists two members posts findings on both at their listed heads; a finding naming a pull request the note does not list, a listed member at another head, a second pull request at a listed member's commit, and a member written into the batch's state by a seat user and absent from the note are each refused; with a note that lists no members, findings are admitted on the draft alone |
 | ACCESS-14 | each of the four states: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits; a push whose new commit does not descend from `old` is refused in every state, and no command of the catalogue rewinds a branch; an implementor role of a repository with a train set to `deny`: `doctor` reports an error naming hgl-ai#860 and the bridge starts no turn for it, while the same role in `observe` and a reviewer in `deny` on that host start; the same role of a repository with no train starts in `deny`; the reset's own cases are hgl-ai#860's (docs/design-train-reset.md) |
 | ACCESS-19 | an `assign` with a bad signature makes no task record; a turn cannot name another task's pull request in a task operation; after a sendback to another seat and that seat's first push, the former seat's bridge's push is refused, reported to the controller, and the branch is not rewritten |
-| ACCESS-20 | with no GitHub credential in the controller's process: `approve`, `sendback`, `pins sync` and `train status` give today's results through the endpoint; a bridge restart during `land` after the merge finishes the remaining steps once; `--detach` and `gh wait ID` return a `release watch`'s result; a detached watch with its turn ended: a draining bridge exits only after it; a killed bridge's successor finds it in `run.`, takes the runner field once (two successors: one), watches to the original deadline under scripted time and writes the result `gh wait ID` then returns; the old bridge alive at its successor's first look and killed after it: the successor's next minute's look takes the watch, with no third bridge started, and `gh wait ID` does not stay `started` past the deadline; live, under the bridge's own grant: it reads its `run.` key, and a watch starting while another completes leaves exactly the running ids in the list; a deadline that passed with no runner is `failed` with one alert; a live `bump` is refused by the bridge and `bump --dry-run` runs; on a single-user install `land` is refused, naming the reason |
+| ACCESS-20 | with no GitHub credential in the controller's process: `approve`, `sendback`, `pins sync` and `train status` give today's results through the endpoint; a bridge restart during `land` after the merge finishes the remaining steps once; `--detach` and `gh wait ID` return a `release watch`'s result; a detached watch with its turn ended: a draining bridge exits only after it; a killed bridge's successor finds it in `run.`, takes the runner field once (two successors: one), watches to the original deadline under scripted time and writes the result `gh wait ID` then returns; the old bridge alive at its successor's first look and killed after it: the successor's next minute's look takes the watch, with no third bridge started, and `gh wait ID` does not stay `started` past the deadline; live, under the bridge's own grant: it reads its `run.` key, and a watch starting while another completes leaves exactly the running ids in the list; a deadline that passed with no runner is `failed` with one alert; a live `bump` is refused by the bridge and `bump --dry-run` runs; on a single-user install a worker seat's `land` is refused, naming the reason, and a controller seat's reaches the train runner as a request through the hub (TIMER-17.5, control 5) |
 | ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); `git push` in a tree fails without a prompt. A login with a reviewer in `deny` and an implementor in `observe`: the reviewer's launch has an empty `GH_CONFIG_DIR` and fails `gh auth token`, the implementor's still works. Linux provider launch: with `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `XDG_CONFIG_HOME` and `HGL_AI_HUB_CREDENTIAL` in the bridge's environment the turn holds none of them; with a system Git configuration naming a credential helper, `git credential fill` in the launch still gives nothing |
 | ACCESS-21 | an interactive controller started with a synthetic `GH_TOKEN` and a sign-in directory in the parent environment and in the tmux server's: in `deny` the launch holds neither; its `gh approve` is made by the keeper; a session of an older policy is refused by `attach`, `note wait` and an asking verb, and fails `doctor`; a process with `HGL_AI_SEAT` and no policy record is refused; the session writes no `HGL_HOSTS` record |
 | ACCESS-27 | integration tier. In a seat's container and in a seat's Seatbelt profile: canaries standing for `token_file`, the bridge's hub key, the login's home and another seat's tree and endpoint token cannot be read, and the probe's second part passes; the same canaries made readable fail it and the seat does not start; the turn's own checkout, scratch and endpoint work, and `work checkpoint` through `ready` succeeds from inside; the task record, the marks and the turn's lock can be neither read nor written from the turn, on both platforms; a reviewer's turn runs `git status`, `git log` and `git diff` of the reviewed `main` against the assigned head from its Git view; an implementor's turn edits one file and runs `work checkpoint`, after which `git status` is clean and `git diff` empty in that turn; a turn cannot write an object, a ref, the configuration or a hook; two seats whose trees are worktrees of one clone, in Podman and in Seatbelt: neither can read the other's index, `HEAD`, branch ref or an unpushed commit's object, nor the clone's own directory; a `decision add` and a `status post` made in a confined turn appear as typed actions in the completed turn record, and no `turn-audit.jsonl` is needed; a worker's turn cannot reach the controller's endpoint; live: the turn's credential reads the public prefixes and is refused a write to `op.`, `id.`, `it.`, `pend.`, `cm.`, `run.` and `rerun.` and a publish on `hgl.gh.led.>`; a host whose turns still use the bridge's hub user is not reported isolated |
