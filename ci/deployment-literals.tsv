@@ -467,6 +467,7 @@ docs/install-profiles.md	~/.ssh/config	1	deployment	Operator guidance embeds a d
 docs/install-profiles.md	~/builder.cred	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	~/hub.token	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	~/seat.cred	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/install-profiles.md	~/.jdks/temurin-25	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install.md	.config/hgl-ai	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install.md	127.0.0.1	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install.md	127.0.0.1:4222	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

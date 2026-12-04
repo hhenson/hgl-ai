@@ -1042,6 +1042,33 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
+#### Builder JDK for Gradle recipes
+
+`recipes/hgl_jetbrains_plugin.toml` needs JDK 25. Install Eclipse Temurin's 25
+LTS Linux x64 archive user-locally for the builder account and link the stable
+`~/.jdks/temurin-25` the recipe reads; no root, host package or builder
+configuration is used. The pinned asset is
+`OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz`, SHA-256
+`760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0`. As the
+builder account (for example `hgl_build`), from its own shell:
+
+```sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Download the pinned asset from its Eclipse Adoptium release to "$work/jdk.tar.gz".
+echo "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0  $work/jdk.tar.gz" | sha256sum -c -
+mkdir -p "$HOME/.jdks/temurin-25.0.5.1_2"
+tar -xzf "$work/jdk.tar.gz" -C "$HOME/.jdks/temurin-25.0.5.1_2" --strip-components=1
+ln -sfn "$HOME/.jdks/temurin-25.0.5.1_2" "$HOME/.jdks/temurin-25"
+"$HOME/.jdks/temurin-25/bin/java" -version
+```
+
+The recipe sets `JAVA_HOME` from that symlink (or `HGL_SDK_JAVA` when set) and
+fails when it is not JDK 25, so the builder service needs no `JAVA_HOME`, extra
+`PATH` or `[builder.sdk]` entry, and no restart. Optionally add `"java"` to
+`[builder] toolchains` with the symlink's `bin` on the service `PATH` to report
+the version in `hgl-ai builder list`.
+
 `client uninstall` removes the services and the skills, keeping the
 configuration unless `--purge`. Both installers take `--dry-run`, and
 `--linger` to run `loginctl enable-linger` on Linux so services survive logout.

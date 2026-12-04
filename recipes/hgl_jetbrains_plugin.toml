@@ -1,0 +1,32 @@
+# hgl_jetbrains_plugin (draft): the plugin's Gradle gate, on Linux.
+# JDK 25 is the builder account's user-local Eclipse Temurin install at
+# $HOME/.jdks/temurin-25, a stable symlink (docs/install-profiles.md, "Builder JDK
+# for Gradle recipes"); HGL_SDK_JAVA overrides it. The step sets JAVA_HOME itself
+# and fails fast when that is not JDK 25, so no builder service environment or
+# [builder.sdk] entry is needed.
+# Wrapper, IDE and verifier downloads use the builder's network and stay in its
+# Gradle home. Compiler process tests stay out: they need HGL_TEST_CLI and a
+# provisioned native SDK.
+repo = "hgl_jetbrains_plugin"
+
+[[step]]
+name = "gradle"
+run = '''
+set -eu
+: "${HOME:?HOME is not set}"
+JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}"
+export JAVA_HOME
+version="$("$JAVA_HOME/bin/java" -version 2>&1 | head -n 1)"
+echo "$version"
+case "$version" in
+  *'"25.'*) ;;
+  *) echo "hgl_jetbrains_plugin builds with JDK 25; JAVA_HOME=$JAVA_HOME is not JDK 25" >&2; exit 1 ;;
+esac
+# --no-daemon leaves no Gradle process outside the step's cap.
+./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin
+'''
+platforms = ["linux"]
+memcap_gb = 32
+time = "90m"
+parser = "lines"
+patterns = { error = ['^> Task .+ FAILED$', '^.+ > .+ FAILED$', '^e: .+$', '^[[:space:]]*error: .+$'], warning = ['^w: .+$', '^[[:space:]]*warning: .+$'] }

@@ -25,6 +25,35 @@ fn hgraph() -> Recipe {
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
+/// hgl-ai#976: the plugin's gate is the four Gradle tasks on JDK 25. The recipe
+/// sets `JAVA_HOME` from the builder account's stable user-local install, so the
+/// builder needs no service environment or `[builder.sdk]` entry.
+#[test]
+fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../recipes/hgl_jetbrains_plugin.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(r.repo, "hgl_jetbrains_plugin");
+    let plan = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        plan.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["gradle"]
+    );
+    let run = plan[0].run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
+        "{run}"
+    );
+    assert!(run.contains(r#"*'"25.'*)"#), "{run}");
+    assert!(
+        run.lines().any(
+            |l| l.trim() == "./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin"
+        ),
+        "{run}"
+    );
+}
+
 /// hgl-ai#692 review: Linux steps use the cmake and ninja `deps` provisions, so no
 /// Linux step may need them on the host PATH (that made `configure` not-run on a
 /// host without them). macOS and Windows still check their host tools.
