@@ -2345,6 +2345,7 @@ async fn a_resolve_with_a_stale_read_is_refused() {
         .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
     let forge = fx.forge(Some(&store));
     let stale = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    assert_eq!(stale.id, tid(t));
     fx.fake.thread("owner-login", "And this?", "src/a.rs", 3);
     let err = forge
         .resolve_review_thread_as_read("alpha", 7, HEAD, &stale.id, stale.seen.as_deref(), &none())
