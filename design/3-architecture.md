@@ -72,6 +72,8 @@ Solid boxes are ours. Dashed boxes are established tools we lean on.
   to the owner.
 - The forge is the record, and it does the merges. The hub is transport. Parts publish
   what they decide as events; the forge adaptor alone records them on the forge.
+- Code moves by git, never over the hub. Roles check out, commit and push; builders
+  fetch; the lander updates branches. All of them use git directly against the forge.
 - An event names no receiver. Each responder does one job: the state projector builds the
   shared picture, the usage service counts, the watcher publishes stalls, the notifier
   tells the owner. The scheduler only publishes ticks. See
