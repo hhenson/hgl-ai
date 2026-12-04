@@ -144,6 +144,7 @@ async fn shutdown_requested() {
 pub async fn run_hub(
     hub: &impl Hub,
     cfg: &Config,
+    sys: &dyn System,
     nats_server: &Path,
     nats_conf: &Path,
     wait: Duration,
@@ -157,7 +158,7 @@ pub async fn run_hub(
     let started = Instant::now();
     let provisioning = async {
         loop {
-            match hub.provision(cfg).await {
+            match hub.provision(cfg, sys).await {
                 Ok(()) => return Ok(()),
                 Err(e) if started.elapsed() >= wait => return Err(Error::Bus(e)),
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -433,7 +434,7 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         if let Some(a) = &creds.admin {
             admin_cfg.hub.token_file = a.display().to_string();
         }
-        hub.provision(&admin_cfg).await.map_err(Error::Bus)?;
+        hub.provision(&admin_cfg, sys).await.map_err(Error::Bus)?;
         sys.say("hub: stream and buckets provisioned");
     }
 
@@ -599,20 +600,31 @@ fn hub_config(sys: &dyn System) -> Result<(Config, hgl_ai_config::Server)> {
     Ok((cfg, srv))
 }
 
-/// Rewrite `nats.conf` from the registry and restart the hub when it is installed. Only
-/// in users mode; a token hub keeps its file. Returns whether the hub restarted.
+/// How [`apply_users`] made the hub serve the new registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsersApplied {
+    /// Signalled; the hub kept running and serves the new file (connections kept).
+    Reloaded,
+    /// Restarted; its start step provisions from the registry.
+    Restarted,
+    /// Not applied (a token hub, or a dry run).
+    NotApplied,
+}
+
+/// Rewrite `nats.conf` from the registry and reload or restart the hub when it is
+/// installed. Only in users mode; a token hub keeps its file.
 fn apply_users(
     sys: &dyn System,
     cfg: &Config,
     srv: &hgl_ai_config::Server,
     reg: &Registry,
-) -> Result<bool> {
+) -> Result<UsersApplied> {
     if srv.auth != HubAuth::Users {
         sys.say(
             "auth: the hub still takes its single shared token; `hgl-ai server install --users` \
              switches it to hub users (docs/install.md)",
         );
-        return Ok(false);
+        return Ok(UsersApplied::NotApplied);
     }
     let env = sys.env();
     let data_dir = env.expand(&cfg.paths.data_dir);
@@ -650,7 +662,7 @@ fn apply_users(
             format!("the hub would need a restart to apply the change: {restart_line}")
         };
         sys.say(&how);
-        return Ok(false);
+        return Ok(UsersApplied::NotApplied);
     }
     let not_applied = |what: &str, cause: Option<&crate::Error>| {
         other(format!(
@@ -668,7 +680,7 @@ fn apply_users(
             // refused the file would not start with it either.
             if sys.hub_serves(&url, &seed) {
                 done(sys, "hub: reloaded with the new users (connections kept)");
-                return Ok(true);
+                return Ok(UsersApplied::Reloaded);
             }
             return Err(not_applied("was signalled to reload", None));
         }
@@ -678,7 +690,7 @@ fn apply_users(
     match service::restart_hub(sys, srv.units) {
         Ok(true) if sys.hub_serves(&url, &seed) => {
             done(sys, "hub: restarted with the new users");
-            Ok(true)
+            Ok(UsersApplied::Restarted)
         }
         Ok(true) => Err(not_applied("was restarted", None)),
         Ok(false) => Err(not_applied(
@@ -693,8 +705,9 @@ fn apply_users(
 /// 0600) under `<config_dir>/hub-users/`, to be copied to its host. With `nkey`, the user
 /// is the holder of that public key, whose seed stays on its own host (FLEET-10), and
 /// nothing secret is written.
-pub fn user_add(
+pub async fn user_add(
     sys: &dyn System,
+    hub: &impl Hub,
     name: &str,
     role: Role,
     nkey: Option<&str>,
@@ -757,10 +770,23 @@ pub fn user_add(
         }
     };
     reg.save(sys, &data_dir)?;
-    let hub_restarted = apply_users(sys, &cfg, &srv, &reg)?;
+    let applied = apply_users(sys, &cfg, &srv, &reg)?;
+    // TIMER-20: a new `call` user's `timer-<user>` consumer. A restarted hub provisions
+    // every consumer from the registry at start; a reload keeps the hub running, so make
+    // this user's now, as the hub's admin user (the one user who may create a consumer).
+    if role.is_call() && applied == UsersApplied::Reloaded {
+        let mut admin_cfg = cfg.clone();
+        let admin = format!("{}-admin", cfg.host);
+        admin_cfg.hub.token_file = users::cred_path(&env.config_dir(), &admin)
+            .display()
+            .to_string();
+        hub.provision_timer(&admin_cfg, &[name.to_string()])
+            .await
+            .map_err(Error::Bus)?;
+    }
     Ok(UserAdded {
         cred,
-        hub_restarted,
+        hub_restarted: applied != UsersApplied::NotApplied,
     })
 }
 
@@ -1123,60 +1149,94 @@ mod tests {
     async fn precheck_rules_registers_only_a_new_owner_public_key() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux);
-        install(&f, &FakeHub::up(), &ServerOpts::default())
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        assert!(
+            user_add(
+                &f,
+                &hub,
+                "precheck-writer",
+                Role::PrecheckRules,
+                None,
+                false
+            )
             .await
-            .unwrap();
-        assert!(user_add(&f, "precheck-writer", Role::PrecheckRules, None, false).is_err());
+            .is_err()
+        );
         let key = nkeys::KeyPair::new_user();
         let seed = key.seed().unwrap();
         assert!(
             user_add(
                 &f,
+                &hub,
                 "precheck-writer",
                 Role::PrecheckRules,
                 Some(&seed),
                 false
             )
+            .await
             .is_err()
         );
         let added = user_add(
             &f,
+            &hub,
             "precheck-writer",
             Role::PrecheckRules,
             Some(&key.public_key()),
             false,
         )
+        .await
         .unwrap();
         assert!(added.cred.is_none());
         assert!(!users::cred_path(&f.env.config_dir(), "precheck-writer").exists());
-        user_add(&f, "seat-existing", Role::Seat, None, false).unwrap();
+        user_add(&f, &hub, "seat-existing", Role::Seat, None, false)
+            .await
+            .unwrap();
         let old = user_list(&f)
             .unwrap()
             .into_iter()
             .find(|u| u.name == "seat-existing")
             .unwrap()
             .nkey;
-        assert!(user_add(&f, "seat-existing", Role::PrecheckRules, Some(&old), true).is_err());
+        assert!(
+            user_add(
+                &f,
+                &hub,
+                "seat-existing",
+                Role::PrecheckRules,
+                Some(&old),
+                true
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
     async fn screen_rules_users_register_only_an_owner_public_key() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux);
-        install(&f, &FakeHub::up(), &ServerOpts::default())
-            .await
-            .unwrap();
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
         let name = "controller-rules";
         let role = Role::ScreenRules;
-        let err = user_add(&f, name, role, None, false).err().unwrap();
+        let err = user_add(&f, &hub, name, role, None, false)
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("requires --nkey"));
         assert!(user_list(&f).unwrap().iter().all(|u| u.name != name));
 
         let kp = nkeys::KeyPair::new_user();
         let seed = kp.seed().unwrap();
-        let err = user_add(&f, name, role, Some(&seed), false).err().unwrap();
+        let err = user_add(&f, &hub, name, role, Some(&seed), false)
+            .await
+            .err()
+            .unwrap();
         assert!(!err.to_string().contains(&seed));
-        let added = user_add(&f, name, role, Some(&kp.public_key()), false).unwrap();
+        let added = user_add(&f, &hub, name, role, Some(&kp.public_key()), false)
+            .await
+            .unwrap();
         assert!(added.hub_restarted);
         assert!(added.cred.is_none());
         assert!(!users::cred_path(&f.env.config_dir(), name).exists());
@@ -1192,14 +1252,19 @@ mod tests {
         assert!(conf.contains("publish: $SCREEN_RULES_PUBLISH"));
 
         let seat = "existing-seat";
-        user_add(&f, seat, Role::Seat, None, false).unwrap();
+        user_add(&f, &hub, seat, Role::Seat, None, false)
+            .await
+            .unwrap();
         let key = user_list(&f)
             .unwrap()
             .into_iter()
             .find(|u| u.name == seat)
             .unwrap()
             .nkey;
-        let err = user_add(&f, seat, role, Some(&key), true).err().unwrap();
+        let err = user_add(&f, &hub, seat, role, Some(&key), true)
+            .await
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("requires a new key"));
     }
 
@@ -1212,6 +1277,7 @@ mod tests {
         for os in [Os::Linux, Os::MacOs] {
             let d = tempfile::tempdir().unwrap();
             let f = fake(d.path(), os);
+            let hub = FakeHub::up();
             let o = ServerOpts {
                 services: false,
                 brew: false,
@@ -1219,7 +1285,7 @@ mod tests {
                 nats_server: Some(PathBuf::from("/usr/bin/nats-server")),
                 ..ServerOpts::default()
             };
-            install(&f, &FakeHub::up(), &o).await.unwrap();
+            install(&f, &hub, &o).await.unwrap();
             let data = f.env.home.join(".local/share/hgl-ai");
             let conf = data.join("nats.conf");
             let store = data.join("nats");
@@ -1227,7 +1293,8 @@ mod tests {
                 Os::Linux => "systemctl restart hgl-ai-hub.service",
                 Os::MacOs => "launchctl kickstart -k system/io.github.hhenson.hgl-ai.hub",
             };
-            let err = user_add(&f, "a", Role::Seat, None, false)
+            let err = user_add(&f, &hub, "a", Role::Seat, None, false)
+                .await
                 .unwrap_err()
                 .to_string();
             assert!(
@@ -1252,7 +1319,8 @@ mod tests {
             let hup = format!("signal {} 4242", libc::SIGHUP);
             let before = f.runs().len();
             assert!(
-                user_add(&f, "b", Role::Seat, None, false)
+                user_add(&f, &hub, "b", Role::Seat, None, false)
+                    .await
                     .unwrap()
                     .hub_restarted
             );
@@ -1268,6 +1336,21 @@ mod tests {
                 "{:?}",
                 f.queries()
             );
+
+            // TIMER-20: a reloaded hub keeps running, so `user add` makes the new
+            // `call` user's consumer itself, as the admin user; a `seat` user is not a
+            // call registrant and gets nothing.
+            user_add(&f, &hub, "coord", Role::Coord, None, false)
+                .await
+                .unwrap();
+            assert_eq!(&*hub.timer_users.borrow(), &["coord".to_string()]);
+            {
+                let creds = hub.creds.borrow();
+                assert!(
+                    creds.last().unwrap().ends_with("hub-users/hub-admin.cred"),
+                    "{creds:?}"
+                );
+            }
 
             // Signalled, but the hub does not serve the new file: not applied, and no
             // restart that would take it down.
@@ -1291,7 +1374,8 @@ mod tests {
             // The hub is gone (a stale pid file) and this is the server user, not root.
             f.procs.borrow_mut().clear();
             let before = f.runs().len();
-            let err = user_add(&f, "c", Role::Seat, None, false)
+            let err = user_add(&f, &hub, "c", Role::Seat, None, false)
+                .await
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("could not be reloaded here"), "{err}");
@@ -1299,18 +1383,23 @@ mod tests {
             assert_eq!(f.runs().len(), before, "nothing run");
 
             // As root, the system unit restarts; it counts once the hub serves the file.
+            // TIMER-20: a restarted hub provisions every consumer itself at start, so
+            // `user add` makes no consumer here, for a call role either.
             f.on(|c| match c.program.as_str() {
                 "id" => Output::success("0\n"),
                 _ => Output::success(""),
             });
             assert!(
-                user_add(&f, "d", Role::Seat, None, false)
+                user_add(&f, &hub, "d", Role::Coord, None, false)
+                    .await
                     .unwrap()
                     .hub_restarted
             );
             assert_eq!(f.runs().last().unwrap(), restart, "{os:?}");
+            assert_eq!(&*hub.timer_users.borrow(), &["coord".to_string()]);
             f.serves.set(false);
-            let err = user_add(&f, "e", Role::Seat, None, false)
+            let err = user_add(&f, &hub, "e", Role::Seat, None, false)
+                .await
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("was restarted"), "{err}");
@@ -1342,7 +1431,8 @@ mod tests {
         );
         // A directory where the pid file should be: it exists and cannot be read.
         std::fs::create_dir_all(crate::nats::pid_path(&data.join("nats"))).unwrap();
-        let err = user_add(&f, "a", Role::Seat, None, false)
+        let err = user_add(&f, &FakeHub::up(), "a", Role::Seat, None, false)
+            .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("not applied"), "{err}");
@@ -1359,7 +1449,16 @@ mod tests {
 
         // A dry run: nothing written, the preview succeeds and says what is needed.
         let before = std::fs::read_to_string(&conf).unwrap();
-        let added = user_add(&DryRun::new(&f), "b", Role::Seat, None, false).unwrap();
+        let added = user_add(
+            &DryRun::new(&f),
+            &FakeHub::up(),
+            "b",
+            Role::Seat,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(!added.hub_restarted);
         assert_eq!(
             std::fs::read_to_string(&conf).unwrap(),
@@ -1387,7 +1486,8 @@ mod tests {
                 _ => Output::success(""),
             },
         );
-        let err = user_add(&f, "c", Role::Seat, None, false)
+        let err = user_add(&f, &FakeHub::up(), "c", Role::Seat, None, false)
+            .await
             .unwrap_err()
             .to_string();
         assert!(
@@ -1400,7 +1500,16 @@ mod tests {
         );
         assert!(err.contains("failed"), "the cause: {err}");
         // A dry run of the same: it would restart.
-        let added = user_add(&DryRun::new(&f), "d", Role::Seat, None, false).unwrap();
+        let added = user_add(
+            &DryRun::new(&f),
+            &FakeHub::up(),
+            "d",
+            Role::Seat,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         assert!(!added.hub_restarted);
         assert!(
             f.output().contains("would restart the hub"),
@@ -1413,11 +1522,12 @@ mod tests {
     async fn users_are_added_and_removed() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux);
-        install(&f, &FakeHub::up(), &ServerOpts::default())
+        let hub = FakeHub::up();
+        install(&f, &hub, &ServerOpts::default()).await.unwrap();
+        let before = f.runs().len();
+        let added = user_add(&f, &hub, "build-1", Role::Seat, None, false)
             .await
             .unwrap();
-        let before = f.runs().len();
-        let added = user_add(&f, "build-1", Role::Seat, None, false).unwrap();
         assert!(added.hub_restarted);
         let cred = added.cred.unwrap();
         assert_eq!(f.mode(&cred).unwrap(), 0o600);
@@ -1449,7 +1559,9 @@ mod tests {
             },
         );
         let before = f.runs().len();
-        user_add(&f, "build-2", Role::Seat, None, false).unwrap();
+        user_add(&f, &hub, "build-2", Role::Seat, None, false)
+            .await
+            .unwrap();
         assert_eq!(
             f.runs()[before..],
             [format!("signal {} 4242", libc::SIGHUP)]
@@ -1461,13 +1573,17 @@ mod tests {
         // A stale pid file (no such process): a restart, not a failure.
         f.procs.borrow_mut().clear();
         let before = f.runs().len();
-        user_add(&f, "build-3", Role::Seat, None, false).unwrap();
+        user_add(&f, &hub, "build-3", Role::Seat, None, false)
+            .await
+            .unwrap();
         assert_eq!(
             f.runs()[before..],
             ["systemctl --user restart hgl-ai-hub.service"]
         );
         assert!(
-            user_add(&f, "build-1", Role::Seat, None, false).is_err(),
+            user_add(&f, &hub, "build-1", Role::Seat, None, false)
+                .await
+                .is_err(),
             "exists"
         );
         let key = user_list(&f)
@@ -1476,7 +1592,9 @@ mod tests {
             .find(|u| u.name == "build-1")
             .unwrap()
             .nkey;
-        user_add(&f, "build-1", Role::Seat, None, true).unwrap();
+        user_add(&f, &hub, "build-1", Role::Seat, None, true)
+            .await
+            .unwrap();
         let rotated = user_list(&f)
             .unwrap()
             .into_iter()
@@ -1488,7 +1606,16 @@ mod tests {
         assert!(!cred.exists());
         // A host that made its own key: only its public key is registered.
         let kp = nkeys::KeyPair::new_user();
-        let by_key = user_add(&f, "host-2", Role::Seat, Some(&kp.public_key()), false).unwrap();
+        let by_key = user_add(
+            &f,
+            &hub,
+            "host-2",
+            Role::Seat,
+            Some(&kp.public_key()),
+            false,
+        )
+        .await
+        .unwrap();
         assert!(by_key.cred.is_none());
         assert!(!users::cred_path(&f.env.config_dir(), "host-2").exists());
         let conf =
@@ -1506,7 +1633,9 @@ mod tests {
 
         let g = fake(&d.path().join("other"), Os::Linux);
         assert!(
-            user_add(&g, "x", Role::Seat, None, false).is_err(),
+            user_add(&g, &FakeHub::up(), "x", Role::Seat, None, false)
+                .await
+                .is_err(),
             "not a hub host"
         );
     }

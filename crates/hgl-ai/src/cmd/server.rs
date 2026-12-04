@@ -316,6 +316,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             server::run_hub(
                 &BusHub,
                 &ctx.load_config()?,
+                &real,
                 &nats_server,
                 &nats_conf,
                 std::time::Duration::from_secs(install::HUB_WAIT_SECS),
@@ -354,7 +355,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 rotate,
                 dry_run,
             } => {
-                server::user_add(pick(dry_run), &name, role, nkey.as_deref(), rotate)
+                server::user_add(pick(dry_run), &BusHub, &name, role, nkey.as_deref(), rotate)
+                    .await
                     .map_err(lift)?;
             }
             UserCmd::List => {
