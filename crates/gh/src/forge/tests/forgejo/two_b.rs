@@ -1601,7 +1601,11 @@ async fn forgejo_2d_gitlink() {
                 &json!({"type": "file", "sha": C_MAIN}).to_string(),
             )
             .status(&at("gone"), 404)
-            .ok(&at("bad"), &json!({"type": "submodule"}).to_string()),
+            .ok(&at("bad"), &json!({"type": "submodule"}).to_string())
+            .ok(
+                &at("deps/c%2B%2B"),
+                &json!({"type": "submodule", "sha": C_MAIN}).to_string(),
+            ),
     );
     cases::gitlink_reads_a_submodule_pin(&fx.f).await;
     let fx = forgejo(script());

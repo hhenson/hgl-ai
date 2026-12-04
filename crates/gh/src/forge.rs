@@ -1424,19 +1424,29 @@ pub(crate) fn push_credential<G: Gh>(
         .map(str::to_owned))
 }
 
-/// A submodule path and revision a [`Forge::gitlink`] read may put in a request: relative path
-/// segments of `[A-Za-z0-9._-]` (no `.` or `..` segment), and a commit id or a branch name of
-/// `[A-Za-z0-9._/-]`, so neither needs escaping in a URL.
-pub(crate) fn check_gitlink_query(path: &str, rev: &str) -> Result<()> {
-    let segment = |s: &str| {
-        !s.is_empty()
-            && s != "."
-            && s != ".."
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    if path.len() > 512 || !path.split('/').all(segment) {
+/// The URL path a [`Forge::gitlink`] read asks for `path` at `rev`: every segment of `path`
+/// percent-encoded (a configured pin path such as `deps/c++` is any Git path), refusing an
+/// empty, `.` or `..` segment (so nothing leaves the contents read), a control character or an
+/// over-long path; and `rev` a commit id or a branch name of `[A-Za-z0-9._/-]`, so it needs no
+/// escaping in the query.
+pub(crate) fn gitlink_query(path: &str, rev: &str) -> Result<String> {
+    if path.len() > 512 || path.chars().any(char::is_control) {
         return Err(crate::invalid("invalid submodule path"));
+    }
+    let mut encoded = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(crate::invalid("invalid submodule path"));
+        }
+        let mut out = String::with_capacity(segment.len());
+        for b in segment.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        encoded.push(out);
     }
     let plain = rev
         .bytes()
@@ -1444,7 +1454,7 @@ pub(crate) fn check_gitlink_query(path: &str, rev: &str) -> Result<()> {
     if !plain || hgl_ai_proto::check_branch(rev).is_err() {
         return Err(crate::invalid("invalid submodule revision"));
     }
-    Ok(())
+    Ok(format!("contents/{}?ref={rev}", encoded.join("/")))
 }
 
 /// Emit one deduplicated controller alert when a provider cannot satisfy a required

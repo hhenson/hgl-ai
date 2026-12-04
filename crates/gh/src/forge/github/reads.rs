@@ -231,12 +231,9 @@ pub(super) async fn gitlink<G: Gh>(
     path: &str,
     rev: &str,
 ) -> Result<Option<String>> {
-    crate::forge::check_gitlink_query(path, rev)?;
+    let query = crate::forge::gitlink_query(path, rev)?;
     let v = match forge
-        .get(&format!(
-            "repos/{}/contents/{path}?ref={rev}",
-            forge.full(repo)
-        ))
+        .get(&format!("repos/{}/{query}", forge.full(repo)))
         .await
     {
         Ok(v) => v,

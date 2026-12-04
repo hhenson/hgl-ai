@@ -374,16 +374,47 @@ impl<G: Gh> GithubForge<'_, G> {
     }
 }
 
+/// Whether a push to `url` reaches `own`, the profile's remote of repository `full`
+/// (`owner/repo`): the origin (scheme and host) compared without case, as DNS is; the
+/// installation path before `/owner/repo` exactly, as a case-sensitive proxy may route
+/// paths differing only by case to different installations; and `owner/repo` without
+/// case, as GitHub names them. A trailing `/` or `.git` is not significant.
+fn same_remote(url: &str, own: &str, full: &str) -> bool {
+    let bare = |u: &str| {
+        let u = u.trim_end_matches('/');
+        u.strip_suffix(".git").unwrap_or(u).to_owned()
+    };
+    let (url, own) = (bare(url), bare(own));
+    let tail = format!("/{full}");
+    let Some(origin) = exec::https_origin_of(&own) else {
+        return false;
+    };
+    if url.len() != own.len() || own.len() < origin.len() + tail.len() {
+        return false;
+    }
+    fn split<'u>(u: &'u str, origin: usize, tail: usize) -> Option<(&'u str, &'u str, &'u str)> {
+        let installation = u.len() - tail;
+        Some((
+            u.get(..origin)?,
+            u.get(origin..installation)?,
+            u.get(installation..)?,
+        ))
+    }
+    let split = |u| split(u, origin.len(), tail.len());
+    match (split(&url), split(&own)) {
+        (Some((uo, ui, ut)), Some((oo, oi, ot))) => {
+            uo.eq_ignore_ascii_case(oo) && ui == oi && ut.eq_ignore_ascii_case(ot)
+        }
+        _ => false,
+    }
+}
+
 impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
     /// A push to the profile's own HTTPS remote of `repo` ([`GithubForge::git_url`]), as the
     /// repository's own credential, or else the executor's at the default API (where the API
     /// writes use the executor's too). An executor that permits no Git write refuses.
     fn push_credential(&self, repo: &str, url: &str) -> Result<Option<&str>> {
-        let bare = |u: &str| {
-            let u = u.trim_end_matches('/');
-            u.strip_suffix(".git").unwrap_or(u).to_ascii_lowercase()
-        };
-        if bare(url) != bare(&self.git_url(repo)?) {
+        if !same_remote(url, &self.git_url(repo)?, &self.full(repo)) {
             return Err(Error::Unsupported(
                 "a Git push to another remote than the repository's own".into(),
             ));

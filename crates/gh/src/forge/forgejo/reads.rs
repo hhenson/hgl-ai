@@ -220,14 +220,10 @@ impl ForgejoForge<'_> {
         path: &str,
         rev: &str,
     ) -> Result<Option<String>> {
-        crate::forge::check_gitlink_query(path, rev)?;
+        let query = crate::forge::gitlink_query(path, rev)?;
         let api = self.repo_api(repo)?;
         match self
-            .get_opt(
-                "submodule",
-                &format!("{api}/contents/{path}?ref={rev}"),
-                ITEM_MAX,
-            )
+            .get_opt("submodule", &format!("{api}/{query}"), ITEM_MAX)
             .await?
         {
             None => Ok(None),

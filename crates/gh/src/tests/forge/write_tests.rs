@@ -943,6 +943,48 @@ fn a_push_is_made_as_the_repository_providers_writer() {
         );
     }
     unsupported(push_credential(&gh, &s, REPO, &own));
+
+    // R6 on #983: an installation path differing only by case may be another installation
+    // behind a case-sensitive proxy: refused. The origin and `owner/repo` are not
+    // case-sensitive.
+    let mut installed = s.clone();
+    {
+        let r = installed
+            .resolved_repos
+            .get_mut(&installed.repo_name(REPO))
+            .unwrap();
+        r.web_base = format!("{}/Service", crate::testutil::PROFILE_WEB);
+        r.api_base = format!("{}/Service/api/v3", crate::testutil::PROFILE_WEB);
+        r.clone_url = String::new();
+    }
+    let owner = installed.owner_for(REPO).to_owned();
+    let at = |prefix: &str, owner: &str| format!("{prefix}/{owner}/{REPO}.git");
+    assert_eq!(
+        push_credential(
+            &gh,
+            &installed,
+            REPO,
+            &at("https://ghe.example/Service", &owner)
+        )
+        .unwrap()
+        .as_deref(),
+        Some(PROFILE_TOKEN)
+    );
+    assert_eq!(
+        push_credential(
+            &gh,
+            &installed,
+            REPO,
+            &at("https://GHE.example/Service", &owner.to_ascii_uppercase())
+        )
+        .unwrap()
+        .as_deref(),
+        Some(PROFILE_TOKEN)
+    );
+    for prefix in ["https://ghe.example/service", "https://ghe.example/SERVICE"] {
+        unsupported(push_credential(&gh, &installed, REPO, &at(prefix, &owner)));
+    }
+
     // Without its own credential the profile's principal is unknown: no push.
     s.repo_credentials.clear();
     unsupported(push_credential(&gh, &s, REPO, &format!("{profile}.git")));

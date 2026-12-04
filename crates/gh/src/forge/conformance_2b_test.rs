@@ -169,8 +169,8 @@ pub(crate) mod cases {
     }
 
     /// Scenario G1 (slice 2d, #920): at [`HEAD`] of `alpha`, `lib/sub` is a submodule pinned
-    /// at [`OTHER`], `README` a file, `gone` absent, and `bad` a submodule without a full
-    /// commit id: only `lib/sub` is a pin.
+    /// at [`OTHER`] and `deps/c++` (a configured path may be any Git path) at [`MAIN`],
+    /// `README` a file, `gone` absent, and `bad` a submodule without a full commit id.
     pub(crate) async fn gitlink_reads_a_submodule_pin(forge: &impl Forge) {
         assert_eq!(
             forge
@@ -183,6 +183,14 @@ pub(crate) mod cases {
         assert_eq!(forge.gitlink("alpha", "README", HEAD).await.unwrap(), None);
         assert_eq!(forge.gitlink("alpha", "gone", HEAD).await.unwrap(), None);
         assert_eq!(forge.gitlink("alpha", "bad", HEAD).await.unwrap(), None);
+        assert_eq!(
+            forge
+                .gitlink("alpha", "deps/c++", HEAD)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(MAIN)
+        );
     }
 
     /// Scenario G2: a path or revision that could leave the contents read is refused before
@@ -190,8 +198,12 @@ pub(crate) mod cases {
     pub(crate) async fn gitlink_refuses_an_unsafe_query(forge: &impl Forge) {
         for (path, rev) in [
             ("../x", HEAD),
+            ("lib/../../x", HEAD),
+            ("lib/./sub", HEAD),
             ("/abs", HEAD),
-            ("a?b", HEAD),
+            ("lib//sub", HEAD),
+            ("lib/sub/", HEAD),
+            ("lib\nsub", HEAD),
             ("lib/sub", "main&x=1"),
             ("lib/sub", "a b"),
             ("lib/sub", "a#b"),
@@ -853,6 +865,10 @@ async fn github_gitlink() {
         .on(
             &at("bad"),
             &json!({"type": "submodule", "sha": ""}).to_string(),
+        )
+        .on(
+            &at("deps/c%2B%2B"),
+            &json!({"type": "submodule", "sha": MAIN}).to_string(),
         );
     cases::gitlink_reads_a_submodule_pin(&GithubForge::new(&gh, "org-alpha")).await;
     let gh = FakeGh::default();
