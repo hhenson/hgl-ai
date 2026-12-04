@@ -1,0 +1,112 @@
+# Architecture
+
+## The system
+
+```mermaid
+flowchart TB
+    Owner([Owner])
+    Slack[Slack]:::tool
+    GitHub[(GitHub<br/>public face)]:::tool
+
+    subgraph HubHost["Hub host"]
+        Console[Console]
+        Hub[(Hub<br/>NATS JetStream)]:::tool
+        Coord[Coordinator]
+        Landing[Landing<br/>gate and train]
+        Forge[(Forge<br/>Forgejo)]:::tool
+    end
+
+    subgraph WorkHosts["Work hosts: Linux, macOS, Windows"]
+        Bridge[Bridge]
+        Agents[Agent turns<br/>vendor CLIs]:::tool
+        Builder[Builder]
+    end
+
+    Owner <--> Console
+    Owner <--> Slack
+    Slack <--> Hub
+    Console <--> Hub
+    Coord <--> Hub
+    Landing <--> Hub
+    Hub <--> Bridge
+    Hub <--> Builder
+    Bridge --> Agents
+    Bridge -- "branches, pull requests" --> Forge
+    Coord -- "reads" --> Forge
+    Landing -- "merges" --> Forge
+    Builder -- "fetches" --> Forge
+    Forge -- "release" --> GitHub
+
+    classDef tool stroke-dasharray: 5 5
+```
+
+Solid boxes are ours. Dashed boxes are established tools we lean on.
+
+- Agents reach nothing but their bridge. They do not talk to each other, to the forge or to
+  the owner. They send notes through the hub and ask the bridge for everything else.
+- The hub host runs the shared services. Work hosts run agents and builds. One machine can
+  be both.
+- The forge is the record. The hub is transport: nothing that decides a matter lives only
+  there.
+- GitHub is the public face. It changes only when the owner releases.
+
+## A change, from issue to `main`
+
+```mermaid
+flowchart LR
+    Issue([Issue]) --> Triage[Triage<br/>labels and sizes it]
+    Triage --> Assign(Coordinator<br/>gives it to a free seat)
+    Assign --> Write[Implementor<br/>writes the change]
+    Write --> Push(Bridge<br/>pushes, opens the pull request)
+    Push --> Build(Builder<br/>builds and tests)
+    Build -- "fail" --> Write
+    Build -- "pass" --> Route(Coordinator<br/>pre-checks, picks a reviewer)
+    Route --> Review[Reviewer<br/>another model family]
+    Review -- "findings" --> Write
+    Review -- "clean" --> Train(Landing<br/>builds it on top of those ahead, merges in order)
+    Train --> Main([main])
+```
+
+Square boxes spend model tokens. Round boxes are tools and spend none. A model sizes the
+work, a model writes it, a model reviews it. Everything between is a tool.
+
+## People and seats
+
+| Who | Does | Never |
+| --- | --- | --- |
+| Owner | Sets priorities and budget, answers questions, decides the specification, tags releases. | |
+| Operator | The owner's interactive assistant. Reads the state, deploys, runs what the owner asks, steps in where the tooling cannot. | Stands in for the normal flow. |
+| Architect | Designs with the owner. Splits an agreed design into tasks. | Approves or merges. |
+| Triage | Labels, sizes and orders issues. Batches questions for the owner. | Writes code. |
+| Implementor | One issue at a time: code, checks, pull request. | Merges. |
+| Reviewer | Starts fresh, tries to break one commit, gives one receipt. | Reviews work its own family wrote. |
+| Controller | Handles what the rules could not. Reports to the owner. | Does the routine flow. Decides for the owner. |
+
+The owner is a person. The operator is a model session at the owner's side. The rest are
+seats.
+
+## Components
+
+| Component | Purpose | Why it must exist | Leans on | Ours |
+| --- | --- | --- | --- | --- |
+| [Hub](components/hub.md) | Carries notes and shared state between hosts. | Agents on different machines and vendors must hand work over without polling or talking directly. (O1, O2, O5) | NATS JetStream | The kinds of note. What the shared state means. |
+| [Bridge](components/bridge.md) | Starts an agent turn when a note arrives. Owns its worktree and its branch. | An idle agent must cost nothing. Branch work must be done one way, not re-invented by each agent. (O1, O2) | git, the vendors' agent CLIs, systemd and launchd, OS sandboxes | When a turn starts, what it is given, what it may ask for. |
+| [Seats](components/seats.md) | Gives each kind of work to the right model, inside a fixed role. | Strong models are scarce. Judgement belongs where it is needed and nowhere else. (O1, O3, O4) | The agent CLIs' skill files | The roles, the one skill, the controller's runbook. |
+| [Coordinator](components/coordinator.md) | Runs the routine flow by rules. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The forge's API, the hub | The routing rules. |
+| [Review](components/review.md) | Catches defects before `main`, at the least cost. | AI-written code needs a check by a different model, and that check must not repeat itself. (O3, O1) | The forge's pull-request reviews | Independence, risk tiers, pre-checks. |
+| [Builder](components/builder.md) | Builds and tests by tool on every platform. Reports in a few lines. | A build is mechanical. A model should neither run it nor read its log. (O1, O3) | Each repository's build tools, ssh, the forge's commit statuses | Recipes, summaries, verdicts. |
+| [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. | The fleet's volume needs a record the owner controls. (O2, O4, O7) | Forgejo. GitHub for the public face and publishing. git | One interface to any forge. The release back to GitHub. |
+| [Landing](components/landing.md) | Merges approved changes in order, each proven on the `main` it lands on. | Changes that pass alone can still break `main` together. (O3, O2, O1) | git, the forge's branch protection and merge | The gate and the train. |
+| [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it. | The owner must decide and see without reading logs or asking an agent. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages | The console. |
+| [Usage](components/usage.md) | Knows what each subscription has left and what the work costs. | Tokens cannot be reduced if they are not counted. (O1, O5) | Each vendor CLI's own usage report | One record per account. The cost of a landed change. |
+| [Install](components/install.md) | Sets up, checks and upgrades a fleet. | A fleet on many machines must be repeatable, and not tied to this one. (O6, O2, O7) | Homebrew, systemd and launchd, a private network, OS accounts | The installer and `doctor`. |
+
+## Lines that always hold
+
+- An agent holds no forge credential and nothing that can move `main`.
+- Only the owner channel carries the owner's words.
+- Only a builder states a build result. Only a reviewer of another family states a review
+  result.
+- `main` moves only through the landing gate, or by the owner's own hand.
+- Every receipt and every verdict is about one exact commit.
+- Nothing that decides a matter lives only on the hub.
