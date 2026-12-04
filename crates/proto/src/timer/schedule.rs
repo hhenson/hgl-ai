@@ -396,8 +396,12 @@ impl Window {
         let Some(midnight) = d.and_hms_opt(0, 0, 0) else {
             return Vec::new();
         };
-        for extra in 0..=180 {
-            let at = midnight + Duration::minutes(i64::from(minute) + extra);
+        for extra in 0..=2880 {
+            let Some(at) =
+                midnight.checked_add_signed(Duration::minutes(i64::from(minute) + extra))
+            else {
+                break;
+            };
             match self.tz.from_local_datetime(&at) {
                 LocalResult::Single(x) => return vec![x.timestamp()],
                 LocalResult::Ambiguous(a, b) => return vec![a.timestamp(), b.timestamp()],
@@ -1112,5 +1116,69 @@ mod tests {
             s.slots_due(t("2008-10-30T02:30:00Z"), t("2008-11-02T03:00:00Z"), 1),
             (1, Some(at))
         );
+    }
+
+    /// Review r5 on #816 (delayed receipt): Antarctica/Vostok jumped seven hours at
+    /// midnight on 1994-11-01 (and 1957-12-16), skipping 00:00..07:00, and rolled back
+    /// seven hours on 1994-01-31 (and two hours on 2023-12-18). Pacific/Apia skipped
+    /// the whole local date 2011-12-30. Every window transition agrees with `active_at`.
+    #[test]
+    fn window_boundaries_across_vostok_seven_hour_midnight_gap() {
+        let spans_list = vec![
+            vec![Span::parse("*", "00:00", "08:00").unwrap()],
+            vec![Span::parse("*", "01:00", "08:00").unwrap()],
+            vec![Span::parse("*", "01:30", "02:30").unwrap()],
+            vec![Span::parse("tue", "00:00", "24:00").unwrap()],
+            vec![
+                Span::parse("mon", "20:00", "24:00").unwrap(),
+                Span::parse("tue", "00:00", "08:00").unwrap(),
+            ],
+        ];
+        for spans in spans_list {
+            let w = Window::new("Antarctica/Vostok", spans, BTreeSet::new()).unwrap();
+            for day in ["1957-12-16", "1994-01-31", "1994-11-01", "2023-12-18"] {
+                let mid = t(&format!("{day}T00:00:00Z"));
+                let mut x = mid - 86_400;
+                while x < mid + 86_400 {
+                    check_level(&w, x);
+                    x += 900;
+                }
+            }
+        }
+        // Explicitly verify the 1994-11-01 00:00Z boundary (07:00+07:00 after the 7h gap).
+        let gap_open = Window::new(
+            "Antarctica/Vostok",
+            vec![Span::parse("*", "01:00", "08:00").unwrap()],
+            BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(!gap_open.active_at(t("1994-10-31T23:59:59Z")));
+        assert!(gap_open.active_at(t("1994-11-01T00:00:00Z")));
+        assert_eq!(
+            gap_open.next_boundary(t("1994-10-31T23:00:00Z")),
+            Some(t("1994-11-01T00:00:00Z"))
+        );
+        assert_eq!(
+            gap_open.next_boundary(t("1994-11-01T00:00:00Z")),
+            Some(t("1994-11-01T01:00:00Z"))
+        );
+        assert_eq!(
+            gap_open.last_boundary(t("1994-11-01T00:30:00Z")),
+            Some(t("1994-11-01T00:00:00Z"))
+        );
+
+        // Full-day skip across the International Date Line (Pacific/Apia 2011-12-30).
+        let apia = Window::new(
+            "Pacific/Apia",
+            vec![Span::parse("sat", "00:00", "08:00").unwrap()],
+            BTreeSet::new(),
+        )
+        .unwrap();
+        let mid = t("2011-12-30T10:00:00Z");
+        let mut x = mid - 86_400;
+        while x < mid + 86_400 {
+            check_level(&apia, x);
+            x += 900;
+        }
     }
 }

@@ -22,7 +22,7 @@ pub const REQUEST_VALID: Secs = 1800;
 /// The most an `admitted` answer permits (TIMER-10).
 pub const START_WITHIN: Secs = 30;
 /// How long a result is awaited after a deadline that fell during an outage.
-pub const REPORT_GRACE: Secs = 150;
+pub const OUTAGE_GRACE: Secs = 150;
 /// How long a finished one-shot is listed (TIMER-5).
 pub const FINISHED_KEEP: Secs = 24 * 3600;
 /// `recent` entries kept in `st`.
@@ -934,7 +934,7 @@ impl Ctx<'_> {
             // one is `timeout` at once, as without the outage. Set once: a second
             // restart inside the window keeps it.
             if claimed && now >= f.deadline && f.report_by.is_none() {
-                f.report_by = Some(f.deadline.max(now + REPORT_GRACE));
+                f.report_by = Some(f.deadline.max(now + OUTAGE_GRACE));
                 st.fire = Some(f.clone());
                 self.put_st(st.clone());
             }
@@ -1080,7 +1080,7 @@ impl Ctx<'_> {
                 }
                 st.fails += 1;
             }
-            Status::Ok | Status::Published => {
+            Status::Ok | Status::Published | Status::Deferred => {
                 st.fails = 0;
                 st.fails_since = None;
             }
