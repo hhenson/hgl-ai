@@ -134,8 +134,6 @@ crates/gh/src/backlog.rs	r1	1	protocol	r1 is an existing quoted protocol/documen
 crates/gh/src/bot.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/gh/src/buildwatch.rs	triage	2	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/bump/git.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/bump/publish.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/coord.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/coord.rs	r0	2	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/coord.rs, not a deployment route
 crates/gh/src/coord/alerts.rs	1024	1	protocol	1024 is the privileged-port boundary used by coordinator alert policy, not a configured endpoint
@@ -144,8 +142,6 @@ crates/gh/src/coord/harvest.rs	hgl-ai	1	deployment	Fleet repository, landing tar
 crates/gh/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/exec.rs	github.com	6	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/exec/controller_merge.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/gate.rs	github.com	3	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/gate.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/intake.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/intent.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/gh/src/intent.rs; only routing identities are deployment settings
@@ -163,7 +159,6 @@ crates/gh/src/table.rs	gpt-6.1-terra	1	deployment	Working/public forge URL, owne
 crates/gh/src/table.rs	r0	1	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/table.rs, not a deployment route
 crates/gh/src/table.rs	r1	1	protocol	r1 is an existing quoted protocol/documentation example in crates/gh/src/table.rs, not a deployment route
 crates/gh/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/tier.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tier.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/train.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train.rs	r0	2	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/train.rs, not a deployment route
@@ -173,7 +168,6 @@ crates/gh/src/train/pass_cache.rs	github.com	1	deployment	Working/public forge U
 crates/hgl-ai/src/cmd/build/cargo_home.rs	~/.cargo	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/hgl-ai/src/cmd/client.rs	_hgl-bot	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
 crates/hgl-ai/src/cmd/client.rs	~/hgl-ai/work	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
-crates/hgl-ai/src/cmd/gh/bump.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/hgl-ai/src/cmd/gh/crossing.rs	hgl-lander	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
 crates/hgl-ai/src/cmd/note.rs	hgl-compiler	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/hgl-ai/src/cmd/note.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)

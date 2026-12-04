@@ -33,6 +33,7 @@ pub mod candidates;
 pub mod coord;
 pub mod disk_watch;
 pub mod exec;
+pub mod forge;
 pub mod gate;
 pub mod guard;
 mod intake;
@@ -103,9 +104,12 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
-    /// Operation not supported by the configured forge provider (#820).
-    #[error("unsupported forge operation: {0}")]
+    /// A configured forge provider or operation cannot be satisfied (FORGE-2).
+    #[error("forge cannot satisfy {0}")]
     Unsupported(String),
+    /// A forge comparison could not be established as complete.
+    #[error("forge comparison incomplete: {0}")]
+    IncompleteComparison(String),
     /// Classified train failure whose text is static and safe to display (hgl-ai#762).
     #[error("{0}")]
     Train(train::ClassifiedError),
@@ -136,7 +140,14 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 // Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
-        e if guard::not_github(&e) || matches!(e, Error::Locked(_)) => e,
+        e if guard::not_github(&e)
+            || matches!(
+                e,
+                Error::Locked(_) | Error::Unsupported(_) | Error::IncompleteComparison(_)
+            ) =>
+        {
+            e
+        }
         Error::RateLimited(_) => Error::RateLimited(context.into()),
         Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),
@@ -195,6 +206,14 @@ pub struct Settings {
     /// Local installation identity recorded by landing commands for stale recovery.
     pub landing_host_id: Option<String>,
     pub owner: String,
+    /// Per-repository resolved working-forge profiles (`#847` contract).
+    /// Populated at startup for every configured repository; swapped to `#847`'s
+    /// shared resolver once `#847` lands.
+    pub resolved_repos: BTreeMap<String, forge::ResolvedRepo>,
+    /// Private fleet-default role credential references.
+    pub role_credential: forge::RoleCredential,
+    /// Optional per-repository private role credential overrides (keyed by lower-case repo).
+    pub repo_credentials: BTreeMap<String, forge::RoleCredential>,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -310,11 +329,33 @@ impl Settings {
                 )));
             }
         }
+        let resolved_repos: BTreeMap<String, forge::ResolvedRepo> = cfg
+            .resolve_forge_repos()
+            .map_err(|e| invalid(e.to_string()))?
+            .into_iter()
+            .map(|(repo, resolved)| {
+                (
+                    hgl_ai_proto::repo_key(&repo),
+                    forge::ResolvedRepo::from_config(resolved),
+                )
+            })
+            .collect();
+        let receipt_carry_url = resolved_repos
+            .get(&hgl_ai_proto::repo_key(gate::RECEIPT_CARRY_REPO))
+            .map(|r| r.clone_url.clone())
+            .unwrap_or_else(|| g.clone_url_for(gate::RECEIPT_CARRY_REPO));
         Ok(Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
             owner: g.owner.clone(),
-            receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
+            resolved_repos,
+            role_credential: forge::RoleCredential {
+                role: Some(controller.as_str().to_owned()),
+                token_file: g.token_file.as_deref().map(PathBuf::from),
+                landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
+            },
+            repo_credentials: BTreeMap::new(),
+            receipt_carry_url,
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
             branch_prefix: g.branch_prefix.clone(),
@@ -421,12 +462,41 @@ impl Settings {
         )
     }
 
+    /// Resolve `repo` to its working-forge profile (`#847` contract).
+    ///
+    /// Uses an explicit resolved entry when present, otherwise derives the legacy
+    /// `[github]` profile from `owner` and `clone_url`.
+    pub fn resolved_repo(&self, repo: &str) -> forge::ResolvedRepo {
+        let key = self.repo_name(repo);
+        if let Some(resolved) = self.resolved_repos.get(&key) {
+            return resolved.clone();
+        }
+        let clone_url = self
+            .clone_url
+            .replace("{owner}", &self.owner)
+            .replace("{repo}", repo);
+        forge::ResolvedRepo::from_legacy_github(&self.owner, repo, &clone_url)
+    }
+
+    /// The resolved repository owner for `repo`.
+    pub fn owner_for(&self, repo: &str) -> &str {
+        let key = self.repo_name(repo);
+        self.resolved_repos
+            .get(&key)
+            .map(|r| r.owner.as_str())
+            .unwrap_or(&self.owner)
+    }
+
     /// `owner/name`
     pub fn full(&self, repo: &str) -> String {
-        format!("{}/{}", self.owner, repo)
+        format!("{}/{}", self.owner_for(repo), repo)
     }
 
     pub(crate) fn clone_url_for(&self, repo: &str) -> String {
+        let key = self.repo_name(repo);
+        if let Some(resolved) = self.resolved_repos.get(&key) {
+            return resolved.clone_url.clone();
+        }
         self.clone_url
             .replace("{owner}", &self.owner)
             .replace("{repo}", repo)
@@ -447,6 +517,15 @@ impl Settings {
             }
         }
         out
+    }
+
+    /// The private role credential reference for `repo`.
+    pub fn role_credential_for(&self, repo: &str) -> forge::RoleCredential {
+        let key = self.repo_name(repo);
+        self.repo_credentials
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| self.role_credential.clone())
     }
 
     /// The repository argument as a key for records, locks, pins and gate rules.

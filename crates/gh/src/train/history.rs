@@ -509,7 +509,7 @@ pub(crate) async fn skips_paths(
     let paths = diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
     Ok(diff.status.success()
         && !diff.stdout.is_empty()
-        && paths.clone().count() < crate::gate::COMPARE_FILE_LIMIT
+        && paths.clone().count() < crate::forge::github::COMPARE_FILE_LIMIT
         && paths
             .into_iter()
             .all(|p| std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))))
@@ -774,9 +774,26 @@ fn is_github_https(url: &str) -> bool {
     url.starts_with("https://github.com/")
 }
 
-fn configure_git_auth(cmd: &mut tokio::process::Command, use_gh_helper: bool, token: Option<&str>) {
+fn configure_git_auth(
+    cmd: &mut tokio::process::Command,
+    remote_url: Option<&str>,
+    use_gh_helper: bool,
+    token: Option<&str>,
+) {
     if let Some(token) = token {
-        cmd.env("GH_TOKEN", token).args([
+        cmd.env_remove("GH_TOKEN")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GITHUB_ENTERPRISE_TOKEN");
+        let is_public_github = remote_url
+            .and_then(crate::exec::url_host)
+            .is_none_or(|h| h.eq_ignore_ascii_case(crate::exec::GITHUB_HOST));
+        if is_public_github {
+            cmd.env("GH_TOKEN", token);
+        } else {
+            cmd.env("GH_ENTERPRISE_TOKEN", token);
+        }
+        cmd.args([
             "-c",
             "credential.helper=",
             "-c",
@@ -961,7 +978,7 @@ pub(crate) async fn push_with_lease_classified(
     let refspec = format!("{to}:{target}");
     // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
     let mut cmd = tokio::process::Command::new("git");
-    configure_git_auth(&mut cmd, is_github_https(url), token);
+    configure_git_auth(&mut cmd, Some(url), is_github_https(url), token);
     let result = tokio::time::timeout(
         Duration::from_secs(60),
         cmd.current_dir(path)
@@ -1005,7 +1022,25 @@ pub(crate) async fn success_authenticated(
     source: Option<&str>,
     token: Option<&str>,
 ) -> Result<()> {
-    if run_authenticated(path, args, source, token)
+    if run_authenticated_for(path, None, args, source, token)
+        .await?
+        .status
+        .success()
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("git {} failed", args[0])))
+    }
+}
+
+pub(crate) async fn success_authenticated_for(
+    path: &Path,
+    remote_url: &str,
+    args: &[&str],
+    source: Option<&str>,
+    token: Option<&str>,
+) -> Result<()> {
+    if run_authenticated_for(path, Some(remote_url), args, source, token)
         .await?
         .status
         .success()
@@ -1017,11 +1052,21 @@ pub(crate) async fn success_authenticated(
 }
 
 pub(crate) async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output> {
-    run_authenticated(path, args, source, None).await
+    run_authenticated_for(path, None, args, source, None).await
 }
 
 async fn run_authenticated(
     path: &Path,
+    args: &[&str],
+    source: Option<&str>,
+    token: Option<&str>,
+) -> Result<Output> {
+    run_authenticated_for(path, None, args, source, token).await
+}
+
+async fn run_authenticated_for(
+    path: &Path,
+    remote_url: Option<&str>,
     args: &[&str],
     source: Option<&str>,
     token: Option<&str>,
@@ -1040,9 +1085,14 @@ async fn run_authenticated(
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
+    let inferred_url = remote_url.or_else(|| {
+        args.iter()
+            .copied()
+            .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+    });
     let github_remote = matches!(args.first().copied(), Some("fetch" | "ls-remote"))
         && args.iter().any(|arg| is_github_https(arg));
-    configure_git_auth(&mut cmd, github_remote, token);
+    configure_git_auth(&mut cmd, inferred_url, github_remote, token);
     if args[0] != "fetch" && args[0] != "ls-remote" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
             .env_remove("GIT_CONFIG_PARAMETERS")
@@ -1437,6 +1487,7 @@ mod tests {
         let mut cmd = tokio::process::Command::new("git");
         configure_git_auth(
             &mut cmd,
+            Some("https://github.com/o/r.git"),
             is_github_https("https://github.com/o/r.git"),
             None,
         );
@@ -1455,6 +1506,69 @@ mod tests {
         );
         assert!(!is_github_https("/srv/git/r.git"));
         assert!(!is_github_https("git@github.com:o/r.git"));
+    }
+
+    #[tokio::test]
+    async fn configure_git_auth_selects_host_slot_and_clears_alternatives() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("probe.draft");
+        let probe = dir.path().join("probe");
+        std::fs::write(
+            &draft,
+            r#"#!/bin/sh
+set -eu
+classify() {
+  case "${1:-}" in
+    "") printf 'empty' ;;
+    "ent-git-secret") printf 'ent-git' ;;
+    "pub-git-secret") printf 'pub-git' ;;
+    *) printf 'other' ;;
+  esac
+}
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOKEN=%s\n' \
+  "$(classify "${GH_TOKEN:-}")" \
+  "$(classify "${GH_ENTERPRISE_TOKEN:-}")" \
+  "$(classify "${GITHUB_TOKEN:-}")" \
+  "$(classify "${GITHUB_ENTERPRISE_TOKEN:-}")"
+"#,
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("cp")
+                .args([&draft, &probe])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let run_probe = async |url: &str, token: &str| {
+            let mut cmd = tokio::process::Command::new(&probe);
+            // Seed all four slots with synthetic ambient values to prove configure_git_auth clears alternatives.
+            cmd.env("GH_TOKEN", "ambient-1")
+                .env("GH_ENTERPRISE_TOKEN", "ambient-2")
+                .env("GITHUB_TOKEN", "ambient-3")
+                .env("GITHUB_ENTERPRISE_TOKEN", "ambient-4");
+            configure_git_auth(&mut cmd, Some(url), false, Some(token));
+            let out = cmd.output().await.unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+
+        assert_eq!(
+            run_probe(
+                "https://forge-ent.example.test/service/ent-owner/beta.git",
+                "ent-git-secret"
+            )
+            .await,
+            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-git|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty"
+        );
+        assert_eq!(
+            run_probe("https://github.com/pub-owner/alpha.git", "pub-git-secret").await,
+            "GH_TOKEN=pub-git|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty"
+        );
     }
 
     #[tokio::test]

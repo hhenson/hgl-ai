@@ -32,11 +32,16 @@ impl<'a> Guard<'a> {
         self.bus
     }
 
-    /// Right before the write `before`: the lease confirmed ours, then the hold read.
-    pub async fn check(&self, before: &str) -> Result<()> {
+    /// Confirm the landing lock lease alone (without blocking on an active hold).
+    pub(crate) async fn confirm_lock(&self, before: &str) -> Result<()> {
         if let Some(l) = self.lock {
             l.confirm(before).await?;
         }
+        Ok(())
+    }
+
+    /// Read the hub hold alone (without re-confirming the lease).
+    pub(crate) async fn check_hold(&self, before: &str) -> Result<()> {
         if let Some(b) = self.bus
             && let Some(until) = crate::intent::hold_now(b).await?
         {
@@ -46,6 +51,12 @@ impl<'a> Guard<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Right before the write `before`: the lease confirmed ours, then the hold read.
+    pub async fn check(&self, before: &str) -> Result<()> {
+        self.confirm_lock(before).await?;
+        self.check_hold(before).await
     }
 
     /// [`exec::write`], checked.
@@ -91,18 +102,24 @@ impl<'a, G> Checked<'a, G> {
 impl<G: Gh> Gh for Checked<'_, G> {
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         sha: &str,
         main: &str,
         guard: Guard<'_>,
     ) -> Result<()> {
         self.g.check("pushing owner-authorised release tag").await?;
-        self.gh.push_release_tag(full, tag, sha, main, guard).await
+        self.gh
+            .push_release_tag(resolved, tag, sha, main, guard)
+            .await
     }
 
     fn git_read_token(&self) -> Option<&str> {
         self.gh.git_read_token()
+    }
+
+    fn token_host(&self) -> Option<&str> {
+        self.gh.token_host()
     }
 
     async fn landing_write(
@@ -124,6 +141,19 @@ impl<G: Gh> Gh for Checked<'_, G> {
         self.gh.read_bounded_page(path, include_headers, max).await
     }
 
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        self.g.check("reading the landing target").await?;
+        self.gh
+            .read_bounded_page_with_token(path, include_headers, max, token)
+            .await
+    }
+
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let what: String = format!("`gh {}`", args.join(" "))
             .chars()
@@ -131,6 +161,33 @@ impl<G: Gh> Gh for Checked<'_, G> {
             .collect();
         self.g.check(&what).await?;
         self.gh.exec(args, stdin).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
+        let what: String = format!("`gh {}`", args.join(" "))
+            .chars()
+            .take(120)
+            .collect();
+        self.g.check(&what).await?;
+        self.gh.exec_with_token(args, stdin, token).await
+    }
+
+    async fn graphql_read_with_token(
+        &self,
+        endpoint: &exec::GraphqlEndpoint,
+        query: &str,
+        vars: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Output> {
+        self.g.check("reading GraphQL state").await?;
+        self.gh
+            .graphql_read_with_token(endpoint, query, vars, token)
+            .await
     }
 }
 
@@ -144,5 +201,5 @@ pub fn stopped(e: &Error) -> bool {
 /// turns GitHub's failures into a verdict propagates these instead (r5's F12 at b8b0ef2b on
 /// #257).
 pub fn not_github(e: &Error) -> bool {
-    stopped(e) || matches!(e, Error::Bus(_))
+    stopped(e) || matches!(e, Error::Bus(_) | Error::Unsupported(_))
 }

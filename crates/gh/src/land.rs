@@ -16,7 +16,8 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, utc_now_stamp};
 
 use crate::bot::{Comment, by_note_authors, ready_signers};
-use crate::exec::{self, Gh};
+use crate::exec::Gh;
+use crate::forge::{self, Forge};
 use crate::gate::{self, Kind, LandedMerge, Opts, Outcome};
 use crate::guard::{Checked, Guard};
 use crate::intent::{self, Lander};
@@ -272,6 +273,9 @@ pub(crate) async fn land_acquired<G: Gh>(
     let r = match Box::pin(pins::sync(gh, s, Some(bus), &po, false)).await {
         Ok(r) => r,
         Err(e) => {
+            if let Error::Unsupported(ref op) = e {
+                forge::alert_unsupported_once(s, bus, repo, number, outcome.head(), op).await;
+            }
             let left = format!("the {} pins are", s.wrapper);
             let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?
                 .approved_as(approved);
@@ -357,8 +361,51 @@ async fn land_locked<G: Gh>(
     lock: &LandLock,
     front: Option<&crate::train::Car>,
 ) -> Result<(Landing, String)> {
-    // Every GitHub call under the lock, reads included, after the lease and hold check.
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
+    let forge = match forge::for_repo(gh, s, repo) {
+        Ok(f) => f,
+        Err(Error::Unsupported(op)) => {
+            forge::alert_unsupported_once(s, bus, repo, number, head, &op).await;
+            return Err(Error::Unsupported(op));
+        }
+        Err(e) => return Err(e),
+    };
+    land_locked_with_forge(&forge, gh, s, bus, repo, number, head, o, lock, front).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn land_locked_with_forge<F: Forge, G: Gh>(
+    forge: &F,
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: &LandLock,
+    front: Option<&crate::train::Car>,
+) -> Result<(Landing, String)> {
+    let result = land_locked_inner(forge, gh, s, bus, repo, number, head, o, lock, front).await;
+    if let Err(Error::Unsupported(ref op)) = result {
+        forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn land_locked_inner<F: Forge, G: Gh>(
+    forge: &F,
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: &LandLock,
+    front: Option<&crate::train::Car>,
+) -> Result<(Landing, String)> {
     let deadline = o.retry_deadline();
     let gate_opts = gate_options(s, repo, o);
     let mut updating_head: Option<String> = None;
@@ -424,10 +471,10 @@ async fn land_locked<G: Gh>(
                 String::new(),
             ));
         }
-        // Read point 1, each attempt: what GitHub and the hub say together. The gate decides
+        // Read point 1, each attempt: what the forge and the hub say together. The gate decides
         // on this pull request read, the one the verdict was MERGE on.
         let a = report_wait(
-            landing::assess(gh, s, Some(bus), repo, number, head),
+            landing::assess_with_forge(forge, Some(bus), repo, number, head),
             gate_opts.pinned_main.is_some(),
             "pull request and landing record",
         )
@@ -443,7 +490,7 @@ async fn land_locked<G: Gh>(
                 );
             }
             Verdict::Confirmed(m, found) => {
-                return confirmed(gh, s, bus, repo, number, m, found, o, lock).await;
+                return confirmed(forge, gh, s, bus, repo, number, m, found, o, lock).await;
             }
             Verdict::Merge(pr) => {
                 seen = None;
@@ -460,7 +507,12 @@ async fn land_locked<G: Gh>(
                 continue;
             }
             // A read that failed after a merge was seen: the merge is still evidence.
-            Verdict::Unread(e) => return failed_read(seen.as_ref(), e),
+            Verdict::Unread(e) => {
+                if let Error::Unsupported(ref op) = e {
+                    forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+                }
+                return failed_read(seen.as_ref(), e);
+            }
             v => {
                 let out = v.outcome(repo, number, head)?;
                 approved = out.waiting_after_merge
@@ -526,8 +578,8 @@ async fn land_locked<G: Gh>(
             ))
         } else {
             updating_head = None;
-            Box::pin(gate::evaluate(
-                gh,
+            Box::pin(gate::evaluate_with_forge(
+                forge,
                 s,
                 Some(bus),
                 repo,
@@ -583,7 +635,7 @@ async fn land_locked<G: Gh>(
         seen = out.waiting_after_merge.then_some(out);
         tokio::time::sleep(o.interval).await;
     };
-    settle(gh, s, bus, repo, number, outcome, o, lock).await
+    settle(forge, gh, s, bus, repo, number, outcome, o, lock).await
 }
 
 /// The entry verdict as the record leaves `by` ([`intent::resolve`]), and its change made:
@@ -613,7 +665,8 @@ async fn resolved(
 /// left are finished (Resumed); with no record and its `landed.log` line, it landed earlier
 /// (AlreadyMerged); with neither, merged at the head asked for, its landing is adopted.
 #[allow(clippy::too_many_arguments)]
-async fn confirmed<G: Gh>(
+async fn confirmed<F: Forge, G: Gh>(
+    forge: &F,
     gh: &G,
     s: &Settings,
     bus: &Bus,
@@ -666,7 +719,19 @@ async fn confirmed<G: Gh>(
     };
     let outcome = Outcome::landed(Kind::Resumed, line, &m);
     eprintln!("{}", status_line(&outcome.line));
-    finish(gh, s, bus, repo, number, outcome, o, lock, Some(prog)).await
+    finish(
+        forge,
+        gh,
+        s,
+        bus,
+        repo,
+        number,
+        outcome,
+        o,
+        lock,
+        Some(prog),
+    )
+    .await
 }
 
 /// An accepted merge uses the helper's absolute deadline, or the landing timeout
@@ -700,7 +765,8 @@ fn left_of(s: &Settings, repo: &str, p: Option<&Progress>, o: &LandOpts) -> Stri
 /// After the gate decided, under the lock: a merge's steps (the record the gate just wrote
 /// holds the merge); anything else as it is.
 #[allow(clippy::too_many_arguments)]
-async fn settle<G: Gh>(
+async fn settle<F: Forge, G: Gh>(
+    forge: &F,
     gh: &G,
     s: &Settings,
     bus: &Bus,
@@ -711,7 +777,7 @@ async fn settle<G: Gh>(
     lock: &LandLock,
 ) -> Result<(Landing, String)> {
     match outcome.kind() {
-        Kind::Merged => finish(gh, s, bus, repo, number, outcome, o, lock, None).await,
+        Kind::Merged => finish(forge, gh, s, bus, repo, number, outcome, o, lock, None).await,
         _ => Ok((
             Landing {
                 outcome,
@@ -754,6 +820,58 @@ pub(crate) async fn merge_locked<G: Gh>(
     o: &LandOpts,
     lock: &LandLock,
 ) -> Result<Landing> {
+    // Rows 13 and 16: no GitHub call while `hold` holds, the entry read included, nor for
+    // another lander's merged landing.
+    if let Some(outcome) = intent::preflight(bus, repo, number, o.gate.by, head).await? {
+        return Ok(Landing {
+            outcome,
+            after: Vec::new(),
+        });
+    }
+    // Every forge call under the lock, reads included, after the lease and hold check.
+    let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
+    let forge = match forge::for_repo(gh, s, repo) {
+        Ok(f) => f,
+        Err(Error::Unsupported(op)) => {
+            forge::alert_unsupported_once(s, bus, repo, number, head, &op).await;
+            return Err(Error::Unsupported(op));
+        }
+        Err(e) => return Err(e),
+    };
+    merge_locked_with_forge(&forge, gh, s, bus, repo, number, head, o, lock).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn merge_locked_with_forge<F: Forge, G: Gh>(
+    forge: &F,
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: &LandLock,
+) -> Result<Landing> {
+    let result = merge_locked_inner(forge, gh, s, bus, repo, number, head, o, lock).await;
+    if let Err(Error::Unsupported(ref op)) = result {
+        forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_locked_inner<F: Forge, G: Gh>(
+    forge: &F,
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: &LandLock,
+) -> Result<Landing> {
     // The pins are not this command's: a `PARTIAL` does not name them.
     let o = &LandOpts {
         sync_pins: false,
@@ -765,26 +883,24 @@ pub(crate) async fn merge_locked<G: Gh>(
             after: Vec::new(),
         })
     };
-    // Rows 13 and 16: no GitHub call while `hold` holds, the entry read included, nor for
+    // Rows 13 and 16: no forge call while `hold` holds, the entry read included, nor for
     // another lander's merged landing.
     if let Some(outcome) = intent::preflight(bus, repo, number, o.gate.by, head).await? {
         return early(outcome);
     }
-    // Every GitHub call under the lock, reads included, after the lease and hold check.
-    let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
-    let a = landing::assess(gh, s, Some(bus), repo, number, head).await;
+    let a = landing::assess_with_forge(forge, Some(bus), repo, number, head).await;
     let verdict = resolved(bus, repo, number, o.gate.by, head, a, lock).await;
     let (Landing { outcome, after }, _) = match verdict {
         Verdict::Unread(Error::Held { until, .. }) => {
             return early(intent::held(repo, number, head, &until));
         }
         Verdict::Confirmed(m, found) => {
-            confirmed(gh, s, bus, repo, number, m, found, o, lock).await?
+            confirmed(forge, gh, s, bus, repo, number, m, found, o, lock).await?
         }
         Verdict::Merge(pr) => {
             let gate_opts = gate_options(s, repo, o);
-            let outcome = match Box::pin(gate::evaluate(
-                gh,
+            let outcome = match Box::pin(gate::evaluate_with_forge(
+                forge,
                 s,
                 Some(bus),
                 repo,
@@ -803,7 +919,7 @@ pub(crate) async fn merge_locked<G: Gh>(
                 Err(Error::Held { until, .. }) => intent::held(repo, number, head, &until),
                 Err(e) => return Err(e),
             };
-            settle(gh, s, bus, repo, number, outcome, o, lock).await?
+            settle(forge, gh, s, bus, repo, number, outcome, o, lock).await?
         }
         v => (
             Landing {
@@ -835,7 +951,8 @@ pub(crate) async fn merge_locked<G: Gh>(
 /// fails gives `PARTIAL` naming the steps left and the lines of those done, the record
 /// kept for the same command to finish them; an unreachable hub stays the error.
 #[allow(clippy::too_many_arguments)]
-async fn finish<G: Gh>(
+async fn finish<F: Forge, G: Gh>(
+    forge: &F,
     gh: &G,
     s: &Settings,
     bus: &Bus,
@@ -919,13 +1036,18 @@ async fn finish<G: Gh>(
             }
         }
     };
-    match after_merge(
-        gh, s, bus, repo, number, &outcome, &m, o, lock, &mut p, &mut after,
+    match after_merge_with_forge(
+        forge, gh, s, bus, repo, number, &outcome, &m, o, lock, &mut p, &mut after,
     )
     .await
     {
         Ok(what) => Ok((Landing { outcome, after }, what)),
-        Err(e) => partial(Some(&p), e, after),
+        Err(e) => {
+            if let Error::Unsupported(ref op) = e {
+                forge::alert_unsupported_once(s, bus, repo, number, outcome.head(), op).await;
+            }
+            partial(Some(&p), e, after)
+        }
     }
 }
 
@@ -936,7 +1058,30 @@ async fn finish<G: Gh>(
 /// their first `created_at` (so the hub drops copies) and a comment already posted is not
 /// posted again. Also returns what `main` gained.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) async fn after_merge<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    outcome: &Outcome,
+    m: &LandedMerge,
+    o: &LandOpts,
+    lock: &LandLock,
+    p: &mut Progress,
+    after: &mut Vec<String>,
+) -> Result<String> {
+    let forge = forge::for_repo(gh, s, repo)?;
+    after_merge_with_forge(
+        &forge, gh, s, bus, repo, number, outcome, m, o, lock, p, after,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn after_merge_with_forge<F: Forge, G: Gh>(
+    forge: &F,
     gh: &G,
     s: &Settings,
     bus: &Bus,
@@ -1008,7 +1153,7 @@ pub(crate) async fn after_merge<G: Gh>(
     if p.has(progress::NOTES) && p.has(progress::COMMENT) {
         return Ok(o.what.clone().unwrap_or_default());
     }
-    let pr = gate::fetch_pr(gh, s, repo, number).await?;
+    let pr = forge.fetch_pr(repo, number).await?;
     let what = status_line(o.what.as_deref().unwrap_or(&pr.title));
     let task = p.task.or(o.closes);
     let trees = if task.is_none() || (!p.has(progress::NOTES) && o.seats.is_empty()) {
@@ -1022,19 +1167,18 @@ pub(crate) async fn after_merge<G: Gh>(
     let body = match &p.landed_body {
         Some(b) => b.clone(),
         None => {
+            let closed_task = if task != number {
+                forge.is_closed_issue(repo, task).await?.then_some(task)
+            } else {
+                None
+            };
             let mut b = state::landed_body(
                 &s.controller_runtime,
                 repo,
                 number,
                 &merge,
                 &what,
-                if task != number {
-                    let issue =
-                        exec::get(gh, &format!("repos/{}/issues/{task}", s.full(repo))).await?;
-                    is_closed_issue(&issue).then_some(task)
-                } else {
-                    None
-                },
+                closed_task,
             );
             for line in &imports {
                 b.push_str(line);
@@ -1056,8 +1200,8 @@ pub(crate) async fn after_merge<G: Gh>(
     };
     if !p.has(progress::NOTES) {
         let seats = if o.seats.is_empty() {
-            author_seats(
-                gh,
+            author_seats_with_forge(
+                forge,
                 s,
                 bus,
                 &trees,
@@ -1105,13 +1249,13 @@ pub(crate) async fn after_merge<G: Gh>(
     }
     if !p.has(progress::COMMENT) {
         let first = body.lines().next().unwrap_or_default();
-        if resumed && commented(gh, s, repo, number, first).await? {
+        if resumed && commented(forge, s, repo, number, first).await? {
             after.push(format!("commented on {repo}#{number} earlier"));
         } else {
-            let path = format!("repos/{}/issues/{number}/comments", s.full(repo));
             Guard::new(Some(bus), Some(lock))
-                .gh_write(gh, "POST", &path, &[("body", &body)])
+                .check(&format!("commenting on {repo}#{number}"))
                 .await?;
+            forge.post_comment(repo, number, &body).await?;
             after.push(format!("commented on {repo}#{number}"));
         }
         p.mark(progress::COMMENT);
@@ -1120,44 +1264,30 @@ pub(crate) async fn after_merge<G: Gh>(
     Ok(what)
 }
 
-fn is_closed_issue(issue: &serde_json::Value) -> bool {
-    issue.get("state").and_then(|v| v.as_str()) == Some("closed")
-        && issue.get("pull_request").is_none()
-}
-
 /// Whether the pull request has a comment whose first line is `first`.
-async fn commented<G: Gh>(
-    gh: &G,
+async fn commented<F: Forge>(
+    forge: &F,
     s: &Settings,
     repo: &str,
     number: u64,
     first: &str,
 ) -> Result<bool> {
-    let list = exec::get_list(
-        gh,
-        &format!(
-            "repos/{}/issues/{number}/comments?per_page=100",
-            s.full(repo)
-        ),
-    )
-    .await?;
-    Ok(has_first_line(&list, &s.note_authors, first))
+    let comments = forge.issue_comments(repo, number).await?;
+    Ok(has_first_line(&comments, &s.note_authors, first))
 }
 
-/// Whether a note author's comment among the REST `comments` has the first line `first`; a
-/// stranger's copy of the line does not count, or it could stop the landing's comment.
-fn has_first_line(comments: &[serde_json::Value], authors: &[String], first: &str) -> bool {
-    let comments: Vec<Comment> = comments.iter().map(Comment::from_rest).collect();
-    by_note_authors(&comments, authors)
+/// Whether a note author's comment has the first line `first`; a stranger's copy of the
+/// line does not count, or it could stop the landing's comment.
+fn has_first_line(comments: &[Comment], authors: &[String], first: &str) -> bool {
+    by_note_authors(comments, authors)
         .iter()
         .any(|c| c.body.lines().next().map(str::trim) == Some(first.trim()))
 }
 
-/// The seats that signed a note author's `Ready` comment among the REST `comments`; a
-/// stranger's `[codex] (w1) Ready` names no seat.
-fn note_signers(comments: &[serde_json::Value], authors: &[String]) -> Vec<String> {
-    let comments: Vec<Comment> = comments.iter().map(Comment::from_rest).collect();
-    ready_signers(&by_note_authors(&comments, authors))
+/// The seats that signed a note author's `Ready` comment; a stranger's
+/// `[codex] (w1) Ready` names no seat.
+fn note_signers(comments: &[Comment], authors: &[String]) -> Vec<String> {
+    ready_signers(&by_note_authors(comments, authors))
 }
 
 /// Append the landing to `landed.log`, unless the line is there already (a resumed landing).
@@ -1194,23 +1324,24 @@ pub async fn plan<G: Gh>(
     {
         return Ok(Landing { outcome, after });
     }
-    // The hold read before every GitHub call, as the run's (r5's finding 10 on #257).
+    // The hold read before every forge call, as the run's (r5's finding 10 on #257).
     let gh = &Checked::new(gh, Guard::new(bus, None));
+    let forge = forge::for_repo(gh, s, repo)?;
     let held = |until: &str| {
         Ok(Landing {
             outcome: intent::held(repo, number, head, until),
             after: Vec::new(),
         })
     };
-    let a = landing::assess(gh, s, bus, repo, number, head).await;
+    let a = landing::assess_with_forge(&forge, bus, repo, number, head).await;
     let read = a.pr.clone();
     // What the record leaves this lander, as the run judges it; nothing changed here.
     let (verdict, _) = intent::resolve(o.gate.by, a.verdict, a.record.as_ref(), Some(head));
     let outcome = match verdict {
         Verdict::Unread(Error::Held { until, .. }) => return held(&until),
         Verdict::Merge(pr) => {
-            match gate::evaluate(
-                gh, s, bus, repo, number, head, pr, &o.gate, false, None, None,
+            match gate::evaluate_with_forge(
+                &forge, s, bus, repo, number, head, pr, &o.gate, false, None, None,
             )
             .await
             {
@@ -1355,19 +1486,22 @@ pub async fn main_text<G: Gh>(gh: &G, s: &Settings) -> Result<String> {
 }
 
 async fn main_of<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<Option<String>> {
+    let forge = forge::for_repo(gh, s, repo)?;
     let mut pause = s.api_retry;
     let mut tries = 0;
     loop {
         tries += 1;
-        match gate::main_head(gh, s, repo).await {
-            Ok(sha) => return Ok(Some(sha)),
-            Err(e @ (Error::RateLimited(_) | Error::Auth(_))) => return Err(e),
-            Err(e) if exec::is_not_found(&e) => {
+        match forge.main_head_if_present(repo).await {
+            Ok(Some(sha)) => return Ok(Some(sha)),
+            Ok(None) => {
                 eprintln!(
                     "{repo}: no main (HTTP 404); left out of {}",
                     state::KEY_MAIN
                 );
                 return Ok(None);
+            }
+            Err(e @ (Error::RateLimited(_) | Error::Auth(_) | Error::Unsupported(_))) => {
+                return Err(e);
             }
             Err(_) if tries < MAIN_TRIES => {
                 eprintln!("{repo}: reading main failed; trying again in {pause:?}");
@@ -1395,20 +1529,29 @@ pub(crate) async fn author_seats<G: Gh>(
     issue: Option<u64>,
     current: bool,
 ) -> Result<Vec<Seat>> {
+    let forge = forge::for_repo(gh, s, repo)?;
+    author_seats_with_forge(&forge, s, bus, trees, repo, branch, number, issue, current).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn author_seats_with_forge<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    trees: &[hgl_ai_proto::TreeRecord],
+    repo: &str,
+    branch: &str,
+    number: u64,
+    issue: Option<u64>,
+    current: bool,
+) -> Result<Vec<Seat>> {
     let known: Vec<String> = bus
         .hosts()
         .await?
         .iter()
         .flat_map(|h| h.seats.iter().map(|r| r.seat.to_string()))
         .collect();
-    let list = exec::get_list(
-        gh,
-        &format!(
-            "repos/{}/issues/{number}/comments?per_page=100",
-            s.full(repo)
-        ),
-    )
-    .await?;
+    let comments = forge.issue_comments(repo, number).await?;
     let pick = if current {
         state::current_seats
     } else {
@@ -1420,7 +1563,7 @@ pub(crate) async fn author_seats<G: Gh>(
         branch,
         issue.unwrap_or(number),
         &known,
-        &note_signers(&list, &s.note_authors),
+        &note_signers(&comments, &s.note_authors),
     ))
 }
 
@@ -1469,19 +1612,29 @@ async fn send_landed(
 mod tests {
     use super::*;
 
-    #[test]
-    fn closure_claim_requires_a_closed_issue() {
-        assert!(is_closed_issue(&serde_json::json!({"state":"closed"})));
-        assert!(!is_closed_issue(&serde_json::json!({"state":"open"})));
-        assert!(!is_closed_issue(
-            &serde_json::json!({"state":"closed", "pull_request": {}})
-        ));
-        assert!(!is_closed_issue(&serde_json::json!({})));
+    #[tokio::test]
+    async fn closure_claim_requires_a_closed_issue() {
+        let s = settings();
+        for (body, expected) in [
+            (r#"{"state":"closed"}"#, true),
+            (r#"{"state":"open"}"#, false),
+            (r#"{"state":"closed","pull_request":{}}"#, false),
+            ("{}", false),
+        ] {
+            let gh = FakeGh::default().on("issues/7", body);
+            let forge = forge::for_repo(&gh, &s, "alpha").unwrap();
+            assert_eq!(forge.is_closed_issue("alpha", 7).await.unwrap(), expected);
+        }
     }
 
     #[test]
     fn only_note_authors_comments_name_seats_or_count_as_posted() {
-        let c = |login: &str, body: &str| serde_json::json!({"user": {"login": login}, "body": body, "created_at": "x"});
+        let c = |login: &str, body: &str| Comment {
+            author: login.into(),
+            body: body.into(),
+            created_at: "x".into(),
+            updated_at: String::new(),
+        };
         let fleet = vec!["fleet".to_string(), "owner".to_string()];
         let first = "[claude] Landed: o/r#7 at 11111111 as 22222222";
         let stranger = [
@@ -1641,10 +1794,10 @@ mod tests {
                 .on("pulls/7", &fixture("pr-open.json"))
                 .on("issues/7/comments", &fixture("comments-clean.json"))
                 .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
-                .on("check-runs", "{\"check_runs\":[]}")
-                .on("/status?per_page", "{\"statuses\":[]}")
+                .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+                .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
                 .on("git/ref/heads/main", &main)
-                .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}"),
+                .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}"),
         );
         // Without a hub, no receipt can be read: blocked, saying so.
         let l = plan(

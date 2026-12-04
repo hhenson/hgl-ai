@@ -818,7 +818,7 @@ impl Facts<'_> {
         };
         let MergeChain { main, merge_base } = chain;
         if let Some(base) = review_base
-            && !crate::gate::stack::on_main(gh, &self.settings.full(repo), &main, base).await?
+            && !crate::gate::review_base_on_main(gh, self.settings, repo, &main, base).await?
         {
             return Ok(None);
         }

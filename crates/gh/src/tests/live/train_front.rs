@@ -58,13 +58,14 @@ fn front_github(
             .on("git/ref/heads/main", &main_json)
             .on(
                 "pullRequest(number:",
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
             )
             .on(
                 "api graphql",
                 r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
             )
             .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("pulls/8/files", "[]")
             .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
             .on("pulls/7/reviews", "[]")
             .on("pulls/7", pr)
@@ -75,8 +76,8 @@ fn front_github(
             )
             .on("/comments?", comments)
             .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
-            .on("check-runs", r#"{"check_runs":[]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#),
+            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#),
         "hhenson/alpha",
         main,
     )
@@ -404,7 +405,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
 
     for gh in [
         github(FakeGh::default(), &open.replace(&head, HEAD)),
-        github(FakeGh::default().on("check-runs", r#"{"check_runs":[{"id":1,"name":"secret-marker","status":"completed","conclusion":"failure"}]}"#), &open),
+        github(FakeGh::default().on("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"secret-marker","status":"completed","conclusion":"failure"}]}"#), &open),
         github(
             FakeGh::default().on(
                 "git/ref/heads/main",

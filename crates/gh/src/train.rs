@@ -1166,20 +1166,19 @@ impl<'a> BuildPosition<'a> {
 
     pub(crate) async fn still_current(
         self,
-        gh: &impl crate::exec::Gh,
-        settings: &crate::Settings,
+        forge: &impl crate::forge::Forge,
         repo: &str,
         main: &str,
     ) -> Result<bool> {
         if let Some(prefix) = self.prefix {
-            return prefix.current(gh, settings, repo, main).await;
+            return prefix.current(forge, repo, main).await;
         }
         Ok(true)
     }
 
-    pub(crate) async fn conflicts<G: crate::exec::Gh>(self, gh: &G, head: &str) -> Result<bool> {
+    pub(crate) async fn conflicts(self, git_read_token: Option<&str>, head: &str) -> Result<bool> {
         Ok(matches!(
-            history::predict_with_token(self.url, head, self.base, gh.git_read_token()).await?,
+            history::predict_with_token(self.url, head, self.base, git_read_token).await?,
             history::Prediction::Conflict(_)
         ))
     }
@@ -1391,7 +1390,16 @@ async fn predecessor_head<G: crate::exec::Gh>(
     repo: &str,
     prior: &Car,
 ) -> Result<Option<String>> {
-    let pr = crate::gate::fetch_pr(gh, settings, repo, prior.pr).await?;
+    let forge = crate::forge::for_repo(gh, settings, repo)?;
+    predecessor_head_with_forge(&forge, repo, prior).await
+}
+
+async fn predecessor_head_with_forge<F: crate::forge::Forge>(
+    forge: &F,
+    repo: &str,
+    prior: &Car,
+) -> Result<Option<String>> {
+    let pr = forge.fetch_pr(repo, prior.pr).await?;
     Ok((pr.state == "open"
         && !pr.draft
         && !pr.merged
