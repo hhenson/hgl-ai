@@ -163,7 +163,7 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
 /// r6 6156880875: deliveries done with are acked only once the record drops them. A
 /// completed turn's notes wait while writes are refused, and moot queued notes wait
 /// where no turn can start them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -185,11 +185,11 @@ async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
             "[coord] Alert: a review needs attention",
         ),
     );
-    eventually("the decision runs", || h.calls("codex").len() == 1).await;
+    paused_until("the decision runs", || h.calls("codex").len() == 1).await;
     let assign = h
         .bus
         .push("claude", note(Kind::Assign, "claude", 7, "work"));
-    eventually("the assignment waits behind the turn", || {
+    paused_until("the assignment waits behind the turn", || {
         h.bus.progressed(assign)
             && h.bus
                 .held_record("claude")
@@ -201,14 +201,14 @@ async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
     let closed = h
         .bus
         .push("claude", note(Kind::Closed, "claude", 7, "closed"));
-    eventually("the end is handled", || {
+    paused_until("the end is handled", || {
         h.bus.events(closed).last() == Some(&Ev::Ack)
     })
     .await;
     // The decision's turn ends while writes are refused.
     h.bus.refuse_held_records(true);
     std::fs::write(&gate, "").unwrap();
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    settle(Duration::from_millis(800)).await;
     assert!(
         h.bus.events(decision).is_empty(),
         "not acked before the record"
@@ -218,7 +218,7 @@ async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
 
     h.bus.refuse_held_records(false);
     h.bus.fail_removal(assign, 0);
-    eventually("both are acked once the record drops them", || {
+    paused_until("both are acked once the record drops them", || {
         h.bus.events(decision) == [Ev::Ack] && h.bus.events(assign) == [Ev::Ack]
     })
     .await;
@@ -226,7 +226,7 @@ async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
     for (rec, acked) in h.bus.held_records("claude") {
         assert!(rec.owed.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
     }
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6156880875: a handle buffered before this bridge's confirmed ack is not held
@@ -301,7 +301,7 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
 /// dropping the delivery from the watchdog record and before termination. A stop after
 /// the release write commits carries out the saved termination after restart without
 /// running the note again, and sends the dead-letter notice once with a stable message ID.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn dead_letters_persist_decision_across_restart_without_replaying() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -315,14 +315,14 @@ async fn dead_letters_persist_decision_across_restart_without_replaying() {
     );
     h.bus.fail_removal(failing, usize::MAX);
     let (tx, j) = h.start(&["claude"]);
-    eventually("the turn fails and persists its release decision", || {
+    paused_until("the turn fails and persists its release decision", || {
         h.calls("codex").len() == 1
             && h.bus
                 .release_record("claude")
                 .is_some_and(|rec| rec.decisions.contains_key(&failing))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    settle(Duration::from_millis(400)).await;
     assert!(
         h.bus.events(failing).is_empty(),
         "not terminated before the watchdog record drops it"
@@ -332,16 +332,16 @@ async fn dead_letters_persist_decision_across_restart_without_replaying() {
     // Stopped after persisting the release decision and before termination: even if the
     // first release-record read fails at startup, the restarted bridge waits until it
     // adopts the decision, terminates without running codex again, and reports once.
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
     h.bus.fail_removal(failing, 0);
     h.bus.fail_release_reads(2);
     let (tx, j) = h.start(&["claude"]);
-    eventually("terminated without replaying", || {
+    paused_until("terminated without replaying", || {
         h.bus.events(failing).last() == Some(&Ev::Term)
     })
     .await;
     assert_eq!(h.calls("codex").len(), 1, "not replayed after the restart");
-    eventually("reported once", || dead_letters(&h) == 1).await;
+    paused_until("reported once", || dead_letters(&h) == 1).await;
     let want_id = hgl_ai_proto::dead_letter_notice_id(&seat("claude"), failing);
     assert!(
         h.bus
@@ -350,27 +350,27 @@ async fn dead_letters_persist_decision_across_restart_without_replaying() {
             .any(|(id, n)| id == &want_id && n.body.contains("[bridge] Dead letter:")),
         "stable dead-letter message ID"
     );
-    eventually("release record empties after send confirmation", || {
+    paused_until("release record empties after send confirmation", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    settle(Duration::from_millis(200)).await;
     assert_eq!(dead_letters(&h), 1);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// hgl-ai#764: a release decision must be persisted before the watchdog record drops the
 /// delivery or settles it. If release writes are refused before a stop, the note stays
 /// owed and replays cleanly after restart; if a release write's reply is lost after
 /// committing, the restarted bridge honors the committed decision without replaying.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn release_decision_must_persist_before_dropping_or_settling() {
     let mut h = harness();
     headless_controller(&mut h);
     let (tx, j) = h.start(&["claude"]);
-    eventually("bridge adopted and fenced its release record", || {
+    paused_until("bridge adopted and fenced its release record", || {
         h.bus
             .release_record("claude")
             .and_then(|rec| rec.fence)
@@ -384,11 +384,11 @@ async fn release_decision_must_persist_before_dropping_or_settling() {
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: persist first"),
     );
-    eventually("turn ran while release writes refused", || {
+    paused_until("turn ran while release writes refused", || {
         h.calls("codex").len() == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    settle(Duration::from_millis(400)).await;
     assert!(
         h.bus.events(decision).is_empty(),
         "not acked while release decision is unpersisted"
@@ -401,13 +401,13 @@ async fn release_decision_must_persist_before_dropping_or_settling() {
     );
 
     // Stop before the release decision ever commits: replays cleanly on restart.
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
     h.bus.refuse_release_records(false);
     // Commit the release write but lose its reply, so the bridge never sees confirmation
     // and cannot ack before stopping.
     h.bus.lose_release_write_replies(usize::MAX);
     let (tx, j) = h.start(&["claude"]);
-    eventually("replayed once and committed release record", || {
+    paused_until("replayed once and committed release record", || {
         h.calls("codex").len() == 2
             && h.bus
                 .release_record("claude")
@@ -418,23 +418,23 @@ async fn release_decision_must_persist_before_dropping_or_settling() {
         !h.bus.events(decision).contains(&Ev::Ack),
         "not acked before confirmation"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // On restart, the committed release decision is honored without a third turn.
     h.bus.lose_release_write_replies(0);
     let (tx, j) = h.start(&["claude"]);
-    eventually("acked from committed release decision", || {
+    paused_until("acked from committed release decision", || {
         h.bus.events(decision).last() == Some(&Ev::Ack)
     })
     .await;
     assert_eq!(h.calls("codex").len(), 2, "no third turn");
-    eventually("release record empties", || {
+    paused_until("release record empties", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6159253333 (inbox_record.rs:307): a release decision whose ACK or TERM fails stays
@@ -636,7 +636,7 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
 /// across failed release writes, partial termination and restart. No notice is sent while
 /// any delivery sharing it remains unterminated, and after restart the matching
 /// cannot-start notice (never a dead-letter notice) is delivered once with a stable ID.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial_term() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -652,20 +652,20 @@ async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial
     let n2 = h.bus.push("claude", n2_msg.clone());
     h.bus.refuse_release_records(true);
     let (tx, j) = h.start(&["claude"]);
-    eventually("both notes queued and owed", || {
+    paused_until("both notes queued and owed", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| rec.owed.contains(&n1) && rec.owed.contains(&n2))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    settle(Duration::from_millis(400)).await;
     assert!(h.bus.events(n1).is_empty() && h.bus.events(n2).is_empty());
     assert_eq!(dropped(&h), 0, "no notice while release writes refused");
 
     // Allow release persistence, but fail termination of `n2` once so only `n1` settles.
     h.bus.fail_term(n2, 1);
     h.bus.refuse_release_records(false);
-    eventually("first note terminated while second stays pending", || {
+    paused_until("first note terminated while second stays pending", || {
         h.bus.events(n1) == [Ev::Term]
             && h.bus.release_record("claude").is_some_and(|rec| {
                 !rec.decisions.contains_key(&n1)
@@ -685,17 +685,17 @@ async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial
         "notice waits for all deliveries to terminate"
     );
     assert_eq!(dead_letters(&h), 0);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 
     // Restart and redeliver `n2`: finishes terminating and sends the cannot-start notice,
     // never a dead-letter notice.
     h.bus.redeliver("claude", n2, n2_msg);
     let (tx, j) = h.start(&["claude"]);
-    eventually("second note terminated after restart", || {
+    paused_until("second note terminated after restart", || {
         h.bus.events(n2) == [Ev::Term]
     })
     .await;
-    eventually("cannot-start notice sent once", || dropped(&h) == 1).await;
+    paused_until("cannot-start notice sent once", || dropped(&h) == 1).await;
     assert_eq!(dead_letters(&h), 0, "never misclassified as dead letter");
     let want_id = hgl_ai_proto::cannot_start_notice_id(&seat("claude"), &[n1, n2]);
     assert!(
@@ -705,13 +705,13 @@ async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial
             .any(|(id, n)| id == &want_id && n.body.contains("cannot start a turn in")),
         "stable cannot-start message ID"
     );
-    eventually("release record empties", || {
+    paused_until("release record empties", || {
         h.bus
             .release_record("claude")
             .is_some_and(|rec| rec.is_empty())
     })
     .await;
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6159253333 (inbox_record.rs:314): pending dead-letter and cannot-start notices stay
@@ -862,7 +862,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
 
 /// r6 6159253333: the notice for notes that cannot start is sent once they are
 /// terminated, matching what happened.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_cannot_start_notice_follows_termination() {
     let mut h = harness();
     headless_controller(&mut h);
@@ -876,22 +876,22 @@ async fn a_cannot_start_notice_follows_termination() {
     );
     h.bus.fail_removal(note, usize::MAX);
     let (tx, j) = h.start(&["claude"]);
-    eventually("the note is listed as owed", || {
+    paused_until("the note is listed as owed", || {
         h.bus
             .held_record("claude")
             .is_some_and(|rec| rec.owed.contains(&note))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    settle(Duration::from_millis(800)).await;
     assert!(
         h.bus.events(note).is_empty(),
         "not terminated before the record"
     );
     assert_eq!(dropped(&h), 0, "no notice before termination");
     h.bus.fail_removal(note, 0);
-    eventually("terminated", || h.bus.events(note) == [Ev::Term]).await;
-    eventually("told once", || dropped(&h) == 1).await;
-    stop(tx, j).await;
+    paused_until("terminated", || h.bus.events(note) == [Ev::Term]).await;
+    paused_until("told once", || dropped(&h) == 1).await;
+    stop_paused(tx, j).await;
 }
 
 /// r6 6158102452 and 6159253333: an adopted restart date is retired with its own
@@ -1088,7 +1088,7 @@ async fn a_record_full_of_settling_dates_keeps_them_on_adoption() {
 /// r6 receipt 15704: when a task's end stops a turn that then fails, the notes sent
 /// before the end are acked through the record. The next record retires the adopted
 /// note's restart date.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_failed_turn_stopped_by_its_end_retires_the_adopted_date() {
     use hgl_ai_bus::InboxHeld;
 
@@ -1114,7 +1114,7 @@ async fn a_failed_turn_stopped_by_its_end_retires_the_adopted_date() {
         },
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually("the adopted note's turn runs", || {
+    paused_until("the adopted note's turn runs", || {
         h.calls("codex").len() == 1
     })
     .await;
@@ -1130,13 +1130,13 @@ async fn a_failed_turn_stopped_by_its_end_retires_the_adopted_date() {
     let closed = h
         .bus
         .push("claude", note(Kind::Closed, "claude", 7, "closed"));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    settle(Duration::from_millis(200)).await;
     std::fs::write(&fail, "").unwrap();
-    eventually("the stopped turn's note is acked", || {
+    paused_until("the stopped turn's note is acked", || {
         h.bus.events(assign) == [Ev::Ack]
     })
     .await;
-    eventually("the end is handled", || {
+    paused_until("the end is handled", || {
         h.bus.events(closed).last() == Some(&Ev::Ack)
     })
     .await;
@@ -1151,7 +1151,7 @@ async fn a_failed_turn_stopped_by_its_end_retires_the_adopted_date() {
             "the date is retired: {rec:?}"
         );
     }
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// On live JetStream the held delivery stays unacknowledged and recorded, across a bridge

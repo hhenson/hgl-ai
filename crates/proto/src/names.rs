@@ -9,11 +9,22 @@ pub const ROUTING_PREFIX: &str = "hgl.routing.event";
 
 pub const SUBJECT_PREFIX: &str = "hgl.notes";
 
+/// The hub timer service's wake-up queue (docs/design.md §10.3): memory, `max_age` 1 h,
+/// recreated by the admin's provisioning on every hub start (TIMER-20). Requests and
+/// fires only; nothing decides by it.
+pub const STREAM_TIMER: &str = "HGL_TIMER";
+
+/// Timer requests and fires: `hgl.timer.req.<requester>`, `hgl.timer.fire.<user>`.
+pub const TIMER_PREFIX: &str = "hgl.timer";
+
 pub const KV_STATE: &str = "HGL_STATE";
 
 /// The controller's decision log in `HGL_STATE` (OWN-8).
 pub const KEY_DECISIONS: &str = "decisions.log";
 
+/// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
+/// thread, written by the bridges and the coordinator, read by no caller of the port.
+pub const KEY_FORGE_FINDINGS: &str = "forge.findings";
 /// Durable release decisions and pending notices for headless controller seats (hgl-ai#764);
 /// only the `controller-bridge` hub role writes them.
 pub const INBOX_RELEASE_KEYS: &str = "inbox.release.>";

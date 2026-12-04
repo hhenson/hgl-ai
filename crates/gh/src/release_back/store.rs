@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use super::ReleaseBackRecord;
 use super::git::{GitEndpoint, ReleaseWorkspace};
 use super::port::BoxFuture;
+use super::version::VersionRecord;
 use crate::{Error, Result, invalid};
 
 const MIN_LEASE_REFRESH: Duration = Duration::from_millis(25);
@@ -491,6 +492,24 @@ pub trait ReleaseStore: Send + Sync {
     fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>>;
 
     fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>>;
+
+    /// `HGL_BUILD/bump.<repo>` as FORGE-17's version record, with its revision (#837).
+    fn load_version<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(VersionRecord, u64)>>> {
+        Box::pin(async { Err(Error::Unsupported("version records".into())) })
+    }
+
+    /// Compare-and-set write of `HGL_BUILD/bump.<repo>`; fields it does not name are kept.
+    fn save_version<'a>(
+        &'a self,
+        _repo: &'a str,
+        _record: &'a VersionRecord,
+        _expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async { Err(Error::Unsupported("version records".into())) })
+    }
 }
 
 /// Acquire the per-repository release lease, waiting briefly when another caller holds it (§12.8).
@@ -974,6 +993,39 @@ impl ReleaseStore for BusReleaseStore<'_> {
             Ok(out)
         })
     }
+
+    fn load_version<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(VersionRecord, u64)>>> {
+        Box::pin(async move {
+            let key = bump_key(repo);
+            let Some(entry) = self.bus.build_get(&key).await? else {
+                return Ok(None);
+            };
+            let rec: VersionRecord = serde_json::from_slice(&entry.value)
+                .map_err(|_| invalid(format!("invalid version record at {key}")))?;
+            rec.validate()?;
+            Ok(Some((rec, entry.revision)))
+        })
+    }
+
+    fn save_version<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            record.validate()?;
+            let bytes = serde_json::to_vec(record)
+                .map_err(|_| invalid("cannot encode the version record"))?;
+            Ok(self
+                .bus
+                .build_update(&bump_key(repo), &bytes, expected_revision)
+                .await?)
+        })
+    }
 }
 
 static NEXT_MEMORY_STORE_ID: AtomicU64 = AtomicU64::new(1);
@@ -987,7 +1039,8 @@ pub struct MemoryReleaseStore {
     bound_forks: Mutex<BTreeMap<String, String>>,
     claim_mu: tokio::sync::Mutex<()>,
     next_lease_token: AtomicU64,
-    bumps: Mutex<BTreeMap<String, BumpBinding>>,
+    /// `bump.<repo>` as stored JSON with its revision, so FORGE-17's fields survive.
+    bumps: Mutex<BTreeMap<String, (serde_json::Value, u64)>>,
     intake: Mutex<BTreeMap<String, Vec<IntakeRecord>>>,
 }
 
@@ -1133,10 +1186,10 @@ impl MemoryReleaseStore {
     }
 
     pub fn set_bump(&self, repo: &str, bump: BumpBinding) {
-        self.bumps
-            .lock()
-            .expect("lock poisoned")
-            .insert(repo_key(repo), bump);
+        let value = serde_json::to_value(bump).expect("bump binding encodes");
+        let mut bumps = self.bumps.lock().expect("lock poisoned");
+        let rev = bumps.get(&repo_key(repo)).map_or(0, |(_, r)| *r) + 1;
+        bumps.insert(repo_key(repo), (value, rev));
     }
 
     pub fn remove_bump(&self, repo: &str) {
@@ -1310,10 +1363,13 @@ impl ReleaseStore for MemoryReleaseStore {
                 .expect("lock poisoned")
                 .get(&repo_key(repo))
                 .cloned();
-            if let Some(ref b) = found {
-                b.validate()?;
-            }
-            Ok(found)
+            let Some((value, _)) = found else {
+                return Ok(None);
+            };
+            let bump: BumpBinding =
+                serde_json::from_value(value).map_err(|_| invalid("invalid bump record"))?;
+            bump.validate()?;
+            Ok(Some(bump))
         })
     }
 
@@ -1326,6 +1382,50 @@ impl ReleaseStore for MemoryReleaseStore {
                 .get(&repo_key(repo))
                 .cloned()
                 .unwrap_or_default())
+        })
+    }
+
+    fn load_version<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(VersionRecord, u64)>>> {
+        Box::pin(async move {
+            let found = self
+                .bumps
+                .lock()
+                .expect("lock poisoned")
+                .get(&repo_key(repo))
+                .cloned();
+            let Some((value, rev)) = found else {
+                return Ok(None);
+            };
+            let rec: VersionRecord =
+                serde_json::from_value(value).map_err(|_| invalid("invalid version record"))?;
+            rec.validate()?;
+            Ok(Some((rec, rev)))
+        })
+    }
+
+    fn save_version<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            record.validate()?;
+            let value = serde_json::to_value(record)
+                .map_err(|_| invalid("cannot encode the version record"))?;
+            let mut bumps = self.bumps.lock().expect("lock poisoned");
+            let current = bumps.get(&repo_key(repo)).map_or(0, |(_, r)| *r);
+            if current != expected_revision {
+                return Err(Error::Bus(BusError::Conflict {
+                    key: bump_key(repo),
+                    expected: expected_revision,
+                }));
+            }
+            bumps.insert(repo_key(repo), (value, current + 1));
+            Ok(current + 1)
         })
     }
 }

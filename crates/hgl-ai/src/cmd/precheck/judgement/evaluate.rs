@@ -863,7 +863,7 @@ pub(super) async fn evaluate_at(
     Ok(report)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 mod live_tests;
 #[cfg(test)]
 mod tests;

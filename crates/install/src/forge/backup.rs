@@ -287,6 +287,7 @@ fn is_nats_cmd(comm: &str, cmdline: &[String]) -> bool {
             == Some("nats-server")
 }
 
+#[cfg(target_os = "linux")]
 fn extract_nats_store_dir(cmdline: &[String]) -> Option<PathBuf> {
     let mut conf_path: Option<PathBuf> = None;
     let mut iter = cmdline.iter().skip(1);
@@ -317,13 +318,13 @@ fn extract_nats_store_dir(cmdline: &[String]) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn proc_owner(proc_pid: &Path) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(proc_pid).ok().map(|m| (m.uid(), m.gid()))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn store_blocks_foreign_uid(
     canon_store: &Path,
     proc_uid: u32,
@@ -350,6 +351,7 @@ fn store_blocks_foreign_uid(
 }
 
 /// Positively verify `pid` from `<store>/nats.pid` is a `nats-server` owning `store`.
+#[cfg(target_os = "linux")]
 fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> Result<()> {
     let canon_store = std::fs::canonicalize(store).map_err(|e| {
         other(format!(
@@ -388,6 +390,7 @@ fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcStatus {
     Reaped,
@@ -396,6 +399,7 @@ enum ProcStatus {
     Ambiguous,
 }
 
+#[cfg(target_os = "linux")]
 fn parse_proc_status(proc_pid: &Path) -> ProcStatus {
     match std::fs::read_to_string(proc_pid.join("status")) {
         Ok(status) => {
@@ -435,6 +439,7 @@ fn parse_proc_status(proc_pid: &Path) -> ProcStatus {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn proc_exited(proc_pid: &Path) -> bool {
     matches!(
         parse_proc_status(proc_pid),
@@ -442,6 +447,7 @@ fn proc_exited(proc_pid: &Path) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn proc_disjoint_foreign(
     proc_pid: &Path,
     canon_store: &Path,
@@ -452,22 +458,15 @@ fn proc_disjoint_foreign(
     if canon_configured.is_some_and(|other_sd| other_sd != canon_store) {
         return true;
     }
-    #[cfg(unix)]
-    {
-        !configured.is_some_and(|sd| sd.starts_with(canon_store))
-            && self_uid.is_some_and(|su| {
-                proc_owner(proc_pid)
-                    .is_some_and(|(pu, pg)| store_blocks_foreign_uid(canon_store, pu, pg, su))
-            })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (proc_pid, configured, self_uid);
-        false
-    }
+    !configured.is_some_and(|sd| sd.starts_with(canon_store))
+        && self_uid.is_some_and(|su| {
+            proc_owner(proc_pid)
+                .is_some_and(|(pu, pg)| store_blocks_foreign_uid(canon_store, pu, pg, su))
+        })
 }
 
 /// Verify via `proc_root` (`/proc`) that no other process holds descriptors or is configured to write `store`.
+#[cfg(target_os = "linux")]
 fn verify_cold_store_via_proc(
     proc_root: &Path,
     store: &Path,
@@ -487,10 +486,7 @@ fn verify_cold_store_via_proc(
         ))
     })?;
     let self_pid = std::process::id();
-    #[cfg(unix)]
     let self_uid = proc_owner(&proc_root.join(self_pid.to_string())).map(|(u, _)| u);
-    #[cfg(not(unix))]
-    let self_uid: Option<u32> = None;
     let mut active = Vec::new();
     for entry_res in entries {
         let entry = entry_res.map_err(|e| {
@@ -1828,7 +1824,7 @@ hub_store_dir = "{d}/hub-store"
         let _ = s;
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn proc_quiesce_verification_rejects_recycled_pids_inaccessible_nats_and_hidepid() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};

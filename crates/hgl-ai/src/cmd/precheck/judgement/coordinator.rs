@@ -30,7 +30,7 @@ impl Coordinator {
 }
 
 impl<R: Runner> Coordinator<R> {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(super) fn for_test(models: Vec<Model>, shadow: bool, runner: R) -> Self {
         Self {
             models,

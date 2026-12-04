@@ -448,6 +448,93 @@ async fn eventually(what: &str, f: impl Fn() -> bool) {
     }
 }
 
+/// `eventually` under paused Tokio time (hgl-ai#309): advance the clock by `STEP` per
+/// poll until `f` holds, and return the virtual time advanced. Between steps the test
+/// yields and sleeps briefly so child processes (Git, the scripted CLIs) make real
+/// progress. A hung condition fails at the virtual limit instead of hanging: that bound
+/// is the outer watchdog, not a wall-clock assertion.
+async fn paused_until(what: &str, f: impl Fn() -> bool) -> Duration {
+    const STEP: Duration = Duration::from_millis(10);
+    const LIMIT: Duration = Duration::from_secs(30);
+    let mut advanced = Duration::ZERO;
+    while !f() {
+        assert!(advanced < LIMIT, "timed out waiting for: {what} (virtual)");
+        tokio::time::advance(STEP).await;
+        advanced += STEP;
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    advanced
+}
+
+/// Advance paused Tokio time by `d` and let the bridge settle its wake-ups: the virtual
+/// replacement for a fixed wall-clock sleep that asserted absence of behavior. The clock
+/// advances in small steps with a yield between each, so the bridge can run its whole
+/// chain of ready awaits (a single advance would only fire the timers).
+async fn settle(d: Duration) {
+    let mut left = d;
+    while left > Duration::ZERO {
+        let step = left.min(Duration::from_millis(10));
+        tokio::time::advance(step).await;
+        left -= step;
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Wait for the bridge task to finish on its own under paused time (a handover deadline,
+/// a lost lease), advancing the clock until it does: the join without a shutdown send.
+async fn join_paused(what: &str, h: tokio::task::JoinHandle<crate::Result<()>>) {
+    let mut advanced = Duration::ZERO;
+    while !h.is_finished() {
+        assert!(
+            advanced < Duration::from_secs(30),
+            "timed out waiting for: {what} (virtual)"
+        );
+        tokio::time::advance(Duration::from_millis(50)).await;
+        advanced += Duration::from_millis(50);
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.await.unwrap().unwrap();
+}
+
+/// `stop` under paused Tokio time: the shutdown grace and kill timers fire as the clock
+/// advances, while the child processes still take real time to die.
+async fn stop_paused(tx: watch::Sender<RunState>, h: tokio::task::JoinHandle<crate::Result<()>>) {
+    tx.send(RunState::Shutdown).unwrap();
+    let mut advanced = Duration::ZERO;
+    while !h.is_finished() {
+        assert!(advanced < Duration::from_secs(30), "bridge stops (virtual)");
+        tokio::time::advance(Duration::from_millis(50)).await;
+        advanced += Duration::from_millis(50);
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.await.unwrap().unwrap();
+}
+
+/// `FileLock::turn_patiently` under paused Tokio time: poll while advancing the clock, so
+/// a lock the bridge holds between retries is taken without the patient retries hanging
+/// on unfired timer sleeps.
+async fn turn_lock_paused(path: &std::path::Path) -> FileLock {
+    let mut advanced = Duration::ZERO;
+    loop {
+        if let Some(l) = FileLock::turn(path).unwrap() {
+            return l;
+        }
+        assert!(
+            advanced < Duration::from_secs(30),
+            "turn lock {} stays held (virtual)",
+            path.display()
+        );
+        tokio::time::advance(Duration::from_millis(10)).await;
+        advanced += Duration::from_millis(10);
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn note(kind: Kind, to: &str, issue: u64, body: &str) -> Note {
     let mut n = Note::new(seat("claude"), seat(to), kind, body);
     n.repo = Some("demo".into());
@@ -555,7 +642,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
     h.cfg.validate().unwrap();
     let only: Vec<&str> = names.iter().map(String::as_str).collect();
     let (tx, j) = h.start(&only);
-    eventually("every seat served", || {
+    paused_until("every seat served", || {
         h.bus.last_host().is_some_and(|r| r.seats.len() == n)
             && names
                 .iter()
@@ -563,7 +650,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
     })
     .await;
     let confirmed = h.bus.refresh_hangs(true);
-    eventually("every seat stopped", || {
+    paused_until("every seat stopped", || {
         let told = h.bus.sent_containing("was not refreshed for");
         names
             .iter()
@@ -586,7 +673,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
         );
     }
     h.bus.refresh_hangs(false);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 mod reuse;

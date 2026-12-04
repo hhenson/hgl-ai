@@ -59,6 +59,7 @@ pub mod store;
 pub mod table;
 pub mod tap;
 pub mod tasks;
+pub mod thread_resolve;
 pub mod tier;
 pub mod train;
 pub mod verdict;
@@ -214,6 +215,10 @@ pub struct Settings {
     pub role_credential: forge::RoleCredential,
     /// Optional per-repository private role credential overrides (keyed by lower-case repo).
     pub repo_credentials: BTreeMap<String, forge::RoleCredential>,
+    /// The second host's mirror of each repository the forge installed here serves
+    /// (`[forge_install.backup] mirror_url`, keyed by lower-case repo): where a landing is
+    /// staged before `main` moves, and whose `main` follows the forge's (FORGE-15).
+    pub landing_mirrors: BTreeMap<String, String>,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -344,6 +349,27 @@ impl Settings {
             .get(&hgl_ai_proto::repo_key(gate::RECEIPT_CARRY_REPO))
             .map(|r| r.clone_url.clone())
             .unwrap_or_else(|| g.clone_url_for(gate::RECEIPT_CARRY_REPO));
+        // A forge installation whose configuration does not resolve stages nothing: its
+        // landings refuse (FORGE-15) rather than this host's other commands.
+        let landing_mirrors: BTreeMap<String, String> = cfg
+            .resolve_forge_install()
+            .ok()
+            .flatten()
+            .and_then(|f| {
+                let backup = f.backup.clone()?;
+                Some(
+                    f.repos
+                        .iter()
+                        .map(|repo| {
+                            (
+                                hgl_ai_proto::repo_key(repo),
+                                backup.mirror_url_for(f.owner(), repo),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         Ok(Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
@@ -355,6 +381,7 @@ impl Settings {
                 landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
             },
             repo_credentials: BTreeMap::new(),
+            landing_mirrors,
             receipt_carry_url,
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
@@ -519,6 +546,13 @@ impl Settings {
         out
     }
 
+    /// The second host's mirror of `repo`, where its landings are staged (FORGE-15).
+    pub fn landing_mirror(&self, repo: &str) -> Option<&str> {
+        self.landing_mirrors
+            .get(&self.repo_name(repo))
+            .map(String::as_str)
+    }
+
     /// The private role credential reference for `repo`.
     pub fn role_credential_for(&self, repo: &str) -> forge::RoleCredential {
         let key = self.repo_name(repo);
@@ -534,7 +568,7 @@ impl Settings {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 mod live_tests;
 
 #[cfg(test)]
@@ -582,6 +616,68 @@ pub(crate) mod testutil {
             s.gates.entry(r.to_string()).or_default().coordinator_lands = on;
         }
         s
+    }
+
+    /// The second GitHub profile of the slice 2d tests (#920): its own origin and API.
+    pub const PROFILE_WEB: &str = "https://ghe.example";
+    pub const PROFILE_API: &str = "https://ghe.example/api/v3";
+    /// The Forgejo forge of the slice 2d tests, served by a scripted transport.
+    pub const FORGEJO_API: &str = "https://forge.example.test/api/v1";
+    /// The credential the profiles of the slice 2d tests resolve for their repositories.
+    pub const PROFILE_TOKEN: &str = "profile-writer-token";
+
+    /// A mode-0600 file holding [`PROFILE_TOKEN`], as a repository credential.
+    fn profile_credential(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let path = dir.join(format!("{repo}.token"));
+        std::fs::write(&path, format!("{PROFILE_TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        s.repo_credentials.insert(
+            s.repo_name(repo),
+            forge::RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(path),
+                landing_token_file: None,
+            },
+        );
+    }
+
+    /// `repo` resolved to a second GitHub profile (another origin, API and credential).
+    pub fn on_second_github_profile(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let owner = s.owner_for(repo).to_owned();
+        s.resolved_repos.insert(
+            s.repo_name(repo),
+            forge::ResolvedRepo::new(
+                repo,
+                forge::ForgeProvider::Github,
+                owner.clone(),
+                PROFILE_WEB,
+                PROFILE_API,
+                format!("{PROFILE_WEB}/{owner}/{repo}.git"),
+            ),
+        );
+        profile_credential(s, repo, dir);
+    }
+
+    /// `repo` resolved to Forgejo; [`forge::test_transport::CURRENT`] serves it in tests.
+    pub fn on_forgejo(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let owner = s.owner_for(repo).to_owned();
+        let web = FORGEJO_API.trim_end_matches("/api/v1");
+        s.resolved_repos.insert(
+            s.repo_name(repo),
+            forge::ResolvedRepo::new(
+                repo,
+                forge::ForgeProvider::Forgejo,
+                owner.clone(),
+                web,
+                FORGEJO_API,
+                format!("{web}/{owner}/{repo}.git"),
+            ),
+        );
+        profile_credential(s, repo, dir);
     }
 
     pub fn fixture(name: &str) -> String {

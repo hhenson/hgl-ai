@@ -1,13 +1,16 @@
 //! `hgl-ai build` and `hgl-ai builder`, run as the binary against a live
-//! `nats-server -js` (skipped, with the reason printed, when `nats-server` is not on
-//! `PATH`): a builder service and `build run --platform P` through the hub, P this host's
-//! own platform, on a fixture repository whose recipe has a passing and a failing step.
+//! `nats-server -js` in the integration tier (`--features integration-tests`; a missing
+//! `nats-server` fails): a builder service and `build run --platform P` through the hub,
+//! P this host's own platform, on a fixture repository whose recipe has a passing and a
+//! failing step.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use hgl_ai_proto::build::{BuilderRecord, Platform};
+#[cfg(feature = "integration-tests")]
+use hgl_ai_proto::build::BuilderRecord;
+use hgl_ai_proto::build::Platform;
 
 #[cfg(feature = "integration-tests")]
 #[path = "build_cli/handoff.rs"]
@@ -51,8 +54,9 @@ impl Drop for Proc {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct Hub {
-    _nats: Proc,
+    _nats: hgl_ai_test_hub::TestHub,
     dir: Scratch,
     config: PathBuf,
 }
@@ -81,50 +85,22 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+#[cfg(feature = "integration-tests")]
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let dir = Scratch::new(tag);
         let token = format!("build{}", std::process::id());
-        let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-            .arg("-sd")
-            .arg(dir.0.join("store"))
-            .arg("--ports_file_dir")
-            .arg(&dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.0.join(format!("nats-server_{}.ports", child.id()));
-        let nats = Proc(child);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "nats-server did not report its port"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let nats = hgl_ai_test_hub::HubOptions::flags()
+            .dir(&dir.0)
+            .auth_token(&token)
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
         let token_file = dir.0.join("hub.token");
         std::fs::write(&token_file, format!("{token}\n")).unwrap();
         let config = dir.0.join("config.toml");
         let mut cfg = hgl_ai_config::Config::new("lab1");
-        cfg.hub.url = url;
+        cfg.hub.url = nats.url().to_string();
         cfg.hub.token_file = token_file.display().to_string();
         cfg.paths.work_root = dir.0.join("work").display().to_string();
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
@@ -186,6 +162,7 @@ fn text(o: &Output) -> String {
     )
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn build_log_finds_retained_run_from_another_task() {
     let Some(hub) = Hub::start("task-log") else {
@@ -247,6 +224,7 @@ fn build_log_finds_retained_run_from_another_task() {
     assert!(err.contains("--log-dir"), "{err}");
 }
 
+#[cfg(feature = "integration-tests")]
 const RECIPE: &str = r#"
 repo = "demo"
 
@@ -268,6 +246,7 @@ name = "test"
 run = "echo never"
 "#;
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn builder_runs_a_remote_build_through_the_hub() {
     let Some(hub) = Hub::start("e2e") else { return };
@@ -1062,6 +1041,7 @@ fn local_build_from_subdirectory_discovers_dirty_checkout() {
     assert_eq!(s["dirty"], true);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     let Some(hub) = Hub::start("review-step") else {

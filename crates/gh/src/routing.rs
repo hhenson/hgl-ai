@@ -12,7 +12,7 @@ pub(crate) mod events;
 mod watchdog;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
-use crate::exec::{self, Gh};
+use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
@@ -1233,7 +1233,7 @@ impl Checkpoint {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn round<G: Gh>(
     gh: &G,
     settings: &Settings,
@@ -1711,9 +1711,8 @@ pub(crate) async fn add_bot_threads(
     let original = note.body.len();
     note.body.push_str("\nOpen bot threads at this head. Reply to each thread. Send back findings that need fixes, defer to a linked issue, or dismiss with a reason. Resolve threads once addressed.\n");
     let fallback = format!(
-        "See all open threads at https://github.com/{}/pull/{}/files.\n",
-        settings.full(repo),
-        note.issue
+        "See all open threads at {}.\n",
+        crate::forge::pr_files_url(settings, repo, note.issue)
     );
     for link in links {
         let len = note.body.len();
@@ -1755,36 +1754,30 @@ async fn merge_chain(
     head: &str,
     main: Option<&str>,
 ) -> Result<Option<MergeChain>> {
+    let forge = crate::forge::for_repo(gh, s, repo)?;
     let mut current = head.to_owned();
     let mut steps = Vec::new();
     for _ in 0..MAX_MERGE_ONLY_COMMITS {
-        let path = format!("repos/{}/git/commits/{current}", s.full(repo));
-        let response = gh
-            .read_bounded(&path, false, 256 * 1024)
-            .await
-            .map_err(crate::redacted_gh_error("reading merge-only Ready commit"))?;
-        let commit: serde_json::Value = serde_json::from_str(&response)
-            .map_err(|_| invalid("invalid merge-only Ready commit response"))?;
-        let Some([first, second]) = commit["parents"].as_array().map(Vec::as_slice) else {
+        let commit = match forge.commit_meta(repo, &current).await {
+            Ok(Some(commit)) => commit,
+            Ok(None) => return Err(invalid("invalid merge-only Ready commit response")),
+            // A commit the forge describes incompletely proves no merge-only step.
+            Err(Error::Response { .. }) => return Ok(None),
+            Err(e) => {
+                return Err(crate::redacted_gh_error("reading merge-only Ready commit")(
+                    e,
+                ));
+            }
+        };
+        let [first, second] = commit.parents.as_slice() else {
             return Ok(None);
         };
-        if commit["sha"].as_str() != Some(current.as_str()) {
+        if commit.sha != current {
             return Ok(None);
         }
-        let Some(first) = first["sha"]
-            .as_str()
-            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-        else {
-            return Ok(None);
-        };
-        let Some(second) = second["sha"]
-            .as_str()
-            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-        else {
-            return Ok(None);
-        };
-        steps.push((current.clone(), second.to_owned()));
-        if first == prior {
+        let (first, second) = (first.clone(), second.clone());
+        steps.push((current.clone(), second));
+        if first == *prior {
             let main = match main {
                 Some(main) => main.to_owned(),
                 None => merge_review_main(gh, s, repo).await?,
@@ -1806,15 +1799,10 @@ async fn merge_chain(
                     }
                     continue;
                 }
-                let comparison = crate::exec::get(
-                    gh,
-                    &format!("repos/{}/compare/{base}...{main}", s.full(repo)),
-                )
-                .await
-                .map_err(crate::redacted_gh_error(
-                    "checking an intermediate merge-only base",
-                ))?;
-                if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) {
+                let ahead = forge.is_ancestor(repo, base, &main).await.map_err(
+                    crate::redacted_gh_error("checking an intermediate merge-only base"),
+                )?;
+                if !ahead {
                     return Ok(None);
                 }
             }
@@ -1823,7 +1811,7 @@ async fn merge_chain(
                 merge_base: steps[0].1.clone(),
             }));
         }
-        current = first.to_owned();
+        current = first;
     }
     Ok(None)
 }
@@ -2823,16 +2811,14 @@ async fn comment<G: Gh>(
 ) -> Result<Posting> {
     let repo = state::receipt_repo(&s.owner, item.note.repo.as_deref().unwrap_or(""))?;
     let head = item.note.head.as_deref().expect("sendback has a head");
-    let path = format!("repos/{}/issues/{pr}/comments", s.full(repo));
     let marker = format!("<!-- hgl-ai coordinator sendback {head} {} -->", item.seq);
     let posted = format!("{}\n{marker}\n", note.body);
     if posted.len() > 65_536 {
         return Ok(Posting::Refused);
     }
-    // Before the read of what was posted: it is on the default host.
-    forge::require_default_profile(s, repo, "routing")?;
-    let comments = exec::get_list(gh, &format!("{path}?per_page=100")).await?;
-    let comments: Vec<_> = comments.iter().map(Comment::from_rest).collect();
+    let comments = crate::forge::for_repo(gh, s, repo)?
+        .issue_comments(repo, pr)
+        .await?;
     let authored = bot::by_note_authors(&comments, &s.note_authors);
     let already_posted = authored
         .iter()
@@ -2883,6 +2869,75 @@ mod tests {
     use super::*;
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::ReviewReceipt;
+
+    /// #920: a routing write (the coordinator's findings comment) of a repository on a second
+    /// GitHub profile or on Forgejo is no longer refused for being off the default GitHub:
+    /// its read of what was posted goes to that repository's provider (unscripted, so it
+    /// stops there), and nothing goes to the default GitHub.
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_routing_write_reaches_each_repositorys_provider() {
+        use crate::forge::forgejo::transport::scripted::Scripted;
+        use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lease = LandLock::acquire(&bus, "alpha", "routing test", std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        let coord = Seat::new("coord").unwrap();
+        let mut source = Note::new(Seat::new("r1").unwrap(), coord.clone(), Kind::Receipt, "x");
+        source.repo = Some("alpha".into());
+        source.head = Some("a".repeat(40));
+        let item = StreamNote {
+            seq: 5,
+            note: source,
+        };
+        let note = Note::new(coord, Seat::new("w1").unwrap(), Kind::Sendback, "findings");
+        let reached = |r: Result<Posting>| {
+            assert!(
+                r.is_err(),
+                "unscripted, so the write stops at its first read"
+            );
+            assert!(!matches!(r, Err(Error::Unsupported(_))), "{:?}", r.err());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::testutil::settings();
+        crate::testutil::on_second_github_profile(&mut s, "alpha", dir.path());
+        let gh = crate::exec::fake::FakeGh::default();
+        reached(comment(&gh, &s, &bus, &lease, &item, 7, "codex/q1-x", &note).await);
+        let calls = gh.recorded_tokens();
+        assert!(!calls.is_empty());
+        for (call, token) in &calls {
+            assert!(call.contains(PROFILE_API), "{call}");
+            assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{call}");
+        }
+
+        let mut s = crate::testutil::settings();
+        crate::testutil::on_forgejo(&mut s, "alpha", dir.path());
+        let gh = crate::exec::fake::FakeGh::default();
+        let forgejo = std::sync::Arc::new(Scripted::new(FORGEJO_API));
+        let r = crate::forge::test_transport::CURRENT
+            .scope(
+                forgejo.clone(),
+                comment(&gh, &s, &bus, &lease, &item, 7, "codex/q1-x", &note),
+            )
+            .await;
+        reached(r);
+        let owner = s.owner_for("alpha").to_owned();
+        let asked = forgejo.calls();
+        assert!(!asked.is_empty());
+        assert!(
+            asked
+                .iter()
+                .all(|u| u.starts_with(&format!("repos/{owner}/alpha/issues/7/comments"))),
+            "{asked:?}"
+        );
+        assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+        lease.release().await;
+    }
 
     #[test]
     fn assigned_review_rejects_an_issue_number_even_when_the_envelope_agrees() {

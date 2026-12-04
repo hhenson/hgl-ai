@@ -427,7 +427,7 @@ for all four.
 
 | Service | Runs as | Linux | macOS |
 | --- | --- | --- | --- |
-| Hub | server user | `/etc/systemd/system/hgl-ai-hub.service`: `nats-server -c <data_dir>/nats.conf` | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist` |
+| Hub | server user | `/etc/systemd/system/hgl-ai-hub.service`: `hgl-ai server run`, supervising `nats-server -c <data_dir>/nats.conf` and provisioning on every start | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist` |
 | Coordinator | server user | `hgl-ai-coord.service`: `hgl-ai gh coord run` | `io.github.hhenson.hgl-ai.coord` |
 | Console | server user | `hgl-ai-console.service`: `hgl-ai console run` | `io.github.hhenson.hgl-ai.console` |
 | Bridge | owner | `systemd --user` `hgl-ai-bridge.service`: `hgl-ai bridge run` | LaunchAgent `io.github.hhenson.hgl-ai.bridge` |
@@ -769,15 +769,16 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   credentials, a registration runs through to its result key and a call through
   `claim` and `done` to `st`.
 - **TIMER-20 — Provisioning after a hub restart is the admin's; the generator waits**
-  (*proposed*; depends on hgl-ai#749). A standalone hub restart removes every
+  (*proposed*). A standalone hub restart removes every
   memory stream with its consumers (both reviewers' probes: error 10059 for
   `HGL_TIMER` and for `KV_HGL_HOSTS`; the file streams stay). The hub service starts
-  only `nats-server`, and stream creation is the admin's alone. hgl-ai#749 is that
-  defect for `HGL_HOSTS` today. Its fix, a provisioning step on every hub start, must
-  also make `HGL_TIMER`, `req-intake` and one `timer-<user>` per hub user of a
-  `call` role; `hgl-ai
-  init` and `server user add` make the same. The timer service is not sliced before
-  that step exists.
+  the supervisor `hgl-ai server run`, which provisions the streams and buckets as the
+  admin on every start. Since hgl-ai#901 this restores `KV_HGL_HOSTS`, and the next
+  bridge or builder heartbeat registers again without any client stream-creation
+  grant. The other memory streams still need that startup step to make `HGL_TIMER`,
+  `req-intake` and one `timer-<user>` per hub user of a `call` role; `hgl-ai init`
+  and `server user add` make the same. The timer service is not sliced before that
+  step exists.
   - **The generator** makes nothing. At start, every minute, and on a publish that
     finds no stream, it reads the stream's creation time and its consumers, its own
     intake among them. It takes no request and fires nothing until all are there
@@ -1310,11 +1311,17 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   period) for each repository with `train = true` and without `coordinator_lands`, and
   on a fire runs the one pass `gh train <repo>` runs today. Not the server user: the
   console is a web service of that user and should not gain a path to the lander.
+  A single-user install has no account to give it (*proposed*, TIMER-17.5): there the
+  runner is a login item of the owner's login, outside Seatbelt. It calls the helper
+  directly (a new `landing_via`, accepted only on a single-user install; sudo stays the
+  rule elsewhere) and refuses a pass while the profile check has not passed.
 - **Unchanged** (*agreed*, docs/protocol.md §8): the lander account, its merge token,
   the root-owned helper and `landing.toml`, the gate under the landing lock, and the
   approval and merge at the exact gated head. The helper takes only repository, PR, head
   and main, and decides everything itself, so its caller needs no trust beyond being
-  named in sudoers.
+  named in sudoers. A single-user install has no lander account, no root-owned file and
+  no sudoers line; TIMER-17.5 has what stands in their place. The helper's interface and
+  the gate are the same there.
 - **Owner-approved changes** (*agreed*, thread `q-48e3329e`):
   1. An OS account `hgl-train`, home mode 0700.
   2. One sudoers line: `hgl-train ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND`. The
@@ -1328,10 +1335,14 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   requirement is the owner's, thread `q-48e3329e`: "the Mac single user option needs to
   have appropriate controls in place since we don't have user accounts to manage this
   with there"). On the attended single-user Mac (docs/install-profiles.md) every process
-  shares one UID, and Seatbelt around each seat and builder step is the boundary.
-  1. **No lander, no train runner** (pending the owner's confirmation in `q-48e3329e`)**.** A merge token must not share a UID with a seat.
-     `train run` refuses to start on a single-user install, and `doctor` fails a merge
-     token or a landing sudoers rule there. Trains stay on a host with accounts.
+  shares one UID, and Seatbelt around each seat and builder step is the boundary. The
+  dedicated-account decision of `q-48e3329e` is unchanged on every host that has
+  accounts.
+  1. *Withdrawn.* It read "no lander, no train runner". Thread `q-d14383b0`, HPH,
+     2026-12-03: "A Mac-only fleet needs automatic trains. Have the architect propose
+     controls for that setup.", with the note "When run in single user Mac will accept
+     some level of compromise, but it needs to be fully functional." Item 5 has the
+     controls. The number stays so that 17.2 to 17.4 read as cited.
   2. **Keys are private state.** The generator's signing key (when the hub is that Mac)
      and each service's hub credential are files of mode 0600 under the single-user
      private directory, one per service, run as login items outside Seatbelt.
@@ -1345,8 +1356,41 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
      (TIMER-16); a worker or reviewer on the same Mac cannot sign
      as the controller. The hub runs role accounts, which single-user clients already
      require.
-  5. **Fires stay harmless.** With no train runner there, a fire on this host starts
-     only a tick, a note or a builder's own action inside its Seatbelt step.
+  5. **Trains run there under seven controls** (thread `q-2a8bbe4a`, HPH, 2026-12-03:
+     "accept a: Seatbelt only: lander and runner as login items, token as private state
+     denied to every profile, a Mac-only token with an expiry, an alert on any
+     unrecorded merge. No sudo, no account."). The merge token approves as the owner,
+     and on this Mac only the Seatbelt profile stands between a seat and it; §11.8 has
+     the compromises accepted with that.
+     1. **Lander and runner are login items outside Seatbelt**, each its own process
+        with its own hub user, as the other services are (17.2). No sudo, no account
+        and no listening socket: they are reached only through the hub.
+     2. **Lander state is private state.** The merge token, the lander's hub
+        credential, `landing.toml` and the runner's copy of the bot token are files of
+        mode 0600 in a lander directory, mode 0700, under the single-user private
+        directory. The helper alone reads the token, and it is never in an argument
+        list.
+     3. **The profiles deny it, and the check proves it.** Seat and builder-step
+        profiles deny reading that directory, writing `landing.toml`, the installed
+        binary, the helper and the launch items, and signalling or inspecting the
+        helper and the runner. The profile check has a probe line for each, also
+        through `asuser`. A failed check stops the launcher and stops the runner: no
+        pass runs on an unproven profile.
+     4. **The hub's store and signing seeds are private state too** when the hub is
+        this Mac, since the gate reads its receipts and verdicts from them.
+     5. **The runner calls the helper directly** (§10.6, "Where train steps run"). The
+        helper is unchanged: it takes repository, PR, head and main and applies the
+        gate under the landing lock itself. A controller seat's `gh land` goes to the
+        runner as a request through the hub; a worker's is refused (ACCESS-20).
+     6. **A token for this Mac only**: a fine-grained PAT of its own, for the fleet's
+        repositories only, with an expiry. `doctor` fails on a token with no expiry,
+        one a profile can read, or one outside the lander directory.
+     7. **Detection.** The coordinator matches every merge on `main` and every owner
+        approval to a landing record and alerts the owner's feed on one without. This
+        is the check on a token used outside the helper.
+
+     A fire on this host starts a tick, a note, a builder's own action inside its
+     Seatbelt step, or a train pass under these controls.
 
 ### 10.7 Observability and alerts
 
@@ -1609,8 +1653,33 @@ Unit, on scripted time:
   actions refused; a fire signed by another key ignored (PC-12);
 - bodies and `detail` bounded and redacted (PC-4);
 - misfire rules: `once`, `skip`, a late one-shot;
-- TIMER-17: `train run` refuses a single-user install; the profile check
-  lists each denial (the denials themselves run in the macOS integration tier);
+- TIMER-17: the profile check lists each denial of 17.3 and of 17.5 control 3 (the
+  denials themselves run in the macOS integration tier); the runner refuses a pass
+  while the check has not passed; the direct call is refused on an install that is not
+  single-user; `doctor` fails a token with no expiry, one a profile can read and one
+  outside the lander directory; a worker seat's `gh land` request is refused and a
+  controller seat's reaches the runner; a merge on `main` with no landing record
+  raises the alert of control 7;
+- TIMER-17, the native Mac check, live in the owner's login (the service user cannot
+  test the launchd lines):
+  1. `hgl-ai doctor` passes with the new probe lines, none SKIP, in the seat and the
+     builder-step profile and through `asuser`.
+  2. From inside a seat profile: reading the token fails, running the helper fails
+     closed and prints no secret (PC-4), and writing `landing.toml`, the binary or a
+     launch item fails.
+  3. A train end to end on a test repository: an agent's PR with a clean receipt from
+     another family and a macOS verdict. `timer list` shows `train-<repo>` armed;
+     within one period the PR is merged, the approval's `commit_id` is the head,
+     `landed.log` has the line and the landing names the fire's `seq`.
+  4. Refusals: a PR with no receipt does not land; a push after the gate is refused
+     (PC-1); `hold` defers; a receipt sent from a worker's profile in a reviewer's
+     name does not count (PC-12), or is recorded as the hgl-ai#141 limit.
+  5. Restart: log out and in; the items return, the timer is armed, at most one
+     catch-up fire. Kill the runner in a pass: one merge, the lease recovers (PC-10).
+  6. The controller seat's `gh land` lands through the runner; a worker seat's request
+     is refused.
+  7. `timer fire`, `pause` and `resume` on `train-<repo>`; a merge made by hand with
+     the token raises the alert of control 7;
 - the bridge: an expired timer note takes no turn; several fires of one timer give one;
   a `tick` from `timer` releases the deferred batch;
 - the runner with scripted GitHub: a fire gives one pass; a pass past `max_run` gives
@@ -2006,9 +2075,11 @@ duplicate pushes.
   - A live `gh bump` needs the owner's sign-in (`owner_client`,
     crates/hgl-ai/src/cmd/gh/bump.rs) and stays the owner's own command.
   - Train steps on a timer stay the train runner's (§10.6).
-  - A single-user Mac has no lander (TIMER-17.1). A controller served there has
-    every verb but `land`, `merge-if-clean` and the train's; they need a host with
-    the lander.
+  - On a single-user Mac the train runner alone calls the lander's helper
+    (TIMER-17.5, control 5). A controller seat's `gh land` there goes to the runner
+    as a request through the hub, and a worker's is refused. `merge-if-clean` and
+    the train's edits reach the same helper and take the same route; the ruling
+    names `land` alone, so that sentence is this section's proposal.
 - **ACCESS-24 — Grants** (*proposed*). Every path is the JetStream API through a
   service the `HUB` account exports (crates/install/src/users/accounts.rs); no
   stream export, object store or push consumer is used. A KV read is a direct get
@@ -2371,9 +2442,11 @@ duplicate pushes.
   crates/gh/src/train.rs, #782). An author in `deny` cannot push, and the
   table above refuses a rewind, so that request has no one to carry it out.
   This design does not answer it. The protocol is its own design, hgl-ai#860
-  with docs/design-train-reset.md, not agreed, and it needs the decision
-  records of step 4 (ACCESS-12's claims and `it.`) as the authenticated
-  history of what the controller approved. Until #860 is agreed and live:
+  with docs/design-train-reset.md, agreed (HPH, 2026-12-04, thread
+  `q-a27f9b7a`) and not live. It needs the decision records of step 4
+  (ACCESS-11's result record, ACCESS-12's claims and `it.`) and adds the
+  controller's own decision record to them, as the authenticated history of
+  what the controller approved. Until #860 is live:
   - no implementor role of a repository with a train switches to `deny`
     (step 10). `doctor` reports such a role in `deny` as an error and its
     bridge does not start turns for it;
@@ -2420,7 +2493,7 @@ step 14. The design of step 12 may start at once; only its rollout waits.
 | 7 | Controller: its verbs run in its bridge (ACCESS-20); the token leaves its process | 4 |
 | 8 | The mirror: `HGL_GH`, the 60 s pass, read requests (ACCESS-23), `gh show`, `list`, `log`; every row of ACCESS-25. Beside steps 3 to 7, not after them | hgl-ai#749; hgl-ai#141 for `rr.` |
 | 9 | Per role, as soon as its row of 3 to 7 and step 8 are live on every host: the skill and prompt for that role stop naming `gh` and Git remotes and name the `hgl-ai` verbs. Order: reviewer, triage, implementor, architect, controller | 3–8 |
-| 10 | Per role and host, when the role has had step 9 and its two shim counts (ACCESS-17) have then been zero for 3 days: `deny` (ACCESS-16). An implementor role of a repository with a train also waits for hgl-ai#860, agreed and live, which itself needs step 4's decision records (ACCESS-14); until then it stays in `observe` and `doctor` refuses it `deny`. When every role of a login is in `deny`, the login's own `gh` sign-in and Git credential entry are removed and the token is in the bridge's `token_file` alone. #503 is replaced by this step | 9 for the role |
+| 10 | Per role and host, when the role has had step 9 and its two shim counts (ACCESS-17) have then been zero for 3 days: `deny` (ACCESS-16). An implementor role of a repository with a train also waits for hgl-ai#860 to be live, which itself needs step 4's decision records (ACCESS-14), and for every car of that train to have its approval's evidence at its own head (docs/design-train-reset.md, decision 2); until then it stays in `observe` and `doctor` refuses it `deny`. When every role of a login is in `deny`, the login's own `gh` sign-in and Git credential entry are removed and the token is in the bridge's `token_file` alone. #503 is replaced by this step | 9 for the role |
 | | **Phase 2: isolation**, per host once every role there is in `deny` | |
 | 11 | macOS: the seat profile drops its grants of the `gh` directory and `token_file` and denies the bridge's private state (ACCESS-27) | 10 on that Mac; hgl-ai#404; hgl-ai#479 or an equal turn credential |
 | 12 | Design: Linux seat containers under rootless Podman with a file system the bridge supplies; revises hgl-ai#384 and hgl-ai#390 (ACCESS-27) | — |
@@ -2787,11 +2860,35 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 | Provisioning at every hub start (TIMER-20, hgl-ai#749) | also makes `HGL_GH_OPS` and `HGL_GH_LEDGER` (step 2), and `HGL_GH` and `HGL_GH_REQ` with `gh-reads` (step 8) |
 | Train runner under `hgl-train` (§10.6) | unchanged by this design; it adds its calls to the ledger |
 | Alerts (TIMER-14) | the same form and the owner's feed |
-| Single-user Mac (TIMER-17) | holds no merge token and runs no train runner (TIMER-17.1). Its bridge, and the coordinator where that Mac is the hub, are login items outside Seatbelt; their tokens are private state as TIMER-17.2 and 17.3 have the services' keys, denied to every seat and builder-step profile from step 11 |
+| Single-user Mac (TIMER-17) | holds a merge token of its own and runs the train runner under the seven controls of TIMER-17.5 (17.1 is withdrawn). The lander, the runner, its bridge, and the coordinator where that Mac is the hub, are login items outside Seatbelt; their tokens are private state as TIMER-17.2, 17.3 and 17.5 have it, denied to every seat and builder-step profile from step 11. The compromises accepted with it are below |
 | Timers | the mirror's passes are service loops and stay internal (§10's migration); a controller's "look again later" is its own timer |
 
 Neither service is built inside the other, and the mirror is not sliced before
 hgl-ai#749.
+
+**Compromises on a single-user Mac** (*agreed* as part of option a, thread
+`q-2a8bbe4a`; the requirement's note, thread `q-d14383b0`: "will accept some level of
+compromise, but it needs to be fully functional").
+
+- One layer. The hgl-ai#404 verdict stands as written: "none found", not "none
+  exists". A Seatbelt escape, or any other program run in the owner's login, can read
+  the merge token and then approve and merge in the listed repositories, from any
+  machine, until the token is revoked.
+- The helper, its configuration and the hub's store are writable by the owner's UID.
+  Their integrity rests on the same layer.
+- Detection (TIMER-17.5, control 7) is after the fact, and a process that has escaped
+  could stop the coordinator.
+- Seats on one Mac share a bridge and a hub credential. Whether a worker profile can
+  publish another seat's receipt there is the existing limit of hgl-ai#141 and §11; a
+  train on this Mac makes it reachable to a merge. Line 4 of the native Mac check
+  (§10.9) measures it.
+- Attended only: trains run while the owner is logged in and the Mac is awake (the
+  main-node rule of hgl-ai#412).
+- The profile probe is rerun in the owner's login after every macOS update (the
+  hgl-ai#412 rule). Until it passes, no seat and no train pass starts.
+
+Not taken: the lander alone in a hidden role account (option b of hgl-ai#799). The
+helper's interface is the same in both, so it can follow without a redesign.
 
 ### 11.9 Decisions (owner)
 
@@ -2837,7 +2934,7 @@ integration tier (hgl-ai#305).
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; a worker's comment on another task's issue is posted, stamped with its seat, and the eleventh in an hour on one item is refused; with nine slots taken, two commands at once (live for the compare-and-set): one posts the tenth and the other is refused with nothing posted; a bridge stopped after reserving and before posting, replaced by another: the command asked again posts once on the reserved slot, and stopped after posting it finds the marker and posts nothing; under scripted time: a slot reserved at minute 0 and posted at minute 9 counts until minute 69, so with ten such an eleventh command at minute 61 is refused and one at minute 70 is admitted; a `reserved` slot never sent is gone after 10 min and its command reserves again; a `sending` slot counts while unresolved, with one alert at 10 min, and becomes `posted` at the comment's creation time when the marker is found; with nine posted and the tenth `sending` from minute 0, a command at minute 11 is refused, the original is published at minute 12, and the seat has ten comments in the hour, not eleven; that slot frees at minute 72; one `released` by a refused call does not count; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs; `work reply` and `work rerun` from a seat holding two trees act on the turn's task; a batch receipt whose signed `review` note lists two members posts findings on both at their listed heads; a finding naming a pull request the note does not list, a listed member at another head, a second pull request at a listed member's commit, and a member written into the batch's state by a seat user and absent from the note are each refused; with a note that lists no members, findings are admitted on the draft alone |
 | ACCESS-14 | each of the four states: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits; a push whose new commit does not descend from `old` is refused in every state, and no command of the catalogue rewinds a branch; an implementor role of a repository with a train set to `deny`: `doctor` reports an error naming hgl-ai#860 and the bridge starts no turn for it, while the same role in `observe` and a reviewer in `deny` on that host start; the same role of a repository with no train starts in `deny`; the reset's own cases are hgl-ai#860's (docs/design-train-reset.md) |
 | ACCESS-19 | an `assign` with a bad signature makes no task record; a turn cannot name another task's pull request in a task operation; after a sendback to another seat and that seat's first push, the former seat's bridge's push is refused, reported to the controller, and the branch is not rewritten |
-| ACCESS-20 | with no GitHub credential in the controller's process: `approve`, `sendback`, `pins sync` and `train status` give today's results through the endpoint; a bridge restart during `land` after the merge finishes the remaining steps once; `--detach` and `gh wait ID` return a `release watch`'s result; a detached watch with its turn ended: a draining bridge exits only after it; a killed bridge's successor finds it in `run.`, takes the runner field once (two successors: one), watches to the original deadline under scripted time and writes the result `gh wait ID` then returns; the old bridge alive at its successor's first look and killed after it: the successor's next minute's look takes the watch, with no third bridge started, and `gh wait ID` does not stay `started` past the deadline; live, under the bridge's own grant: it reads its `run.` key, and a watch starting while another completes leaves exactly the running ids in the list; a deadline that passed with no runner is `failed` with one alert; a live `bump` is refused by the bridge and `bump --dry-run` runs; on a single-user install `land` is refused, naming the reason |
+| ACCESS-20 | with no GitHub credential in the controller's process: `approve`, `sendback`, `pins sync` and `train status` give today's results through the endpoint; a bridge restart during `land` after the merge finishes the remaining steps once; `--detach` and `gh wait ID` return a `release watch`'s result; a detached watch with its turn ended: a draining bridge exits only after it; a killed bridge's successor finds it in `run.`, takes the runner field once (two successors: one), watches to the original deadline under scripted time and writes the result `gh wait ID` then returns; the old bridge alive at its successor's first look and killed after it: the successor's next minute's look takes the watch, with no third bridge started, and `gh wait ID` does not stay `started` past the deadline; live, under the bridge's own grant: it reads its `run.` key, and a watch starting while another completes leaves exactly the running ids in the list; a deadline that passed with no runner is `failed` with one alert; a live `bump` is refused by the bridge and `bump --dry-run` runs; on a single-user install a worker seat's `land` is refused, naming the reason, and a controller seat's reaches the train runner as a request through the hub (TIMER-17.5, control 5) |
 | ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); `git push` in a tree fails without a prompt. A login with a reviewer in `deny` and an implementor in `observe`: the reviewer's launch has an empty `GH_CONFIG_DIR` and fails `gh auth token`, the implementor's still works. Linux provider launch: with `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `XDG_CONFIG_HOME` and `HGL_AI_HUB_CREDENTIAL` in the bridge's environment the turn holds none of them; with a system Git configuration naming a credential helper, `git credential fill` in the launch still gives nothing |
 | ACCESS-21 | an interactive controller started with a synthetic `GH_TOKEN` and a sign-in directory in the parent environment and in the tmux server's: in `deny` the launch holds neither; its `gh approve` is made by the keeper; a session of an older policy is refused by `attach`, `note wait` and an asking verb, and fails `doctor`; a process with `HGL_AI_SEAT` and no policy record is refused; the session writes no `HGL_HOSTS` record |
 | ACCESS-27 | integration tier. In a seat's container and in a seat's Seatbelt profile: canaries standing for `token_file`, the bridge's hub key, the login's home and another seat's tree and endpoint token cannot be read, and the probe's second part passes; the same canaries made readable fail it and the seat does not start; the turn's own checkout, scratch and endpoint work, and `work checkpoint` through `ready` succeeds from inside; the task record, the marks and the turn's lock can be neither read nor written from the turn, on both platforms; a reviewer's turn runs `git status`, `git log` and `git diff` of the reviewed `main` against the assigned head from its Git view; an implementor's turn edits one file and runs `work checkpoint`, after which `git status` is clean and `git diff` empty in that turn; a turn cannot write an object, a ref, the configuration or a hook; two seats whose trees are worktrees of one clone, in Podman and in Seatbelt: neither can read the other's index, `HEAD`, branch ref or an unpushed commit's object, nor the clone's own directory; a `decision add` and a `status post` made in a confined turn appear as typed actions in the completed turn record, and no `turn-audit.jsonl` is needed; a worker's turn cannot reach the controller's endpoint; live: the turn's credential reads the public prefixes and is refused a write to `op.`, `id.`, `it.`, `pend.`, `cm.`, `run.` and `rerun.` and a publish on `hgl.gh.led.>`; a host whose turns still use the bridge's hub user is not reported isolated |
@@ -3718,6 +3815,9 @@ Inside these decisions, q-8b8ed2f8 (ruling posted on hgl-ai#820):
 
 ### 12.11 Not verified
 
+- That the fleet App's narrowed token can start the release workflow by hand on a tag's
+  ref (FORGE-12's dispatch, `gh release publish`). #828's live checks do not cover it, and
+  #837's unit tier scripts it.
 - Forgejo: that a review comment's resolved state can be read or set by its API
   (FORGE-5); that its issue counter can be raised by a supported means (FORGE-15);
   that it can use the console as its OpenID provider (FORGE-14); its behaviour at the
@@ -3771,3 +3871,207 @@ this design's rules; slice 5 replaces it.
 | Credentials | a host's forge address and token sit in its user's Git configuration, which a turn can read | FORGE-4's stated limit, without ACCESS-10; FORGE-19 came from making this work in the macOS sandbox |
 
 Nothing was run: this is a design, read against the code at 22085dbe.
+
+## 13. Code structure: one forge crate
+
+Status: **agreed in shape, not implemented** (hgl-ai#936). The crate map, the one HTTP
+and paging layer, the ratchet and the order of the steps are the owner's decision
+(§13.8). The wording of each rule, what the ratchet counts, how its baseline is updated
+and the conditions on a move are this design's. It changes where code lives and nothing
+a fleet can observe: no port entry, command, key or record changes, and no path's review
+tier falls. It adds no rule to §12 and takes none away.
+
+### 13.1 What is there
+
+Measured at dde40a2a and on the open slice branches. Edge and branch counts are a text
+scan of non-test code, so approximate; step 0's check gives the exact lists.
+
+| | Finding |
+| --- | --- |
+| Transports | four once slice 3 lands: `gh::exec` (the `gh` runner, its own `Link` reader), `gh::release_back::port` and `public` (reqwest, a second `Link` parser), `gh::forge::forgejo::transport` (reqwest, a `Transport` trait), `install::forge::api` (reqwest, an `Http` trait) |
+| Provider branches outside the providers and `config` | 24: `release_back/public.rs` 9, `release_back/port.rs` 3, `bump` and its command 8, `cmd/forge.rs` 2, `bot_request.rs` 1, `install/doctor.rs` 1. FORGE-2 allows none |
+| The runner outside the forge code | 30 files of `crates/gh` hold a `G: Gh` bound; slice 2b moves the coordinator, train, routing and batch reads |
+| `crates/gh` | 119k lines, 38% of the workspace. Non-test lines by group: forge 10.9k, gate 17.2k, coord 17.3k, train 12.6k, release 12.8k |
+| The forge group's edges into the rest | 10 module edges (`forge` to `gate`, `merge`, `tier`, `review_record`, `table`, `bump`; `exec` to `table`, `bump`; `guard` to `intent`, `lock`), and `forge.rs` sends a bus alert |
+| coord, gate, train | cyclic in every pair: coord and gate 17 and 13 edges, train and gate 13 and 3, train and coord 11 and 3 |
+| The release group's edges into the rest | 5: 3 into the gate, 2 into the coordinator |
+| Hot files | `train.rs` 7,035 lines, `gate.rs` 5,016, `routing.rs` 3,911 |
+| Unused | `console` declares `hgl-ai-gh` and does not use it. `slack` on `console`, `install` on `build`, `gh` on `install` and `bus` on `install` are test-only |
+
+### 13.2 Rules
+
+- **CRATE-1 — One forge crate** (*agreed*). `hgl-ai-forge` holds FORGE-2's port (`Forge`,
+  `ForgeWrite`, the release-back ports) with its types and typed errors, the HTTP layer
+  of CRATE-2, the `github` provider with the `gh` runner, its budget and its ledger, the
+  `forgejo` provider, and the conformance suite. It depends on `proto`, `config`, `bus`
+  and `usage`, and never on `build`, `owner`, `tree` or a crate that holds a flow. No
+  other crate builds a forge HTTP client, parses a `Link` header or branches on the
+  provider. `config` names the provider; only a provider acts on it.
+- **CRATE-2 — One HTTP and paging layer** (*agreed*; `install` uses it too).
+  `hgl-ai-forge::http`:
+  - One `Transport` trait: a request in; status, headers and a bounded body out. Two
+    implementations: reqwest, and the `gh` runner. GraphQL stays inside the GitHub
+    provider, above the trait.
+  - Above the trait, once: the `Link` parser (RFC 8288, quoted and unquoted `rel`), the
+    same-origin check on a next link, the page loop with a page cap, body bounds, the
+    timeout, no redirects, the token and the body kept out of `Debug` and errors, and
+    one scripted fake for tests.
+  - A paged read returns the whole list or an error, as FORGE-2 says. No caller sees a
+    page.
+  - The auth header and the media type are the provider's.
+  - `install` keeps Forgejo's admin calls (users, tokens, branch protection). They are
+    not port entries; they go through this layer.
+- **CRATE-3 — The release crate** (*agreed*). `hgl-ai-release` holds `release`,
+  `release_back` without its transports, `bump` and `tap`. It depends on `hgl-ai-forge`
+  and not on `hgl-ai-gh`.
+- **CRATE-4 — Coordination, gate and train stay one crate** (*agreed*). `hgl-ai-gh`
+  keeps the coordinator, routing, the gate, trains and landing, on `hgl-ai-forge`,
+  `hgl-ai-release`, `build` and `owner`. `gate.rs`, `train.rs` and `routing.rs` are
+  split into modules in place, by moves only. A crate split of the three is asked again
+  when CRATE-5's counts show their edges running one way; it is not planned here.
+- **CRATE-5 — The ratchet** (*agreed*; the counts and the baseline's update are
+  *proposed*). A check in the recipe and in CI, with a reviewed baseline, on the pattern
+  of the deployment-literal guard (hgl-ai#839). It counts, in non-test code: files that
+  build an HTTP client; files that parse a `Link` header; uses of the provider's name
+  outside `config` and the providers; `G: Gh` bounds outside the forge code; module
+  edges between the groups forge, gate, coord, train and release. A count may fall and
+  never rise. A fall lowers the baseline in the same pull request. A baseline entry
+  carries its reason.
+  - The tree matches the baseline entry for entry: a counted file with no entry fails,
+    and so does an entry whose file is gone or no longer counts.
+  - A relocation or a consolidation updates the baseline in its own pull request. The
+    entry at the new path replaces the entries it stands for and names them in its
+    reason. Two `Link` parsers becoming one at a new path pass; so does a move under
+    CRATE-6.
+  - A rise is judged on each count's total against the baseline at the merge base with
+    `main`, not against the baseline the pull request carries. A total above the
+    base's fails whatever the edited baseline says: a parser added beside the ones
+    already there fails. With no merge base to read, the check fails. The pull
+    request that adds the check finds no baseline at its merge base and is judged
+    against the one it carries.
+  - The check prints each entry added, removed or moved to another path, for the review.
+- **CRATE-6 — A move is only a move** (*agreed* as the migration; the conditions are
+  *proposed*). A pull request that moves files between crates or splits a file changes
+  paths, `mod` and `use` lines, manifests and forced visibility, and nothing else.
+  - The old path re-exports what moved, so no caller changes in it.
+  - It lands when no open pull request touches a moved path. One that is still open
+    rebases across a pure rename.
+  - What is keyed by path changes in the same pull request: the recipe's path gates,
+    the tier-3 list, the baselines of hgl-ai#839 and CRATE-5, and §1's table.
+  - A moved file keeps its review tier, read at the destination alone. The move's own
+    diff proves nothing: `gh tier` matches both sides of a rename (§3), so the old
+    paths give it its tier whatever the destination's rules say. Each of the three
+    things that give a path its tier is carried:
+    - *The sensitive-crate fallback.* A crate that takes files from a sensitive crate
+      is a sensitive prefix. A path in it with no entry in the tier-3 baseline is then
+      tier 3: a file that was tier 3 only by the fallback, and every file added later.
+      The prefix lands before the move (step 0): the tier rules are compiled into the
+      build that classifies, and a gate still on a build from before the move then
+      reads every destination path as tier 3, not as unprotected.
+    - *The tier-3 baseline.* A moved path's entry is rewritten to its destination. A
+      file a split makes has an entry if the file it came from had one. A path whose
+      origin had no entry gets none.
+    - *`tier3_paths`.* A built-in entry, and an example configuration's, is rewritten
+      to the destination. A fleet's configured list replaces the built-in one, is not
+      in the repository and still names the old path. So the move records, beside the
+      baseline, the path each new path came from, and the classifier matches
+      `tier3_paths` against that recorded path too, as it does for the old side of a
+      rename. The record is kept: the repository cannot tell when a fleet's list
+      names the new path. `tier3_new_exceptions` is not carried: an exception clears
+      an exact path, and the destination is tier 3 until the fleet clears it again.
+
+    The structure check of CRATE-5 holds the tier-3 baseline to this against the merge
+    base: a new path with an entry its origin lacked fails, and so does an entry left
+    for a path the move removed.
+
+### 13.3 The crates after it
+
+| Crate | Holds | Depends on |
+| --- | --- | --- |
+| `hgl-ai-forge` (new) | CRATE-1 | `proto`, `config`, `bus`, `usage` |
+| `hgl-ai-release` (new) | CRATE-3 | `hgl-ai-forge`, and what `release` needs today |
+| `hgl-ai-gh` | CRATE-4 | `hgl-ai-forge`, `hgl-ai-release`, `build`, `owner` |
+| `install` | as §1, with its forge calls on CRATE-2 | + `hgl-ai-forge` |
+| `console` | as §1 | no `hgl-ai-gh` |
+
+§1's table changes with the step that makes each crate.
+
+### 13.4 Migration
+
+The open forge slices land first and none is rewritten. Each step leaves `main` landing.
+Slice 5's cut-over (#838) waits for none of these steps, and none waits for it. Issues
+are hgl-ai's.
+
+| # | Step | Issue | Needs |
+| --- | --- | --- | --- |
+| 0 | Remove `console`'s `hgl-ai-gh`. The ratchet of CRATE-5, its baseline taken then. `crates/forge/` and `crates/release/` join the sensitive prefixes (CRATE-6) | #946 | slices 3a to 3c and 4c landed (#832, #833, #834, #837) |
+| 1 | `forge::http` inside `crates/gh` (CRATE-2): slice 3's `Transport` promoted, one `Link` parser, one page loop; the Forgejo provider, `release_back` and `exec` use it. Behaviour unchanged | #947 | step 0; #276 |
+| 2 | Release-back's GitHub and Forgejo answers, with the release-back port, move under the forge code; `release_back` names no provider | #948 | step 1; #921 |
+| 3 | Cut the forge group's edges into the rest: a type the port names moves down, the alert moves to the caller | #949 | step 2; #920 |
+| 4 | `git mv` to `crates/forge`, alone, its tiers carried (CRATE-6) | #950 | steps 1 to 3; #919, #918 |
+| 5 | `install::forge::api` on `hgl-ai-forge::http` | #951 | step 4 |
+| 6 | `crates/release`: cut the release group's 5 edges, then the move, alone, its tiers carried (CRATE-6) | #952 | steps 2 and 4; #923, #924, #925 |
+| 7 | `gate.rs`, `train.rs` and `routing.rs` split in place, one task each, each when no open pull request touches the file | #953, #954, #955 | step 0 |
+
+Beside the steps:
+
+- hgl-ai#276 goes ahead now. It leaves one `Link` parser, with the unquoted `rel=next`
+  case, in `crates/gh/src/forge/http.rs`, used by `exec` and `release_back`. No open
+  slice edits either parser. Step 1 builds the layer around it and brings slice 3's
+  transport onto it. It needs no step, and lands before step 0 or after it: after it,
+  #276 replaces the two parsers' baseline entries with one for the new file, which
+  CRATE-5 passes.
+- `bot_request.rs` asks the port instead of testing the provider: #956.
+- `bump`'s provider branches belong to #925, or to one task after it.
+- Slices #830, #832, #833, #834, #837, #921 and #934 land as written. #918, #919, #920,
+  #926 and #927 do not change in scope.
+
+### 13.5 Tests
+
+| Rule | Test |
+| --- | --- |
+| CRATE-2 | a next link to another origin is refused; the page cap is an error, not a short list; an oversized body is an error; a redirect is not followed; a token in a URL, a header or a body reaches neither `Debug` nor an error (PC-4); quoted and unquoted `rel=next` each fetch page two once, and paging stops when there is no next relation |
+| CRATE-2 | each provider's conformance suite (FORGE-2) passes over the layer's scripted fake with no assertion changed |
+| CRATE-5 | a count that rises fails; a counted file with no entry fails; an entry whose file is gone fails; a fall with the old baseline fails and names the entry; test code is not counted |
+| CRATE-5 | two `Link` parsers replaced by one at a new path, the baseline's two entries replaced by one, passes; a parser added at a new path with the old ones kept fails, with the baseline unedited and with it edited to list all three; a file moved with its entry rewritten passes; no merge base fails; the pull request that adds the check, with no baseline at its merge base, passes on its own |
+| CRATE-1, CRATE-3 | `cargo tree`: `hgl-ai-forge` has no flow crate under it, `hgl-ai-release` has no `hgl-ai-gh` |
+| CRATE-6 | after a move the workspace's test list is the one before it |
+| CRATE-6 | tiers, each path classified as one modified file with no previous path: a file that was tier 3 only by the fallback (`forge/github.rs`) is tier 3 at its destination; a file with a baseline entry and no `tier3_paths` match has there the tier it had; a file `tier3_paths` names is tier 3 there under the built-in list and under a configured list that still names the old path; a new file in each extracted crate is tier 3; a file split from one `tier3_paths` names is tier 3 under both lists, and one split from a file with an entry and no match has the tier that file had |
+| CRATE-6 | a new path with a baseline entry its origin lacked fails; an entry left for a path the move removed fails; a build with the prefix and without the move's baseline reads every destination path as tier 3 |
+
+### 13.6 Not verified
+
+- Sizes of the steps are not estimated.
+- The edge scan reads `crate::<module>` paths and misses a path through a re-export.
+- `console` was not built without `hgl-ai-gh`.
+- That the GitHub provider's budget and ledger need no crate beyond CRATE-1's four.
+  `exec.rs` names no other workspace crate, by the same scan. If they do, step 3 grows.
+- That the `gh` runner fits the `Transport` trait for every call it makes today.
+  `--include` gives the status and headers of a REST call; step 1 finds out for the
+  rest.
+- The tier rules were read (`config::github`, `gh::tier`), not run: no destination path
+  was classified. No fleet's configured `tier3_paths` was read; the example
+  configuration's names the paths as they are today.
+- Which build a fleet's gate runs when a move lands. CRATE-6 relies only on it being
+  step 0's or later.
+- That the recipe's and CI's checkouts hold the merge base with `main`. CRATE-5 fails
+  without it.
+
+### 13.7 Options not taken
+
+| Option | Why not |
+| --- | --- |
+| Steps 0 to 5 only, no release crate | leaves release, release-back, bump and tap in the flow crate, a third of what should leave it |
+| Five crates now (forge, gate, train, coord, release) | about 60 module edges to cut in the hottest files while the slices are open: a rewrite, not a move |
+| Steps 0 to 2 only, one layer and no new crate | `install` keeps its own transport, and nothing stops the forge code depending on flows again |
+
+### 13.8 Decision (owner)
+
+Recorded on hgl-ai#936, 2026-12-04, as "Owner decision (HPH, 2026-12-04, relayed by the
+operator) on q-156e6864: **a**. One `hgl-ai-forge` crate with one HTTP and paging layer
+(install uses it too); a release crate (release, release_back, bump, tap);
+coord/gate/train stay in one crate under the CI ratchet, with gate.rs, train.rs and
+routing.rs split into modules in place. Migration as proposed (steps 0-7), all after the
+open forge slices land; none is rewritten and #838 waits for none of it."
+
+Nothing was built or run: this is a design, read against the code at dde40a2a.

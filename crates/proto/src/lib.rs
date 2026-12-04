@@ -14,6 +14,7 @@ pub mod redact;
 pub mod routing;
 pub mod runbook;
 pub mod screen;
+pub mod timer;
 pub mod usage;
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,
@@ -24,6 +25,8 @@ pub use usage::{
 pub enum ProtoError {
     #[error("invalid seat name {0:?}: expected ^[a-z0-9][a-z0-9_-]{{0,31}}$")]
     Seat(String),
+    #[error("invalid timer name {0:?}: expected ^[a-z0-9][a-z0-9_=-]{{0,63}}$")]
+    TimerName(String),
     #[error("invalid state key {0:?}: expected ^[a-zA-Z0-9_./=-]{{1,64}}$")]
     StateKey(String),
     #[error("invalid head {0:?}: expected a full 40-character hexadecimal commit")]

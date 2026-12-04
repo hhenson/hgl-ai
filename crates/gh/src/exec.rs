@@ -166,7 +166,7 @@ pub trait Gh: Sync {
                     return Err(crate::invalid("empty bounded GitHub page"));
                 }
                 text.push_str(body);
-                let Some(url) = headers.and_then(next_link) else {
+                let Some(url) = next_link(headers)? else {
                     return Ok(text);
                 };
                 if origin_of(&url) != Some(API_ORIGIN) {
@@ -1513,7 +1513,7 @@ pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
         let t = text(gh, s(&["api", "--include", &p])).await?;
         let (headers, body) = split_included(&t);
         pages.extend(parse_stream(path, body)?);
-        next = headers.and_then(next_link);
+        next = next_link(headers)?;
         // A next page that is not followed leaves the read incomplete: a failed read, never
         // the pages so far as the whole (r5's F11 at b8b0ef2b on #257).
         if let Some(n) = &next
@@ -1588,25 +1588,22 @@ pub(crate) fn split_included(t: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// The `rel="next"` target of a `Link` header among `headers`.
-pub(crate) fn next_link(headers: &str) -> Option<String> {
-    headers
+/// The first target with a `next` relation among the included Link headers.
+pub(crate) fn next_link(headers: Option<&str>) -> Result<Option<String>> {
+    for (name, value) in headers
+        .unwrap_or_default()
         .lines()
         .filter_map(|l| l.split_once(':'))
-        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("link"))
-        .flat_map(|(_, v)| v.split(','))
-        .find_map(|part| {
-            let (url, params) = part.split_once(';')?;
-            params
-                .split(';')
-                .any(|p| p.trim().eq_ignore_ascii_case("rel=\"next\""))
-                .then(|| {
-                    url.trim()
-                        .trim_start_matches('<')
-                        .trim_end_matches('>')
-                        .to_string()
-                })
-        })
+    {
+        if name.trim().eq_ignore_ascii_case("link")
+            && let Some(next) = crate::forge::http::parse_next_links(value)?
+                .into_iter()
+                .next()
+        {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
 }
 
 /// The first `pageInfo` of a GraphQL page: whether there is a next page, and its cursor.
@@ -1716,7 +1713,7 @@ pub(crate) async fn graphql_pages<G: Gh>(
     .await
 }
 
-async fn graphql_pages_at<G: Gh>(
+pub(crate) async fn graphql_pages_at<G: Gh>(
     gh: &G,
     endpoint: &GraphqlEndpoint,
     query: &str,
@@ -1753,7 +1750,7 @@ async fn graphql_pages_at<G: Gh>(
             && let Some(floor) = reserve
             && let Some(page) = pages.last()
         {
-            crate::table::parse_rate(&page["data"])?.before_next_page(floor)?;
+            crate::forge::github::round::parse_rate(&page["data"])?.before_next_page(floor)?;
         }
         all.extend(pages);
         // A next page that cannot be asked for (no cursor, or one already asked) leaves the
@@ -1901,6 +1898,7 @@ pub(crate) mod fake {
             }
         };
     }
+    #[cfg(feature = "integration-tests")]
     pub(crate) use scripted_landing;
 
     #[derive(Default)]
@@ -2152,23 +2150,24 @@ mod tests {
     /// on the same origin), GraphQL from `pageInfo`; output without headers is one page.
     #[tokio::test]
     async fn pages_one_request_each() {
-        let included = |body: &str, next: Option<&str>| {
-            let link = next
-                .map(|n| format!("Link: <{n}>; rel=\"next\", <https://api.github.com/x?page=9>; rel=\"last\"\r\n"))
-                .unwrap_or_default();
-            format!("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n{link}\r\n{body}")
+        let page_two = "https://api.github.com/repositories/5/issues?page=2";
+        let last = "<https://api.github.com/x?page=9>; rel=last";
+        let included = |body: &str, links: &str| {
+            format!(
+                "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\nLink: {links}\r\n\r\n{body}"
+            )
         };
         let gh = fake::FakeGh::default()
             .once(
                 "--include repos/o/r/issues",
-                &included(
-                    "[1]",
-                    Some("https://api.github.com/repositories/5/issues?page=2"),
-                ),
+                &included("[1]", &format!("<{page_two}>; rel=\"next\"")),
             )
             .once(
-                "--include https://api.github.com/repositories/5/issues?page=2",
-                &included("[2]", Some("https://elsewhere.example/issues?page=3")),
+                &format!("--include {page_two}"),
+                &included(
+                    "[2]",
+                    "<https://elsewhere.example/issues?page=3>; rel=\"next\"",
+                ),
             );
         // r5's F11 at b8b0ef2b: a next page off GitHub is not followed, and the read is
         // incomplete: an error, not the pages so far.
@@ -2180,20 +2179,17 @@ mod tests {
             "not followed off GitHub: {:?}",
             gh.calls()
         );
-        let gh = fake::FakeGh::default()
-            .once(
-                "--include repos/o/r/issues",
-                &included(
-                    "[1]",
-                    Some("https://api.github.com/repositories/5/issues?page=2"),
-                ),
-            )
-            .once(
-                "--include https://api.github.com/repositories/5/issues?page=2",
-                &included("[2]", None),
-            );
-        let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
-        assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+        for relation in ["next", r#""next""#] {
+            let gh = fake::FakeGh::default()
+                .once(
+                    "--include repos/o/r/issues",
+                    &included("[1]", &format!("{last}, <{page_two}>; rel={relation}")),
+                )
+                .once(&format!("--include {page_two}"), &included("[2]", last));
+            let pages = get_pages(&gh, "repos/o/r/issues").await.unwrap();
+            assert_eq!(pages, vec![serde_json::json!([1]), serde_json::json!([2])]);
+            assert_eq!(gh.calls().len(), 2, "rel={relation}");
+        }
         // A runner that prints no headers: one page.
         let gh = fake::FakeGh::default().on("--include", "[1][2]");
         assert_eq!(get_list(&gh, "p").await.unwrap().len(), 2);

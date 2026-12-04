@@ -160,7 +160,7 @@ async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_held_turn_lock_defers_the_turn() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
@@ -169,16 +169,13 @@ async fn a_held_turn_lock_defers_the_turn() {
         "w1",
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
-    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let held = FileLock::turn_patiently(&h.work().join("w1/demo-7/turn.lock"))
-        .await
-        .unwrap()
-        .expect("free after the turn");
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let held = turn_lock_paused(&h.work().join("w1/demo-7/turn.lock")).await;
     let q = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 7, "[claude] Question: why?"),
     );
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    settle(Duration::from_millis(800)).await;
     assert_eq!(
         h.calls("codex").len(),
         1,
@@ -196,12 +193,12 @@ async fn a_held_turn_lock_defers_the_turn() {
         1
     );
     drop(held);
-    eventually("question acked", || h.bus.events(q) == [Ev::Ack]).await;
+    paused_until("question acked", || h.bus.events(q) == [Ev::Ack]).await;
     assert_eq!(h.calls("codex").len(), 2);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn shutdown_stops_a_running_turn_after_the_grace_and_naks() {
     let h = harness();
     let pid = h.calls.join("pid");
@@ -217,10 +214,8 @@ async fn shutdown_stops_a_running_turn_after_the_grace_and_naks() {
         "w1",
         note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
     );
-    eventually("turn running", || pid.exists()).await;
-    let t = std::time::Instant::now();
-    stop(tx, j).await;
-    assert!(t.elapsed() < Duration::from_secs(5));
+    paused_until("turn running", || pid.exists()).await;
+    stop_paused(tx, j).await;
     assert_eq!(h.bus.events(a), [Ev::Nak(Duration::from_millis(50))]);
     let p: i32 = std::fs::read_to_string(&pid)
         .unwrap()
@@ -357,7 +352,7 @@ async fn a_note_at_the_bus_limit_reaches_each_cli_whole_on_stdin() {
 
 /// A CLI that is not installed: the note is dropped at once, not naked until `max_deliver`
 /// drops it, and the controller hears which.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_missing_cli_drops_the_note_once_and_tells_the_controller() {
     let mut h = harness();
     h.opts
@@ -368,8 +363,8 @@ async fn a_missing_cli_drops_the_note_once_and_tells_the_controller() {
         "w1",
         Note::new(seat("claude"), seat("w1"), Kind::Note, "hello"),
     );
-    eventually("terminated", || h.bus.events(n) == [Ev::Term]).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    paused_until("terminated", || h.bus.events(n) == [Ev::Term]).await;
+    settle(Duration::from_millis(300)).await;
     assert_eq!(h.bus.events(n), [Ev::Term], "not retried");
     let told = h
         .bus
@@ -401,7 +396,7 @@ async fn a_missing_cli_drops_the_note_once_and_tells_the_controller() {
     assert!(!alert.body.contains("agy ("), "{}", alert.body);
     assert!(alert.body.contains("these runtimes"), "{}", alert.body);
     assert_eq!(h.bus.sent_containing("at startup, cannot start").len(), 1);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// Every runtime of every served seat starts: no startup alert (hgl-ai#713).
@@ -462,7 +457,7 @@ async fn the_bridges_notes_go_to_the_configured_controller() {
 /// A note whose turns fail for real (a crash) is naked until the fifth failure, then
 /// dead-lettered: terminated and sent, with the reason and the note, to the controller. The
 /// count is kept across bridges of the host (PROTO-8).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_note_that_fails_five_times_is_dead_lettered() {
     let h = harness();
     h.script("codex", "echo boom >&2; exit 2");
@@ -470,11 +465,11 @@ async fn a_note_that_fails_five_times_is_dead_lettered() {
     let body = "[claude] Assign: demo#5 Five\n\nThe details that must not be lost.";
     let a = h.bus.push("w1", note(Kind::Assign, "w1", 5, body));
     let nak = Ev::Nak(Duration::from_millis(50));
-    eventually("two real failures", || h.bus.events(a).len() == 2).await;
-    stop(tx, j).await;
+    paused_until("two real failures", || h.bus.events(a).len() == 2).await;
+    stop_paused(tx, j).await;
     // A restarted bridge goes on counting.
     let (tx, j) = h.start(&["w1"]);
-    eventually("terminated at the fifth", || {
+    paused_until("terminated at the fifth", || {
         h.bus.events(a).last() == Some(&Ev::Term)
     })
     .await;
@@ -485,7 +480,7 @@ async fn a_note_that_fails_five_times_is_dead_lettered() {
     assert!((4..=5).contains(&naks), "{events:?}");
     assert_eq!(h.calls("codex").len(), 5);
     // The note is terminated first, then the dead letter is sent: wait for it.
-    eventually("the dead letter", || {
+    paused_until("the dead letter", || {
         !h.bus.sent_containing("[bridge] Dead letter:").is_empty()
     })
     .await;
@@ -503,18 +498,18 @@ async fn a_note_that_fails_five_times_is_dead_lettered() {
         d.body
     );
     assert!(d.body.contains("The details that must not be lost."));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    settle(Duration::from_millis(300)).await;
     assert_eq!(
         h.calls("codex").len(),
         5,
         "not retried after the dead letter"
     );
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// hgl-ai#15: a `build` note at an agent seat starts no turn; it is terminated and its
 /// sender told.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_build_note_at_an_agent_seat_is_refused() {
     let h = harness();
     h.script("codex", "echo should-not-run");
@@ -523,8 +518,8 @@ async fn a_build_note_at_an_agent_seat_is_refused() {
     n.repo = Some("demo".into());
     n.head = Some("a".repeat(40));
     let b = h.bus.push("w1", n);
-    eventually("terminated", || h.bus.events(b) == [Ev::Term]).await;
-    eventually("the sender told", || {
+    paused_until("terminated", || h.bus.events(b) == [Ev::Term]).await;
+    paused_until("the sender told", || {
         !h.bus.sent_containing("[bridge] Not a builder").is_empty()
     })
     .await;
@@ -535,9 +530,9 @@ async fn a_build_note_at_an_agent_seat_is_refused() {
         "{}",
         told.body
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    settle(Duration::from_millis(200)).await;
     assert!(h.calls("codex").is_empty(), "no turn");
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// The host record shows a seat's running turn, its task and when it started, and drops

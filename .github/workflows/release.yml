@@ -4,14 +4,27 @@ on:
   push:
     # YEAR.MONTH.COUNT, with exact version validation in the version job.
     tags: ['[0-9][0-9][0-9][0-9].[0-9][0-9]?.[0-9]+']
-  # A manual run tests recovery and verifies the packages and formula.
+  # On a branch, a manual run tests recovery and verifies the packages and formula.
+  # On a release tag, it runs as a push does, for the publication intent's R alone.
   workflow_dispatch:
+    inputs:
+      intent:
+        description: Publication intent id (a manual start on a release tag)
+        type: string
+        required: false
+      release_commit:
+        description: The intent's release commit R, 40 hex (a manual start on a release tag)
+        type: string
+        required: false
 
 permissions:
   contents: read
+  actions: read
 
+# The tag alone: a run by push and one by hand for one tag never overlap, and every
+# earlier run of the tag has finished when a run plans (ci/release-plan.sh).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -41,18 +54,47 @@ jobs:
             echo '::error::The workspace version must be YEAR.MONTH.COUNT (for example 2026.11.1).'
             exit 1
           fi
-          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "$version" ]]; then
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$version" ]]; then
             echo "::error::Release tag does not match the workspace version (expected $version)"
             exit 1
           fi
           commit=$(git rev-parse HEAD)
           printf 'version=%s\ncommit=%s\n' "$version" "$commit" >> "$GITHUB_OUTPUT"
       - name: Test release recovery
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && github.ref_type != 'tag'
         run: bash ci/test-release.sh
 
-  build:
+  # Published and verified, an earlier run's build to adopt, or a build (FORGE-12).
+  plan:
     needs: version
+    runs-on: ubuntu-latest
+    permissions:
+      # Draft releases are visible only with write access; this job changes nothing.
+      contents: write
+      actions: read
+    outputs:
+      published: ${{ steps.plan.outputs.published }}
+      build: ${{ steps.plan.outputs.build }}
+      build_run: ${{ steps.plan.outputs.build_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
+          INTENT_ID: ${{ inputs.intent }}
+          INTENT_COMMIT: ${{ inputs.release_commit }}
+        run: bash ci/release-plan.sh
+
+  build:
+    needs: [version, plan]
+    if: needs.plan.outputs.build == 'true'
+    name: build ${{ matrix.target }}
     strategy:
       fail-fast: true
       matrix:
@@ -115,8 +157,12 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # Verifies this run's build, or the archives of the adopted build run.
   verify:
-    needs: [version, build]
+    needs: [version, plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.published != 'true' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.build_run != ''))
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -127,6 +173,9 @@ jobs:
           pattern: hgl-ai-*
           path: ${{ runner.temp }}/dist
           merge-multiple: true
+          # Set: the build run's artifacts; empty: this run's.
+          run-id: ${{ needs.plan.outputs.build_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.build_run != '' && github.token || '' }}
       - name: Verify archives and render the Homebrew formula
         shell: bash
         run: |
@@ -166,11 +215,14 @@ jobs:
           overwrite: true
 
   release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [version, verify]
+    needs: [version, plan, verify]
+    if: >-
+      !cancelled() && github.ref_type == 'tag' && needs.verify.result == 'success' &&
+      needs.plan.outputs.published != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
       RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
@@ -184,61 +236,41 @@ jobs:
           pattern: hgl-ai-*
           path: ${{ runner.temp }}/dist
           merge-multiple: true
+          run-id: ${{ needs.plan.outputs.build_run || github.run_id }}
+          github-token: ${{ needs.plan.outputs.build_run != '' && github.token || '' }}
       - name: Publish the verified archives
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash ci/publish-release.sh
 
+  # Every tag run ends here, after publishing or after finding the release published;
+  # never after a failed publish.
   tap:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [version, release]
+    needs: [version, plan, release]
+    if: >-
+      !cancelled() && github.ref_type == 'tag' && needs.plan.result == 'success' &&
+      (needs.release.result == 'success' || (needs.release.result == 'skipped' && needs.plan.outputs.published == 'true'))
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
     steps:
-      - name: Check the release tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_COMMIT: ${{ needs.version.outputs.commit }}
-        run: |
-          if [[ $(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$VERSION" --jq .sha 2>/dev/null) != "$RELEASE_COMMIT" ]]; then
-            echo '::error::The release tag no longer points to the verified commit.'
-            exit 1
-          fi
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: homebrew-formula
-          path: ${{ runner.temp }}/formula
-      - name: Open the tap pull request
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - name: Mint a token for the tap alone
+        id: tap-token
         shell: bash
         env:
-          # A fine-grained token with Contents and Pull requests write on the tap.
-          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
-        run: |
-          if [[ -z $GH_TOKEN ]]; then
-            echo "::error::Set TAP_TOKEN with Contents and Pull requests write access to $TAP_REPO, then re-run this job."
-            exit 1
-          fi
-          branch="codex/hgl-ai-$VERSION"
-          file=Formula/hgl-ai.rb
-          formula="$RUNNER_TEMP/formula/hgl-ai.rb"
-          pr=$(gh pr list --repo "$TAP_REPO" --head "$branch" --base main --state all --json state \
-            --jq '[.[] | select(.state == "OPEN" or .state == "MERGED")] | first.state // empty')
-          if [[ $pr == MERGED ]]; then
-            exit 0
-          fi
-          if ! gh api "repos/$TAP_REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
-            main=$(gh api "repos/$TAP_REPO/git/ref/heads/main" --jq .object.sha)
-            gh api -X POST "repos/$TAP_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$main" >/dev/null
-          fi
-          old=$(gh api "repos/$TAP_REPO/contents/$file?ref=$branch" --jq .sha 2>/dev/null || true)
-          if [[ $old != "$(git hash-object "$formula")" ]]; then
-            args=(-f message="hgl-ai $VERSION" -f content="$(base64 -w0 "$formula")" -f branch="$branch")
-            if [[ -n $old ]]; then args+=(-f sha="$old"); fi
-            gh api -X PUT "repos/$TAP_REPO/contents/$file" "${args[@]}" >/dev/null
-          fi
-          if [[ -z $pr ]]; then
-            body="\`Formula/hgl-ai.rb\` for [hgl-ai $VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$VERSION), rendered from the verified archives in [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
-            gh pr create --repo "$TAP_REPO" --base main --head "$branch" --title "hgl-ai $VERSION" --body "$body"
-          fi
+          # The App installed on the tap alone; its key is an Actions secret here.
+          TAP_APP_ID: ${{ vars.TAP_APP_ID }}
+          TAP_APP_PRIVATE_KEY: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+        run: bash ci/tap-app-token.sh
+      - name: Check or open the tap pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_APP_TOKEN: ${{ steps.tap-token.outputs.token }}
+        run: bash ci/release-tap.sh

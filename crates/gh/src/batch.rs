@@ -191,7 +191,7 @@ impl<G: Gh> Service<'_, G> {
     async fn open(&self, requested: Vec<MemberHead>, lock: Option<&LandLock>) -> Result<Batch> {
         self.available().await?;
         if lock.is_some() {
-            self.github_writer().await?;
+            self.writer_preflight().await?;
         }
         let main = self.main().await?;
         let prefix = prefix(self.repo);
@@ -234,6 +234,9 @@ impl<G: Gh> Service<'_, G> {
         };
         let url = self.settings.clone_url_for(self.repo);
         let git = Git::fetch(&url, &main, &input, self.gh.git_read_token()).await?;
+        if lock.is_some() {
+            git.check_push_destination(&url).await?;
+        }
         let (tip, members) = git.integrate(id, &main, &input).await?;
         if members.len() < 3 {
             return Err(invalid("fewer than three members merged into the batch"));
@@ -269,7 +272,7 @@ impl<G: Gh> Service<'_, G> {
                 .await?;
             return Ok(batch);
         };
-        let token = self.gh.git_write_token()?;
+        let token = self.push_credential()?;
         self.save(lock, &batch).await?;
         let branch = batch.branch(self.repo);
         let remote = train::history::branch_head(&url, &branch, self.gh.git_read_token()).await?;
@@ -280,7 +283,8 @@ impl<G: Gh> Service<'_, G> {
                 self.verify_members(&batch.main, &batch.members, true)
                     .await?;
                 self.guard(lock).await?;
-                git.push(&url, &branch, "", &batch.tip, token).await?;
+                git.push(&url, &branch, "", &batch.tip, token.as_deref())
+                    .await?;
             }
         }
         let number = match self.find_draft(&batch).await? {
@@ -303,7 +307,7 @@ impl<G: Gh> Service<'_, G> {
     async fn drop(&self, id: u64, member: &MemberHead, lock: Option<&LandLock>) -> Result<Batch> {
         self.available().await?;
         if lock.is_some() {
-            self.github_writer().await?;
+            self.writer_preflight().await?;
         }
         let mut batch = read(self.bus, self.repo, id).await?;
         let draft = batch.draft()?;
@@ -338,6 +342,9 @@ impl<G: Gh> Service<'_, G> {
             &batch.members
         };
         let git = Git::fetch(&url, &batch.main, inputs, self.gh.git_read_token()).await?;
+        if lock.is_some() {
+            git.check_push_destination(&url).await?;
+        }
         let (tip, integrated) = git.integrate(id, &batch.main, &retained).await?;
         if integrated != retained {
             return Err(invalid(
@@ -406,7 +413,7 @@ impl<G: Gh> Service<'_, G> {
         self.verify_members(&batch.main, &next.members, false)
             .await?;
         let Some(lock) = lock else { return Ok(next) };
-        let token = self.gh.git_write_token()?;
+        let token = self.push_credential()?;
         if batch.pending.is_none() {
             self.current_member(removed).await?;
             batch.pending = Some(drop.clone());
@@ -430,7 +437,7 @@ impl<G: Gh> Service<'_, G> {
                 self.verify_members(&batch.main, &next.members, false)
                     .await?;
                 self.guard(lock).await?;
-                git.push(&url, &branch, &batch.tip, &next.tip, token)
+                git.push(&url, &branch, &batch.tip, &next.tip, token.as_deref())
                     .await?;
             }
             _ => return Err(invalid("batch branch changed during drop")),

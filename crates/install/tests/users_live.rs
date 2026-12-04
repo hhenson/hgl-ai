@@ -1,8 +1,11 @@
-//! Hub users against a real `nats-server` from `PATH` (skipped without one), started with
-//! the rendered `nats.conf`: each role's permissions hold, and no seat can make a note or
-//! thread event that a seat's inbox or the console accepts as the owner's (OWN-5).
+//! Hub users against a real `nats-server` from `PATH`, started with the rendered
+//! `nats.conf`: each role's permissions hold, and no seat can make a note or thread event
+//! that a seat's inbox or the console accepts as the owner's (OWN-5). Integration tier
+//! only (hgl-ai#305, hgl-ai#937): a missing `nats-server` fails the test.
 
-use std::process::{Child, Command, Stdio};
+#![cfg(feature = "integration-tests")]
+
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -10,14 +13,7 @@ use hgl_ai_bus::{Bus, BusError, Credential};
 use hgl_ai_install::nats::{Auth, Websocket, render_conf_ws};
 use hgl_ai_install::users::{Registry, Role};
 use hgl_ai_proto::{KV_SCREEN, Kind, MetricsSample, Note, Seat};
-
-struct Server(Child, #[allow(dead_code)] tempfile::TempDir);
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use hgl_ai_test_hub::{HubOptions, TestHub};
 
 /// The conf line that has nats-server write its ports file into `dir`.
 fn ports_file_dir(dir: &std::path::Path) -> String {
@@ -25,7 +21,8 @@ fn ports_file_dir(dir: &std::path::Path) -> String {
 }
 
 struct Hub {
-    _server: Server,
+    _inner: TestHub,
+    _dir: tempfile::TempDir,
     url: String,
     creds: std::collections::BTreeMap<&'static str, Credential>,
     reg: std::sync::Mutex<Registry>,
@@ -74,13 +71,7 @@ impl Hub {
         omit: &[&str],
         edit: impl Fn(&Registry, String) -> String,
     ) -> Option<Hub> {
-        let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file());
-        let Some(bin) = bin else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let d = tempfile::tempdir().unwrap();
         let mut reg = Registry::default();
         let mut creds = std::collections::BTreeMap::new();
@@ -107,89 +98,40 @@ impl Hub {
         for name in omit {
             assert!(reg.remove(name), "{name}");
         }
-        // -1 asks nats-server to bind an ephemeral port itself.
         let mut ws = Websocket {
             port: 0,
             origins: vec!["http://localhost".into()],
         };
-        let conf = d.path().join("nats.conf");
-        std::fs::create_dir_all(d.path().join("store")).unwrap();
-        std::fs::write(
-            &conf,
-            edit(
-                &reg,
-                render_conf_ws(
-                    "127.0.0.1",
-                    0,
-                    &d.path().join("store"),
-                    &Hub::auth(accounts, &reg),
-                    Some(&ws),
-                ),
-            )
-            .replace("port: 0\n", "port: -1\n")
-                // In the file, not on argv: the hub's argv is exactly `-c CONF`.
-                + &ports_file_dir(d.path()),
-        )
-        .unwrap();
-        let stderr_path = d.path().join("stderr.log");
-        let stderr = std::fs::File::create(&stderr_path).unwrap();
-        let child = Command::new(&bin)
-            .arg("-c")
-            .arg(&conf)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr))
-            .spawn()
-            .unwrap();
         let store = d.path().join("store");
-        let conf_path = conf.clone();
-        let ports_dir = d.path().to_path_buf();
-        let mut server = Server(child, d);
-        let ports_path = server
-            .1
-            .path()
-            .join(format!("nats-server_{}.ports", server.0.id()));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let ports = loop {
-            let status = server.0.try_wait().expect("check nats-server status");
-            if status.is_some() || Instant::now() >= deadline {
-                if status.is_none() {
-                    let _ = server.0.kill();
-                }
-                let status =
-                    status.unwrap_or_else(|| server.0.wait().expect("wait for nats-server"));
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                panic!(
-                    "nats-server startup failed (status: {status}; timeout: {}):\n{stderr}",
-                    Instant::now() >= deadline
-                );
-            }
-            if let Ok(contents) = std::fs::read(&ports_path)
-                && let Ok(ports) = serde_json::from_slice::<serde_json::Value>(&contents)
-            {
-                break ports;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let port_from = |key: &str| -> u16 {
-            ports[key][0]
-                .as_str()
-                .expect("listener URL")
-                .rsplit_once(':')
-                .expect("listener port")
-                .1
-                .parse()
-                .expect("valid listener port")
-        };
-        let port = port_from("nats");
-        ws.port = port_from("websocket");
+        std::fs::create_dir_all(&store).unwrap();
+        let rendered = edit(
+            &reg,
+            render_conf_ws(
+                "127.0.0.1",
+                0,
+                &store,
+                &Hub::auth(accounts, &reg),
+                Some(&ws),
+            ),
+        );
+        let inner = HubOptions::conf(rendered)
+            .dir(d.path())
+            .require(cfg!(feature = "integration-tests"))
+            .try_start()?;
+        let url = inner.url().to_string();
+        let port = inner.port();
+        ws.port = inner.ws_port().expect("websocket listener port");
+        let conf_path = inner.conf_path().to_path_buf();
+        let ports_dir = inner.ports_dir().to_path_buf();
         Some(Hub {
-            _server: server,
-            url: format!("nats://127.0.0.1:{port}"),
+            _inner: inner,
+            _dir: d,
+            url,
             creds,
             reg: std::sync::Mutex::new(reg),
             conf: conf_path,
             store,
-            ports_dir: ports_dir.clone(),
+            ports_dir,
             port,
             accounts,
             ws,
@@ -1248,6 +1190,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "authors.seed",
                 "controller.runbook",
                 "controller.runbook.r1",
+                "forge.findings.seed",
                 "inbox.release.seed",
             ] {
                 store.put(k, "seed".into()).await.unwrap();
@@ -1360,42 +1303,19 @@ impl Hub {
 /// included: the probe proves nothing there and must say so (hgl-ai#407, r5).
 #[tokio::test]
 async fn a_hub_that_admits_anyone_does_not_pass_the_probe() {
-    let Some(bin) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|d| d.join("nats-server"))
-        .find(|p| p.is_file())
+    let Some(hub) = HubOptions::conf("port: -1\n")
+        .require(cfg!(feature = "integration-tests"))
+        .try_start()
     else {
-        eprintln!("skipped: nats-server is not on PATH");
         return;
-    };
-    let d = tempfile::tempdir().unwrap();
-    let conf = d.path().join("open.conf");
-    std::fs::write(&conf, format!("port: -1\n{}", ports_file_dir(d.path()))).unwrap();
-    let child = Command::new(&bin)
-        .arg("-c")
-        .arg(&conf)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = d.path().join(format!("nats-server_{}.ports", child.id()));
-    let _server = Server(child, d);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let url = loop {
-        if let Ok(text) = std::fs::read(&ports)
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&text)
-        {
-            break v["nats"][0].as_str().unwrap().to_string();
-        }
-        assert!(Instant::now() < deadline, "nats-server did not start");
-        std::thread::sleep(Duration::from_millis(50));
     };
     let any = nkeys::KeyPair::new_user().seed().unwrap();
     async_nats::ConnectOptions::with_nkey(any.clone())
-        .connect(&url)
+        .connect(hub.url())
         .await
         .expect("this endpoint admits any key");
     assert!(!hgl_ai_install::sys::probe_hub(
-        &url,
+        hub.url(),
         &any,
         Duration::from_secs(2)
     ));

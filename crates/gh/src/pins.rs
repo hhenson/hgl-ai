@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Pin;
-use serde_json::Value;
 
-use crate::exec::{self, Gh};
-use crate::forge::{self, ForgeWrite as _, Gitlink, GitlinkCommit, NewPullRequest};
+use crate::exec::Gh;
+use crate::forge::{
+    self, BranchPulls, Forge as _, ForgeWrite as _, Gitlink, GitlinkCommit, NewPullRequest,
+};
 use crate::gate::{self, Kind, Outcome};
 use crate::guard::{Checked, Guard};
 use crate::intent::Lander;
@@ -144,6 +145,8 @@ pub fn texts(s: &Settings, p: &Plan, o: &PinOpts) -> Result<(String, String, Str
     Ok((branch, title, message, body))
 }
 
+/// The commit the submodule at `path` of `repo` pins at `rev`, or `None` when `path` is not
+/// a submodule there: read from `repo`'s own forge (FORGE-2).
 pub async fn submodule_at<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -151,23 +154,7 @@ pub async fn submodule_at<G: Gh>(
     path: &str,
     rev: &str,
 ) -> Result<Option<String>> {
-    let v = match exec::get(
-        gh,
-        &format!("repos/{}/contents/{path}?ref={rev}", s.full(repo)),
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(Error::Command { msg, .. }) if msg.contains("404") => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    Ok(
-        if v.get("type").and_then(Value::as_str) == Some("submodule") {
-            v.get("sha").and_then(Value::as_str).map(String::from)
-        } else {
-            None
-        },
-    )
+    forge::for_repo(gh, s, repo)?.gitlink(repo, path, rev).await
 }
 
 /// What a sync did.
@@ -240,17 +227,6 @@ async fn read_plan_at<G: Gh>(gh: &G, s: &Settings, wrapper_head: &str) -> Result
     plan(&s.pins, &mains, &subs, have)
 }
 
-/// Every repository the sync reads or writes, the wrapper and each followed repository, is on
-/// the default GitHub, whose host its reads use: refused before anything is read or recorded,
-/// recovery included, for a mixed or other-forge plan.
-fn require_default_profiles(s: &Settings) -> Result<()> {
-    forge::require_default_profile(s, &s.wrapper, "pins")?;
-    for repo in s.pins.iter().filter_map(|p| p.repo.as_deref()) {
-        forge::require_default_profile(s, repo, "pins")?;
-    }
-    Ok(())
-}
-
 /// Raise the pins. Without `bus`, or with `dry_run`, only says what it would do. Once they
 /// are current or landed, the records that owe them are discharged ([`discharge`]).
 pub async fn sync<G: Gh>(
@@ -304,7 +280,6 @@ pub(crate) async fn discharge<G: Gh>(
     repo: &str,
     wait: Duration,
 ) -> Result<Vec<String>> {
-    require_default_profiles(s)?;
     let prefix = progress::key(repo, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut owing = Vec::new();
@@ -386,7 +361,7 @@ fn dischargeable(p: &Progress) -> bool {
 /// Whether the wrapper's `main` pins `repo` at `merge` or a descendant: every pin whose
 /// source is `repo`, read at one commit of the wrapper's `main` (read once, so every path
 /// is of the same revision: r5's finding 6 on #257). A submodule pin equal to `merge`, or one
-/// GitHub compares as `identical` to or `ahead` of it; every commit a full id, or it is no
+/// `repo`'s forge reports as a descendant of it; every commit a full id, or it is no
 /// evidence.
 async fn pinned_at<G: Gh>(gh: &G, s: &Settings, repo: &str, merge: &str) -> Result<bool> {
     if hgl_ai_proto::check_head(merge).is_err() {
@@ -412,13 +387,10 @@ async fn pinned_at<G: Gh>(gh: &G, s: &Settings, repo: &str, merge: &str) -> Resu
         if sha.eq_ignore_ascii_case(merge) {
             continue;
         }
-        let v = exec::get(
-            gh,
-            &format!("repos/{}/compare/{merge}...{sha}", s.full(repo)),
-        )
-        .await?;
-        let status = v.get("status").and_then(Value::as_str).unwrap_or("");
-        if status != "identical" && status != "ahead" {
+        if !forge::for_repo(gh, s, repo)?
+            .is_ancestor(repo, merge, &sha)
+            .await?
+        {
             return Ok(false);
         }
     }
@@ -435,7 +407,6 @@ async fn sync_pins<G: Gh>(
     o: &PinOpts,
     dry_run: bool,
 ) -> Result<Synced> {
-    require_default_profiles(s)?;
     // A pin pull request merged by an earlier sync whose landing stopped after the merge:
     // finish it first, or the pins read current and its landing is never finished.
     let mut resumed = None;
@@ -522,21 +493,12 @@ async fn sync_pins<G: Gh>(
         });
     }
     let (branch, title, message, body) = texts(s, &p, o)?;
-    let w = s.full(&s.wrapper);
-    let open = exec::get(
-        gh,
-        &format!(
-            "repos/{w}/pulls?state=open&head={}:{branch}",
-            s.owner_for(&s.wrapper)
-        ),
-    )
-    .await?;
-    let existing = open.as_array().and_then(|a| a.first()).and_then(|pr| {
-        Some((
-            pr.get("number")?.as_u64()?,
-            pr.pointer("/head/sha")?.as_str()?.to_string(),
-        ))
-    });
+    let existing = forge::for_repo(gh, s, &s.wrapper)?
+        .branch_pulls(&s.wrapper, &branch, BranchPulls::Open)
+        .await?
+        .into_iter()
+        .next()
+        .map(|pr| (pr.number, pr.head));
     // A branch name reflects only the primary pin; verify all desired gitlinks
     // at the exact PR head before it can be reused or landed.
     if let Some((number, head)) = &existing {
@@ -1025,7 +987,7 @@ mod tests {
                 // A mutable ref sees left before the push and right after it.
                 .on("hgl-project/contents/left?ref=main", &sub('c'))
                 .on("hgl-project/contents/right?ref=main", &sub('c'))
-                .on("hgl-project/pulls?state=open", "[]");
+                .on("hgl-project/pulls?head=", "[]");
             let r = sync(&gh, &s, None, &PinOpts::default(), true)
                 .await
                 .unwrap();
@@ -1077,8 +1039,11 @@ mod tests {
                 .on("hgl-project/contents/hgl_spec?ref=aaaaaaaa", &sub('5'))
                 .on("hgl-project/contents/hgl_core?ref=aaaaaaaa", &sub('6'))
                 .on(
-                    "hgl-project/pulls?state=open",
-                    &format!("[{{\"number\":7,\"head\":{{\"sha\":\"{}\"}}}}]", sha('d')),
+                    "hgl-project/pulls?head=",
+                    &json!([{"number": 7, "base": {"ref": "main"}, "head": {
+                        "ref": "codex/pins-compiler-cccccccc", "sha": sha('d'),
+                        "repo": {"full_name": s.full("hgl-project")}}}])
+                    .to_string(),
                 )
                 .on("hgl-project/contents/hgl-compiler?ref=dddddddd", &sub('c'))
                 .on("hgl-project/contents/hgl_spec?ref=dddddddd", &sub(other))
@@ -1117,7 +1082,7 @@ mod tests {
                 .on("hgl-project/contents/hgl-compiler", &sub('b'))
                 .on("hgl-project/contents/hgl_spec", &sub('5'))
                 .on("hgl-project/contents/hgl_core", &sub('6'))
-                .on("hgl-project/pulls?state=open", "[]"),
+                .on("hgl-project/pulls?head=", "[]"),
         );
         let r = sync(&gh, &s, None, &PinOpts::default(), true)
             .await

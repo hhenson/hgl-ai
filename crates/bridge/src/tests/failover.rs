@@ -331,7 +331,7 @@ async fn a_quota_refusal_with_no_fallback_holds_the_notes() {
 }
 
 /// After a failover the seat returns to its primary binding once the cool-down is over.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
     let mut h = harness();
     h.opts.failover_cooldown = Duration::from_millis(300);
@@ -351,15 +351,15 @@ async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
         "w1",
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
-    eventually("run on the fallback", || h.bus.events(a) == [Ev::Ack]).await;
+    paused_until("run on the fallback", || h.bus.events(a) == [Ev::Ack]).await;
     assert_eq!(h.calls("agy").len(), 1);
     std::fs::write(&flag, "").unwrap();
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    settle(Duration::from_millis(400)).await;
     let q = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 7, "[claude] Question: done?"),
     );
-    eventually("run on the primary again", || h.bus.events(q) == [Ev::Ack]).await;
+    paused_until("run on the primary again", || h.bus.events(q) == [Ev::Ack]).await;
     assert_eq!(h.calls("agy").len(), 1);
     assert_eq!(h.calls("codex").len(), 2);
     assert_eq!(
@@ -373,7 +373,7 @@ async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
     assert_eq!(tf.families, [Family::Claude, Family::Gpt]);
     let rec = h.bus.trees()["build-1.w1.demo-7"].clone();
     assert_eq!(rec.families, [Family::Claude, Family::Gpt]);
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// A failover that would leave the task no reviewer of another family (ROLE-11) is not
@@ -688,7 +688,7 @@ async fn refusal_after_checkout_change_keeps_the_author() {
     stop(tx, j).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover() {
     let mut h = harness();
     h.opts.report_every = Duration::from_millis(100);
@@ -728,7 +728,7 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
             h.bus.usage().len(),
         )
     };
-    eventually("turn and periodic probes", || {
+    paused_until("turn and periodic probes", || {
         let (reports, probes) = counts();
         h.calls("codex").len() == 1 && reports >= 2 && probes >= 2
     })
@@ -737,23 +737,19 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
         tokio::time::Instant::now() + Duration::from_secs(10),
     ))
     .unwrap();
-    eventually("upgrading heartbeat", || {
+    paused_until("upgrading heartbeat", || {
         h.bus
             .last_host()
             .and_then(|host| host.bridge)
             .is_some_and(|bridge| bridge.upgrading)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    settle(Duration::from_millis(200)).await;
     let at = counts();
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    settle(Duration::from_millis(450)).await;
     assert_eq!(counts(), at);
     std::fs::write(release, "").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), j)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    join_paused("the handover returns the quota work and stops", j).await;
     let events = h.bus.events(seq);
     assert!(events.contains(&Ev::Nak(Duration::ZERO)), "{events:?}");
     assert!(h.bus.sent_containing("Failover").is_empty());

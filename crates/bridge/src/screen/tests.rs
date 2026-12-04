@@ -1,12 +1,19 @@
 use super::*;
+#[cfg(feature = "integration-tests")]
 use crate::{CapMethod, Deps, Options, Statvfs};
-use hgl_ai_config::{Binding, Config, SeatConfig};
+use hgl_ai_config::Config;
+#[cfg(feature = "integration-tests")]
+use hgl_ai_config::{Binding, SeatConfig};
 use hgl_ai_proto::screen::{ScreenMode, ScreenRule};
 use hgl_ai_proto::{Role, Runtime, parse_stamp, utc_now_stamp};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_tree::{Git, Trees};
+#[cfg(feature = "integration-tests")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "integration-tests")]
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+#[cfg(feature = "integration-tests")]
+use std::process::Command;
 
 const DECISION: &str = "20261129T010000Z Use the existing web step for the report.";
 
@@ -18,6 +25,7 @@ fn note(kind: Kind, body: &str) -> Note {
     Note::new(seat("w5"), seat("tier-two"), kind, body)
 }
 
+#[cfg(feature = "integration-tests")]
 fn binding(runtime: Runtime, model: &str) -> Binding {
     Binding {
         profile: None,
@@ -44,59 +52,25 @@ fn rule(id: &str, kind: Kind, action: ScreenAction, cites: &str, reply: &str) ->
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct Broker {
-    _dir: tempfile::TempDir,
-    child: Child,
+    _inner: hgl_ai_test_hub::TestHub,
     url: String,
 }
 
-impl Drop for Broker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
+#[cfg(feature = "integration-tests")]
 impl Broker {
-    async fn start() -> Option<Self> {
-        let dir = tempfile::tempdir().unwrap();
-        let child = match Command::new("nats-server")
-            .args(["-js", "-p", "-1", "-a", "127.0.0.1", "-sd"])
-            .arg(dir.path())
-            .arg("--ports_file_dir")
-            .arg(dir.path())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(child) => child,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skipped: nats-server is not on PATH");
-                return None;
-            }
-            Err(e) => panic!("starting nats-server: {e}"),
-        };
-        let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
-        let mut hub = Self {
-            _dir: dir,
-            child,
-            url: String::new(),
-        };
-        hub.url = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(&ports)
-                    && let Ok(document) = serde_json::from_str::<serde_json::Value>(&text)
-                    && let Some(url) = document["nats"][0].as_str()
-                {
-                    break url.to_owned();
-                }
-                assert!(hub.child.try_wait().unwrap().is_none());
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("the test broker picked a port");
-        Some(hub)
+    async fn start() -> Self {
+        let inner = hgl_ai_test_hub::HubOptions::flags()
+            .require(true)
+            .try_start()
+            .expect("nats-server is required on PATH in the integration tier");
+        let url = inner.url().to_string();
+        Self { _inner: inner, url }
+    }
+
+    fn dir(&self) -> &Path {
+        self._inner.dir()
     }
 
     async fn bus(&self) -> Bus {
@@ -104,6 +78,7 @@ impl Broker {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn scripted_bridge(dir: &Path, bus: Bus, fallback: bool) -> Arc<Bridge<Bus>> {
     let work = dir.join("data/screen");
     std::fs::create_dir_all(&work).unwrap();
@@ -192,6 +167,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
     Bridge::new(cfg, bus, trees, deps, opts)
 }
 
+#[cfg(feature = "integration-tests")]
 async fn seed(bus: &Bus) {
     for r in [
         rule("progress", Kind::Note, ScreenAction::Close, "test#9", ""),
@@ -236,18 +212,17 @@ async fn seed(bus: &Bus) {
     .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() {
-    let Some(hub) = Broker::start().await else {
-        return;
-    };
+    let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
     bus.provision_for(Default::default(), Some(&controller))
         .await
         .unwrap();
     seed(&bus).await;
-    let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
+    let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
     let usage = UsageQueues::new();
     let (_serve, mut stop) = watch::channel(false);
     let screen = Screen {
@@ -382,14 +357,14 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     }
 
     let calls =
-        std::fs::read_to_string(hub._dir.path().join("data/screen/scripted-claude.calls")).unwrap();
+        std::fs::read_to_string(hub.dir().join("data/screen/scripted-claude.calls")).unwrap();
     assert_eq!(
         calls.lines().count(),
         7,
         "each protected case bypasses the runtime"
     );
     // Removing the screen account's credential must stop the next model call.
-    std::fs::remove_file(hub._dir.path().join(".claude/.credentials.json")).unwrap();
+    std::fs::remove_file(hub.dir().join(".claude/.credentials.json")).unwrap();
     assert!(
         screen
             .ask(0, "signed out", Duration::from_secs(2))
@@ -399,11 +374,11 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
             .is_none()
     );
     assert_eq!(
-        std::fs::read_to_string(hub._dir.path().join("data/screen/scripted-claude.calls")).unwrap(),
+        std::fs::read_to_string(hub.dir().join("data/screen/scripted-claude.calls")).unwrap(),
         calls
     );
 
-    let once = scripted_bridge(hub._dir.path(), hub.bus().await, false);
+    let once = scripted_bridge(hub.dir(), hub.bus().await, false);
     let worker = Screen {
         bridge: &once,
         ..screen
@@ -434,17 +409,16 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
-    let Some(hub) = Broker::start().await else {
-        return;
-    };
+    let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
     bus.provision_for(Default::default(), Some(&controller))
         .await
         .unwrap();
-    let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
+    let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
     let usage = UsageQueues::new();
     let (_serve, mut stop) = watch::channel(false);
     let mut intake = bus.inbox(&Seat::screen()).await.unwrap();
@@ -533,12 +507,11 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
     assert!(lease.release().await.unwrap());
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() {
     for lease_loss in [false, true] {
-        let Some(hub) = Broker::start().await else {
-            return;
-        };
+        let hub = Broker::start().await;
         let admin = hub.bus().await;
         let controller = seat("tier-two");
         admin
@@ -546,7 +519,7 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
             .await
             .unwrap();
         seed(&admin).await;
-        let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
+        let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
         let key = seat_lock_key(&Seat::screen());
         let mut dead = Command::new("true").spawn().unwrap();
         let pid = dead.id();
@@ -564,7 +537,7 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
             .await
             .unwrap()
             .seq;
-        let started = hub._dir.path().join("data/screen/scripted-claude.started");
+        let started = hub.dir().join("data/screen/scripted-claude.started");
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
                 assert!(!worker.is_finished());
@@ -629,11 +602,10 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
-    let Some(hub) = Broker::start().await else {
-        return;
-    };
+    let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
     bus.provision_for(Default::default(), Some(&controller))
@@ -642,7 +614,7 @@ async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
     seed(&bus).await;
     let mut intake = bus.shadow_inbox(&controller).await.unwrap();
     let mut originals = bus.inbox(&controller).await.unwrap();
-    let bridge = scripted_bridge(hub._dir.path(), hub.bus().await, true);
+    let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
     let usage = UsageQueues::new();
     let (_serve, mut stop) = watch::channel(false);
     let screen = Screen {

@@ -1042,6 +1042,33 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
+#### Builder JDK for Gradle recipes
+
+`recipes/hgl_jetbrains_plugin.toml` needs JDK 25. Install Eclipse Temurin's 25
+LTS Linux x64 archive user-locally for the builder account and link the stable
+`~/.jdks/temurin-25` the recipe reads; no root, host package or builder
+configuration is used. The pinned asset is
+`OpenJDK25U-jdk_x64_linux_hotspot_25.0.5.1_2.tar.gz`, SHA-256
+`760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0`. As the
+builder account (for example `hgl_build`), from its own shell:
+
+```sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# Download the pinned asset from its Eclipse Adoptium release to "$work/jdk.tar.gz".
+echo "760f91b22c3efc9bd1b64ff950598231be82928cc807e30691a0e7a2995a62c0  $work/jdk.tar.gz" | sha256sum -c -
+mkdir -p "$HOME/.jdks/temurin-25.0.5.1_2"
+tar -xzf "$work/jdk.tar.gz" -C "$HOME/.jdks/temurin-25.0.5.1_2" --strip-components=1
+ln -sfn "$HOME/.jdks/temurin-25.0.5.1_2" "$HOME/.jdks/temurin-25"
+"$HOME/.jdks/temurin-25/bin/java" -version
+```
+
+The recipe sets `JAVA_HOME` from that symlink (or `HGL_SDK_JAVA` when set) and
+fails when it is not JDK 25, so the builder service needs no `JAVA_HOME`, extra
+`PATH` or `[builder.sdk]` entry, and no restart. Optionally add `"java"` to
+`[builder] toolchains` with the symlink's `bin` on the service `PATH` to report
+the version in `hgl-ai builder list`.
+
 `client uninstall` removes the services and the skills, keeping the
 configuration unless `--purge`. Both installers take `--dry-run`, and
 `--linger` to run `loginctl enable-linger` on Linux so services survive logout.
@@ -1255,9 +1282,15 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
      (`<product>-backup.timer`).
    - `doctor` checks `latest.json` and fails when the newest dump is missing, corrupt,
      or older than `max_dump_age_secs` (default two hours).
-   - Landing stages the merge commit on the second host (`mirror_url`) as `refs/landing/<change>`,
-     moves the forge's `main`, moves the second host's `main`, acknowledges (`landed.log`,
-     `landed`), and only then deletes `refs/landing/<change>`.
+   - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the
+     commit on the second host (`mirror_url`) as `refs/landing/<pr>`. It then moves the
+     forge's `main` from the exact base the gate passed, with the lander's token
+     (`merge_token_file`). It moves the second host's `main` and marks the pull request
+     merged by that commit (`manually-merged`, which each repository must allow). It deletes
+     `refs/landing/<pr>`, since both `main`s now hold the commit. Only then does it
+     acknowledge (`landed.log`, `landed`). A landing stopped after the forge's `main` moved
+     is finished by the next `gh land` of that head. Without `[forge_install.backup]`
+     nothing lands.
    - After a restore, `hgl-ai forge reconcile` keeps landing fenced until it finishes:
      ensures issue/PR numbering is above every hub record, task tree and staged ref (stopping
      with `cannot satisfy` when the provider cannot), sets forge `main` to the second host's,

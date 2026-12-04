@@ -138,6 +138,88 @@ pub fn place_stanza(formula: &str, stanza: &str, anchor: &str) -> Result<String>
     ))
 }
 
+/// A tap pull request's formula in one of the two states §8's flow gives it (FORGE-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TapFormula {
+    /// Exactly the rendered formula.
+    Exact,
+    /// The rendered formula plus the bottle stanza the bottle run added, verified.
+    Stanza,
+}
+
+/// Judge `found` (the formula on a tap pull request) against `rendered` (from the tagged
+/// template and the published digests). It is valid when equal, or when removing one bottle
+/// stanza placed after `anchor` gives `rendered` exactly, the stanza's `root_url` is the
+/// rendered version's release and its `bottle_tag` checksum is `bottle_sha256`, the digest of
+/// the published bottle, as `tap release` verifies it. Anything else is an error.
+pub fn check_formula(
+    rendered: &str,
+    found: &str,
+    anchor: &str,
+    bottle_tag: &str,
+    bottle_sha256: Option<&str>,
+) -> Result<TapFormula> {
+    if found == rendered {
+        return Ok(TapFormula::Exact);
+    }
+    let differs = || invalid("the tap formula differs from the rendered formula");
+    let at = match rendered
+        .match_indices(anchor)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>()[..]
+    {
+        [i] => i + anchor.len(),
+        _ => {
+            return Err(invalid(format!(
+                "the rendered formula does not hold {anchor:?} exactly once"
+            )));
+        }
+    };
+    let (head, tail) = rendered.split_at(at);
+    let middle = found
+        .strip_prefix(head)
+        .and_then(|rest| rest.strip_suffix(tail))
+        .ok_or_else(differs)?;
+    let stanza = middle.strip_suffix("\n\n").ok_or_else(differs)?;
+    if !stanza.starts_with("  bottle do\n") || !stanza.ends_with("\n  end") {
+        return Err(differs());
+    }
+    if place_stanza(rendered, stanza, anchor)? != found {
+        return Err(differs());
+    }
+    let version = rendered_version(rendered)?;
+    if !root_url_ok(stanza, &version) {
+        return Err(invalid(format!(
+            "the bottle stanza's root_url is not release {version}"
+        )));
+    }
+    let want = bottle_sha(stanza, bottle_tag)
+        .ok_or_else(|| invalid(format!("no {bottle_tag} checksum in the bottle stanza")))?;
+    match bottle_sha256 {
+        Some(got) if got.eq_ignore_ascii_case(&want) => Ok(TapFormula::Stanza),
+        Some(got) => Err(invalid(format!(
+            "the published bottle {got} is not the stanza's {want}"
+        ))),
+        None => Err(invalid(
+            "the formula has a bottle stanza; pass the published bottle to verify it",
+        )),
+    }
+}
+
+/// The one release version the rendered formula's archive URLs name.
+fn rendered_version(rendered: &str) -> Result<String> {
+    static URL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"/releases/download/([^/"\s]+)/"#).unwrap());
+    let mut found = URL.captures_iter(rendered).map(|c| c[1].to_string());
+    let first = found
+        .next()
+        .ok_or_else(|| invalid("the rendered formula names no release"))?;
+    if found.any(|v| v != first) {
+        return Err(invalid("the rendered formula names more than one release"));
+    }
+    Ok(first)
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -587,6 +669,36 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    /// FORGE-12's tap step: the rendered formula exactly, or it plus a verified stanza.
+    #[test]
+    fn tap_pull_request_formula_states() {
+        let anchor = "  license \"MIT\"\n\n";
+        let rendered = fixture("formula-no-bottle.rb");
+        let with = fixture("formula-with-bottle.rb");
+        let good = "e14fa4f10c6286176dd6fe221515e15cb5668ca10a2ab0359338f15d1035e2f3";
+        let check = |found: &str, sha: Option<&str>| {
+            check_formula(&rendered, found, anchor, "arm64_tahoe", sha)
+        };
+        assert_eq!(check(&rendered, None).unwrap(), TapFormula::Exact);
+        assert_eq!(check(&with, Some(good)).unwrap(), TapFormula::Stanza);
+        // A stanza whose digest does not verify, or one not verified at all.
+        let err = check(&with, Some(&"0".repeat(64))).unwrap_err().to_string();
+        assert!(err.contains("is not the stanza's"), "{err}");
+        assert!(check(&with, None).is_err());
+        // A changed formula beside the stanza, or with none.
+        let changed = with.replace("license \"MIT\"", "license \"MIT\" # x");
+        assert!(check(&changed, Some(good)).is_err());
+        let edited = rendered.replace("0.2.12-macos", "0.2.13-macos");
+        assert!(check(&edited, None).is_err());
+        // A stanza for another release.
+        let other = with.replace("download/0.2.12\"", "download/0.2.11\"");
+        let err = check(&other, Some(good)).unwrap_err().to_string();
+        assert!(err.contains("root_url"), "{err}");
+        // Something other than a bottle stanza in the same place.
+        let foreign = rendered.replacen(anchor, &format!("{anchor}  revision 1\n\n"), 1);
+        assert!(check(&foreign, Some(good)).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use hgl_ai_bus::timers::{
-    KV_TIMERS, REQ_PURGE_TTL, TIMER_EPOCH_KEY, TIMER_GENERATOR_LEASE, TIMER_PROBE_KEY, TimerStore,
-    bucket_config,
+    KV_TIMERS, REQ_PURGE_TTL, TIMER_ACK_WAIT, TIMER_EPOCH_KEY, TIMER_GENERATOR_LEASE, TIMER_INTAKE,
+    TIMER_PROBE_KEY, TimerStore, bucket_config, timer_consumer,
 };
 
 use super::*;
@@ -12,8 +12,12 @@ async fn setup_timers_hub(layout: Layout, locks_max_age: Duration) -> Option<(Hu
         .provision_with(ProvisionOptions { locks_max_age })
         .await
         .unwrap();
-    let js = hub.raw().await;
-    js.create_stream(bucket_config()).await.unwrap();
+    // TIMER-20: `KV_HGL_TIMERS` comes from the admin's provisioning, as it does on
+    // `hgl-ai init` and on every hub start.
+    admin
+        .provision_timer(&hub.timer_call_users(), &mut |_| {})
+        .await
+        .unwrap();
     Some((hub, admin))
 }
 
@@ -2968,7 +2972,304 @@ async fn between_page_replacement_during_filtered_anchor_lookup_returns_lease_lo
     }
 }
 
+/// TIMER-20: `hgl-ai init` and the hub-start step make `HGL_TIMER` (memory, 1 h, no
+/// rollup headers, no purge), `req-intake`, one `timer-<user>` per call user, and
+/// `KV_HGL_TIMERS` with §10.3's settings. Running it again changes nothing, and wrong
+/// settings are corrected in place.
+async fn timer_provisioning_is_idempotent_and_corrects_settings(layout: Layout) {
+    let Some((hub, _)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let js = hub.raw().await;
+    let timer_info = || async {
+        js.get_stream(hgl_ai_proto::STREAM_TIMER)
+            .await
+            .unwrap()
+            .cached_info()
+            .clone()
+    };
+    let kv_info = || async {
+        js.get_stream(format!("KV_{KV_TIMERS}"))
+            .await
+            .unwrap()
+            .cached_info()
+            .clone()
+    };
+
+    let info = timer_info().await;
+    assert_eq!(info.config.subjects, vec!["hgl.timer.>".to_string()]);
+    assert_eq!(info.config.storage, jetstream::stream::StorageType::Memory);
+    assert_eq!(info.config.max_age, Duration::from_secs(3600));
+    assert!(!info.config.allow_rollup, "no rollup headers");
+    assert!(info.config.deny_purge, "no purge");
+    let kv_before = kv_info().await;
+    assert_eq!(
+        kv_before.config.storage,
+        jetstream::stream::StorageType::File
+    );
+    assert_eq!(kv_before.config.max_messages_per_subject, 5);
+    assert!(kv_before.config.allow_message_ttl);
+    assert_eq!(kv_before.config.subject_delete_marker_ttl, None);
+
+    let stream = js.get_stream(hgl_ai_proto::STREAM_TIMER).await.unwrap();
+    let intake = stream.consumer_info(TIMER_INTAKE).await.unwrap();
+    assert_eq!(intake.config.durable_name.as_deref(), Some(TIMER_INTAKE));
+    assert_eq!(
+        intake.config.filter_subjects,
+        vec!["hgl.timer.req.>".to_string()]
+    );
+    assert_eq!(
+        intake.config.ack_policy,
+        jetstream::consumer::AckPolicy::Explicit
+    );
+    let call_users = hub.timer_call_users();
+    for user in &call_users {
+        let name = timer_consumer(user);
+        let c = stream.consumer_info(&name).await.unwrap();
+        assert_eq!(c.config.durable_name.as_deref(), Some(name.as_str()));
+        assert_eq!(
+            c.config.filter_subjects,
+            vec![format!("hgl.timer.fire.{user}")]
+        );
+        assert_eq!(
+            c.config.ack_policy,
+            jetstream::consumer::AckPolicy::Explicit
+        );
+        assert_eq!(c.config.ack_wait, TIMER_ACK_WAIT);
+    }
+
+    // A key written now is still there after the second run: `init` twice changes nothing.
+    let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+    let rev = kv
+        .put("st.u.t1", "{\"phase\":\"idle\"}".into())
+        .await
+        .unwrap();
+    hub.as_role(HubRole::Admin)
+        .await
+        .provision_timer(&call_users, &mut |_| {})
+        .await
+        .unwrap();
+    let again = timer_info().await;
+    assert_eq!(again.created, info.created, "the stream is not recreated");
+    assert_eq!(again.config, info.config);
+    assert_eq!(
+        kv_info().await.created,
+        kv_before.created,
+        "the bucket is not recreated"
+    );
+    let stream = js.get_stream(hgl_ai_proto::STREAM_TIMER).await.unwrap();
+    let intake_again = stream.consumer_info(TIMER_INTAKE).await.unwrap();
+    assert_eq!(intake_again.created, intake.created);
+    assert_eq!(
+        intake_again.config.filter_subjects,
+        intake.config.filter_subjects
+    );
+    let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+    let entry_again = kv.entry("st.u.t1").await.unwrap().unwrap();
+    assert_eq!(entry_again.revision, rev);
+    assert_eq!(entry_again.value, b"{\"phase\":\"idle\"}".as_slice());
+
+    // Wrong settings are brought back to §10.3 by the update path, in place: the
+    // stream keeps its creation time (an update, not a recreate). Only `max_age` is
+    // wrongable here: the server refuses to cancel `deny_purge` once set and refuses
+    // roll-ups without purge permission, so the no-rollup/no-purge half of §10.3
+    // cannot be wronged away at all.
+    let created = timer_info().await.created;
+    js.update_stream(jetstream::stream::Config {
+        name: hgl_ai_proto::STREAM_TIMER.to_string(),
+        subjects: vec!["hgl.timer.>".to_string()],
+        storage: jetstream::stream::StorageType::Memory,
+        max_age: Duration::from_secs(7200),
+        deny_purge: true,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    hub.as_role(HubRole::Admin)
+        .await
+        .provision_timer(&call_users, &mut |_| {})
+        .await
+        .unwrap();
+    let fixed = timer_info().await;
+    assert_eq!(fixed.created, created, "an update, not a recreate");
+    assert_eq!(fixed.config.max_age, Duration::from_secs(3600));
+    assert!(!fixed.config.allow_rollup);
+    assert!(fixed.config.deny_purge);
+}
+
+/// TIMER-20: after a same-store hub restart, provisioning recreates the memory stream
+/// and every consumer with the same settings and a new creation time, while
+/// `KV_HGL_TIMERS` keeps its keys and its creation time.
+async fn same_store_restart_recreates_fire_stream_and_consumers_but_keeps_kv(layout: Layout) {
+    let Some((mut hub, _admin)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let js = hub.raw().await;
+    let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+    kv.put("st.u.t1", "{\"phase\":\"firing\"}".into())
+        .await
+        .unwrap();
+
+    let info = js
+        .get_stream(hgl_ai_proto::STREAM_TIMER)
+        .await
+        .unwrap()
+        .cached_info()
+        .clone();
+    let stream = js.get_stream(hgl_ai_proto::STREAM_TIMER).await.unwrap();
+    let intake_created = stream.consumer_info(TIMER_INTAKE).await.unwrap().created;
+    let call_users = hub.timer_call_users();
+    let user_created: std::collections::BTreeMap<_, _> = {
+        let mut out = std::collections::BTreeMap::new();
+        for user in &call_users {
+            let created = stream
+                .consumer_info(&timer_consumer(user))
+                .await
+                .unwrap()
+                .created;
+            out.insert(user.clone(), created);
+        }
+        out
+    };
+    let kv_info = js
+        .get_stream(format!("KV_{KV_TIMERS}"))
+        .await
+        .unwrap()
+        .cached_info()
+        .clone();
+
+    // The same store, a new server: a hub restart.
+    hub.restart_graceful_same_port();
+    hub.as_role(HubRole::Admin)
+        .await
+        .provision_timer(&call_users, &mut |_| {})
+        .await
+        .unwrap();
+
+    let js = hub.raw().await;
+    let after = js
+        .get_stream(hgl_ai_proto::STREAM_TIMER)
+        .await
+        .unwrap()
+        .cached_info()
+        .clone();
+    assert_eq!(after.config, info.config, "the settings come back");
+    assert!(
+        after.created > info.created,
+        "a new creation time: {} -> {}",
+        info.created,
+        after.created
+    );
+    let stream = js.get_stream(hgl_ai_proto::STREAM_TIMER).await.unwrap();
+    let intake_after = stream.consumer_info(TIMER_INTAKE).await.unwrap();
+    assert!(intake_after.created > intake_created, "a new consumer");
+    assert_eq!(
+        intake_after.config.filter_subjects,
+        vec!["hgl.timer.req.>".to_string()]
+    );
+    assert_eq!(
+        intake_after.config.ack_policy,
+        jetstream::consumer::AckPolicy::Explicit
+    );
+    for user in &call_users {
+        let c = stream.consumer_info(&timer_consumer(user)).await.unwrap();
+        assert!(c.created > user_created[user], "{user}: a new consumer");
+        assert_eq!(
+            c.config.filter_subjects,
+            vec![format!("hgl.timer.fire.{user}")]
+        );
+        assert_eq!(
+            c.config.ack_policy,
+            jetstream::consumer::AckPolicy::Explicit
+        );
+        assert_eq!(c.config.ack_wait, TIMER_ACK_WAIT);
+    }
+    let kv_after = js
+        .get_stream(format!("KV_{KV_TIMERS}"))
+        .await
+        .unwrap()
+        .cached_info()
+        .clone();
+    assert_eq!(kv_after.created, kv_info.created, "the bucket is kept");
+    let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+    let entry = kv.entry("st.u.t1").await.unwrap().unwrap();
+    assert_eq!(
+        entry.value,
+        b"{\"phase\":\"firing\"}".as_slice(),
+        "the keys are kept"
+    );
+}
+
+/// TIMER-20: `HGL_TIMER` refuses a purge and a rollup (`deny_purge`, no rollup headers),
+/// and neither refused attempt removes a message.
+async fn purge_and_rollup_are_refused_on_hgl_timer(layout: Layout) {
+    #[derive(Debug, serde::Deserialize)]
+    struct PurgeAnswer {
+        purged: Option<u64>,
+        error: Option<PurgeError>,
+    }
+    #[derive(Debug, serde::Deserialize)]
+    struct PurgeError {
+        description: String,
+    }
+
+    let Some((hub, _admin)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let js = hub.raw().await;
+    let ack = js
+        .publish("hgl.timer.req.probe", "{}".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(ack.sequence, 1);
+
+    let refused: PurgeAnswer = js
+        .request("STREAM.PURGE.HGL_TIMER", &serde_json::json!({}))
+        .await
+        .unwrap();
+    assert_eq!(refused.purged, Some(0), "nothing purged: {refused:?}");
+    assert!(
+        refused
+            .error
+            .as_ref()
+            .is_some_and(|e| e.description.contains("not permitted")),
+        "{refused:?}"
+    );
+
+    let mut headers = async_nats::header::HeaderMap::new();
+    headers.insert("Nats-Rollup", "sub");
+    let err = js
+        .publish_with_headers("hgl.timer.req.rollup", headers, "{}".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("rollup"), "{err}");
+
+    let state = js
+        .get_stream(hgl_ai_proto::STREAM_TIMER)
+        .await
+        .unwrap()
+        .cached_info()
+        .state
+        .clone();
+    assert_eq!(state.messages, 1, "neither attempt removed the message");
+    let msg = js
+        .get_stream(hgl_ai_proto::STREAM_TIMER)
+        .await
+        .unwrap()
+        .get_raw_message(ack.sequence)
+        .await
+        .unwrap();
+    assert_eq!(msg.subject.as_ref(), "hgl.timer.req.probe");
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
+    timer_provisioning_is_idempotent_and_corrects_settings,
+    same_store_restart_recreates_fire_stream_and_consumers_but_keeps_kv,
+    purge_and_rollup_are_refused_on_hgl_timer,
     stalled_holder_is_fenced_on_st_and_first_def_and_stops,
     writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
     two_generators_one_holds_the_other_waits,

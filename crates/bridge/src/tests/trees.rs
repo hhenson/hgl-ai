@@ -431,7 +431,7 @@ async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
     stop(tx, j).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn closed_drops_the_queued_notes_of_its_task() {
     let h = harness();
     let gate = h.calls.join("go");
@@ -448,7 +448,7 @@ async fn closed_drops_the_queued_notes_of_its_task() {
         "w1",
         note(Kind::Assign, "w1", 11, "[claude] Assign: demo#11 Busy"),
     );
-    eventually("the turn of demo#11 runs", || h.calls("codex").len() == 1).await;
+    paused_until("the turn of demo#11 runs", || h.calls("codex").len() == 1).await;
     // Queued behind the running turn, then ended before it could start.
     let mut moot = note(Kind::Assign, "w1", 12, "[claude] Assign: demo#12 Moot");
     moot.priority = hgl_ai_proto::NotePriority::High;
@@ -461,18 +461,18 @@ async fn closed_drops_the_queued_notes_of_its_task() {
         "w1",
         note(Kind::Closed, "w1", 12, "[claude] Closed: demo#12"),
     );
-    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(h.bus.events(a), [Ev::Ack], "the queued assign is acked");
     assert_eq!(h.bus.events(s), [Ev::Ack], "and the queued sendback");
     assert!(h.bus.events(b).is_empty(), "demo#11 still runs");
 
     std::fs::write(&gate, "").unwrap();
-    eventually("demo#11 acked", || h.bus.events(b) == [Ev::Ack]).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    paused_until("demo#11 acked", || h.bus.events(b) == [Ev::Ack]).await;
+    settle(Duration::from_millis(500)).await;
     assert!(!h.work().join("w1/demo-12").exists(), "no tree for demo#12");
     assert!(!h.bus.trees().contains_key("build-1.w1.demo-12"));
     assert_eq!(h.calls("codex").len(), 1, "no turn for demo#12");
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -490,7 +490,7 @@ async fn landed_without_a_tree_is_acked_silently() {
 
 /// A tree that cannot be prepared (the clone cannot be fetched) holds its notes, alive and
 /// undelivered, tells the controller once, and is tried again until it works.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
     let mut h = harness();
     h.opts.prep_retry = Duration::from_millis(100);
@@ -499,7 +499,7 @@ async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
     let mut n = note(Kind::Assign, "w1", 11, "[claude] Assign: later#11 Eleven");
     n.repo = Some("later".into());
     let a = h.bus.push("w1", n);
-    eventually("held after failed preparations", || {
+    paused_until("held after failed preparations", || {
         h.bus.progressed(a)
             && !h
                 .bus
@@ -507,7 +507,7 @@ async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
                 .is_empty()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    settle(Duration::from_millis(500)).await;
     assert!(h.bus.events(a).is_empty(), "{:?}", h.bus.events(a));
     assert_eq!(
         h.bus.sent_containing("could not prepare").len(),
@@ -516,8 +516,8 @@ async fn a_tree_that_cannot_be_prepared_yet_is_tried_again() {
     );
     // The repository appears: the next try makes the tree and runs.
     remote(&h.git, &h.root, "later");
-    eventually("run once it heals", || h.bus.events(a) == [Ev::Ack]).await;
-    stop(tx, j).await;
+    paused_until("run once it heals", || h.bus.events(a) == [Ev::Ack]).await;
+    stop_paused(tx, j).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

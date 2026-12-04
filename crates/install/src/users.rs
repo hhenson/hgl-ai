@@ -682,7 +682,9 @@ mod tests {
         assert_eq!(fingerprint(&kp.public_key()).len(), 19);
     }
 
-    /// The rendered block is a valid `nats-server` configuration (when one is installed).
+    /// The rendered block is a valid `nats-server` configuration (integration tier; a
+    /// missing `nats-server` fails).
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn authorization_parses_with_nats_server() {
         let mut reg = Registry::default();
@@ -705,11 +707,8 @@ mod tests {
         // Every user its own inbox; none `_INBOX.>` (hgl-ai#111).
         assert!(!block.contains("\"_INBOX.>\""), "{block}");
         assert!(block.contains("# hub-admin (admin)"));
-        let Some(bin) =
-            crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
-        else {
-            return;
-        };
+        let bin = crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
+            .expect("nats-server is required on PATH in the integration tier");
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("nats.conf");
         let conf = crate::nats::render_conf(
@@ -923,6 +922,23 @@ mod tests {
             }
         }
         let has = |r: Role, s: &str| role_services(r).iter().any(|x| x.subject == s);
+        for role in Role::ALL {
+            if role != Role::Admin && role != Role::Viewer {
+                assert!(!has(role, "$JS.API.STREAM.CREATE.KV_HGL_HOSTS"), "{role}");
+            }
+            let Some(p) = permissions(role) else {
+                continue;
+            };
+            for subject in [
+                "$JS.API.STREAM.CREATE.KV_HGL_HOSTS",
+                "$JS.API.STREAM.CREATE.KV_HGL_STATE",
+                "$JS.API.STREAM.UPDATE.KV_HGL_HOSTS",
+            ] {
+                let granted = p.publish_allow.iter().any(|a| nats_match(a, subject))
+                    && !p.publish_deny.iter().any(|d| nats_match(d, subject));
+                assert!(!granted, "{role}: {subject}");
+            }
+        }
         let writes = |r: Role| -> Vec<String> {
             role_services(r)
                 .into_iter()
@@ -963,6 +979,8 @@ mod tests {
             [
                 "$KV.HGL_STATE.controller.runbook".into(),
                 "$KV.HGL_STATE.controller.runbook.>".into(),
+                // FORGE-5's finding records (hgl-ai#833).
+                "$KV.HGL_STATE.forge.findings.>".into(),
             ],
         );
         assert_eq!(writes(Role::Lander), lander);
@@ -970,6 +988,13 @@ mod tests {
         // controller bridge it holds no release authority, and no active recipe write.
         let mut controller = writes(Role::Seat);
         controller.insert(0, "$KV.HGL_BUILD.review-recipe.>".into());
+        // It resolves review threads: FORGE-5's finding records (hgl-ai#833).
+        let at = controller
+            .iter()
+            .position(|s| s == "$KV.HGL_STATE.>")
+            .unwrap()
+            + 1;
+        controller.insert(at, "$KV.HGL_STATE.forge.findings.>".into());
         assert_eq!(writes(Role::Controller), controller);
         assert!(!writes(Role::Controller).iter().any(
             |s| s.contains("inbox.release") || s.contains("recipe.>") && !s.contains("review-")
@@ -984,6 +1009,7 @@ mod tests {
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
         coord.insert(9, "$KV.HGL_STATE.authors.>".into());
+        coord.insert(10, "$KV.HGL_STATE.forge.findings.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder: Vec<String> = writes(Role::Seat)
@@ -1193,14 +1219,13 @@ mod tests {
         }
     }
 
-    /// The account layout is a valid `nats-server` configuration (when one is installed).
+    /// The account layout is a valid `nats-server` configuration (integration tier; a
+    /// missing `nats-server` fails).
+    #[cfg(feature = "integration-tests")]
     #[test]
     fn accounts_parse_with_nats_server() {
-        let Some(bin) =
-            crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
-        else {
-            return;
-        };
+        let bin = crate::sys::which_in(&std::env::var("PATH").unwrap_or_default(), "nats-server")
+            .expect("nats-server is required on PATH in the integration tier");
         let mut one = Registry::default();
         one.issue("hub", Role::Seat, false).unwrap();
         // Every role, one role, and no user yet: each without a warning.

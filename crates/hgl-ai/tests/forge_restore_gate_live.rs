@@ -23,18 +23,14 @@ use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, s
 use hgl_ai_install::{Env, RealSystem, System, nats};
 use hgl_ai_proto::{Family, Kind, Note, ReceiptKind, ReviewReceipt, Seat, Verdict};
 
+use hgl_ai_test_hub::{HubOptions, TestHub, on_path};
+
 struct Running(Child);
 impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
 }
 
 fn free_port() -> u16 {
@@ -97,24 +93,19 @@ fn start_forgejo(bin: &Path, data: &Path, port: u16, ini_path: &str) -> Running 
     guard
 }
 
-fn start_nats(bin: &Path, conf_path: &Path, store_dir: &Path, port: u16) -> Running {
+fn start_nats_hub(root: &Path, conf_path: &Path, store_dir: &Path) -> TestHub {
     std::fs::create_dir_all(store_dir).unwrap();
     let _ = std::fs::remove_file(nats::pid_path(store_dir));
-    let conf = nats::render_conf("127.0.0.1", port, store_dir, &nats::Auth::Token("drilltok"));
-    std::fs::write(conf_path, conf).unwrap();
-    let child = Command::new(bin)
-        .args(["-c", &conf_path.display().to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let guard = Running(child);
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(start.elapsed() < Duration::from_secs(30));
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    guard
+    let conf = nats::render_conf("127.0.0.1", 0, store_dir, &nats::Auth::Token("drilltok"));
+    HubOptions::conf(conf)
+        .dir(root)
+        .conf_path(conf_path)
+        .start()
+}
+
+fn restart_nats_hub(hub: &mut TestHub, store_dir: &Path) {
+    let _ = std::fs::remove_file(nats::pid_path(store_dir));
+    hub.start_same_port();
 }
 
 async fn connect_bus(port: u16) -> Bus {
@@ -155,7 +146,7 @@ impl Gh for GateBridgeGh {
         };
         if joined.contains("graphql") {
             return Ok(wrap(
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":true}]}}}}}"#
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_restore_gate_1","isResolved":true}]}}}}}"#
                     .into(),
             ));
         }
@@ -196,10 +187,10 @@ impl Gh for GateBridgeGh {
             )));
         }
         if joined.contains("check-runs") {
-            return Ok(wrap(r#"{"check_runs":[]}"#.into()));
+            return Ok(wrap(r#"{"total_count":0,"check_runs":[]}"#.into()));
         }
         if joined.contains("/status") {
-            return Ok(wrap(r#"{"statuses":[]}"#.into()));
+            return Ok(wrap(r#"{"total_count":0,"statuses":[]}"#.into()));
         }
         if joined.contains("/pulls/") {
             return Ok(wrap(self.pr_json.to_string()));
@@ -303,11 +294,9 @@ async fn spawn_split_route_proxy(
 #[tokio::test]
 async fn recovered_pr_is_blocked_by_real_gate_until_fresh_proto19_receipt() {
     let forgejo_bin = on_path("forgejo").expect("forgejo binary on PATH");
-    let nats_bin = on_path("nats-server").expect("nats-server binary on PATH");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
 
-    let nats_port = free_port();
     let forge_port = free_port();
     let me = String::from_utf8(Command::new("whoami").output().unwrap().stdout)
         .unwrap()
@@ -459,7 +448,8 @@ off_host_dir = "{dumps}"
     assert_eq!(made.status, 201);
     provision::provision(&sys, &f, &client).await.unwrap();
 
-    let mut nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    let mut nats_hub = start_nats_hub(root, &nats_conf, &hub_store);
+    let nats_port = nats_hub.port();
     let bus = connect_bus(nats_port).await;
     bus.provision().await.unwrap();
     let lander_tok = read(&data.join("tokens/lander"));
@@ -548,7 +538,7 @@ off_host_dir = "{dumps}"
 
     // Restore both stores to baseline and reconcile.
     drop(forge_proc);
-    drop(nats_proc);
+    nats_hub.stop();
     backup::restore_from_dump(
         &sys,
         &f,
@@ -561,7 +551,7 @@ off_host_dir = "{dumps}"
         Some(&hub_store),
     )
     .unwrap();
-    nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    restart_nats_hub(&mut nats_hub, &hub_store);
     let bus = connect_bus(nats_port).await;
     bus.provision().await.unwrap();
     forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
@@ -918,5 +908,5 @@ off_host_dir = "{dumps}"
     );
 
     drop(forge_proc);
-    drop(nats_proc);
+    drop(nats_hub);
 }
