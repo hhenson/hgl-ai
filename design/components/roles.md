@@ -86,8 +86,9 @@ Only the square box spends model tokens.
    at once. The event names no receiver. The controller subscribes, and so do the usage
    service, the console and, where a record is needed, the forge adaptor. (O2, O5)
 9. **One task and nothing else.** An implementor does what its issue lists. It never builds
-   or tests the code itself: a [builder](builder.md) does. A defect it meets on the way is
-   filed, not fixed. (O1, O8)
+   or tests the code itself: a [builder](builder.md) does. A failure its change causes is
+   its own to fix: the builder's summary comes straight back to it. A defect its change
+   did not cause, found on the way, is filed as a new issue and not fixed here. (O1, O8)
 10. **Stop, do not guess.** A role that meets a question its issue or the specification does
     not settle, or a refusal from a tool, says Blocked and takes its next task. It never
     works around a refusal. It never settles a question that is the owner's. (O3, O4)
