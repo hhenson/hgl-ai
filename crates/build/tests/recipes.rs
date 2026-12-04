@@ -28,8 +28,12 @@ fn hgraph() -> Recipe {
 /// hgl-ai#976: the plugin's gate is the four Gradle tasks on JDK 25. The recipe
 /// sets `JAVA_HOME` from the builder account's stable user-local install, so the
 /// builder needs no service environment or `[builder.sdk]` entry.
+/// hgl-ai#978: a compiler step runs the plugin's tracked compiler script and
+/// leaves `HGL_TEST_CLI`, `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` for the Gradle
+/// step, which is what makes the four opt-in process classes run.
 #[test]
 fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
+    use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../recipes/hgl_jetbrains_plugin.toml");
@@ -38,19 +42,56 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
     let plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         plan.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-        ["gradle"]
+        ["compiler", "gradle"]
     );
-    let run = plan[0].run_for(Platform::Linux).unwrap();
+
+    let compiler = plan[0].run_for(Platform::Linux).unwrap();
+    assert!(
+        compiler.contains("tools/build_test_compiler.sh"),
+        "{compiler}"
+    );
+    assert!(compiler.contains("tools/test-compiler.pin"), "{compiler}");
+    assert!(
+        compiler.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
+        "{compiler}"
+    );
+    let needs = plan[0].needs();
+    for tool in ["cargo", "git", "g++-15", "micromamba"] {
+        assert!(
+            needs
+                .iter()
+                .any(|n| matches!(n, Need::Tool(t) if t == tool)),
+            "compiler does not need tool:{tool}"
+        );
+    }
+
+    let run = plan[1].run_for(Platform::Linux).unwrap();
     assert!(
         run.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
         "{run}"
     );
     assert!(run.contains(r#"*'"25.'*)"#), "{run}");
     assert!(
+        run.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
+        "{run}"
+    );
+    assert!(
+        run.contains("export HGL_TEST_CLI HGL_HGRAPH_SDK HGL_HGRAPH_DEPS"),
+        "{run}"
+    );
+    assert!(run.contains(r#"PATH="$deps/bin:$PATH""#), "{run}");
+    assert!(
         run.lines().any(
             |l| l.trim() == "./gradlew --no-daemon test testRustRover buildPlugin verifyPlugin"
         ),
         "{run}"
+    );
+    assert!(
+        plan[1]
+            .needs()
+            .iter()
+            .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
+        "gradle does not need the compiler step"
     );
 }
 
