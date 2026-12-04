@@ -982,7 +982,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 return Err(resp(relative, "empty response page"));
             }
             pages.extend(decoded);
-            next = headers.and_then(exec::next_link);
+            next = exec::next_link(headers)?;
             if let Some(n) = &next
                 && !continuation_in_scope(api_base, n)
             {
@@ -1054,7 +1054,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 return Err(invalid("empty bounded GitHub page"));
             }
             text.push_str(body);
-            let Some(url) = headers.and_then(exec::next_link) else {
+            let Some(url) = exec::next_link(headers)? else {
                 return Ok(text);
             };
             if !continuation_in_scope(api_base, &url) {
