@@ -1,13 +1,16 @@
 //! What a builder does with a `build` job it must not run as asked, against a live
-//! `nats-server -js` (skipped without one) and a local lane: a malformed id, a reply or
-//! notify address that may not get receipts, and an id already used for another request.
-//! Each is terminated before it touches a path or the hub, and the lane goes on.
+//! `nats-server -js` and a local lane: a malformed id, a reply or notify address that may
+//! not get receipts, and an id already used for another request. Each is terminated before
+//! it touches a path or the hub, and the lane goes on. Integration tier only
+//! (hgl-ai#305, hgl-ai#940): a missing `nats-server` fails the test.
+
+#![cfg(feature = "integration-tests")]
 
 #[path = "support/short.rs"]
 mod short;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,50 +20,27 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
-struct Nats(Child, #[allow(dead_code)] tempfile::TempDir, String, String);
+/// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
+struct Nats(hgl_ai_test_hub::TestHub, String);
 
-impl Drop for Nats {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+impl Nats {
+    fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    fn token(&self) -> &str {
+        &self.1
     }
 }
 
-fn nats() -> Option<Nats> {
-    let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("nats-server"))
-        .find(|p| p.is_file());
-    let Some(bin) = bin else {
-        eprintln!("skipped: nats-server is not on PATH");
-        return None;
-    };
-    let dir = tempfile::Builder::new().prefix("hbj").tempdir().unwrap();
+fn nats() -> Nats {
     let token = format!("jobs{}", std::process::id());
-    let child = Command::new(bin)
-        .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-        .arg("-sd")
-        .arg(dir.path().join("store"))
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let url = loop {
-        if let Some(u) = std::fs::read_to_string(&ports)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v["nats"][0].as_str().map(String::from))
-        {
-            break u;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    Some(Nats(child, dir, url, token))
+    let hub = hgl_ai_test_hub::HubOptions::flags()
+        .auth_token(&token)
+        .require(true)
+        .try_start()
+        .expect("nats-server is required on PATH in the integration tier");
+    Nats(hub, token)
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -178,8 +158,12 @@ impl Rig {
     }
 
     async fn start_with(o: Opts) -> Option<Rig> {
-        let n = nats()?;
-        let bus = Arc::new(Bus::connect_url(&n.2, Some(n.3.clone())).await.unwrap());
+        let n = nats();
+        let bus = Arc::new(
+            Bus::connect_url(n.url(), Some(n.token().to_string()))
+                .await
+                .unwrap(),
+        );
         bus.provision_with(hgl_ai_bus::ProvisionOptions {
             locks_max_age: o.locks_max_age.unwrap_or(hgl_ai_bus::LOCKS_MAX_AGE),
         })
@@ -189,9 +173,13 @@ impl Rig {
         let (svc_bus, cut) = match o.proxy {
             false => (bus.clone(), None),
             true => {
-                let (url, cut) = tcp_proxy(&n.2).await;
+                let (url, cut) = tcp_proxy(n.url()).await;
                 (
-                    Arc::new(Bus::connect_url(&url, Some(n.3.clone())).await.unwrap()),
+                    Arc::new(
+                        Bus::connect_url(&url, Some(n.token().to_string()))
+                            .await
+                            .unwrap(),
+                    ),
                     Some(cut),
                 )
             }
@@ -236,7 +224,7 @@ impl Rig {
             );
         }
         if let Some(f) = &o.before {
-            f(&bus, &n.2, &n.3).await;
+            f(&bus, n.url(), n.token()).await;
         }
         let lanes = service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
             use hgl_ai_build::exec::ssh::Conn;
@@ -326,8 +314,8 @@ impl Rig {
 
     /// Stream sequence of the last note to `seat`, if any.
     async fn last_seq(&self, seat: &str) -> Option<u64> {
-        let client = async_nats::ConnectOptions::with_token(self._nats.3.clone())
-            .connect(self._nats.2.as_str())
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
             .await
             .unwrap();
         let js = async_nats::jetstream::new(client);

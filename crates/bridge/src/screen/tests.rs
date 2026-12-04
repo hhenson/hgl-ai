@@ -1,11 +1,18 @@
 use super::*;
+#[cfg(feature = "integration-tests")]
 use crate::{CapMethod, Deps, Options, Statvfs};
-use hgl_ai_config::{Binding, Config, SeatConfig};
+use hgl_ai_config::Config;
+#[cfg(feature = "integration-tests")]
+use hgl_ai_config::{Binding, SeatConfig};
 use hgl_ai_proto::screen::{ScreenMode, ScreenRule};
 use hgl_ai_proto::{Role, Runtime, parse_stamp, utc_now_stamp};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_tree::{Git, Trees};
+#[cfg(feature = "integration-tests")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "integration-tests")]
 use std::path::Path;
+#[cfg(feature = "integration-tests")]
 use std::process::Command;
 
 const DECISION: &str = "20261129T010000Z Use the existing web step for the report.";
@@ -18,6 +25,7 @@ fn note(kind: Kind, body: &str) -> Note {
     Note::new(seat("w5"), seat("tier-two"), kind, body)
 }
 
+#[cfg(feature = "integration-tests")]
 fn binding(runtime: Runtime, model: &str) -> Binding {
     Binding {
         profile: None,
@@ -44,18 +52,21 @@ fn rule(id: &str, kind: Kind, action: ScreenAction, cites: &str, reply: &str) ->
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct Broker {
     _inner: hgl_ai_test_hub::TestHub,
     url: String,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Broker {
-    async fn start() -> Option<Self> {
+    async fn start() -> Self {
         let inner = hgl_ai_test_hub::HubOptions::flags()
-            .require(cfg!(feature = "integration-tests"))
-            .try_start()?;
+            .require(true)
+            .try_start()
+            .expect("nats-server is required on PATH in the integration tier");
         let url = inner.url().to_string();
-        Some(Self { _inner: inner, url })
+        Self { _inner: inner, url }
     }
 
     fn dir(&self) -> &Path {
@@ -67,6 +78,7 @@ impl Broker {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn scripted_bridge(dir: &Path, bus: Bus, fallback: bool) -> Arc<Bridge<Bus>> {
     let work = dir.join("data/screen");
     std::fs::create_dir_all(&work).unwrap();
@@ -155,6 +167,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
     Bridge::new(cfg, bus, trees, deps, opts)
 }
 
+#[cfg(feature = "integration-tests")]
 async fn seed(bus: &Bus) {
     for r in [
         rule("progress", Kind::Note, ScreenAction::Close, "test#9", ""),
@@ -199,11 +212,10 @@ async fn seed(bus: &Bus) {
     .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() {
-    let Some(hub) = Broker::start().await else {
-        return;
-    };
+    let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
     bus.provision_for(Default::default(), Some(&controller))
@@ -397,11 +409,10 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
-    let Some(hub) = Broker::start().await else {
-        return;
-    };
+    let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
     bus.provision_for(Default::default(), Some(&controller))
@@ -496,12 +507,11 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
     assert!(lease.release().await.unwrap());
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() {
     for lease_loss in [false, true] {
-        let Some(hub) = Broker::start().await else {
-            return;
-        };
+        let hub = Broker::start().await;
         let admin = hub.bus().await;
         let controller = seat("tier-two");
         admin
@@ -592,11 +602,10 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
-    let Some(hub) = Broker::start().await else {
-        return;
-    };
+    let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
     bus.provision_for(Default::default(), Some(&controller))

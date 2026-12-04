@@ -1385,6 +1385,7 @@ mod tests {
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_turn_id`
     /// makes: `reap` kills every process carrying a turn's marker, so a fixed one lets two
     /// test runs on one host kill each other's children (hgl-ai#77, hgl-ai#72).
+    #[cfg(feature = "integration-tests")]
     fn marker(name: &str) -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1403,6 +1404,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     fn limits(timeout_ms: u64, method: Method) -> Limits {
         Limits {
             mem_bytes: 4 << 30,
@@ -1413,12 +1415,15 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     fn no_stop() -> watch::Receiver<Stop> {
         watch::channel(Stop::None).1
     }
 
+    #[cfg(feature = "integration-tests")]
     use super::alive;
 
+    #[cfg(feature = "integration-tests")]
     fn pids(p: &std::path::Path) -> Vec<i32> {
         std::fs::read_to_string(p)
             .unwrap_or_default()
@@ -1427,6 +1432,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(feature = "integration-tests")]
     fn methods() -> Vec<Method> {
         let mut m = vec![Method::Rlimit];
         if Method::detect() == Method::Scope {
@@ -1436,6 +1442,7 @@ mod tests {
     }
 
     /// The `ps` and `lsof` reaper of systems without `/proc`, run here too.
+    #[cfg(feature = "integration-tests")]
     #[test]
     #[ignore = "real-process integration"]
     fn the_portable_listing_finds_a_group_and_a_lock_holder() {
@@ -1500,6 +1507,7 @@ mod tests {
         assert!(ps::zombie(pid), "gone counts as not running");
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn lines_exit_and_stderr() {
         let d = tempfile::tempdir().unwrap();
@@ -1523,6 +1531,7 @@ mod tests {
         assert!(r.reaped);
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn an_over_long_line_is_skipped_not_fatal() {
         let d = tempfile::tempdir().unwrap();
@@ -1545,6 +1554,7 @@ mod tests {
         assert!(r.ended.success());
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn time_limit_and_leftovers_die_before_run_returns() {
         for m in methods() {
@@ -1582,6 +1592,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn helpers_left_after_a_clean_exit_are_reaped() {
         for m in methods() {
@@ -1608,6 +1619,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn the_agent_holds_the_turn_lock_while_reading_from_a_pipe() {
         let d = tempfile::tempdir().unwrap();
@@ -1641,6 +1653,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn stop_now_and_graceful() {
         let d = tempfile::tempdir().unwrap();
@@ -1682,6 +1695,7 @@ mod tests {
         assert_eq!(h.await.unwrap().ended, Ended::ShutdownKilled);
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn a_dropped_run_kills_its_tree() {
         let d = tempfile::tempdir().unwrap();
@@ -1720,6 +1734,7 @@ mod tests {
         assert!(!alive(pid));
     }
 
+    #[cfg(feature = "integration-tests")]
     async fn run_plain(spec: &CmdSpec, lock: Option<&FileLock>) -> Run {
         run(
             spec,
@@ -1735,6 +1750,7 @@ mod tests {
         .await
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn spawn_failures_that_a_retry_cannot_fix() {
         let d = tempfile::tempdir().unwrap();
@@ -1764,6 +1780,7 @@ mod tests {
         assert!(matches!(r.ended, Ended::SpawnFailed(_)), "{:?}", r.ended);
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn the_input_arrives_on_stdin_through_the_turn_lock_or_a_pipe() {
         let d = tempfile::tempdir().unwrap();
