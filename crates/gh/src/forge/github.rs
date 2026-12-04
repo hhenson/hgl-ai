@@ -20,8 +20,9 @@ use crate::{Error, Result, invalid, redacted_gh_error};
 use super::{
     ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState,
-    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
+    ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
+    TierPullSnapshot,
 };
 
 mod backlog;
@@ -2057,6 +2058,41 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         }
         let list = exec::flatten(pages);
         Ok(list.iter().map(Comment::from_rest).collect())
+    }
+
+    /// The review record's reads as they were before the port: the same calls, and the same
+    /// refusal for a page that does not read.
+    async fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> Result<ReviewActivity> {
+        let full = self.full(repo);
+        let comments = format!("repos/{full}/issues/{number}/comments?per_page=100");
+        let review_path = format!("repos/{full}/pulls/{number}/reviews?per_page=100");
+        let (comments, reviews) = tokio::try_join!(
+            crate::review_record::list(self.gh, &comments, "PR comments"),
+            async {
+                if reviews {
+                    crate::review_record::list(self.gh, &review_path, "PR reviews").await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )?;
+        let text = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_owned);
+        Ok(ReviewActivity {
+            comments: comments.iter().map(Comment::from_rest).collect(),
+            reviews: reviews
+                .iter()
+                .map(|r| ReviewEvent {
+                    author: text(r, "/user/login").unwrap_or_default(),
+                    commit: text(r, "/commit_id"),
+                    submitted_at: text(r, "/submitted_at"),
+                })
+                .collect(),
+        })
     }
 
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {

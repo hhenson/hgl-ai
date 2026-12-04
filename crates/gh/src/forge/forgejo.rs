@@ -22,11 +22,14 @@
 //!   per-file counts there are histogram counts, so Git's default counts are established
 //!   file by file (`default_counts`, r5 5948) or the comparison is incomplete.
 //!
-//! Writes (slice 3b) are in `forgejo/write.rs`. Landing (slice 3c) and the Git data writes Forgejo's API
-//! lacks (a merge into a branch, a gitlink commit) return [`Error::Unsupported`] with the
-//! entry's name.
+//! Writes (slice 3b) are in `forgejo/write.rs`; landing (slice 3c: the merge made and staged
+//! by the lander, `main` moved at the exact base and head) in `forgejo/land.rs`. The Git
+//! data writes Forgejo's API lacks (a merge into a branch, a gitlink commit) return
+//! [`Error::Unsupported`] with the entry's name, as does `poll_merge`: a landing here is
+//! finished when `merge_at_head` answers, never accepted for later.
 
 pub mod findings;
+mod land;
 mod numstat;
 pub mod transport;
 mod write;
@@ -50,8 +53,9 @@ use super::github::continuation_in_scope;
 use super::{
     ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState,
-    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
+    ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
+    TierPullSnapshot,
 };
 use crate::guard::Guard;
 use transport::{Accept, Reply, Transport};
@@ -509,6 +513,10 @@ pub struct ForgejoForge<'a> {
     findings: Option<&'a dyn findings::FindingStore>,
     /// Unix seconds now, by this host's clock (scripted in tests): the age of a reply claim.
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The lander's credential file, read when a landing needs it (FORGE-4).
+    landing_token_file: Option<std::path::PathBuf>,
+    /// The second host's copy of the repository, where landings are staged (FORGE-15).
+    landing_mirror: Option<String>,
 }
 
 /// Unix seconds by this host's clock.
@@ -550,6 +558,8 @@ impl<'a> ForgejoForge<'a> {
             token,
             findings: None,
             clock: Arc::new(system_now),
+            landing_token_file: credential.landing_token_file.clone(),
+            landing_mirror: None,
         })
     }
 
@@ -557,6 +567,12 @@ impl<'a> ForgejoForge<'a> {
     pub fn with_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
         self.findings = Some(store);
         self
+    }
+
+    /// Whether FORGE-5's records are kept (in the hub).
+    #[cfg(test)]
+    pub(crate) fn keeps_findings(&self) -> bool {
+        self.findings.is_some()
     }
 
     /// Read the time from `clock` (unix seconds) instead of this host's clock.
@@ -2031,14 +2047,41 @@ impl Forge for ForgejoForge<'_> {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
+    async fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> Result<ReviewActivity> {
+        let comments = self.issue_comments(repo, number).await?;
+        let reviews = if reviews {
+            let api = self.repo_api(repo)?;
+            self.list(
+                "pull request reviews",
+                &format!("{api}/pulls/{number}/reviews"),
+            )
+            .await?
+            .iter()
+            .map(|r| ReviewEvent {
+                author: str_at(r, "/user/login").unwrap_or_default(),
+                commit: str_at(r, "/commit_id"),
+                submitted_at: str_at(r, "/submitted_at"),
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(ReviewActivity { comments, reviews })
+    }
+
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.post_comment_or_fail(repo, number, body)
             .await
             .map(|_| ())
     }
 
-    async fn update_branch(&self, _repo: &str, _number: u64, _expected_head: &str) -> Result<()> {
-        Err(Error::Unsupported("update_branch".into()))
+    async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
+        self.update_at_head(repo, number, expected_head).await
     }
 
     async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
@@ -2111,16 +2154,21 @@ impl Forge for ForgejoForge<'_> {
 
     async fn merge_at_head<C: LandingChecks>(
         &self,
-        _target: &LandingTarget,
-        _main: &str,
-        _guard: Guard<'_>,
-        _checks: &C,
+        target: &LandingTarget,
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
     ) -> Result<(Submission, LandingAttempt)> {
-        Err(Error::Unsupported("merge_at_head".into()))
+        self.land_at_head(target, main, guard, checks).await
     }
 
+    /// A landing here is never accepted for later: there is nothing to poll.
     async fn poll_merge(&self, _repo: &str, _number: u64, _request_id: &str) -> Result<MergePoll> {
         Err(Error::Unsupported("poll_merge".into()))
+    }
+
+    async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
+        self.resume(target, guard).await
     }
 
     // Slice 2b's entries (#830) are #832's second pull request: until it lands each is

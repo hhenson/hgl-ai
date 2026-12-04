@@ -1458,7 +1458,7 @@ pub struct BlockingThreads {
 }
 
 impl BlockingThreads {
-    fn bot_at(&self, head: &str) -> u64 {
+    pub(crate) fn bot_at(&self, head: &str) -> u64 {
         self.bot
             .get(&head.to_ascii_lowercase())
             .copied()
@@ -2526,6 +2526,7 @@ async fn merge_step<F: Forge>(
         bus,
         lock,
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
+        &s.review_bot,
     )
     .await
     {

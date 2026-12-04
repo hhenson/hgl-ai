@@ -769,6 +769,15 @@ impl Forge for StubForge {
         Ok(Vec::new())
     }
 
+    async fn review_activity(
+        &self,
+        _repo: &str,
+        _number: u64,
+        _reviews: bool,
+    ) -> Result<forge::ReviewActivity> {
+        Ok(forge::ReviewActivity::default())
+    }
+
     async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
         self.write_calls.fetch_add(1, Ordering::SeqCst);
         match &*self.post_comment_res.lock().unwrap() {
@@ -4817,5 +4826,6 @@ async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory
 }
 
 mod forgejo;
+mod forgejo_land;
 mod forgejo_live_write;
 mod forgejo_write;
