@@ -283,6 +283,7 @@ crates/seatbelt/src/profiles/net-seat.sb	localhost:22	1	deployment	Sandbox probe
 crates/seatbelt/src/profiles/single-user-seat.sb	localhost	2	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
 crates/slack/src/lib.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/slack/src/web.rs	127.0.0.1	2	deployment	Provider/Slack endpoint or runtime home moves to provider and notification configuration (#850/#854)
+crates/test-hub/src/lib.rs	127.0.0.1	5	protocol	Loopback address of the shared local test-hub fixture (`nats-server` on loopback); a local test fixture, not a deployment host
 crates/tree/src/lib.rs	bridge@hgl-ai.invalid	1	deployment	Local bridge/builder Git author identity moves to role-specific install configuration (#853)
 crates/tree/src/slug.rs	hgl-compiler	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/usage/src/auth.rs	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)

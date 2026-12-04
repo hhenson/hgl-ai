@@ -501,8 +501,7 @@ async fn an_unanswered_publish_preserves_recovery_read_unreachable(layout: Layou
             proxy.delayed() == 1
         })
         .await;
-        hub.child.kill().unwrap();
-        hub.child.wait().unwrap();
+        hub.stop();
     };
     let (result, ()) = tokio::join!(step, stop);
     assert!(

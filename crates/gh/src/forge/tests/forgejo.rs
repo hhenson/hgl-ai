@@ -10,8 +10,7 @@ use super::*;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::parse_pr as parse_forgejo_pr;
 use crate::forge::forgejo::transport::scripted::Scripted;
-use crate::forge::{DiffFileStat, LabelAction, NoLandingChecks, ReviewState};
-use crate::guard::Guard;
+use crate::forge::{DiffFileStat, LabelAction, ReviewState};
 
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
@@ -32,7 +31,7 @@ fn resolved() -> ResolvedRepo {
 
 struct Fx {
     t: Arc<Scripted>,
-    f: ForgejoForge,
+    f: ForgejoForge<'static>,
     _dir: tempfile::TempDir,
 }
 
@@ -126,12 +125,10 @@ fn sha(c: char) -> String {
 // ---------------------------------------------------------------------------------------
 
 /// PC-1, the read half (architect ruling B on #832): a moved head is refused at gate entry
-/// through the Forgejo provider. The landing half needs `merge_at_head` (slice 3c): until
-/// then a landing on Forgejo stops at `cannot satisfy merge_at_head` with no request at all,
-/// whether the head or `main` moved. The shared end-to-end cases run in 3c.
+/// through the Forgejo provider over a scripted transport. The landing half, and the shared
+/// end-to-end cases, run against a Forgejo over local Git in `forgejo_land` (slice 3c).
 #[tokio::test]
-async fn forgejo_pc1_moved_head_refused_at_the_gate_and_landing_fails_closed() {
-    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+async fn forgejo_pc1_moved_head_refused_at_the_gate() {
     let gate = forgejo(
         script()
             .ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string())
@@ -162,25 +159,6 @@ async fn forgejo_pc1_moved_head_refused_at_the_gate_and_landing_fails_closed() {
     assert_eq!(out.kind(), Kind::Blocked);
     assert!(out.line.contains("head moved"), "{}", out.line);
 
-    for main in [MAIN, MOVED_MAIN] {
-        let landing = forgejo(script());
-        let err = merge::approve_and_merge_with_forge(
-            &landing.f,
-            &target,
-            main,
-            None,
-            None,
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            Duration::from_millis(10),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported(ref op) if op == "merge_at_head"),
-            "{err}"
-        );
-        assert!(landing.t.calls().is_empty(), "{:?}", landing.t.calls());
-    }
     assert!(gate.t.all_authenticated());
 }
 
@@ -229,6 +207,40 @@ fn statuses(range: std::ops::RangeInclusive<u64>, fail: u64, total: usize) -> St
 
 fn status_url(page: usize) -> String {
     format!("{R}/commits/{HEAD}/status?limit=50&page={page}")
+}
+
+/// The pager reads `Link` through the shared RFC 8288 parser (#959): an unquoted `rel=next`
+/// is followed, and a malformed header refuses the list rather than ending it early.
+#[tokio::test]
+async fn forgejo_pager_follows_unquoted_next_and_refuses_a_malformed_link() {
+    let st = format!("{R}/commits/{HEAD}/statuses?limit=50");
+    let p2 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=2");
+    let unquoted = forgejo(
+        script()
+            .reply(
+                &st,
+                200,
+                &statuses(1..=50, 0),
+                Some(51),
+                Some(&format!("<{p2}>; rel=next")),
+            )
+            .page(&p2[API.len() + 1..], &statuses(51..=51, 0), 51, None),
+    );
+    let checks = unquoted.f.commit_checks("alpha", HEAD).await.unwrap();
+    assert_eq!(checks.len(), 51);
+
+    let malformed = forgejo(script().reply(
+        &st,
+        200,
+        &statuses(1..=50, 0),
+        Some(51),
+        Some(&format!("<{p2}; rel=\"next\"")),
+    ));
+    let err = malformed.f.commit_checks("alpha", HEAD).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Response { msg, .. } if msg.contains("malformed Link header")),
+        "{err:?}"
+    );
 }
 
 /// Complete evidence: statuses over three pages, a null comment list refused, an incomplete
@@ -1042,6 +1054,18 @@ async fn pr_diff_stats_apply_the_diff_attribute() {
     )
     .await;
     assert_eq!(counts(&got.unwrap()), [("src/lib.rs", 41, 0)]);
+    // r6 6214: Git reads a line only up to a NUL, so `-diff` after one does not apply. A
+    // NUL-holding `.gitattributes` cannot be reproduced: refused, never 0/0.
+    let (got, _) = pr_stats_with(
+        &[("src/lib.rs", None, Some(&src), (41, 0))],
+        (41, 0),
+        Some("*.rs a=x\0 -diff\n"),
+    )
+    .await;
+    assert!(
+        matches!(got, Err(Error::IncompleteComparison(_))),
+        "{got:?}"
+    );
     // A diff driver cannot be reproduced.
     let (got, _) = pr_stats_with(
         &[("a.rs", Some("a\n"), Some("b\n"), (1, 1))],
@@ -1521,33 +1545,15 @@ async fn open_heads_comments_and_checks() {
     assert!(checks.iter().all(CheckRun::is_commit_status));
 }
 
+/// A landing here is finished when `merge_at_head` answers (slice 3c): there is never an
+/// accepted request to poll, and asking makes no request.
 #[tokio::test]
-async fn writes_and_landing_are_not_satisfied_in_this_slice() {
+async fn there_is_no_merge_to_poll() {
     let fx = forgejo(script());
-    let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
-    let names = [
-        fx.f.post_comment("alpha", 7, "x").await.unwrap_err(),
-        fx.f.update_branch("alpha", 7, HEAD).await.unwrap_err(),
-        fx.f.merge_at_head(&target, MAIN, Guard::new(None, None), &NoLandingChecks)
-            .await
-            .unwrap_err(),
-        fx.f.poll_merge("alpha", 7, "u").await.unwrap_err(),
-    ];
-    let names: Vec<_> = names
-        .iter()
-        .map(|e| match e {
-            Error::Unsupported(op) => op.as_str(),
-            other => panic!("expected cannot satisfy, got {other}"),
-        })
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "post_comment",
-            "update_branch",
-            "merge_at_head",
-            "poll_merge"
-        ]
+    let err = fx.f.poll_merge("alpha", 7, "u").await.unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(ref op) if op == "poll_merge"),
+        "{err}"
     );
     assert!(fx.t.calls().is_empty());
 }

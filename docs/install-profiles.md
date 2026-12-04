@@ -1255,9 +1255,15 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
      (`<product>-backup.timer`).
    - `doctor` checks `latest.json` and fails when the newest dump is missing, corrupt,
      or older than `max_dump_age_secs` (default two hours).
-   - Landing stages the merge commit on the second host (`mirror_url`) as `refs/landing/<change>`,
-     moves the forge's `main`, moves the second host's `main`, acknowledges (`landed.log`,
-     `landed`), and only then deletes `refs/landing/<change>`.
+   - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the
+     commit on the second host (`mirror_url`) as `refs/landing/<pr>`. It then moves the
+     forge's `main` from the exact base the gate passed, with the lander's token
+     (`merge_token_file`). It moves the second host's `main` and marks the pull request
+     merged by that commit (`manually-merged`, which each repository must allow). It deletes
+     `refs/landing/<pr>`, since both `main`s now hold the commit. Only then does it
+     acknowledge (`landed.log`, `landed`). A landing stopped after the forge's `main` moved
+     is finished by the next `gh land` of that head. Without `[forge_install.backup]`
+     nothing lands.
    - After a restore, `hgl-ai forge reconcile` keeps landing fenced until it finishes:
      ensures issue/PR numbering is above every hub record, task tree and staged ref (stopping
      with `cannot satisfy` when the provider cannot), sets forge `main` to the second host's,
