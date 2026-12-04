@@ -142,7 +142,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-4 — One command.** `hgl-ai build run REPO [--steps …] [--platform P]` runs the
   recipe in the current task's worktree, each step under its cap, the full log kept in the
   task directory. It prints a **summary** and writes it as JSON:
-  - per step: status, wall time, CPU time, peak memory, cache hit or miss;
+  - per step: status, wall time, CPU time, peak memory, cache hit or miss, and why it
+    was skipped;
+  - counts of passed, failed and skipped steps;
   - the first errors, deduplicated, each with file, line, code and message (at most 20);
   - failing tests with their assertion or panic message (at most 20), and counts of passed,
     failed and skipped;
@@ -151,7 +153,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
   An agent reads the summary, not the log. The summary is bounded (at most 4 KiB of text;
   `summary.json` keeps 200 errors and failures). Steps run in recipe order; the first that
-  does not pass skips the rest unless `--keep-going`. Logs go to
+  does not pass skips the rest unless `--keep-going` (gate builds always keep going,
+  BUILD-15). Logs go to
   `$HGL_AI_TASK_DIR/build-logs/<id>/<step>.log` (stdout and stderr together), with
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
   On the build host it also finds retained logs in other task directories under the
@@ -239,6 +242,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     revision. It merges the head onto `base`, runs the current recipe with its path
     filters, and records the commit it merged onto (`base_sha` in the summary). A job
     with a final verdict for the exact pair and recipe skips checkout and all steps.
+    A gate build keeps going after a step fails: every independent step still runs and
+    reports, a step whose `needs step:` prerequisite failed (or was skipped for that
+    reason) is skipped with its reason, and the summary counts passed, failed and skipped
+    steps. The failed step still makes the verdict `fail`.
   - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and

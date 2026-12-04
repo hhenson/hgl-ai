@@ -187,7 +187,9 @@ impl GateBuilds {
             issue: w.pr,
             steps: None,
             recipe_rev: None,
-            keep_going: false,
+            // A gate build keeps going (hgl-ai#992): a failure still fails the verdict,
+            // and the independent steps after it still report why they passed or broke.
+            keep_going: true,
             verdict: Some(w.name.to_string()),
             reply_to: reply_seat(id)?,
             notify: None,
@@ -1297,5 +1299,26 @@ mod tests {
         let fail = judged_value('4', "fail", '7');
         assert_eq!(reuse(&[pass.clone(), fail.clone()], &t), None);
         assert_eq!(reuse(&[fail], &t), None);
+    }
+
+    /// hgl-ai#992: the gate asks for every step and lets the builder keep going, so one
+    /// failure does not hide the verdicts of the steps after it.
+    #[test]
+    fn gate_jobs_keep_going() {
+        let builds = GateBuilds::new(Seat::new("controller").unwrap(), "test");
+        let (head, main) = ("1".repeat(40), "2".repeat(40));
+        let w = Want {
+            repo: "demo",
+            pr: 7,
+            name: "linux",
+            head: &head,
+            main: &main,
+            recipe: 3,
+        };
+        let job = builds.job(&w, "20261204-180000-abcdef").unwrap();
+        assert!(job.keep_going);
+        assert!(job.steps.is_none());
+        assert_eq!(job.verdict.as_deref(), Some("linux"));
+        assert_eq!(job.base.as_deref(), Some(main.as_str()));
     }
 }

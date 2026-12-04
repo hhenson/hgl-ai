@@ -560,9 +560,9 @@ impl BuildJob {
                     self.recipe_rev.unwrap_or_default()
                 ));
             }
-            if self.steps.is_some() || self.keep_going {
+            if self.steps.is_some() {
                 return Err(format!(
-                    "verdict {v}: a gate build runs every step selected by the recipe, stopping at the first failure"
+                    "verdict {v}: a gate build runs every step selected by the recipe"
                 ));
             }
             if verdict_platform(v).is_none() {
@@ -986,8 +986,11 @@ mod tests {
         };
         assert!(bad_gate(&|j| j.verdict = Some("freebsd".into())).contains("platform"));
         assert!(bad_gate(&|j| j.steps = Some(vec!["test".into()])).contains("every step"));
-        assert!(bad_gate(&|j| j.keep_going = true).contains("every step"));
         assert!(bad_gate(&|j| j.recipe_rev = Some(3)).contains("current recipe"));
+        // A gate build keeps going after a failure (hgl-ai#992).
+        let mut going = gate.clone();
+        going.keep_going = true;
+        going.check(&n).unwrap();
         // The base is a commit, never a branch that moves under the verdict.
         let mut branch = gate.clone();
         branch.base = Some("main".into());

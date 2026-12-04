@@ -507,11 +507,13 @@ time = "30s"
     r.stop().await;
 }
 
-/// A gate build of `head` merged onto `main` for pull request 7.
+/// A gate build of `head` merged onto `main` for pull request 7. As the gate dispatches
+/// it since hgl-ai#992, it keeps going after a failed step.
 fn gate_job(r: &Rig, id: &str, head: &str, name: &str) -> BuildJob {
     let mut j = r.job(id, head);
     j.base = Some(r.heads[0].clone());
     j.issue = 7;
+    j.keep_going = true;
     j.verdict = Some(name.into());
     j
 }
@@ -707,6 +709,67 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     );
     assert_eq!(keys.len(), 1, "no verdict for another platform: {keys:?}");
     assert!(store::run_get(&r.bus, &foreign.id).await.unwrap().is_none());
+    r.stop().await;
+}
+
+/// hgl-ai#992: a gate build keeps going after a failed step. Its declared dependent is
+/// skipped with the reason, a later independent step still passes, the summary counts all
+/// three outcomes, and the gate still reads a failed verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_build_keeps_going_and_counts_each_step_outcome() {
+    use hgl_ai_proto::build::{StepStatus, VerdictValue, VerdictWord};
+
+    let Some(r) = Rig::start().await else { return };
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "break"
+run = "false"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "dependent"
+run = "true"
+needs = ["step:break"]
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "independent"
+run = "true"
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let job = gate_job(
+        &r,
+        &hgl_ai_proto::build::new_build_id(),
+        &r.heads[1],
+        mine(),
+    );
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!(s.status, BuildStatus::Fail, "{s:?}");
+    let step = |name: &str| s.steps.iter().find(|x| x.name == name).unwrap();
+    assert_eq!(step("break").status, StepStatus::Fail);
+    assert_eq!(step("break").exit, Some(1));
+    assert_eq!(step("dependent").status, StepStatus::Skipped);
+    assert_eq!(
+        step("dependent").reason.as_deref(),
+        Some("needs step break, which did not pass")
+    );
+    assert_eq!(step("independent").status, StepStatus::Pass);
+    let text = hgl_ai_build::summary::render(&s);
+    assert!(
+        text.contains("steps: 1 passed, 1 failed, 1 skipped"),
+        "{text}"
+    );
+    assert!(
+        text.contains("needs step break, which did not pass"),
+        "{text}"
+    );
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let v = VerdictValue::parse(&v.unwrap()).unwrap();
+    assert_eq!(v.word, VerdictWord::Fail);
     r.stop().await;
 }
 
