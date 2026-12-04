@@ -399,6 +399,7 @@ async fn forgejo_conformance_unsupported_poll_stops_immediately() {
 /// Live isolated JetStream: an entry the provider cannot meet refuses the landing with no
 /// write and one alert; a post-merge write the provider cannot make keeps the resumable
 /// partial record and alerts once (FORGE-2).
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn forgejo_conformance_unsupported_refusals_and_alerts_in_jetstream() {
     let Some(h) = crate::live_tests::hub() else {

@@ -862,6 +862,7 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
 /// r6 5868 item 4: the account checked is the one whose writes the batch makes (the
 /// executor's own login, not a repository read credential), and a repository resolved to
 /// another API is refused before any request.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_checks_the_account_that_writes() {
     let Some(hub) = hub() else { return };

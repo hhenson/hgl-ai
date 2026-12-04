@@ -36,7 +36,6 @@ const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 const OTHER_HEAD: &str = "2222222222222222222222222222222222222222";
 const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
 const MOVED_MAIN: &str = "3333333333333333333333333333333333333333";
-#[cfg(feature = "integration-tests")]
 const MERGE_SHA: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
 
 /// Strip `#[cfg(test)] mod tests { ... }` from a source file so static boundary tests
