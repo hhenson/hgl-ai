@@ -2371,9 +2371,11 @@ duplicate pushes.
   crates/gh/src/train.rs, #782). An author in `deny` cannot push, and the
   table above refuses a rewind, so that request has no one to carry it out.
   This design does not answer it. The protocol is its own design, hgl-ai#860
-  with docs/design-train-reset.md, not agreed, and it needs the decision
-  records of step 4 (ACCESS-12's claims and `it.`) as the authenticated
-  history of what the controller approved. Until #860 is agreed and live:
+  with docs/design-train-reset.md, agreed (HPH, 2026-12-04, thread
+  `q-a27f9b7a`) and not live. It needs the decision records of step 4
+  (ACCESS-11's result record, ACCESS-12's claims and `it.`) and adds the
+  controller's own decision record to them, as the authenticated history of
+  what the controller approved. Until #860 is live:
   - no implementor role of a repository with a train switches to `deny`
     (step 10). `doctor` reports such a role in `deny` as an error and its
     bridge does not start turns for it;
@@ -2420,7 +2422,7 @@ step 14. The design of step 12 may start at once; only its rollout waits.
 | 7 | Controller: its verbs run in its bridge (ACCESS-20); the token leaves its process | 4 |
 | 8 | The mirror: `HGL_GH`, the 60 s pass, read requests (ACCESS-23), `gh show`, `list`, `log`; every row of ACCESS-25. Beside steps 3 to 7, not after them | hgl-ai#749; hgl-ai#141 for `rr.` |
 | 9 | Per role, as soon as its row of 3 to 7 and step 8 are live on every host: the skill and prompt for that role stop naming `gh` and Git remotes and name the `hgl-ai` verbs. Order: reviewer, triage, implementor, architect, controller | 3–8 |
-| 10 | Per role and host, when the role has had step 9 and its two shim counts (ACCESS-17) have then been zero for 3 days: `deny` (ACCESS-16). An implementor role of a repository with a train also waits for hgl-ai#860, agreed and live, which itself needs step 4's decision records (ACCESS-14); until then it stays in `observe` and `doctor` refuses it `deny`. When every role of a login is in `deny`, the login's own `gh` sign-in and Git credential entry are removed and the token is in the bridge's `token_file` alone. #503 is replaced by this step | 9 for the role |
+| 10 | Per role and host, when the role has had step 9 and its two shim counts (ACCESS-17) have then been zero for 3 days: `deny` (ACCESS-16). An implementor role of a repository with a train also waits for hgl-ai#860 to be live, which itself needs step 4's decision records (ACCESS-14), and for every car of that train to have its approval's evidence at its own head (docs/design-train-reset.md, decision 2); until then it stays in `observe` and `doctor` refuses it `deny`. When every role of a login is in `deny`, the login's own `gh` sign-in and Git credential entry are removed and the token is in the bridge's `token_file` alone. #503 is replaced by this step | 9 for the role |
 | | **Phase 2: isolation**, per host once every role there is in `deny` | |
 | 11 | macOS: the seat profile drops its grants of the `gh` directory and `token_file` and denies the bridge's private state (ACCESS-27) | 10 on that Mac; hgl-ai#404; hgl-ai#479 or an equal turn credential |
 | 12 | Design: Linux seat containers under rootless Podman with a file system the bridge supplies; revises hgl-ai#384 and hgl-ai#390 (ACCESS-27) | — |
