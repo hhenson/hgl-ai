@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::transport::{Accept, Boxed, Method, Reply, Transport};
+use crate::forge::{
+    BranchPull, BranchPulls, CommentRecord, HeadCommit, IssueSummary, OpenPull, OpenPullEvidence,
+    PullIdentity,
+};
 
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
@@ -1307,6 +1311,35 @@ impl Forge for Split<'_> {
     }
     async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
         self.real.resume_landing(target, guard).await
+    }
+    async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<OpenPullEvidence>> {
+        self.real.open_pull_evidence(repo).await
+    }
+    async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<HeadCommit>> {
+        self.real.head_commit(repo, sha).await
+    }
+    async fn issue(&self, repo: &str, number: u64) -> Result<Option<IssueSummary>> {
+        self.real.issue(repo, number).await
+    }
+    async fn branch_pulls(
+        &self,
+        repo: &str,
+        branch: &str,
+        which: BranchPulls,
+    ) -> Result<Vec<BranchPull>> {
+        self.real.branch_pulls(repo, branch, which).await
+    }
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>> {
+        self.real.open_pulls(repo).await
+    }
+    async fn comment_records(&self, repo: &str, number: u64) -> Result<Vec<CommentRecord>> {
+        self.real.comment_records(repo, number).await
+    }
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
+        self.real.pull_identity(repo, number).await
+    }
+    async fn account(&self) -> Result<String> {
+        self.real.account().await
     }
 }
 
