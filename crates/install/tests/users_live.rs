@@ -1,6 +1,7 @@
-//! Hub users against a real `nats-server` from `PATH` (skipped without one), started with
-//! the rendered `nats.conf`: each role's permissions hold, and no seat can make a note or
-//! thread event that a seat's inbox or the console accepts as the owner's (OWN-5).
+//! Hub users against a real `nats-server` from `PATH` (skipped in the unit tier without one;
+//! fails in the integration tier), started with the rendered `nats.conf`: each role's
+//! permissions hold, and no seat can make a note or thread event that a seat's inbox or the
+//! console accepts as the owner's (OWN-5).
 
 use std::process::Command;
 use std::time::{Duration, Instant};

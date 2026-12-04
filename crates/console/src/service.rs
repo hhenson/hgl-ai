@@ -920,7 +920,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A token hub from `PATH` on a free port; `None` (skipped) without `nats-server`.
+    /// A token hub from `PATH` on an ephemeral port; `None` (skipped in the unit tier;
+    /// panics in the integration tier) without `nats-server`.
     fn hub() -> Option<(hgl_ai_test_hub::TestHub, String, String)> {
         let token = format!("t{}", std::process::id());
         // The installed hub's payload limit, so a note at the bus's limit goes through.
