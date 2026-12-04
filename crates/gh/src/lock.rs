@@ -288,7 +288,7 @@ impl LandLock {
 
     /// The lease alone, its epoch installed later by [`LandLock::install_fence`]: a test's
     /// holder delayed between the two.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) async fn lease_only(
         bus: &Bus,
         name: &str,
@@ -299,14 +299,14 @@ impl LandLock {
     }
 
     /// The lease's generation, for a test.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     /// The second half of [`LandLock::acquire_every`] for a lease from
     /// [`LandLock::lease_only`].
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) async fn install_fence(
         &mut self,
         bus: &Bus,

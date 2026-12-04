@@ -4516,6 +4516,7 @@ mod tests {
         gh
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge() {
         let Some(hub) = crate::live_tests::hub() else {
@@ -4579,6 +4580,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn a_lagging_pr_base_uses_current_main_for_tier_and_can_update() {
         let Some(hub) = crate::live_tests::hub() else {

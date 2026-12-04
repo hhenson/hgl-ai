@@ -12,12 +12,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::git::{GitAuth, GitEndpoint};
+#[cfg(feature = "integration-tests")]
+use super::port::LocalGitProvider;
 use super::port::{
-    BoxFuture, ForgejoProvider, GithubProvider, IssueRef, LocalGitProvider, MergeCommitHint,
-    MergedPullRequest, ReleaseForgePort, extract_closed_issues, extract_pr_number,
-    providers_from_settings,
+    BoxFuture, ForgejoProvider, GithubProvider, IssueRef, MergeCommitHint, MergedPullRequest,
+    ReleaseForgePort, extract_closed_issues, extract_pr_number, providers_from_settings,
 };
-use super::store::{BumpBinding, BusReleaseStore, IntakeRecord, MemoryReleaseStore, ReleaseStore};
+#[cfg(feature = "integration-tests")]
+use super::store::BusReleaseStore;
+use super::store::{BumpBinding, IntakeRecord, MemoryReleaseStore, ReleaseStore};
 use super::{
     ConfirmedRelease, History, Manifest, PrepareOpts, ReleaseBackRecord, clean_title,
     ensure_baseline, plan_dry_run, prepare_release, write_baseline,
@@ -1559,6 +1562,7 @@ async fn forgejo_and_github_pagination_host_routing_and_foreign_continuation_gua
     assert!(err.contains("foreign pagination continuation"), "{err}");
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     let Some(hub) = crate::live_tests::hub() else {
@@ -3051,6 +3055,7 @@ async fn link_header_commas_in_target_quoted_params_and_same_field_conflicts() {
 /// - In both `write_baseline` and `ensure_baseline`, if lease ownership transfers before the
 ///   record or ref write, the displaced writer stops with `Error::LeaseLost` and writes neither
 ///   the baseline record nor fork `refs/heads/public`.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
     use std::sync::Arc;
@@ -4029,6 +4034,7 @@ async fn lost_record_at_old_full_release_vs_genuine_current_epoch_release() {
 /// Both committing operations (`HGL_BUILD` record write AND fork Git `refs/heads/public` push)
 /// MUST be bound to the lease ownership epoch so an already-dispatched write from a displaced
 /// holder cannot succeed across lease transfer — even on an empty destination.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holder_on_empty_dest() {
     use super::git::ReleaseWorkspace;
@@ -4313,6 +4319,7 @@ async fn squash_after_fast_forward_to_full_release_round_trips_through_restore()
 ///      the old holder; old holder's in-flight `HGL_BUILD` write fails immediately.
 ///    - `HGL_LOCKS/release-back.<repo>` transfers LAST, so there is ZERO window where `HGL_LOCKS`
 ///      names the successor while the displaced holder can still commit to either destination.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn fence_before_transfer_blocks_empty_and_existing_writes_before_lock_moves_and_disjoint_e_repo()
  {
@@ -4671,6 +4678,7 @@ async fn fence_before_transfer_blocks_empty_and_existing_writes_before_lock_move
 /// A transition claim that expires while its first fork-epoch push is pending MUST NOT retry
 /// against or overwrite a successor claimant's epoch; the winner's record write and public-ref
 /// update MUST both succeed.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
     use std::time::Duration;
@@ -4846,6 +4854,7 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
 /// subsequent `acquire_release_lease` even after release/expiry) MUST pass the bound fork
 /// endpoint; `None` or a different fork endpoint is rejected BEFORE mutating `HGL_BUILD` or
 /// `HGL_LOCKS`.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry() {
     use super::git::ReleaseWorkspace;
@@ -5041,6 +5050,7 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
 ///    taking ownership in the new bucket) causes BOTH `advance_fork_epoch` AND
 ///    `Bus::release_back_epoch_advance` to fail with `LeaseLost` before dispatching their
 ///    conditional writes, leaving the successor's fork ref and hub epoch untouched.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_across_bucket_recreation()
  {
