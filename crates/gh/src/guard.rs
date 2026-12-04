@@ -9,7 +9,7 @@
 use hgl_ai_bus::Bus;
 use serde_json::Value;
 
-use crate::exec::{self, Gh, Output};
+use crate::exec::{self, BranchUpdate, BranchUpdated, Gh, Output};
 use crate::lock::LandLock;
 use crate::{Error, Result};
 
@@ -100,6 +100,15 @@ impl<'a, G> Checked<'a, G> {
 }
 
 impl<G: Gh> Gh for Checked<'_, G> {
+    async fn update_branch_if(
+        &self,
+        update: &BranchUpdate<'_>,
+        guards: &[Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        self.g.check("moving a branch conditionally").await?;
+        self.gh.update_branch_if(update, guards).await
+    }
+
     async fn push_release_tag(
         &self,
         resolved: &crate::forge::ResolvedRepo,

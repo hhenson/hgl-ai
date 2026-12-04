@@ -8,3 +8,4 @@ target/
 
 # Python bytecode from ci guard runs
 __pycache__/
+*.pyc

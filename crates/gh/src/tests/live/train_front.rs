@@ -613,7 +613,16 @@ async fn advanced_main_refreshes_a_clean_front_before_helper_approval() {
     let open = fixture("pr-open.json").replace(HEAD, &head);
     let comments = fixture("comments-clean.json").replace(HEAD, &head);
     let gh = front_github(
-        FakeGh::default().on("-X POST", &json!({"sha":refreshed}).to_string()),
+        FakeGh::default()
+            .on(
+                "-X POST",
+                &json!({"sha":refreshed,"parents":[{"sha":head},{"sha":main}]}).to_string(),
+            )
+            .on("git-push-if", "")
+            .on(
+                "git/ref/heads/codex/980-format-patterns",
+                &json!({"object":{"sha":head}}).to_string(),
+            ),
         &head,
         &main,
         &open,
