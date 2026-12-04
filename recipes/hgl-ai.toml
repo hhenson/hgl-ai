@@ -517,9 +517,11 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "bus-integration"
+# Live nats-server: every bus live case, on both account layouts and a shared token
+# (hgl-ai#939, hgl-ai#305). Fails without nats-server.
 run = "cargo test -p hgl-ai-bus --locked --features integration-tests --test live"
 platforms = ["linux", "macos"]
-paths = ["crates/bus/**", "crates/install/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/bus/**", "crates/install/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -527,13 +529,15 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "console-integration"
+# Live nats-server: the owner channel end to end, the hub WebSocket listener, and the
+# service fold and digest cases (hgl-ai#939, hgl-ai#305). Fails without nats-server.
 run = """
 cargo test -p hgl-ai-console --locked --features integration-tests --test owner_live &&
 cargo test -p hgl-ai-console --locked --features integration-tests --test telemetry the_hub_takes_the_consoles_pages_and_the_viewer_credential_works -- --exact &&
 cargo test -p hgl-ai-console --locked --features integration-tests --lib -- service::tests::a_long_thread_does_not_block_the_feed service::tests::a_failed_fold_holds_the_threads_later_events service::tests::an_owner_note_too_large_is_refused_and_never_stops_the_feed service::tests::an_answer_quotes_what_the_record_shortened service::tests::slack_digest_batches_reports_decisions_and_open_p2_once service::tests::slack_digest_redacts_console_answer_sign_in service::tests::slack_digest_catches_up_to_open_p2_across_downtime
 """
 platforms = ["linux", "macos"]
-paths = ["crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/gh/**", "crates/notify/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/gh/**", "crates/notify/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"
@@ -541,9 +545,11 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "slack-integration"
+# Live nats-server: Slack and the console on one owner conversation, Socket Mode
+# reconnects, and the status feed (hgl-ai#939, hgl-ai#305). Fails without nats-server.
 run = "cargo test -p hgl-ai-slack --locked --features integration-tests --lib -- tests::question_and_replies_survive_slack_and_jetstream_restart tests::slack_and_console_share_owner_actions_once tests::socket_startup_failure_is_recorded_until_connection_succeeds tests::startup_retry_logs_and_persists_error_then_clears_it tests::switch_between_slack_and_console_on_one_conversation tests::socket_mode_retries_quick_disconnects_with_growing_delays tests::status_feed_recovers_a_post_without_blocking_qa"
 platforms = ["linux", "macos"]
-paths = ["crates/slack/**", "crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/slack/**", "crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"

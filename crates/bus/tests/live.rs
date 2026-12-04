@@ -1,6 +1,9 @@
 //! Live tests against a real nats-server with a temporary store, on both account
-//! layouts and with a shared token. Skipped in the unit tier (fails in the integration tier)
-//! when nats-server is absent from PATH.
+//! layouts and with a shared token. Integration tier only (hgl-ai#939, hgl-ai#305):
+//! compiled only under `--features integration-tests`, where a missing nats-server
+//! fails the test.
+
+#![cfg(feature = "integration-tests")]
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
@@ -82,7 +85,7 @@ impl Hub {
         let inner = HubOptions::conf(conf)
             .dir(dir.path())
             .log_file(log_path)
-            .require(cfg!(feature = "integration-tests"))
+            .require(true)
             .try_start()?;
         let url = inner.url().to_string();
         Some(Hub {

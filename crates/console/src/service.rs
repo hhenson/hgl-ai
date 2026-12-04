@@ -901,6 +901,7 @@ pub(crate) mod tests {
     }
 
     impl FoldProbe {
+        #[cfg(feature = "integration-tests")]
         pub(crate) fn fail_once(&self, seq: u64) {
             *self.fail_once.lock().unwrap() = Some(seq);
         }
@@ -915,20 +916,22 @@ pub(crate) mod tests {
         pub(crate) fn saw(&self, seq: u64, folded: bool) {
             self.seen.lock().unwrap().push((seq, folded));
         }
+        #[cfg(feature = "integration-tests")]
         pub(crate) fn seen(&self) -> Vec<(u64, bool)> {
             self.seen.lock().unwrap().clone()
         }
     }
 
-    /// A token hub from `PATH` on an ephemeral port; `None` (skipped in the unit tier;
-    /// panics in the integration tier) without `nats-server`.
+    /// A token hub from `PATH` on an ephemeral port, for the integration tier
+    /// (hgl-ai#939): a missing `nats-server` panics.
+    #[cfg(feature = "integration-tests")]
     fn hub() -> Option<(hgl_ai_test_hub::TestHub, String, String)> {
         let token = format!("t{}", std::process::id());
         // The installed hub's payload limit, so a note at the bus's limit goes through.
         let inner = hgl_ai_test_hub::HubOptions::flags()
             .auth_token(&token)
             .conf_snippet("max_payload: 4MB\n")
-            .require(cfg!(feature = "integration-tests"))
+            .require(true)
             .try_start()?;
         let url = inner.url().to_string();
         Some((inner, url, token))
@@ -936,6 +939,7 @@ pub(crate) mod tests {
 
     /// A thread past the bucket's value limit: two 600 KiB replies fold, the record stays
     /// bounded, later events still fold, and the whole thread reads back from the stream.
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn a_long_thread_does_not_block_the_feed() {
         let Some((_srv, url, token)) = hub() else {
@@ -1004,6 +1008,7 @@ pub(crate) mod tests {
     /// Carbon's probe: the answer's fold fails once while the thread's next event waits.
     /// The next event is not folded first, the answer is not lost, and its ruling reaches
     /// `decisions.log`.
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn a_failed_fold_holds_the_threads_later_events() {
         let Some((_srv, url, token)) = hub() else {
@@ -1114,6 +1119,7 @@ pub(crate) mod tests {
     }
 
     /// Fold until the record of `id` has folded `seq`, a bounded number of rounds.
+    #[cfg(feature = "integration-tests")]
     async fn fold_to(a: &App, bus: &Bus, feed: &mut hgl_ai_bus::Feed, id: &str, seq: u64) {
         for _ in 0..20 {
             if owner::show(bus, id)
@@ -1130,11 +1136,13 @@ pub(crate) mod tests {
         panic!("{id} never folded event {seq}");
     }
 
+    #[cfg(feature = "integration-tests")]
     async fn feed(bus: &Bus) -> hgl_ai_bus::Feed {
         let filters = vec![format!("{CONSOLE_PREFIX}.>"), format!("{OWNER_PREFIX}.>")];
         bus.owner_feed(owner::FEED, filters).await.unwrap()
     }
 
+    #[cfg(feature = "integration-tests")]
     fn question(title: &str, question: String, line: String) -> owner::Ask {
         owner::Ask {
             title: title.into(),
@@ -1153,6 +1161,7 @@ pub(crate) mod tests {
     /// The bot's probe: an owner message whose note would pass the bus's limit. The
     /// console refuses it unpublished; one it never checked folds with its note cut to
     /// fit, and the feed goes on to the next event.
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn an_owner_note_too_large_is_refused_and_never_stops_the_feed() {
         let Some((_srv, url, token)) = hub() else {
@@ -1244,6 +1253,7 @@ pub(crate) mod tests {
 
     /// The bot's probe: a question and an option longer than the record keeps. The
     /// answer's note and its `decisions.log` line quote both whole, from the stream.
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn an_answer_quotes_what_the_record_shortened() {
         let Some((_srv, url, token)) = hub() else {
@@ -1800,6 +1810,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn slack_digest_batches_reports_decisions_and_open_p2_once() {
         use hgl_ai_owner::digest::{self, Digest};
@@ -1946,6 +1957,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn slack_digest_redacts_console_answer_sign_in() {
         use hgl_ai_owner::digest::{self, Decision, Digest};
@@ -2029,6 +2041,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn slack_digest_catches_up_to_open_p2_across_downtime() {
         use hgl_ai_owner::digest::{self, Digest};

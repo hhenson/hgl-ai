@@ -17,7 +17,7 @@ impl Hub {
         let token = format!("priority{}", std::process::id());
         let inner = HubOptions::flags()
             .auth_token(&token)
-            .require(cfg!(feature = "integration-tests"))
+            .require(true)
             .try_start()?;
         let url = inner.url().to_string();
         Some(Self {

@@ -9,15 +9,22 @@ use axum::{
     Json, Router,
     routing::{get, post},
 };
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bus::{Credential, Feed};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_install::nats::{Auth, render_conf};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_install::users::{Registry, Role};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_owner::{Ask, Choice, Priority, QOption, ThreadState};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{Kind, Note, STREAM_OWNER, parse_stamp};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_test_hub::{HubOptions, TestHub};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+#[cfg(feature = "integration-tests")]
 use tokio_websockets::ServerBuilder;
 
 use super::*;
@@ -186,15 +193,18 @@ fn token_file_must_be_private_regular_and_owned_by_the_reader() {
     assert!(secret(dir.path(), APP_TOKEN_FILE, "xoxb-").is_err());
 }
 
+/// A live hub for the cases that need one (integration tier, hgl-ai#939).
+#[cfg(feature = "integration-tests")]
 struct Hub {
     inner: TestHub,
     _dir: tempfile::TempDir,
     creds: BTreeMap<&'static str, Credential>,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Hub {
     fn start() -> Option<Self> {
-        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
+        hgl_ai_test_hub::nats_server(true)?;
         let dir = tempfile::tempdir().unwrap();
         let mut registry = Registry::default();
         let creds = [
@@ -214,7 +224,7 @@ impl Hub {
         let conf = render_conf("127.0.0.1", 0, &store, &Auth::Users(&registry));
         let inner = HubOptions::conf(conf)
             .dir(dir.path())
-            .require(cfg!(feature = "integration-tests"))
+            .require(true)
             .try_start()?;
         Some(Self {
             inner,
@@ -258,6 +268,7 @@ struct SlackState {
 struct FakeSlack {
     state: SlackState,
     base: String,
+    #[cfg_attr(not(feature = "integration-tests"), allow(dead_code))]
     listener: TcpListener,
     http: JoinHandle<()>,
 }
@@ -372,6 +383,7 @@ impl FakeSlack {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     async fn adapter<'a>(&self, bus: &'a Bus) -> Adapter<'a> {
         Adapter::new(
             bus,
@@ -391,14 +403,17 @@ impl FakeSlack {
         .unwrap()
     }
 
+    #[cfg(feature = "integration-tests")]
     fn lose_next_response(&self) {
         self.state.posts.lock().unwrap().lose_response = true;
     }
 
+    #[cfg(feature = "integration-tests")]
     fn items(&self) -> Vec<Value> {
         self.state.posts.lock().unwrap().items.clone()
     }
 
+    #[cfg(feature = "integration-tests")]
     async fn send(&self, adapter: &Adapter<'_>, envelopes: Vec<Value>) {
         let server = async {
             let (stream, _) = self.listener.accept().await.unwrap();
@@ -472,6 +487,7 @@ async fn history(
     Json(json!({ "ok":true, "messages":items, "has_more":false }))
 }
 
+#[cfg(feature = "integration-tests")]
 async fn next(feed: &mut Feed) -> StreamMsg {
     feed.next(Duration::from_secs(3))
         .await
@@ -479,6 +495,7 @@ async fn next(feed: &mut Feed) -> StreamMsg {
         .expect("event in durable feed")
 }
 
+#[cfg(feature = "integration-tests")]
 async fn elapse_recovery(adapter: &Adapter<'_>, key: &str) {
     let (mut attempt, rev) = adapter
         .bus
@@ -490,6 +507,7 @@ async fn elapse_recovery(adapter: &Adapter<'_>, key: &str) {
     adapter.bus.slack_put(key, &attempt, rev).await.unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn question_and_replies_survive_slack_and_jetstream_restart() {
     let Some(mut hub) = Hub::start() else {
@@ -785,6 +803,7 @@ async fn question_and_replies_survive_slack_and_jetstream_restart() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 fn click(envelope: &str, root: &Value, action: &str, ts: &str) -> Value {
     let block = root["blocks"]
         .as_array()
@@ -818,11 +837,13 @@ fn click(envelope: &str, root: &Value, action: &str, ts: &str) -> Value {
     })
 }
 
+#[cfg(feature = "integration-tests")]
 fn action_ts(root: &Value, micros: u32) -> String {
     let (seconds, _) = root["ts"].as_str().unwrap().split_once('.').unwrap();
     format!("{seconds}.{micros:06}")
 }
 
+#[cfg(feature = "integration-tests")]
 fn submission(envelope: &str, form: &Value, text: &str, note: &str) -> Value {
     json!({
         "type": "interactive", "envelope_id": envelope, "accepts_response_payload": true,
@@ -836,6 +857,7 @@ fn submission(envelope: &str, form: &Value, text: &str, note: &str) -> Value {
     })
 }
 
+#[cfg(feature = "integration-tests")]
 async fn fold_next(console: &Bus, feed: &mut Feed, controller: &Seat) -> Thread {
     let msg = next(feed).await;
     let hgl_ai_owner::Applied::Folded { thread, .. } =
@@ -849,6 +871,7 @@ async fn fold_next(console: &Bus, feed: &mut Feed, controller: &Seat) -> Thread 
     *thread
 }
 
+#[cfg(feature = "integration-tests")]
 async fn deliver_next(adapter: &Adapter<'_>, feed: &mut Feed) -> u64 {
     let msg = next(feed).await;
     adapter.deliver(&msg).await.unwrap();
@@ -856,6 +879,7 @@ async fn deliver_next(adapter: &Adapter<'_>, feed: &mut Feed) -> u64 {
     msg.seq
 }
 
+#[cfg(feature = "integration-tests")]
 fn assert_terminal(root: &Value, state: &str) {
     assert!(root["text"].as_str().unwrap().starts_with(state), "{root}");
     assert!(
@@ -868,6 +892,7 @@ fn assert_terminal(root: &Value, state: &str) {
     assert!(root["metadata"]["event_payload"]["state_event"].is_string());
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn slack_and_console_share_owner_actions_once() {
     let Some(hub) = Hub::start() else {
@@ -1125,6 +1150,7 @@ async fn startup_error_chain_keeps_only_safe_slack_error_codes() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "current_thread")]
 async fn socket_startup_failure_is_recorded_until_connection_succeeds() {
     let Some(hub) = Hub::start() else {
@@ -1168,6 +1194,7 @@ async fn socket_startup_failure_is_recorded_until_connection_succeeds() {
     }).await.expect("startup status did not follow Socket Mode connection");
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "current_thread")]
 async fn startup_retry_logs_and_persists_error_then_clears_it() {
     #[derive(Clone)]
@@ -1289,6 +1316,7 @@ async fn rate_limit_cools_down_a_method_for_every_caller() {
     web.identify().await.unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn switch_between_slack_and_console_on_one_conversation() {
     use hgl_ai_config::{Config, Console, Person, User};
@@ -1574,6 +1602,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
     let Some(hub) = Hub::start() else {
@@ -1606,6 +1635,7 @@ async fn socket_mode_retries_quick_disconnects_with_growing_delays() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn status_feed_recovers_a_post_without_blocking_qa() {
     use hgl_ai_owner::digest::{self, Decision, Digest, Question, Report};

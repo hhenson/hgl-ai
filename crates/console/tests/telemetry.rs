@@ -1,6 +1,8 @@
 //! The telemetry page: served from the binary, self-only; the API that hands a signed-in
 //! page its hub credential; and the hub's WebSocket listener, which takes the console's
-//! pages only (that part against a real `nats-server`, skipped without one).
+//! pages only. The listener part runs in the integration tier (hgl-ai#939, hgl-ai#305):
+//! it compiles only under `--features integration-tests`, where a missing `nats-server`
+//! fails the test.
 
 mod common;
 
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use common::*;
 use hgl_ai_console::App;
 use serde_json::Value;
+#[cfg(feature = "integration-tests")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; \
@@ -223,6 +226,7 @@ async fn the_page_and_its_files_are_the_consoles_own() {
 }
 
 /// A WebSocket handshake to the hub's listener from a page of `origin`: the status line.
+#[cfg(feature = "integration-tests")]
 async fn handshake(port: u16, origin: &str) -> String {
     let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -239,6 +243,7 @@ async fn handshake(port: u16, origin: &str) -> String {
     text.lines().next().unwrap_or("").to_string()
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn the_hub_takes_the_consoles_pages_and_the_viewer_credential_works() {
     let Some(hub) = start_hub_with(Some(ORIGIN)) else {
