@@ -14,6 +14,10 @@
 //! 4. the pull request is marked merged by that commit (`manually-merged`) and read back;
 //! 5. the staged ref, its work done, is deleted.
 //!
+//! A head pushed in the window between the last check and the move cannot be fenced (the
+//! forge takes no lease on a pull request's head): the reviewed head lands, the pull request
+//! is not marked merged, and the answer says so and is not retried (PC-1's limit here).
+//!
 //! The acknowledgement (`landed.log`, `landed`) is the caller's, after this answers merged.
 //! A restart reuses a staged merge whose parents are still the base and head (PC-10). One
 //! stopped after `main` moved is finished by [`ForgejoForge::resume`], which the lander asks
@@ -69,6 +73,31 @@ fn unfinished(e: Error) -> Error {
     };
     invalid(format!(
         "main moved to the staged merge, and finishing the landing stopped ({what}); landing it again finishes it"
+    ))
+}
+
+/// How finishing a landing whose `main` moved ended.
+enum Finished {
+    /// The pull request shows the landing.
+    Marked,
+    /// The pull request was pushed to `now` in the window between the last check and the
+    /// move: the reviewed head is in `main` on both hosts, and the pull request is not (or is
+    /// wrongly, when `shown`) marked merged. Not retried: the new head needs its own review.
+    HeadMoved { now: String, shown: bool },
+}
+
+/// The answer for [`Finished::HeadMoved`]: what landed and what is left, never "again".
+fn head_moved(target: &LandingTarget, merge: &str, now: &str, shown: bool) -> Error {
+    let left = if shown {
+        "the forge shows it merged anyway, by a commit that lacks the new head; reopen it"
+    } else {
+        "it is left open"
+    };
+    invalid(format!(
+        "main moved to {} with the reviewed head {}, but the pull request was pushed to {} before it was marked merged: {left}. The reviewed head is landed on both hosts; the new head needs its own review and landing",
+        crate::short(merge),
+        crate::short(&target.head),
+        crate::short(now),
     ))
 }
 
@@ -161,6 +190,7 @@ impl ForgejoForge<'_> {
         check_sha("landing", main)?;
         let done = |m: Merge| Ok((Submission::new(Asked::Done(m)), LandingAttempt::default()));
         let refused = |why: String| done(Merge::Refused { why, stop: None });
+        guard.check("reading the landing target").await?;
         if self
             .latest_owner_review(target)
             .await?
@@ -262,10 +292,14 @@ impl ForgejoForge<'_> {
                 _ => return Err(invalid(CHANGED)),
             }
         }
-        self.finish_moved(target, &merge, &r, guard)
+        match self
+            .finish_moved(target, &merge, &r, guard)
             .await
-            .map_err(unfinished)?;
-        Ok(Merge::Merged { uuid: None })
+            .map_err(unfinished)?
+        {
+            Finished::Marked => Ok(Merge::Merged { uuid: None }),
+            Finished::HeadMoved { now, shown } => Err(head_moved(target, &merge, &now, shown)),
+        }
     }
 
     /// Steps 3 to 5, once the forge's `main` holds `merge`. Each is done once whatever an
@@ -276,7 +310,7 @@ impl ForgejoForge<'_> {
         merge: &str,
         r: &Remotes,
         guard: Guard<'_>,
-    ) -> Result<()> {
+    ) -> Result<Finished> {
         // 3. The second host's `main` follows, before the acknowledgement (FORGE-15).
         guard.check("moving the second host's main").await?;
         match r.ws.remote_ref(&r.mirror, "refs/heads/main").await? {
@@ -295,9 +329,15 @@ impl ForgejoForge<'_> {
                     .await?
             }
         }
-        // 4. The pull request shown merged by this commit.
+        // 4. The pull request shown merged by this commit, only while it is at the head that
+        // landed: one pushed since is not marked (Forgejo would mark it whatever its head).
         guard.check("marking the pull request merged").await?;
-        self.mark_merged(target, merge).await?;
+        let finished = match self.head_now(&target.repo, target.number).await? {
+            now if !now.eq_ignore_ascii_case(&target.head) => {
+                Finished::HeadMoved { now, shown: false }
+            }
+            _ => self.mark_merged(target, merge).await?,
+        };
         // 5. Both `main`s hold the merge: its staged ref is done with. A ref left behind is
         // harmless (it is in `main`), and is not an error of the landing.
         if let Err(e) =
@@ -310,11 +350,11 @@ impl ForgejoForge<'_> {
                 target.number
             );
         }
-        Ok(())
+        Ok(finished)
     }
 
     /// Mark the pull request merged by `merge`, which `main` holds, and read it back.
-    async fn mark_merged(&self, target: &LandingTarget, merge: &str) -> Result<()> {
+    async fn mark_merged(&self, target: &LandingTarget, merge: &str) -> Result<Finished> {
         let api = self.repo_api(&target.repo)?;
         let path = format!("{api}/pulls/{}/merge", target.number);
         let body = json!({
@@ -326,10 +366,16 @@ impl ForgejoForge<'_> {
         // Whatever the request answered, the pull request read now says (PC-10).
         let pr = self.pr_value(&target.repo, target.number, MAX_JSON).await?;
         let merged = pr.get("merged").and_then(Value::as_bool) == Some(true)
-            && sha_at(&pr, "/merge_commit_sha").is_some_and(|m| m.eq_ignore_ascii_case(merge))
-            && sha_at(&pr, "/head/sha").is_some_and(|h| h.eq_ignore_ascii_case(&target.head));
+            && sha_at(&pr, "/merge_commit_sha").is_some_and(|m| m.eq_ignore_ascii_case(merge));
+        let now = sha_at(&pr, "/head/sha")
+            .map(str::to_ascii_lowercase)
+            .ok_or_else(|| resp("pull request", "no head"))?;
+        // A push between the check and the mark.
+        if !now.eq_ignore_ascii_case(&target.head) {
+            return Ok(Finished::HeadMoved { now, shown: merged });
+        }
         if merged {
-            return Ok(());
+            return Ok(Finished::Marked);
         }
         match sent? {
             reply if (200..300).contains(&reply.status) => Err(resp(
@@ -347,6 +393,7 @@ impl ForgejoForge<'_> {
             return Ok(false);
         }
         let head = target.head.to_ascii_lowercase();
+        guard.check("reading an earlier landing").await?;
         let pr = self.landing_pull(target).await?;
         if !pr.open || !pr.head.eq_ignore_ascii_case(&head) {
             return Ok(false);
@@ -362,6 +409,7 @@ impl ForgejoForge<'_> {
         if parents.len() != 2 || parents[1] != head {
             return Ok(false);
         }
+        guard.check("reading an earlier landing").await?;
         let Some(main) =
             r.ws.fetch_ref_history(&r.forge, "refs/heads/main", "refs/hgl/main")
                 .await?
@@ -373,10 +421,14 @@ impl ForgejoForge<'_> {
         }
         self.admitted(&target.repo, guard, "finishing an earlier landing")
             .await?;
-        self.finish_moved(target, &staged, &r, guard)
+        match self
+            .finish_moved(target, &staged, &r, guard)
             .await
-            .map_err(unfinished)?;
-        Ok(true)
+            .map_err(unfinished)?
+        {
+            Finished::Marked => Ok(true),
+            Finished::HeadMoved { now, shown } => Err(head_moved(target, &staged, &now, shown)),
+        }
     }
 
     /// [`Forge::update_branch`]: Forgejo merges `main` into the pull request's branch, asked

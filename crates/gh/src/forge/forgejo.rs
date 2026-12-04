@@ -569,6 +569,12 @@ impl<'a> ForgejoForge<'a> {
         self
     }
 
+    /// Whether FORGE-5's records are kept (in the hub).
+    #[cfg(test)]
+    pub(crate) fn keeps_findings(&self) -> bool {
+        self.findings.is_some()
+    }
+
     /// Read the time from `clock` (unix seconds) instead of this host's clock.
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;

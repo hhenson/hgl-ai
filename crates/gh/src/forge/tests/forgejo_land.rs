@@ -297,9 +297,10 @@ impl Fake {
         self.set(|s| s.on_reviews_read.push((n, Box::new(hook))));
     }
 
-    /// A review thread on pull request `n` by `login`.
-    fn thread(&self, n: u64, login: &str) {
+    /// A review thread on pull request `n` by `login`: its first comment's ID.
+    fn thread(&self, n: u64, login: &str) -> u64 {
         let head = self.repos.head(n);
+        let mut id = 0;
         self.set(|s| {
             s.next += 2;
             let review = json!({"id": s.next, "comments_count": 1, "state": "COMMENT",
@@ -309,7 +310,9 @@ impl Fake {
                 "user": {"login": login}, "created_at": "2026-12-04T09:00:00Z",
                 "original_commit_id": head, "commit_id": head});
             s.reviews.push((n, review, comment));
+            id = s.next + 1;
         });
+        id
     }
 
     fn merged(&self, n: u64) -> Option<String> {
@@ -1308,6 +1311,11 @@ impl Forge for Split<'_> {
 }
 
 fn split(fx: &Fx) -> Split<'static> {
+    split_over(fx, fx.forge())
+}
+
+/// The split over `real`, the lander's Forgejo provider as built for this test.
+fn split_over<'a>(fx: &Fx, real: ForgejoForge<'a>) -> Split<'a> {
     let stub = StubForge::ready();
     let head = fx.repos.head(7);
     *stub.pr_res.lock().unwrap() = Ok(StubForge::open_pr(7, &head));
@@ -1318,10 +1326,7 @@ fn split(fx: &Fx) -> Split<'static> {
         tree: None,
         parents: vec![fx.repos.base.clone()],
     }));
-    Split {
-        real: fx.forge(),
-        stub,
-    }
+    Split { real, stub }
 }
 
 fn land_opts() -> LandOpts {
@@ -1492,8 +1497,9 @@ async fn an_owner_thread_without_a_record_blocks_the_landing() {
             let fx = Fx::owned(&s.owner);
             let head = fx.repos.head(7);
             let (fake, owner) = (Arc::downgrade(&fx.fake), s.owner.clone());
-            fx.fake
-                .on_reviews_read(1, move || fake.upgrade().unwrap().thread(7, &owner));
+            fx.fake.on_reviews_read(1, move || {
+                fake.upgrade().unwrap().thread(7, &owner);
+            });
             let lock = LandLock::acquire(&bus, "alpha", "forgejo-land", Duration::from_secs(10))
                 .await
                 .unwrap();
@@ -1517,4 +1523,164 @@ async fn an_owner_thread_without_a_record_blocks_the_landing() {
         }
     }
     assert!(no_github.calls().is_empty());
+}
+
+/// PC-1 in the last window (r15 P2 on #931): the head pushed after the final check and
+/// before `main` moved. The reviewed head lands on both hosts, the pull request is not marked
+/// merged, and the answer says so and is not retried.
+#[tokio::test]
+async fn a_head_pushed_in_the_last_window_is_reported_and_left_open() {
+    let fx = Fx::new();
+    let base = fx.repos.base.clone();
+    let reviewed = fx.repos.head(7);
+    let repos = fx.repos.clone();
+    let pushed = Arc::new(Mutex::new(String::new()));
+    let p = pushed.clone();
+    // Right after the last check of `main` (its second read), before the push.
+    fx.fake.set(move |s| {
+        s.after_main_read.push((
+            2,
+            Box::new(move || *p.lock().unwrap() = repos.push_to_pull(7)),
+        ))
+    });
+    let target = LandingTarget::from_full(&format!("{OWNER_LOGIN}/alpha"), 7, &reviewed).unwrap();
+    let err = merge(&fx.forge(), &target, &base)
+        .await
+        .unwrap_err()
+        .to_string();
+    let now = pushed.lock().unwrap().clone();
+    assert!(
+        err.contains("pushed to") && err.contains(crate::short(&now)),
+        "{err}"
+    );
+    assert!(err.contains("needs its own review"), "{err}");
+    assert!(!err.contains("again"), "not a retry: {err}");
+    let main = fx.repos.main();
+    assert_eq!(fx.repos.parents(&fx.repos.forge, &main), [base, reviewed]);
+    assert_eq!(fx.repos.mirror_main(), main);
+    assert_eq!(fx.repos.staged(7), None);
+    assert_eq!(
+        fx.fake.merged(7),
+        None,
+        "never marked merged at the new head"
+    );
+    // Nothing for a restart to finish: the pull request is at another head.
+    assert!(
+        !fx.forge()
+            .resume_landing(&target, Guard::new(None, None))
+            .await
+            .unwrap()
+    );
+    assert_eq!(fx.repos.landings(), 1);
+}
+
+/// r15 P1 on #931: the landing's adapter keeps FORGE-5's records in the hub.
+#[tokio::test]
+async fn the_landing_adapter_keeps_finding_records_in_the_hub() {
+    let Some(h) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus: Bus = crate::live_tests::bus(&h).await;
+    let mut s = without_receipts(settings(), &["alpha"]);
+    let owner = s.owner.clone();
+    s.resolved_repos.insert(
+        "alpha".into(),
+        ResolvedRepo::new(
+            "alpha",
+            ForgeProvider::Forgejo,
+            owner.clone(),
+            WEB,
+            API,
+            format!("{WEB}/{owner}/alpha.git"),
+        ),
+    );
+    let gh = FakeGh::default();
+    let with = land::landing_forge(&gh, &s, "alpha", Some(&bus)).unwrap();
+    assert!(matches!(&with, forge::Adapter::Forgejo(f) if f.keeps_findings()));
+    let without = land::landing_forge(&gh, &s, "alpha", None).unwrap();
+    assert!(matches!(&without, forge::Adapter::Forgejo(f) if !f.keeps_findings()));
+}
+
+/// r15 P1 on #931, live JetStream: an owner's thread whose hub record covers its newest
+/// comment does not block (the gate's read and the read at landing); the same thread
+/// without the hub does.
+#[tokio::test]
+async fn a_thread_its_record_resolved_does_not_block_the_landing() {
+    let Some(h) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus: Bus = crate::live_tests::bus(&h).await;
+    let mut s = without_receipts(settings(), &["alpha"]);
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let no_github = FakeGh::default().fail("api", "gh: connection refused");
+    let fx = Fx::owned(&s.owner);
+    let head = fx.repos.head(7);
+    let owner = s.owner.clone();
+    let comment = fx.fake.thread(7, &owner);
+    let key = crate::forge::forgejo::findings::ThreadKey {
+        forge: API.into(),
+        repo: format!("{owner}/alpha"),
+        pr: 7,
+        thread: comment,
+    };
+    let mut record = key.open();
+    record.resolved = Some(crate::forge::forgejo::findings::Resolved {
+        head: head.clone(),
+        covered: comment,
+    });
+    assert!(
+        crate::forge::forgejo::findings::FindingStore::create(
+            &bus,
+            &key.key(),
+            &serde_json::to_string(&record).unwrap()
+        )
+        .await
+        .unwrap()
+    );
+    let lock = LandLock::acquire(&bus, "alpha", "forgejo-land", Duration::from_secs(10))
+        .await
+        .unwrap();
+    // Without the hub the thread reads open and blocks.
+    let blocked = land::merge_locked_with_forge(
+        &split(&fx),
+        &no_github,
+        &s,
+        &bus,
+        "alpha",
+        7,
+        &head,
+        &land_opts(),
+        &lock,
+    )
+    .await
+    .unwrap();
+    assert!(
+        blocked.outcome.line.contains("unresolved 1"),
+        "{}",
+        blocked.outcome.line
+    );
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    // With it, the resolution counts: it lands.
+    let landed = land::merge_locked_with_forge(
+        &split_over(&fx, fx.forge().with_findings(&bus)),
+        &no_github,
+        &s,
+        &bus,
+        "alpha",
+        7,
+        &head,
+        &land_opts(),
+        &lock,
+    )
+    .await
+    .unwrap();
+    lock.release().await;
+    assert!(
+        !landed.outcome.line.contains("unresolved 1"),
+        "{}",
+        landed.outcome.line
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
+    assert_eq!(logged(&bus, 7).await.len(), 1);
 }

@@ -546,7 +546,6 @@ impl Settings {
         out
     }
 
-    /// The private role credential reference for `repo`.
     /// The second host's mirror of `repo`, where its landings are staged (FORGE-15).
     pub fn landing_mirror(&self, repo: &str) -> Option<&str> {
         self.landing_mirrors
@@ -554,6 +553,7 @@ impl Settings {
             .map(String::as_str)
     }
 
+    /// The private role credential reference for `repo`.
     pub fn role_credential_for(&self, repo: &str) -> forge::RoleCredential {
         let key = self.repo_name(repo);
         self.repo_credentials
