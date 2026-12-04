@@ -5,6 +5,7 @@
 ```mermaid
 flowchart TB
     Owner([Owner])
+    Operator[Operator<br/>local AI session]
     Slack[Slack]:::tool
     GitHub[(GitHub<br/>public face)]:::tool
 
@@ -25,6 +26,8 @@ flowchart TB
     end
 
     Owner <--> Console
+    Owner <--> Operator
+    Operator <--> Hub
     Owner <--> Slack
     Slack <--> Hub
     Console <--> Hub
@@ -106,7 +109,7 @@ roles, each bound to a seat: a worker with the capability for it.
 | [Builder](components/builder.md) | Builds and tests every change, by tool, on every platform. Reports in a few lines. Debugs a failure on request. | A build is mechanical: an implementor never builds, and no model runs a build or reads its log unless asked to debug. (O1, O3) | Each repository's build tools and debuggers, ssh, the forge's commit statuses | Recipes, summaries, verdicts, the debug request and report. |
 | [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. Part of hgl-ai, installed and configured by it. | The fleet's volume needs a record we control, and its protections enforce our rules for `main`. (O2, O3, O4, O7) | Forgejo. GitHub for the public face and publishing. git | Its whole configuration and operation. One interface to any forge. The release back to GitHub. |
 | [Landing](components/landing.md) | Gets approved changes onto `main` in order, each proven on the `main` it lands on. The forge does the merge. | Changes that pass alone can still break `main` together. (O3, O2, O1) | Forgejo's merge, merge-when-green, branch protection and required statuses | The train, the checks the forge cannot express, what follows a merge. |
-| [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it. | The owner must decide and see without reading logs or asking an agent. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages | The console. |
+| [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it: the console, Slack, or the operator, a local AI session at the owner's side. | The owner must decide and see without reading logs or asking an agent to explain. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages, a local agent session | The console. The operator's inbox, skill and limits. |
 | [Usage](components/usage.md) | Knows what each subscription has left and what the work costs. | Tokens cannot be reduced if they are not counted. (O1, O5) | Each vendor CLI's own usage report | One record per account. The cost of a landed change. |
 | [Install](components/install.md) | Sets up, checks and upgrades a fleet. | A fleet on many machines must be repeatable, and not tied to this one. (O6, O2, O7) | Homebrew, systemd and launchd, a private network, OS accounts | The installer and `doctor`. |
 
