@@ -3110,7 +3110,7 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   | fleet App's private key | a token service under its own user on the hub | mint installation tokens narrowed to one caller's repositories and permissions: the coordinator (read checks and outside items, reply, start a workflow), the release service (read checks and released items, reply, close a released item: FORGE-11), the train runner (batch and `pins sync` on a repository GitHub serves), a bridge host, whose `token_file` for a repository GitHub serves is refreshed from it. No ruleset admits this App |
 
   The coordinator, the train runner and the bridges never hold an App's key. A
-  narrowed installation token is taken to keep its App's ruleset bypass (§12.11), so
+  narrowed installation token keeps its App's ruleset bypass (tested, §12.11), so
   the App that may move a public `main` is a separate one and only the release
   service can mint for it. An installation token expires within the hour, so the
   token service is the one place a credential is issued at run time, which ACCESS-4
@@ -3178,9 +3178,11 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   after checking that M-prev is an ancestor of M. Walking from the last release commit
   instead would list a squashed release's changes twice. Each change is joined to its
   forge pull request for the title and author seats, and to the intake record
-  (FORGE-11) for the public issue it closes, as a `Fixes` line with the public number.
+  (FORGE-11) for the public item it closes, an issue or an outside pull request. The
+  manifest names each such item. An issue also gets a `Fixes` line with the public
+  number; an outside pull request gets none.
   The `Fixes` lines are the release's public record. Nothing depends on GitHub acting
-  on one: the release closes the issue itself (FORGE-11).
+  on one: the release closes each item its manifest names (FORGE-11).
   `landed.log` is not the source: it is bounded and holds no titles. The list is stored
   with the release record as its manifest. Text that would make GitHub skip a workflow
   (`[skip ci]` and its variants, a `skip-checks` trailer) is removed from titles.
@@ -3709,13 +3711,13 @@ Inside these decisions, q-8b8ed2f8 (ruling posted on hgl-ai#820):
   builders run its code. HPH, 2026-12-03: "accept a: The owner, once per head".
 - Under E, the three-App split (FORGE-4, 10, 12): a release App, a fleet App and one
   on the tap alone. The question said it stands unless the owner said otherwise, and
-  the answer did not. Whether it can be built as written is hgl-ai#828's live test.
+  the answer did not. The release App and the fleet App can be built as written:
+  hgl-ai#828's live checks 1 to 4 passed (§12.11); the tap's App was not in them.
+  Check 3 showed that a narrowed token keeps its App's bypass, so only the release
+  service holds the release App's key (FORGE-4).
 
 ### 12.11 Not verified
 
-- That a ruleset on a personal repository can name one App as its only bypass, and the
-  owner's admin role as a tag bypass; that a token narrowed from an App keeps that
-  App's bypass (assumed; FORGE-10 separates the Apps either way). Slice 1d's live test.
 - Forgejo: that a review comment's resolved state can be read or set by its API
   (FORGE-5); that its issue counter can be raised by a supported means (FORGE-15);
   that it can use the console as its OpenID provider (FORGE-14); its behaviour at the
@@ -3730,12 +3732,26 @@ Verified by the operator's load on 2026-12-03 (hgl-ai#820), not by this design: 
 keeps issue and pull-request numbers and brings reviews and inline review comments,
 from the archive; the bot's hidden items were readable with the bot's token.
 
-Tested on 2026-12-04 (hgl-ai#828, check 5a), on one scratch repository
-on GitHub: a `Fixes` line in a commit the release App pushed to `main` referenced
-its issue and left it open. The cause is not known: the App's push, or the commit's
-author, a no-reply address that is no GitHub user. No rule depends on it (FORGE-11).
-The explicit close by the fleet App is not yet run live; hgl-ai#921's integration run
-is that check.
+Verified by slice 1d's live checks on 2026-12-04 (hgl-ai#828), on one scratch
+personal repository on GitHub with FORGE-10's four rulesets installed:
+
+- Checks 1, 2 and 4. A ruleset names the release App as the branch writer's only
+  bypass, and the repository's admin role as the tag writer's. The release App
+  creates a candidate branch and fast-forwards `main`, and both pushes start
+  workflows. It cannot force or delete `main`, or create or move a tag. The owner and
+  the fleet App are refused on `main` and on a candidate branch. The fleet App cannot
+  create a tag. The owner creates a tag and cannot move one.
+- Check 3. An installation token narrowed to one repository and contents write keeps
+  its App's bypass (FORGE-4).
+- Not in those checks: deleting a tag, a second writer deleting `main` or a candidate,
+  and the release App deleting its candidate. FORGE-10's integration row in §12.9
+  asks for them.
+
+Tested in the same run (check 5a): a `Fixes` line in a commit the release App pushed
+to `main` referenced its issue and left it open. The cause is not known: the App's
+push, or the commit's author, a no-reply address that is no GitHub user. No rule
+depends on it (FORGE-11). The explicit close by the fleet App is not yet run live;
+hgl-ai#921's integration run is that check.
 
 ### 12.12 Operation today (2026-12-03)
 
