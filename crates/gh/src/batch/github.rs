@@ -16,6 +16,18 @@ impl<G: Gh> Service<'_, G> {
     /// refused before publication.
     fn publication_target(&self) -> Result<()> {
         let resolved = self.settings.resolved_repo(self.repo);
+        // The API writes are made as the repository's own credential when one is configured
+        // (#831), but the Git push authenticates through the executor: two principals.
+        if self
+            .settings
+            .role_credential_for(self.repo)
+            .token_file
+            .is_some()
+        {
+            return Err(invalid(
+                "batch publication needs the Git push and the API writes made as one principal; this repository has its own write credential",
+            ));
+        }
         if !resolved.is_default_github_api() {
             return Err(invalid(
                 "batch writes reach only the default GitHub API; this repository resolves elsewhere",

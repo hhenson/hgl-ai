@@ -869,6 +869,18 @@ async fn batch_checks_the_account_that_writes() {
         bus: &bus,
         repo: REPO,
     };
+    // With a repository write credential (#831), the API writes are made as that credential
+    // while the Git push authenticates as the executor: refused before any request.
+    assert!(service.github_writer().await.is_err());
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    s.repo_credentials.remove(REPO);
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
     service.github_writer().await.unwrap();
     let tokens = gh.recorded_tokens();
     assert!(!tokens.is_empty());
