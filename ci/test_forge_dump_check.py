@@ -268,6 +268,141 @@ class LiveForge(unittest.TestCase):
         self.assertIn("forge: #1 has 1 comments, the dump 2", problems)
 
 
+class TimedForge:
+    """A forge whose records carry times: issues and pull requests (number, kind, created_at),
+    comments (number, created_at, field), reviews (pull request number -> submitted_at list)."""
+
+    def __init__(self, items, comments=(), reviews=None):
+        self.items, self.comments, self.reviews = items, list(comments), reviews or {}
+
+    def pages(self, path, **query):
+        if path == "/issues":
+            kind = "issue" if query["type"] == "issues" else "pull request"
+            return iter([{"number": n, "created_at": at} for n, k, at in self.items if k == kind])
+        if path == "/issues/comments":
+            out = []
+            for i, (n, at, field) in enumerate(self.comments):
+                url = f"http://forge.invalid/api/v1/repos/o/r/{'issues' if field == 'issue_url' else 'pulls'}/{n}"
+                record = {"id": i, "issue_url": "", "pull_request_url": "", "created_at": at}
+                record[field] = url
+                out.append(record)
+            return iter(out)
+        if path.startswith("/pulls/") and path.endswith("/reviews"):
+            n = int(path.split("/")[2])
+            return iter([{"submitted_at": at} for at in self.reviews.get(n, [])])
+        return iter([])
+
+
+CUT = "2026-12-03T05:37:00Z"
+EARLY = "2026-12-03T04:00:00Z"
+LATE = "2026-12-03T05:37:01Z"
+ITEMS = [(1, "issue", EARLY), (2, "issue", EARLY), (3, "pull request", EARLY), (5, "issue", EARLY)]
+COMMENTS_3 = "- issue_index: 3\n  content: a\n- issue_index: 3\n  content: b\n"
+
+
+class Cutoff(unittest.TestCase):
+    def run_compare(self, forge, before=CUT, extra=None, reviews=True):
+        files = {**GOOD, **(extra or {})}
+        with dump(files) as d:
+            dnum, dcom, _, drev, _ = check.read_dump(d, [])
+        problems = []
+        out = check.compare_forge(forge, dnum, dcom, drev, reviews, problems,
+                                  None if before is None else check.parse_instant(before))
+        return problems, out
+
+    def matching(self, **kw):
+        return TimedForge(ITEMS, comments=[(1, EARLY, "issue_url"), (1, CUT, "issue_url")],
+                          reviews={3: [EARLY, CUT]}, **kw)
+
+    def test_a_comment_on_a_pull_request_is_read_from_its_pull_request_url(self):
+        forge = TimedForge(ITEMS, comments=[(1, EARLY, "issue_url"), (1, EARLY, "issue_url"),
+                                            (3, EARLY, "pull_request_url"), (3, EARLY, "pull_request_url")],
+                           reviews={3: [EARLY, EARLY]})
+        problems, out = self.run_compare(forge, before=None, extra={"comments/3.yml": COMMENTS_3})
+        self.assertEqual(problems, [])
+        self.assertEqual(out["forge_comments"], 4)
+        broken = TimedForge(ITEMS, comments=[(3, EARLY, "pull_request_url")])
+        broken.comments.append((3, EARLY, "none"))  # a comment naming neither
+        with self.assertRaises(ValueError):
+            self.run_compare(broken, before=None, extra={"comments/3.yml": COMMENTS_3})
+
+    def test_a_record_exactly_at_the_cutoff_is_counted(self):
+        problems, out = self.run_compare(self.matching())
+        self.assertEqual(problems, [])
+        self.assertEqual(out["after_the_cutoff"], {"numbers": 0, "comments": 0, "reviews": 0})
+        self.assertEqual(out["forge_comments"], 2)
+
+    def test_a_record_one_second_after_the_cutoff_is_not(self):
+        forge = TimedForge(ITEMS, comments=[(1, EARLY, "issue_url"), (1, LATE, "issue_url")],
+                           reviews={3: [EARLY, LATE]})
+        problems, out = self.run_compare(forge)
+        # the dump has two comments and two reviews: the later ones are not counted, so they are missing
+        self.assertIn("forge: #1 has 1 comments, the dump 2", problems)
+        self.assertIn("forge: #3 has 1 reviews, the dump 2", problems)
+        self.assertEqual(out["after_the_cutoff"], {"numbers": 0, "comments": 1, "reviews": 1})
+
+    def test_the_cutoff_may_be_given_with_an_offset(self):
+        problems, _ = self.run_compare(self.matching(), before="2026-12-03T09:37:00+04:00")
+        self.assertEqual(problems, [])
+        problems, _ = self.run_compare(self.matching(), before="2026-12-03T09:36:59+04:00")
+        self.assertIn("forge: #1 has 1 comments, the dump 2", problems)
+
+    def test_later_activity_is_counted_apart_and_is_no_problem(self):
+        forge = TimedForge(ITEMS + [(6, "issue", LATE), (7, "pull request", "2026-12-04T01:00:00Z")],
+                           comments=[(1, EARLY, "issue_url"), (1, CUT, "issue_url"),
+                                     (1, LATE, "issue_url"), (6, LATE, "issue_url"), (3, LATE, "pull_request_url")],
+                           reviews={3: [EARLY, CUT, LATE], 7: [LATE]})
+        problems, out = self.run_compare(forge)
+        self.assertEqual(problems, [])
+        self.assertEqual(out["after_the_cutoff"], {"numbers": 2, "comments": 3, "reviews": 1})
+        self.assertEqual(out["before"], "2026-12-03T05:37:00+00:00")
+
+    def test_without_the_option_the_same_activity_is_reported(self):
+        forge = TimedForge(ITEMS + [(6, "issue", LATE)],
+                           comments=[(1, EARLY, "issue_url"), (1, CUT, "issue_url"), (1, LATE, "issue_url")],
+                           reviews={3: [EARLY, CUT, LATE]})
+        problems, out = self.run_compare(forge, before=None)
+        self.assertIn("forge: number 6 is not in the dump", problems)
+        self.assertIn("forge: #1 has 3 comments, the dump 2", problems)
+        self.assertIn("forge: #3 has 3 reviews, the dump 2", problems)
+        self.assertNotIn("after_the_cutoff", out)
+
+    def test_a_real_difference_before_the_cutoff_is_still_reported(self):
+        forge = TimedForge(ITEMS + [(7, "issue", EARLY)],            # an issue before the cutoff, not in the dump
+                           comments=[(1, EARLY, "issue_url"), (2, EARLY, "issue_url")],  # one comment short, one extra
+                           reviews={3: [EARLY]})                      # one review short
+        problems, _ = self.run_compare(forge)
+        self.assertIn("forge: number 7 is not in the dump", problems)
+        self.assertIn("forge: #1 has 1 comments, the dump 2", problems)
+        self.assertIn("forge: #2 has 1 comments, the dump 0", problems)
+        self.assertIn("forge: #3 has 1 reviews, the dump 2", problems)
+
+    def test_a_number_of_the_dump_that_the_forge_dates_after_the_cutoff_is_reported(self):
+        forge = TimedForge([(1, "issue", LATE)] + ITEMS[1:], comments=[(1, EARLY, "issue_url"), (1, CUT, "issue_url")],
+                           reviews={3: [EARLY, CUT]})
+        problems, _ = self.run_compare(forge)
+        self.assertEqual(problems, ["forge: number 1 is in the dump but the forge dates it after the cutoff"])
+
+    def test_a_missing_number_is_reported_with_the_cutoff_too(self):
+        forge = TimedForge(ITEMS[:1] + ITEMS[2:], comments=[(1, EARLY, "issue_url"), (1, CUT, "issue_url")],
+                           reviews={3: [EARLY, CUT]})
+        problems, _ = self.run_compare(forge)
+        self.assertEqual(problems, ["forge: number 2 of the dump is missing"])
+
+    def test_a_forge_time_that_cannot_be_read_stops_the_comparison(self):
+        forge = TimedForge([(1, "issue", "not a time")] + ITEMS[1:])
+        with self.assertRaises(ValueError):
+            self.run_compare(forge)
+
+    def test_the_cutoff_needs_the_forge_and_a_zone(self):
+        with dump(GOOD) as d:
+            for argv, why in (([d, "--before", CUT], "needs --forge"),
+                              ([d, "--before", "2026-12-03T05:37:00", "--forge", "http://forge.invalid",
+                                "--repo", "o/r", "--token-file", os.path.join(d, "none")], "no zone")):
+                code, out = run(argv)
+                self.assertEqual(code, 2, argv)
+                self.assertIn(why, out["error"])
+
 class DumpRoot(unittest.TestCase):
     def test_a_directory_that_is_not_a_dump_is_not_ok(self):
         with tempfile.TemporaryDirectory() as d:
