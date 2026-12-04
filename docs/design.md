@@ -427,7 +427,7 @@ for all four.
 
 | Service | Runs as | Linux | macOS |
 | --- | --- | --- | --- |
-| Hub | server user | `/etc/systemd/system/hgl-ai-hub.service`: `nats-server -c <data_dir>/nats.conf` | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist` |
+| Hub | server user | `/etc/systemd/system/hgl-ai-hub.service`: `hgl-ai server run`, supervising `nats-server -c <data_dir>/nats.conf` and provisioning on every start | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist` |
 | Coordinator | server user | `hgl-ai-coord.service`: `hgl-ai gh coord run` | `io.github.hhenson.hgl-ai.coord` |
 | Console | server user | `hgl-ai-console.service`: `hgl-ai console run` | `io.github.hhenson.hgl-ai.console` |
 | Bridge | owner | `systemd --user` `hgl-ai-bridge.service`: `hgl-ai bridge run` | LaunchAgent `io.github.hhenson.hgl-ai.bridge` |
@@ -769,15 +769,16 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   credentials, a registration runs through to its result key and a call through
   `claim` and `done` to `st`.
 - **TIMER-20 — Provisioning after a hub restart is the admin's; the generator waits**
-  (*proposed*; depends on hgl-ai#749). A standalone hub restart removes every
+  (*proposed*). A standalone hub restart removes every
   memory stream with its consumers (both reviewers' probes: error 10059 for
   `HGL_TIMER` and for `KV_HGL_HOSTS`; the file streams stay). The hub service starts
-  only `nats-server`, and stream creation is the admin's alone. hgl-ai#749 is that
-  defect for `HGL_HOSTS` today. Its fix, a provisioning step on every hub start, must
-  also make `HGL_TIMER`, `req-intake` and one `timer-<user>` per hub user of a
-  `call` role; `hgl-ai
-  init` and `server user add` make the same. The timer service is not sliced before
-  that step exists.
+  the supervisor `hgl-ai server run`, which provisions the streams and buckets as the
+  admin on every start. Since hgl-ai#901 this restores `KV_HGL_HOSTS`, and the next
+  bridge or builder heartbeat registers again without any client stream-creation
+  grant. The other memory streams still need that startup step to make `HGL_TIMER`,
+  `req-intake` and one `timer-<user>` per hub user of a `call` role; `hgl-ai init`
+  and `server user add` make the same. The timer service is not sliced before that
+  step exists.
   - **The generator** makes nothing. At start, every minute, and on a publish that
     finds no stream, it reads the stream's creation time and its consumers, its own
     intake among them. It takes no request and fires nothing until all are there
