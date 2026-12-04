@@ -248,10 +248,17 @@ pub async fn run(
     secret_dir: &Path,
 ) -> Result<()> {
     cfg.validate().map_err(anyhow::Error::msg)?;
+    let api_base = cfg.api_base.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing [slack] api_base: a deployment value the adapter needs; \
+             add it to the configuration (examples/hgl-host.toml); \
+             `hgl-ai doctor` and `hgl-ai config check` report it"
+        )
+    })?;
     let app = secret(secret_dir, APP_TOKEN_FILE, "xapp-")?;
     let bot = secret(secret_dir, BOT_TOKEN_FILE, "xoxb-")?;
     let web = Web::new(
-        cfg.api_base.trim_end_matches('/').into(),
+        api_base.trim_end_matches('/').into(),
         cfg.permalink_origins.clone(),
         app,
         bot,

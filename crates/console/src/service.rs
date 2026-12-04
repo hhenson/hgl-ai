@@ -1830,7 +1830,7 @@ pub(crate) mod tests {
             status_channel: Some("CSTATUS".into()),
             user: "UTEST".into(),
             handle: "Owner".into(),
-            api_base: "https://api.example.test".into(),
+            api_base: Some("https://api.example.test".into()),
             permalink_origins: vec![".example.test".into()],
         });
         let subject = digest::subject("TTEST", "CSTATUS");

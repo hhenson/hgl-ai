@@ -115,6 +115,25 @@ cat '{}'
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kimi_seat_without_usage_kimi_refuses_to_start() {
+    let mut h = kimi_harness();
+    // A bridge with a Kimi seat and no [usage.kimi] reports the seat not
+    // signed in and dead-letters its turns (hgl-ai#942): refuse to start.
+    h.cfg.usage.kimi = None;
+    h.opts.usage_sources = h.opts.usage_sources.clone().with_kimi(None);
+    let (_tx, j) = h.start(&["w1"]);
+    let err = tokio::time::timeout(Duration::from_secs(15), j)
+        .await
+        .expect("the bridge refuses to start")
+        .expect("the bridge task joins")
+        .expect_err("a Kimi seat without [usage.kimi]");
+    let msg = err.to_string();
+    assert!(msg.contains("[usage.kimi]"), "{msg}");
+    assert!(msg.contains("w1"), "{msg}");
+    assert!(msg.contains("not signed in"), "{msg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kimi_print_quota_refusal_uses_the_next_binding() {
     let h = kimi_harness();
     h.script("kimi", &format!(

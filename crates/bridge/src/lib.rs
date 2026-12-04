@@ -578,6 +578,23 @@ impl<B: BusApi> Bridge<B> {
         mut control: watch::Receiver<RunState>,
     ) -> Result<()> {
         let seats = self.select(only)?;
+        // hgl-ai#942: without [usage.kimi] the bridge reports a Kimi seat not
+        // signed in and every one of its turns dead-letters. Refuse to start
+        // so the missing deployment value is fixed, not discovered by turns.
+        let kimi_seats: Vec<String> = seats
+            .iter()
+            .filter(|s| s.runtimes().any(|rt| rt == Runtime::Kimi))
+            .map(|s| s.name.to_string())
+            .collect();
+        if !kimi_seats.is_empty() && self.cfg.usage.kimi.is_none() {
+            return Err(BridgeError::Invalid(format!(
+                "seat {} uses Kimi but the configuration has no [usage.kimi]; \
+                 without it the bridge reports the seat not signed in and its \
+                 turns dead-letter; add [usage.kimi] (managed, default_region \
+                 and regions) from examples/hgl-host.toml",
+                kimi_seats.join(", ")
+            )));
+        }
         if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(
                 "no seats to serve; add one with `hgl-ai seat add`".into(),

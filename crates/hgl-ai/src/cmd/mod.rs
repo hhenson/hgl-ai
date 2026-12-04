@@ -8,6 +8,7 @@ pub mod build;
 pub mod builder;
 pub mod cap;
 pub mod client;
+pub mod config;
 pub mod console;
 pub mod doctor;
 pub mod forge;

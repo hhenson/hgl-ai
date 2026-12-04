@@ -37,7 +37,7 @@ fn settings() -> Slack {
         status_channel: None,
         user: "UOWNER".into(),
         handle: "The Owner".into(),
-        api_base: "https://api.example.test".into(),
+        api_base: Some("https://api.example.test".into()),
         permalink_origins: vec![".example.test".into()],
     }
 }
