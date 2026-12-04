@@ -294,21 +294,23 @@ impl ForgejoForge<'_> {
             let now = c.newest_other(&c.own_replies(record));
             version.map_or(now, |v| v.min(now))
         };
-        // A retry after the resolution was confirmed writes nothing, whatever the head is now.
-        if let Some((record, _)) = findings::read(store, &key).await?
-            && record.covers(covers_up_to(Some(&record)))
+        // One snapshot of the record decides both: first whether the caller's read is older
+        // than the thread (a question came after what it authorized: refused, even when what
+        // it read is already resolved), then whether this is a retry of a confirmed
+        // resolution (nothing written, whatever the head is now).
+        let snapshot = findings::read(store, &key).await?.map(|(r, _)| r);
+        if let Some(v) = version
+            && c.newest_other(&c.own_replies(snapshot.as_ref())) > v
+        {
+            return Err(resp(
+                "thread resolve",
+                "the thread holds a comment after the version read: read it again; nothing written",
+            ));
+        }
+        if let Some(record) = &snapshot
+            && record.covers(covers_up_to(Some(record)))
         {
             return Ok(ThreadResolution::AlreadyResolved);
-        }
-        // A read older than the thread: a question came after what the caller authorized.
-        if let Some(v) = version {
-            let record = findings::read(store, &key).await?.map(|(r, _)| r);
-            if c.newest_other(&c.own_replies(record.as_ref())) > v {
-                return Err(resp(
-                    "thread resolve",
-                    "the thread holds a comment after the version read: read it again; nothing written",
-                ));
-            }
         }
         let head = self.head_now(repo, number).await?;
         if !head.eq_ignore_ascii_case(expected_head) {

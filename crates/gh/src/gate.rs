@@ -4156,7 +4156,7 @@ mod tests {
         let gh = FakeGh::default()
             .on(
                 "/status?per_page",
-                r#"{"total_count":1,"state":"pending","statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}"#,
+                &serde_json::json!({"total_count":1,"state":"pending","sha":HEAD,"statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}).to_string(),
             )
             .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#);
         let gh = fake_with(gh, &["pr-open.json"]);

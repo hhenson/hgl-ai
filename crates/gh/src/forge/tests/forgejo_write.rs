@@ -2384,3 +2384,46 @@ async fn a_resolve_with_a_stale_read_is_refused() {
             .is_err()
     );
 }
+
+/// r6 P2 on 0538405a: two callers read version A. The first resolves it; a retry of A before
+/// any new question is idempotent (AlreadyResolved, nothing written). Once question B has
+/// arrived, a retry of A is stale: refused before any AlreadyResolved, and the record keeps
+/// its revision; B stays open.
+#[tokio::test]
+async fn a_retry_of_a_resolved_read_after_a_new_question_is_refused() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let forge = fx.forge(Some(&store));
+    let a = forge.review_threads("alpha", 7).await.unwrap()[0].clone();
+    let fence = none();
+    let resolve_a =
+        || forge.resolve_review_thread_as_read("alpha", 7, HEAD, &a.id, a.seen.as_deref(), &fence);
+    assert_eq!(resolve_a().await.unwrap(), ThreadResolution::Resolved);
+    // The second caller's retry of A, before any new question: idempotent.
+    let (_, rev) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert_eq!(
+        resolve_a().await.unwrap(),
+        ThreadResolution::AlreadyResolved
+    );
+    assert_eq!(
+        findings::read(&store, &key(t)).await.unwrap().unwrap().1,
+        rev
+    );
+    // Question B arrives; a retry of A is now stale.
+    fx.fake.thread("owner-login", "And B?", "src/a.rs", 3);
+    let err = resolve_a().await.unwrap_err();
+    assert!(err.to_string().contains("after the version read"), "{err}");
+    assert_eq!(
+        findings::read(&store, &key(t)).await.unwrap().unwrap().1,
+        rev,
+        "the record keeps its revision"
+    );
+    assert!(
+        !forge.review_threads("alpha", 7).await.unwrap()[0].resolved,
+        "B stays open"
+    );
+    assert!(fx.fake.writes().is_empty());
+}

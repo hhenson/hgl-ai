@@ -25,6 +25,10 @@ use super::{
 use crate::exec::fake::FakeGh;
 use crate::{Result, Settings};
 
+mod live_scratch;
+mod promote;
+mod public;
+
 fn fixed_time() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap()
 }
@@ -1296,6 +1300,8 @@ fn per_repo_profile_and_credential_isolation() {
             ("partner".into(), partner_tok.to_str().unwrap().to_string()),
             ("public".into(), public_tok.to_str().unwrap().to_string()),
         ]),
+        reply_author: None,
+        api_token_file: None,
         repos: BTreeMap::from([(
             "gamma".into(),
             ReleaseRepoConfig {
@@ -2231,6 +2237,8 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         profile: None,
         identity: Some(test_identity()),
         credentials: BTreeMap::new(),
+        reply_author: None,
+        api_token_file: None,
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
@@ -2273,6 +2281,8 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         profile: None,
         identity: Some(test_identity()),
         credentials: BTreeMap::new(),
+        reply_author: None,
+        api_token_file: None,
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
@@ -2304,6 +2314,8 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
         profile: None,
         identity: Some(test_identity()),
         credentials: BTreeMap::new(),
+        reply_author: None,
+        api_token_file: None,
         repos: BTreeMap::from([(
             "alpha".into(),
             ReleaseRepoConfig {
@@ -2845,6 +2857,8 @@ async fn api_profile_without_clone_url_preserves_metadata_under_local_and_https_
             profile: None,
             identity: Some(test_identity()),
             credentials: BTreeMap::new(),
+            reply_author: None,
+            api_token_file: None,
             repos: BTreeMap::from([(
                 "alpha".into(),
                 ReleaseRepoConfig {

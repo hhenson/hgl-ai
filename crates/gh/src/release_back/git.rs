@@ -436,22 +436,6 @@ impl ReleaseWorkspace {
         Ok(Some(fetched))
     }
 
-    /// The commit `remote_ref` names on `endpoint`, or `Ok(None)` when it has no such ref.
-    pub async fn remote_ref(
-        &self,
-        endpoint: &GitEndpoint,
-        remote_ref: &str,
-    ) -> Result<Option<String>> {
-        let ls = self
-            .run_checked(
-                &["ls-remote", "--", &endpoint.url, remote_ref],
-                Some(endpoint),
-                None,
-            )
-            .await?;
-        parse_ls_remote_head(&ls, remote_ref)
-    }
-
     /// Fetch `remote_ref` with its whole history into `local_ref` (a merge needs the merge
     /// base, so never shallow): the commit fetched, or `Ok(None)` when the ref is absent.
     pub async fn fetch_ref_history(
@@ -862,6 +846,75 @@ impl ReleaseWorkspace {
         args.push(&refspec);
         self.run_checked(&args, Some(endpoint), None).await?;
         Ok(())
+    }
+
+    /// Read `full_ref` (for example `refs/heads/main`) on `endpoint` without fetching.
+    pub async fn remote_ref(
+        &self,
+        endpoint: &GitEndpoint,
+        full_ref: &str,
+    ) -> Result<Option<String>> {
+        let ls = self
+            .run_checked(
+                &["ls-remote", "--", &endpoint.url, full_ref],
+                Some(endpoint),
+                None,
+            )
+            .await?;
+        parse_ls_remote_head(&ls, full_ref)
+    }
+
+    /// Every ref on `endpoint` matching `pattern` (an `ls-remote` pattern such as
+    /// `refs/heads/release/candidate-*`), as `(ref, sha)`.
+    pub async fn remote_refs(
+        &self,
+        endpoint: &GitEndpoint,
+        pattern: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let ls = self
+            .run_checked(
+                &["ls-remote", "--", &endpoint.url, pattern],
+                Some(endpoint),
+                None,
+            )
+            .await?;
+        let mut out = Vec::new();
+        for line in ls.lines() {
+            let Some((sha, name)) = line.trim().split_once('\t') else {
+                continue;
+            };
+            hgl_ai_proto::check_head(sha.trim())?;
+            out.push((name.trim().to_string(), sha.trim().to_string()));
+        }
+        Ok(out)
+    }
+
+    /// Fetch `full_ref` from `endpoint` into `local_ref` when it exists (slice 4b's
+    /// `refs/release/<attempt>`).
+    pub async fn fetch_ref_full(
+        &self,
+        endpoint: &GitEndpoint,
+        full_ref: &str,
+        local_ref: &str,
+    ) -> Result<Option<String>> {
+        if self.remote_ref(endpoint, full_ref).await?.is_none() {
+            return Ok(None);
+        }
+        let refspec = format!("+{full_ref}:{local_ref}");
+        self.run_checked(
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--",
+                &endpoint.url,
+                &refspec,
+            ],
+            Some(endpoint),
+            None,
+        )
+        .await?;
+        Ok(Some(self.resolve_commit(local_ref).await?))
     }
 
     /// Delete `target_ref` on `endpoint` if it still names `expected_old`.

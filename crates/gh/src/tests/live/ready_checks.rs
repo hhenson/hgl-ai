@@ -37,7 +37,7 @@ impl Flow {
         bus.precheck_rules_set(&json!({"reason":"test","rules":rules}).to_string(), 0)
             .await
             .unwrap();
-        let infos=crate::table::parse_batch(&json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"nodes":[{"number":7,"headRefOid":HEAD,"headRefName":"codex/980-format-patterns","baseRefName":"main"}]}}}}),&s.repos,&s.review_bot,&s.note_authors,&s.owner,"").unwrap().0;
+        let infos=crate::table::parse_batch(&json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":7,"headRefOid":HEAD,"headRefName":"codex/980-format-patterns","baseRefName":"main"}]}}}}),&s.repos,&s.review_bot,&s.note_authors,&s.owner,"").unwrap().0;
         Some(Self {
             _hub: hub,
             bus,
@@ -1405,7 +1405,7 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
         })
     });
     f.infos = crate::table::parse_batch(
-        &json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"nodes":prs}}}}),
+        &json!({"data":{"rateLimit":{"remaining":1000},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":prs}}}}),
         &f.settings.repos,
         &f.settings.review_bot,
         &f.settings.note_authors,

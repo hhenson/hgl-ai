@@ -880,6 +880,24 @@ impl Launch {
         self.profile.push_str(&format!("(allow {ops} (subpath (param \"{name}\")))\n(allow file-read-metadata (path-ancestors (param \"{name}\")))\n"));
     }
 
+    /// Open a directory itself and stat its entries, without reading any entry's
+    /// data: a seat opens its configuration directory for the shared client-relabel
+    /// lock and stats the journal beside the file (hgl-ai#843). `file-read-data` on
+    /// the literal directory, `file-read-metadata` on its subtree; every file inside
+    /// still needs its own grant.
+    pub fn grant_dir_open(&mut self, dir: &Path) -> io::Result<PathBuf> {
+        let dir = dir.canonicalize()?;
+        if !dir.is_dir() {
+            return Err(io::Error::other("expected a configuration directory"));
+        }
+        let name = format!("DIR{}", self.params.len());
+        self.params.push((name.clone(), dir.as_os_str().to_owned()));
+        self.profile.push_str(&format!(
+            "(allow file-read-data (literal (param \"{name}\")))\n(allow file-read-metadata (subpath (param \"{name}\")))\n"
+        ));
+        Ok(dir)
+    }
+
     /// The profile and environment of every builder step before its workspace
     /// grants: the builder's run_step and the startup probe's node canary.
     /// `log` is the step's stdout and stderr.
@@ -1332,6 +1350,37 @@ mod tests {
         );
         let mut other = fixture(&work, Role::Seat, Mode::MultiUser);
         assert!(other.map_seat_home(&home, [], Some(&config)).is_err());
+    }
+
+    /// hgl-ai#843: the seat opens its configuration directory for the shared
+    /// relabel lock; the grant covers the directory handle and entry metadata,
+    /// never an entry's data.
+    #[test]
+    fn seat_opens_the_configuration_directory_without_reading_its_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("config dir");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("secret"), "fixture").unwrap();
+        let mut run = fixture(tmp.path(), Role::Seat, Mode::MultiUser);
+        let granted = run.grant_dir_open(&dir).unwrap();
+        assert_eq!(granted, dir.canonicalize().unwrap());
+        let (key, _) = run
+            .params
+            .iter()
+            .rev()
+            .find(|(k, _)| k.starts_with("DIR"))
+            .expect("the directory is a parameter");
+        let key = key.as_str();
+        let rules: Vec<_> = run.profile.lines().filter(|l| l.contains(key)).collect();
+        assert_eq!(
+            rules,
+            [
+                format!("(allow file-read-data (literal (param \"{key}\")))"),
+                format!("(allow file-read-metadata (subpath (param \"{key}\")))"),
+            ]
+        );
+        assert!(run.grant_dir_open(&dir.join("secret")).is_err());
+        assert!(run.grant_dir_open(&tmp.path().join("absent")).is_err());
     }
 
     #[test]
