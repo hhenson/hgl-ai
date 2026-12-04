@@ -216,30 +216,30 @@ async fn forgejo_conformance_exact_parents_and_malformed_entries() {
     conformance::assert_malformed_previous_filename_keeps_builds(&fx.f, "alpha", MAIN, HEAD).await;
 }
 
-fn statuses(range: std::ops::RangeInclusive<u64>, fail: u64) -> String {
-    Value::from(
-        range
-            .map(|i| {
-                json!({"id": i, "context": format!("ctx-{i}"),
-                       "status": if i == fail { "failure" } else { "success" }})
-            })
-            .collect::<Vec<_>>(),
-    )
-    .to_string()
+/// One page of Forgejo's combined status at HEAD (latest status per context).
+fn statuses(range: std::ops::RangeInclusive<u64>, fail: u64, total: usize) -> String {
+    let list: Vec<Value> = range
+        .map(|i| {
+            json!({"id": i, "context": format!("ctx-{i}"),
+                   "status": if i == fail { "failure" } else { "success" }})
+        })
+        .collect();
+    json!({"sha": HEAD, "total_count": total, "statuses": list}).to_string()
+}
+
+fn status_url(page: usize) -> String {
+    format!("{R}/commits/{HEAD}/status?limit=50&page={page}")
 }
 
 /// Complete evidence: statuses over three pages, a null comment list refused, an incomplete
 /// tree listing an incomplete comparison; incomplete pages and missing metadata refused.
 #[tokio::test]
 async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
-    let st = format!("{R}/commits/{HEAD}/statuses?limit=50");
-    let p2 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=2");
-    let p3 = format!("{API}/{R}/commits/{HEAD}/statuses?limit=50&page=3");
     let checks = forgejo(
         script()
-            .page(&st, &statuses(1..=50, 0), 101, Some(&p2))
-            .page(&p2[API.len() + 1..], &statuses(51..=100, 0), 101, Some(&p3))
-            .page(&p3[API.len() + 1..], &statuses(101..=101, 101), 101, None),
+            .ok(&status_url(1), &statuses(1..=50, 0, 101))
+            .ok(&status_url(2), &statuses(51..=100, 0, 101))
+            .ok(&status_url(3), &statuses(101..=101, 101, 101)),
     );
     let reviews =
         json!([{"id": 9, "comments_count": 1, "state": "COMMENT", "user": {"login": "r5"}}]);
@@ -298,12 +298,14 @@ async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
         Err(Error::IncompleteComparison(_))
     ));
 
-    let empty_cont = forgejo(
-        script()
-            .page(&st, &statuses(1..=50, 0), 60, Some(&p2))
-            .page(&p2[API.len() + 1..], "[]", 60, None),
-    );
-    let short_total = forgejo(script().page(&st, &statuses(1..=2, 0), 3, None));
+    let empty_cont = forgejo(script().ok(&status_url(1), &statuses(1..=50, 0, 60)).ok(
+        &status_url(2),
+        &json!({"sha": HEAD, "total_count": 60, "statuses": []}).to_string(),
+    ));
+    let short_total = forgejo(script().ok(&status_url(1), &statuses(1..=2, 0, 3)).ok(
+        &status_url(2),
+        &json!({"sha": "", "total_count": 3, "statuses": null}).to_string(),
+    ));
     let no_count = forgejo(script().ok(&format!("{R}/pulls/7/reviews?limit=50"), "[]"));
     let mut no_body = pr(7, HEAD);
     no_body.as_object_mut().unwrap().remove("body");
@@ -1455,12 +1457,12 @@ async fn open_heads_comments_and_checks() {
     let heads =
         json!([{"number": 7, "head": {"sha": HEAD}}, {"number": 9, "head": {"sha": OTHER_HEAD}}]);
     let comments = json!([{"id": 1, "user": {"login": "octo"}, "body": "Ready", "created_at": "t", "updated_at": "u"}]);
-    let st = json!([
-        {"id": 1, "context": "build", "status": "failure"},
+    // Forgejo's combined status: the latest status of each context, naming its commit.
+    let st = json!({"sha": HEAD, "total_count": 3, "statuses": [
         {"id": 3, "context": "build", "status": "success"},
         {"id": 2, "context": "lint", "status": "pending"},
         {"id": 4, "context": "docs", "status": "warning"}
-    ]);
+    ]});
     let fx = forgejo(
         script()
             .page(
@@ -1475,12 +1477,7 @@ async fn open_heads_comments_and_checks() {
                 1,
                 None,
             )
-            .page(
-                &format!("{R}/commits/{HEAD}/statuses?limit=50"),
-                &st.to_string(),
-                4,
-                None,
-            ),
+            .ok(&status_url(1), &st.to_string()),
     );
     let open = fx.f.open_pr_heads("alpha").await.unwrap();
     assert_eq!(open.iter().map(|p| p.number).collect::<Vec<_>>(), [7, 9]);

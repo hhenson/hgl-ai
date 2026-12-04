@@ -23,7 +23,7 @@ use crate::bot::Comment;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::merge::{Merge, Submission};
-use crate::{Result, Settings};
+use crate::{Error, Result, Settings};
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
 pub use hgl_ai_config::ForgeProvider;
@@ -1195,6 +1195,7 @@ pub fn for_repo<'a, G: Gh>(
     )?;
     Ok(match adapter {
         Adapter::Github(f) => Adapter::Github(f.with_reserve(settings.hold_below)),
+        forgejo @ Adapter::Forgejo(_) => forgejo,
     })
 }
 
@@ -1598,18 +1599,21 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<OpenPullEvidence>> {
         match self {
             Self::Github(f) => f.open_pull_evidence(repo).await,
+            Self::Forgejo(f) => f.open_pull_evidence(repo).await,
         }
     }
 
     async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<HeadCommit>> {
         match self {
             Self::Github(f) => f.head_commit(repo, sha).await,
+            Self::Forgejo(f) => f.head_commit(repo, sha).await,
         }
     }
 
     async fn issue(&self, repo: &str, number: u64) -> Result<Option<IssueSummary>> {
         match self {
             Self::Github(f) => f.issue(repo, number).await,
+            Self::Forgejo(f) => f.issue(repo, number).await,
         }
     }
 
@@ -1621,30 +1625,35 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<Vec<BranchPull>> {
         match self {
             Self::Github(f) => f.branch_pulls(repo, branch, which).await,
+            Self::Forgejo(f) => f.branch_pulls(repo, branch, which).await,
         }
     }
 
     async fn open_pulls(&self, repo: &str) -> Result<Vec<OpenPull>> {
         match self {
             Self::Github(f) => f.open_pulls(repo).await,
+            Self::Forgejo(f) => f.open_pulls(repo).await,
         }
     }
 
     async fn comment_records(&self, repo: &str, number: u64) -> Result<Vec<CommentRecord>> {
         match self {
             Self::Github(f) => f.comment_records(repo, number).await,
+            Self::Forgejo(f) => f.comment_records(repo, number).await,
         }
     }
 
     async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
         match self {
             Self::Github(f) => f.pull_identity(repo, number).await,
+            Self::Forgejo(f) => f.pull_identity(repo, number).await,
         }
     }
 
     async fn account(&self) -> Result<String> {
         match self {
             Self::Github(f) => f.account().await,
+            Self::Forgejo(f) => f.account().await,
         }
     }
 }
