@@ -907,10 +907,38 @@ pub(super) async fn push_reset_from_dir(
     guard: Option<(&hgl_ai_bus::Bus, &crate::lock::LandLock)>,
     token: Option<&str>,
 ) -> Result<()> {
+    push_reset_from_dir_in(path, url, branch, from, own, pr, guard, token, &[]).await
+}
+
+/// [`push_reset_from_dir`] under `extra_env` (empty in production). Like the batch push, the
+/// reset push goes only where Git really sends it to `url` ([`verified_push_target`]), and
+/// with no HTTP header the host's Git configuration would add, so it is authenticated as the
+/// provider's writer the caller chose and reaches the repository that writer was chosen for.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn push_reset_from_dir_in(
+    path: &Path,
+    url: &str,
+    branch: &str,
+    from: &str,
+    own: &str,
+    pr: Option<u64>,
+    guard: Option<(&hgl_ai_bus::Bus, &crate::lock::LandLock)>,
+    token: Option<&str>,
+    extra_env: &[(String, String)],
+) -> Result<()> {
     hgl_ai_proto::build::check_base(branch)
         .map_err(|_| Error::Invalid("invalid branch name".into()))?;
     hgl_ai_proto::check_head(from).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     hgl_ai_proto::check_head(own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    let reset = verified_push_target(path, url, extra_env)
+        .await
+        .map_err(|_| {
+            Error::Train(super::ClassifiedError {
+                op: "reset",
+                pr,
+                reason: "push destination not verified",
+            })
+        })?;
     if let Some((bus, lock)) = guard {
         if super::hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
@@ -919,15 +947,24 @@ pub(super) async fn push_reset_from_dir(
         }
         lock.confirm("train branch reset").await?;
     }
-    push_with_lease_classified(path, url, branch, from, own, token)
-        .await
-        .map_err(|failure| {
-            Error::Train(super::ClassifiedError {
-                op: "reset",
-                pr,
-                reason: failure.reason(),
-            })
+    push_with_lease_in(
+        path,
+        url,
+        branch,
+        from,
+        own,
+        token,
+        reset.as_deref(),
+        extra_env,
+    )
+    .await
+    .map_err(|failure| {
+        Error::Train(super::ClassifiedError {
+            op: "reset",
+            pr,
+            reason: failure.reason(),
         })
+    })
 }
 
 /// Reset with an exact remote-head lease. The caller must have proved the train's
@@ -1004,6 +1041,35 @@ pub(crate) async fn push_destination(
         .map_err(|_| Error::Invalid("could not resolve the push destination".into()))
 }
 
+/// Refuse when Git would send a push of the repository at `path` to `url` somewhere else:
+/// `url.*.insteadOf` and `pushInsteadOf` rewrites (a fleet host maps GitHub URLs to its
+/// forge) change the repository and the principal that receive the write. The repository
+/// records `url` as a remote and Git resolves it with the very command setup the push uses
+/// ([`push_destination`]), so global, system and environment rewrites apply to both alike.
+/// Then the push's [`http_header_reset`], refused before any write if it cannot be expressed.
+pub(crate) async fn verified_push_target(
+    path: &Path,
+    url: &str,
+    extra_env: &[(String, String)],
+) -> Result<Option<String>> {
+    const PROBE: &str = "hgl-ai-push-destination";
+    let _ = run(path, &["remote", "remove", PROBE], None).await?;
+    let added = run(path, &["remote", "add", PROBE, url], None).await?;
+    if !added.status.success() {
+        return Err(Error::Invalid(
+            "could not record the push destination".into(),
+        ));
+    }
+    let resolved = push_destination(path, PROBE, extra_env).await?;
+    let _ = run(path, &["remote", "remove", PROBE], None).await?;
+    if resolved != url {
+        return Err(Error::Invalid(
+            "Git would push to another destination than the one verified; push refused".into(),
+        ));
+    }
+    http_header_reset(url)
+}
+
 /// The `-c` setting that clears every `http.extraHeader` the host's Git configuration would
 /// add to a push to `url`, or `None` for a destination without HTTP configuration (a local
 /// path). Git sends every applicable extra header, from every configuration level, and an
@@ -1024,17 +1090,6 @@ pub(crate) fn http_header_reset(url: &str) -> Result<Option<String>> {
         ));
     }
     Ok(Some(format!("http.{url}.extraHeader=")))
-}
-
-pub(crate) async fn push_with_lease_classified(
-    path: &Path,
-    url: &str,
-    branch: &str,
-    from: &str,
-    to: &str,
-    token: Option<&str>,
-) -> std::result::Result<(), PushFailure> {
-    push_with_lease_in(path, url, branch, from, to, token, None, &[]).await
 }
 
 /// `header_reset` comes from [`http_header_reset`] for a push bound to a verified writer.
@@ -1184,6 +1239,59 @@ async fn run_authenticated_for(
         .await
         .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
         .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
+}
+
+/// Test probes shared by the batch and train push tests: a host Git configuration, and the
+/// requests a scripted HTTP remote receives.
+#[cfg(test)]
+pub(crate) mod push_probe {
+    /// Global Git configuration with `lines`, as a push's environment would carry it.
+    pub(crate) fn global(dir: &std::path::Path, name: &str, lines: &str) -> Vec<(String, String)> {
+        let file = dir.join(format!("{name}.gitconfig"));
+        std::fs::write(&file, lines).unwrap();
+        vec![
+            ("GIT_CONFIG_GLOBAL".into(), file.display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+    }
+
+    /// Every request the scripted HTTP remote on `listener` receives while `push` runs: it
+    /// records the request head and answers 404, which ends the push.
+    pub(crate) async fn requests_during<F: std::future::Future>(
+        listener: std::sync::Arc<tokio::net::TcpListener>,
+        push: F,
+    ) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let remote = tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                record
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = conn
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        push.await;
+        remote.abort();
+        let seen = seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "the push reached the remote");
+        seen
+    }
 }
 
 #[cfg(test)]
@@ -1636,6 +1744,151 @@ printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOK
             run_probe("https://github.com/pub-owner/alpha.git", "pub-git-secret").await,
             "GH_TOKEN=pub-git|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty"
         );
+    }
+
+    /// A car branch `car` the train merged `ahead` into (`merged`), its own head (`own`),
+    /// and a bare copy holding both, as a reset push's scratch repository.
+    fn reset_fixture() -> (Repo, String, String, tempfile::TempDir) {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let scratch = tempfile::tempdir().unwrap();
+        repo.git(&[
+            "clone",
+            "-q",
+            "--bare",
+            ".",
+            scratch.path().join("r").to_str().unwrap(),
+        ]);
+        (repo, merged, own, scratch)
+    }
+
+    fn head_of(remote: &str, branch: &str) -> String {
+        let out = Command::new("git")
+            .args([
+                "--git-dir",
+                remote,
+                "rev-parse",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// R16 P2 on #983: the train reset push, like the batch's, goes only where Git really
+    /// sends it. A host rewrite (`pushInsteadOf` or `insteadOf`, as a fleet host maps GitHub
+    /// URLs to its forge) would push as another principal to another repository: refused
+    /// before any write, neither repository changed. Without one, the reset lands.
+    #[tokio::test]
+    async fn a_reset_push_goes_only_to_the_verified_destination() {
+        use super::push_probe::global;
+        let (repo, merged, own, scratch) = reset_fixture();
+        let dir = scratch.path().join("r");
+        let remote = tempfile::tempdir().unwrap();
+        let remote_url = remote.path().to_str().unwrap();
+        repo.git(&["clone", "-q", "--bare", ".", remote_url]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let elsewhere_url = elsewhere.path().to_str().unwrap();
+        repo.git(&["clone", "-q", "--bare", ".", elsewhere_url]);
+        let config = tempfile::tempdir().unwrap();
+        let rewrite = format!("[url \"{elsewhere_url}\"]\n\tpushInsteadOf = {remote_url}\n");
+        for (key, lines) in [
+            ("pushInsteadOf", rewrite.clone()),
+            ("insteadOf", rewrite.replace("pushInsteadOf", "insteadOf")),
+        ] {
+            let env = global(config.path(), key, &lines);
+            let err = push_reset_from_dir_in(
+                &dir,
+                remote_url,
+                "car",
+                &merged,
+                &own,
+                Some(7),
+                None,
+                None,
+                &env,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::Train(c) if c.reason == "push destination not verified"),
+                "{key}: {err}"
+            );
+            assert_eq!(head_of(remote_url, "car"), merged, "{key}");
+            assert_eq!(head_of(elsewhere_url, "car"), merged, "{key}");
+        }
+        let plain = global(config.path(), "plain", "");
+        push_reset_from_dir_in(
+            &dir,
+            remote_url,
+            "car",
+            &merged,
+            &own,
+            Some(7),
+            None,
+            None,
+            &plain,
+        )
+        .await
+        .unwrap();
+        assert_eq!(head_of(remote_url, "car"), own);
+        assert_eq!(head_of(elsewhere_url, "car"), merged);
+    }
+
+    /// R16 P2 on #983: the train reset push sends no HTTP header the host's Git
+    /// configuration would add (an `Authorization` header would authenticate it as whoever
+    /// it names, not as the provider's writer chosen for it): neither a plain, a URL-scoped,
+    /// a prefix-scoped nor an environment one.
+    #[tokio::test]
+    async fn the_reset_push_sends_no_configured_http_header() {
+        use super::push_probe::{global, requests_during};
+        let (_repo, merged, own, scratch) = reset_fixture();
+        let dir = scratch.path().join("r");
+        let config = tempfile::tempdir().unwrap();
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let url = format!("{base}/owner/demo.git");
+        let mut env = global(
+            config.path(),
+            "headers",
+            &format!(
+                "[http]\n\textraHeader = Authorization: Basic plain\n\textraHeader = X-Trace: 1\n\
+                 [http \"{base}/owner\"]\n\textraHeader = Authorization: Basic prefix\n\
+                 [http \"{url}\"]\n\textraHeader = Authorization: Basic scoped\n"
+            ),
+        );
+        env.extend([
+            ("NO_PROXY".into(), "*".into()),
+            ("no_proxy".into(), "*".into()),
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), format!("http.{url}.extraHeader")),
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                "Authorization: Basic env".into(),
+            ),
+        ]);
+        let requests = requests_during(listener, async {
+            let err =
+                push_reset_from_dir_in(&dir, &url, "car", &merged, &own, Some(7), None, None, &env)
+                    .await
+                    .unwrap_err();
+            assert!(matches!(err, Error::Train(_)), "{err}");
+        })
+        .await;
+        for request in requests {
+            for header in ["authorization", "x-trace"] {
+                assert!(!request.contains(header), "{request}");
+            }
+        }
     }
 
     #[tokio::test]

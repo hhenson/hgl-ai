@@ -204,26 +204,14 @@ impl Git {
     }
 
     async fn check_push_destination_in(&self, url: &str, env: &[(String, String)]) -> Result<()> {
-        // The disposable repository records the destination as a remote; Git resolves it
-        // with the very command setup the push uses (`history::push_destination`), so global,
-        // system and environment rewrites apply to both alike.
-        const PROBE: &str = "hgl-ai-batch-destination";
-        let _ = run(self.0.path(), &["remote", "remove", PROBE], None).await?;
-        let added = run(self.0.path(), &["remote", "add", PROBE, url], None).await?;
-        if !added.status.success() {
-            return Err(invalid("could not record the batch destination"));
-        }
-        let resolved = crate::train::history::push_destination(self.0.path(), PROBE, env).await?;
-        if resolved != url {
-            return Err(invalid(
-                "Git would push the batch to another destination than the one verified; publication refused",
-            ));
-        }
-        // The push clears the HTTP headers Git's own configuration would add, so a configured
-        // `Authorization` header cannot authenticate it as another writer; refuse before any
-        // write a destination that reset cannot be expressed for.
-        crate::train::history::http_header_reset(url)?;
-        Ok(())
+        crate::train::history::verified_push_target(self.0.path(), url, env)
+            .await
+            .map(|_| ())
+            .map_err(|_| {
+                invalid(
+                    "Git would push the batch to another destination than the one verified; publication refused",
+                )
+            })
     }
 
     pub async fn push(
@@ -246,8 +234,13 @@ impl Git {
         token: Option<&str>,
         env: &[(String, String)],
     ) -> Result<()> {
-        self.check_push_destination_in(url, env).await?;
-        let reset = crate::train::history::http_header_reset(url)?;
+        let reset = crate::train::history::verified_push_target(self.0.path(), url, env)
+            .await
+            .map_err(|_| {
+                invalid(
+                    "Git would push the batch to another destination than the one verified; publication refused",
+                )
+            })?;
         crate::train::history::push_with_lease_in(
             self.0.path(),
             url,
@@ -277,6 +270,7 @@ fn sha(bytes: &[u8]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::train::history::push_probe::{global, requests_during};
 
     fn git(dir: &std::path::Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
@@ -302,16 +296,6 @@ mod tests {
             .unwrap();
         assert!(ok.success());
         dir
-    }
-
-    /// Global Git configuration with `lines`, as the batch's environment would carry it.
-    fn global(dir: &std::path::Path, name: &str, lines: &str) -> Vec<(String, String)> {
-        let file = dir.join(format!("{name}.gitconfig"));
-        std::fs::write(&file, lines).unwrap();
-        vec![
-            ("GIT_CONFIG_GLOBAL".into(), file.display().to_string()),
-            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-        ]
     }
 
     /// r6 6183 (5984 item 2): a rewrite in the *global* configuration, as on a fleet host,
@@ -371,44 +355,6 @@ mod tests {
             git(elsewhere.path(), &["rev-parse", "refs/heads/probe"]),
             commit
         );
-    }
-
-    /// Every request the scripted HTTP remote on `listener` receives while `push` runs: it
-    /// records the request head and answers 404, which ends the push.
-    async fn requests_during<F: std::future::Future>(
-        listener: std::sync::Arc<tokio::net::TcpListener>,
-        push: F,
-    ) -> Vec<String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = seen.clone();
-        let remote = tokio::spawn(async move {
-            loop {
-                let (mut conn, _) = listener.accept().await.unwrap();
-                let mut head = Vec::new();
-                let mut buf = [0u8; 4096];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    match conn.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => head.extend_from_slice(&buf[..n]),
-                    }
-                }
-                record
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(&head).to_ascii_lowercase());
-                let _ = conn
-                    .write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-            }
-        });
-        push.await;
-        remote.abort();
-        let seen = seen.lock().unwrap().clone();
-        assert!(!seen.is_empty(), "the push reached the remote");
-        seen
     }
 
     /// r6 6200 / 6227: Git sends every `http.extraHeader` that applies to the destination,
