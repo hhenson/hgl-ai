@@ -103,7 +103,8 @@ mod deps;
 mod forge;
 pub use forge::{
     checks as forge_checks, checks_at as forge_checks_at, checks_for as forge_checks_for,
-    checks_for_at as forge_checks_for_at,
+    checks_for_at as forge_checks_for_at, checks_for_inventory as forge_checks_for_inventory,
+    checks_with_inventory as forge_checks_with_inventory,
 };
 mod host;
 mod macos;
@@ -258,7 +259,20 @@ pub async fn run_with(
                     .as_ref()
                     .and_then(|c| c.server.as_ref())
                     .map(|srv| env.expand(&srv.store_dir));
-                out.extend(forge::checks_for(sys, &f, &client, hub_store.as_deref()).await);
+                let checks = match cfg.as_ref().and_then(|c| c.forge.as_ref()) {
+                    Some(inventory) => {
+                        forge::checks_for_inventory(
+                            sys,
+                            &f,
+                            inventory,
+                            &client,
+                            hub_store.as_deref(),
+                        )
+                        .await
+                    }
+                    None => forge::checks_for(sys, &f, &client, hub_store.as_deref()).await,
+                };
+                out.extend(checks);
             }
             Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
         },

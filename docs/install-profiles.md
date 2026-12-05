@@ -1299,15 +1299,22 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
      removed through its verified parent directory. A link, a FIFO, a directory or a second name
      at the name is refused as it is, never read, replaced or removed. So
      `admin_token_file` must be under `data_dir`.
-2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
-   with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
-   permission on each repository, gives the code owner admin, and protects the main branch.
-   A new rule asks for the landing fields only; an existing rule is changed in those fields
-   alone (pushes and merges for the lander only, no team, no deploy key, administrators
-   bound): its approvals, status checks and signing are somebody's policy and stay. A
-   repository the import has not made yet is skipped; run it again after the import. Each
-   step looks first, so a run stopped anywhere is finished by the next; two runs cannot
-   overlap.
+2. **Provision** (as `run_user`). `hgl-ai forge provision` applies the selected profile's
+   `[forge]` inventory. A repository marked `make` is created privately with an initial `main`;
+   one marked `adopt` is used where it is, and an absent one is skipped until the import makes it.
+   Configured teams are created or adopted with exactly their configured members and permission,
+   attached to their repositories, and each configured repository label is created or updated.
+   The command also makes each user, issues its token with its row's scopes into
+   `<data_dir>/tokens/<name>` (mode 0600), gives it its row's permission on each repository, and
+   gives the code owner admin. Every resource is read first: a second run changes nothing, and a
+   hand change is put back.
+   Protection sets the configured merge users and teams, required approvals and up-to-date rule.
+   With none of those set, `landing_fields` / `protection_body` remain the lander-only default: a
+   new rule asks for the landing fields only, and an existing rule is changed in those fields
+   alone (pushes and merges for the lander only, no team, no deploy key, administrators bound).
+   Existing status checks and signing stay as they are. Configured required status names are
+   recorded but not enforced until the per-repository landing slices enable them. Each step looks
+   first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the
@@ -1439,9 +1446,9 @@ wired through `seat_launcher` and are not exercised by this repository's tests.
 - the service does not answer the owner's token, or runs another LTS line than `lts_line`;
 - its version is behind the latest of the line in `releases_url` (a warning when the
   listing cannot be read);
-- `main` is not protected for the lander alone; the code owner does not administer a
-  repository; a user is missing, is an administrator without being the owner, or has another
-  permission than its row, or the forge has no permission record for it on a repository
+- `main` protection differs from its `[forge]` configuration (or the lander-only default);
+  the code owner does not administer a repository; a user is missing, is an administrator
+  without being the owner, or has another permission than its row, or the forge has no permission record for it on a repository
   that exists;
 - a token is refused, belongs to another user, or has a right outside its row, or a probe
   gets an answer that is not the scope's own (a missing resource, a throttle, a server error:
@@ -1487,10 +1494,13 @@ approaches a tenth of the saturation figure.
 The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
 hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
 generation with each role's scopes, and `dump`. The integration tier (`forge-integration`,
-needs `forgejo`, `git` and `sqlite3`) covers real pushes for each row, `doctor` departures,
-the token table read by the scope check (clean, then failing on an over-scoped token), and an
-adopted forge with a custom database and repository root through a restart (the repository
-read back through its API record and a clone). The `access_token` table's columns are those
+needs `forgejo`, `git` and `sqlite3`) creates a fresh organization, repository, team and label,
+proves a second provision sends no writes, covers real pushes for each row, checks `doctor` after
+a fresh provision and after a hand protection change is put back, and checks that configured
+status names are not enforced. It also covers `doctor` departures, the token table read by the
+scope check (clean, then failing on an over-scoped token), and an adopted forge with a custom
+database and repository root through a restart (the repository read back through its API record
+and a clone). The `access_token` table's columns are those
 of Forgejo 15's schema as the check expects them, and are confirmed only by that test. Not
 exercised by any test: the seat sandbox launchers, and `forge credential install` against a
 real Git (its credential helper is written, not run).

@@ -1,10 +1,10 @@
 //! `doctor` on the forge (FORGE-3, FORGE-4): the service answers, it is not behind the LTS
-//! line's latest, `main` is protected for the lander alone, and each token has its row's
-//! rights and no others. Reads and refused probes only: nothing is changed.
+//! line's latest, `main` protection matches its configuration (or the lander-only default), and
+//! each token has its row's rights and no others. Reads and refused probes only: nothing is changed.
 
 use std::path::Path;
 
-use hgl_ai_config::{ForgeInstall, ForgeRole, parse_version};
+use hgl_ai_config::{Forge, ForgeInstall, ForgeProtection, ForgeRole, parse_version};
 use serde_json::Value;
 
 use super::Check;
@@ -20,7 +20,17 @@ use hgl_ai_config::SeatAccess;
 /// token, and the contexts that consume it (FORGE-19). A host that configures the forge and has
 /// neither a service nor a credential fails: it checks nothing and uses nothing.
 pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<Check> {
-    checks_for_at(sys, f, http, None, chrono::Utc::now()).await
+    checks_inner(sys, f, http, None, chrono::Utc::now(), None).await
+}
+
+/// Check an installation against its declarative inventory as well as its legacy rows.
+pub async fn checks_with_inventory(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: &Forge,
+    http: &dyn Http,
+) -> Vec<Check> {
+    checks_inner(sys, f, http, None, chrono::Utc::now(), Some(inventory)).await
 }
 
 /// [`checks`] with an optional co-located hub store directory (`[server].store_dir`).
@@ -30,7 +40,26 @@ pub async fn checks_for(
     http: &dyn Http,
     configured_hub_store: Option<&Path>,
 ) -> Vec<Check> {
-    checks_for_at(sys, f, http, configured_hub_store, chrono::Utc::now()).await
+    checks_inner(sys, f, http, configured_hub_store, chrono::Utc::now(), None).await
+}
+
+/// [`checks_for`] with the declarative inventory.
+pub async fn checks_for_inventory(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: &Forge,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+) -> Vec<Check> {
+    checks_inner(
+        sys,
+        f,
+        http,
+        configured_hub_store,
+        chrono::Utc::now(),
+        Some(inventory),
+    )
+    .await
 }
 
 /// [`checks`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
@@ -40,7 +69,7 @@ pub async fn checks_at(
     http: &dyn Http,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
-    checks_for_at(sys, f, http, None, now).await
+    checks_inner(sys, f, http, None, now, None).await
 }
 
 /// [`checks_for`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
@@ -51,9 +80,20 @@ pub async fn checks_for_at(
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
+    checks_inner(sys, f, http, configured_hub_store, now, None).await
+}
+
+async fn checks_inner(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+    now: chrono::DateTime<chrono::Utc>,
+    inventory: Option<&Forge>,
+) -> Vec<Check> {
     let mut out = Vec::new();
     if f.server.is_some() {
-        hub_checks(sys, f, http, configured_hub_store, now, &mut out).await;
+        hub_checks(sys, f, http, configured_hub_store, now, inventory, &mut out).await;
     }
     match &f.credential {
         Some(c) => {
@@ -263,6 +303,7 @@ async fn hub_checks(
     http: &dyn Http,
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
+    inventory: Option<&Forge>,
     out: &mut Vec<Check>,
 ) {
     let Some(s) = &f.server else { return };
@@ -313,7 +354,18 @@ async fn hub_checks(
     ));
     out.push(version_check(http, f, &s.releases_url, running).await);
     for repo in &f.repos {
-        out.push(protection_check(http, f, &admin, repo).await);
+        out.push(
+            protection_check(
+                http,
+                f,
+                &admin,
+                repo,
+                inventory
+                    .and_then(|i| i.repositories.get(repo))
+                    .map(|r| &r.protection),
+            )
+            .await,
+        );
         if let Some(co) = f.code_owner.as_deref() {
             out.push(code_owner_check(http, f, &admin, repo, co).await);
         }
@@ -444,7 +496,33 @@ pub fn protection_problems(v: &Value, lander: &str) -> Vec<String> {
     p
 }
 
-async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: &str) -> Check {
+fn configured_protection_problems(
+    value: &Value,
+    lander: &str,
+    protection: &ForgeProtection,
+) -> Vec<String> {
+    if !crate::forge::provision::has_enforced_settings(protection) {
+        return protection_problems(value, lander);
+    }
+    crate::forge::provision::configured_fields(lander, protection)
+        .as_object()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|(key, wanted)| value.get(*key) != Some(*wanted))
+                .map(|(key, _)| format!("{key} differs from [forge]"))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["unreadable".to_string()])
+}
+
+async fn protection_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    repo: &str,
+    configured: Option<&ForgeProtection>,
+) -> Check {
     let name = format!("forge protection {repo}");
     let Some(lander) = f.lander() else {
         return Check::fail(
@@ -462,15 +540,24 @@ async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: 
         Ok(r) if r.ok() => {
             let problems = r.json().map_or_else(
                 || vec!["unreadable".to_string()],
-                |v| protection_problems(&v, lander),
+                |v| match configured {
+                    Some(p) => configured_protection_problems(&v, lander, p),
+                    None => protection_problems(&v, lander),
+                },
             );
             if problems.is_empty() {
+                let enforced =
+                    configured.is_some_and(crate::forge::provision::has_enforced_settings);
                 Check::ok(
                     name,
-                    format!(
-                        "{} moves only by {lander}; administrators are bound",
-                        f.main_branch
-                    ),
+                    if enforced {
+                        format!("{} protection matches [forge]", f.main_branch)
+                    } else {
+                        format!(
+                            "{} moves only by {lander}; administrators are bound",
+                            f.main_branch
+                        )
+                    },
                 )
             } else {
                 Check::fail(name, problems.join("; "), "`hgl-ai forge provision`")
@@ -482,7 +569,7 @@ async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: 
                 "{} has no protection (or the repository is absent)",
                 f.main_branch
             ),
-            "`hgl-ai forge provision` (the import makes the repository)",
+            "`hgl-ai forge provision` (make creates a repository; the import makes an adopted one)",
         ),
         Ok(r) => Check::fail(
             name,
@@ -1041,6 +1128,29 @@ role = "builder"
             assert!(!protection_problems(&v, "lander").is_empty(), "{key}");
         }
         assert!(!protection_problems(&json!({}), "lander").is_empty());
+    }
+
+    #[test]
+    fn configured_protection_accepts_merge_teams_and_ignores_unenforced_statuses() {
+        let protection = ForgeProtection {
+            merge_users: vec!["lander".into()],
+            merge_teams: vec!["maintainers".into()],
+            required_statuses: vec!["linux".into()],
+            require_up_to_date: true,
+            required_approvals: 1,
+        };
+        let mut value = crate::forge::provision::configured_fields("lander", &protection);
+        value["enable_status_check"] = json!(true);
+        value["status_check_contexts"] = json!(["hand-policy"]);
+        value["require_signed_commits"] = json!(true);
+        assert!(configured_protection_problems(&value, "lander", &protection).is_empty());
+        assert!(!protection_problems(&value, "lander").is_empty());
+        value["merge_whitelist_teams"] = json!([]);
+        assert!(
+            configured_protection_problems(&value, "lander", &protection)
+                .iter()
+                .any(|p| p.contains("merge_whitelist_teams"))
+        );
     }
 
     // ---- FORGE-19: the contexts that consume the forge on a host ----

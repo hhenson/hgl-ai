@@ -1,10 +1,15 @@
-//! `hgl-ai forge provision`: the forge's users, their tokens and permissions, and the
-//! protection of the main branch, made to match `[forge]` (FORGE-4). Every step looks
+//! `hgl-ai forge provision`: repositories, teams, labels, users, their tokens and permissions,
+//! and the protection of the main branch, made to match `[forge]` (FORGE-4). Every step looks
 //! first and acts only when the forge differs, so a run stopped anywhere is finished by
 //! the next, and two runs cannot overlap (a lock in the data directory).
 
-use hgl_ai_config::{ForgeInstall, ForgeRole, ForgeServer};
-use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+
+use hgl_ai_config::{
+    Forge, ForgeInstall, ForgeLabel, ForgeProtection, ForgeRepository, ForgeRole, ForgeServer,
+    ForgeTeam, ForgeTeamPermission,
+};
+use serde_json::{Value, json};
 
 use super::api::{Http, Reply, Req};
 use super::rights::row;
@@ -66,8 +71,28 @@ async fn call(http: &dyn Http, dry: bool, req: Req) -> Result<Reply> {
         .map_err(|e| other(format!("{line}: {e}")))
 }
 
-/// Provision the forge. The lines say what was found and what changed; never a token.
+/// Provision the legacy `[forge_install]` inventory.
 pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Result<Vec<String>> {
+    provision_inner(sys, f, None, http).await
+}
+
+/// Provision an installation together with its declarative `[forge]` inventory.
+pub async fn provision_with_inventory(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: &Forge,
+    http: &dyn Http,
+) -> Result<Vec<String>> {
+    provision_inner(sys, f, Some(inventory), http).await
+}
+
+/// Provision the forge. The lines say what was found and what changed; never a token.
+async fn provision_inner(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: Option<&Forge>,
+    http: &dyn Http,
+) -> Result<Vec<String>> {
     let s = f.server.as_ref().ok_or_else(|| {
         other("no [forge.server] on this host: provision runs on the forge's host")
     })?;
@@ -107,9 +132,50 @@ pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> R
         )
         .await?;
     }
+
+    let repositories = inventory.map(|i| {
+        i.repositories
+            .iter()
+            .filter(|(name, _)| f.repos.contains(name))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let teams = match inventory {
+        Some(i) => {
+            let names = repositories
+                .as_ref()
+                .expect("an inventory has repositories")
+                .values()
+                .flat_map(|r| {
+                    r.teams
+                        .iter()
+                        .chain(r.protection.merge_teams.iter())
+                        .cloned()
+                })
+                .collect::<BTreeSet<_>>();
+            if names.is_empty() {
+                BTreeMap::new()
+            } else {
+                ensure_teams(http, dry, &admin, f.owner(), i, &names, &mut out).await?
+            }
+        }
+        None => BTreeMap::new(),
+    };
+
     for repo in &f.repos {
+        let configured = repositories.as_ref().and_then(|all| all.get(repo).copied());
         let path = format!("/repos/{}/{repo}", f.owner());
-        let r = call(http, dry, Req::get(path, &admin)).await?;
+        let mut r = call(http, dry, Req::get(&path, &admin)).await?;
+        if r.status == 404 && configured.is_some_and(|r| r.make) {
+            create_repository(http, dry, &admin, f.owner(), repo, &f.main_branch).await?;
+            out.push(format!("repo {repo}: created"));
+            if dry {
+                continue;
+            }
+            r = Reply {
+                status: 200,
+                body: String::new(),
+            };
+        }
         if r.status == 404 {
             out.push(format!(
                 "repo {repo}: absent; skipped (the import makes it, then run this again)"
@@ -128,19 +194,361 @@ pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> R
             code_owner(http, dry, &admin, f.owner(), repo, owner, &mut out).await?;
         }
         out.push(format!("repo {repo}: collaborators set"));
-        protect(
-            http,
-            dry,
-            &admin,
-            f.owner(),
-            repo,
-            &f.main_branch,
-            lander,
-            &mut out,
-        )
-        .await?;
+        if let Some(repository) = configured {
+            ensure_repository_teams(
+                http,
+                dry,
+                &admin,
+                f.owner(),
+                repo,
+                repository,
+                &teams,
+                &mut out,
+            )
+            .await?;
+            ensure_labels(
+                http,
+                dry,
+                &admin,
+                f.owner(),
+                repo,
+                repository,
+                inventory.expect("a configured repository has an inventory"),
+                &mut out,
+            )
+            .await?;
+            protect_configured(
+                http,
+                dry,
+                &admin,
+                f.owner(),
+                repo,
+                &f.main_branch,
+                lander,
+                &repository.protection,
+                &mut out,
+            )
+            .await?;
+        } else {
+            protect(
+                http,
+                dry,
+                &admin,
+                f.owner(),
+                repo,
+                &f.main_branch,
+                lander,
+                &mut out,
+            )
+            .await?;
+        }
     }
     Ok(out)
+}
+
+async fn list(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for page in 1..=100 {
+        let join = if path.contains('?') { '&' } else { '?' };
+        let request = format!("{path}{join}limit=50&page={page}");
+        let r = call(http, dry, Req::get(&request, admin)).await?;
+        if !r.ok() {
+            return Err(refused(&format!("GET {request}"), &r));
+        }
+        let values = r
+            .json()
+            .and_then(|v| v.as_array().cloned())
+            .ok_or_else(|| other(format!("GET {request}: the forge's reply was not a list")))?;
+        let count = values.len();
+        out.extend(values);
+        if count < 50 {
+            return Ok(out);
+        }
+    }
+    Err(other(format!(
+        "GET {path}: more than 100 pages; the inventory is too large to reconcile safely"
+    )))
+}
+
+fn id(value: &Value, what: &str) -> Result<String> {
+    match value.get("id") {
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
+        _ => Err(other(format!("the forge's {what} has no usable id"))),
+    }
+}
+
+fn segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn name_matches(value: &Value, name: &str) -> bool {
+    value.get("name").and_then(Value::as_str) == Some(name)
+        || value
+            .get("lower_name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+async fn create_repository(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<()> {
+    let org = call(http, dry, Req::get(format!("/orgs/{owner}"), admin)).await?;
+    let path = match org.status {
+        200 => format!("/orgs/{owner}/repos"),
+        404 => "/user/repos".to_string(),
+        _ => return Err(refused(&format!("GET /orgs/{owner}"), &org)),
+    };
+    let body = json!({
+        "name": repo,
+        "private": true,
+        "auto_init": true,
+        "default_branch": branch,
+    })
+    .to_string();
+    let r = call(http, dry, Req::with("POST", &path, admin, &body)).await?;
+    if r.ok() {
+        Ok(())
+    } else {
+        Err(refused(&format!("POST {path}"), &r))
+    }
+}
+
+fn permission_name(permission: ForgeTeamPermission) -> &'static str {
+    match permission {
+        ForgeTeamPermission::Read => "read",
+        ForgeTeamPermission::Write => "write",
+        ForgeTeamPermission::Admin => "admin",
+    }
+}
+
+async fn ensure_teams(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    owner: &str,
+    inventory: &Forge,
+    names: &BTreeSet<String>,
+    out: &mut Vec<String>,
+) -> Result<BTreeMap<String, String>> {
+    let base = format!("/orgs/{owner}/teams");
+    let existing = list(http, dry, admin, &base).await?;
+    let mut ids = BTreeMap::new();
+    for name in names {
+        let team = &inventory.teams[name];
+        let found = existing.iter().find(|v| name_matches(v, name));
+        let team_id = match found {
+            Some(v) => {
+                let team_id = id(v, "team")?;
+                if v.get("permission").and_then(Value::as_str)
+                    != Some(permission_name(team.permission))
+                {
+                    let path = format!("/teams/{team_id}");
+                    let body = json!({
+                        "name": name,
+                        "permission": permission_name(team.permission),
+                    })
+                    .to_string();
+                    let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
+                    if !r.ok() {
+                        return Err(refused(&format!("PATCH {path}"), &r));
+                    }
+                    out.push(format!("team {name}: permission updated"));
+                }
+                team_id
+            }
+            None => {
+                let body = json!({
+                    "name": name,
+                    "permission": permission_name(team.permission),
+                    "includes_all_repositories": false,
+                })
+                .to_string();
+                let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
+                if !r.ok() {
+                    return Err(refused(&format!("POST {base}"), &r));
+                }
+                out.push(format!("team {name}: created"));
+                if dry {
+                    continue;
+                }
+                r.json()
+                    .as_ref()
+                    .ok_or_else(|| other(format!("team {name}: the create reply was unreadable")))
+                    .and_then(|v| id(v, "new team"))?
+            }
+        };
+        ensure_team_members(http, dry, admin, name, &team_id, team, out).await?;
+        ids.insert(name.clone(), team_id);
+    }
+    Ok(ids)
+}
+
+async fn ensure_team_members(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    name: &str,
+    team_id: &str,
+    team: &ForgeTeam,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let base = format!("/teams/{team_id}/members");
+    let existing = list(http, dry, admin, &base).await?;
+    let current = existing
+        .iter()
+        .filter_map(|v| v.get("login").and_then(Value::as_str))
+        .collect::<BTreeSet<_>>();
+    let wanted = team
+        .members
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    for member in wanted.difference(&current) {
+        let path = format!("{base}/{}", segment(member));
+        let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
+        if !r.ok() {
+            return Err(refused(&format!("PUT {path}"), &r));
+        }
+        out.push(format!("team {name}: member {member} added"));
+    }
+    for member in current.difference(&wanted) {
+        let path = format!("{base}/{}", segment(member));
+        let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
+        if !r.ok() {
+            return Err(refused(&format!("DELETE {path}"), &r));
+        }
+        out.push(format!("team {name}: member {member} removed"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_repository_teams(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    owner: &str,
+    repo: &str,
+    repository: &ForgeRepository,
+    teams: &BTreeMap<String, String>,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let base = format!("/repos/{owner}/{repo}/teams");
+    if teams.is_empty()
+        && repository.teams.is_empty()
+        && repository.protection.merge_teams.is_empty()
+    {
+        return Ok(());
+    }
+    let existing = list(http, dry, admin, &base).await?;
+    let wanted = repository
+        .teams
+        .iter()
+        .chain(repository.protection.merge_teams.iter())
+        .collect::<BTreeSet<_>>();
+    for name in &wanted {
+        if existing.iter().any(|v| name_matches(v, name)) {
+            continue;
+        }
+        let path = format!("{base}/{}", segment(name));
+        let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
+        if !r.ok() {
+            return Err(refused(&format!("PUT {path}"), &r));
+        }
+        out.push(format!("repo {repo}: team {name} added"));
+    }
+    for team in &existing {
+        let Some(name) = team.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let managed = teams.keys().any(|n| name_matches(team, n));
+        if managed && !wanted.iter().any(|n| name_matches(team, n)) {
+            let path = format!("{base}/{}", segment(name));
+            let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
+            if !r.ok() {
+                return Err(refused(&format!("DELETE {path}"), &r));
+            }
+            out.push(format!("repo {repo}: team {name} removed"));
+        }
+    }
+    Ok(())
+}
+
+fn label_body(name: &str, label: &ForgeLabel) -> String {
+    json!({
+        "name": name,
+        "color": label.color,
+        "description": label.description,
+    })
+    .to_string()
+}
+
+fn color_eq(a: &str, b: &str) -> bool {
+    a.trim_start_matches('#')
+        .eq_ignore_ascii_case(b.trim_start_matches('#'))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_labels(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    owner: &str,
+    repo: &str,
+    repository: &ForgeRepository,
+    inventory: &Forge,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let base = format!("/repos/{owner}/{repo}/labels");
+    let existing = list(http, dry, admin, &base).await?;
+    for name in &repository.labels {
+        let label = &inventory.labels[name];
+        let found = existing
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some(name.as_str()));
+        match found {
+            Some(v)
+                if v.get("color")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| color_eq(c, &label.color))
+                    && v.get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        == label.description => {}
+            Some(v) => {
+                let path = format!("{base}/{}", id(v, "label")?);
+                let body = label_body(name, label);
+                let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
+                if !r.ok() {
+                    return Err(refused(&format!("PATCH {path}"), &r));
+                }
+                out.push(format!("repo {repo}: label {name} updated"));
+            }
+            None => {
+                let body = label_body(name, label);
+                let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
+                if !r.ok() {
+                    return Err(refused(&format!("POST {base}"), &r));
+                }
+                out.push(format!("repo {repo}: label {name} created"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,6 +783,19 @@ async fn set_permission(
     permission: &str,
 ) -> Result<()> {
     let path = format!("/repos/{owner}/{repo}/collaborators/{user}");
+    let current = call(http, dry, Req::get(format!("{path}/permission"), admin)).await?;
+    if current.ok()
+        && current
+            .json()
+            .as_ref()
+            .and_then(|v| v["permission"].as_str())
+            .is_some_and(|p| p == permission || permission == "admin" && p == "owner")
+    {
+        return Ok(());
+    }
+    if !current.ok() && current.status != 404 {
+        return Err(refused(&format!("GET {path}/permission"), &current));
+    }
     let body = json!({ "permission": permission }).to_string();
     let r = call(http, dry, Req::with("PUT", path.clone(), admin, &body)).await?;
     if r.ok() {
@@ -382,6 +803,90 @@ async fn set_permission(
     } else {
         Err(refused(&format!("PUT {path}"), &r))
     }
+}
+
+fn protection_matches(existing: &Value, wanted: &Value) -> bool {
+    wanted.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .all(|(key, value)| existing.get(key) == Some(value))
+    })
+}
+
+pub(crate) fn configured_fields(lander: &str, protection: &ForgeProtection) -> Value {
+    let mut fields = landing_fields(lander);
+    if !protection.merge_users.is_empty() || !protection.merge_teams.is_empty() {
+        fields["merge_whitelist_usernames"] = json!(protection.merge_users);
+        fields["merge_whitelist_teams"] = json!(protection.merge_teams);
+    }
+    fields["required_approvals"] = json!(protection.required_approvals);
+    fields["block_on_outdated_branch"] = json!(protection.require_up_to_date);
+    fields
+}
+
+pub(crate) fn has_enforced_settings(protection: &ForgeProtection) -> bool {
+    !protection.merge_users.is_empty()
+        || !protection.merge_teams.is_empty()
+        || protection.require_up_to_date
+        || protection.required_approvals != 0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn protect_configured(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    lander: &str,
+    protection: &ForgeProtection,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    // Status names are configuration for the landing slices, not forge enforcement yet. With
+    // nothing else configured, the established lander-only rule remains the whole rule.
+    if !has_enforced_settings(protection) {
+        return protect(http, dry, admin, owner, repo, branch, lander, out).await;
+    }
+    let base = format!("/repos/{owner}/{repo}/branch_protections");
+    let existing = call(http, dry, Req::get(format!("{base}/{branch}"), admin)).await?;
+    let fields = configured_fields(lander, protection);
+    let (method, path, verb, body) = match existing.status {
+        200 if existing
+            .json()
+            .as_ref()
+            .is_some_and(|v| protection_matches(v, &fields)) =>
+        {
+            out.push(format!("repo {repo}: {branch} protection unchanged"));
+            return Ok(());
+        }
+        200 => (
+            "PATCH",
+            format!("{base}/{branch}"),
+            "updated",
+            fields.to_string(),
+        ),
+        404 => {
+            let mut body = fields;
+            body["rule_name"] = json!(branch);
+            body["branch_name"] = json!(branch);
+            ("POST", base.clone(), "created", body.to_string())
+        }
+        _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
+    };
+    let r = call(http, dry, Req::with(method, &path, admin, &body)).await?;
+    if !r.ok() {
+        return Err(refused(&format!("{method} {path}"), &r));
+    }
+    out.push(format!(
+        "repo {repo}: {branch} protection {verb}: merge access, approvals and up-to-date policy set{}",
+        if protection.required_statuses.is_empty() {
+            ""
+        } else {
+            "; required status names recorded, not enforced"
+        }
+    ));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,6 +905,14 @@ async fn protect(
     // An existing rule is changed in the landing fields only: its approvals, status checks,
     // signing and file patterns are somebody's policy and stay.
     let (method, path, verb, body) = match existing.status {
+        200 if existing
+            .json()
+            .as_ref()
+            .is_some_and(|v| protection_matches(v, &landing_fields(lander))) =>
+        {
+            out.push(format!("repo {repo}: {branch} protection unchanged"));
+            return Ok(());
+        }
         200 => (
             "PATCH",
             format!("{base}/{branch}"),
@@ -480,6 +993,172 @@ role = "builder"
         sys
     }
 
+    fn inventory() -> Forge {
+        toml::from_str(
+            r##"
+statuses = ["linux"]
+[teams.maintainers]
+permission = "admin"
+members = ["owner"]
+[labels.ready]
+color = "#0E8A16"
+description = "Ready to take"
+[repositories.one]
+make = true
+teams = []
+labels = ["ready"]
+[repositories.one.protection]
+merge_users = ["lander"]
+merge_teams = ["maintainers"]
+required_statuses = ["linux"]
+require_up_to_date = true
+required_approvals = 1
+"##,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_declarative_inventory_makes_a_repository_team_label_and_protection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        f.users.retain(|u| u.role == ForgeRole::Lander);
+        let sys = fake_with_admin(dir.path());
+        let http = Scripted::new(|r| {
+            let path = match &r.target {
+                crate::forge::api::Target::Api(p) => p.as_str(),
+                _ => unreachable!(),
+            };
+            match (r.method, path) {
+                ("GET", "/users/lander") => reply(200, "{}"),
+                ("GET", "/orgs/fleet/teams?limit=50&page=1") => reply(200, "[]"),
+                ("POST", "/orgs/fleet/teams") => reply(201, r#"{"id":7}"#),
+                ("GET", "/teams/7/members?limit=50&page=1") => reply(200, "[]"),
+                ("PUT", "/teams/7/members/owner") => reply(204, ""),
+                ("GET", "/repos/fleet/one") => reply(404, "{}"),
+                ("GET", "/orgs/fleet") => reply(200, "{}"),
+                ("POST", "/orgs/fleet/repos") => reply(201, "{}"),
+                ("GET", "/repos/fleet/one/collaborators/lander/permission") => {
+                    reply(200, r#"{"permission":"write"}"#)
+                }
+                ("GET", "/repos/fleet/one/teams?limit=50&page=1") => reply(200, "[]"),
+                ("PUT", "/repos/fleet/one/teams/maintainers") => reply(204, ""),
+                ("GET", "/repos/fleet/one/labels?limit=50&page=1") => reply(200, "[]"),
+                ("POST", "/repos/fleet/one/labels") => reply(201, "{}"),
+                ("GET", "/repos/fleet/one/branch_protections/main") => reply(404, "{}"),
+                ("POST", "/repos/fleet/one/branch_protections") => reply(201, "{}"),
+                ("GET", "/repos/fleet/gone") => reply(404, "{}"),
+                other => panic!("unscripted {other:?}"),
+            }
+        });
+        let lines = provision_with_inventory(&sys, &f, &inventory(), &http)
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(lines.contains("team maintainers: created"), "{lines}");
+        assert!(lines.contains("repo one: created"), "{lines}");
+        assert!(lines.contains("label ready created"), "{lines}");
+        assert!(
+            lines.contains("required status names recorded, not enforced"),
+            "{lines}"
+        );
+        let seen = http.seen.lock().unwrap();
+        let protection = seen
+            .iter()
+            .find(|r| r.method == "POST" && format!("{r:?}").contains("branch_protections"))
+            .and_then(|r| r.body.as_deref())
+            .unwrap();
+        let protection: Value = serde_json::from_str(protection).unwrap();
+        assert_eq!(protection["required_approvals"], json!(1));
+        assert_eq!(protection["block_on_outdated_branch"], json!(true));
+        assert!(protection.get("enable_status_check").is_none());
+        assert!(protection.get("status_check_contexts").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_declarative_inventory_sends_no_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        f.users.retain(|u| u.role == ForgeRole::Lander);
+        let sys = fake_with_admin(dir.path());
+        sys.write(&dir.path().join("tokens/lander"), b"freshtoken\n", 0o600)
+            .unwrap();
+        let team = json!({"id":7,"name":"maintainers","permission":"admin"});
+        let label = json!({"id":9,"name":"ready","color":"#0e8a16","description":"Ready to take"});
+        let mut protection =
+            configured_fields("lander", &inventory().repositories["one"].protection);
+        protection["enable_status_check"] = json!(true);
+        protection["status_check_contexts"] = json!(["hand-policy"]);
+        protection["require_signed_commits"] = json!(true);
+        let http = Scripted::new(move |r| {
+            assert_eq!(r.method, "GET", "a no-op run writes: {r:?}");
+            let path = match &r.target {
+                crate::forge::api::Target::Api(p) => p.as_str(),
+                _ => unreachable!(),
+            };
+            match path {
+                "/users/lander" => reply(200, "{}"),
+                "/orgs/fleet/teams?limit=50&page=1" => reply(200, &json!([team]).to_string()),
+                "/teams/7/members?limit=50&page=1" => reply(200, r#"[{"login":"owner"}]"#),
+                "/repos/fleet/one" => reply(200, "{}"),
+                "/repos/fleet/one/collaborators/lander/permission" => {
+                    reply(200, r#"{"permission":"write"}"#)
+                }
+                "/repos/fleet/one/teams?limit=50&page=1" => reply(200, &json!([team]).to_string()),
+                "/repos/fleet/one/labels?limit=50&page=1" => {
+                    reply(200, &json!([label]).to_string())
+                }
+                "/repos/fleet/one/branch_protections/main" => reply(200, &protection.to_string()),
+                "/repos/fleet/gone" => reply(404, "{}"),
+                other => panic!("unscripted GET {other}"),
+            }
+        });
+        let lines = provision_with_inventory(&sys, &f, &inventory(), &http)
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(lines.contains("protection unchanged"), "{lines}");
+        assert!(http.seen.lock().unwrap().iter().all(|r| r.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn configured_protection_repairs_drift_without_touching_checks_or_signing() {
+        let inventory = inventory();
+        let protection = &inventory.repositories["one"].protection;
+        let existing = json!({
+            "merge_whitelist_usernames": ["someone"],
+            "required_approvals": 4,
+            "block_on_outdated_branch": false,
+            "enable_status_check": true,
+            "status_check_contexts": ["hand-policy"],
+            "require_signed_commits": true,
+        });
+        let http = Scripted::new(move |r| match r.method {
+            "GET" => reply(200, &existing.to_string()),
+            "PATCH" => reply(200, "{}"),
+            other => panic!("unscripted {other}"),
+        });
+        let mut out = Vec::new();
+        protect_configured(
+            &http, false, "admin", "fleet", "one", "main", "lander", protection, &mut out,
+        )
+        .await
+        .unwrap();
+        let seen = http.seen.lock().unwrap();
+        let patch = seen.iter().find(|r| r.method == "PATCH").unwrap();
+        let body: Value = serde_json::from_str(patch.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["merge_whitelist_usernames"], json!(["lander"]));
+        assert_eq!(body["required_approvals"], json!(1));
+        assert_eq!(body["block_on_outdated_branch"], json!(true));
+        for untouched in [
+            "enable_status_check",
+            "status_check_contexts",
+            "require_signed_commits",
+        ] {
+            assert!(body.get(untouched).is_none(), "{untouched}");
+        }
+    }
+
     /// A forge with no users yet and one repository, `one`.
     fn empty_forge() -> Scripted {
         let made = Mutex::new(false);
@@ -494,6 +1173,7 @@ role = "builder"
                 }
                 ("GET", "/repos/fleet/one") => reply(200, "{}"),
                 ("GET", "/repos/fleet/gone") => reply(404, "{}"),
+                ("GET", p) if p.contains("/collaborators/") => reply(404, "{}"),
                 ("PUT", _) => reply(204, ""),
                 ("GET", p) if p.contains("branch_protections") => reply(404, "{}"),
                 ("POST", p) if p.ends_with("branch_protections") => reply(201, "{}"),
@@ -535,7 +1215,9 @@ role = "builder"
         let seen = http.seen.lock().unwrap();
         let put = |u: &str| {
             seen.iter()
-                .find(|r| format!("{r:?}").contains(&format!("collaborators/{u}")))
+                .find(|r| {
+                    r.method == "PUT" && format!("{r:?}").contains(&format!("collaborators/{u}"))
+                })
                 .and_then(|r| r.body.clone())
                 .unwrap()
         };

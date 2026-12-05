@@ -2,6 +2,8 @@
 //! skipped without one; the recipe step needs the tool, so a builder without it reports "not
 //! run"). One forge is started from the rendered `app.ini`, provisioned, and then:
 //!
+//! - a fresh declarative inventory makes its repository, team and label; a second provision
+//!   sends no writes; a hand-changed protection is put back;
 //! - a bridge host's token cannot move `main`, the lander's can, a builder's cannot write,
 //!   and the owner's (an administrator) cannot move it either;
 //! - `doctor` is clean, fails on a version behind the line's latest, fails on a token with
@@ -14,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use hgl_ai_config::{ForgeCredential, ForgeInstall, ForgeRole};
-use hgl_ai_install::doctor::{Check, Level, forge_checks};
+use hgl_ai_config::{Forge, ForgeCredential, ForgeInstall, ForgeRole};
+use hgl_ai_install::doctor::{Check, Level, forge_checks, forge_checks_with_inventory};
 use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
 use hgl_ai_install::forge::{adopt, attest, install, product_cmd, provision, render, scopes};
 use hgl_ai_install::{Env, RealSystem, System};
@@ -55,6 +57,17 @@ impl Http for Wrapped {
             return Box::pin(async move { Ok(Reply { status: 200, body }) });
         }
         self.inner.send(req)
+    }
+}
+
+struct RejectWrites(Client);
+
+impl Http for RejectWrites {
+    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
+        if req.method != "GET" {
+            return Box::pin(async move { Err(format!("a no-op provision attempted {req:?}")) });
+        }
+        self.0.send(req)
     }
 }
 
@@ -158,6 +171,7 @@ version = "15.0.12"
 url = "http://127.0.0.1:{port}"
 owner = "fleet"
 repos = ["one"]
+code_owner = "owner"
 binary = "{bin}"
 [server]
 listen = "127.0.0.1:{port}"
@@ -234,16 +248,16 @@ role = "builder"
                 "create",
                 "--admin",
                 "--username",
-                "fleet",
+                "owner",
                 "--email",
-                "fleet@users.invalid",
+                "owner@users.invalid",
                 "--random-password",
                 "--must-change-password=false",
             ],
         ))
         .unwrap();
     assert!(owner.ok(), "create owner: {}", owner.detail());
-    let admin = token(&sys, &f, "fleet", "admin", "all");
+    let admin = token(&sys, &f, "owner", "admin", "all");
     let admin_file = PathBuf::from(&s.admin_token_file);
     std::fs::write(&admin_file, format!("{admin}\n")).unwrap();
     sys.chmod(&admin_file, 0o600).unwrap();
@@ -272,25 +286,70 @@ role = "builder"
     let server = start_server();
     let client = Client::new(&f.url).unwrap();
 
-    // The repository: the import makes it for real; here the owner makes one with a first commit.
-    let made = client
+    // The administrator owns the organization; the declarative inventory creates everything
+    // beneath it. There is no repository before the first provision.
+    let organization = client
         .send(Req::with(
             "POST",
-            "/user/repos",
+            "/admin/users/owner/orgs",
             &admin,
-            r#"{"name":"one","auto_init":true,"default_branch":"main","private":true}"#,
+            r#"{"username":"fleet","visibility":"private"}"#,
         ))
         .await
         .unwrap();
-    assert_eq!(made.status, 201, "{}", made.body);
+    assert_eq!(organization.status, 201, "{}", organization.body);
+    let inventory: Forge = toml::from_str(
+        r##"
+statuses = ["linux"]
+[teams.maintainers]
+permission = "admin"
+members = ["owner"]
+[labels.ready]
+color = "#0e8a16"
+description = "Ready to take"
+[repositories.one]
+make = true
+teams = ["maintainers"]
+labels = ["ready"]
+[repositories.one.protection]
+merge_users = ["lander"]
+merge_teams = ["maintainers"]
+required_statuses = ["linux"]
+require_up_to_date = true
+required_approvals = 1
+"##,
+    )
+    .unwrap();
+    inventory.validate().unwrap();
 
-    let lines = provision::provision(&sys, &f, &client).await.unwrap();
+    let lines = provision::provision_with_inventory(&sys, &f, &inventory, &client)
+        .await
+        .unwrap();
     assert!(
         lines.iter().any(|l| l.contains("protection created")),
         "{lines:?}"
     );
-    // A second run changes nothing it should not.
-    provision::provision(&sys, &f, &client).await.unwrap();
+    assert!(lines.iter().any(|l| l == "repo one: created"), "{lines:?}");
+    // A second run is reads only: every resource, permission and protection is already exact.
+    provision::provision_with_inventory(
+        &sys,
+        &f,
+        &inventory,
+        &RejectWrites(Client::new(&f.url).unwrap()),
+    )
+    .await
+    .unwrap();
+    let rule = client
+        .send(Req::get("/repos/fleet/one/branch_protections/main", &admin))
+        .await
+        .unwrap();
+    let rule = rule.json().unwrap();
+    assert_eq!(rule["required_approvals"], 1);
+    assert_eq!(rule["block_on_outdated_branch"], true);
+    assert_ne!(
+        rule["enable_status_check"], true,
+        "statuses are not enforced yet"
+    );
 
     // The rows, by real pushes.
     let t = |u: &str| read(&data.join("tokens").join(u));
@@ -339,7 +398,7 @@ role = "builder"
         inner: Client::new(&f.url).unwrap(),
         listing: latest(running.split('+').next().unwrap()),
     };
-    let ok = forge_checks(&sys, &f, &http).await;
+    let ok = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
     assert!(failures(&ok).is_empty(), "a fresh forge is clean: {ok:#?}");
 
     // A version behind.
@@ -347,7 +406,7 @@ role = "builder"
         inner: Client::new(&f.url).unwrap(),
         listing: latest("15.99.0"),
     };
-    let behind = forge_checks(&sys, &f, &behind).await;
+    let behind = forge_checks_with_inventory(&sys, &f, &inventory, &behind).await;
     assert!(
         failures(&behind)
             .iter()
@@ -437,15 +496,17 @@ role = "builder"
         .await
         .unwrap();
     assert!(tamper.ok(), "{}", tamper.body);
-    let c = forge_checks(&sys, &f, &http).await;
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
     assert!(
         failures_except(&c, "forge token scopes")
             .iter()
             .any(|l| l.contains("forge protection one")),
         "{c:#?}"
     );
-    provision::provision(&sys, &f, &client).await.unwrap();
-    let c = forge_checks(&sys, &f, &http).await;
+    provision::provision_with_inventory(&sys, &f, &inventory, &client)
+        .await
+        .unwrap();
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
     assert!(
         failures_except(&c, "forge token scopes").is_empty(),
         "{c:#?}"
@@ -499,7 +560,7 @@ role = "builder"
     );
     let (_, head) = git(&after, root, None, &["rev-parse", "HEAD"]);
     assert_eq!(head.trim(), pushed, "main is the commit the lander pushed");
-    let c = forge_checks(&sys, &f, &http).await;
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
     assert!(
         failures_except(&c, "forge token scopes").is_empty(),
         "{c:#?}"
