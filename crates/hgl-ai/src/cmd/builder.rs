@@ -245,6 +245,9 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     if let Cmd::Handover { dry_run } = args.cmd {
         return handover(ctx, dry_run);
     }
+    if matches!(args.cmd, Cmd::Run { .. }) {
+        super::raise_nofile("builder");
+    }
     let _config = matches!(args.cmd, Cmd::Run { .. })
         .then(|| super::client::relabel::guard_client(ctx))
         .transpose()?;

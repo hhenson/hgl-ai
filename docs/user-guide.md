@@ -313,7 +313,9 @@ ask the controller to set `drain` mode.
 
 `hgl-ai doctor` checks configuration, hub, agent sign-ins, skills, services,
 credentials and disk. Each line is `ok`, `warn` or `FAIL`, usually with a fix.
-It exits non-zero when anything fails.
+It exits non-zero when anything fails. A running bridge or builder whose soft
+file-descriptor limit is below its hard one is a warning: its steps inherit the
+soft limit, and parallel steps can exhaust it until the service restarts.
 
 A configuration that predates a schema change keeps loading: schema fields are
 additive with defaults, and a deployment value the checks need but the file

@@ -496,6 +496,11 @@ pub(super) fn uninstall(sys: &dyn System, s: Service) -> Result<()> {
     command(sys, &["daemon-reload"])
 }
 
+/// The main PID of the selected unit of `s`, where the manager reports one.
+pub(super) fn running_pid(sys: &dyn System, s: Service) -> Result<Option<u32>> {
+    Ok(main_pid(sys, s, selected(sys, s)?))
+}
+
 /// The selected unit and its process: `<unit>, PID <pid>`.
 pub(super) fn running_unit(sys: &dyn System, s: Service) -> Result<String> {
     let slot = selected(sys, s)?;

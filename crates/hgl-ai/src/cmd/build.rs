@@ -604,6 +604,8 @@ fn detach(id: &str, run_dir: &Path, log_root: &Path) -> anyhow::Result<()> {
 }
 
 async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
+    // A local build runs its steps through CapCommand in this process (hgl-ai#1157).
+    super::raise_nofile("build");
     // The bridge ends a turn with every process of its slice and every process that
     // carries its marker: a build detached here would end with the turn.
     let in_turn = std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty());

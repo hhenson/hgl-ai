@@ -814,6 +814,15 @@ pub fn hand_over_bridge(sys: &dyn System, pid: u32) -> Result<()> {
     hand_over_on_upgrade(sys, Service::Bridge, pid)
 }
 
+/// The main PID of `s`'s selected unit under this user's manager (Linux A/B units);
+/// `None` where the manager reports none, or on macOS.
+pub(crate) fn running_pid(sys: &dyn System, s: Service) -> Option<u32> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return None;
+    }
+    ab_units::running_pid(sys, s).ok().flatten()
+}
+
 /// The selected unit of `s` and its process, for doctor (Linux A/B units).
 pub(crate) fn service_detail(sys: &dyn System, s: Service) -> Option<String> {
     if sys.env().os == Os::Linux && ab_units::paired(s) {

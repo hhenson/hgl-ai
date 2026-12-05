@@ -64,6 +64,20 @@ impl Ctx {
     }
 }
 
+/// Raise the soft file-descriptor limit to the hard one for a daemon and the processes
+/// it starts (hgl-ai#1157, hgl-ai#1146). Parallel steps exhaust a 1024 login or service
+/// default; a failed raise is a warning, never fatal.
+pub(crate) fn raise_nofile(what: &str) {
+    match hgl_ai_cap::nofile::raise() {
+        Ok(Some(soft)) => tracing::debug!("{what}: soft file-descriptor limit raised to {soft}"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            "{what}: cannot raise the soft file-descriptor limit ({e}); parallel steps may run \
+             out of descriptors"
+        ),
+    }
+}
+
 /// A gate that is not satisfied; maps to exit status 3.
 #[derive(Debug, thiserror::Error)]
 #[error("not ready: {0}")]
