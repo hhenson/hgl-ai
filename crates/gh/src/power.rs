@@ -394,7 +394,10 @@ pub(crate) async fn prepare_handoff(
                     lane
                 })
         }),
-        None => request::choose(&builders, old.platform, None).filter(|_| verified),
+        None => {
+            let slot = hgl_ai_proto::build::ChangeSlot::of(&job.repo, job.issue, &job.head);
+            request::choose(&builders, old.platform, None, Some(&slot)).filter(|_| verified)
+        }
     };
     let movement = request::BuildMove {
         through: active.seq,

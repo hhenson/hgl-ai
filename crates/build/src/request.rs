@@ -4,8 +4,8 @@
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, Platform, Summary, Tests, VerdictValue,
-    run_key,
+    BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, ChangeSlot, Platform, Summary, Tests,
+    VerdictValue, run_key,
 };
 use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 
@@ -88,12 +88,15 @@ pub async fn owns_delivery(
         .is_none_or(|m| m.owns_delivery(job, label, seq)))
 }
 
-/// The builder of `platform` to send to: `label` if given, else a ready one (the least
-/// busy), else a reachable one, else any active one (the job waits for it).
+/// The builder of `platform` to send to: `label` if given, else a ready one, the one that
+/// holds the build slot of `change` first (hgl-ai#1065), then the least busy, else a
+/// reachable one, else any active one (the job waits for it). A job no ready builder holds
+/// the slot of builds cold, and its summary says so.
 pub fn choose(
     builders: &[BuilderRecord],
     platform: Platform,
     label: Option<&str>,
+    change: Option<&ChangeSlot>,
 ) -> Option<BuilderRecord> {
     let mut c: Vec<&BuilderRecord> = builders
         .iter()
@@ -107,6 +110,7 @@ pub fn choose(
     c.sort_by_key(|b| {
         (
             !b.ready(),
+            !change.is_some_and(|slot| b.change_slots.contains(slot)),
             !b.reachable,
             b.busy * 1000 / b.slots.max(1),
             b.label.clone(),
@@ -120,6 +124,7 @@ pub fn choose(
 pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
         builder_job: true,
+        slot: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
