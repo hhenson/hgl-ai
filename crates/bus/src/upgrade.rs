@@ -178,26 +178,28 @@ mod tests {
     }
 
     /// `replaced` against a scripted sequence of looks (`None`: the path cannot be
-    /// read); the number of looks it took, or `None` if it never resolved.
+    /// read); the number of looks it took, or `None` if it had not resolved by the look
+    /// after the script.
     async fn looks(script: &[Option<BinaryId>]) -> Option<usize> {
         let left = RefCell::new(script.iter().copied().collect::<VecDeque<_>>());
         let taken = RefCell::new(0usize);
+        let ran_out = tokio::sync::Notify::new();
         let look = |_: &Path| {
             *taken.borrow_mut() += 1;
             match left.borrow_mut().pop_front() {
                 Some(Some(id)) => Ok(id),
                 Some(None) => Err(io::Error::from(io::ErrorKind::NotFound)),
-                // The script ran out: the binary stays as it last was.
-                None => Ok(id(1)),
+                None => {
+                    ran_out.notify_one();
+                    Ok(id(1))
+                }
             }
         };
         let path = Path::new("/opt/hgl-ai/bin/hgl-ai");
-        let watched = replaced(path, id(1), EVERY, look);
-        let limit = EVERY * (script.len() as u32 + 3);
-        tokio::time::timeout(limit, watched)
-            .await
-            .ok()
-            .map(|()| *taken.borrow())
+        tokio::select! {
+            () = replaced(path, id(1), EVERY, look) => Some(*taken.borrow()),
+            () = ran_out.notified() => None,
+        }
     }
 
     #[tokio::test(start_paused = true)]
