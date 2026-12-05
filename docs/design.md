@@ -33,6 +33,7 @@ no GitHub or git library.
 | `usage` | Runtime usage sources, account fingerprints and the `usage show` table (PROTO-23). | `proto` |
 | `console` | The owner's web console: pages, the telemetry page (`web/`), its API, passkey and OAuth sign-in, the fold, ticks. | `proto`, `config`, `bus`, `owner`, `notify` |
 | `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree` |
+| `lan` | Per-peer path resolver: a direct LAN endpoint that passes a probe and an identity check, else Tailscale; the ssh ProxyCommand (`docs/lan-paths.md`). | `config` |
 | `hgl-ai` | The `clap` command line; thin over the crates. | all |
 
 Async runtime `tokio`; NATS client `async-nats`; errors `anyhow` at the edge,
@@ -120,6 +121,8 @@ hgl-ai build recipe show|edit|import|export|history [REPO|FILE] [--rev N]
 hgl-ai builder run                        the builder service (the user service runs this)
 hgl-ai builder list
 hgl-ai builder drain|retire|resume LABEL
+hgl-ai lan resolve PEER [--tls] [--port N]  the path to a peer and each candidate (docs/lan-paths.md)
+hgl-ai lan ssh-proxy HOST PORT            ssh ProxyCommand over the resolved path
 ```
 
 Every `gh` command takes `--dry-run`. Exit status: 0 success, 1 failure, 2 usage,
@@ -271,6 +274,13 @@ platform = "windows"
 ssh = "winbox"
 work_dir = "C:/hgl-ai/work"
 shell = "powershell"
+
+[lan]                                  # direct LAN paths (docs/lan-paths.md); all optional
+probe_ms = 800
+[[lan.peer]]
+name = "<tailscale-name>"
+endpoints = ["<wired-address>"]        # preferred first
+via = false                            # skip Tailscale's endpoint for this peer
 
 [server]                               # hub host only
 listen = "127.0.0.1"

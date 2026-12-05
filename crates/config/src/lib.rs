@@ -13,6 +13,7 @@ pub mod fleet;
 pub mod forge;
 pub mod forge_install;
 pub mod github;
+pub mod lan;
 pub mod release;
 pub mod turns;
 mod work_labels;
@@ -174,6 +175,9 @@ pub struct Config {
     pub builder: Builder,
     #[serde(default, skip_serializing_if = "Bridge::is_default")]
     pub bridge: Bridge,
+    /// Direct LAN paths to peers (hgl-ai#1159); read alone by `hgl-ai lan`.
+    #[serde(default, skip_serializing_if = "lan::Lan::is_default")]
+    pub lan: lan::Lan,
 }
 
 /// One deployment value the configuration file does not set, found by
@@ -1105,6 +1109,7 @@ impl Config {
             server_user: None,
             builder: Builder::default(),
             bridge: Bridge::default(),
+            lan: lan::Lan::default(),
         }
     }
 
@@ -1445,6 +1450,7 @@ impl Config {
         }
         self.usage.validate().map_err(ConfigError::Invalid)?;
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
+        self.lan.validate().map_err(ConfigError::Invalid)?;
         for d in [
             &self.limits.stale_after,
             &self.limits.turn_timeout,

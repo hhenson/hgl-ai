@@ -1,0 +1,23 @@
+[package]
+name = "hgl-ai-lan"
+description = "Per-peer path resolver: a direct LAN endpoint or Tailscale (hgl-ai#1159)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hgl-ai-config.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+rustls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

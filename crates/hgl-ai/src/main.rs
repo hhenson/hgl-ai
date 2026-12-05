@@ -133,6 +133,8 @@ enum Command {
     Precheck(cmd::precheck::Args),
     /// The builder service and the fleet's builders.
     Builder(cmd::builder::Args),
+    /// Direct LAN paths to peers: resolve, and the ssh ProxyCommand.
+    Lan(cmd::lan::Args),
 }
 
 fn main() {
@@ -363,6 +365,7 @@ fn dispatch(
         Command::Build(a) => Box::pin(cmd::build::run(ctx, a)),
         Command::Precheck(a) => Box::pin(cmd::precheck::run(ctx, a)),
         Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a, notify_socket)),
+        Command::Lan(a) => Box::pin(cmd::lan::run(ctx, a)),
     }
 }
 

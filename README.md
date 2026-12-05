@@ -20,6 +20,7 @@ Reference, what `hgl-ai` does now:
 - [docs/install.md](docs/install.md): hub, clients, agents.
 - [docs/work.md](docs/work.md): how a seat works an issue: labels, claiming, branches, pull requests, blocking.
 - [docs/build.md](docs/build.md): build recipes, the build tool and its summaries, builders and proxy builders (the merge queue, §3, is proposed).
+- [docs/lan-paths.md](docs/lan-paths.md): direct LAN paths to fleet peers, Tailscale as fallback.
 - [docs/owner.md](docs/owner.md): the owner channel (status, questions, conversations) and the console with telemetry.
 
 Proposed, not implemented:
