@@ -167,7 +167,7 @@ time with `hgl-ai gh land`, which checks the receipt and rewrites `main`,
 appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
 `hgl_core` or `hgl-compiler` merge. A note starting `[bridge] Dead letter:`
 quotes a note that failed five times and was dropped: fix the cause, then send
-it again.
+it again with `hgl-ai note resend --seat SEAT --seq N`.
 
 Headless runbook: one versioned document in hub state, `controller.runbook`
 (the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md

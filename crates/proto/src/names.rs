@@ -164,6 +164,12 @@ pub fn dead_letter_notice_id(seat: &crate::Seat, seq: u64) -> String {
     format!("dead-letter/{seat}/{seq}")
 }
 
+/// Stable `Nats-Msg-Id` of `hgl-ai note resend` sending note `seq` of `seat` again, so it
+/// is sent again once (hgl-ai#1084).
+pub fn resend_note_id(seat: &crate::Seat, seq: u64) -> String {
+    format!("resend/{seat}/{seq}")
+}
+
 /// Stable `Nats-Msg-Id` for a cannot-start notice covering `seqs` on `seat` (hgl-ai#764).
 pub fn cannot_start_notice_id(seat: &crate::Seat, seqs: &[u64]) -> String {
     let mut unique: Vec<u64> = seqs.to_vec();

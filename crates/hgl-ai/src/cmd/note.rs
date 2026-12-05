@@ -15,6 +15,8 @@ use tokio::task::JoinHandle;
 
 use super::{Ctx, EXIT_OK, NotReady};
 
+mod resend;
+
 /// How long `note peek` waits for a note.
 const PEEK_WAIT: Duration = Duration::from_secs(1);
 /// How often an interactive receive writes its seat lease again, well within the
@@ -37,6 +39,11 @@ enum Cmd {
     /// Print the notes SEAT's inbox has not acknowledged, without taking or acknowledging
     /// them (a peek spends no delivery).
     Peek(PeekArgs),
+    /// Send dead-lettered notes again to their seats, as they were: those named with
+    /// `--seat` and `--seq`, or every one a dead letter sent since `--since` names. Each
+    /// goes once; ticks, dead letters, notes from build addresses and notes of a task
+    /// ended since are skipped.
+    Resend(resend::ResendArgs),
 }
 
 #[derive(clap::Args)]
@@ -131,6 +138,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             receive(ctx, &a.seat, a.max, wait, a.force, true).await
         }
         Cmd::Peek(a) => receive(ctx, &a.seat, a.max, PEEK_WAIT, a.force, false).await,
+        Cmd::Resend(a) => resend::run(ctx, a).await,
     }
 }
 

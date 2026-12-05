@@ -375,10 +375,46 @@ impl Parser {
         }
         let success = exited_ok && self.p.result_ok == Some(true);
         if !success {
+            if self.runtime == Runtime::Agy
+                && let Some(error) = agy_typed_error(stderr_tail)
+            {
+                // agy's typed exit diagnostic names the refusal even when the stream
+                // ended before its result (hgl-ai#1084).
+                if error.quota {
+                    self.quota_hint = true;
+                }
+                if self.p.error.is_none()
+                    && let Some(msg) = error.message
+                {
+                    self.error(&msg);
+                }
+            }
             self.p.quota = self.quota_hint;
         }
         self.p
     }
+}
+
+/// What agy's typed exit diagnostic says: the last `AGY_ERROR: {json}` line of its stderr.
+struct AgyError {
+    quota: bool,
+    message: Option<String>,
+}
+
+/// A refusal is a `RESOURCE_EXHAUSTED` status or HTTP 429 in the typed fields; the
+/// free-text `short_error` alone never makes one.
+fn agy_typed_error(stderr: &str) -> Option<AgyError> {
+    let v: Value = stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("AGY_ERROR:"))
+        .and_then(|json| serde_json::from_str(json.trim()).ok())?;
+    let quota = str_at(&v, "status").is_some_and(|s| s.eq_ignore_ascii_case("RESOURCE_EXHAUSTED"))
+        || (str_at(&v, "code_kind") == Some("http") && v["error_code"].as_u64() == Some(429));
+    Some(AgyError {
+        quota,
+        message: str_at(&v, "short_error").map(str::to_string),
+    })
 }
 
 impl Parsed {
@@ -395,11 +431,13 @@ fn str_at<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 /// message of a structured error only (an error event or an error result). No bare status
 /// code or single word: those occur in ordinary errors.
 pub fn is_quota(text: &str) -> bool {
-    const PATTERNS: [&str; 12] = [
+    const PATTERNS: [&str; 13] = [
         "usage limit",
         "rate limit",
         "rate_limit",
         "quota exceeded",
+        // agy: "Third-party quota reached. Please switch to Gemini models …" (hgl-ai#1084).
+        "quota reached",
         "exceeded your current quota",
         "insufficient_quota",
         "resource_exhausted",
@@ -431,6 +469,9 @@ mod tests {
     const CODEX_CRASH: &str = include_str!("../fixtures/codex-crash.synthetic.jsonl");
     const CLAUDE_CRASH: &str = include_str!("../fixtures/claude-crash.synthetic.jsonl");
     const AGY_CRASH: &str = include_str!("../fixtures/agy-crash.synthetic.jsonl");
+    /// A real agy refusal of a Claude model (2 Dec 2026), trimmed, ids and paths replaced.
+    const AGY_THIRD_PARTY: &str = include_str!("../fixtures/agy-third-party-quota.jsonl");
+    const AGY_THIRD_PARTY_ERR: &str = include_str!("../fixtures/agy-third-party-quota.stderr");
 
     fn parse(rt: Runtime, text: &str, exited_ok: bool, stderr: &str) -> Parsed {
         let mut p = Parser::new(rt);
@@ -502,6 +543,48 @@ mod tests {
             )
             .quota
         );
+    }
+
+    /// hgl-ai#1084: agy's "Third-party quota reached" (exit 3) is a spent allowance,
+    /// known from the result alone, from the typed `AGY_ERROR` line alone, or from both.
+    #[test]
+    fn agy_third_party_quota_is_a_refusal() {
+        let both = parse(Runtime::Agy, AGY_THIRD_PARTY, false, AGY_THIRD_PARTY_ERR);
+        assert!(both.quota && !both.success(false), "{both:?}");
+        assert!(
+            both.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Third-party quota reached")),
+            "{both:?}"
+        );
+        assert!(parse(Runtime::Agy, AGY_THIRD_PARTY, false, "").quota);
+        // The stream cut before its result: the typed diagnostic still names the refusal.
+        let head: String = AGY_THIRD_PARTY
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cut = parse(Runtime::Agy, &head, false, AGY_THIRD_PARTY_ERR);
+        assert!(cut.quota, "{cut:?}");
+        assert!(
+            cut.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("RESOURCE_EXHAUSTED (code 429)")),
+            "{cut:?}"
+        );
+        // Only the typed fields count, and only for agy.
+        let typed = |status: &str, code: u64| {
+            format!(
+                r#"AGY_ERROR: {{"short_error":"quota.rs: 429 passed","status":"{status}","error_code":{code},"code_kind":"http"}}"#
+            )
+        };
+        assert!(!parse(Runtime::Agy, AGY_CRASH, false, &typed("INTERNAL", 500)).quota);
+        assert!(parse(Runtime::Agy, AGY_CRASH, false, &typed("INTERNAL", 429)).quota);
+        assert!(parse(Runtime::Agy, "", false, &typed("RESOURCE_EXHAUSTED", 0)).quota);
+        assert!(!parse(Runtime::Agy, "", false, "AGY_ERROR: not json").quota);
+        assert!(!parse(Runtime::Codex, "", false, AGY_THIRD_PARTY_ERR).quota);
+        // A turn that succeeded is never a refusal, whatever stderr says.
+        assert!(!parse(Runtime::Agy, AGY_OK, true, AGY_THIRD_PARTY_ERR).quota);
     }
 
     /// Carbon's false positives (hgl-ai PR 1): "429" or "quota" in ordinary failures.
