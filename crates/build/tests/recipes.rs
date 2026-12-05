@@ -551,7 +551,7 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
         let win = step_of(&r, &format!("ext-{pkg}-msvc"))
             .run_for(Platform::Windows)
             .unwrap();
-        assert!(win.contains(&format!("\nAdopt\n")), "{win}");
+        assert!(win.contains("\nAdopt\n"), "{win}");
         assert!(
             win.trim_end().ends_with(&format!("BuildExt {pkg}")),
             "{win}"
