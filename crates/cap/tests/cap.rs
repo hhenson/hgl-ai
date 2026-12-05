@@ -393,7 +393,12 @@ fn without_the_address_limit_only_the_watchdog_limits() {
 
 /// A process that left the parent chain (its parent exited) is still in the command's
 /// process group, and the group is signalled (all a macOS reaper has, hgl-ai#10).
+/// The end is triggered by the stopper, not a fixed time limit, so the signal provably
+/// lands after the orphan is in the group: under builder load a short limit can expire
+/// before the script's first line ran, leaving no pid file to read (hgl-ai#894). The
+/// time-limit and stop paths end the tree with the same group signal.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn the_process_group_reaches_an_orphan() {
     for m in methods() {
         let dir = tempfile::tempdir().unwrap();
@@ -403,9 +408,7 @@ fn the_process_group_reaches_an_orphan() {
             pid.display()
         );
         let child = quiet(
-            CapSpec::new(512 * MIB)
-                .with_time(Duration::from_millis(700))
-                .with_kill_after(Duration::from_millis(500)),
+            CapSpec::new(512 * MIB).with_kill_after(Duration::from_millis(500)),
             &sh(&script),
             m,
         )
@@ -413,8 +416,18 @@ fn the_process_group_reaches_an_orphan() {
         .spawn()
         .unwrap();
         assert_eq!(child.pgid(), Some(child.id()));
+        let stop = child.stopper();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !pid.exists() {
+            assert!(
+                Instant::now() < end,
+                "{m:?}: the script never wrote its pid file"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        stop.stop();
         let o = child.wait().unwrap();
-        assert!(o.time_limit, "{m:?} {o:?}");
+        assert!(o.stopped && !o.time_limit, "{m:?} {o:?}");
         let orphan: i32 = std::fs::read_to_string(&pid)
             .unwrap()
             .trim()
