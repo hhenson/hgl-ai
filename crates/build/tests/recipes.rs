@@ -95,9 +95,93 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
     );
 }
 
+/// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
+/// 3.12 suite and the five extension wheels on every platform (the extensions tested on
+/// Linux only), the Linux source distributions and the AddressSanitizer steps. The
+/// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
+/// exactly what remains, and no step runs ctest outside the sanitizer one.
+#[test]
+fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let names = |p| {
+        r.plan(p, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(Platform::Linux),
+        [
+            "deps",
+            "asan-configure",
+            "asan-build",
+            "asan-test",
+            "wheel",
+            "wheel-test",
+            "ext-env",
+            "ext-kafka",
+            "ext-analytics",
+            "ext-web",
+            "ext-persistence",
+            "ext-fabric",
+            "ext-test-kafka",
+            "ext-test-analytics",
+            "ext-test-web",
+            "ext-test-persistence",
+            "ext-test-fabric"
+        ]
+    );
+    assert_eq!(
+        names(Platform::Macos),
+        [
+            "wheel-macos",
+            "wheel-test-macos",
+            "ext-env-macos",
+            "ext-kafka-macos",
+            "ext-analytics-macos",
+            "ext-web-macos",
+            "ext-persistence-macos",
+            "ext-fabric-macos"
+        ]
+    );
+    assert_eq!(
+        names(Platform::Windows),
+        [
+            "msvc-helpers",
+            "msvc-checks",
+            "wheel-msvc",
+            "wheel-test-msvc",
+            "ext-env-msvc",
+            "ext-kafka-msvc",
+            "ext-analytics-msvc",
+            "ext-web-msvc",
+            "ext-persistence-msvc",
+            "ext-fabric-msvc"
+        ]
+    );
+    for s in &r.steps {
+        for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
+            if let Some(run) = s.run_for(p).filter(|_| s.applies(p)) {
+                assert_eq!(
+                    run.contains("ctest "),
+                    s.name == "asan-test",
+                    "{}: only the sanitizer step runs ctest",
+                    s.name
+                );
+            }
+        }
+    }
+    assert!(
+        r.sources.iter().all(|s| s.name != "catch2"),
+        "Catch2 only served the removed tests"
+    );
+}
+
 /// hgl-ai#692 review: Linux steps use the cmake and ninja `deps` provisions, so no
-/// Linux step may need them on the host PATH (that made `configure` not-run on a
-/// host without them). macOS and Windows still check their host tools.
+/// Linux step may need them on the host PATH (that made `asan-configure` not-run on a
+/// host without them). macOS checks its host tools; no other platform has `deps`.
 #[test]
 fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
     use hgl_ai_build::recipe::Need;
@@ -118,69 +202,39 @@ fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
         );
     }
     let mac = r.plan(Platform::Macos, None).unwrap();
-    let configure = mac.iter().find(|s| s.name == "configure-host").unwrap();
-    assert!(
-        host_tool(configure),
-        "macos: configure-host checks host tools"
-    );
+    let wheel = mac.iter().find(|s| s.name == "wheel-macos").unwrap();
+    assert!(host_tool(wheel), "macos: wheel-macos checks host tools");
     for p in [Platform::Macos, Platform::Windows] {
         let plan = r.plan(p, None).unwrap();
         assert!(plan.iter().all(|s| s.name != "deps"), "{p}: no deps step");
     }
 }
 
-/// hgl-ai#636: macOS steps have no network, and AppleClang has no C++20 TZDB. So
-/// configure-host gets date/tz and Catch2 as staged sources, at the directory each
-/// archive unpacks to, and does not use sccache, which cannot write under the step
-/// profile.
-#[test]
-fn hgraph_macos_configure_reads_staged_sources() {
-    use hgl_ai_build::recipe::{Need, source_var};
-    use hgl_ai_proto::build::Platform;
-    let r = hgraph();
-    let configure = r.steps.iter().find(|s| s.name == "configure-host").unwrap();
-    let run = configure.run_for(Platform::Macos).unwrap();
-    assert!(run.contains("-DHGRAPH_ENABLE_COMPILER_CACHE=OFF"), "{run}");
-    for (name, cmake, top) in [("date", "DATE", "date-"), ("catch2", "CATCH2", "Catch2-")] {
-        let src = r.sources.iter().find(|s| s.name == name).unwrap();
-        let tag = src
-            .url
-            .rsplit_once("/v")
-            .unwrap()
-            .1
-            .trim_end_matches(".tar.gz");
-        let want = format!(
-            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=\"${}/{top}{tag}\"",
-            source_var(name)
-        );
-        assert!(run.contains(&want), "{want}: {run}");
-        assert!(configure.needs().contains(&Need::Source(name.into())));
-    }
-    for p in [Platform::Linux, Platform::Windows] {
-        assert!(!configure.applies(p), "{p}");
-    }
-}
-
 /// hgl-ai#636: win128 found no C++ compiler: a step started outside the Visual Studio
-/// developer environment. Every Windows step enters it through the builder's wrapper.
+/// developer environment. The wheel build runs cmake itself, so the Windows wheel step
+/// adopts the environment the builder's wrapper prints, and never runs plain cmake.
 #[test]
-fn hgraph_windows_steps_use_the_msvc_environment() {
+fn hgraph_windows_wheel_enters_the_msvc_environment() {
     use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
     let r = hgraph();
-    let plan = r.plan(Platform::Windows, None).unwrap();
-    let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["configure-msvc", "build-msvc", "test-msvc"]);
-    for s in &plan {
-        let run = s.run_for(Platform::Windows).unwrap();
-        assert!(run.contains("msvc-cmake.cmd "), "{}: {run}", s.name);
-        assert!(
-            !run.contains("ctest ") && !run.starts_with("cmake "),
-            "{}: {run}",
-            s.name
-        );
-    }
-    assert!(plan[0].needs().contains(&Need::Tool("msvc-cmake".into())));
+    let wheel = step_of(&r, "wheel-msvc");
+    let run = wheel.run_for(Platform::Windows).unwrap();
+    let env = run.find("\nAdopt\n").expect("adopts it");
+    let build = run.find("-m build --wheel").expect("builds the wheel");
+    assert!(env < build, "the environment is adopted before the build");
+    assert!(
+        !run.contains("ctest ") && !run.starts_with("cmake "),
+        "{run}"
+    );
+    let helpers = step_of(&r, "msvc-helpers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    assert!(
+        helpers.contains("msvc-cmake.cmd -E environment"),
+        "{helpers}"
+    );
+    assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
 }
 
 /// hgl-ai#692 review: an unbounded `uv pip install` aborted under an address-space
@@ -196,4 +250,507 @@ fn hgraph_deps_bounds_uv_installs_before_installing() {
         .expect("bound exported");
     let install = run.find("uv\" pip install").expect("an install");
     assert!(bound < install, "the bound follows the first install");
+}
+
+/// hgl-ai#1101: macOS builds the release's core wheel (release-platform-wheel.yml,
+/// macos-26) offline. fmt, spdlog and simdjson, which a wheel build always fetches,
+/// and date come from staged sources at the directory each archive unpacks to; the
+/// Python tools come from an SDK venv. The wheel is checked as the release checks it.
+#[test]
+fn hgraph_macos_wheel_mirrors_the_release() {
+    use hgl_ai_build::recipe::{Need, source_var};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let plan = r.plan(Platform::Macos, None).unwrap();
+    let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(&names[..2], ["wheel-macos", "wheel-test-macos"]);
+    let wheel = r.steps.iter().find(|s| s.name == "wheel-macos").unwrap();
+    let run = wheel.run_for(Platform::Macos).unwrap();
+    for flag in [
+        "MACOSX_DEPLOYMENT_TARGET=26.0",
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0",
+        "-DHGRAPH_WARNINGS_AS_ERRORS=ON",
+        "-DHGRAPH_ENABLE_COMPILER_CACHE=OFF",
+        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_date=ON",
+        "CC=/usr/bin/clang CXX=/usr/bin/clang++",
+        "CMAKE_GENERATOR=Ninja",
+        "-m build --wheel --no-isolation --skip-dependency-check",
+        "tools/audit_distribution.py",
+        "-cp312-abi3-",
+        "-macosx_26_0_arm64.whl",
+        "abi3audit\" --strict",
+    ] {
+        assert!(run.contains(flag), "{flag}: {run}");
+    }
+    for (name, cmake, top) in [
+        ("date", "DATE", "date-"),
+        ("fmt", "FMT", "fmt-"),
+        ("spdlog", "SPDLOG", "spdlog-"),
+        ("simdjson", "SIMDJSON", "simdjson-"),
+    ] {
+        let src = r.sources.iter().find(|s| s.name == name).unwrap();
+        let tag = src.url.rsplit_once('/').unwrap().1;
+        let tag = tag.trim_start_matches('v').trim_end_matches(".tar.gz");
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=${}/{top}{tag}",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{want}: {run}");
+        assert!(wheel.needs().contains(&Need::Source(name.into())));
+    }
+    assert!(wheel.needs().contains(&Need::Sdk("hgraph-python".into())));
+    let test = r
+        .steps
+        .iter()
+        .find(|s| s.name == "wheel-test-macos")
+        .unwrap();
+    let run = test.run_for(Platform::Macos).unwrap();
+    assert!(
+        run.contains("-m pytest python/tests -q -m \"not wip\""),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("wheel-macos".into())));
+    for s in [wheel, test] {
+        for p in [Platform::Linux, Platform::Windows] {
+            assert!(!s.applies(p), "{}: {p}", s.name);
+        }
+    }
+}
+
+/// hgl-ai#1101: Windows builds the same wheel through the developer environment, which
+/// the step adopts from msvc-cmake.cmd because the wheel build runs cmake itself. The
+/// release's Windows flags are kept; the suite installs the wheel as the Linux one does.
+#[test]
+fn hgraph_windows_wheel_mirrors_the_release() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let wheel = step_of(&r, "wheel-msvc");
+    let run = full_run(&r, "wheel-msvc", Platform::Windows);
+    for flag in [
+        "msvc-cmake.cmd -E environment",
+        "CMAKE_GENERATOR = \"Ninja\"",
+        "-DHGRAPH_WARNINGS_AS_ERRORS=OFF",
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>",
+        "uv venv --python 3.12",
+        "pyarrow==26.0.0",
+        "-m build --wheel --no-isolation --skip-dependency-check",
+        "-cp312-abi3-",
+        "-win_amd64.whl",
+        "tools/audit_distribution.py",
+        "abi3audit.exe\" --strict",
+    ] {
+        assert!(run.contains(flag), "{flag}: {run}");
+    }
+    assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
+    // uv's directory goes first on PATH, in the helper every other step sources, and no
+    // step needs `tool:uv`, which the non-interactive ssh PATH would fail.
+    let helpers = step_of(&r, "msvc-helpers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    let path = helpers
+        .find("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\"")
+        .expect("uv's directory goes first on PATH");
+    assert!(path < helpers.find("Get-Command uv").unwrap());
+    let test = step_of(&r, "wheel-test-msvc");
+    for s in &r.steps {
+        if s.applies(Platform::Windows) {
+            assert!(!s.needs().contains(&Need::Tool("uv".into())), "{}", s.name);
+            let run = s.run_for(Platform::Windows).unwrap();
+            if s.name != "msvc-helpers" && s.name != "msvc-checks" {
+                assert!(
+                    run.contains(". \"$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1\""),
+                    "{}: sources the helper",
+                    s.name
+                );
+            }
+        }
+    }
+    let run = test.run_for(Platform::Windows).unwrap();
+    assert!(
+        run.contains("uv sync --frozen --all-extras --all-groups"),
+        "{run}"
+    );
+    assert!(
+        run.contains("-m pytest python/tests -q -m \"not wip\""),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("wheel-msvc".into())));
+    for s in [wheel, test] {
+        for p in [Platform::Linux, Platform::Macos] {
+            assert!(!s.applies(p), "{}: {p}", s.name);
+        }
+    }
+}
+
+const PACKAGES: [&str; 5] = ["kafka", "analytics", "web", "persistence", "fabric"];
+
+fn step_of<'a>(r: &'a Recipe, name: &str) -> &'a hgl_ai_build::Step {
+    r.steps
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no step {name}"))
+}
+
+/// A step's script with, on Windows, the helper functions it dot-sources.
+fn full_run(r: &Recipe, name: &str, p: hgl_ai_proto::build::Platform) -> String {
+    let mut text = step_of(r, name).run_for(p).unwrap().to_string();
+    if p == hgl_ai_proto::build::Platform::Windows {
+        for h in ["msvc-helpers", "msvc-checks"] {
+            text.push_str(step_of(r, h).run_for(p).unwrap());
+        }
+    }
+    text
+}
+
+/// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
+/// for now". All three platforms build and audit the five extension wheels, one step
+/// each after one environment step, with persistence before fabric; only Linux runs
+/// their suites (Kafka's integration tier and the Fabric SDK consumer with them); no
+/// source distributions are built. The macOS build is offline: every fetched dependency
+/// is a staged source at the directory its archive unpacks to.
+#[test]
+fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
+    use hgl_ai_build::recipe::{Need, source_var};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    assert!(
+        r.steps.iter().all(|s| !s.name.contains("sdist")),
+        "no sdists"
+    );
+    for (suffix, p, core, tag, env) in [
+        ("", Platform::Linux, "wheel", "linux_x86_64", "ext-env"),
+        (
+            "-macos",
+            Platform::Macos,
+            "wheel-macos",
+            "macosx_26_0_arm64",
+            "ext-env-macos",
+        ),
+        (
+            "-msvc",
+            Platform::Windows,
+            "wheel-msvc",
+            "win_amd64",
+            "ext-env-msvc",
+        ),
+    ] {
+        let env_step = step_of(&r, env);
+        assert!(env_step.needs().contains(&Need::Step(core.into())), "{env}");
+        for pkg in PACKAGES {
+            let name = format!("ext-{pkg}{suffix}");
+            let s = step_of(&r, &name);
+            let run = full_run(&r, &name, p);
+            for want in ["abi3audit", "audit_distribution.py", "--no-isolation", tag] {
+                assert!(run.contains(want), "{name}: {want}");
+            }
+            assert!(!run.contains("pytest"), "{name}: builds, does not test");
+            assert!(
+                !run.contains("build_extension_wheel.py"),
+                "{name}: that tool always tests"
+            );
+            assert!(s.needs().contains(&Need::Step(env.into())), "{name}");
+            for other in [Platform::Linux, Platform::Macos, Platform::Windows] {
+                assert_eq!(s.applies(other), other == p, "{name}: {other}");
+            }
+            let own = format!("extensions/{pkg}/**");
+            let paths = s.paths.as_ref().unwrap_or_else(|| panic!("{name}: paths"));
+            assert!(paths.contains(&own), "{name}: {paths:?}");
+            assert!(paths.contains(&"src/**".to_string()), "{name}: the core");
+        }
+        let fabric = step_of(&r, &format!("ext-fabric{suffix}"));
+        assert!(
+            fabric
+                .needs()
+                .contains(&Need::Step(format!("ext-persistence{suffix}"))),
+            "fabric builds on persistence"
+        );
+        assert!(
+            fabric
+                .paths
+                .as_ref()
+                .unwrap()
+                .contains(&"extensions/persistence/**".to_string())
+        );
+    }
+    // Linux web links the release's pinned private static OpenSSL, not the host's.
+    let run = step_of(&r, "ext-web").run_for(Platform::Linux).unwrap();
+    assert!(run.contains("openssl-3.5.9.tar.gz"), "{run}");
+    assert!(
+        run.contains("603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"),
+        "{run}"
+    );
+    // Tests: Linux only, one step per package.
+    for pkg in PACKAGES {
+        let name = format!("ext-test-{pkg}");
+        let test = step_of(&r, &name);
+        let run = test.run_for(Platform::Linux).unwrap();
+        let suite = format!(
+            "python -m pytest extensions/{pkg}/python/tests -q -m \"not wip and not integration\""
+        );
+        assert!(run.contains(&suite), "{name}: {run}");
+        assert!(test.needs().contains(&Need::Step(format!("ext-{pkg}"))));
+        assert!(!test.applies(Platform::Macos) && !test.applies(Platform::Windows));
+        assert_eq!(
+            run.contains("extensions/kafka/python/tests -q -m integration"),
+            pkg == "kafka",
+            "{name}: Kafka's integration tier"
+        );
+        assert_eq!(
+            run.contains("extensions/fabric/test_package/check.py"),
+            pkg == "fabric",
+            "{name}: the Fabric SDK consumer"
+        );
+    }
+    // macOS: offline, so each fetched dependency is a staged source its package needs.
+    for (pkg, name, cmake, dir) in [
+        ("kafka", "librdkafka", "LIBRDKAFKA", "librdkafka-2.15.0"),
+        (
+            "persistence",
+            "curl",
+            "HGRAPH_PERSISTENCE_CURL",
+            "curl-curl-8_11_1",
+        ),
+        ("web", "curl", "CURL", "curl-curl-8_11_1"),
+        ("web", "nghttp2", "NGHTTP2", "nghttp2-1.64.0"),
+        ("web", "boost", "BOOST", "boost-1.87.0"),
+        ("analytics", "boost-math", "BOOST_MATH", "math-boost-1.91.0"),
+    ] {
+        let s = step_of(&r, &format!("ext-{pkg}-macos"));
+        let run = s.run_for(Platform::Macos).unwrap();
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=${}/{dir}",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{pkg}: {want}");
+        assert!(
+            s.needs().contains(&Need::Source(name.into())),
+            "{pkg}: {name}"
+        );
+        assert!(
+            run.contains("-DFETCHCONTENT_FULLY_DISCONNECTED=ON"),
+            "{pkg}"
+        );
+    }
+    assert!(
+        step_of(&r, "ext-web-macos")
+            .run_for(Platform::Macos)
+            .unwrap()
+            .contains("-DHGRAPH_WEB_FORCE_FETCH_DEPENDENCIES=ON")
+    );
+    assert!(
+        step_of(&r, "ext-analytics-macos")
+            .run_for(Platform::Macos)
+            .unwrap()
+            .contains("-DCMAKE_DISABLE_FIND_PACKAGE_boost_math=ON")
+    );
+    // Windows: the developer environment, and uv's directory first on PATH.
+    for pkg in PACKAGES {
+        let win = step_of(&r, &format!("ext-{pkg}-msvc"))
+            .run_for(Platform::Windows)
+            .unwrap();
+        assert!(win.contains("\nAdopt\n"), "{win}");
+        assert!(
+            win.trim_end().ends_with(&format!("BuildExt {pkg}")),
+            "{win}"
+        );
+    }
+}
+
+/// hgl-ai#1101: the release's Python 3.12 test job also builds the installed Python
+/// extension consumer and the installed native consumer; so do the core wheel's test
+/// steps on every platform.
+#[test]
+fn hgraph_core_wheel_tests_run_the_installed_consumers() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    for (name, p) in [
+        ("wheel-test", Platform::Linux),
+        ("wheel-test-macos", Platform::Macos),
+        ("wheel-test-msvc", Platform::Windows),
+    ] {
+        let run = step_of(&r, name).run_for(p).unwrap();
+        for consumer in [
+            "tests/python_extension_consumer/check.py",
+            "tests/install_consumer/check.py",
+        ] {
+            assert!(run.contains(consumer), "{name}: {consumer}");
+        }
+    }
+}
+
+/// The steps a pull request selects, as the builder's changed-path selection decides
+/// it: a step without `paths` always runs, one with `paths` runs when `git diff` between
+/// the base and the head touches them, or when a selected later step needs it.
+fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> Vec<String> {
+    use hgl_ai_build::recipe::Need;
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(out.status.code().is_some_and(|c| c <= 1), "git {args:?}");
+        out.status.code().unwrap()
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join("README.md"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    for c in changed {
+        let f = dir.path().join(c);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "change").unwrap();
+    }
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "head"]);
+    let mut needed = std::collections::BTreeSet::new();
+    let mut picked = Vec::new();
+    for s in r.plan(p, None).unwrap().into_iter().rev() {
+        let on = match &s.paths {
+            None => true,
+            Some(paths) => {
+                let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
+                let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
+                args.extend(specs.iter().map(String::as_str));
+                git(&args) == 1 || needed.contains(&s.name)
+            }
+        };
+        if on {
+            needed.extend(s.needs().into_iter().filter_map(|n| match n {
+                Need::Step(d) => Some(d),
+                _ => None,
+            }));
+            picked.push(s.name.clone());
+        }
+    }
+    picked.reverse();
+    picked
+}
+
+/// hgl-ai#1101: build only what a change affects. A change confined to one extension
+/// selects its steps and what they need (the environment step; for fabric, persistence's
+/// build) and no other extension's; persistence's change also selects fabric, which
+/// builds on it; a core change, or one to a shared tool, selects every extension; a
+/// change to docs selects none.
+#[test]
+fn hgraph_extension_steps_follow_the_changed_paths() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let ext = |p: Platform, changed: &[&str]| -> Vec<String> {
+        selected(&r, p, changed)
+            .into_iter()
+            .filter(|n| n.starts_with("ext-"))
+            .collect()
+    };
+    for (suffix, p, env) in [
+        ("", Platform::Linux, "ext-env"),
+        ("-macos", Platform::Macos, "ext-env-macos"),
+        ("-msvc", Platform::Windows, "ext-env-msvc"),
+    ] {
+        let mut kafka = vec![env.to_string(), format!("ext-kafka{suffix}")];
+        if p == Platform::Linux {
+            kafka.push("ext-test-kafka".into());
+        }
+        assert_eq!(ext(p, &["extensions/kafka/src/producer.cpp"]), kafka, "{p}");
+        let mut web = vec![env.to_string(), format!("ext-web{suffix}")];
+        if p == Platform::Linux {
+            web.push("ext-test-web".into());
+        }
+        assert_eq!(
+            ext(p, &["extensions/web/python/hgraph_web/x.py"]),
+            web,
+            "{p}"
+        );
+        // Fabric needs persistence's build, but not its tests.
+        let mut fabric = vec![
+            env.to_string(),
+            format!("ext-persistence{suffix}"),
+            format!("ext-fabric{suffix}"),
+        ];
+        if p == Platform::Linux {
+            fabric.push("ext-test-fabric".into());
+        }
+        assert_eq!(ext(p, &["extensions/fabric/include/a.h"]), fabric, "{p}");
+        // Persistence's change reaches fabric, which builds on it.
+        let persistence = ext(p, &["extensions/persistence/src/a.cpp"]);
+        for want in [
+            env,
+            &format!("ext-persistence{suffix}"),
+            &format!("ext-fabric{suffix}"),
+        ] {
+            assert!(persistence.iter().any(|n| n == want), "{p}: {want}");
+        }
+        assert!(
+            persistence
+                .iter()
+                .all(|n| !n.contains("kafka") && !n.contains("web")),
+            "{p}: {persistence:?}"
+        );
+        // The core, and the shared tools and build files, select every extension.
+        for core in [
+            "src/runtime.cpp",
+            "include/hgraph/a.h",
+            "python/hgraph/a.py",
+            "tools/audit_distribution.py",
+            "CMakeLists.txt",
+            "pyproject.toml",
+        ] {
+            let all = ext(p, &[core]);
+            for pkg in PACKAGES {
+                assert!(
+                    all.iter().any(|n| n == &format!("ext-{pkg}{suffix}")),
+                    "{p}: {core} selects {pkg}"
+                );
+            }
+        }
+        assert!(ext(p, &["docs/guide.md"]).is_empty(), "{p}: docs");
+    }
+    // The core wheel itself is always built: the extensions need it.
+    assert!(
+        selected(&r, Platform::Linux, &["extensions/kafka/src/a.cpp"])
+            .contains(&"wheel".to_string())
+    );
+}
+
+/// hgl-ai#1101: a step to a Windows remote is one encoded PowerShell command of at most
+/// 8000 bytes, the step wrapper's environment lines included; wheel-msvc was refused at
+/// 8950. The wrapper below carries 500 characters more environment than the failed run's
+/// measured one, so a step that passes here has that margin.
+#[test]
+fn hgraph_windows_steps_fit_the_remote_command_limit() {
+    use hgl_ai_build::exec::ssh::{Dialect, MAX_COMMAND};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let dir = "C:/hgl-ai/work/jobs/20261205-063201-1cb832";
+    let env: Vec<(String, String)> = [
+        ("HGL_AI_BUILD_ID", "20261205-063201-1cb832".to_string()),
+        ("HGL_AI_SRC", format!("{dir}/src")),
+        ("HGL_AI_BUILD_DIR", format!("{dir}/build")),
+        ("CARGO_TARGET_DIR", format!("{dir}/build/cargo-target")),
+        ("TMPDIR", format!("{dir}/tmp")),
+        ("HGL_AI_MARGIN", "x".repeat(500)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let plan = r.plan(Platform::Windows, None).unwrap();
+    assert!(plan.len() >= 10, "{} Windows steps", plan.len());
+    for s in plan {
+        let script = Dialect::PowerShell.step(
+            &format!("{dir}/src"),
+            &env,
+            s.run_for(Platform::Windows).unwrap(),
+        );
+        let command = Dialect::PowerShell.command(&script);
+        assert!(
+            command.is_ok(),
+            "{}: {command:?} (limit {MAX_COMMAND})",
+            s.name
+        );
+    }
 }
