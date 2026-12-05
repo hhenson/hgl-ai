@@ -914,14 +914,14 @@ impl Trees {
         if file.review {
             return Err(TreeError::Invalid("a review tree has no branch".into()));
         }
-        if file.local() == Some(branch) {
-            return Ok(());
-        }
         if !self.checkout_matches_branch(dir, branch)? {
             return Err(TreeError::BranchBlocked(format!(
                 "the checkout is not on {}",
                 refresh_label(branch)
             )));
+        }
+        if file.local() == Some(branch) {
+            return Ok(());
         }
         if self.adopt(dir, file, branch, None)? {
             return Ok(());

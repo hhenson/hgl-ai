@@ -2675,8 +2675,11 @@ fn set_branch_re_points_a_clean_pushed_checkout_and_refuses_the_rest() {
         .unwrap();
     let src = c.dir.join("src");
     let before = read_task(&c.dir).unwrap();
-    // The checkout is not on the branch named.
+    // The checkout is not on the branch named, the recorded one included (a stale tree).
     e.git.run(&src, ["checkout", "-b", "scratch-x"]).unwrap();
+    let recorded = before.branch.clone().unwrap();
+    assert!(e.trees.set_branch(&c.dir, &mut c.file, &recorded).is_err());
+    assert_eq!(read_task(&c.dir).unwrap(), before);
     assert!(
         e.trees
             .set_branch(&c.dir, &mut c.file, "scratch-y")
