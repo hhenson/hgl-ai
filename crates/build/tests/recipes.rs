@@ -95,8 +95,9 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
     );
 }
 
-/// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel and its
-/// Python 3.12 suite on every platform, and the AddressSanitizer steps on Linux. The
+/// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel, its Python
+/// 3.12 suite and the five extension wheels on every platform (the extensions tested on
+/// Linux only), the Linux source distributions and the AddressSanitizer steps. The
 /// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
 /// exactly what remains, and no step runs ctest outside the sanitizer one.
 #[test]
@@ -118,11 +119,20 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
             "asan-build",
             "asan-test",
             "wheel",
-            "wheel-test"
+            "wheel-test",
+            "sdist",
+            "ext-wheels",
+            "ext-test"
         ]
     );
-    assert_eq!(names(Platform::Macos), ["wheel-macos", "wheel-test-macos"]);
-    assert_eq!(names(Platform::Windows), ["wheel-msvc", "wheel-test-msvc"]);
+    assert_eq!(
+        names(Platform::Macos),
+        ["wheel-macos", "wheel-test-macos", "ext-wheels-macos"]
+    );
+    assert_eq!(
+        names(Platform::Windows),
+        ["wheel-msvc", "wheel-test-msvc", "ext-wheels-msvc"]
+    );
     for s in &r.steps {
         for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
             if let Some(run) = s.run_for(p).filter(|_| s.applies(p)) {
@@ -221,8 +231,8 @@ fn hgraph_macos_wheel_mirrors_the_release() {
     let plan = r.plan(Platform::Macos, None).unwrap();
     let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(
-        &names[names.len() - 2..],
-        ["wheel-macos", "wheel-test-macos"]
+        &names[names.len() - 3..],
+        ["wheel-macos", "wheel-test-macos", "ext-wheels-macos"]
     );
     let wheel = r.steps.iter().find(|s| s.name == "wheel-macos").unwrap();
     let run = wheel.run_for(Platform::Macos).unwrap();
@@ -232,6 +242,7 @@ fn hgraph_macos_wheel_mirrors_the_release() {
         "-DHGRAPH_WARNINGS_AS_ERRORS=ON",
         "-DHGRAPH_ENABLE_COMPILER_CACHE=OFF",
         "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_date=ON",
         "CC=/usr/bin/clang CXX=/usr/bin/clang++",
         "CMAKE_GENERATOR=Ninja",
         "-m build --wheel --no-isolation --skip-dependency-check",
@@ -342,4 +353,114 @@ fn hgraph_windows_wheel_mirrors_the_release() {
             assert!(!s.applies(p), "{}: {p}", s.name);
         }
     }
+}
+
+/// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
+/// for now". All three platforms build and audit the five extension wheels, with
+/// persistence before fabric; only Linux runs their suites; the source distributions
+/// are built on Linux. The macOS build is offline: every fetched dependency is a staged
+/// source at the directory its archive unpacks to.
+#[test]
+fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
+    use hgl_ai_build::recipe::{Need, source_var};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let step = |n: &str| r.steps.iter().find(|s| s.name == n).unwrap();
+    for (name, p, core) in [
+        ("ext-wheels", Platform::Linux, "wheel"),
+        ("ext-wheels-macos", Platform::Macos, "wheel-macos"),
+        ("ext-wheels-msvc", Platform::Windows, "wheel-msvc"),
+    ] {
+        let s = step(name);
+        let run = s.run_for(p).unwrap();
+        assert!(
+            run.contains("for p in kafka analytics web persistence fabric")
+                || run.contains(
+                    "foreach ($p in \"kafka\", \"analytics\", \"web\", \"persistence\", \"fabric\")"
+                ),
+            "{name}: all five, persistence before fabric"
+        );
+        for want in [
+            "abi3audit",
+            "audit_distribution.py",
+            "--no-isolation",
+            "CMAKE_PREFIX_PATH",
+        ] {
+            assert!(run.contains(want), "{name}: {want}");
+        }
+        assert!(!run.contains("pytest"), "{name}: builds, does not test");
+        assert!(s.needs().contains(&Need::Step(core.into())), "{name}");
+        for other in [Platform::Linux, Platform::Macos, Platform::Windows] {
+            assert_eq!(s.applies(other), other == p, "{name}: {other}");
+        }
+    }
+    for (name, p, tag) in [
+        ("ext-wheels", Platform::Linux, "linux_x86_64"),
+        ("ext-wheels-macos", Platform::Macos, "macosx_26_0_arm64"),
+        ("ext-wheels-msvc", Platform::Windows, "win_amd64"),
+    ] {
+        assert!(
+            step(name).run_for(p).unwrap().contains(tag),
+            "{name}: {tag}"
+        );
+    }
+    // Linux web links the release's pinned private static OpenSSL, not the host's.
+    let run = step("ext-wheels").run_for(Platform::Linux).unwrap();
+    assert!(run.contains("openssl-3.5.9.tar.gz"), "{run}");
+    assert!(
+        run.contains("603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a"),
+        "{run}"
+    );
+    assert!(run.contains("if [ \"$p\" = web ]"), "{run}");
+    // Tests: Linux only, one suite per package.
+    let test = step("ext-test");
+    let run = test.run_for(Platform::Linux).unwrap();
+    assert!(run.contains("-m \"not wip and not integration\""), "{run}");
+    assert!(
+        run.contains("for p in kafka analytics web persistence fabric"),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("ext-wheels".into())));
+    assert!(!test.applies(Platform::Macos) && !test.applies(Platform::Windows));
+    // Sdists: Linux only, core and the five extensions.
+    let sdist = step("sdist");
+    let run = sdist.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("for p in kafka analytics persistence fabric web"),
+        "{run}"
+    );
+    assert!(run.contains("python -m build --sdist"), "{run}");
+    assert!(!sdist.applies(Platform::Macos) && !sdist.applies(Platform::Windows));
+    // macOS: offline, so each fetched dependency is a staged source.
+    let mac = step("ext-wheels-macos");
+    let run = mac.run_for(Platform::Macos).unwrap();
+    for flag in [
+        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+        "-DHGRAPH_WEB_FORCE_FETCH_DEPENDENCIES=ON",
+        "-DCMAKE_DISABLE_FIND_PACKAGE_boost_math=ON",
+    ] {
+        assert!(run.contains(flag), "{flag}");
+    }
+    for (name, cmake, dir) in [
+        ("librdkafka", "LIBRDKAFKA", "librdkafka-2.15.0"),
+        ("curl", "CURL", "curl-curl-8_11_1"),
+        ("curl", "HGRAPH_PERSISTENCE_CURL", "curl-curl-8_11_1"),
+        ("nghttp2", "NGHTTP2", "nghttp2-1.64.0"),
+        ("boost", "BOOST", "boost-1.87.0"),
+        ("boost-math", "BOOST_MATH", "math-boost-1.91.0"),
+    ] {
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=${}/{dir}",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{want}");
+        assert!(mac.needs().contains(&Need::Source(name.into())), "{name}");
+    }
+    // Windows: the developer environment, and uv's directory first on PATH.
+    let win = step("ext-wheels-msvc").run_for(Platform::Windows).unwrap();
+    assert!(win.contains("msvc-cmake.cmd -E environment"), "{win}");
+    assert!(
+        win.starts_with("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\""),
+        "{win}"
+    );
 }

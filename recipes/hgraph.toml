@@ -2,15 +2,20 @@
 # GitHub CI stays hgraph's merge gate; these steps let seats validate on a builder.
 #
 # Owner ruling (5 Dec, hgl-ai#1101): the forge builds what a release publishes, and
-# requires only
-#   (a) the release's core wheel with the Python bindings, built on linux, macos and
-#       windows, with its Python suite passing on Python 3.12 (3.12 only: no 3.13 or
-#       3.14 steps), and
-#   (b) the AddressSanitizer steps on linux.
+# requires
+#   (a) the release's core wheel with the Python bindings, the five extension packages
+#       (kafka, analytics, persistence, fabric, web) and, on Linux, the source
+#       distributions, built on linux, macos and windows;
+#   (b) the core wheel's Python 3.12 suite on all three platforms (3.12 only: no 3.13
+#       or 3.14 steps);
+#   (c) the extension packages' tests on Linux only, "for now" (the owner: "build the
+#       extensions but only test on one platform for now"); and
+#   (d) the AddressSanitizer steps on Linux.
 # The plain C++ ctest steps (the native Release configure, build and test on Linux,
 # the macOS configure, build and test, the MSVC configure, build and test) are
-# removed: "mostly a neatness" that takes time. Only what the wheel and ASan steps
-# need stays. The GitHub workflows are unchanged.
+# removed: "mostly a neatness" that takes time. Only what the wheel, extension and
+# ASan steps need stays. The GitHub workflows are unchanged. The machine record of the
+# left-out extension tests on macOS and Windows is hgl-ai#1111's.
 #
 # Linux (hgl-ai#636) follows the Debug AddressSanitizer build of native-cpp.yml's
 # targets and the core wheel of release-platform-wheel.yml with
@@ -47,9 +52,11 @@
 #       abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
 #   date, fmt, spdlog and simdjson, which a wheel build fetches (AppleClang has no
 #   C++20 TZDB, so the project falls back to date/tz), are [[source]]s staged by the
-#   dependency fetch (hgl-ai#636, which needs hgl-ai with recipe sources); the macOS
-#   wheel does not link a Homebrew copy.
-#   Windows (wheel-msvc, wheel-test-msvc) runs in PowerShell on a remote driven by a
+#   dependency fetch (hgl-ai#636, which needs hgl-ai with recipe sources); the core
+#   wheel does not link a Homebrew copy (find_package is disabled for all three). So
+#   are librdkafka, curl, nghttp2, Boost and Boost.Math, which the extensions fetch
+#   (ext-wheels-macos). OpenSSL 3 comes from Homebrew (the extension steps).
+#   Windows (wheel-msvc, wheel-test-msvc, ext-wheels-msvc) runs in PowerShell on a remote driven by a
 #   proxy builder, with the network: uv makes CPython 3.12 environments with the same
 #   pins. uv lives in the builder account's .local\bin, which the non-interactive ssh
 #   PATH lacks, so each step puts it first on PATH (a tool:uv need would be not-run). The developer environment does not persist between steps. msvc-cmake.cmd,
@@ -78,6 +85,31 @@ sha256 = "15a04e69c222eb6c01094b5c7ff8a249b36bb22788d72519646fb85feb267e67"
 name = "simdjson"
 url = "https://codeload.github.com/simdjson/simdjson/tar.gz/refs/tags/v4.6.4"
 sha256 = "b091107844fe928158c5c2265c20360fff312889ddf7ebc4528a0f0f8f2ff9cd"
+
+[[source]]
+name = "librdkafka"
+url = "https://codeload.github.com/confluentinc/librdkafka/tar.gz/refs/tags/v2.15.0"
+sha256 = "259015220cdca708afe838b5aa79ebf1a5fb710fb4179cf918d390aed85d5dbc"
+
+[[source]]
+name = "curl"
+url = "https://codeload.github.com/curl/curl/tar.gz/refs/tags/curl-8_11_1"
+sha256 = "78baef817c33a0a11b990d031a706dc1486f614b581e22949fc101add32c4cc8"
+
+[[source]]
+name = "nghttp2"
+url = "https://codeload.github.com/nghttp2/nghttp2/tar.gz/refs/tags/v1.64.0"
+sha256 = "b452dc69a1fcbc9375389b8b154175d8b7b125cdd713fc426774c2b79a1ebd77"
+
+[[source]]
+name = "boost"
+url = "https://github.com/boostorg/boost/releases/download/boost-1.87.0/boost-1.87.0-cmake.tar.xz"
+sha256 = "7da75f171837577a52bbf217e17f8ea576c7c246e4594d617bfde7fafd408be5"
+
+[[source]]
+name = "boost-math"
+url = "https://codeload.github.com/boostorg/math/tar.gz/refs/tags/boost-1.91.0"
+sha256 = "f10ef790f9feef85273c32a9abde402f9a96f7783df857b8284f1f4358c19099"
 
 [[step]]
 name = "deps"
@@ -217,6 +249,160 @@ parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 needs = ["step:wheel"]
 
+# --- Linux: the source distributions and the five extension packages ---
+
+[[step]]
+# hgl-ai#1101: release-wheels.yml's build-sdist job (core and the five extensions),
+# with the same names, required files and distribution audits.
+name = "sdist"
+run = '''
+set -eu
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
+out="$HGL_AI_BUILD_DIR/sdist"
+rm -rf "${out:?}"
+python -m build --sdist --no-isolation --skip-dependency-check --outdir "$out/core" .
+python tools/audit_distribution.py "$out/core/*.tar.gz"
+for p in kafka analytics persistence fabric web; do
+  python -m build --sdist --no-isolation --skip-dependency-check --outdir "$out/$p" "extensions/$p"
+  python "extensions/$p/tools/audit_distribution.py" "$out/$p/*.tar.gz"
+done
+python - "$out" <<'PY'
+import sys
+import tarfile
+import tomllib
+from pathlib import Path
+
+out = Path(sys.argv[1])
+version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+assert [a.name for a in (out / "core").glob("*.tar.gz")] == [f"hgraph-{version}.tar.gz"]
+REQUIRED = {
+    "kafka": ("include/hgraph/kafka/service.h",),
+    "analytics": ("include/hgraph/analytics/operators.h",),
+    "persistence": ("include/hgraph/persistence/frame_store.h",
+                    "include/hgraph/persistence/recording_store.h"),
+    "fabric": ("include/hgraph/fabric/service.h",),
+    "web": ("include/hgraph/web/service.h",),
+}
+for package, headers in REQUIRED.items():
+    version = tomllib.loads(
+        Path(f"extensions/{package}/pyproject.toml").read_text())["project"]["version"]
+    archives = list((out / package).glob("*.tar.gz"))
+    assert [a.name for a in archives] == [f"hgraph_{package}-{version}.tar.gz"], archives
+    with tarfile.open(archives[0]) as archive:
+        names = set(archive.getnames())
+    root = f"hgraph_{package}-{version}"
+    for required in ("CMakeLists.txt", f"python/hgraph_{package}/__init__.py", *headers):
+        assert f"{root}/{required}" in names, (package, required)
+PY
+'''
+platforms = ["linux"]
+memcap_gb = 16
+time = "40m"
+parser = "lines"
+patterns = { error = ['^(?P<message>.*(AssertionError|Error:|error:).*)'] }
+needs = ["step:deps"]
+
+[[step]]
+# The five extension wheels, built against the core wheel as build-extension-wheel.yml
+# does (kafka, analytics, web, persistence, then fabric, which needs persistence's):
+# the core wheel goes into a venv with the pinned tools and its test extra, and each
+# extension is built, checked (tag, abi3audit --strict, its distribution audit) and
+# installed there. They are host wheels: the release builds them in the manylinux 2.28
+# container and repairs them with auditwheel, which this host cannot do (its glibc is
+# newer), so the tag is linux_x86_64, as the core `wheel` step's is. The host's OpenSSL
+# development files serve kafka and persistence; web gets the release's private static
+# OpenSSL 3.5.9, built once into the cache (sha256 pinned, as the release pins it).
+name = "ext-wheels"
+run = '''
+set -eu
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
+b="$HGL_AI_BUILD_DIR"
+set -- "$b"/dist/hgraph-*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ext-wheels: expected one hgraph wheel, found: $*" >&2; exit 1; }
+core="$1"
+venv="$b/ext-venv"
+vpy="$venv/bin/python"
+rm -rf "${venv:?}" "${b:?}/ext-build"
+uv venv --python 3.12 "$venv"
+uv pip install --python "$vpy" --only-binary :all: build==1.5.0 abi3audit==0.0.26 \
+  scikit-build-core==1.0.3 nanobind==2.13.0 ninja==1.13.0 pyarrow==26.0.0
+uv pip install --python "$vpy" "$core[test]"
+export PATH="$venv/bin:$PATH"
+export CMAKE_GENERATOR=Ninja CMAKE_ARGS=-DHGRAPH_WARNINGS_AS_ERRORS=ON
+CMAKE_PREFIX_PATH=$("$vpy" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+export CMAKE_PREFIX_PATH
+check() { "$vpy" - "$1" "$2" "$3" <<'PY'
+import sys
+from pathlib import Path
+from packaging.tags import Tag
+from packaging.utils import parse_wheel_filename
+wheel, package, platform = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+name, _, _, tags = parse_wheel_filename(wheel.name)
+assert name == f"hgraph-{package}", wheel.name
+assert Tag("cp312", "abi3", platform) in tags, (wheel.name, tags)
+PY
+}
+# The web extension links OpenSSL statically. The release builds a private static
+# OpenSSL for it (the host's static libcrypto may need libraries its image lacks);
+# the same pinned source is built once into the cache and used for web only.
+ossl="$HGRAPH_CACHE/openssl-3.5.9"
+exec 8>"$ossl.lock"
+flock -w 3600 8
+if [ ! -f "$ossl/.complete" ]; then
+  rm -rf "${ossl:?}" "${b:?}/openssl-src"
+  mkdir -p "$b/openssl-src"
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$b/openssl.tar.gz" \
+    https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz
+  echo "603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a  $b/openssl.tar.gz" | sha256sum -c -
+  tar -xzf "$b/openssl.tar.gz" -C "$b/openssl-src"
+  (cd "$b/openssl-src/openssl-3.5.9" && perl Configure no-shared no-module no-tests -fPIC \
+    --prefix="$ossl" --libdir=lib && make -j"$CMAKE_BUILD_PARALLEL_LEVEL" && make install_sw)
+  touch "$ossl/.complete"
+fi
+flock -u 8
+for p in kafka analytics web persistence fabric; do
+  rm -rf "${b:?}/${p:?}-dist"
+  (
+    if [ "$p" = web ]; then
+      export OPENSSL_ROOT_DIR="$ossl" PKG_CONFIG_PATH="$ossl/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
+    "$vpy" -m build --wheel --no-isolation --skip-dependency-check \
+      "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
+  )
+  set -- "$b/$p-dist"/hgraph_$p-*.whl
+  [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ext-wheels: expected one $p wheel, found: $*" >&2; exit 1; }
+  check "$1" "$p" linux_x86_64
+  "$venv/bin/abi3audit" --strict "$1"
+  "$vpy" "extensions/$p/tools/audit_distribution.py" "$1"
+  uv pip install --python "$vpy" --no-deps --force-reinstall "$1"
+done
+'''
+platforms = ["linux"]
+memcap_gb = 64
+time = "150m"
+parser = "gcc"
+needs = ["tool:curl", "tool:flock", "tool:sha256sum", "tool:tar", "tool:perl", "tool:make", "step:wheel"]
+
+[[step]]
+# The extensions' Python suites, on Linux only for now (the owner's choice, hgl-ai#1101).
+name = "ext-test"
+run = '''
+set -eu
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
+b="$HGL_AI_BUILD_DIR"
+export PATH="$b/ext-venv/bin:$PATH"
+for p in kafka analytics web persistence fabric; do
+  python -m pytest "extensions/$p/python/tests" -q -m "not wip and not integration" \
+    --junitxml="$b/pytest-$p.xml"
+done
+'''
+platforms = ["linux"]
+memcap_gb = 32
+time = "60m"
+parser = "junit"
+artifacts = ["$HGL_AI_BUILD_DIR/pytest-kafka.xml", "$HGL_AI_BUILD_DIR/pytest-analytics.xml", "$HGL_AI_BUILD_DIR/pytest-web.xml", "$HGL_AI_BUILD_DIR/pytest-persistence.xml", "$HGL_AI_BUILD_DIR/pytest-fabric.xml"]
+needs = ["step:ext-wheels"]
+
 # --- macOS and Windows: the release wheel (hgl-ai#1101) ---
 
 [[step]]
@@ -231,6 +417,7 @@ export CMAKE_GENERATOR=Ninja CMAKE_BUILD_PARALLEL_LEVEL="$jobs"
 export CMAKE_ARGS="-DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
 -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
 -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_spdlog=ON \
+-DCMAKE_DISABLE_FIND_PACKAGE_date=ON \
 -DFETCHCONTENT_SOURCE_DIR_DATE=$HGL_AI_SOURCE_DATE/date-3.0.4 \
 -DFETCHCONTENT_SOURCE_DIR_FMT=$HGL_AI_SOURCE_FMT/fmt-12.2.0 \
 -DFETCHCONTENT_SOURCE_DIR_SPDLOG=$HGL_AI_SOURCE_SPDLOG/spdlog-1.15.3 \
@@ -329,3 +516,122 @@ time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 needs = ["step:wheel-msvc"]
+
+[[step]]
+# The five extension wheels on macOS, built offline against the core wheel: the fetched
+# curl, nghttp2, librdkafka, Boost and Boost.Math are the pinned [[source]]s, and the web
+# extension is told to fetch rather than adopt a Homebrew copy. The wheels are built and
+# audited, not tested (the owner's choice, hgl-ai#1101). OpenSSL 3 comes from Homebrew
+# (OPENSSL_ROOT_DIR, else `brew --prefix openssl@3`), as the release pins it.
+name = "ext-wheels-macos"
+run = '''
+set -eu
+b="$HGL_AI_BUILD_DIR"
+set -- "$b"/dist/hgraph-*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ext-wheels-macos: expected one hgraph wheel, found: $*" >&2; exit 1; }
+core="$1"
+venv="$b/ext-venv"
+rm -rf "${venv:?}"
+cp -Rc "$HGL_SDK_HGRAPH_PYTHON" "$venv"
+vpy="$venv/bin/python"
+site=$("$vpy" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+"$vpy" -m zipfile -e "$core" "$site"
+ssl="${OPENSSL_ROOT_DIR:-$(brew --prefix openssl@3 2>/dev/null || true)}"
+[ -f "$ssl/include/openssl/ssl.h" ] || { echo "ext-wheels-macos: openssl@3 not found (set OPENSSL_ROOT_DIR)" >&2; exit 1; }
+jobs=$(sysctl -n hw.ncpu); [ "$jobs" -le 8 ] || jobs=8
+export CC=/usr/bin/clang CXX=/usr/bin/clang++ MACOSX_DEPLOYMENT_TARGET=26.0
+export CMAKE_GENERATOR=Ninja CMAKE_BUILD_PARALLEL_LEVEL="$jobs"
+export OPENSSL_ROOT_DIR="$ssl" CMAKE_PREFIX_PATH="$site"
+export CMAKE_ARGS="-DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+-DFETCHCONTENT_FULLY_DISCONNECTED=ON -DHGRAPH_WEB_FORCE_FETCH_DEPENDENCIES=ON \
+-DCMAKE_DISABLE_FIND_PACKAGE_boost_math=ON \
+-DFETCHCONTENT_SOURCE_DIR_LIBRDKAFKA=$HGL_AI_SOURCE_LIBRDKAFKA/librdkafka-2.15.0 \
+-DFETCHCONTENT_SOURCE_DIR_CURL=$HGL_AI_SOURCE_CURL/curl-curl-8_11_1 \
+-DFETCHCONTENT_SOURCE_DIR_HGRAPH_PERSISTENCE_CURL=$HGL_AI_SOURCE_CURL/curl-curl-8_11_1 \
+-DFETCHCONTENT_SOURCE_DIR_NGHTTP2=$HGL_AI_SOURCE_NGHTTP2/nghttp2-1.64.0 \
+-DFETCHCONTENT_SOURCE_DIR_BOOST=$HGL_AI_SOURCE_BOOST/boost-1.87.0 \
+-DFETCHCONTENT_SOURCE_DIR_BOOST_MATH=$HGL_AI_SOURCE_BOOST_MATH/math-boost-1.91.0"
+check() { "$vpy" - "$1" "$2" "$3" <<'PY'
+import sys
+from pathlib import Path
+from packaging.tags import Tag
+from packaging.utils import parse_wheel_filename
+wheel, package, platform = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+name, _, _, tags = parse_wheel_filename(wheel.name)
+assert name == f"hgraph-{package}", wheel.name
+assert Tag("cp312", "abi3", platform) in tags, (wheel.name, tags)
+PY
+}
+for p in kafka analytics web persistence fabric; do
+  rm -rf "${b:?}/${p:?}-dist"
+  "$vpy" -m build --wheel --no-isolation --skip-dependency-check \
+    "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
+  set -- "$b/$p-dist"/hgraph_$p-*.whl
+  [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "ext-wheels-macos: expected one $p wheel, found: $*" >&2; exit 1; }
+  check "$1" "$p" macosx_26_0_arm64
+  "$venv/bin/abi3audit" --strict "$1"
+  "$vpy" "extensions/$p/tools/audit_distribution.py" "$1"
+  "$vpy" -m zipfile -e "$1" "$site"
+done
+'''
+platforms = ["macos"]
+memcap_gb = 64
+time = "150m"
+parser = "clang"
+needs = ["sdk:hgraph-python", "tool:cmake", "tool:ninja", "source:librdkafka", "source:curl", "source:nghttp2", "source:boost", "source:boost-math", "step:wheel-macos"]
+
+[[step]]
+# The five extension wheels on Windows, built against the core wheel in a fresh
+# environment (no test extra: the extensions are not tested here, the owner's choice,
+# hgl-ai#1101). The wheel build calls cmake itself, so the step adopts the developer
+# environment as wheel-msvc does. OpenSSL (static libraries, which kafka and web need)
+# comes from OPENSSL_ROOT_DIR, else the default install directory.
+name = "ext-wheels-msvc"
+run = '''
+$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-wheels-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
+function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
+$b = $env:HGL_AI_BUILD_DIR
+$wheels = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
+if ($wheels.Count -ne 1) { throw "ext-wheels-msvc: expected one hgraph wheel, found $($wheels.Count)" }
+$venv = "$b/ext-venv"
+$py = "$venv/Scripts/python.exe"
+Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue
+Run uv venv --python 3.12 $venv
+Run uv pip install --python $py --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+Run uv pip install --python $py $wheels[0].FullName
+$check = "$b/check_wheel.py"
+Set-Content -Path $check -Value @(
+  "import sys",
+  "from pathlib import Path",
+  "from packaging.tags import Tag",
+  "from packaging.utils import parse_wheel_filename",
+  "wheel, package, platform = Path(sys.argv[1]), sys.argv[2], sys.argv[3]",
+  "name, _, _, tags = parse_wheel_filename(wheel.name)",
+  "assert name == f'hgraph-{package}', wheel.name",
+  "assert Tag('cp312', 'abi3', platform) in tags, (wheel.name, tags)"
+)
+foreach ($l in (& msvc-cmake.cmd -E environment)) {
+  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+}
+$env:PATH = "$venv/Scripts;$env:PATH"
+if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
+$env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
+$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
+foreach ($p in "kafka", "analytics", "web", "persistence", "fabric") {
+  Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
+  Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
+  $built = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
+  if ($built.Count -ne 1) { throw "ext-wheels-msvc: expected one $p wheel, found $($built.Count)" }
+  Run $py $check $built[0].FullName $p win_amd64
+  Run "$venv/Scripts/abi3audit.exe" --strict $built[0].FullName
+  Run $py "extensions/$p/tools/audit_distribution.py" $built[0].FullName
+  Run uv pip install --python $py --no-deps --force-reinstall $built[0].FullName
+}
+'''
+platforms = ["windows"]
+time = "150m"
+parser = "msvc"
+needs = ["tool:msvc-cmake", "tool:git", "step:wheel-msvc"]
