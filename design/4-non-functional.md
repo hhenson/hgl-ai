@@ -59,10 +59,10 @@ runs in milliseconds. The real restart of a real hub is an integration step,
 `hub-integration`, that names the hub's reconnect code. It runs for this change, and not for
 a change to the console.
 
-A change to hgraph has its Python module call functions that the core library does not
-export. Linux and macOS export every symbol, so their builds pass; on Windows the module
-fails to link. hgraph's release publishes a Windows wheel, so its recipe builds that wheel
-on a Windows builder, and the gate waits for its pass. The change goes back to its
+A change to a C++ library has its Python module call functions that the core library does
+not export. Linux and macOS export every symbol, so their builds pass; on Windows the module
+fails to link. The library's release publishes a Windows wheel, so its recipe builds that
+wheel on a Windows builder, and the gate waits for its pass. The change goes back to its
 implementor before it lands, not after a release fails on GitHub.
 
 hgl-ai's release publishes a package for arm64 Linux, and no builder is arm64 Linux. The
@@ -71,7 +71,7 @@ with the date and the reason, and the gate asks for passes on x86_64 Linux and m
 The release still builds the package on GitHub. The choice holds until the owner changes
 it: with the record removed, the package is under 5 and 6 again.
 
-hgraph's release tests its wheels on Python 3.12, 3.13 and 3.14 and runs the plain C++
-tests. The owner chose that the forge runs the 3.12 tests and the AddressSanitizer build
-only. hgraph's recipe records that choice, and GitHub still runs the rest when a release is
-cut.
+That library's release tests its wheels on three Python versions and runs its plain C++
+tests. The owner chose that the forge runs the tests on one Python version and the
+AddressSanitizer build only. The recipe records that choice, and GitHub still runs the rest
+when a release is cut.
