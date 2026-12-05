@@ -1539,19 +1539,17 @@ async fn execute_job(
                     }
                 });
             c.slot = lease.as_ref().map(|lease| lease.path.clone());
-            // Recorded before the directory exists: an incoming builder's cleanup keeps it.
-            // A slot's directory is not under `jobs/`: its lock keeps it.
-            let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = live.add_dir(&mut run, &c.id) {
-                if let Some(lease) = lease {
-                    lease.checkout_failed(ex.as_ref());
+            // A job directory under `jobs/` is recorded before it exists: an incoming
+            // builder's cleanup keeps it. A slot's is not under `jobs/`; its lock keeps it.
+            if lease.is_none() {
+                let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = live.add_dir(&mut run, &c.id) {
+                    return (
+                        Err(Prep::NotRun(format!("recording the job directory: {e}"))),
+                        None,
+                    );
                 }
-                return (
-                    Err(Prep::NotRun(format!("recording the job directory: {e}"))),
-                    None,
-                );
             }
-            drop(run);
             match ex.prepare(&c) {
                 Ok(ws) => (Ok(ws), lease),
                 Err(e) => {

@@ -189,9 +189,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
     one (`--builder LABEL` to choose); an unreachable one holds the job until it is back.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
-    to merge onto). The builder checks it out under `<work_root>/builder/jobs/` from its
-    clone in `clones/<repo>` (submodules too), runs the recipe, and removes the checkout
-    (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
+    to merge onto). The builder checks it out in the change's build slot (below), or under
+    `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
+    (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
+    and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder

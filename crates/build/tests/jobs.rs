@@ -2239,7 +2239,8 @@ fn job_dirs(r: &Rig, id: &str) -> Vec<String> {
 /// the outgoing process; a build queued during the handover runs on the incoming one with
 /// the new configuration, beside it (both within `concurrency` 2); the label is `active`
 /// throughout and its record names the outgoing builder while it finishes; no job runs
-/// twice and the two use different cache slots.
+/// twice, and the two, builds of one change, use different build slots (hgl-ai#1064):
+/// the incoming builder never takes the slot the outgoing one holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -2269,13 +2270,14 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
 
     let mut long = r.job("20261205-090000-aaaaaa", &r.heads[0]);
     long.steps = Some(vec!["long".into()]);
-    r.send(&long).await;
+    long.issue = 7;
+    send_pr(&r, &long).await;
     until("the long build did not start", || async {
         marks(&r).iter().any(|m| m.starts_with("long "))
     })
     .await;
-    let outgoing_dirs = job_dirs(&r, &long.id);
-    assert_eq!(outgoing_dirs.len(), 1, "{outgoing_dirs:?}");
+    // It checks out in a build slot, not under `jobs/`: the slot's lock keeps it.
+    assert_eq!(job_dirs(&r, &long.id), Vec::<String>::new());
 
     // The new configuration, in the incoming builder, which waits for the label.
     let mut next = r.cfg.clone();
@@ -2296,7 +2298,8 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
 
     let mut quick = r.job("20261205-090001-bbbbbb", &r.heads[1]);
     quick.steps = Some(vec!["quick".into()]);
-    r.send(&quick).await;
+    quick.issue = 7;
+    send_pr(&r, &quick).await;
     let mut states = Vec::new();
     let quick_done = r.receipt(&quick.id).await;
     assert_eq!(quick_done.status, BuildStatus::Pass, "{quick_done:?}");
@@ -2319,10 +2322,15 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
         r.svc.as_ref().is_some_and(|h| !h.is_finished()),
         "the outgoing builder still runs"
     );
-    // The incoming build neither reused nor removed the slot the outgoing one holds.
-    assert!(outgoing_dirs[0].starts_with("cache-"), "{outgoing_dirs:?}");
-    let held = r.root.join("work/builder/jobs").join(&outgoing_dirs[0]);
-    assert!(held.join("src/f.txt").is_file(), "{}", held.display());
+    // The same change: the incoming build neither reused nor removed the slot the
+    // outgoing one holds, which still has the first head checked out.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
+    let mut heads: Vec<String> = std::fs::read_dir(&slots)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path().join("src/f.txt")).unwrap())
+        .collect();
+    heads.sort();
+    assert_eq!(heads, ["one\n", "two\n"]);
 
     std::fs::write(r.root.join("go"), "").unwrap();
     let long_done = r.receipt(&long.id).await;
