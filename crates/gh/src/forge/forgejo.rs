@@ -34,7 +34,6 @@ mod land;
 mod numstat;
 pub(crate) use fleet::ForgejoFleet;
 mod reads;
-pub mod transport;
 mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,7 +51,7 @@ use crate::exec;
 use crate::merge::Submission;
 use crate::{Error, Result, invalid};
 
-use super::github::continuation_in_scope;
+use super::http::{self, Reply, Request, Transport};
 use super::{
     ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
@@ -61,7 +60,6 @@ use super::{
     TierPullSnapshot,
 };
 use crate::guard::Guard;
-use transport::{Accept, Reply, Transport};
 
 /// Items asked for per page (Forgejo's default `MAX_RESPONSE_ITEMS`).
 const PAGE_LIMIT: usize = 50;
@@ -92,6 +90,20 @@ fn resp(what: &str, msg: &str) -> Error {
 
 fn not_found(what: &str) -> Error {
     resp(what, "HTTP 404 not found")
+}
+
+/// A read's status: `Ok(true)` for 200, `Ok(false)` for 404, an error for any other.
+fn read_status(what: &str, reply: &Reply) -> Result<bool> {
+    match reply.status {
+        200 => Ok(true),
+        404 => Ok(false),
+        401 | 403 => Err(Error::Auth(format!(
+            "the forge refused the read credential for {what} (HTTP {})",
+            reply.status
+        ))),
+        429 => Err(Error::RateLimited(format!("forge {what}"))),
+        status => Err(resp(what, &format!("HTTP {status}"))),
+    }
 }
 
 fn incomplete(msg: &str) -> Error {
@@ -533,7 +545,7 @@ fn system_now() -> i64 {
 impl<'a> ForgejoForge<'a> {
     /// Construct from a resolved working repository and private role credential, over HTTP.
     pub fn from_resolved(resolved: ResolvedRepo, credential: RoleCredential) -> Result<Self> {
-        Self::with_transport(Arc::new(transport::Http::new()?), resolved, credential)
+        Self::with_transport(Arc::new(http::Http::new()?), resolved, credential)
     }
 
     /// Construct over `transport` (scripted in tests).
@@ -627,35 +639,35 @@ impl<'a> ForgejoForge<'a> {
         format!("{}/{}", self.api_base(), relative.trim_start_matches('/'))
     }
 
+    /// The `Authorization` header's value for a read.
+    fn read_authorization(&self) -> Result<String> {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| Error::Auth("no forge read credential for this repository".into()))?;
+        Ok(format!("token {token}"))
+    }
+
     /// One authenticated read. `Ok(None)` is HTTP 404; any status but 200 and 404 is an
     /// error (a partial 206 included). Errors carry no reply body.
     async fn fetch(
         &self,
         url: &str,
-        accept: Accept,
+        accept: &str,
         max: usize,
         what: &str,
     ) -> Result<Option<Reply>> {
-        let token = self
-            .token
-            .as_deref()
-            .ok_or_else(|| Error::Auth("no forge read credential for this repository".into()))?;
-        let reply = self.transport.get(url, accept, Some(token), max).await?;
-        match reply.status {
-            200 => Ok(Some(reply)),
-            404 => Ok(None),
-            401 | 403 => Err(Error::Auth(format!(
-                "the forge refused the read credential for {what} (HTTP {})",
-                reply.status
-            ))),
-            429 => Err(Error::RateLimited(format!("forge {what}"))),
-            status => Err(resp(what, &format!("HTTP {status}"))),
-        }
+        let authorization = self.read_authorization()?;
+        let reply = self
+            .transport
+            .send(Request::get(url, accept, Some(&authorization), max))
+            .await?;
+        Ok(read_status(what, &reply)?.then_some(reply))
     }
 
     async fn get_opt(&self, what: &str, relative: &str, max: usize) -> Result<Option<Value>> {
         match self
-            .fetch(&self.url(relative), Accept::Json, max, what)
+            .fetch(&self.url(relative), http::JSON, max, what)
             .await?
         {
             None => Ok(None),
@@ -682,70 +694,57 @@ impl<'a> ForgejoForge<'a> {
     /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404.
     async fn list_opt(&self, what: &str, relative: &str) -> Result<Option<Vec<Value>>> {
         let sep = if relative.contains('?') { '&' } else { '?' };
-        let mut next = Some(self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}")));
+        let first = self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}"));
+        let authorization = self.read_authorization()?;
         let mut items = Vec::new();
         let mut ids = BTreeSet::new();
         let mut total: Option<usize> = None;
-        let mut bytes = 0usize;
-        let mut pages = 0usize;
-        while let Some(url) = next.take() {
-            pages += 1;
-            if pages > exec::MAX_PAGES {
-                return Err(resp(what, "too many pages"));
-            }
-            let Some(reply) = self.fetch(&url, Accept::Json, MAX_JSON, what).await? else {
-                if pages == 1 {
-                    return Ok(None);
+        let found = http::read_pages(
+            &*self.transport,
+            Request::get(&first, http::JSON, Some(&authorization), MAX_JSON),
+            http::Paging {
+                what,
+                scope: self.api_base(),
+                max_pages: http::MAX_PAGES,
+                max_total: MAX_LIST,
+            },
+            |reply| read_status(what, reply),
+            |reply| {
+                let count = reply
+                    .header("x-total-count")
+                    .and_then(|t| t.trim().parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        resp(what, "no X-Total-Count; the list cannot be shown complete")
+                    })?;
+                if total.replace(count).is_some_and(|prev| prev != count) {
+                    return Err(resp(what, "X-Total-Count changed between pages"));
                 }
-                return Err(resp(what, "a continuation page is missing"));
-            };
-            bytes = bytes.saturating_add(reply.body.len());
-            if bytes > MAX_LIST {
-                return Err(Error::ResponseTooLarge);
-            }
-            let count = reply
-                .total_count
-                .as_deref()
-                .and_then(|t| t.trim().parse::<usize>().ok())
-                .ok_or_else(|| resp(what, "no X-Total-Count; the list cannot be shown complete"))?;
-            if total.replace(count).is_some_and(|prev| prev != count) {
-                return Err(resp(what, "X-Total-Count changed between pages"));
-            }
-            let page = match serde_json::from_str::<Value>(&reply.body) {
-                Ok(Value::Array(page)) => page,
-                // An empty list some endpoints (an issue's timeline) give as `null`.
-                Ok(Value::Null) if count == 0 => Vec::new(),
-                _ => return Err(resp(what, "page is not a JSON array")),
-            };
-            if page.is_empty() && items.len() < count {
-                return Err(resp(what, "empty page before the list was complete"));
-            }
-            for item in page {
-                if let Some(id) = item.get("id").and_then(Value::as_u64)
-                    && !ids.insert(id)
-                {
-                    return Err(resp(what, "an item repeats across pages"));
+                let page = match serde_json::from_str::<Value>(&reply.body) {
+                    Ok(Value::Array(page)) => page,
+                    // An empty list some endpoints (an issue's timeline) give as `null`.
+                    Ok(Value::Null) if count == 0 => Vec::new(),
+                    _ => return Err(resp(what, "page is not a JSON array")),
+                };
+                if page.is_empty() && items.len() < count {
+                    return Err(resp(what, "empty page before the list was complete"));
                 }
-                items.push(item);
-            }
-            if items.len() > count {
-                return Err(resp(what, "more items than X-Total-Count"));
-            }
-            next = match reply.link.as_deref() {
-                Some(link) => crate::forge::http::parse_next_links(link)
-                    .map_err(|_| resp(what, "malformed Link header"))?
-                    .into_iter()
-                    .next(),
-                None => None,
-            };
-            if let Some(n) = &next
-                && !continuation_in_scope(self.api_base(), n)
-            {
-                return Err(resp(
-                    what,
-                    "the next page is outside the configured API base; not followed",
-                ));
-            }
+                for item in page {
+                    if let Some(id) = item.get("id").and_then(Value::as_u64)
+                        && !ids.insert(id)
+                    {
+                        return Err(resp(what, "an item repeats across pages"));
+                    }
+                    items.push(item);
+                }
+                if items.len() > count {
+                    return Err(resp(what, "more items than X-Total-Count"));
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        if !found {
+            return Ok(None);
         }
         if Some(items.len()) != total {
             return Err(resp(
@@ -763,14 +762,13 @@ impl<'a> ForgejoForge<'a> {
             "{api}/commits?sha={from}&not={not}&limit=1&stat=false&verification=false&files=false"
         ));
         let Some(reply) = self
-            .fetch(&url, Accept::Json, MAX_JSON, "commit count")
+            .fetch(&url, http::JSON, MAX_JSON, "commit count")
             .await?
         else {
             return Ok(None);
         };
         let count = reply
-            .total_count
-            .as_deref()
+            .header("x-total-count")
             .and_then(|t| t.trim().parse::<usize>().ok())
             .ok_or_else(|| resp("commit count", "no X-Total-Count"))?;
         // The limit-one page must agree with the count: empty for zero, one commit
@@ -860,12 +858,12 @@ impl<'a> ForgejoForge<'a> {
         let mut entries = Vec::new();
         let mut paths = BTreeSet::new();
         let mut total: Option<usize> = None;
-        for page in 1..=exec::MAX_PAGES {
+        for page in 1..=http::MAX_PAGES {
             let url = self.url(&format!(
                 "{api}/git/trees/{sha}?per_page={TREE_PAGE}&page={page}{}",
                 if recursive { "&recursive=true" } else { "" }
             ));
-            let Some(reply) = self.fetch(&url, Accept::Json, MAX_JSON, what).await? else {
+            let Some(reply) = self.fetch(&url, http::JSON, MAX_JSON, what).await? else {
                 if page == 1 {
                     return Ok(None);
                 }
@@ -1726,7 +1724,7 @@ impl Forge for ForgejoForge<'_> {
     async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
         let api = self.repo_api(repo)?;
         let url = self.url(&format!("{api}/pulls/{number}.diff"));
-        self.fetch(&url, Accept::Diff, MAX_DIFF, "pull request diff")
+        self.fetch(&url, http::TEXT, MAX_DIFF, "pull request diff")
             .await?
             .map(|r| r.body)
             .ok_or_else(|| not_found("pull request diff"))
@@ -1835,12 +1833,12 @@ impl Forge for ForgejoForge<'_> {
         let mut runs: Vec<CheckRun> = Vec::new();
         let mut contexts = BTreeSet::new();
         let mut total: Option<usize> = None;
-        for page in 1..=exec::MAX_PAGES {
+        for page in 1..=http::MAX_PAGES {
             let url = self.url(&format!(
                 "{api}/commits/{head}/status?limit={PAGE_LIMIT}&page={page}"
             ));
             let reply = self
-                .fetch(&url, Accept::Json, MAX_JSON, what)
+                .fetch(&url, http::JSON, MAX_JSON, what)
                 .await?
                 .ok_or_else(|| not_found(what))?;
             let v: Value =
@@ -1850,7 +1848,7 @@ impl Forge for ForgejoForge<'_> {
                 Some(Value::Null) | None => &[],
                 _ => return Err(resp(what, "malformed statuses")),
             };
-            let header = match reply.total_count.as_deref() {
+            let header = match reply.header("x-total-count") {
                 None => None,
                 Some(t) => Some(
                     t.trim()

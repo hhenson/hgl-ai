@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::forge::forgejo::ForgejoForge;
-use crate::forge::forgejo::transport::{Accept, Boxed, Method, Reply, Transport};
+use crate::forge::http::{Boxed, Method, Reply, Request, Transport};
 #[cfg(feature = "integration-tests")]
 use crate::forge::{
     BranchPull, BranchPulls, CommentRecord, HeadCommit, IssueSummary, OpenPull, OpenPullEvidence,
@@ -341,12 +341,8 @@ impl Fake {
     }
 
     fn page(items: Vec<Value>, total: usize) -> Reply {
-        Reply {
-            status: 200,
-            total_count: Some(total.to_string()),
-            body: Value::Array(items).to_string(),
-            ..Reply::default()
-        }
+        Reply::new(200, Value::Array(items).to_string())
+            .with_header("x-total-count", total.to_string())
     }
 
     fn run_hooks(hooks: &mut Vec<(usize, Hook)>, count: usize) -> Vec<Hook> {
@@ -592,25 +588,13 @@ fn rel(url: &str) -> String {
 }
 
 impl Transport for Fake {
-    fn get<'a>(
-        &'a self,
-        url: &'a str,
-        _accept: Accept,
-        _token: Option<&'a str>,
-        _max: usize,
-    ) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move { Ok(self.read(&rel_query(url))) })
-    }
-
-    fn send<'a>(
-        &'a self,
-        method: Method,
-        url: &'a str,
-        body: Option<&'a Value>,
-        _token: &'a str,
-        _max: usize,
-    ) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move { Ok(self.write(method, &rel(url), body)) })
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        Box::pin(async move {
+            Ok(match request.method {
+                Method::Get => self.read(&rel_query(request.url)),
+                method => self.write(method, &rel(request.url), request.body),
+            })
+        })
     }
 }
 

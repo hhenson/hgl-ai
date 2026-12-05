@@ -1491,7 +1491,7 @@ pub async fn get_list<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
 }
 
 /// The most pages one paginated read follows.
-pub(crate) const MAX_PAGES: usize = 1000;
+pub(crate) const MAX_PAGES: usize = crate::forge::http::MAX_PAGES;
 
 /// Every page of a paginated read (GET), each as returned: one `gh api --include` per page,
 /// the next named by the answer's `Link` header, so a runner that checks before each call

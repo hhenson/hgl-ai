@@ -10,7 +10,7 @@
 
 pub mod forgejo;
 pub mod github;
-pub(crate) mod http;
+pub mod http;
 pub(crate) mod write;
 
 pub use write::{
@@ -1392,7 +1392,7 @@ pub fn for_resolved<'a, G: Gh>(
 #[cfg(test)]
 pub(crate) mod test_transport {
     tokio::task_local! {
-        pub(crate) static CURRENT: std::sync::Arc<dyn super::forgejo::transport::Transport>;
+        pub(crate) static CURRENT: std::sync::Arc<dyn super::http::Transport>;
     }
 }
 

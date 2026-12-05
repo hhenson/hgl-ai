@@ -1,0 +1,288 @@
+//! The one [`Transport`] (CRATE-2): a [`Request`] in; status, headers and a bounded body
+//! out. The authorization header's value and the media type are the provider's.
+//!
+//! Neither a request's nor a reply's [`Debug`](std::fmt::Debug) form, nor an error, carries
+//! the authorization, a body, or a URL's userinfo, query or fragment.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+use crate::{Error, Result};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest header value kept in a [`Reply`].
+const MAX_HEADER: usize = 4096;
+
+/// The JSON media type.
+pub const JSON: &str = "application/json";
+/// A unified diff's media type.
+pub const TEXT: &str = "text/plain";
+
+pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// A request's HTTP method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+    Patch,
+    Put,
+    Delete,
+}
+
+impl Method {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Patch => "PATCH",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+/// One request to an absolute URL. A reply body longer than `max` bytes is
+/// [`Error::ResponseTooLarge`].
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    pub method: Method,
+    pub url: &'a str,
+    /// The `Accept` header's value.
+    pub accept: &'a str,
+    /// The `Authorization` header's whole value (the provider's scheme and its token).
+    pub authorization: Option<&'a str>,
+    /// A JSON body.
+    pub body: Option<&'a serde_json::Value>,
+    pub max: usize,
+}
+
+impl<'a> Request<'a> {
+    /// A `GET` of `url`, read as `accept`.
+    pub fn get(url: &'a str, accept: &'a str, authorization: Option<&'a str>, max: usize) -> Self {
+        Self {
+            method: Method::Get,
+            url,
+            accept,
+            authorization,
+            body: None,
+            max,
+        }
+    }
+
+    /// A write with an optional JSON body, read as JSON.
+    pub fn write(
+        method: Method,
+        url: &'a str,
+        body: Option<&'a serde_json::Value>,
+        authorization: Option<&'a str>,
+        max: usize,
+    ) -> Self {
+        Self {
+            method,
+            url,
+            accept: JSON,
+            authorization,
+            body,
+            max,
+        }
+    }
+
+    /// The same request to `url` (a next page).
+    pub fn at<'b>(&self, url: &'b str) -> Request<'b>
+    where
+        'a: 'b,
+    {
+        Request { url, ..*self }
+    }
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("url", &redact_url(self.url))
+            .field("accept", &self.accept)
+            .field("authorization", &self.authorization.map(|_| "<redacted>"))
+            .field("body", &self.body.map(|_| "<redacted>"))
+            .field("max", &self.max)
+            .finish()
+    }
+}
+
+/// `url` without its userinfo, query and fragment: what a [`Debug`](fmt::Debug) form may
+/// show of it.
+pub(crate) fn redact_url(url: &str) -> String {
+    let (head, dropped) = match url.find(['?', '#']) {
+        Some(i) => (&url[..i], true),
+        None => (url, false),
+    };
+    let (scheme, rest) = match head.find("://") {
+        Some(i) => (&head[..i + 3], &head[i + 3..]),
+        None => ("", head),
+    };
+    let end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let mut out = format!("{scheme}{host}{}", &rest[end..]);
+    if dropped {
+        out.push_str("?<redacted>");
+    }
+    out
+}
+
+/// A reply: the status, the headers (names in lower case, values cut to 4096 characters,
+/// those that are not text left out), and at most the requested body bytes.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Reply {
+    pub fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    /// The reply with header `name` set to `value` added.
+    pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_ascii_lowercase(), value.into()));
+        self
+    }
+
+    /// The first value of header `name`, if any.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl fmt::Debug for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reply")
+            .field("status", &self.status)
+            .field(
+                "headers",
+                &self.headers.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+            )
+            .field("body", &format_args!("<{} bytes>", self.body.len()))
+            .finish()
+    }
+}
+
+/// Sends one request. A transport that cannot make a request refuses with
+/// [`Error::Unsupported`].
+pub trait Transport: Send + Sync {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>>;
+}
+
+/// The real transport: `reqwest`, no redirects (a token never follows one), a time limit.
+pub struct Http {
+    client: reqwest::Client,
+}
+
+impl Http {
+    pub fn new() -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("hgl-ai/", env!("CARGO_PKG_VERSION")))
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| transport_error("cannot build an HTTP client"))?;
+        Ok(Self { client })
+    }
+}
+
+fn transport_error(msg: &str) -> Error {
+    Error::Response {
+        what: "forge request".into(),
+        msg: msg.into(),
+    }
+}
+
+impl Transport for Http {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
+        Box::pin(async move {
+            let method = match request.method {
+                Method::Get => reqwest::Method::GET,
+                Method::Post => reqwest::Method::POST,
+                Method::Patch => reqwest::Method::PATCH,
+                Method::Put => reqwest::Method::PUT,
+                Method::Delete => reqwest::Method::DELETE,
+            };
+            let mut req = self
+                .client
+                .request(method, request.url)
+                .header(reqwest::header::ACCEPT, request.accept);
+            if let Some(authorization) = request.authorization {
+                req = req.header(reqwest::header::AUTHORIZATION, authorization);
+            }
+            if let Some(body) = request.body {
+                req = req
+                    .header(reqwest::header::CONTENT_TYPE, JSON)
+                    .body(serde_json::to_vec(body).map_err(|_| transport_error("bad body"))?);
+            }
+            exchange(req, request.max).await
+        })
+    }
+}
+
+/// The headers a [`Reply`] carries: for each name, its first value on the wire, cut to
+/// [`MAX_HEADER`] characters. A name whose first value is not text is left out, never
+/// answered by a later value of the same name.
+pub(crate) fn reply_headers(map: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    map.keys()
+        .filter_map(|name| {
+            let value = map.get(name)?.to_str().ok()?;
+            Some((
+                name.as_str().to_owned(),
+                value.chars().take(MAX_HEADER).collect(),
+            ))
+        })
+        .collect()
+}
+
+/// Send `req` and read at most `max` bytes of its reply.
+async fn exchange(req: reqwest::RequestBuilder, max: usize) -> Result<Reply> {
+    let mut resp = req.send().await.map_err(|e| {
+        transport_error(if e.is_timeout() {
+            "timed out"
+        } else if e.is_connect() {
+            "cannot connect"
+        } else {
+            "request failed"
+        })
+    })?;
+    let status = resp.status().as_u16();
+    let headers = reply_headers(resp.headers());
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(Error::ResponseTooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| transport_error("reading the reply failed"))?
+    {
+        if body.len() + chunk.len() > max {
+            return Err(Error::ResponseTooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(body).map_err(|_| transport_error("reply is not UTF-8"))?;
+    Ok(Reply {
+        status,
+        headers,
+        body,
+    })
+}

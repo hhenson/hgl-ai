@@ -10,3 +10,6 @@
   periods) run on paused Tokio time (`start_paused`/`advance`) or an injected
   clock; real-time and real-process cases live in the `integration-tests`
   tier; condition waits use generous watchdogs, never tight deadlines.
+  `ci/check-test-time.py` holds the ratchet on real time and real processes
+  in the unit tier (hgl-ai#1072): a new sleep, wall-clock read or process
+  start in unit-tier tests needs a baseline entry, and a count never rises.

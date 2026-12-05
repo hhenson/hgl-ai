@@ -17,7 +17,7 @@ use std::hash::{BuildHasher, Hasher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::transport::Boxed;
+use crate::forge::http::Boxed;
 use crate::{Error, Result};
 
 /// One thread's record.

@@ -17,7 +17,7 @@ use crate::forge::Fence;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::findings::memory::Memory;
 use crate::forge::forgejo::findings::{self, ThreadKey};
-use crate::forge::forgejo::transport::{Accept, Boxed, Method, Reply, Transport};
+use crate::forge::http::{Boxed, Method, Reply, Request as HttpRequest, Transport};
 use crate::forge::write::conformance::{self as wc, Fact, Harness, Run};
 use crate::forge::{
     BranchMerge, ForgeWrite, GitlinkCommit, NewPullRequest, Rerun, ThreadReply, ThreadResolution,
@@ -168,12 +168,8 @@ impl Fake {
     }
 
     fn page(items: Vec<Value>) -> Reply {
-        Reply {
-            status: 200,
-            total_count: Some(items.len().to_string()),
-            body: Value::Array(items).to_string(),
-            ..Reply::default()
-        }
+        let total = items.len().to_string();
+        Reply::new(200, Value::Array(items).to_string()).with_header("x-total-count", total)
     }
 
     fn read(&self, path: &str) -> Reply {
@@ -266,12 +262,14 @@ impl Fake {
             p if p.starts_with(&format!("{R}/commits/")) && p.ends_with("/status") => {
                 let head = &p[format!("{R}/commits/").len()..p.len() - "/status".len()];
                 let n = s.statuses.len();
-                Reply {
-                    total_count: (n > 0).then(|| n.to_string()),
-                    ..Self::json(
-                        200,
-                        json!({"sha": head, "total_count": n, "statuses": s.statuses.clone()}),
-                    )
+                let reply = Self::json(
+                    200,
+                    json!({"sha": head, "total_count": n, "statuses": s.statuses.clone()}),
+                );
+                if n > 0 {
+                    reply.with_header("x-total-count", n.to_string())
+                } else {
+                    reply
                 }
             }
             _ => Self::json(599, json!({"unscripted": path})),
@@ -413,25 +411,13 @@ fn rel(url: &str) -> String {
 }
 
 impl Transport for Fake {
-    fn get<'a>(
-        &'a self,
-        url: &'a str,
-        _accept: Accept,
-        _token: Option<&'a str>,
-        _max: usize,
-    ) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move { Ok(self.read(&rel(url))) })
-    }
-
-    fn send<'a>(
-        &'a self,
-        method: Method,
-        url: &'a str,
-        body: Option<&'a Value>,
-        _token: &'a str,
-        _max: usize,
-    ) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move { self.write(method, &rel(url), body) })
+    fn send<'a>(&'a self, request: HttpRequest<'a>) -> Boxed<'a, Result<Reply>> {
+        Box::pin(async move {
+            match request.method {
+                Method::Get => Ok(self.read(&rel(request.url))),
+                method => self.write(method, &rel(request.url), request.body),
+            }
+        })
     }
 }
 

@@ -27,7 +27,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_websockets::Message;
 
 use retry::{Backoff, RetryAfter};
-use web::{Bot, Marker, Web};
+use web::{ApiError, Bot, Marker, Web};
 
 const FEED_POLL: Duration = Duration::from_secs(5);
 const HEALTHY: Duration = Duration::from_secs(60);
@@ -360,6 +360,8 @@ struct Post<'a> {
     parent: Option<&'a str>,
     text: &'a str,
     blocks: &'a [Value],
+    /// Posted without blocks when Slack permanently refuses the blocks.
+    fallback: &'a str,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -713,10 +715,19 @@ impl<'a> Adapter<'a> {
                 .context("Slack delivery timed out")
                 .and_then(|result| result);
             if let Err(error) = delivery {
-                let delay = retries.delay(Some(&error));
-                tracing::warn!(seq = message.seq, ?delay, "Slack delivery pending: {error}");
-                message.nak(delay).await?;
-                sleep(delay).await;
+                if ApiError::permanent(&error) {
+                    tracing::error!(
+                        seq = message.seq,
+                        "Slack delivery refused permanently; acknowledging: {error}"
+                    );
+                    message.ack().await?;
+                    retries = Backoff::default();
+                } else {
+                    let delay = retries.delay(Some(&error));
+                    tracing::warn!(seq = message.seq, ?delay, "Slack delivery pending: {error}");
+                    message.nak(delay).await?;
+                    sleep(delay).await;
+                }
             } else {
                 message.ack().await?;
                 retries = Backoff::default();
@@ -783,6 +794,7 @@ impl<'a> Adapter<'a> {
                     None => (self.cfg.channel.as_str(), None),
                 };
                 let text = root_text(&thread, parent.is_none());
+                let fallback = format!("{text}\n\n{link}");
                 let mut blocks = interaction::root_blocks(&thread, &text);
                 blocks.push(interaction::console_link(&link));
                 let ts = self
@@ -794,6 +806,7 @@ impl<'a> Adapter<'a> {
                             parent: parent.as_deref(),
                             text: &text,
                             blocks: &blocks,
+                            fallback: &fallback,
                         },
                         Some(message.seq),
                     )
@@ -817,6 +830,7 @@ impl<'a> Adapter<'a> {
                     .context("the Slack thread is still pending")?;
                 let who = ev.handle.as_deref().unwrap_or(&ev.sender);
                 let text = format!("{who} · {source}\n{body}");
+                let fallback = format!("{text}\n\n{link}");
                 let mut blocks = interaction::text_blocks(&text);
                 blocks.push(interaction::console_link(&link));
                 let key = self.key("out", &event_id);
@@ -828,6 +842,7 @@ impl<'a> Adapter<'a> {
                         parent: Some(parent),
                         text: &text,
                         blocks: &blocks,
+                        fallback: &fallback,
                     },
                     None,
                 )
@@ -944,11 +959,24 @@ impl<'a> Adapter<'a> {
             source,
             self.timezone,
         );
+        let fallback = escaped_text(&format!("{text}\n\n{link}"), 4_000);
         let mut blocks = interaction::text_blocks(&text);
         blocks.push(interaction::console_link(link));
-        self.web
-            .update(channel, ts, marker, &escaped_text(&text, 4_000), &blocks)
-            .await?;
+        let text = escaped_text(&text, 4_000);
+        if let Err(error) = self
+            .web
+            .update(channel, ts, marker.clone(), &text, &blocks)
+            .await
+        {
+            if !blocks.is_empty() && ApiError::permanent(&error) {
+                tracing::error!(
+                    "Slack refused the edit blocks permanently; updating text only: {error}"
+                );
+                self.web.update(channel, ts, marker, &fallback, &[]).await?;
+            } else {
+                return Err(error);
+            }
+        }
         self.record_post(&key, claim, edit, ts.into()).await?;
         Ok(())
     }
@@ -966,6 +994,46 @@ impl<'a> Adapter<'a> {
                 Ok(())
             }
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Post once with blocks. When Slack permanently refuses the blocks, log
+    /// it once and post the text-only fallback so the feed is not blocked.
+    async fn post_with_fallback(
+        &self,
+        channel: &str,
+        parent: Option<&str>,
+        marker: &Marker,
+        text: &str,
+        blocks: &[Value],
+        fallback: &str,
+    ) -> Result<String> {
+        let result = self
+            .web
+            .post(
+                channel,
+                parent,
+                marker.clone(),
+                &escaped_text(text, SLACK_TEXT_LIMIT),
+                blocks,
+            )
+            .await;
+        match result {
+            Err(error) if !blocks.is_empty() && ApiError::permanent(&error) => {
+                tracing::error!(
+                    "Slack refused the message blocks permanently; posting text only: {error}"
+                );
+                self.web
+                    .post(
+                        channel,
+                        parent,
+                        marker.clone(),
+                        &escaped_text(fallback, SLACK_TEXT_LIMIT),
+                        &[],
+                    )
+                    .await
+            }
+            result => result,
         }
     }
 
@@ -1003,13 +1071,13 @@ impl<'a> Adapter<'a> {
         delivery.parent = post.parent.map(str::to_string);
         let claim = self.bus.slack_put(key, &delivery, revision).await?;
         let ts = self
-            .web
-            .post(
+            .post_with_fallback(
                 post.channel,
                 post.parent,
-                marker,
-                &escaped_text(post.text, SLACK_TEXT_LIMIT),
+                &marker,
+                post.text,
                 post.blocks,
+                post.fallback,
             )
             .await?;
         self.record_post(key, claim, delivery, ts).await

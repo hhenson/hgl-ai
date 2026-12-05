@@ -16,13 +16,35 @@
 # ASan runs without leak detection, as hgraph's debugging guide does
 # (leaks: hgraph#1915, hgraph#1950).
 #
-# macOS and Windows keep the earlier steps, with configure as configure-host
-# (host cmake and ninja); slices of #636 to follow:
+# macOS (configure-host, build, test) uses the host cmake and ninja and Homebrew
+# packages (Arrow, fmt, spdlog, simdjson), or an optional SDK prefix:
 #   [builder.sdk]
-#   hgraph-deps = "~/sdk/hgraph-deps"   # a prefix with fmt, spdlog, simdjson, Catch2
-# It goes on CMAKE_PREFIX_PATH; without one, CMake fetches what is missing.
-# Windows steps run in PowerShell on a remote driven by a proxy builder.
+#   hgraph-deps = "~/sdk/hgraph-deps"
+# It goes on CMAKE_PREFIX_PATH. Profiled steps have no network. AppleClang has no
+# C++20 TZDB, so the project falls back to date/tz, and its tests use Catch2. Both
+# pinned sources come from [[source]] and are staged by the dependency fetch
+# (hgl-ai#636); they need hgl-ai with recipe sources. sccache is off, because it
+# cannot write its cache under the step profile.
+# Windows (configure-msvc, build-msvc, test-msvc) runs in PowerShell on a remote
+# driven by a proxy builder. The developer environment does not persist between
+# steps. msvc-cmake.cmd, on the builder's PATH, calls VsDevCmd -arch=x64 and then
+# runs cmake with its arguments. Every step therefore goes through it; plain cmake
+# finds no C++ compiler. ctest runs through the build tree's `test` target. Like
+# the project's Windows wheel, it does not treat warnings as errors. It builds without
+# Arrow (CI's no-Arrow configuration): win128's uv Python is 3.14, and the
+# pyarrow path needs 3.12. FetchContent downloads fmt, spdlog, simdjson and Catch2
+# at configure with the builder's Git.
 repo = "hgraph"
+
+[[source]]
+name = "date"
+url = "https://codeload.github.com/HowardHinnant/date/tar.gz/refs/tags/v3.0.4"
+sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
+
+[[source]]
+name = "catch2"
+url = "https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.6.0"
+sha256 = "485932259a75c7c6b72d4b874242c489ea5155d17efa345eb8cc72159f49f356"
 
 [[step]]
 name = "deps"
@@ -102,15 +124,22 @@ parser = "gcc"
 needs = ["step:deps"]
 
 [[step]]
-# macOS and Windows: host cmake and ninja.
+# macOS: host cmake and ninja; date and Catch2 from the staged sources, and no
+# other FetchContent download (FETCHCONTENT_FULLY_DISCONNECTED).
 name = "configure-host"
-run.default = 'cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="${HGL_SDK_HGRAPH_DEPS:-}"'
-run.windows = 'cmake -S . -B "$env:HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="$env:HGL_SDK_HGRAPH_DEPS"'
-platforms = ["macos", "windows"]
+run = '''
+cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON \
+  -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+  -DFETCHCONTENT_SOURCE_DIR_DATE="$HGL_AI_SOURCE_DATE/date-3.0.4" \
+  -DFETCHCONTENT_SOURCE_DIR_CATCH2="$HGL_AI_SOURCE_CATCH2/Catch2-3.6.0" \
+  -DCMAKE_PREFIX_PATH="${HGL_SDK_HGRAPH_DEPS:-}"
+'''
+platforms = ["macos"]
 memcap_gb = 8
 time = "30m"
 parser = "gcc"
-needs = ["tool:cmake", "tool:ninja"]
+needs = ["tool:cmake", "tool:ninja", "source:date", "source:catch2"]
 
 [[step]]
 name = "build"
@@ -123,21 +152,41 @@ parser = "gcc"
 needs = ["step:configure", "step:configure-host"]
 
 [[step]]
-name = "build-msvc"
-run = 'cmake --build "$env:HGL_AI_BUILD_DIR/hgraph" --parallel'
-platforms = ["windows"]
-time = "90m"
-parser = "msvc"
-needs = ["step:configure-host"]
-
-[[step]]
 name = "test"
 run.linux = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 8'
 run.default = 'ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 4'
-run.windows = 'ctest --test-dir "$env:HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 4'
+platforms = ["linux", "macos"]
 memcap_gb = 32
 time = "40m"
 parser = "ctest"
+
+# --- Windows: MSVC through the Visual Studio developer environment ---
+
+[[step]]
+name = "configure-msvc"
+run = 'msvc-cmake.cmd -S . -B "$env:HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DHGRAPH_WITH_ARROW=OFF -DHGRAPH_FETCH_SIMDJSON=ON -DCMAKE_DISABLE_FIND_PACKAGE_Arrow=ON -DCMAKE_DISABLE_FIND_PACKAGE_ArrowCompute=ON -DCMAKE_DISABLE_FIND_PACKAGE_ArrowAcero=ON'
+platforms = ["windows"]
+time = "30m"
+parser = "msvc"
+needs = ["tool:msvc-cmake", "tool:ninja", "tool:git"]
+
+[[step]]
+name = "build-msvc"
+run = 'msvc-cmake.cmd --build "$env:HGL_AI_BUILD_DIR/hgraph" --parallel'
+platforms = ["windows"]
+time = "90m"
+parser = "msvc"
+needs = ["step:configure-msvc"]
+
+[[step]]
+# ctest through the build tree's `test` target, so it runs inside the developer
+# environment as well; CTEST_* give it ctest's options.
+name = "test-msvc"
+run = '$env:CTEST_OUTPUT_ON_FAILURE = "1"; $env:CTEST_PARALLEL_LEVEL = "4"; msvc-cmake.cmd --build "$env:HGL_AI_BUILD_DIR/hgraph" --target test'
+platforms = ["windows"]
+time = "40m"
+parser = "ctest"
+needs = ["step:build-msvc"]
 
 # --- Linux: the same targets in Debug with AddressSanitizer ---
 
