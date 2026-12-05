@@ -1,0 +1,67 @@
+# The unit-tier test-time ratchet (hgl-ai#1072): kind, file, count, why the count
+# stands at this base commit. A count may fall (with this file updated in the same
+# pull request), never rise; a new counted file needs a new entry. The named outer
+# watchdogs (hgl-ai#309) and code behind the integration-tests feature are not counted.
+process	crates/bridge/src/adapter.rs	4	loop tests launch scripted child CLIs (hgl-ai#305 conversion pending)
+sleep	crates/bridge/src/fake.rs	3	the fake bus models redelivery delays with tokio sleeps
+process	crates/bridge/src/holder.rs	1	a loop test starts a holder process and checks its tree
+clock	crates/bridge/src/reclaim.rs	14	reclaim tests pass SystemTime::now as the observed time
+clock	crates/bridge/src/tests/disk.rs	1	a disk test stamps a file with SystemTime::now - age
+sleep	crates/bridge/src/tests/failover.rs	2	the failover tests bound waits with real tokio timeouts
+sleep	crates/bridge/src/tests/registry.rs	3	the registry tests bound waits with real tokio timeouts
+process	crates/build/src/exec/local.rs	1	an inline test launches a scripted child CLI
+sleep	crates/build/src/exec/ssh.rs	2	inline ssh tests sleep while a child connects
+clock	crates/build/src/exec/ssh.rs	2	inline ssh tests measure elapsed wall time
+process	crates/build/tests/local.rs	1	local builder tests launch scripted child CLIs
+clock	crates/bus/src/startup.rs	3	startup barrier tests build deadlines from Instant::now
+clock	crates/cap/src/lib.rs	1	a signal test measures elapsed wall time
+sleep	crates/cap/tests/cap.rs	2	process tests sleep to hold and to let the stopper act
+clock	crates/cap/tests/cap.rs	4	process tests measure elapsed wall time and poll deadlines
+process	crates/cap/tests/cap.rs	6	process tests launch helper children
+clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
+sleep	crates/console/tests/tls.rs	1	the TLS binary polls with a real sleep
+process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
+process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
+process	crates/gh/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
+process	crates/gh/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
+sleep	crates/gh/src/forge/tests.rs	1	a credential test bounds a FIFO open with a real timeout
+process	crates/gh/src/forge/tests.rs	1	a real-process test launches a recording gh CLI
+process	crates/gh/src/forge/tests/forgejo_land.rs	4	land tests run scripted forge CLIs
+process	crates/gh/src/gate/carry.rs	2	inline carry tests run scripted forge CLIs
+process	crates/gh/src/release_back/tests.rs	4	release-back tests run scripted forge CLIs
+process	crates/gh/src/release_back/tests/promote.rs	1	promote tests run a scripted forge CLI
+process	crates/gh/src/train/history.rs	6	inline history tests run scripted forge CLIs
+clock	crates/hgl-ai/src/cmd/bridge.rs	1	an inline test measures elapsed wall time
+process	crates/hgl-ai/src/cmd/bridge.rs	1	an inline test launches a child of the binary
+clock	crates/hgl-ai/src/cmd/build.rs	1	an inline test measures elapsed wall time
+process	crates/hgl-ai/src/cmd/build.rs	1	an inline test launches a child of the binary
+process	crates/hgl-ai/src/cmd/gh/bump.rs	1	an inline test launches a scripted gh CLI
+process	crates/hgl-ai/src/cmd/gh/crossing.rs	3	inline crossing tests launch children of the binary
+sleep	crates/hgl-ai/tests/bridge_cli.rs	1	a bridge CLI test sleeps while the server starts
+clock	crates/hgl-ai/tests/bridge_cli.rs	1	the scratch dir stamp reads SystemTime::now
+process	crates/hgl-ai/tests/bridge_cli.rs	1	bridge CLI tests run the built binary
+sleep	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests poll output with real sleeps
+clock	crates/hgl-ai/tests/build_cli.rs	11	build CLI tests measure elapsed time and poll deadlines
+process	crates/hgl-ai/tests/build_cli.rs	14	build CLI tests run the built binary and child CLIs
+clock	crates/hgl-ai/tests/bus_cli.rs	1	a cap test measures elapsed wall time
+process	crates/hgl-ai/tests/bus_cli.rs	1	bus CLI tests run the built binary
+process	crates/hgl-ai/tests/non_utf8_args.rs	1	the test runs the binary with non-UTF-8 arguments
+process	crates/hgl-ai/tests/server_install_args.rs	1	the test runs the binary with install arguments
+clock	crates/hgl-ai/tests/server_install_pty.rs	1	the pty test measures elapsed wall time
+process	crates/hgl-ai/tests/server_install_pty.rs	1	the pty test runs the built binary
+process	crates/install/src/client/macos.rs	1	an inline macOS test runs a scripted CLI
+process	crates/install/src/doctor/macos.rs	1	an inline macOS test runs a scripted CLI
+sleep	crates/install/src/forge/install.rs	1	an inline test polls a fetch with a real sleep
+clock	crates/install/src/forge/install.rs	2	an inline test polls a fetch against the wall clock
+process	crates/install/src/forge/reconcile.rs	1	an inline test runs a scripted forge CLI
+sleep	crates/install/src/hub.rs	1	an inline hub test sleeps between status polls
+sleep	crates/install/src/sys.rs	1	an inline test bounds an exec with a real timeout
+clock	crates/install/src/sys.rs	1	an inline test measures elapsed wall time
+sleep	crates/install/src/system.rs	3	inline system tests sleep for children to react
+clock	crates/install/src/system.rs	2	inline system tests poll against the wall clock
+process	crates/install/src/system.rs	10	inline system tests launch scripted child CLIs
+clock	crates/seatbelt/src/probe.rs	1	an inline probe test measures elapsed wall time
+process	crates/tree/src/lib.rs	1	an inline test runs a scripted child CLI
+process	crates/tree/src/tests.rs	4	tree tests launch children of the test binary
+process	crates/tree/src/work.rs	1	an inline test runs a scripted child CLI
+process	crates/tree/src/work/tests.rs	1	work tests launch a child of the test binary

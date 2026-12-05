@@ -49,6 +49,25 @@ parser = "lines"
 needs = ["tool:python3", "tool:git"]
 
 [[step]]
+name = "test-time"
+# The test-time ratchet (design/4-non-functional.md Tests 1, hgl-ai#1072): no unit-tier
+# test sleeps, reads the wall clock or starts a real process beyond the counted baseline.
+run = """
+if [ ! -f ci/check-test-time.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']test-time["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no test-time ratchet in this checkout'
+else
+  python3 -B -m unittest ci/test_test_time.py &&
+  python3 -B ci/check-test-time.py
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]

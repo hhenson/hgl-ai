@@ -51,6 +51,10 @@ jobs:
         run: |
           python3 -m unittest ci/test_structure.py
           python3 ci/check-structure.py
+      - name: Hold the test-time ratchet
+        run: |
+          python3 -m unittest ci/test_test_time.py
+          python3 ci/check-test-time.py
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
