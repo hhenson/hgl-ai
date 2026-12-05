@@ -350,7 +350,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   It is a builder like any other (`builder-win1`, its own record with `proxy`). The proxy
   owns one OpenSSH master connection per remote (control socket in
   `<data_dir>/builder/ssh/`, mode 0700), checks it on its heartbeat and reconnects with
-  backoff. A job in flight when it drops is *remote unreachable*, not a failure, and is
+  backoff. Each master takes a direct LAN path when one proves the remote's identity,
+  else Tailscale (docs/lan-paths.md, Builder remotes). A job in flight when it drops is *remote unreachable*, not a failure, and is
   retried once on reconnect; jobs wait while it is down.
 - **BUILD-13 — How it runs.** Git checks out the head in a build slot (or under
   `<work_dir>/jobs/`) on the remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
