@@ -2344,5 +2344,10 @@ async fn the_borrowers_link_follows_the_lane_owner() {
         .await
         .unwrap();
     assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
-    assert!(!link.exists(), "the owner removed its link at its end");
+    // The link itself, not what it names (that goes with the master either way).
+    assert_eq!(
+        std::fs::symlink_metadata(&link).map_err(|e| e.kind()).err(),
+        Some(std::io::ErrorKind::NotFound),
+        "the owner removed its link at its end"
+    );
 }

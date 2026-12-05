@@ -460,7 +460,7 @@ impl Conn {
             (PathBuf::new(), None)
         } else if owned {
             (
-                own_socket(dir, label, &owner_tag(), runtime)?,
+                claim_socket(dir, label, runtime)?,
                 control_socket(dir, label, runtime).ok(),
             )
         } else {
@@ -746,7 +746,10 @@ impl Conn {
             return;
         }
         let mut tmp = link.clone().into_os_string();
-        tmp.push(format!(".{}.tmp", owner_tag()));
+        // This connection's own socket name: no other live connection writes this file.
+        tmp.push(".");
+        tmp.push(self.socket.file_name().unwrap_or_default());
+        tmp.push(".tmp");
         let tmp = PathBuf::from(tmp);
         let _ = std::fs::remove_file(&tmp);
         if let Err(e) = std::os::unix::fs::symlink(&self.socket, &tmp)
@@ -838,18 +841,53 @@ fn control_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::R
     Ok(socket)
 }
 
-/// A short name for one owned connection of this process: its PID in five base-36 digits
-/// (any Linux or macOS PID) and a counter: six characters for its first 36 connections,
-/// unique among the processes of the host. No dot: it never looks like another file here.
-fn owner_tag() -> String {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{:0>5}{}", base36(std::process::id()), base36(n))
+/// Base-36 digits: socket names are short and case-insensitive file systems keep them apart.
+const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Owned sockets of this process's live connections (hgl-ai#1122): a slot is reused only
+/// once the connection that held it has dropped.
+static CLAIMED: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// The tag of slot `slot` (below 36) of this process: its PID in five base-36 digits (any
+/// Linux or macOS PID) and the slot's digit. Always six characters, unique among the
+/// processes of the host; no dot, so it never looks like another file here.
+fn owner_tag(slot: usize) -> String {
+    format!(
+        "{:0>5}{}",
+        base36(std::process::id()),
+        DIGITS[slot % DIGITS.len()] as char
+    )
 }
 
-/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (no
-/// longer than `<label>.sock` for the first 36 connections of a process), else in the
-/// private runtime directory as [`control_socket`] does.
+/// A socket for a new owned connection to `label`: the first of the 36 slots no live
+/// connection of this process holds at that path. Its name stays within the budget
+/// [`own_socket`] states, however many connections came before.
+fn claim_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::Result<PathBuf> {
+    let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in 0..DIGITS.len() {
+        let socket = own_socket(dir, label, &owner_tag(slot), runtime)?;
+        if claimed.insert(socket.clone()) {
+            return Ok(socket);
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{label}: this process already holds {} connections there",
+        DIGITS.len()
+    )))
+}
+
+/// Give back a socket [`claim_socket`] returned.
+fn release_socket(socket: &Path) {
+    CLAIMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(socket);
+}
+
+/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (six
+/// characters: never longer than `<label>.sock`), else in the private runtime directory
+/// as [`control_socket`] does.
 fn own_socket(
     dir: &Path,
     label: &str,
@@ -900,6 +938,9 @@ impl Drop for Conn {
         if let Some(mut c) = self.lock().master.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if self.owned {
+            release_socket(&self.socket);
         }
     }
 }
@@ -1687,7 +1728,7 @@ mod tests {
     /// no runtime directory; past that, the runtime directory as before.
     #[test]
     fn an_owned_socket_fits_wherever_the_label_socket_did() {
-        let tag = owner_tag();
+        let tag = owner_tag(0);
         assert_eq!(tag.len(), 6, "{tag}");
         assert!(!tag.contains('.'));
         for label in ["r", "win1", "a-long-remote-label"] {
@@ -1732,8 +1773,44 @@ mod tests {
         // Readable where there is room.
         let own = own_socket(Path::new("/s"), "win1", &tag, None).unwrap();
         assert_eq!(own, Path::new("/s").join(format!("win1.{tag}.sock")));
-        let other = owner_tag();
-        assert_ne!(other, tag, "each connection its own");
+    }
+
+    /// hgl-ai#1122 review r6: however many connections a process makes, an owned socket's
+    /// name stays six characters at the `<label>.sock` edge: 36 live ones per path, each
+    /// its own; a slot is reused once its connection drops.
+    #[test]
+    fn owned_socket_names_stay_bounded() {
+        let label = "bounded-claims";
+        let dir = PathBuf::from("y".repeat(socket_limit() - format!("/{label}.sock").len()));
+        assert!(control_socket(&dir, label, None).is_ok(), "the old edge");
+        let mut held = Vec::new();
+        for _ in 0..36 {
+            let socket = claim_socket(&dir, label, None).unwrap();
+            assert!(
+                socket.as_os_str().len() <= socket_limit(),
+                "{}",
+                socket.display()
+            );
+            assert_eq!(socket.file_name().unwrap().len(), 6, "{}", socket.display());
+            held.push(socket);
+        }
+        let distinct: std::collections::BTreeSet<_> = held.iter().collect();
+        assert_eq!(distinct.len(), 36);
+        assert!(claim_socket(&dir, label, None).is_err(), "a 37th live one");
+        release_socket(&held[7]);
+        assert_eq!(claim_socket(&dir, label, None).unwrap(), held[7]);
+        // Far more connections over time: never a longer name.
+        for _ in 0..2000 {
+            let socket = claim_socket(&dir, label, None).unwrap_or_else(|_| {
+                release_socket(&held[0]);
+                claim_socket(&dir, label, None).unwrap()
+            });
+            assert_eq!(socket.file_name().unwrap().len(), 6);
+            release_socket(&socket);
+        }
+        for socket in &held {
+            release_socket(socket);
+        }
     }
 
     #[test]
