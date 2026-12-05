@@ -960,6 +960,13 @@ fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
 
 #[cfg(feature = "integration-tests")]
 fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    // PATH only prepends `dir/bin`: without the fake runtime there, a host `codex` stands
+    // in for it, and a host without one alerts the controller at startup (hgl-ai#1098).
+    assert!(
+        dir.join("bin/codex").is_file(),
+        "fake_codex before starting a bridge in {}",
+        dir.display()
+    );
     fake_gh(&dir.join("bin"));
     let path = format!(
         "{}:{}",
@@ -1636,6 +1643,11 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             effort: None,
             profile: None,
         };
+        // The fake runtime precedes every bridge (step 4's worker included): a host
+        // without `codex` would otherwise send the controller a startup alert that joins
+        // its first turn (hgl-ai#1098).
+        let prompts = codex_home(&dir).join("prompts");
+        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
         cfg.seats = vec![
             SeatConfig {
                 name: Seat::new("claude").unwrap(),
@@ -1762,8 +1774,6 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .await
             .unwrap();
 
-        let prompts = codex_home(&dir).join("prompts");
-        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
         let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
         until("forged record ignored and note ran", 25, &log, || {
             std::fs::read_to_string(&prompts)
