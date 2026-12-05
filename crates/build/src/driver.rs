@@ -145,37 +145,21 @@ fn local_cargo_key(ws: &Workspace) -> String {
     hex::encode(&hash.finalize()[..16])
 }
 
-/// Builder cache slots remain partitioned by checkout and prepared Git tree: a slot can
-/// recreate different trees at the same path, and parallel heads must not reuse each
-/// other's intermediates.
-fn builder_cache_key(ws: &Workspace, tree: Option<&str>) -> String {
-    let Some(tree) = tree else {
-        return hgl_ai_proto::build::new_build_id();
+/// A builder's Cargo outputs are keyed by its build slot (hgl-ai#1064), which holds one
+/// change's checkout, updated in place: Cargo fingerprints what changed since the
+/// change's last build. A job without a slot recreates its directory on each checkout.
+fn cargo_outputs(ws: &Workspace, cargo: Option<&CargoPaths>) -> [(String, String); 2] {
+    let root = match cargo {
+        Some(CargoPaths::BuilderLease(slot)) => slot.display().to_string(),
+        _ if ws.job.is_some() => ws.build.clone(),
+        _ => format!("{}/cargo/{}", ws.build, local_cargo_key(ws)),
     };
-    let mut hash = Sha256::new();
-    hash.update(ws.src.as_bytes());
-    hash.update([0]);
-    hash.update(tree.as_bytes());
-    hex::encode(&hash.finalize()[..16])
-}
-
-fn cargo_outputs(
-    ws: &Workspace,
-    cargo: Option<&CargoPaths>,
-    tree: Option<&str>,
-) -> [(String, String); 2] {
-    let root = format!("{}/cargo/{}", ws.build, local_cargo_key(ws));
-    let intermediates = match cargo {
-        Some(CargoPaths::BuilderLease(slot)) => {
-            format!("{}/{}", slot.display(), builder_cache_key(ws, tree))
-        }
-        _ => format!("{root}/intermediates"),
-    };
-    // The builder recreates its entire job directory on each checkout.
-    let target_root = if ws.job.is_some() { &ws.build } else { &root };
     [
-        ("CARGO_TARGET_DIR".into(), format!("{target_root}/target")),
-        ("CARGO_BUILD_BUILD_DIR".into(), intermediates),
+        ("CARGO_TARGET_DIR".into(), format!("{root}/target")),
+        (
+            "CARGO_BUILD_BUILD_DIR".into(),
+            format!("{root}/intermediates"),
+        ),
     ]
 }
 
@@ -271,8 +255,7 @@ pub fn drive(
     let mut collect = Collect::default();
     let mut stop_rest: Option<String> = None;
     let mut build_env = opts.env.clone();
-    let tree = s.tree.as_deref().filter(|_| !meta.dirty);
-    let outputs = cargo_outputs(ws, opts.cargo.as_ref(), tree);
+    let outputs = cargo_outputs(ws, opts.cargo.as_ref());
     build_env.retain(|(k, _)| !outputs.iter().any(|(name, _)| k == name));
     build_env.extend_from_slice(&outputs);
     if let Some(CargoPaths::Task { home }) = &opts.cargo {

@@ -688,6 +688,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 0,
         free_gb: None,
         toolchains: Default::default(),

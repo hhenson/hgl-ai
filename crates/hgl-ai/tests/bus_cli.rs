@@ -497,6 +497,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             reason: None,
             state: "active".into(),
             slots: 1,
+            change_slots: Vec::new(),
             busy: 0,
             free_gb: Some(500),
             toolchains: Default::default(),

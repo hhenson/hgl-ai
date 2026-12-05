@@ -63,6 +63,7 @@ fn concurrent_checkouts_share_a_clone() {
                         base: Some("main".into()),
                         issue: 0,
                         shell: false,
+                        slot: None,
                     };
                     let ws = ex.prepare(&c).map_err(|e| format!("{e:?}"))?;
                     assert!(Path::new(&ws.src).join("f.txt").is_file());
@@ -103,6 +104,7 @@ fn every_configured_sdk_reaches_a_step() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let logs = tmp.path().join("logs");
     let opts = Options {
@@ -147,6 +149,7 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let drive = |only: &[&str]| {
         let opts = Options {
@@ -359,6 +362,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let opts = Options {
         log_dir: tmp.path().join("logs"),
@@ -413,6 +417,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let recipe = hgl_ai_build::Recipe::parse(
         "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
@@ -518,6 +523,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let logs = tmp.path().join("logs");
         let opts = Options {
@@ -627,6 +633,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
             job: daemon.then(|| job.display().to_string()),
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let dest = root.path().join(format!("collected-{daemon}"));
         let saved = ex.collect(&ws, ".", &patterns, &env, &dest, &Cancel::default());
@@ -757,6 +764,7 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         base: None,
         issue: 0,
         shell: false,
+        slot: None,
     };
     assert!(
         matches!(remote.prepare(&checkout), Err(Prep::NotRun(reason)) if reason.contains("native macOS"))
@@ -768,6 +776,7 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     assert_eq!(
         remote.shell(&ws, &[]).unwrap_err().kind(),

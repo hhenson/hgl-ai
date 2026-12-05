@@ -349,6 +349,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 1,
         free_gb: None,
         toolchains: Default::default(),

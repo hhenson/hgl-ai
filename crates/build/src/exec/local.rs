@@ -915,6 +915,7 @@ cargo fetch --offline --locked --target "$host""#;
                 job: Some(e.path().display().to_string()),
                 clone: None,
                 base_sha: None,
+                slot: false,
             };
             self.remove(ws.job.as_deref().unwrap_or_default())?;
         }
@@ -1103,6 +1104,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let step = StepSpec {
             cargo: Some(CargoPaths::Task {
@@ -1177,6 +1179,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
         let mut grants = Vec::new();
@@ -1230,6 +1233,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let local = Local::new(
             fixture.path().into(),
