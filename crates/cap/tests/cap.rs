@@ -5,7 +5,7 @@
 //! (the kernel or the watchdog kills them, which a desktop reports as an
 //! out-of-memory kill) run only with `HGL_AI_OOM_TESTS=1`, as CI sets it.
 
-use std::io::Read;
+use std::io::{BufRead as _, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -213,24 +213,32 @@ fn time_limit_terms_then_kills() {
 fn stopper_ends_the_tree() {
     for m in methods() {
         let spec = CapSpec::new(512 * MIB).with_kill_after(Duration::from_secs(1));
-        let child = quiet(spec, &sh("sleep 30 & sleep 30; wait"), m)
+        let mut child = quiet(spec, &sh("sleep 30 & sleep 30 & echo ready; wait"), m)
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let stop = child.stopper();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            stop.stop();
-        });
+        // Stop a running tree, not one still starting: a stop that reaches a scope before
+        // its command runs ends it as not started (hgl-ai#932) or misses the command, which
+        // is then killed (hgl-ai#260). `ready` comes from the command itself, after both
+        // children exist.
+        let mut line = String::new();
+        std::io::BufReader::new(child.take_stdout().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n", "{m:?}");
+        child.stopper().stop();
         let start = Instant::now();
         let o = child.wait().unwrap();
-        t.join().unwrap();
         assert_eq!(
             (o.status, o.stopped, o.time_limit),
             (STATUS_TERM, true, false),
             "{m:?} {o:?}"
         );
         assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(!o.limit_reached() && o.report(&spec).is_empty());
+        assert!(
+            !o.limit_reached() && o.started && o.report(&spec).is_empty(),
+            "{m:?} {o:?}"
+        );
     }
 }
 
