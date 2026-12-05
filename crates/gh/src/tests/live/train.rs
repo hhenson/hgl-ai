@@ -1789,7 +1789,7 @@ struct AllowMerge;
 /// that provider's error), and nothing goes to the default GitHub or is recorded.
 #[tokio::test]
 async fn a_train_step_reaches_each_repositorys_provider() {
-    use crate::forge::forgejo::transport::scripted::Scripted;
+    use crate::forge::http::scripted::Scripted;
     use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

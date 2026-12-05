@@ -18,7 +18,7 @@ use crate::Settings;
 use crate::forge::Fence;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::findings::memory::Memory;
-use crate::forge::forgejo::transport::{Http, Method, Transport};
+use crate::forge::http::{self, Http, Method, Request as HttpRequest, Transport};
 use crate::forge::{
     BranchMerge, CommentOutcome, ForgeWrite, NewIssue, NewPullRequest, ReviewSubmission,
     ReviewVerdict, ThreadResolution,
@@ -172,14 +172,15 @@ async fn call(
     path: &str,
     body: Value,
 ) -> Value {
+    let authorization = format!("token {token}");
     let reply = http
-        .send(
+        .send(HttpRequest::write(
             method,
             &format!("{api}/{path}"),
             Some(&body),
-            token,
+            Some(&authorization),
             1 << 20,
-        )
+        ))
         .await
         .unwrap();
     assert!(
@@ -191,13 +192,14 @@ async fn call(
 }
 
 async fn get(http: &Http, api: &str, token: &str, path: &str) -> Value {
+    let authorization = format!("token {token}");
     let reply = http
-        .get(
+        .send(HttpRequest::get(
             &format!("{api}/{path}"),
-            crate::forge::forgejo::transport::Accept::Json,
-            Some(token),
+            http::JSON,
+            Some(&authorization),
             1 << 20,
-        )
+        ))
         .await
         .unwrap();
     assert_eq!(reply.status, 200, "{path}");

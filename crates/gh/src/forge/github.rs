@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use super::http::continuation_in_scope;
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::gate::FileList;
@@ -151,39 +152,6 @@ fn derive_web_base(clone_url: &str, owner: &str, repo: &str) -> Option<String> {
         .or_else(|| trimmed.strip_suffix(&suffix_plain))?;
     exec::origin_of(base)?;
     Some(base.trim_end_matches('/').to_owned())
-}
-
-/// Check whether a pagination continuation URL stays within `api_base`'s exact origin and path
-/// prefix (rejecting foreign origins, userinfo, wrong prefixes, and path traversal).
-pub(crate) fn continuation_in_scope(api_base: &str, next: &str) -> bool {
-    let base = api_base.trim_end_matches('/');
-    let Some(base_origin) = exec::origin_of(base) else {
-        return false;
-    };
-    let Some(next_origin) = exec::origin_of(next) else {
-        return false;
-    };
-    if !base_origin.eq_ignore_ascii_case(next_origin) {
-        return false;
-    }
-    let base_path = &base[base_origin.len()..];
-    let next_rest = &next[next_origin.len()..];
-    let next_path = next_rest.split(['?', '#']).next().unwrap_or("");
-    let lowered = next_path.to_ascii_lowercase();
-    if lowered.contains("%2e") || lowered.contains("%2f") || lowered.contains("%5c") {
-        return false;
-    }
-    if next_path.split('/').any(|seg| seg == "..") {
-        return false;
-    }
-    if base_path.is_empty() {
-        next_path.starts_with('/')
-    } else {
-        next_path == base_path
-            || next_path
-                .strip_prefix(base_path)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
 }
 
 impl PullRequest {
