@@ -20,7 +20,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, BuilderRecord, StepStatus, Summary, verdict_platform,
+    BuildJob, BuildStatus, BuilderRecord, SlotUse, StepStatus, Summary, verdict_platform,
 };
 use hgl_ai_proto::{Kind, Seat, utc_now_stamp};
 use tokio::sync::{Notify, watch};
@@ -1378,6 +1378,7 @@ async fn run_job(
         proxy: lane.proxy.clone(),
         requester: Some(job.requester.clone()),
         recipe_rev: None,
+        slot: None,
     };
     if !lane.await_wake(bus, cancel).await {
         return JobOutcome::Retry;
@@ -1601,6 +1602,11 @@ async fn execute_job(
         // What the head was merged onto: the verdict binds it (BUILD-15).
         let meta = Meta {
             base_sha: ws.base_sha.clone(),
+            slot: Some(if lease.as_ref().is_some_and(|l| l.warm()) {
+                SlotUse::Warm
+            } else {
+                SlotUse::Cold
+            }),
             ..meta.clone()
         };
         if job.verdict.is_some() && lane.await_wake(bus, cancel).await {
@@ -1675,7 +1681,7 @@ async fn execute_job(
                 .remove(j);
         }
         let (ex, w) = (lane.exec.clone(), ws.clone());
-        let keep = !driven.unreachable && driven.summary.status == BuildStatus::Pass;
+        let keep = !driven.unreachable && ran_to_end(&driven.summary);
         if let Err(stale) = blocking(move || {
             if let Err(e) = ex.cleanup(&w) {
                 return Err(Box::new((e, lease)));
@@ -1737,6 +1743,18 @@ async fn execute_job(
 /// A started build cancelled at the handover deadline (hgl-ai#1122) ends `stopped`, final:
 /// the sender may run it again; never back to the inbox, where the incoming builder would
 /// run its steps again unasked. `None` (back to the inbox) otherwise, or before any step.
+/// The build ended by itself, passed, failed or not run, with no step stopped part way: its
+/// slot is kept for the change's next build (hgl-ai#1065). A stopped one is not.
+fn ran_to_end(s: &Summary) -> bool {
+    matches!(
+        s.status,
+        BuildStatus::Pass | BuildStatus::Fail | BuildStatus::NotRun
+    ) && !s
+        .steps
+        .iter()
+        .any(|x| matches!(x.status, StepStatus::Stopped | StepStatus::Running))
+}
+
 fn stopped_at_deadline(lane: &Lane, started: Option<Summary>) -> Option<Summary> {
     let mut s = started.filter(|_| lane.expired.load(Ordering::SeqCst))?;
     s.status = BuildStatus::Stopped;
@@ -2115,4 +2133,35 @@ pub fn ssh_program() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ssh"))
+}
+
+#[cfg(test)]
+mod tests {
+    use hgl_ai_proto::build::StepSummary;
+
+    use super::*;
+
+    /// hgl-ai#1065: a build that ends, passed, failed or not run, keeps its slot; one with
+    /// a step stopped part way does not.
+    #[test]
+    fn a_failed_build_keeps_its_slot_and_a_stopped_one_does_not() {
+        let with = |status, steps: &[StepStatus]| {
+            let mut s = crate::summary::tests::sample();
+            s.status = status;
+            s.steps = steps.iter().map(|st| StepSummary::new("a", *st)).collect();
+            ran_to_end(&s)
+        };
+        assert!(with(BuildStatus::Pass, &[StepStatus::Pass]));
+        assert!(with(
+            BuildStatus::Fail,
+            &[StepStatus::Fail, StepStatus::Skipped]
+        ));
+        assert!(with(BuildStatus::NotRun, &[StepStatus::NotRun]));
+        assert!(!with(BuildStatus::Stopped, &[StepStatus::Stopped]));
+        assert!(
+            !with(BuildStatus::Fail, &[StepStatus::Fail, StepStatus::Stopped]),
+            "a failure then a stop"
+        );
+        assert!(!with(BuildStatus::Running, &[StepStatus::Running]));
+    }
 }

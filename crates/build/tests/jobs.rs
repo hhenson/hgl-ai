@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use hgl_ai_build::service::{self, Settings};
 use hgl_ai_build::store;
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, reply_seat};
+use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, SlotUse, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
 /// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
@@ -422,7 +422,8 @@ impl Rig {
 
 /// The build slots of hgl-ai#1064: a change's checkout is updated in place across its
 /// heads, so the second build of a one-file change compiles only what depends on that
-/// file, and two changes never share intermediates.
+/// file, and two changes never share intermediates. A failed build keeps its slot, and
+/// each summary says whether the build started warm or cold (hgl-ai#1065).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
     let cargo_version = Command::new("cargo").arg("--version").output().unwrap();
@@ -500,6 +501,7 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
     };
     commit("main", "0");
     let first = commit("change-1", "1");
+    let broken = commit("change-1", "\"one\"");
     let second = commit("change-1", "11");
     git(&seed, &["checkout", "-q", "main"]);
     let other = commit("change-2", "2");
@@ -517,14 +519,18 @@ time = "30s"
 "#;
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let logs = r.root.join("work/builder/logs/lab1");
-    let build = async |head: &str, pr: u64| {
+    let build_as = async |head: &str, pr: u64, status: BuildStatus, slot: SlotUse| {
         let mut job = r.job(&hgl_ai_proto::build::new_build_id(), head);
         job.base = Some("main".into());
         job.issue = pr;
         send_pr(&r, &job).await;
         let receipt = r.receipt(&job.id).await;
-        assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+        assert_eq!(receipt.status, status, "{receipt:?}");
+        assert_eq!(receipt.slot, Some(slot), "{receipt:?}");
         std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap()
+    };
+    let build = async |head: &str, pr: u64, slot: SlotUse| {
+        build_as(head, pr, BuildStatus::Pass, slot).await
     };
     let slots = r
         .root
@@ -545,7 +551,7 @@ time = "30s"
             .unwrap()
     };
 
-    let log = build(&first, 1).await;
+    let log = build(&first, 1, SlotUse::Cold).await;
     assert!(log.contains("Compiling cache-dep"), "{log}");
     let [src] = &checkouts()[..] else {
         panic!("one slot: {:?}", checkouts())
@@ -569,8 +575,17 @@ time = "30s"
         &["config", "core.fsmonitor", hook.to_str().unwrap()],
     );
 
+    // A head that does not compile: the build fails and the change keeps its slot.
+    let log = build_as(&broken, 1, BuildStatus::Fail, SlotUse::Warm).await;
+    assert!(log.contains("Compiling leaf"), "{log}");
+    assert_eq!(
+        checkouts(),
+        std::slice::from_ref(src),
+        "a failed build kept its slot"
+    );
+
     // The change's next head: only `leaf` and what depends on it compile.
-    let log = build(&second, 1).await;
+    let log = build(&second, 1, SlotUse::Warm).await;
     for fresh in ["Fresh cache-dep", "Fresh other"] {
         assert!(log.contains(fresh), "{fresh}: {log}");
     }
@@ -589,7 +604,7 @@ time = "30s"
     );
 
     // Another change starts from nothing of the first's.
-    let log = build(&other, 2).await;
+    let log = build(&other, 2, SlotUse::Cold).await;
     assert!(
         !log.contains("Fresh"),
         "reused another change's intermediates: {log}"

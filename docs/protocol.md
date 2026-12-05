@@ -1004,7 +1004,8 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
 `retired`. `slots` counts the jobs it runs at once. `change_slots` lists the build slots
 it holds (`docs/build.md`), most recently used first, at most 100: `change` is `pr/<n>`,
-or `head/<sha>` for a job without a pull request.
+or `head/<sha>` for a job without a pull request. A sender picks the ready builder
+that holds the job's change before a less busy one (hgl-ai#1065).
 
 ### Sleep and wake
 

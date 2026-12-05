@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use hgl_ai_proto::build::{BuildStatus, Diag, StepStatus, StepSummary, Summary, TestFailure};
+use hgl_ai_proto::build::{
+    BuildStatus, Diag, SlotUse, StepStatus, StepSummary, Summary, TestFailure,
+};
 
 use crate::parse::{Found, Outcome, Parsed};
 
@@ -280,6 +282,13 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         }
         o.push('\n');
     }
+    match s.slot {
+        Some(SlotUse::Warm) => o.push_str("  warm: in the change's build slot\n"),
+        Some(SlotUse::Cold) => {
+            o.push_str("  cold: no idle build slot of the change on this builder\n");
+        }
+        None => {}
+    }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
     }
@@ -424,7 +433,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::parse::Severity;
     use hgl_ai_proto::build::{BUILD_VERSION, Platform, Tests};
@@ -432,6 +441,7 @@ mod tests {
     pub(crate) fn sample() -> Summary {
         Summary {
             builder_job: false,
+            slot: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -560,5 +570,20 @@ mod tests {
         assert!(t.contains("steps: 1 passed, 1 failed, 1 skipped"), "{t}");
         assert!(t.contains("needs step failed, which did not pass"), "{t}");
         assert_eq!(step_counts(&s), (1, 1, 1));
+    }
+
+    /// hgl-ai#1065: a builder job's summary says whether it started warm or cold, in the
+    /// text and the JSON; a local run's says neither.
+    #[test]
+    fn a_builder_job_says_warm_or_cold() {
+        let mut s = sample();
+        assert!(!render(&s).contains("cold") && !render(&s).contains("warm"));
+        s.slot = Some(SlotUse::Cold);
+        assert!(
+            render(&s).contains("\n  cold: no idle build slot of the change on this builder\n")
+        );
+        assert!(crate::store::receipt_body(&s).contains(r#""slot":"cold""#));
+        s.slot = Some(SlotUse::Warm);
+        assert!(render(&s).contains("\n  warm: in the change's build slot\n"));
     }
 }

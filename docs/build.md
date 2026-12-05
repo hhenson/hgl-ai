@@ -162,7 +162,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   The JSON summary and build receipt include `tree`, the 40-hex root tree ID of
   `checkout_sha` after any merge and before the steps run. For dirty local builds,
   it identifies the committed tree. Older summaries and runs without a checkout
-  may omit it.
+  may omit it. A builder job's summary has `slot`: `warm` when it built in a slot
+  its change kept on that builder, `cold` otherwise; the text says which (hgl-ai#1065).
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
   To review a proposed step before changing the gate, an admin, the lander or the controller inspects
@@ -187,7 +188,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns the summary as a `receipt`. The agent's own host need not have that platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
-    one (`--builder LABEL` to choose); an unreachable one holds the job until it is back.
+    one, the one holding the change's build slot first, then the least busy
+    (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
+    one holds the job until it is back. A job no ready builder holds the slot of builds
+    cold, and its summary says so.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
     to merge onto). The builder checks it out in the change's build slot (below), or under
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
@@ -225,11 +229,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     -ffdx`, then the base merge), so only the files that differ get a new time and
     Cargo rebuilds what depends on them. Two changes never share a slot, and a slot
     serves one job at a time: a second job of a busy change gets a new slot. `build`
-    and `tmp` are removed when the job ends. Only passing jobs that finish cleanup keep
-    their slot; the builder record lists the slots held (`change_slots`). Set
+    and `tmp` are removed when the job ends. A job that ends, passed, failed or not
+    run, with no step stopped part way, keeps its slot once cleanup finishes
+    (hgl-ai#1065); the builder record lists the slots held (`change_slots`). Set
     `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
     disable slots: each job then checks out fresh under `jobs/`). The builder evicts the
-    least recently used idle slots to that limit. Active jobs can temporarily exceed it.
+    least recently used idle slots, by last use, to that limit; a slot larger than the
+    limit is not kept. Active jobs can temporarily exceed it.
 - **BUILD-7 — Metrics.** Every run's summary is kept on the hub (`HGL_BUILD/run.<id>`, with
   a retention limit) so the console can chart build time, failure rate and peak memory per
   repository, step and platform. The hub keeps the first 20 errors and failures of each
