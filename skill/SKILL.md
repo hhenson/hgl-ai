@@ -132,7 +132,7 @@ Use the JSON body below for `receipt`.
 - Prefer `gh api repos/OWNER/REPO/issues/N` or `pulls/N` for seat reads.
   These use the REST allowance and leave GraphQL points for reviews and gates.
 - While `hgl-ai state get hold` has a value, defer every GitHub call that can wait.
-  That is the GitHub rate-limit hold; the dispatch hold is `hgl-ai hold`.
+  That is the forge rate-limit hold; the dispatch hold is `hgl-ai hold`.
 - A dispatch hold (an operator's stop, for maintenance) is set with `hgl-ai hold set`,
   never by withholding notes: notes already queued would still be delivered. A turn
   running when it is set may finish; one killed under it is not redelivered until
