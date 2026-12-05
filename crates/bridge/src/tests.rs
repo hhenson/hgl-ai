@@ -685,6 +685,7 @@ mod controller;
 mod disk;
 mod ends;
 mod failover;
+mod hold;
 #[cfg(feature = "integration-tests")]
 mod kimi;
 mod leases;

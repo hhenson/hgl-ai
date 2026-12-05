@@ -3225,6 +3225,7 @@ mod tests {
                     model: family.to_string(),
                     effort: None,
                     turn: None,
+                    held: None,
                 })
                 .collect(),
             memcap_gb: 64,

@@ -33,3 +33,4 @@ Note rules:
 - A round-3 review escalation is your call; a focused check on the remaining finding is usually right.
 - Route shadow and calibration reviews as notes without receipts; they never gate.
 - Escalate the owner-only actions below with `hgl-ai ask`; never take them.
+- A dispatch hold is `hgl-ai hold set --host H | --seat S ... | --all --reason R`, cleared with `hgl-ai hold clear ID`; never hold by withholding notes, which leaves queued notes to be delivered. Under a hold, keep sending notes as usual: the bridge keeps them for the clear. `hgl-ai hold list` shows the holds and each held seat's queued notes.

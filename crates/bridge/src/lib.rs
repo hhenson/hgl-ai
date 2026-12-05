@@ -13,6 +13,7 @@ pub mod bus;
 mod cleanup;
 pub mod disk;
 mod disk_alert;
+mod dispatch_hold;
 mod ended;
 mod failures;
 pub mod holder;
@@ -93,6 +94,9 @@ pub struct Options {
     pub quota_retry: Duration,
     /// Retry of a note whose end the hub could not answer or record (`HGL_ENDED`).
     pub hub_retry: Duration,
+    /// How often a held seat reads the dispatch hold again (hgl-ai#1154); also how stale
+    /// a delivery's view of it may be.
+    pub hold_poll: Duration,
     /// How long a seat stays on a fallback binding before it tries its primary again.
     pub failover_cooldown: Duration,
     /// Retry of a tree whose removal on `landed` or `closed` failed.
@@ -140,6 +144,7 @@ impl Options {
             prep_retry: Duration::from_secs(60),
             quota_retry: Duration::from_secs(600),
             hub_retry: Duration::from_secs(15),
+            hold_poll: Duration::from_secs(15),
             failover_cooldown: cfg.failover_cooldown(),
             cleanup_retry: Duration::from_secs(300),
             busy_retry: Duration::from_secs(30),
@@ -333,6 +338,8 @@ struct SeatRt {
     failed_over_at: Mutex<Option<Instant>>,
     /// The turn running now, for the heartbeat, with the id of its [`TurnMark`].
     turn: Mutex<Option<(u64, SeatTurn)>>,
+    /// The dispatch hold on the seat as the seat loop last saw it, for the heartbeat.
+    held: Mutex<Option<hgl_ai_proto::SeatHeld>>,
 }
 
 /// Marks of turns started, for [`TurnMark`].
@@ -408,6 +415,7 @@ impl SeatRt {
             quota_until: Mutex::new(None),
             failed_over_at: Mutex::new(None),
             turn: Mutex::new(None),
+            held: Mutex::new(None),
         }
     }
     /// The predecessor may still be writing these when its successor starts.
@@ -463,6 +471,10 @@ struct SeatState<D> {
     deferred: Vec<(Arc<D>, Instant)>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
+    /// The dispatch hold as last read (hgl-ai#1154).
+    hold: dispatch_hold::HoldView,
+    /// Deliveries in `deferred` for the hold, not yet looked at: later ones queue behind.
+    hold_deferred: std::collections::BTreeSet<u64>,
 }
 
 impl<D> SeatState<D> {
@@ -477,6 +489,8 @@ impl<D> SeatState<D> {
             busy: HashMap::new(),
             deferred: Vec::new(),
             prep_failures: HashMap::new(),
+            hold: Default::default(),
+            hold_deferred: Default::default(),
         }
     }
 }
@@ -971,7 +985,9 @@ impl<B: BusApi> Bridge<B> {
             }
             let wake = if !stopping && st.running.is_none() && !st.pending.is_empty() {
                 let quota = *lock(&seat.quota_until);
-                st.busy.values().copied().chain(quota).min()
+                // A past one is read again by start_next, once caught up.
+                let hold = st.hold.recheck_at().filter(|at| *at > Instant::now());
+                st.busy.values().copied().chain(quota).chain(hold).min()
             } else {
                 None
             };

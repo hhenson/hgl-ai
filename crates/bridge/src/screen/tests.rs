@@ -762,6 +762,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
             model: "example".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
         memcap_gb: 1,
         work_root_free_gb: 1,

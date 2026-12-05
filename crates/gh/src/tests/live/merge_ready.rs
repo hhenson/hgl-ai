@@ -17,6 +17,7 @@ async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previou
             model: "claude-test".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 200,

@@ -48,6 +48,12 @@ hgl-ai screen rule retire ID            retire a rule and keep its history
 hgl-ai screen rule list                 list active, expired and retired rules
 hgl-ai screen rule show ID              display one rule
 hgl-ai screen log [--since SEQ]         decisions after the original note sequence
+hgl-ai hold set --host H | --seat S ... | --all --reason R
+                                        dispatch hold: the bridges deliver no notes and start
+                                        no turns for those seats (the controller only when
+                                        named); queued notes wait, in order
+hgl-ai hold clear ID ... | --host H --seat S ... | --all   deliver what it kept
+hgl-ai hold list                        the holds and each held seat's queued notes
 hgl-ai state put KEY VALUE|- [--if-revision N]
 hgl-ai state append KEY LINE|-
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
@@ -126,6 +132,11 @@ Use the JSON body below for `receipt`.
 - Prefer `gh api repos/OWNER/REPO/issues/N` or `pulls/N` for seat reads.
   These use the REST allowance and leave GraphQL points for reviews and gates.
 - While `hgl-ai state get hold` has a value, defer every GitHub call that can wait.
+  That is the GitHub rate-limit hold; the dispatch hold is `hgl-ai hold`.
+- A dispatch hold (an operator's stop, for maintenance) is set with `hgl-ai hold set`,
+  never by withholding notes: notes already queued would still be delivered. A turn
+  running when it is set may finish; one killed under it is not redelivered until
+  `hgl-ai hold clear`. `hgl-ai bridge status` shows held seats and their queued notes.
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
   comment, posted once by the sender. No other GitHub comments for them.
