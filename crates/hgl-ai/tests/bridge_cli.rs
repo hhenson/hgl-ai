@@ -557,6 +557,39 @@ fn until(what: &str, secs: u64, log: &dyn Fn() -> String, mut f: impl FnMut() ->
     }
 }
 
+/// Whether `log` records a finished turn for `seat` whose batch contains `seq`. The bridge
+/// hands one turn every note pending when it starts, so the target can share a turn with
+/// others (`seqs=[1, 3]`); only the singleton form `seqs=[3]` must not be required.
+#[cfg(feature = "integration-tests")]
+fn turn_ended_with(log: &str, seat: &str, seq: u64) -> bool {
+    let start = format!("turn ended seat={seat} seqs=[");
+    log.lines().any(|line| {
+        line.split_once(&start).is_some_and(|(_, rest)| {
+            rest.split_once(']')
+                .is_some_and(|(batch, _)| batch.split(',').any(|s| s.trim().parse() == Ok(seq)))
+        })
+    })
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn turn_ended_with_matches_a_batched_target_but_not_a_dropped_one() {
+    let log = "INFO hgl_ai_bridge: turn ended seat=claude seqs=[1, 3] target=inbox";
+    assert!(turn_ended_with(log, "claude", 3), "target inside a batch");
+    assert!(
+        !turn_ended_with(log, "claude", 2),
+        "a dropped target never matches"
+    );
+    assert!(
+        !turn_ended_with(log, "w1", 3),
+        "another seat's turn does not match"
+    );
+    assert!(
+        !turn_ended_with("turn ended seat=claude seqs=[13]", "claude", 3),
+        "a batch entry sharing digits is not the target"
+    );
+}
+
 #[cfg(feature = "integration-tests")]
 #[test]
 fn the_bridge_serves_a_seat_against_a_live_hub() {
@@ -1779,7 +1812,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("forged release must not drop me"))
                 .unwrap_or(false)
-                && log().contains(&format!("turn ended seat=claude seqs=[{must_run}]"))
+                && turn_ended_with(&log(), "claude", must_run)
         });
         let end = Instant::now() + Duration::from_secs(20);
         while !authority
