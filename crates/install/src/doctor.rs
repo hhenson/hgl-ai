@@ -3568,6 +3568,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 },
             )]),
             repos: std::collections::BTreeMap::new(),
+            ..Default::default()
         });
         crate::save_config(&f, &f.env, &cfg).unwrap();
         let hub = FakeHub {
