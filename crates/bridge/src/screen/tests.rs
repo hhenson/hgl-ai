@@ -128,6 +128,8 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         name: seat("w5"),
         role: Role::Implementor,
         binding: first.clone(),
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: None,
         headless: false,

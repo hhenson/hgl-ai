@@ -10,9 +10,11 @@ use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Seat, TaskClass};
 use serde::{Deserialize, Serialize};
 
-/// Longest free-text value (a work kind, a note, an owner-only action), in bytes.
+/// Longest free-text value (a work kind, a note, an owner-only action, a seat
+/// quality), in bytes.
 pub const MAX_TEXT: usize = 200;
-/// Most preference rows and owner-only actions, so the rendered policy stays small.
+/// Most preference rows, owner-only actions and seat qualities, so the rendered
+/// policy stays small.
 pub const MAX_ROWS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
