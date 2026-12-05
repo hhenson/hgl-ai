@@ -642,8 +642,18 @@ impl Hub for BusHub {
         let (streams, buckets) = health_scope(c.who);
         let durables = durable_scope(c.who);
         let mut missing = Vec::new();
+        // The event responders' durables (hgl-ai#1006) are checked through the handle
+        // of the scoped stream lookup itself: a role whose scope has no `HGL_EVENTS`
+        // (the viewer) makes no request for it, a failed lookup is the one missing
+        // report, and a successful one cannot be followed by a silent skip.
+        let mut events = None;
         for s in streams {
-            if c.js.get_stream(s).await.is_err() {
+            if s == hgl_ai_proto::STREAM_EVENTS {
+                match c.js.get_stream(s).await {
+                    Ok(stream) => events = Some(stream),
+                    Err(_) => missing.push(s.to_string()),
+                }
+            } else if c.js.get_stream(s).await.is_err() {
                 missing.push(s.to_string());
             }
         }
@@ -652,9 +662,7 @@ impl Hub for BusHub {
                 missing.push(b.to_string());
             }
         }
-        // The event responders' durables (hgl-ai#1006), the role's own only; when the
-        // stream itself is missing it is already reported, and nothing else is missing.
-        if let Ok(events) = c.js.get_stream(hgl_ai_proto::STREAM_EVENTS).await {
+        if let Some(events) = events {
             for d in durables {
                 if events.consumer_info(&d).await.is_err() {
                     missing.push(format!("{}/{d}", hgl_ai_proto::STREAM_EVENTS));

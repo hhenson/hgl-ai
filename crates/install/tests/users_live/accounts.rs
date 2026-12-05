@@ -872,3 +872,57 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         );
     }
 }
+
+/// hgl-ai#1006: a responder's doctor reports its own deleted durable, and no other's.
+#[tokio::test]
+async fn a_responders_doctor_reports_its_own_deleted_durable() {
+    use hgl_ai_install::{BusHub, Hub as _};
+    let Some(hub) = Hub::accounts() else { return };
+    let admin = seeded(&hub).await;
+    let cfg = hub.host_cfg("console");
+    assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+
+    let stream = admin.get_stream(hgl_ai_proto::STREAM_EVENTS).await.unwrap();
+    stream
+        .delete_consumer(&hgl_ai_proto::responder_consumer("console"))
+        .await
+        .unwrap();
+    assert_eq!(
+        BusHub.health(&cfg).await.unwrap(),
+        vec![format!("{}/ev-console", hgl_ai_proto::STREAM_EVENTS)]
+    );
+    // Another responder's durable is not this role's to look up: it is not reported
+    // here, whether or not it exists.
+    stream
+        .delete_consumer(&hgl_ai_proto::responder_consumer("coordinator"))
+        .await
+        .unwrap();
+    assert_eq!(
+        BusHub.health(&cfg).await.unwrap(),
+        vec![format!("{}/ev-console", hgl_ai_proto::STREAM_EVENTS)]
+    );
+    // The provisioning puts every responder's durable back.
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+    assert!(
+        BusHub
+            .health(&hub.host_cfg("hub-coord"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// hgl-ai#1006: a viewer has no event stream in its scope, so its doctor makes no
+/// request for one (a request its permissions refuse, which could wait out a timeout)
+/// and returns promptly with nothing missing. The viewer connects on the
+/// single-account layout; on role accounts its account is not rendered yet (#148).
+#[tokio::test]
+async fn a_viewer_doctor_makes_no_event_stream_request() {
+    use hgl_ai_install::{BusHub, Hub as _};
+    let Some(hub) = Hub::start() else { return };
+    seeded(&hub).await;
+    let cfg = hub.host_cfg("viewer");
+    let health = tokio::time::timeout(Duration::from_secs(15), BusHub.health(&cfg)).await;
+    assert_eq!(health.unwrap().unwrap(), Vec::<String>::new());
+}
