@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use super::scripted::Scripted;
 use super::transport::reply_headers;
-use super::{Http, JSON, Method, Paging, Reply, Request, Transport, read_pages};
+use super::{Flow, Http, JSON, Links, Method, Pages, Paging, Reply, Request, Transport};
 use crate::{Error, Result};
 
 const BASE: &str = "https://forge.example/api/v1";
@@ -18,9 +18,10 @@ const SECRET: &str = "layer-secret-token";
 fn paging(max_pages: usize, max_total: usize) -> Paging<'static> {
     Paging {
         what: "items",
-        scope: BASE,
+        links: Links::Scoped(BASE),
         max_pages,
         max_total,
+        over_cap: None,
     }
 }
 
@@ -33,25 +34,29 @@ async fn read_all(
     let url = format!("{BASE}/{first}");
     let authorization = format!("token {SECRET}");
     let mut bodies = Vec::new();
-    let found = read_pages(
-        transport,
-        Request::get(&url, JSON, Some(&authorization), 1 << 10),
-        paging,
-        |reply| match reply.status {
-            200 => Ok(true),
-            404 => Ok(false),
-            status => Err(Error::Response {
-                what: "items".into(),
-                msg: format!("HTTP {status}"),
-            }),
-        },
-        |reply| {
-            bodies.push(reply.body.clone());
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(found.then_some(bodies))
+    let mut pages = Pages::new(url, paging);
+    while let Some(next) = pages.next_url()? {
+        let reply = transport
+            .send(Request::get(&next, JSON, Some(&authorization), 1 << 10))
+            .await?;
+        match reply.status {
+            200 => {}
+            404 => {
+                pages.absent()?;
+                return Ok(None);
+            }
+            status => {
+                return Err(Error::Response {
+                    what: "items".into(),
+                    msg: format!("HTTP {status}"),
+                });
+            }
+        }
+        pages.receive(&reply)?;
+        bodies.push(reply.body.clone());
+        pages.advance(&reply, Flow::Follow)?;
+    }
+    Ok(Some(bodies))
 }
 
 #[tokio::test]
@@ -366,5 +371,173 @@ fn a_header_keeps_its_first_wire_value_even_when_that_is_not_text() {
         reply.header("link"),
         Some("<https://forge.example/a>; rel=next")
     );
-    assert_eq!(reply.headers.len(), 1);
+    let links: Vec<_> = reply.header_values("link").collect();
+    assert_eq!(
+        links,
+        [
+            Some("<https://forge.example/a>; rel=next"),
+            Some("<https://forge.example/b>; rel=next")
+        ]
+    );
+    let totals: Vec<_> = reply.header_values("x-total-count").collect();
+    assert_eq!(totals, [None, Some("3")], "every field is kept, in order");
+}
+
+#[test]
+fn the_checked_reader_reads_every_link_field_and_refuses_conflicts_and_strangers() {
+    use super::next_link_checked;
+
+    let page = |n: u32| format!("{BASE}/items?page={n}");
+    let ok = Reply::new(200, "")
+        .with_header("link", format!("<{}>; rel=\"prev\"", page(1)))
+        .with_header("link", format!("<{}>; rel=next", page(3)));
+    assert_eq!(next_link_checked(&ok, BASE).unwrap(), Some(page(3)));
+
+    let same = Reply::new(200, "").with_header(
+        "link",
+        format!("<{}>; rel=next, <{}>; rel=\"next\"", page(2), page(2)),
+    );
+    assert_eq!(next_link_checked(&same, BASE).unwrap(), Some(page(2)));
+
+    let conflict = Reply::new(200, "")
+        .with_header("link", format!("<{}>; rel=next", page(2)))
+        .with_header("link", format!("<{}>; rel=next", page(3)));
+    let err = next_link_checked(&conflict, BASE).unwrap_err().to_string();
+    assert!(err.contains("conflicting pagination continuation"), "{err}");
+
+    for (next, want) in [
+        (
+            "https://elsewhere.example/api/v1/items",
+            "foreign pagination continuation",
+        ),
+        (
+            "https://forge.example:8443/api/v1/items",
+            "foreign pagination continuation",
+        ),
+        (
+            "https://forge.example/other/items",
+            "outside configured API prefix",
+        ),
+        (
+            &format!("https://u:{SECRET}@forge.example/api/v1/items") as &str,
+            "embedded credentials",
+        ),
+    ] {
+        let reply = Reply::new(200, "").with_header("link", format!("<{next}>; rel=next"));
+        let err = next_link_checked(&reply, BASE).unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(text.contains(want), "{next}: {text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    let mut unreadable = Reply::new(200, "");
+    unreadable.headers.push(("link".into(), None));
+    let err = next_link_checked(&unreadable, BASE)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("non-UTF-8 Link header"), "{err}");
+}
+
+/// Every page's body through a checked read whose pages fall back to `page=N+1` when full.
+async fn read_checked(fake: &Scripted, max_pages: usize) -> Result<Vec<String>> {
+    let over_cap = || Error::Invalid("caller's own cap error".into());
+    let mut pages = Pages::new(
+        format!("{BASE}/items?page=1"),
+        Paging {
+            what: "items",
+            links: Links::Checked(BASE),
+            max_pages,
+            max_total: 1 << 20,
+            over_cap: Some(&over_cap),
+        },
+    );
+    let mut bodies = Vec::new();
+    while let Some(url) = pages.next_url()? {
+        let reply = fake.send(Request::get(&url, JSON, None, 1 << 10)).await?;
+        if reply.status == 404 {
+            pages.absent()?;
+            return Ok(bodies);
+        }
+        pages.receive(&reply)?;
+        let flow = if reply.body == "full" {
+            Flow::FollowOr(format!("{BASE}/items?page={}", pages.number() + 1))
+        } else {
+            Flow::Follow
+        };
+        bodies.push(reply.body.clone());
+        pages.advance(&reply, flow)?;
+    }
+    Ok(bodies)
+}
+
+#[tokio::test]
+async fn a_full_page_without_a_next_link_falls_back_to_the_given_url() {
+    let fake = Scripted::new(BASE)
+        .ok("items?page=1", "full")
+        .reply(
+            "items?page=2",
+            200,
+            "full",
+            None,
+            Some(&format!("<{BASE}/items?page=7>; rel=next")),
+        )
+        .ok("items?page=7", "last");
+    assert_eq!(
+        read_checked(&fake, 10).await.unwrap(),
+        ["full", "full", "last"],
+        "a next link wins over the fallback"
+    );
+    assert_eq!(
+        fake.calls(),
+        ["items?page=1", "items?page=2", "items?page=7"]
+    );
+
+    // A later page absent is an error, never a short list.
+    let fake = Scripted::new(BASE)
+        .ok("items?page=1", "full")
+        .status("items?page=2", 404);
+    let err = read_checked(&fake, 10).await.unwrap_err().to_string();
+    assert!(err.contains("a continuation page is missing"), "{err}");
+}
+
+#[tokio::test]
+async fn the_page_cap_gives_the_callers_error() {
+    let fake = Scripted::new(BASE)
+        .ok("items?page=1", "full")
+        .ok("items?page=2", "full")
+        .ok("items?page=3", "last");
+    let err = read_checked(&fake, 2).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m == "caller's own cap error"),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), ["items?page=1", "items?page=2"]);
+}
+
+#[tokio::test]
+async fn a_checked_read_refuses_a_foreign_next_link_before_taking_the_page() {
+    let fake = Scripted::new(BASE).reply(
+        "items?page=1",
+        200,
+        "first",
+        None,
+        Some("<https://elsewhere.example/api/v1/items?page=2>; rel=next"),
+    );
+    let mut pages = Pages::new(
+        format!("{BASE}/items?page=1"),
+        Paging {
+            what: "items",
+            links: Links::Checked(BASE),
+            max_pages: 10,
+            max_total: 1 << 20,
+            over_cap: None,
+        },
+    );
+    let url = pages.next_url().unwrap().unwrap();
+    let reply = fake
+        .send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    let err = pages.receive(&reply).unwrap_err().to_string();
+    assert!(err.contains("foreign pagination continuation"), "{err}");
 }

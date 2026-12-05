@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hgl_ai_config::{ForgeProvider, ResolvedRepo};
@@ -20,11 +19,14 @@ use serde_json::Value;
 
 use super::git::{GitAuth, GitEndpoint};
 use crate::exec::Gh;
-use crate::forge::http::parse_next_links;
+use crate::forge::http::{
+    self, Flow, Http, Links, Pages, Paging, Reply, Request, Transport, check_same_api_base,
+    next_link_checked,
+};
 use crate::{Error, Result, Settings, invalid, short};
 
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_API_BYTES: usize = 1 << 20;
+/// Largest reply body read for one page or object.
+pub(super) const MAX_API_BYTES: usize = 1 << 20;
 const MAX_PAGES: usize = 50;
 const PAGE_LIMIT: usize = 50;
 
@@ -99,103 +101,40 @@ pub(crate) fn basic_git_auth(token: &str) -> GitAuth {
     GitAuth::HttpAuthHeader(format!("Basic {encoded}"))
 }
 
-pub(super) fn build_http_client() -> Result<reqwest::Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| invalid("cannot initialize forge HTTP client"))
+/// A transport failure as `msg`, the one bound kept: an over-large reply stays
+/// [`Error::ResponseTooLarge`]. The failure's own text is not carried.
+pub(super) fn request_failed(msg: impl Into<String>) -> impl FnOnce(Error) -> Error {
+    let msg = msg.into();
+    move |e| match e {
+        Error::ResponseTooLarge => e,
+        _ => invalid(msg),
+    }
 }
 
-/// Validate that a pagination continuation URL stays on the exact same scheme, host, port
-/// and API path prefix as `api_base`, with no embedded credentials.
-pub(crate) fn check_same_api_base(api_base: &str, candidate: &str) -> Result<String> {
-    let base = reqwest::Url::parse(api_base)
-        .map_err(|_| invalid("configured forge api_base is not a valid URL"))?;
-    let next = reqwest::Url::parse(candidate)
-        .map_err(|_| invalid("forge returned an invalid pagination continuation URL"))?;
-    if !next.username().is_empty() || next.password().is_some() {
-        return Err(invalid(
-            "refused pagination continuation URL with embedded credentials",
-        ));
+/// The bounds of one of release-back's paged reads; `over_cap` is its page-cap error.
+fn paging<'a>(
+    what: &'a str,
+    api_base: &'a str,
+    over_cap: &'a (dyn Fn() -> Error + Send + Sync),
+) -> Paging<'a> {
+    Paging {
+        what,
+        links: Links::Checked(api_base),
+        max_pages: MAX_PAGES,
+        // Each page is bounded; the cap bounds their total.
+        max_total: MAX_PAGES * MAX_API_BYTES,
+        over_cap: Some(over_cap),
     }
-    if next.scheme() != base.scheme()
-        || next.host_str() != base.host_str()
-        || next.port_or_known_default() != base.port_or_known_default()
-    {
-        return Err(invalid("refused foreign pagination continuation URL"));
-    }
-    let base_prefix = base.path().trim_end_matches('/');
-    let next_path = next.path();
-    let prefix_ok = base_prefix.is_empty()
-        || next_path == base_prefix
-        || next_path
-            .strip_prefix(base_prefix)
-            .is_some_and(|rest| rest.starts_with('/'));
-    if !prefix_ok {
-        return Err(invalid(
-            "refused pagination continuation URL outside configured API prefix",
-        ));
-    }
-    Ok(next.to_string())
 }
 
-/// Inspect all `Link` header fields and validate every `rel="next"` continuation URL.
-fn parse_next_link_headers<'a, I>(headers: I, api_base: &str) -> Result<Option<String>>
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let mut next_url: Option<String> = None;
-    for header in headers {
-        for candidate in parse_next_links(header)? {
-            let checked = check_same_api_base(api_base, &candidate)?;
-            if let Some(existing) = &next_url {
-                if existing != &checked {
-                    return Err(invalid(
-                        "forge returned conflicting pagination continuation Link headers",
-                    ));
-                }
-            } else {
-                next_url = Some(checked);
-            }
-        }
-    }
-    Ok(next_url)
-}
-
-pub(super) fn extract_next_link_from_headers(
-    headers: &reqwest::header::HeaderMap,
-    api_base: &str,
-) -> Result<Option<String>> {
-    let mut values = Vec::new();
-    for value in headers.get_all(reqwest::header::LINK) {
-        let text = value
-            .to_str()
-            .map_err(|_| invalid("forge returned non-UTF-8 Link header"))?;
-        values.push(text);
-    }
-    parse_next_link_headers(values, api_base)
-}
-
-pub(super) async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| invalid("failed reading forge API response body"))?
-    {
-        if out.len().saturating_add(chunk.len()) > MAX_API_BYTES {
-            return Err(Error::ResponseTooLarge);
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+/// A JSON body, or `msg`.
+fn json_body(reply: &Reply, msg: &str) -> Result<Value> {
+    serde_json::from_str(&reply.body).map_err(|_| invalid(msg))
 }
 
 /// Forgejo provider (primary working forge, #820).
 pub struct ForgejoProvider {
-    client: reqwest::Client,
+    http: Http,
     api_base: String,
     owner: String,
     clone_url_template: String,
@@ -213,7 +152,7 @@ impl ForgejoProvider {
         reqwest::Url::parse(&trimmed)
             .map_err(|_| invalid("Forgejo api_base must be a valid HTTP(S) URL"))?;
         Ok(Self {
-            client: build_http_client()?,
+            http: Http::new()?,
             api_base: trimmed,
             owner,
             clone_url_template,
@@ -221,56 +160,61 @@ impl ForgejoProvider {
         })
     }
 
-    async fn get_page(&self, url: &str) -> Result<Option<(Value, Option<String>)>> {
+    /// One `GET` of `url`, checked against the API base first.
+    async fn fetch(&self, url: &str) -> Result<Reply> {
         let checked_url = check_same_api_base(&self.api_base, url)?;
-        let mut req = self
-            .client
-            .get(&checked_url)
-            .header(reqwest::header::ACCEPT, "application/json");
-        if let Some(tok) = &self.token {
-            req = req.header(reqwest::header::AUTHORIZATION, format!("token {tok}"));
-        }
-        let resp = req
-            .send()
+        let authorization = self.token.as_ref().map(|tok| format!("token {tok}"));
+        self.http
+            .send(Request::get(
+                &checked_url,
+                http::JSON,
+                authorization.as_deref(),
+                MAX_API_BYTES,
+            ))
             .await
-            .map_err(|_| invalid("Forgejo API request failed"))?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
+            .map_err(request_failed("Forgejo API request failed"))
+    }
+
+    /// A reply's status: `Ok(true)` a success, `Ok(false)` HTTP 404, an error otherwise.
+    fn found(reply: &Reply) -> Result<bool> {
+        match reply.status {
+            404 => Ok(false),
+            401 | 403 => Err(Error::Auth("Forgejo authentication failed".into())),
+            s if !(200..300).contains(&s) => Err(invalid(format!("Forgejo API returned HTTP {s}"))),
+            _ => Ok(true),
+        }
+    }
+
+    async fn get_page(&self, url: &str) -> Result<Option<(Value, Option<String>)>> {
+        let reply = self.fetch(url).await?;
+        if !Self::found(&reply)? {
             return Ok(None);
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(Error::Auth("Forgejo authentication failed".into()));
-        }
-        if !status.is_success() {
-            return Err(invalid(format!(
-                "Forgejo API returned HTTP {}",
-                status.as_u16()
-            )));
-        }
-        let next_link = extract_next_link_from_headers(resp.headers(), &self.api_base)?;
-        let bytes = read_bounded_body(resp).await?;
-        let value = serde_json::from_slice(&bytes)
-            .map_err(|_| invalid("invalid JSON response from Forgejo API"))?;
+        let next_link = next_link_checked(&reply, &self.api_base)?;
+        let value = json_body(&reply, "invalid JSON response from Forgejo API")?;
         Ok(Some((value, next_link)))
     }
 
     async fn fetch_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<String>> {
         let mut bodies = Vec::new();
         let mut page = 1usize;
-        let mut next_url = Some(format!(
-            "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page=1",
-            self.api_base, self.owner
-        ));
-
-        for _ in 0..MAX_PAGES {
-            let Some(url) = next_url.take() else {
-                return Ok(bodies);
-            };
-            let Some((value, link_next)) = self.get_page(&url).await? else {
+        let over_cap = || invalid("Forgejo comments pagination incomplete: page limit reached");
+        let mut pages = Pages::new(
+            format!(
+                "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page=1",
+                self.api_base, self.owner
+            ),
+            paging("Forgejo comments", &self.api_base, &over_cap),
+        );
+        while let Some(url) = pages.next_url()? {
+            let reply = self.fetch(&url).await?;
+            if !Self::found(&reply)? {
                 return Err(invalid(format!(
                     "Forgejo pull request #{number} comments page not found (HTTP 404)"
                 )));
-            };
+            }
+            pages.receive(&reply)?;
+            let value = json_body(&reply, "invalid JSON response from Forgejo API")?;
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid Forgejo comments response"));
             };
@@ -279,23 +223,17 @@ impl ForgejoProvider {
                     bodies.push(body.to_string());
                 }
             }
-            if let Some(link) = link_next {
-                next_url = Some(link);
-            } else if items.len() >= PAGE_LIMIT {
+            // Without a next link, a full page is followed by the next page number.
+            let flow = if items.len() >= PAGE_LIMIT {
                 page += 1;
-                next_url = Some(format!(
+                Flow::FollowOr(format!(
                     "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page={page}",
                     self.api_base, self.owner
-                ));
+                ))
             } else {
-                return Ok(bodies);
-            }
-        }
-
-        if next_url.is_some() {
-            return Err(invalid(
-                "Forgejo comments pagination incomplete: page limit reached",
-            ));
+                Flow::Follow
+            };
+            pages.advance(&reply, flow)?;
         }
         Ok(bodies)
     }
@@ -340,17 +278,19 @@ impl ForgejoProvider {
             return Ok(found);
         }
         let mut page = 1usize;
-        let mut next_url = Some(format!(
-            "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page=1",
-            self.api_base, self.owner
-        ));
-
-        for page_idx in 0..MAX_PAGES {
-            let Some(url) = next_url.take() else {
-                break;
-            };
-            let Some((value, link_next)) = self.get_page(&url).await? else {
-                if page_idx > 0 {
+        let over_cap =
+            || invalid("Forgejo closed pull request scan incomplete: page limit reached");
+        let mut pages = Pages::new(
+            format!(
+                "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page=1",
+                self.api_base, self.owner
+            ),
+            paging("Forgejo closed pull requests", &self.api_base, &over_cap),
+        );
+        while let Some(url) = pages.next_url()? {
+            let reply = self.fetch(&url).await?;
+            if !Self::found(&reply)? {
+                if pages.number() > 1 {
                     return Err(invalid(
                         "Forgejo closed pull request continuation page not found (HTTP 404)",
                     ));
@@ -358,7 +298,9 @@ impl ForgejoProvider {
                 return Err(invalid(format!(
                     "Forgejo closed pull request list for {repo} not found (HTTP 404)"
                 )));
-            };
+            }
+            pages.receive(&reply)?;
+            let value = json_body(&reply, "invalid JSON response from Forgejo API")?;
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid Forgejo pull request list response"));
             };
@@ -390,23 +332,17 @@ impl ForgejoProvider {
             if found.len() == wanted.len() {
                 return Ok(found);
             }
-            if let Some(link) = link_next {
-                next_url = Some(link);
-            } else if items.len() >= PAGE_LIMIT {
+            // Without a next link, a full page is followed by the next page number.
+            let flow = if items.len() >= PAGE_LIMIT {
                 page += 1;
-                next_url = Some(format!(
+                Flow::FollowOr(format!(
                     "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page={page}",
                     self.api_base, self.owner
-                ));
+                ))
             } else {
-                break;
-            }
-        }
-
-        if found.len() < wanted.len() && next_url.is_some() {
-            return Err(invalid(
-                "Forgejo closed pull request scan incomplete: page limit reached",
-            ));
+                Flow::Follow
+            };
+            pages.advance(&reply, flow)?;
         }
         Ok(found)
     }
@@ -475,7 +411,7 @@ impl ReleaseForgePort for ForgejoProvider {
 /// Transport behind [`GithubProvider`]: either direct HTTP (`reqwest`) or a `Gh` executor
 /// routed explicitly to the configured API host (never hard-coded).
 enum GithubTransport<G> {
-    Http { client: reqwest::Client },
+    Http { http: Http },
     Cli { gh: G, hostname: String },
 }
 
@@ -525,9 +461,7 @@ impl GithubProvider<crate::exec::GhCli> {
         reqwest::Url::parse(&trimmed)
             .map_err(|_| invalid("GitHub api_base must be a valid HTTP(S) URL"))?;
         Ok(Self {
-            transport: GithubTransport::Http {
-                client: build_http_client()?,
-            },
+            transport: GithubTransport::Http { http: Http::new()? },
             api_base: trimmed,
             owner,
             clone_url_template,
@@ -556,44 +490,21 @@ impl<G: Gh> GithubProvider<G> {
         })
     }
 
-    async fn get_page(&self, url: &str) -> Result<Option<(Value, Option<String>)>> {
+    /// One `GET` of `url`, checked against the API base first, over HTTP or `gh api
+    /// --include`. A runner's failure that names HTTP 404 is a 404 reply.
+    async fn fetch(&self, url: &str) -> Result<Reply> {
         let checked_url = check_same_api_base(&self.api_base, url)?;
         match &self.transport {
-            GithubTransport::Http { client } => {
-                let mut req = client
-                    .get(&checked_url)
-                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-                    .header(reqwest::header::USER_AGENT, "hgl-ai");
-                if let Some(tok) = &self.token {
-                    req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|_| invalid("GitHub API request failed"))?;
-                let status = resp.status();
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                if status == reqwest::StatusCode::UNAUTHORIZED {
-                    return Err(Error::Auth("GitHub authentication failed".into()));
-                }
-                if status == reqwest::StatusCode::FORBIDDEN
-                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                {
-                    return Err(Error::RateLimited("GitHub API request refused".into()));
-                }
-                if !status.is_success() {
-                    return Err(invalid(format!(
-                        "GitHub API returned HTTP {}",
-                        status.as_u16()
-                    )));
-                }
-                let next_link = extract_next_link_from_headers(resp.headers(), &self.api_base)?;
-                let bytes = read_bounded_body(resp).await?;
-                let value = serde_json::from_slice(&bytes)
-                    .map_err(|_| invalid("invalid JSON response from GitHub API"))?;
-                Ok(Some((value, next_link)))
+            GithubTransport::Http { http } => {
+                let authorization = self.token.as_ref().map(|tok| format!("Bearer {tok}"));
+                http.send(Request::get(
+                    &checked_url,
+                    "application/vnd.github+json",
+                    authorization.as_deref(),
+                    MAX_API_BYTES,
+                ))
+                .await
+                .map_err(request_failed("GitHub API request failed"))
             }
             GithubTransport::Cli { gh, hostname } => {
                 let args = vec![
@@ -615,7 +526,7 @@ impl<G: Gh> GithubProvider<G> {
                         || out.stdout.starts_with("HTTP/1.1 404")
                         || out.stdout.starts_with("HTTP/2 404")
                     {
-                        return Ok(None);
+                        return Ok(Reply::new(404, ""));
                     }
                     if out.stderr.contains("401") || out.stderr.contains("authentication") {
                         return Err(Error::Auth("GitHub authentication failed".into()));
@@ -625,42 +536,52 @@ impl<G: Gh> GithubProvider<G> {
                 if out.stdout.len() > MAX_API_BYTES {
                     return Err(Error::ResponseTooLarge);
                 }
-                let (status, link_headers, body) = split_http_include(&out.stdout);
-                if status == Some(404) {
-                    return Ok(None);
-                }
-                if status == Some(401) {
-                    return Err(Error::Auth("GitHub authentication failed".into()));
-                }
-                if matches!(status, Some(s) if !(200..300).contains(&s)) {
-                    return Err(invalid(format!(
-                        "GitHub API returned HTTP {}",
-                        status.unwrap_or(0)
-                    )));
-                }
-                let next_link = parse_next_link_headers(link_headers, &self.api_base)?;
-                let value = serde_json::from_str(body)
-                    .map_err(|_| invalid("invalid JSON response from GitHub API"))?;
-                Ok(Some((value, next_link)))
+                Ok(reply_from_include(&out.stdout))
             }
         }
     }
 
+    /// A reply's status: `Ok(true)` a success, `Ok(false)` HTTP 404, an error otherwise.
+    fn found(&self, reply: &Reply) -> Result<bool> {
+        let cli = matches!(self.transport, GithubTransport::Cli { .. });
+        match reply.status {
+            404 => Ok(false),
+            401 => Err(Error::Auth("GitHub authentication failed".into())),
+            403 | 429 if !cli => Err(Error::RateLimited("GitHub API request refused".into())),
+            s if !(200..300).contains(&s) => Err(invalid(format!("GitHub API returned HTTP {s}"))),
+            _ => Ok(true),
+        }
+    }
+
+    async fn get_page(&self, url: &str) -> Result<Option<(Value, Option<String>)>> {
+        let reply = self.fetch(url).await?;
+        if !self.found(&reply)? {
+            return Ok(None);
+        }
+        let next_link = next_link_checked(&reply, &self.api_base)?;
+        let value = json_body(&reply, "invalid JSON response from GitHub API")?;
+        Ok(Some((value, next_link)))
+    }
+
     async fn fetch_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<String>> {
         let mut bodies = Vec::new();
-        let mut next_url = Some(format!(
-            "{}/repos/{}/{repo}/issues/{number}/comments?per_page={PAGE_LIMIT}",
-            self.api_base, self.owner
-        ));
-        for _ in 0..MAX_PAGES {
-            let Some(url) = next_url.take() else {
-                return Ok(bodies);
-            };
-            let Some((value, link_next)) = self.get_page(&url).await? else {
+        let over_cap = || invalid("GitHub comments pagination incomplete: page limit reached");
+        let mut pages = Pages::new(
+            format!(
+                "{}/repos/{}/{repo}/issues/{number}/comments?per_page={PAGE_LIMIT}",
+                self.api_base, self.owner
+            ),
+            paging("GitHub comments", &self.api_base, &over_cap),
+        );
+        while let Some(url) = pages.next_url()? {
+            let reply = self.fetch(&url).await?;
+            if !self.found(&reply)? {
                 return Err(invalid(format!(
                     "GitHub pull request #{number} comments page not found (HTTP 404)"
                 )));
-            };
+            }
+            pages.receive(&reply)?;
+            let value = json_body(&reply, "invalid JSON response from GitHub API")?;
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid GitHub comments response"));
             };
@@ -669,12 +590,7 @@ impl<G: Gh> GithubProvider<G> {
                     bodies.push(body.to_string());
                 }
             }
-            next_url = link_next;
-        }
-        if next_url.is_some() {
-            return Err(invalid(
-                "GitHub comments pagination incomplete: page limit reached",
-            ));
+            pages.advance(&reply, Flow::Follow)?;
         }
         Ok(bodies)
     }
@@ -703,22 +619,27 @@ impl<G: Gh> GithubProvider<G> {
                 }
             }
         }
-        let mut next_url = Some(format!(
-            "{}/repos/{}/{repo}/commits/{}/pulls?per_page={PAGE_LIMIT}",
-            self.api_base, self.owner, hint.sha
-        ));
-        for page_idx in 0..MAX_PAGES {
-            let Some(url) = next_url.take() else {
-                return Ok(None);
-            };
-            let Some((value, link_next)) = self.get_page(&url).await? else {
-                if page_idx > 0 {
+        let over_cap =
+            || invalid("GitHub commit pull requests pagination incomplete: page limit reached");
+        let mut pages = Pages::new(
+            format!(
+                "{}/repos/{}/{repo}/commits/{}/pulls?per_page={PAGE_LIMIT}",
+                self.api_base, self.owner, hint.sha
+            ),
+            paging("GitHub commit pull requests", &self.api_base, &over_cap),
+        );
+        while let Some(url) = pages.next_url()? {
+            let reply = self.fetch(&url).await?;
+            if !self.found(&reply)? {
+                if pages.number() > 1 {
                     return Err(invalid(
                         "GitHub commit pull requests continuation page not found (HTTP 404)",
                     ));
                 }
                 return Ok(None);
-            };
+            }
+            pages.receive(&reply)?;
+            let value = json_body(&reply, "invalid JSON response from GitHub API")?;
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid GitHub commit pull request list response"));
             };
@@ -738,43 +659,39 @@ impl<G: Gh> GithubProvider<G> {
                     )));
                 }
             }
-            next_url = link_next;
-        }
-        if next_url.is_some() {
-            return Err(invalid(
-                "GitHub commit pull requests pagination incomplete: page limit reached",
-            ));
+            pages.advance(&reply, Flow::Follow)?;
         }
         Ok(None)
     }
 }
 
-/// Split optional `gh api --include` HTTP headers from the JSON body.
-fn split_http_include(raw: &str) -> (Option<u16>, Vec<&str>, &str) {
+/// A `gh api --include` answer as a reply: its status (200 when it carries none), its
+/// header fields, and the body after them.
+fn reply_from_include(raw: &str) -> Reply {
     if !raw.starts_with("HTTP/") {
-        return (None, Vec::new(), raw);
+        return Reply::new(200, raw);
     }
     let sep = raw
         .find("\r\n\r\n")
         .map(|i| (i, 4))
         .or_else(|| raw.find("\n\n").map(|i| (i, 2)));
     let Some((idx, len)) = sep else {
-        return (None, Vec::new(), raw);
+        return Reply::new(200, raw);
     };
     let head = &raw[..idx];
-    let body = &raw[idx + len..];
     let mut lines = head.lines();
     let status = lines
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok());
-    let links = lines
-        .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.trim().eq_ignore_ascii_case("link").then(|| v.trim())
-        })
-        .collect();
-    (status, links, body)
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(200);
+    let mut reply = Reply::new(status, &raw[idx + len..]);
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            reply = reply.with_header(name.trim(), value.trim());
+        }
+    }
+    reply
 }
 
 #[derive(Deserialize)]
