@@ -492,6 +492,120 @@ async fn tree_remove_waits_for_the_registry_lock() {
     assert!(!tree.dir.exists());
 }
 
+/// `hgl-ai tree set-branch` (hgl-ai#1121): another host's tree, a running turn and a
+/// branch the checkout is not on are all refused with `task.json` and the `HGL_TREES`
+/// record unchanged; naming the branch the checkout is on rewrites both.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
+    let d = Scratch::new("tree-set-branch");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, &hub.token).unwrap();
+    let (cfg, p) = config(&d.0, &hub.url, &token);
+    // The hub's KV buckets, as every live-hub CLI case needs (hgl-ai#938).
+    let init = hgl(&p, &["init"]).output().unwrap();
+    assert!(init.status.success(), "{}", err(&init));
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let trees = Trees::new(&cfg, g.clone()).unwrap();
+    let seat = Seat::new("w1").unwrap();
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 3,
+    };
+    let tree = trees
+        .create(
+            &seat,
+            &task,
+            &Create::Implement {
+                title: "Three".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    // The recorded branch `B` and the one the checkout will move to `C`.
+    let (key, recorded) = (tree.record.key(), tree.record.branch.clone().unwrap());
+    let moved = "codex/q3-next";
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bus = rt.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    rt.block_on(bus.tree_put(&tree.record)).unwrap();
+    let registered = || rt.block_on(bus.trees()).unwrap();
+    let refused = |args: &[&str]| {
+        let mut c = hgl(&p, &[&["tree", "set-branch"], args].concat());
+        isolate(&mut c, &d.0);
+        let o = c.output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "stdout: {}", out(&o));
+        o
+    };
+
+    // A key HGL_TREES does not hold, and a tree another host holds: refused.
+    let o = refused(&["test-host.w1.demo-404", moved]);
+    assert!(err(&o).contains("no tree"), "{}", err(&o));
+    let mut foreign = tree.record.clone();
+    foreign.host = "other-host".into();
+    rt.block_on(bus.tree_put(&foreign)).unwrap();
+    let o = refused(&[foreign.key().as_str(), moved]);
+    assert!(err(&o).contains("is on host other-host"), "{}", err(&o));
+    rt.block_on(bus.tree_del(&foreign.key())).unwrap();
+    let before = registered();
+    assert_eq!(before.len(), 1);
+
+    // A turn holds the tree's lock: refused, and the record kept.
+    let lock = hgl_ai_bridge::lock::FileLock::turn(&tree.dir.join(hgl_ai_bridge::lock::TURN_LOCK))
+        .unwrap()
+        .unwrap();
+    let o = refused(&[key.as_str(), moved]);
+    assert!(err(&o).contains("a turn is running"), "{}", err(&o));
+    drop(lock);
+    assert_eq!(registered(), before);
+
+    // The stale tree: the checkout moves to its own pushed branch (record B, checkout C),
+    // so naming B is refused and leaves the record and `task.json` as they were.
+    let src = tree.dir.join("src");
+    g.run(&src, ["checkout", "-q", "-b", moved]).unwrap();
+    g.run(&src, ["push", "-q", "-u", "origin", moved]).unwrap();
+    let o = refused(&[key.as_str(), recorded.as_str()]);
+    assert!(err(&o).contains("the checkout is not on"), "{}", err(&o));
+    assert_eq!(registered(), before);
+    assert_eq!(
+        hgl_ai_tree::read_task(&tree.dir).unwrap().branch.as_deref(),
+        Some(recorded.as_str())
+    );
+
+    // Naming C rewrites `task.json` and the record.
+    let mut ok = hgl(&p, &["--json", "tree", "set-branch", key.as_str(), moved]);
+    isolate(&mut ok, &d.0);
+    let o = ok.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let v: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["key"], key.as_str());
+    assert_eq!(v["branch"], moved);
+    let file = hgl_ai_tree::read_task(&tree.dir).unwrap();
+    assert_eq!(file.local(), Some(moved));
+    assert_eq!(file.local_branch, None);
+    let mut expected = before;
+    for r in &mut expected {
+        r.branch = Some(moved.into());
+    }
+    assert_eq!(registered(), expected);
+
+    // Already recorded is not an error: the plain line repeats the branch.
+    let mut again = hgl(&p, &["tree", "set-branch", key.as_str(), moved]);
+    isolate(&mut again, &d.0);
+    let o = again.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains(&format!("{key} is on branch {moved}")),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(registered(), expected);
+}
+
 #[cfg(feature = "integration-tests")]
 struct Hub {
     inner: hgl_ai_test_hub::TestHub,
@@ -555,6 +669,39 @@ fn until(what: &str, secs: u64, log: &dyn Fn() -> String, mut f: impl FnMut() ->
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Whether `log` records a finished turn for `seat` whose batch contains `seq`. The bridge
+/// hands one turn every note pending when it starts, so the target can share a turn with
+/// others (`seqs=[1, 3]`); only the singleton form `seqs=[3]` must not be required.
+#[cfg(feature = "integration-tests")]
+fn turn_ended_with(log: &str, seat: &str, seq: u64) -> bool {
+    let start = format!("turn ended seat={seat} seqs=[");
+    log.lines().any(|line| {
+        line.split_once(&start).is_some_and(|(_, rest)| {
+            rest.split_once(']')
+                .is_some_and(|(batch, _)| batch.split(',').any(|s| s.trim().parse() == Ok(seq)))
+        })
+    })
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn turn_ended_with_matches_a_batched_target_but_not_a_dropped_one() {
+    let log = "INFO hgl_ai_bridge: turn ended seat=claude seqs=[1, 3] target=inbox";
+    assert!(turn_ended_with(log, "claude", 3), "target inside a batch");
+    assert!(
+        !turn_ended_with(log, "claude", 2),
+        "a dropped target never matches"
+    );
+    assert!(
+        !turn_ended_with(log, "w1", 3),
+        "another seat's turn does not match"
+    );
+    assert!(
+        !turn_ended_with("turn ended seat=claude seqs=[13]", "claude", 3),
+        "a batch entry sharing digits is not the target"
+    );
 }
 
 #[cfg(feature = "integration-tests")]
@@ -960,6 +1107,13 @@ fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
 
 #[cfg(feature = "integration-tests")]
 fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    // PATH only prepends `dir/bin`: without the fake runtime there, a host `codex` stands
+    // in for it, and a host without one alerts the controller at startup (hgl-ai#1098).
+    assert!(
+        dir.join("bin/codex").is_file(),
+        "fake_codex before starting a bridge in {}",
+        dir.display()
+    );
     fake_gh(&dir.join("bin"));
     let path = format!(
         "{}:{}",
@@ -1636,6 +1790,11 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             effort: None,
             profile: None,
         };
+        // The fake runtime precedes every bridge (step 4's worker included): a host
+        // without `codex` would otherwise send the controller a startup alert that joins
+        // its first turn (hgl-ai#1098).
+        let prompts = codex_home(&dir).join("prompts");
+        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
         cfg.seats = vec![
             SeatConfig {
                 name: Seat::new("claude").unwrap(),
@@ -1762,14 +1921,12 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .await
             .unwrap();
 
-        let prompts = codex_home(&dir).join("prompts");
-        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
         let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
         until("forged record ignored and note ran", 25, &log, || {
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("forged release must not drop me"))
                 .unwrap_or(false)
-                && log().contains(&format!("turn ended seat=claude seqs=[{must_run}]"))
+                && turn_ended_with(&log(), "claude", must_run)
         });
         let end = Instant::now() + Duration::from_secs(20);
         while !authority
@@ -1946,7 +2103,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("unsigned on shared token must run"))
                 .unwrap_or(false)
-                && log().contains(&format!("turn ended seat=claude seqs=[{unsigned_seq}]"))
+                && turn_ended_with(&log(), "claude", unsigned_seq)
         },
     );
     let signed_bus = shared_bus.with_release_signer_seed(&seed).unwrap();

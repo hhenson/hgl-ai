@@ -30,6 +30,8 @@ enum Command {
     Forge(cmd::forge::Args),
     /// Configure this host as a client of a hub.
     Client(cmd::client::Args),
+    /// Check a configuration file against this binary's schema (hgl-ai#942).
+    Config(cmd::config::Args),
     /// Provision the stream and buckets on the hub (idempotent).
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
@@ -38,6 +40,8 @@ enum Command {
         #[arg(long, value_parser = ["podman"])]
         builder_runtime: Option<String>,
     },
+    /// Read hub events (`HGL_EVENTS`).
+    Event(cmd::event::Args),
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltProbe {
@@ -244,6 +248,7 @@ fn dispatch(
         Command::Server(a) => Box::pin(cmd::server::run(ctx, a)),
         Command::Forge(a) => Box::pin(cmd::forge::run(ctx, a)),
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
+        Command::Config(a) => Box::pin(cmd::config::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
         #[cfg(target_os = "macos")]
         Command::SeatbeltProbe {
@@ -334,6 +339,7 @@ fn dispatch(
         Command::Doctor { builder_runtime } => {
             Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
         }
+        Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),

@@ -21,6 +21,53 @@ parser = "lines"
 needs = ["tool:python3", "tool:git"]
 
 [[step]]
+name = "structure"
+# The structure ratchet (docs/design.md §13, CRATE-5, CRATE-6): judged against the
+# baseline at the merge base with HGL_AI_STRUCTURE_BASE if set (only that ref), else
+# origin/main, then main; the checkout must hold it. Skipped only for a checkout from
+# before the check: neither it nor that merge base holds the checker.
+run = """
+if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+  base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE" 2>/dev/null)
+else
+  base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null)
+fi
+if [ ! -f ci/check-structure.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']structure["'"'"']' recipes/hgl-ai.toml &&
+  [ -n "$base" ] && ! git cat-file -e "$base:ci/check-structure.py" 2>/dev/null; then
+  echo 'skipped: no structure check in this checkout or at its merge base'
+else
+  python3 -B -m unittest ci/test_structure.py &&
+  python3 -B ci/check-structure.py
+fi
+"""
+platforms = ["linux", "macos"]
+# What the check reads: Rust sources, its baselines (both under these paths) and itself.
+paths = ["crates/**", "ci/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
+name = "test-time"
+# The test-time ratchet (design/4-non-functional.md Tests 1, hgl-ai#1072): no unit-tier
+# test sleeps, reads the wall clock or starts a real process beyond the counted baseline.
+run = """
+if [ ! -f ci/check-test-time.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']test-time["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no test-time ratchet in this checkout'
+else
+  python3 -B -m unittest ci/test_test_time.py &&
+  python3 -B ci/check-test-time.py
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
@@ -83,7 +130,9 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "cap-stopper-integration"
-run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact"
+# Real child processes: the stopper ends the tree, and the group signal reaches
+# a process that left the parent chain.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
@@ -450,7 +499,7 @@ name = "forge-write-integration"
 # `forgejo` on PATH (hgl-ai#833). Forgejo ships Linux builds only.
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- forge::tests::forgejo_live_write"
 platforms = ["linux"]
-paths = ["crates/gh/src/forge/forgejo.rs", "crates/gh/src/forge/forgejo/**", "crates/gh/src/forge/write.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/thread_resolve.rs", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["crates/gh/src/forge/forgejo.rs", "crates/gh/src/forge/forgejo/**", "crates/gh/src/forge/http.rs", "crates/gh/src/forge/http/**", "crates/gh/src/forge/write.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/thread_resolve.rs", "Cargo.*", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "15m"
 parser = "lines"
@@ -499,7 +548,7 @@ name = "release-back-integration"
 # is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- release_back::tests::promote::live_"
 platforms = ["linux", "macos"]
-paths = ["crates/gh/src/release_back.rs", "crates/gh/src/release_back/**", "crates/gh/src/live_tests.rs", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["crates/gh/src/release_back.rs", "crates/gh/src/release_back/**", "crates/gh/src/forge/http.rs", "crates/gh/src/forge/http/**", "crates/gh/src/live_tests.rs", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"
@@ -547,7 +596,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "slack-integration"
 # Live nats-server: Slack and the console on one owner conversation, Socket Mode
 # reconnects, and the status feed (hgl-ai#939, hgl-ai#305). Fails without nats-server.
-run = "cargo test -p hgl-ai-slack --locked --features integration-tests --lib -- tests::question_and_replies_survive_slack_and_jetstream_restart tests::slack_and_console_share_owner_actions_once tests::socket_startup_failure_is_recorded_until_connection_succeeds tests::startup_retry_logs_and_persists_error_then_clears_it tests::switch_between_slack_and_console_on_one_conversation tests::socket_mode_retries_quick_disconnects_with_growing_delays tests::status_feed_recovers_a_post_without_blocking_qa"
+run = "cargo test -p hgl-ai-slack --locked --features integration-tests --lib -- tests::question_and_replies_survive_slack_and_jetstream_restart tests::slack_and_console_share_owner_actions_once tests::socket_startup_failure_is_recorded_until_connection_succeeds tests::startup_retry_logs_and_persists_error_then_clears_it tests::switch_between_slack_and_console_on_one_conversation tests::socket_mode_retries_quick_disconnects_with_growing_delays tests::status_feed_recovers_a_post_without_blocking_qa tests::a_permanent_slack_refusal_falls_back_to_text_and_does_not_block_the_next_digest"
 platforms = ["linux", "macos"]
 paths = ["crates/slack/**", "crates/console/**", "crates/install/**", "crates/bus/**", "crates/owner/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64

@@ -2021,6 +2021,80 @@ async fn route_list_and_show_filter_before_the_limit() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn event_tail_lists_newest_events_and_filters_by_kind() {
+    let Some(hub) = Hub::start("event") else {
+        return;
+    };
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.provision().await.unwrap();
+    let event = |id: &str, kind: hgl_ai_proto::EventKind| hgl_ai_proto::Event {
+        v: 1,
+        id: id.into(),
+        at: hgl_ai_proto::utc_now_stamp(),
+        by: "w5".into(),
+        kind,
+        repo: Some("hgl-ai".into()),
+        commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+    };
+    bus.publish_hub_event(&event("one", hgl_ai_proto::EventKind::Ready))
+        .await
+        .unwrap();
+    bus.publish_hub_event(&event("two", hgl_ai_proto::EventKind::Run))
+        .await
+        .unwrap();
+
+    let all: Vec<hgl_ai_proto::Event> =
+        serde_json::from_str(&ok(&hub.run(&["--json", "event", "tail"]))).unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one", "two"],
+        "oldest first"
+    );
+    let ready: Vec<hgl_ai_proto::Event> = serde_json::from_str(&ok(
+        &hub.run(&["--json", "event", "tail", "--kind", "ready"])
+    ))
+    .unwrap();
+    assert_eq!(
+        ready.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
+    let runs = ok(&hub.run(&["--json", "event", "tail", "--kind", "run", "--n", "1"]));
+    assert_eq!(
+        serde_json::from_str::<Vec<hgl_ai_proto::Event>>(&runs)
+            .unwrap()
+            .len(),
+        1
+    );
+    // A kind that is not an event kind is refused before the hub.
+    assert!(
+        !hub.run(&["event", "tail", "--kind", "no-such"])
+            .status
+            .success()
+    );
+
+    // A malformed retained row is skipped, never hiding the valid events.
+    let client = async_nats::ConnectOptions::with_token(hub.token())
+        .connect(&hub.url)
+        .await
+        .unwrap();
+    async_nats::jetstream::new(client)
+        .publish("hgl.events.ready", "not an event".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let ready: Vec<hgl_ai_proto::Event> = serde_json::from_str(&ok(
+        &hub.run(&["--json", "event", "tail", "--kind", "ready"])
+    ))
+    .unwrap();
+    assert_eq!(
+        ready.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     let Some(hub) = Hub::start("coord-main") else {
         return;

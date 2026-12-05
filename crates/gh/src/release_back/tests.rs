@@ -5728,3 +5728,131 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
         "post-snapshot revalidation must prevent overwriting successor's HGL_BUILD epoch"
     );
 }
+
+/// A short linked page then a full unlinked one: the page-number fallback counts every page
+/// fetched, so it asks for page 3, not page 2 again (#1116 r6). Both Forgejo loops: the
+/// closed pull request scan and the comment read.
+#[tokio::test]
+async fn forgejo_fallback_after_a_linked_short_page_asks_for_the_next_page_number() {
+    use std::sync::Arc;
+
+    let sha = "c".repeat(40);
+    let api = "/forge/api/v1/repos/acme/alpha";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    let pr = |number: u64, merged: bool, sha: Option<&str>| {
+        serde_json::json!({
+            "number": number,
+            "title": format!("PR {number}"),
+            "merged": merged,
+            "merge_commit_sha": sha,
+        })
+    };
+    let comment = |body: &str| serde_json::json!({ "body": body });
+    let unmerged =
+        |from: u64| -> Vec<_> { (from..from + 50).map(|n| pr(n, false, None)).collect() };
+    let pulls =
+        |page: u32| format!("{api}/pulls?state=closed&sort=recentupdate&limit=50&page={page}");
+    let comments = |page: u32| format!("{api}/issues/42/comments?limit=50&page={page}");
+    let routes: Vec<(String, Option<String>, String)> = vec![
+        (
+            pulls(1),
+            Some(pulls(2)),
+            serde_json::json!([pr(7, false, None)]).to_string(),
+        ),
+        (pulls(2), None, serde_json::json!(unmerged(100)).to_string()),
+        (
+            pulls(3),
+            None,
+            serde_json::json!([pr(42, true, Some(&sha))]).to_string(),
+        ),
+        (
+            comments(1),
+            Some(comments(2)),
+            serde_json::json!([comment("first")]).to_string(),
+        ),
+        (
+            comments(2),
+            None,
+            serde_json::json!(
+                (0..50)
+                    .map(|i| comment(&format!("noise {i}")))
+                    .collect::<Vec<_>>()
+            )
+            .to_string(),
+        ),
+        (
+            comments(3),
+            None,
+            serde_json::json!([comment(
+                "[agy] Ready: alpha#42 at 11111111. Seat w17, family gemini."
+            )])
+            .to_string(),
+        ),
+    ];
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            log.lock().unwrap().push(path.clone());
+            let reply = match routes.iter().find(|(p, _, _)| *p == path) {
+                Some((_, link, body)) => {
+                    let link = link
+                        .as_ref()
+                        .map(|l| format!("Link: <http://{addr}{l}>; rel=\"next\"\r\n"))
+                        .unwrap_or_default();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                None => {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_owned()
+                }
+            };
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let forgejo = ForgejoProvider::new(
+        "acme".into(),
+        format!("http://{addr}/forge/api/v1"),
+        "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
+        Some("test-forge-secret".into()),
+    )
+    .unwrap();
+    // No pull request number in the subject: the closed pull request scan finds it.
+    let hints = vec![MergeCommitHint {
+        sha: sha.clone(),
+        subject: "Release alpha".into(),
+        message: "Release alpha".into(),
+    }];
+    let map = forgejo.merged_pull_requests("alpha", &hints).await.unwrap();
+    let found = map.get(&sha).expect("PR 42 found on page 3");
+    assert_eq!(found.number, Some(42));
+    assert_eq!(found.author_seats, vec!["w17".to_string()]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            pulls(1),
+            pulls(2),
+            pulls(3),
+            comments(1),
+            comments(2),
+            comments(3)
+        ],
+        "each page is asked for once, in order"
+    );
+}

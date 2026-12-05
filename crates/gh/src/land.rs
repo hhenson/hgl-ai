@@ -1166,7 +1166,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
     let mut recorded = false;
     if !p.has(progress::LANDED_LOG) {
         if !progress::landed(bus, repo, number, Some(&merge)).await? {
-            let line = review_record::landed_line(gh, forge, s, bus, repo, number, m, lock).await?;
+            let line = review_record::landed_line(forge, s, bus, repo, number, m, lock).await?;
             lock.confirm("recording the reviewed landing in landed.log")
                 .await?;
             append_landed(bus, repo, number, &merge, &line).await?;
@@ -1195,7 +1195,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
         ));
     }
     if !p.has(progress::CONFIG) {
-        let revisions = repo_config::activate(gh, s, bus, lock, repo, m).await?;
+        let revisions = repo_config::activate(forge, s, bus, lock, repo, m).await?;
         #[cfg(test)]
         progress::fault(bus, "config-imported").await?;
         p.config_revisions = revisions;

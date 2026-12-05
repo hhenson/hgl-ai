@@ -17,11 +17,14 @@ pub struct Slack {
     pub design_channel: Option<String>,
     pub user: String,
     pub handle: String,
-    /// The Slack API base the adapter calls; deployment values live in
-    /// `examples/hgl-host.toml` (hgl-ai#850).
-    pub api_base: String,
+    /// The Slack API base the adapter calls; a deployment value that must be set
+    /// in the configuration (hgl-ai#850). Absent keeps the file loading and
+    /// `hgl-ai doctor` / `hgl-ai config check` report it missing (hgl-ai#942).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
     /// Trusted workspace permalink origins: each an exact host or a `.suffix`.
     /// An empty list disables message links.
+    #[serde(default)]
     pub permalink_origins: Vec<String>,
 }
 
@@ -72,8 +75,10 @@ impl Slack {
             );
         }
         hgl_ai_proto::check_handle(&self.handle).map_err(|e| format!("[slack] handle: {e}"))?;
-        https_origin(self.api_base.trim_end_matches('/'), true)
-            .map_err(|e| format!("[slack] api_base: {e}"))?;
+        if let Some(api_base) = &self.api_base {
+            https_origin(api_base.trim_end_matches('/'), true)
+                .map_err(|e| format!("[slack] api_base: {e}"))?;
+        }
         for o in &self.permalink_origins {
             let host = o.strip_prefix('.').unwrap_or(o);
             if o.is_empty()
@@ -171,6 +176,22 @@ mod tests {
         assert!(!valid_permalink(
             "https://qa.example.test/archives/CQA/p1",
             &origins("")
+        ));
+    }
+
+    #[test]
+    fn pre_850_slack_section_parses_with_defaults() {
+        // hgl-ai#942: a configuration written before #850 (no `api_base`,
+        // no `permalink_origins`) must keep loading; the missing deployment
+        // value is reported by doctor / `config check`, not as a parse failure.
+        let cfg: Slack =
+            toml::from_str("team='TQA'\nchannel='CQA'\nuser='UOWNER'\nhandle='Owner'\n").unwrap();
+        assert_eq!(cfg.api_base, None);
+        assert!(cfg.permalink_origins.is_empty());
+        assert!(cfg.validate().is_ok());
+        assert!(!valid_permalink(
+            "https://qa.example.test/archives/CQA/p1",
+            &cfg.permalink_origins
         ));
     }
 

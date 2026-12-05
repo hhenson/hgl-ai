@@ -1612,3 +1612,80 @@ async fn forgejo_2d_gitlink() {
     cases::gitlink_refuses_an_unsafe_query(&fx.f).await;
     assert!(fx.t.calls().is_empty(), "{:?}", fx.t.calls());
 }
+
+#[tokio::test]
+async fn forgejo_926_file_at_and_moved_past() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let at = |path: &str| format!("{R}/contents/{path}?ref={C_HEAD}");
+    let fx = forgejo(
+        script()
+            .ok(
+                &at("release.toml"),
+                &json!({"type": "file", "encoding": "base64", "sha": C_OTHER,
+                    "content": STANDARD.encode("x = 1\n")})
+                .to_string(),
+            )
+            .status(&at("gone.toml"), 404)
+            .ok(
+                &at("link"),
+                &json!({"type": "symlink", "sha": C_OTHER, "target": "x"}).to_string(),
+            )
+            .ok(
+                &at("bad"),
+                &json!({"type": "file", "encoding": "base64", "sha": C_OTHER, "content": "%%"})
+                    .to_string(),
+            )
+            .counted(C_MAIN, C_HEAD, 2)
+            .counted(C_OTHER, C_HEAD, 0),
+    );
+    cases::file_at_reads_a_file_or_none(&fx.f).await;
+    cases::moved_past_says_whether_main_has_more(&fx.f).await;
+    let fx = forgejo(script());
+    cases::file_at_refuses_an_unsafe_query(&fx.f).await;
+    assert!(fx.t.calls().is_empty(), "{:?}", fx.t.calls());
+}
+
+#[tokio::test]
+async fn forgejo_926_inline_comments() {
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!([{"id": 10, "comments_count": 2}]).to_string(),
+                1,
+                None,
+            )
+            .ok(
+                &format!("{R}/pulls/7/reviews/10/comments"),
+                &json!([
+                    {"id": 200, "body": "a finding", "path": "lib.rs", "position": 12,
+                     "original_position": 0, "original_commit_id": C_HEAD,
+                     "user": {"login": "bot"}, "created_at": "2026-01-01T00:00:00Z"},
+                    {"id": 201, "body": "a reply", "path": "lib.rs", "position": 12,
+                     "original_position": 0, "original_commit_id": C_HEAD,
+                     "user": {"login": "owner"}, "created_at": "2026-01-01T00:01:00Z"},
+                ])
+                .to_string(),
+            ),
+    );
+    cases::inline_comments_name_the_opening_comment(&fx.f).await;
+}
+
+#[tokio::test]
+async fn forgejo_926_config_reads_are_bounded() {
+    let commit_url =
+        |sha: &str| format!("{R}/git/commits/{sha}?stat=false&verification=false&files=false");
+    let fx = forgejo(
+        script()
+            .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+            .ok(
+                &commit_url(C_HEAD),
+                &commit(C_HEAD, &[C_MAIN, C_OTHER]).to_string(),
+            )
+            .ok(
+                &commit_url(C_OTHER),
+                &crate::forge::conformance_2b::oversize_commit(C_OTHER),
+            ),
+    );
+    cases::config_reads_are_bounded(&fx.f).await;
+}

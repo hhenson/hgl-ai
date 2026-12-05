@@ -90,18 +90,29 @@ struct BridgeSignIn {
 }
 
 /// Sample the served CLIs in the LaunchDaemon's environment before serving turns.
-pub fn record_bridge_sign_in(sys: &dyn System, seats: &[SeatConfig]) -> crate::Result<()> {
+pub fn record_bridge_sign_in(
+    sys: &dyn System,
+    seats: &[SeatConfig],
+    cfg: &Config,
+) -> crate::Result<()> {
     let mut report = BridgeSignIn {
         pid: std::process::id(),
         runtimes: BTreeMap::new(),
     };
+    // Match the bridge's sources: the Kimi sign-in state depends on the
+    // `[usage.kimi]` managed profile, not the CLI alone (hgl-ai#942).
+    let creds = sys
+        .env()
+        .probe_credentials
+        .clone()
+        .with_kimi_managed(cfg.usage.kimi.as_ref().map(|k| k.managed.clone()));
     for rt in seats
         .iter()
         .flat_map(SeatConfig::runtimes)
         .collect::<BTreeSet<_>>()
     {
-        let state =
-            crate::skill::runtime_bin(sys, None, rt).and_then(|bin| signed_in(sys, rt, &bin));
+        let state = crate::skill::runtime_bin(sys, None, rt)
+            .and_then(|bin| signed_in(sys, &creds, rt, &bin));
         report.runtimes.insert(rt, state);
     }
     let path = sys.env().config_dir().join(SIGN_IN_REPORT);
@@ -828,7 +839,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                 assert_eq!(cmd.input, crate::sys::Input::Secret(Vec::new()));
                 output.clone()
             });
-            record_bridge_sign_in(&f, &seats).unwrap();
+            record_bridge_sign_in(&f, &seats, &cfg).unwrap();
             let checks = status(pid);
             assert_eq!(checks.len(), 2);
             assert!(
@@ -852,7 +863,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
         }
         f.remove_file(&token).unwrap();
         f.on(|_| panic!("missing credentials must skip the CLI"));
-        record_bridge_sign_in(&f, &seats).unwrap();
+        record_bridge_sign_in(&f, &seats, &cfg).unwrap();
         assert!(
             status(pid)
                 .iter()

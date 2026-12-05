@@ -66,7 +66,13 @@ pub struct Masker {
 }
 impl Masker {
     pub fn add(&mut self, value: &[u8]) {
-        if !value.is_empty() && !self.secrets.iter().any(|s| s == value) {
+        // A value under the secret minimum (hgl-ai#1129) is never masked from any source:
+        // it carries no real secret, and its literal would eat ordinary output — session
+        // ids included (a `CLAUDE_CODE_ATTRIBUTION_HEADER=0` redacted every `0`).
+        if value.len() < hgl_ai_config::provider::MIN_SECRET_BYTES {
+            return;
+        }
+        if !self.secrets.iter().any(|s| s == value) {
             self.secrets.push(value.to_vec());
             self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
         }
@@ -92,7 +98,7 @@ impl Masker {
         input.drain(..pos);
         out
     }
-    fn line(&self, line: &str) -> String {
+    pub(crate) fn line(&self, line: &str) -> String {
         String::from_utf8_lossy(&self.output(&mut line.as_bytes().to_vec(), true)).into_owned()
     }
 }
@@ -1287,10 +1293,10 @@ mod tests {
     fn literal_masker_handles_split_and_overlapping_secrets() {
         let mut m = super::Masker::default();
         m.add(b"secret-token");
-        m.add(b"secret");
+        m.add(b"secret-t");
         let mut pending = Vec::new();
         let mut output = Vec::new();
-        for chunk in [b"before sec".as_slice(), b"ret-", b"token and secret!"] {
+        for chunk in [b"before sec".as_slice(), b"ret-", b"token and secret-t!"] {
             pending.extend_from_slice(chunk);
             output.extend(m.output(&mut pending, false));
         }
@@ -1300,6 +1306,22 @@ mod tests {
             m.line(r#"{"token":"secret-token"}"#),
             r#"{"token":"[redacted]"}"#
         );
+    }
+
+    /// hgl-ai#1129: values under the secret minimum are never masked from any source —
+    /// masking a flag like `CLAUDE_CODE_ATTRIBUTION_HEADER=0` would redact every `0` of
+    /// a session id the bridge records. Real-length secrets still mask.
+    #[test]
+    fn short_values_are_never_masked() {
+        let mut m = super::Masker::default();
+        m.add(b"0");
+        m.add(b"short7c");
+        m.add(b"exactly8");
+        let line = r#"{"type":"result","session_id":"16ce0b0c-0d4f-4a1e-8f0a-9d3e5f7a1bc0"}"#;
+        assert_eq!(m.line(line), line);
+        assert_eq!(m.line("x exactly8 y"), "x [redacted] y");
+        m.add(b"fake-token-123456789");
+        assert_eq!(m.line("x fake-token-123456789 y"), "x [redacted] y");
     }
 
     use super::*;

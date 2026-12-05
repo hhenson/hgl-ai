@@ -2067,7 +2067,7 @@ mod tests {
         let seen = d.path().join("seen");
         let script = |out: &str, code: i32| {
             format!(
-                "#!/bin/sh\necho \"$PWD $RUSTUP_HOME $RUSTUP_AUTO_INSTALL $*\" > '{}'\nprintf '{out}'\nexit {code}\n",
+                "#!/bin/sh\necho \"$PWD $RUSTUP_HOME $RUSTUP_AUTO_INSTALL $0 $*\" > '{}'\nprintf '{out}'\nexit {code}\n",
                 seen.display()
             )
         };
@@ -2075,7 +2075,13 @@ mod tests {
             fs::write(path, body).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         };
-        // rustup-init's proxy: a link to rustup.
+        // rustup-init's proxy: a link to rustup. The rustup stand-in is a link to
+        // `/bin/sh`, and its scripted behaviour is the `show` file in the resolve's
+        // neutral directory, which the shell reads (`sh show active-toolchain`) rather
+        // than the kernel execs. Exec'ing a script the moment it is written races the
+        // builder's spawn with ETXTBSY (hgl-ai#943); `/bin/sh` is a long-installed
+        // binary, so the kernel never execs a just-written file here.
+        std::os::unix::fs::symlink("/bin/sh", bin.join("rustup")).unwrap();
         std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
         write(&other.join("cargo"), "#!/bin/sh\n");
         let path = std::ffi::OsString::from(bin.as_os_str());
@@ -2085,7 +2091,7 @@ mod tests {
                 .map_err(|e| e.to_string())
         };
         write(
-            &bin.join("rustup"),
+            &neutral.join("show"),
             &script("stable-aarch64-apple-darwin (default)\\n", 0),
         );
         let rust = resolve(Some(rustup_home.clone()), &bin.join("cargo")).unwrap();
@@ -2106,10 +2112,10 @@ mod tests {
         assert_eq!(not_proxy.toolchain, None);
         let err = resolve(None, &bin.join("cargo")).unwrap_err();
         assert!(err.contains("RUSTUP_HOME"), "{err}");
-        write(&bin.join("rustup"), &script("", 1));
+        write(&neutral.join("show"), &script("", 1));
         let err = resolve(Some(rustup_home.clone()), &bin.join("cargo")).unwrap_err();
         assert!(err.contains("no default toolchain"), "{err}");
-        write(&bin.join("rustup"), &script("x;y (default)\\n", 0));
+        write(&neutral.join("show"), &script("x;y (default)\\n", 0));
         assert!(resolve(Some(rustup_home), &bin.join("cargo")).is_err());
         // hgl-ai#617: a standalone Cargo beside rustup, no rustup home: not the proxy, no
         // toolchain, and planning goes on (rustup is not run).
@@ -2157,13 +2163,16 @@ mod tests {
             fs::create_dir_all(dir).unwrap();
         }
         let started = d.path().join("started");
-        let rustup = bin.join("rustup");
+        // The rustup stand-in is a link to `/bin/sh` whose scripted behaviour is the
+        // `show` file in the resolve's neutral directory (hgl-ai#943: exec'ing a
+        // script the moment it is written races the builder's spawn with ETXTBSY).
         fs::write(
-            &rustup,
+            neutral.join("show"),
             format!("#!/bin/sh\n: > '{}'\nexec sleep 30\n", started.display()),
         )
         .unwrap();
-        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(neutral.join("show"), fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("rustup")).unwrap();
         std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
         let path = std::ffi::OsString::from(bin.as_os_str());
         let resolve = |limit| {

@@ -37,7 +37,7 @@ fn settings() -> Slack {
         status_channel: None,
         user: "UOWNER".into(),
         handle: "The Owner".into(),
-        api_base: "https://api.example.test".into(),
+        api_base: Some("https://api.example.test".into()),
         permalink_origins: vec![".example.test".into()],
     }
 }
@@ -256,6 +256,9 @@ struct Posts {
     history_calls: usize,
     history_error: Option<String>,
     history_error_channel: Option<String>,
+    post_error: Option<String>,
+    post_status: Option<StatusCode>,
+    blocks_error_once: Option<String>,
     next_post_skew: i64,
 }
 
@@ -326,6 +329,22 @@ impl FakeSlack {
                         assert!(["CQA", "CDESIGN", "CSTATUS"].contains(&channel.as_str()));
                         assert_eq!(body["mrkdwn"], false);
                         let mut posts = state.posts.lock().unwrap();
+                        if let Some(status) = posts.post_status {
+                            return (status, Json(json!({"ok": false, "error": "http_error"})))
+                                .into_response();
+                        }
+                        if let Some(error) = posts.post_error.clone() {
+                            return Json(json!({"ok": false, "error": error})).into_response();
+                        }
+                        let has_blocks = body
+                            .get("blocks")
+                            .and_then(Value::as_array)
+                            .is_some_and(|blocks| !blocks.is_empty());
+                        if has_blocks
+                            && let Some(error) = posts.blocks_error_once.take()
+                        {
+                            return Json(json!({"ok": false, "error": error})).into_response();
+                        }
                         let timestamp = Utc::now().timestamp() + std::mem::take(&mut posts.next_post_skew);
                         let ts = format!("{timestamp}.{:06}", posts.items.len() + 1);
                         body["ts"] = json!(ts);
@@ -1811,5 +1830,87 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_permanent_slack_refusal_falls_back_to_text_and_does_not_block_the_next_digest() {
+    use hgl_ai_owner::digest::{self, Digest, Report};
+
+    let Some(hub) = Hub::start() else {
+        return;
+    };
+    let fake = FakeSlack::start().await;
+    let subject = digest::subject("TQA", "CSTATUS");
+    let through = Utc::now().timestamp();
+    let batch = |through: i64, body: &str| Digest {
+        v: digest::VERSION,
+        since: None,
+        through,
+        reports: vec![Report {
+            seq: 1,
+            at: hgl_ai_proto::utc_now_stamp(),
+            body: body.into(),
+        }],
+        decisions: vec![],
+        questions: vec![],
+        train: vec![],
+        conflicts: None,
+        more_reports: 0,
+        more_decisions: 0,
+        more_questions: 0,
+    };
+    hub.bus("admin").await.provision().await.unwrap();
+    let slack = hub.bus("slack").await;
+    let adapter = fake.adapter(&slack).await;
+    let console = hub.bus("console").await;
+    // Slack permanently refuses the blocks of the first digest only.
+    fake.state.posts.lock().unwrap().blocks_error_once = Some("invalid_blocks".into());
+    let first = console
+        .publish_event_after(
+            &subject,
+            &serde_json::to_vec(&batch(through, "First digest")).unwrap(),
+            0,
+        )
+        .await
+        .unwrap();
+    console
+        .publish_event_after(
+            &subject,
+            &serde_json::to_vec(&batch(through + 1, "Second digest")).unwrap(),
+            first.seq,
+        )
+        .await
+        .unwrap();
+    let drain = adapter.drain_feed(Some("CSTATUS"));
+    tokio::pin!(drain);
+    let delivered = async {
+        while fake.items().len() < 2 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            result = &mut drain => panic!("the status drain stopped: {result:?}"),
+            () = delivered => {}
+        }
+    })
+    .await
+    .expect("a permanently refused digest blocked the next one");
+    let posts = fake.items();
+    assert_eq!(posts.len(), 2);
+    assert!(
+        posts[0].get("blocks").is_none(),
+        "the refused digest falls back to text: {}",
+        posts[0]
+    );
+    let text = posts[0]["text"].as_str().unwrap();
+    assert!(text.contains("First digest"), "{text}");
+    assert!(text.contains("https://console.example.com/"), "{text}");
+    assert!(
+        posts[1]["blocks"].to_string().contains("Second digest"),
+        "the next digest keeps its blocks: {}",
+        posts[1]
     );
 }

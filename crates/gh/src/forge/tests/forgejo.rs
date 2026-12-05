@@ -9,7 +9,7 @@ use base64::Engine as _;
 use super::*;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::parse_pr as parse_forgejo_pr;
-use crate::forge::forgejo::transport::scripted::Scripted;
+use crate::forge::http::scripted::Scripted;
 use crate::forge::{DiffFileStat, LabelAction, ReviewState};
 
 const WEB: &str = "https://forge.example.test/forge";
@@ -2077,7 +2077,7 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
 
     use crate::forge::FleetReads;
     use crate::forge::forgejo::ForgejoFleet;
-    use crate::forge::forgejo::transport::{Accept, Http, Transport};
+    use crate::forge::http::{self, Http, Request, Transport};
 
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let (Some(web), Some(api), Some(owner), Some(repo), Some(token), Some(checkout)) = (
@@ -2187,17 +2187,21 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
 
     // Backlog: the open issue count and each label's, from the forge's own counts.
     let http = Http::new().unwrap();
-    let tok = std::fs::read_to_string(&token).unwrap().trim().to_owned();
+    let tok = format!("token {}", std::fs::read_to_string(&token).unwrap().trim());
     let base = format!("{}/repos/{owner}/{repo}", api.trim_end_matches('/'));
     let total = |url: String| {
         let (http, tok) = (&http, &tok);
         async move {
             let reply = http
-                .get(&url, Accept::Json, Some(tok), 1 << 20)
+                .send(Request::get(&url, http::JSON, Some(tok), 1 << 20))
                 .await
                 .unwrap();
             assert_eq!(reply.status, 200, "{url}");
-            reply.total_count.unwrap().parse::<u64>().unwrap()
+            reply
+                .header("x-total-count")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
         }
     };
     let now = chrono::Utc::now();

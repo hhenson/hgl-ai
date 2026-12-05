@@ -199,7 +199,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     let mut opts = Options::from_config(&cfg);
     opts.require_seatbelt = a.require_seatbelt;
     opts.config_path = Some(ctx.config_path()?);
-    let bridge = Bridge::new(cfg, bus, trees, deps, opts);
+    let bridge = Bridge::new(cfg.clone(), bus, trees, deps, opts);
     if let Some((screen, controller)) = screen {
         let (tx, rx) = watch::channel(false);
         tokio::spawn(async move {
@@ -212,7 +212,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         if a.record_sign_in {
             let sys = super::server::real_system(ctx)?;
             let seats = bridge.select(&a.seats)?;
-            if let Err(e) = hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats) {
+            if let Err(e) = hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats, &cfg) {
                 tracing::warn!(error = %e, "cannot record bridge sign-in for doctor");
             }
         }

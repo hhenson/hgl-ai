@@ -310,10 +310,12 @@ impl Bus {
         .await
     }
 
-    /// The first match at or after `since`. Older JetStream servers accept the
-    /// subject and sequence form, so the caller can apply the time cutoff there.
-    async fn first_owner_match(
+    /// The first match on `filter` at or after `since`, by sequence only. Older
+    /// JetStream servers accept the subject and sequence form, so the caller can
+    /// apply the time cutoff there.
+    async fn first_match_by_sequence(
         &self,
+        name: &str,
         stream: &Stream,
         filter: &str,
         since: chrono::DateTime<chrono::Utc>,
@@ -333,30 +335,31 @@ impl Bus {
                 "start_time": since.to_rfc3339(),
                 "next_by_subj": filter,
             });
+            let api = format!("STREAM.MSG.GET.{name}");
             let response: Response<Reply> = self
-                .guarded(&self.api_subject(OWNER_GET), async {
+                .guarded(&self.api_subject(&api), async {
                     self.js
-                        .request(OWNER_GET, &request)
+                        .request(api, &request)
                         .await
-                        .map_err(|e| nats("finding owner history by time", e))
+                        .map_err(|e| nats("finding history by time", e))
                 })
                 .await?;
             match response {
                 Response::Ok(reply) => {
                     return StreamMessage::try_from(reply.message)
                         .map(Some)
-                        .map_err(|e| nats("decoding an owner event", e));
+                        .map_err(|e| nats("decoding an event", e));
                 }
                 Response::Err { error } if error.error_code() == ErrorCode::NO_MESSAGE_FOUND => {
                     return Ok(None);
                 }
                 Response::Err { error } if error.error_code() == ErrorCode::INVALID_JSON => {}
                 Response::Err { error } => {
-                    return Err(nats("finding owner history by time", error));
+                    return Err(nats("finding history by time", error));
                 }
             }
         }
-        self.stream_raw(STREAM_OWNER, stream, state.first_sequence, Some(filter))
+        self.stream_raw(name, stream, state.first_sequence, Some(filter))
             .await
     }
 
@@ -411,6 +414,66 @@ impl Bus {
             seq: ack.sequence,
             duplicate: ack.duplicate,
         })
+    }
+
+    /// Publish one hub event on its kind's one subject, with the event's `id` as the
+    /// message id, so a retry or a redelivery is dropped (hub.md §2, §6). The envelope
+    /// is validated; the hub refuses a subject the connection's hub user may not
+    /// publish (the access table, hgl-ai#1006).
+    pub async fn publish_hub_event(&self, event: &hgl_ai_proto::Event) -> Result<SendReceipt> {
+        event
+            .check()
+            .map_err(|e| BusError::Nats(format!("invalid event: {e}")))?;
+        let subject = event.kind.subject();
+        let payload = serde_json::to_vec(event)
+            .map_err(|e| BusError::Nats(format!("encoding the event: {e}")))?;
+        if payload.len() > crate::MAX_VALUE_BYTES {
+            return Err(BusError::Nats(format!(
+                "the event is {} bytes; the limit is {}",
+                payload.len(),
+                crate::MAX_VALUE_BYTES
+            )));
+        }
+        let ack = self
+            .guarded(&subject, async {
+                self.js
+                    .send_publish(
+                        subject.clone(),
+                        Publish::build()
+                            .payload(payload.into())
+                            .message_id(&event.id),
+                    )
+                    .await
+                    .map_err(|e| publish_error(&subject, e))?
+                    .await
+                    .map_err(|e| publish_error(&subject, e))
+            })
+            .await?;
+        Ok(SendReceipt {
+            seq: ack.sequence,
+            duplicate: ack.duplicate,
+        })
+    }
+
+    /// Find a retained event by id, irrespective of its age.
+    pub async fn event_find(&self, id: &str) -> Result<Option<hgl_ai_proto::Event>> {
+        let mut found = None;
+        self.scan_history(
+            hgl_ai_proto::STREAM_EVENTS,
+            vec![format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)],
+            chrono::DateTime::UNIX_EPOCH,
+            |message| {
+                if let Ok(event) = serde_json::from_slice::<hgl_ai_proto::Event>(&message.payload)
+                    && event.id == id
+                {
+                    found = Some(event);
+                    return false;
+                }
+                true
+            },
+        )
+        .await?;
+        Ok(found)
     }
 
     /// Publish an owner event once on a subject unique to its source reply or action.
@@ -680,8 +743,10 @@ impl Bus {
             .get_stream(stream)
             .await
             .map_err(|e| missing(&format!("stream {stream}"), e))?;
-        if stream == STREAM_OWNER {
-            return self.scan_owner_history(&s, &filters, since, visit).await;
+        if stream == STREAM_OWNER || stream == hgl_ai_proto::STREAM_EVENTS {
+            return self
+                .scan_by_sequence(stream, &s, &filters, since, visit)
+                .await;
         }
         let start = time::OffsetDateTime::from_unix_timestamp(since.timestamp())
             .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
@@ -725,8 +790,12 @@ impl Bus {
         Ok(())
     }
 
-    async fn scan_owner_history(
+    /// Visit `stream`'s messages on `filters` since `since` in sequence order, reading
+    /// by sequence only (a role with `Target::BySequence`): no consumer, no ack. The
+    /// owner channel and the events stream (`hgl-ai event tail`) read this way.
+    async fn scan_by_sequence(
         &self,
+        name: &str,
         stream: &Stream,
         filters: &[String],
         since: chrono::DateTime<chrono::Utc>,
@@ -744,7 +813,9 @@ impl Bus {
             .chain(filters.is_empty().then_some(">"))
         {
             let filter = if filter.is_empty() { ">" } else { filter };
-            if let Some(message) = self.first_owner_match(stream, filter, since).await?
+            if let Some(message) = self
+                .first_match_by_sequence(name, stream, filter, since)
+                .await?
                 && message.sequence <= state.last_sequence
             {
                 pending.insert((message.sequence, filter), message);
@@ -761,9 +832,7 @@ impl Bus {
             }
             last = seq;
             if seq < state.last_sequence
-                && let Some(message) = self
-                    .stream_raw(STREAM_OWNER, stream, seq + 1, Some(filter))
-                    .await?
+                && let Some(message) = self.stream_raw(name, stream, seq + 1, Some(filter)).await?
                 && message.sequence <= state.last_sequence
             {
                 pending.insert((message.sequence, filter), message);

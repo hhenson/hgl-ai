@@ -46,6 +46,9 @@ impl Adapter<'_> {
             return Ok(());
         }
         let (text, blocks) = render(&batch, through, &self.console_origin, self.timezone);
+        // Posted without blocks when Slack permanently refuses them: the console
+        // keeps every report the digest could not fit or format.
+        let fallback = format!("{text}\n\nFull digest: {}/", self.console_origin);
         let event = format!("status-{}-{channel}-{}", self.cfg.team, batch.through);
         let key = format!("{}.{}.digest.{}", self.cfg.team, channel, batch.through);
         let marker = Marker {
@@ -61,6 +64,7 @@ impl Adapter<'_> {
                 parent: None,
                 text: &text,
                 blocks: &blocks,
+                fallback: &fallback,
             },
             None,
         )
@@ -110,6 +114,50 @@ fn report_sections(
     reports
 }
 
+/// Slack rejects a message with more than 50 blocks. One slot is reserved for
+/// the console link; when content has to be left out, the slot before it says so.
+const SLACK_BLOCKS: usize = 50;
+
+struct Blocks {
+    items: Vec<Value>,
+    overflow: bool,
+}
+
+impl Blocks {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            overflow: false,
+        }
+    }
+
+    fn push(&mut self, block: Value) {
+        if self.items.len() < SLACK_BLOCKS - 1 {
+            self.items.push(block);
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn finish(mut self, console: &str) -> Vec<Value> {
+        if self.overflow {
+            self.items.pop();
+            self.items.push(overflow_note(console));
+        }
+        self.items
+            .push(interaction::console_link(&format!("{console}/")));
+        self.items
+    }
+}
+
+fn overflow_note(console: &str) -> Value {
+    json!({ "type": "section", "text": {
+        "type": "mrkdwn",
+        "text": format!("… more in the console: <{console}/|Open in console>"),
+        "verbatim": true,
+    }})
+}
+
 fn render(
     batch: &Digest,
     through: DateTime<Utc>,
@@ -125,7 +173,7 @@ fn render(
         None => format!("Status digest · through {end}"),
     };
     let mut text = String::new();
-    let mut blocks = Vec::new();
+    let mut blocks = Blocks::new();
     section(&mut text, &mut blocks, &title);
 
     if let Some((conflicts, checked)) = batch.conflicts {
@@ -215,8 +263,7 @@ fn render(
         );
         blocks.push(interaction::console_link(&format!("{console}/questions")));
     }
-    blocks.push(interaction::console_link(&format!("{console}/")));
-    (text, blocks)
+    (text, blocks.finish(console))
 }
 
 fn fallback(text: &mut String, part: &str) {
@@ -226,9 +273,13 @@ fn fallback(text: &mut String, part: &str) {
     pulldown_cmark_escape::escape_html_body_text(text, part).expect("writing to a string");
 }
 
-fn section(text: &mut String, blocks: &mut Vec<Value>, part: &str) {
+/// `text_blocks` splits at 2,900 characters, so every section stays inside
+/// Slack's 3,000-character text limit.
+fn section(text: &mut String, blocks: &mut Blocks, part: &str) {
     fallback(text, part);
-    blocks.extend(interaction::text_blocks(part));
+    for block in interaction::text_blocks(part) {
+        blocks.push(block);
+    }
 }
 
 #[cfg(test)]
@@ -347,5 +398,64 @@ mod tests {
         assert!(total <= 12_000);
         assert!(fallback.contains("&lt;!channel&gt;"));
         assert!(!fallback.contains("synthetic-secret"));
+    }
+
+    #[test]
+    fn oversized_digest_stays_within_slack_limits_and_links_the_overflow() {
+        let body = format!("## Landed\n\n{}", "word 📌 ".repeat(4_000));
+        let reports: Vec<_> = (1..=digest::REPORTS)
+            .map(|seq| json!({ "at": "20261129T234000Z", "seq": seq, "body": body }))
+            .collect();
+        let decisions: Vec<_> = (1..=digest::DECISIONS)
+            .map(|i| json!({ "thread": format!("q-{i:08}"), "preview": "decision ".repeat(200) }))
+            .collect();
+        let questions: Vec<_> = (1..=digest::QUESTIONS)
+            .map(|i| json!({ "id": format!("q-{i:08}"), "title": "question ".repeat(200) }))
+            .collect();
+        let train: Vec<_> = (0..30)
+            .map(|i| format!("train {i}: {}", "x".repeat(200)))
+            .collect();
+        let batch: Digest = serde_json::from_value(json!({
+            "v": digest::VERSION, "through": 0,
+            "reports": reports, "decisions": decisions, "questions": questions,
+            "train": train, "conflicts": [2, 9],
+            "more_reports": 3, "more_decisions": 2, "more_questions": 4,
+        }))
+        .unwrap();
+        let console = "https://console.example.com";
+        let (text, blocks) = render(
+            &batch,
+            DateTime::UNIX_EPOCH,
+            console,
+            OwnerTimeZone::default(),
+        );
+        assert!(blocks.len() <= SLACK_BLOCKS, "{} blocks", blocks.len());
+        assert_eq!(
+            blocks.last(),
+            Some(&interaction::console_link(&format!("{console}/")))
+        );
+        assert!(blocks.iter().any(|block| {
+            block["text"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("more in the console"))
+        }));
+        let mut markdown = 0;
+        for block in &blocks {
+            match block["type"].as_str().unwrap() {
+                "section" => {
+                    let part = block["text"]["text"].as_str().unwrap();
+                    assert!(!part.is_empty());
+                    assert!(
+                        part.chars().count() <= 3_000,
+                        "{} chars",
+                        part.chars().count()
+                    );
+                }
+                "markdown" => markdown += block["text"].as_str().unwrap().chars().count(),
+                kind => panic!("unexpected block {kind}"),
+            }
+        }
+        assert!(markdown <= digest::MARKDOWN_LIMIT);
+        assert!(!text.is_empty() && text.chars().count() <= crate::SLACK_TEXT_LIMIT);
     }
 }

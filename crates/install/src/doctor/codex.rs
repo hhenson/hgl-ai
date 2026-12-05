@@ -1,8 +1,15 @@
 use super::*;
 
 /// Signed in, per the CLI's own status command; `None` when it cannot tell.
-pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
-    let Ok(probe) = hgl_ai_usage::unattended::auth_probe(&sys.env().probe_credentials, rt) else {
+/// Kimi uses the saved OAuth credential: the caller wires the `[usage.kimi]`
+/// managed profile into `creds` (hgl-ai#942), matching the bridge's sources.
+pub fn signed_in(
+    sys: &dyn System,
+    creds: &hgl_ai_usage::auth::ProbeCredentials,
+    rt: Runtime,
+    bin: &Path,
+) -> Option<bool> {
+    let Ok(probe) = hgl_ai_usage::unattended::auth_probe(creds, rt) else {
         return Some(false);
     };
     let b = bin.display().to_string();
@@ -11,7 +18,7 @@ pub fn signed_in(sys: &dyn System, rt: Runtime, bin: &Path) -> Option<bool> {
         Runtime::Codex => Cmd::unattended(b).args(["login", "status"]),
         // models checks both subscription and Gemini API-key logins without starting OAuth.
         Runtime::Agy => Cmd::unattended(b).arg(probe?),
-        Runtime::Kimi => return Some(true),
+        Runtime::Kimi => return Some(creds.present(Runtime::Kimi)),
     };
     let o = sys.query(&cmd.timeout(PROBE)).ok()?;
     if o.timed_out || o.code.is_none() {

@@ -104,6 +104,7 @@ before hub users takes one shared token until it moves.
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
+| Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver (§12) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
@@ -342,7 +343,10 @@ standing Ready while it is retained.
   create, else at the base when the branch is not on origin (TREE-START); nothing local
   chooses the commit. A new task keyed to an open PR uses its head branch. Before a turn,
   a clean tree on a different branch may adopt it only when GitHub identifies an open
-  task PR and origin confirms its exact head. At creation, a leftover local branch is
+  task PR and origin confirms its exact head; or when the recorded branch's PR has
+  merged with none open on it, and the branch is pushed and named `<prefix>q<issue>-*`
+  (a task's next PR, hgl-ai#1094). `hgl-ai tree set-branch TREE BRANCH` does the same by
+  the operator's word: the checkout is on BRANCH, clean, and pushed. At creation, a leftover local branch is
   salvaged of the
   commits origin lacks, then set to that head in the step that makes the checkout. Local
   branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch
@@ -1205,3 +1209,42 @@ turns request
 `model_reasoning_summary=concise` only when the seat's turns are captured; Claude
 thinking blocks and agy thinking steps are read from the supervised stream, never from
 a CLI session directory, and encrypted `redacted_thinking` is skipped.
+
+## 12. Events
+
+An event names no receiver (design/components/hub.md §2, §6): a part that decides or
+notices something publishes one on `HGL_EVENTS` and knows nothing of who listens. Each
+responder is to read through its own durable, so an event waits for a responder that is
+away. `hgl-ai event tail [--kind K]` reads the newest events.
+
+```json
+{
+  "v": 1,
+  "id": "w5-20261205T041100Z-ready-365",
+  "at": "20261205T041100Z",
+  "by": "w5",
+  "kind": "ready",
+  "repo": "hgl-ai",
+  "commit": "f53393f1a64070639cdb34a8ad9ef0a752ce3101"
+}
+```
+
+- One subject per kind, `hgl.events.<kind>`: `ready`, `receipt`, `verdict`, `not-run`,
+  `blocked`, `question`, `merged`, `escaped`, `failed`, `soft-limit`, `allowance-spent`,
+  `run`, `usage`, `stall`, `tick`, `decision-routing`, `decision-controller`,
+  `decision-owner`, `gate`, and the forge's own `issue`, `comment`, `review`, `push`.
+- The `id` is the message id: a retry or a redelivery within the dedup window is
+  dropped. The `at` stamp and the `by` publisher (a seat or a service, 1 to 63
+  lowercase letters, digits or `._-`, starting with a letter) are validated. An event
+  about code names the repository and the exact 40-character `commit`; a commit never
+  travels without its repository, and a code-scoped kind (`ready`, `receipt`,
+  `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
+  `push`) requires both. No field names a receiver.
+- Who may publish each kind is a row per kind per hub role in the access table: a
+  seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
+  `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
+  `verdict` and `not-run`; the coordinator `stall` and `decision-routing`; the
+  controller `decision-controller`; the lander `gate`; only the console or the operator
+  an owner's `decision-owner`. `merged`, `tick` and the forge's own kinds have no
+  publisher yet (the forge adaptor, A1; the scheduler, S1). The rows bind once the
+  hub's per-role accounts are cut over.

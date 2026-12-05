@@ -28,8 +28,8 @@ use chrono::Utc;
 use hgl_ai_config::CommitIdentity;
 use serde_json::{Value, json};
 
-use super::transport::Method;
 use super::{ForgejoForge, MAX_JSON, check_sha, resp, sha_at};
+use crate::forge::http::Method;
 use crate::forge::{Forge, LandingAttempt, LandingChecks, LandingTarget, ReviewState};
 use crate::guard::Guard;
 use crate::merge::{Asked, Merge, Submission};

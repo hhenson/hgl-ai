@@ -176,6 +176,19 @@ pub struct Config {
     pub bridge: Bridge,
 }
 
+/// One deployment value the configuration file does not set, found by
+/// [`Config::missing_deployment_values`] (hgl-ai#942). Reported by `hgl-ai doctor`
+/// and `hgl-ai config check` as a check finding, never as a parse failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingDeployment {
+    /// The check name, e.g. `slack api_base` or `usage.kimi`.
+    pub name: String,
+    /// What is missing and what breaks without it.
+    pub detail: String,
+    /// How to fix the configuration.
+    pub fix: String,
+}
+
 /// `[bridge]`: who commits and pushes an implementor's task branch (docs/protocol.md
 /// PROTO-28, hgl-ai#497).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,6 +1459,34 @@ impl Config {
         Ok(())
     }
 
+    /// Deployment values this binary's checks need but the file does not set
+    /// (hgl-ai#942). Schema fields stay additive with defaults, so a host can run an
+    /// old configuration beside a new binary; `hgl-ai doctor` and
+    /// `hgl-ai config check` report each missing value instead of a parse failure.
+    pub fn missing_deployment_values(&self) -> Vec<MissingDeployment> {
+        let mut out = Vec::new();
+        if let Some(slack) = &self.slack
+            && slack.api_base.is_none()
+        {
+            out.push(MissingDeployment {
+                name: "slack api_base".into(),
+                detail: "missing [slack] api_base: a deployment value the Slack adapter needs"
+                    .into(),
+                fix: "add `api_base` to [slack] (examples/hgl-host.toml)".into(),
+            });
+        }
+        if self.seat_uses_runtime(Runtime::Kimi) && self.usage.kimi.is_none() {
+            out.push(MissingDeployment {
+                name: "usage.kimi".into(),
+                detail: "a Kimi seat needs [usage.kimi]; without it the bridge reports the seat not signed in and its turns dead-letter"
+                    .into(),
+                fix: "add [usage.kimi] (managed, default_region and regions) from examples/hgl-host.toml"
+                    .into(),
+            });
+        }
+        out
+    }
+
     /// Resolve a binding to one model (docs/design.md §3).
     pub fn resolve(&self, b: &Binding) -> std::result::Result<Resolved, String> {
         let provider = match &b.profile {
@@ -2143,7 +2184,7 @@ anchor = "x"
         assert_eq!(screen.bindings.len(), 2);
         assert_eq!(screen.bindings[0].model.as_deref(), Some("gpt-6.1-terra"));
         let slack = cfg.slack.as_ref().unwrap();
-        assert_eq!(slack.api_base, "https://slack.com/api");
+        assert_eq!(slack.api_base.as_deref(), Some("https://slack.com/api"));
         assert_eq!(slack.permalink_origins, [".slack.com"]);
         let kimi = cfg.usage.kimi.as_ref().unwrap();
         assert_eq!(kimi.managed, "managed:kimi-code");
@@ -2233,5 +2274,71 @@ base = "https://api.kimi-b.example.test/coding/v1"
             "https://qa.example.test/archives/CB/p1",
             &slack.permalink_origins
         ));
+    }
+
+    #[test]
+    fn missing_deployment_values_are_findings_not_parse_failures() {
+        // hgl-ai#942: a pre-#850 `[slack]` (no api_base, no permalink_origins)
+        // and a Kimi seat without `[usage.kimi]` keep parsing; each gap is a
+        // finding doctor / `config check` report.
+        let cfg: Config = toml::from_str(
+            r#"
+host = "hub"
+[models.kimi]
+frontier = "kimi/f"
+balanced = "kimi/b"
+fast = "kimi/s"
+[slack]
+team = "TQA"
+channel = "CQA"
+user = "UOWNER"
+handle = "Owner"
+[[seat]]
+name = "r1"
+role = "reviewer"
+runtime = "kimi"
+tier = "frontier"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let missing = cfg.missing_deployment_values();
+        let names: Vec<&str> = missing.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["slack api_base", "usage.kimi"]);
+        assert!(missing[0].detail.contains("[slack] api_base"));
+        assert!(missing[0].fix.contains("api_base"));
+        assert!(missing[1].detail.contains("[usage.kimi]"));
+        assert!(missing[1].fix.contains("[usage.kimi]"));
+        // Filling the deployment values clears the findings.
+        let full: Config = toml::from_str(
+            r#"
+host = "hub"
+[models.kimi]
+frontier = "kimi/f"
+balanced = "kimi/b"
+fast = "kimi/s"
+[slack]
+team = "TQA"
+channel = "CQA"
+user = "UOWNER"
+handle = "Owner"
+api_base = "https://api.example.test"
+permalink_origins = [".example.test"]
+[usage.kimi]
+managed = "managed:kimi-code"
+default_region = "mainland"
+[[usage.kimi.regions]]
+name = "mainland"
+base = "https://api.kimi.example.test/coding/v1"
+[[seat]]
+name = "r1"
+role = "reviewer"
+runtime = "kimi"
+tier = "frontier"
+"#,
+        )
+        .unwrap();
+        full.validate().unwrap();
+        assert!(full.missing_deployment_values().is_empty());
     }
 }

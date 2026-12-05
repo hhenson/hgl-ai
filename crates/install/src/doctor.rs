@@ -209,6 +209,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
             }
+            // Missing deployment values are findings, not parse failures
+            // (hgl-ai#942): the file loads, and each gap is reported here.
+            for m in c.missing_deployment_values() {
+                out.push(Check::fail(m.name, m.detail, m.fix));
+            }
             if c.github.landing_via_sudo {
                 for repo in &c.github.repos {
                     if c.github.gate.get(repo).is_some_and(|gate| gate.train) {
@@ -758,13 +763,28 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     .filter(|b| b.runtime == rt)
                     .all(|b| b.profile.is_some())
             });
+        // The Kimi check runs through the same `[usage.kimi]` wiring as the
+        // bridge's sources (hgl-ai#942): the saved login only counts when the
+        // managed profile is configured.
+        let kimi_managed = (rt == Runtime::Kimi)
+            .then(|| cfg.as_ref().and_then(|c| c.usage.kimi.as_ref()))
+            .flatten()
+            .map(|k| k.managed.clone());
+        let creds = sys
+            .env()
+            .probe_credentials
+            .clone()
+            .with_kimi_managed(kimi_managed.clone());
         if provider_only {
             out.push(Check::ok(
                 &name,
                 "installed; profile authentication checked separately",
             ));
+        } else if rt == Runtime::Kimi && kimi_managed.is_none() {
+            // No sign-in entry beside the `usage.kimi` finding: without
+            // [usage.kimi] the bridge reports the seat not signed in.
         } else {
-            out.push(match signed_in(sys, rt, &bin) {
+            out.push(match signed_in(sys, &creds, rt, &bin) {
                 Some(true) => {
                     if rt == Runtime::Codex {
                         signed_in_codex = Some(bin.clone());
@@ -2217,7 +2237,7 @@ mod tests {
             status_channel: None,
             user: "UQA".into(),
             handle: "Owner".into(),
-            api_base: "https://api.example.test".into(),
+            api_base: Some("https://api.example.test".into()),
             permalink_origins: vec![".example.test".into()],
         });
         for (channel, level, detail) in [
@@ -2630,6 +2650,111 @@ mod tests {
         );
     }
 
+    /// A host whose seat runs Kimi: `[usage.kimi]` present or not, and the
+    /// saved login present or not.
+    fn kimi_host(d: &Path) -> Fake {
+        let f = healthy(d);
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.seats = toml::from_str::<Config>(
+            "host = \"x\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"kimi\"\ntier = \"frontier\"\n",
+        )
+        .unwrap()
+        .seats;
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.tool("kimi");
+        skill::install(&f, Runtime::Kimi).unwrap();
+        f
+    }
+
+    fn kimi_login(home: &Path) {
+        std::fs::create_dir_all(home.join(".kimi-code/credentials")).unwrap();
+        std::fs::write(
+            home.join(".kimi-code/config.toml"),
+            "[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".kimi-code/credentials/kimi-code.json"),
+            r#"{"refresh_token":"fixture"}"#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn doctor_fails_a_kimi_seat_without_usage_kimi() {
+        let d = tempfile::tempdir().unwrap();
+        let f = kimi_host(d.path());
+        let cs = run(&f, &FakeHub::up()).await;
+        let missing = check(&cs, "usage.kimi").unwrap();
+        assert_eq!(missing.level, Level::Fail);
+        assert!(missing.detail.contains("[usage.kimi]"));
+        assert!(missing.detail.contains("not signed in"));
+        assert!(missing.fix.as_deref().unwrap().contains("[usage.kimi]"));
+        // No sign-in check beside it: there is no login to evaluate.
+        assert!(check(&cs, "cli kimi").is_none(), "{cs:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_checks_the_kimi_login_through_usage_kimi() {
+        let d = tempfile::tempdir().unwrap();
+        let f = kimi_host(d.path());
+        let home = f.env.home.clone();
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.usage.kimi = Some(
+            toml::from_str(
+                r#"
+managed = "managed:kimi-code"
+default_region = "mainland"
+[[regions]]
+name = "mainland"
+base = "https://api.kimi.example.test/coding/v1"
+"#,
+            )
+            .unwrap(),
+        );
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        // Without the saved login: not signed in.
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(check(&cs, "usage.kimi").is_none(), "{cs:?}");
+        let kimi = check(&cs, "cli kimi").unwrap();
+        assert_eq!(kimi.level, Level::Fail, "{kimi:?}");
+        assert!(kimi.detail.contains("not signed in"), "{kimi:?}");
+        // With the saved login the same check reports signed in.
+        kimi_login(&home);
+        let cs = run(&f, &FakeHub::up()).await;
+        let kimi = check(&cs, "cli kimi").unwrap();
+        assert_eq!(kimi.level, Level::Ok, "{kimi:?}");
+        assert!(kimi.detail.contains("signed in"), "{kimi:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_a_missing_slack_api_base() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.slack = Some(hgl_ai_config::slack::Slack {
+            team: "TQA".into(),
+            channel: "CQA".into(),
+            status_channel: None,
+            design_channel: None,
+            user: "UOWNER".into(),
+            handle: "Owner".into(),
+            api_base: None,
+            permalink_origins: vec![],
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        let missing = check(&cs, "slack api_base").unwrap();
+        assert_eq!(missing.level, Level::Fail);
+        assert!(missing.detail.contains("api_base"));
+        assert!(missing.fix.as_deref().unwrap().contains("api_base"));
+        cfg.slack.as_mut().unwrap().api_base = Some("https://api.example.test".into());
+        cfg.slack.as_mut().unwrap().permalink_origins = vec![".example.test".into()];
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let cs = run(&f, &FakeHub::up()).await;
+        assert!(check(&cs, "slack api_base").is_none(), "{cs:?}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn console_configuration() {
@@ -2889,7 +3014,7 @@ mod tests {
             status_channel: None,
             user: "UTEST".into(),
             handle: "Owner".into(),
-            api_base: "https://api.example.test".into(),
+            api_base: Some("https://api.example.test".into()),
             permalink_origins: vec![".example.test".into()],
         });
         let checks = separation_checks(&f, &cfg, None, false);

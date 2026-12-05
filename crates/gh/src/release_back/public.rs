@@ -9,8 +9,11 @@ use serde_json::Value;
 
 use super::checks::{JobResult, WorkflowRun};
 use super::port::{
-    BoxFuture, ProfileRoutingPort, build_http_client, check_same_api_base,
-    extract_next_link_from_headers, read_bounded_body, require_github_api_base,
+    BoxFuture, MAX_API_BYTES, ProfileRoutingPort, request_failed, require_github_api_base,
+};
+use crate::forge::http::{
+    Flow, Http, Links, Method, Pages, Paging, Reply, Request, Transport, check_same_api_base,
+    next_link_checked,
 };
 use crate::{Error, Result, invalid};
 
@@ -67,7 +70,7 @@ pub trait ReleasePublicPort: Send + Sync {
 
 /// REST provider for the public side, GitHub or Forgejo dialect.
 pub struct HttpPublicProvider {
-    client: reqwest::Client,
+    http: Http,
     provider: ForgeProvider,
     api_base: String,
     owner: String,
@@ -90,7 +93,7 @@ impl HttpPublicProvider {
         };
         reqwest::Url::parse(&api_base).map_err(|_| invalid("api_base must be a valid URL"))?;
         Ok(Self {
-            client: build_http_client()?,
+            http: Http::new()?,
             provider: resolved.provider,
             api_base,
             owner: resolved.owner.clone(),
@@ -109,73 +112,88 @@ impl HttpPublicProvider {
         format!("{}/repos/{}/{repo}", self.api_base, self.owner)
     }
 
-    fn request(&self, method: reqwest::Method, url: &str) -> Result<reqwest::RequestBuilder> {
+    /// One request to `url`, checked against the API base first.
+    async fn send(&self, method: Method, url: &str, body: Option<&Value>) -> Result<Reply> {
         let url = check_same_api_base(&self.api_base, url)?;
         let accept = match self.provider {
             ForgeProvider::Github => "application/vnd.github+json",
             ForgeProvider::Forgejo => "application/json",
         };
-        let mut req = self
-            .client
-            .request(method, &url)
-            .header(reqwest::header::ACCEPT, accept)
-            .header(reqwest::header::USER_AGENT, "hgl-ai");
-        if let Some(tok) = &self.token {
-            let value = match self.provider {
-                ForgeProvider::Github => format!("Bearer {tok}"),
-                ForgeProvider::Forgejo => format!("token {tok}"),
-            };
-            req = req.header(reqwest::header::AUTHORIZATION, value);
-        }
-        Ok(req)
+        let authorization = self.token.as_ref().map(|tok| match self.provider {
+            ForgeProvider::Github => format!("Bearer {tok}"),
+            ForgeProvider::Forgejo => format!("token {tok}"),
+        });
+        self.http
+            .send(Request {
+                method,
+                url: &url,
+                accept,
+                authorization: authorization.as_deref(),
+                body,
+                max: MAX_API_BYTES,
+            })
+            .await
+            .map_err(request_failed(format!(
+                "{} API request failed",
+                self.name()
+            )))
     }
 
-    fn status_error(&self, status: reqwest::StatusCode) -> Error {
+    fn status_error(&self, status: u16) -> Error {
         let name = self.name();
         match status {
-            reqwest::StatusCode::UNAUTHORIZED => {
-                Error::Auth(format!("{name} authentication failed"))
-            }
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                Error::RateLimited(format!("{name} API request refused"))
-            }
-            reqwest::StatusCode::NOT_FOUND => Error::BoundedReadNotFound,
-            s => invalid(format!("{name} API returned HTTP {}", s.as_u16())),
+            401 => Error::Auth(format!("{name} authentication failed")),
+            403 | 429 => Error::RateLimited(format!("{name} API request refused")),
+            404 => Error::BoundedReadNotFound,
+            s => invalid(format!("{name} API returned HTTP {s}")),
         }
     }
 
-    /// GET one page; returns the JSON and the next page, if any.
-    async fn get_page(&self, url: &str) -> Result<(Value, Option<String>)> {
-        let resp = self
-            .request(reqwest::Method::GET, url)?
-            .send()
-            .await
-            .map_err(|_| invalid(format!("{} API request failed", self.name())))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(self.status_error(status));
+    /// A successful reply, or its status's error.
+    fn success(&self, reply: Reply) -> Result<Reply> {
+        if (200..300).contains(&reply.status) {
+            Ok(reply)
+        } else {
+            Err(self.status_error(reply.status))
         }
-        let next = extract_next_link_from_headers(resp.headers(), &self.api_base)?;
-        let bytes = read_bounded_body(resp).await?;
-        let value = serde_json::from_slice(&bytes)
-            .map_err(|_| invalid(format!("invalid JSON from the {} API", self.name())))?;
-        Ok((value, next))
+    }
+
+    fn json(&self, reply: &Reply) -> Result<Value> {
+        serde_json::from_str(&reply.body)
+            .map_err(|_| invalid(format!("invalid JSON from the {} API", self.name())))
+    }
+
+    /// GET one object; its JSON. A next link it carries is checked, as on any page.
+    async fn get_one(&self, url: &str) -> Result<Value> {
+        let reply = self.success(self.send(Method::Get, url, None).await?)?;
+        next_link_checked(&reply, &self.api_base)?;
+        self.json(&reply)
     }
 
     /// GET every page of a list. `field` names the array inside an object page, if any.
     async fn get_all(&self, first: String, field: Option<&str>) -> Result<Vec<Value>> {
+        let name = self.name();
+        let over_cap = || {
+            invalid(format!(
+                "{name} list exceeds {MAX_PAGES} pages; refusing a partial answer"
+            ))
+        };
+        let mut pages = Pages::new(
+            first,
+            Paging {
+                what: name,
+                links: Links::Checked(&self.api_base),
+                max_pages: MAX_PAGES,
+                // Each page is bounded; the cap bounds their total.
+                max_total: MAX_PAGES * MAX_API_BYTES,
+                over_cap: Some(&over_cap),
+            },
+        );
         let mut out = Vec::new();
-        let mut next = Some(first);
-        let mut pages = 0usize;
-        while let Some(url) = next.take() {
-            pages += 1;
-            if pages > MAX_PAGES {
-                return Err(invalid(format!(
-                    "{} list exceeds {MAX_PAGES} pages; refusing a partial answer",
-                    self.name()
-                )));
-            }
-            let (value, link) = self.get_page(&url).await?;
+        while let Some(url) = pages.next_url()? {
+            let reply = self.success(self.send(Method::Get, &url, None).await?)?;
+            pages.receive(&reply)?;
+            let value = self.json(&reply)?;
             let items = match field {
                 Some(f) => value.get(f).cloned().unwrap_or(Value::Null),
                 None => value,
@@ -187,32 +205,9 @@ impl HttpPublicProvider {
                 )));
             };
             out.extend(items);
-            next = link;
+            pages.advance(&reply, Flow::Follow)?;
         }
         Ok(out)
-    }
-
-    async fn send_write(
-        &self,
-        method: reqwest::Method,
-        url: &str,
-        body: Option<Value>,
-    ) -> Result<reqwest::StatusCode> {
-        let mut req = self.request(method, url)?;
-        if let Some(b) = body {
-            let bytes =
-                serde_json::to_vec(&b).map_err(|_| invalid("cannot encode a request body"))?;
-            req = req
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(bytes);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|_| invalid(format!("{} API request failed", self.name())))?;
-        let status = resp.status();
-        let _ = read_bounded_body(resp).await;
-        Ok(status)
     }
 }
 
@@ -335,42 +330,38 @@ impl ReleasePublicPort for HttpPublicProvider {
         body: &'a str,
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let status = self
-                .send_write(
-                    reqwest::Method::POST,
+            let body = serde_json::json!({ "body": body });
+            let reply = self
+                .send(
+                    Method::Post,
                     &format!("{}/issues/{number}/comments", self.repo_url(repo)),
-                    Some(serde_json::json!({ "body": body })),
+                    Some(&body),
                 )
                 .await?;
-            if status.is_success() {
-                Ok(())
-            } else {
-                Err(self.status_error(status))
-            }
+            self.success(reply).map(|_| ())
         })
     }
 
     fn delete_comment<'a>(&'a self, repo: &'a str, id: u64) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let status = self
-                .send_write(
-                    reqwest::Method::DELETE,
+            let reply = self
+                .send(
+                    Method::Delete,
                     &format!("{}/issues/comments/{id}", self.repo_url(repo)),
                     None,
                 )
                 .await?;
-            if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
-                Ok(())
-            } else {
-                Err(self.status_error(status))
+            if reply.status == 404 {
+                return Ok(());
             }
+            self.success(reply).map(|_| ())
         })
     }
 
     fn item_state<'a>(&'a self, repo: &'a str, number: u64) -> BoxFuture<'a, Result<ItemState>> {
         Box::pin(async move {
-            let (v, _) = self
-                .get_page(&format!("{}/issues/{number}", self.repo_url(repo)))
+            let v = self
+                .get_one(&format!("{}/issues/{number}", self.repo_url(repo)))
                 .await?;
             Ok(ItemState {
                 open: str_field(&v, "state") == "open",

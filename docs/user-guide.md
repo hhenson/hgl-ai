@@ -315,6 +315,11 @@ ask the controller to set `drain` mode.
 credentials and disk. Each line is `ok`, `warn` or `FAIL`, usually with a fix.
 It exits non-zero when anything fails.
 
+A configuration that predates a schema change keeps loading: schema fields are
+additive with defaults, and a deployment value the checks need but the file
+does not set (such as `[slack] api_base`, or `[usage.kimi]` for a host with a
+Kimi seat) is a FAIL finding with the lines to add, not a parse failure.
+
 Run it after an install, an upgrade, or any odd behaviour. On a system install,
 also run it as the server user.
 
@@ -379,6 +384,12 @@ A landed change to `hgl-ai` is not live yet. The controller installs the new
 program from the merge commit, keeps the old one, restarts services host by host
 (hub last) and runs `doctor` on each. A failed `doctor` restores the old program.
 Nothing deploys itself.
+
+Before it installs anything, `hgl-ai-deploy` runs the staged binary's
+`hgl-ai config check FILE` against every configuration on the host. A file the
+new binary would reject, or one missing a deployment value its checks need,
+stops the deploy before the old binary and its configuration are broken apart;
+the check prints each problem with its fix.
 
 ## Releases
 

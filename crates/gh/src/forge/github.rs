@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use super::http::continuation_in_scope;
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::gate::FileList;
@@ -28,7 +29,7 @@ use super::{
 mod backlog;
 mod intake;
 mod reads;
-pub(crate) use reads::gitlink_of;
+pub(crate) use reads::{FILE_MAX, gitlink_of, main_head_at, repo_file_of};
 pub(crate) mod round;
 mod write;
 
@@ -151,39 +152,6 @@ fn derive_web_base(clone_url: &str, owner: &str, repo: &str) -> Option<String> {
         .or_else(|| trimmed.strip_suffix(&suffix_plain))?;
     exec::origin_of(base)?;
     Some(base.trim_end_matches('/').to_owned())
-}
-
-/// Check whether a pagination continuation URL stays within `api_base`'s exact origin and path
-/// prefix (rejecting foreign origins, userinfo, wrong prefixes, and path traversal).
-pub(crate) fn continuation_in_scope(api_base: &str, next: &str) -> bool {
-    let base = api_base.trim_end_matches('/');
-    let Some(base_origin) = exec::origin_of(base) else {
-        return false;
-    };
-    let Some(next_origin) = exec::origin_of(next) else {
-        return false;
-    };
-    if !base_origin.eq_ignore_ascii_case(next_origin) {
-        return false;
-    }
-    let base_path = &base[base_origin.len()..];
-    let next_rest = &next[next_origin.len()..];
-    let next_path = next_rest.split(['?', '#']).next().unwrap_or("");
-    let lowered = next_path.to_ascii_lowercase();
-    if lowered.contains("%2e") || lowered.contains("%2f") || lowered.contains("%5c") {
-        return false;
-    }
-    if next_path.split('/').any(|seg| seg == "..") {
-        return false;
-    }
-    if base_path.is_empty() {
-        next_path.starts_with('/')
-    } else {
-        next_path == base_path
-            || next_path
-                .strip_prefix(base_path)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
 }
 
 impl PullRequest {
@@ -2302,6 +2270,39 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
 
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         reads::gitlink(self, repo, path, rev).await
+    }
+
+    async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<super::RepoFile>> {
+        reads::file_at(self, repo, path, rev).await
+    }
+
+    /// The reads the landed configuration made before the port (#926), bounds unchanged.
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        let path = format!("repos/{}/git/ref/heads/main", self.full(repo));
+        let response = self.read_bounded(&path, super::CONFIG_MAIN_MAX).await?;
+        let reference: Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid GitHub main reference response"))?;
+        reference["object"]["sha"]
+            .as_str()
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("GitHub main reference has no valid commit"))
+    }
+
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        let path = format!("repos/{}/git/commits/{sha}", self.full(repo));
+        let response = self.read_bounded(&path, super::CONFIG_COMMIT_MAX).await?;
+        let commit: Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid GitHub merge commit response"))?;
+        parse_commit_parents(&commit, "git/commits")
+    }
+
+    async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
+        reads::moved_past(self, repo, merge, tip).await
+    }
+
+    async fn inline_comments(&self, repo: &str, number: u64) -> Result<Vec<super::InlineComment>> {
+        reads::inline_comments(self, repo, number).await
     }
 }
 

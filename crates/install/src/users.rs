@@ -32,6 +32,7 @@ use crate::{Result, io_at, other, token};
 
 mod access_build;
 mod access_canary;
+mod access_events;
 mod access_notes;
 mod access_owner;
 mod access_screen;
@@ -270,6 +271,7 @@ pub fn access_table() -> Vec<Row> {
     [
         access_notes::rows(),
         access_owner::rows(),
+        access_events::rows(),
         access_turns::rows(),
         access_state::rows(),
         access_usage::rows(),
@@ -958,6 +960,16 @@ mod tests {
                 "$KV.HGL_TREES.>",
                 "$KV.HGL_USAGE.>",
                 "hgl.console.>",
+                "hgl.events.allowance-spent",
+                "hgl.events.blocked",
+                "hgl.events.escaped",
+                "hgl.events.failed",
+                "hgl.events.question",
+                "hgl.events.ready",
+                "hgl.events.receipt",
+                "hgl.events.run",
+                "hgl.events.soft-limit",
+                "hgl.events.usage",
                 "hgl.notes.*",
                 "hgl.turns.record.>",
                 "hgl.usage.>",
@@ -983,6 +995,12 @@ mod tests {
                 "$KV.HGL_STATE.forge.findings.>".into(),
             ],
         );
+        // And the one gate answer (design/components/landing.md §4).
+        let at = lander
+            .iter()
+            .position(|s| s == "hgl.events.question")
+            .unwrap();
+        lander.insert(at, "hgl.events.gate".into());
         assert_eq!(writes(Role::Lander), lander);
         // The controller's account is a seat's plus review imports (hgl-ai#866); unlike the
         // controller bridge it holds no release authority, and no active recipe write.
@@ -995,15 +1013,22 @@ mod tests {
             .unwrap()
             + 1;
         controller.insert(at, "$KV.HGL_STATE.forge.findings.>".into());
+        // And publishes its own decisions.
+        let at = controller
+            .iter()
+            .position(|s| s == "hgl.events.escaped")
+            .unwrap();
+        controller.insert(at, "hgl.events.decision-controller".into());
         assert_eq!(writes(Role::Controller), controller);
         assert!(!writes(Role::Controller).iter().any(
             |s| s.contains("inbox.release") || s.contains("recipe.>") && !s.contains("review-")
         ));
-        // Turn records are the bridge's (the seat and lander columns); the coordinator
-        // and builder columns do not publish them in the access table.
+        // Turn records are the bridge's (the seat and lander columns), and the seat's
+        // event kinds the seats' alone: the coordinator and builder columns publish
+        // neither in the access table.
         let mut coord: Vec<String> = writes(Role::Seat)
             .into_iter()
-            .filter(|s| s != "hgl.turns.record.>")
+            .filter(|s| s != "hgl.turns.record.>" && !s.starts_with("hgl.events."))
             .collect();
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
@@ -1011,12 +1036,20 @@ mod tests {
         coord.insert(9, "$KV.HGL_STATE.authors.>".into());
         coord.insert(10, "$KV.HGL_STATE.forge.findings.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
+        // The watcher's stall and the routing decisions (coordinator.md).
+        let at = coord.iter().position(|s| s == "hgl.notes.*").unwrap();
+        coord.insert(at, "hgl.events.decision-routing".into());
+        coord.insert(at + 1, "hgl.events.stall".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder: Vec<String> = writes(Role::Seat)
             .into_iter()
-            .filter(|s| s != "hgl.turns.record.>")
+            .filter(|s| s != "hgl.turns.record.>" && !s.starts_with("hgl.events."))
             .collect();
         builder.insert(8, "$KV.HGL_VERDICTS.>".into());
+        // Only a builder publishes a build's verdict and its not-run (BUILD-15).
+        let at = builder.iter().position(|s| s == "hgl.notes.*").unwrap();
+        builder.insert(at, "hgl.events.not-run".into());
+        builder.insert(at + 1, "hgl.events.verdict".into());
         assert_eq!(writes(Role::Builder), builder);
         assert_eq!(
             writes(Role::Console),
@@ -1024,6 +1057,7 @@ mod tests {
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_THREADS.>",
+                "hgl.events.decision-owner",
                 "hgl.notes.*",
                 "hgl.notes.owner.*",
                 "hgl.owner.digest.*.*",
@@ -1574,6 +1608,111 @@ mod tests {
         );
         let console = stream_reads(Role::Console);
         assert!(console.contains("KV_HGL_CONSOLE") && !console.contains("KV_HGL_SLACK"));
+    }
+
+    /// hgl-ai#1006 E1: `HGL_EVENTS` is read by sequence only (`hgl-ai event tail`), and
+    /// each kind has exactly its publisher's row (hub.md's events table). `merged`,
+    /// `tick` and the forge's own kinds have no publisher yet: every role is refused.
+    /// The rows bind once the per-role accounts are cut over (#147).
+    #[test]
+    fn events_read_by_sequence_and_each_kind_has_its_publishers_row() {
+        use hgl_ai_proto::EventKind;
+        for r in [Role::Seat, Role::Coord, Role::Builder, Role::Console] {
+            let services = role_services(r);
+            let has = |s: &str| services.iter().any(|x| x.subject == s);
+            assert!(has("$JS.API.STREAM.INFO.HGL_EVENTS"), "{r}");
+            assert!(has("$JS.API.STREAM.MSG.GET.HGL_EVENTS"), "{r}");
+            assert!(
+                !services.iter().any(|s| {
+                    s.subject.contains("HGL_EVENTS")
+                        && (s.subject.contains("CONSUMER") || s.subject.contains("$JS.ACK"))
+                }),
+                "{r} reads events through a consumer"
+            );
+            assert!(stream_reads(r).contains("HGL_EVENTS"), "{r}");
+        }
+        // One publish row per kind, its publisher only.
+        let seat_kinds = [
+            EventKind::Ready,
+            EventKind::Receipt,
+            EventKind::Blocked,
+            EventKind::Question,
+            EventKind::Failed,
+            EventKind::SoftLimit,
+            EventKind::AllowanceSpent,
+            EventKind::Run,
+            EventKind::Usage,
+            EventKind::Escaped,
+        ];
+        let publishers: Vec<(EventKind, Role)> = seat_kinds
+            .iter()
+            .copied()
+            .map(|k| (k, Role::Seat))
+            .chain([
+                (EventKind::Verdict, Role::Builder),
+                (EventKind::NotRun, Role::Builder),
+                (EventKind::Stall, Role::Coord),
+                (EventKind::DecisionRouting, Role::Coord),
+                (EventKind::Gate, Role::Lander),
+                (EventKind::DecisionController, Role::Controller),
+                (EventKind::DecisionOwner, Role::Console),
+            ])
+            .collect();
+        for (kind, publisher) in &publishers {
+            let subject = kind.subject();
+            for role in ACCOUNT_ROLES {
+                assert_eq!(
+                    role_services(role).iter().any(|s| s.subject == subject),
+                    role == *publisher
+                        || (*publisher == Role::Seat
+                            && matches!(role, Role::Lander | Role::Controller)),
+                    "{role} on {subject}",
+                );
+            }
+        }
+        // Kinds whose publisher's service does not exist yet are refused for every role.
+        for kind in [
+            EventKind::Merged,
+            EventKind::Tick,
+            EventKind::Issue,
+            EventKind::Comment,
+            EventKind::Review,
+            EventKind::Push,
+        ] {
+            for role in ACCOUNT_ROLES {
+                assert!(
+                    !role_services(role)
+                        .iter()
+                        .any(|s| s.subject == kind.subject()),
+                    "{role} publishes {}",
+                    kind.subject()
+                );
+            }
+        }
+        for r in [Role::Slack, Role::Screen, Role::Viewer] {
+            assert!(!stream_reads(r).contains("HGL_EVENTS"), "{r}");
+        }
+        // The single-account layout takes the event subjects from the same table: a seat
+        // publishes the seat kinds there too, and not the builder's or the console's.
+        let seat = permissions(Role::Seat).unwrap();
+        for k in seat_kinds {
+            assert!(seat.publish_allow.contains(&k.subject()), "{k}");
+        }
+        for s in [
+            EventKind::Verdict.subject(),
+            EventKind::DecisionOwner.subject(),
+            EventKind::DecisionController.subject(),
+            EventKind::Merged.subject(),
+        ] {
+            assert!(!seat.publish_allow.contains(&s), "{s}");
+        }
+        let console = permissions(Role::Console).unwrap();
+        assert!(
+            console
+                .publish_allow
+                .contains(&EventKind::DecisionOwner.subject())
+        );
+        assert!(!console.publish_allow.contains(&EventKind::Ready.subject()));
     }
 
     /// The canary's grants on one account, as ruled (seq 2068, r6 on #192): the three

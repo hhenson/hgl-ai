@@ -20,6 +20,14 @@ impl ForgeProvider {
             Self::Forgejo => "forgejo",
         }
     }
+
+    /// The provider's name in a message.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Forgejo => "Forgejo",
+        }
+    }
 }
 
 /// One credential-free destination under `[forge.profiles.<id>]`.

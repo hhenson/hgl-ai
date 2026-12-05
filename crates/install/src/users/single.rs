@@ -295,6 +295,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             unreachable!()
         }
     }
+    // The access table's event subjects (hgl-ai#1006): one per kind, each role only the
+    // kinds its row lets it publish, from the table itself.
+    for row in access_table() {
+        if let Target::Subjects(s) = &row.target
+            && s.starts_with(&format!("{}.", hgl_ai_proto::EVENTS_PREFIX))
+            && row.of(role).writes()
+        {
+            allow.push(s.clone());
+        }
+    }
     // Broad legacy message APIs must never bypass the mailbox's key grants.
     for run_bucket in [kv(KV_PRECHECK_REQUESTS), kv(KV_PRECHECK_RUNS)] {
         deny.extend([

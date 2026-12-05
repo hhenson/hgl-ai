@@ -63,7 +63,19 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         } else {
                             "seed"
                         };
-                        assert_eq!(get(key).await.as_deref(), Some(value), "{what}");
+                        let got = get(key).await;
+                        // An exact-key row another role in this loop writes (`rules` by
+                        // precheck-rules, `controller.runbook` by the lander) already holds
+                        // that writer's `ok` for the roles after it in `ROLE_USERS` and the
+                        // seed for the roles before it; either value proves the read.
+                        if matches!(keys.as_str(), "rules" | "controller.runbook") {
+                            assert!(
+                                matches!(got.as_deref(), Some("seed") | Some("ok")),
+                                "{what}: {got:?}"
+                            );
+                        } else {
+                            assert_eq!(got.as_deref(), Some(value), "{what}");
+                        }
                         // Rows that narrow a bucket the role reads whole: no private key.
                         if keys == "authors.>"
                             || keys.starts_with("controller.runbook")
@@ -289,9 +301,13 @@ async fn accounts_refuse_every_write_outside_a_row() {
 async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    // Every kind's subject is probed even where no role has the row yet (hgl-ai#1006:
+    // `merged`, `tick` and the forge's own kinds are refused for every role until their
+    // publisher exists), so a role without the row is refused for each kind.
     let patterns: Vec<String> = access_table()
         .iter()
         .filter_map(|r| write_pattern(&r.target))
+        .chain(hgl_ai_proto::EventKind::ALL.iter().map(|k| k.subject()))
         .chain([
             format!("$KV.{KV_SCREEN}.>"),
             format!("$KV.{}.>", hgl_ai_proto::KV_PRECHECK),
@@ -765,7 +781,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             .filter(|(r, _)| hgl_ai_install::users::DOCTOR_ROLES.contains(r))
             .map(|(_, w)| *w)
             .collect();
-        assert_eq!(doctors.len(), 5);
+        assert_eq!(doctors.len(), 7);
         for who in doctors.iter().copied() {
             let cfg = hub.host_cfg(who);
             assert_eq!(
