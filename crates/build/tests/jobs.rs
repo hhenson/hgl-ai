@@ -207,7 +207,9 @@ impl Rig {
         git(&seed, &["push", "--quiet", "origin", "main"]);
         let recipe = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
         store::recipe_put(&bus, recipe, None).await.unwrap();
-        let (socket_tmp, socket_path) = short::tempdir();
+        // The ssh handover tests need the lane's own control socket, also on a macOS
+        // builder step whose TMPDIR is too long for sun_path (hgl-ai#1162).
+        let (socket_tmp, socket_path) = short::socket_tempdir("win1");
         let mut cfg = hgl_ai_config::Config::new("lab1");
         cfg.power.can_sleep = o.can_sleep;
         cfg.paths.work_root = root.join("work").display().to_string();
