@@ -1648,9 +1648,10 @@ time = "2m"
     let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
     let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
     r.send(&running).await;
-    let jobs = r.root.join("work/builder/jobs");
+    // The job checks out in its build slot.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
     let build = || {
-        std::fs::read_dir(&jobs)
+        std::fs::read_dir(&slots)
             .ok()?
             .flatten()
             .map(|e| e.path().join("build"))
