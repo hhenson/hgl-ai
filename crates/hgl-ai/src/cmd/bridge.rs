@@ -54,7 +54,7 @@ struct RunArgs {
     systemd_notify: bool,
 }
 
-fn handover_timeout(s: &str) -> Result<Duration, String> {
+pub(super) fn handover_timeout(s: &str) -> Result<Duration, String> {
     hgl_ai_config::parse_duration(s)
         .filter(|d| !d.is_zero() && Instant::now().checked_add(*d).is_some())
         .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
@@ -270,12 +270,12 @@ fn stop_on_signal_or_upgrade() -> (watch::Receiver<bool>, Arc<AtomicBool>) {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn notify_ready(_: &std::ffi::OsStr) -> std::io::Result<()> {
+pub(super) fn notify_ready(_: &std::ffi::OsStr) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]
-fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
+pub(super) fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};

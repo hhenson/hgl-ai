@@ -899,12 +899,15 @@ cargo fetch --offline --locked --target "$host""#;
         remove_job(self, ws)
     }
 
-    fn clean_all(&self) -> Result<(), HostError> {
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
         let jobs = self.root.join("jobs");
         let Ok(rd) = std::fs::read_dir(&jobs) else {
             return Ok(());
         };
         for e in rd.flatten() {
+            if keep.contains(&*e.file_name().to_string_lossy()) {
+                continue;
+            }
             let ws = Workspace {
                 src: e.path().join("src").display().to_string(),
                 build: String::new(),

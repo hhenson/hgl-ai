@@ -440,8 +440,10 @@ step and no unit change (hgl-ai#1136).
   `client install` does, and drains on the SIGHUP that follows; it exits 0. Any other
   bridge, or a slot whose standby cannot start, drains as on SIGHUP and exits 75.
   Screen and precheck bridges finish their running work and exit 75.
-- Builder: takes no new job; running jobs finish and publish first. SIGTERM still
-  cancels them.
+- Builder: a Linux user unit starts the other unit with its own unit and drop-ins and
+  hands over on the SIGHUP that follows (Builder handover (Linux)); it exits 0. Any
+  other builder, or a unit whose standby cannot start, takes no new job, lets running
+  jobs finish and publish, and exits 75. SIGTERM still cancels them.
 - Coordinator: the round or check in progress finishes; then it exits.
 - Console: takes no new connection; requests in flight get 30 seconds, then the
   queued state is written to the hub.
@@ -1066,6 +1068,41 @@ in `[builder] credential`, readable only by that user. Start the builder service
 under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
+
+#### Builder handover (Linux)
+
+The Linux builder service alternates between `hgl-ai-builder.service` and
+`hgl-ai-builder-next.service` (selection `hgl-ai-builder.slot`), as the bridge does.
+`client install` (a builder of the client user) and `client install --builder-only`
+(run as a separate builder account, with its builder-role credential as
+`--token-file`) start the other unit. `hgl-ai builder handover`, as the builder's
+account, does the same with the running unit's own file and drop-ins: a configuration
+change with no upgrade. The first install over a builder without handover support
+restarts it.
+
+The incoming builder signals readiness after it has connected to the hub, read its
+configuration and passed its self-checks: each `[builder.sdk]` prefix is a directory,
+each `[builder] toolchains` tool is on its `PATH`. These checks gate every start of the
+unit. If it fails, the incumbent stays selected and keeps taking jobs. On readiness the
+installer sends the outgoing builder SIGHUP: it takes no new job, gives the label (hub
+lease and host lock) to the incoming one, finishes its running builds, releases their
+cache slots and exits 0. The label stays `active` throughout. The incoming builder takes
+at most `concurrency` minus the outgoing one's running builds, and its startup recovery
+leaves the outgoing one's runs, job directories and cache slots alone. Drop-ins are
+carried as for the bridge. An install interrupted mid-handover is finished or undone by
+the next install.
+
+`builder run --handover-timeout` bounds the wait (default: the longest step `time` of
+the active recipes for the builder's platforms). At the deadline the remaining builds
+end `stopped`; the sender may run them again. `hgl-ai builder list` shows a handover in
+progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the selected
+unit and its PID, and both units of a separate builder account. An install during a
+handover leaves the builder as it is; rerun it once the outgoing builder exits.
+Windows builders behind the ssh proxy run in its process and hand over with it; each
+process runs its own SSH master (`<label>.<tag>.sock`, or `<tag>` where that is too
+long), so neither closes the other's connection. `<label>.sock` links `build shell` to
+the master of the lane's current owner. macOS
+builders (launchd) do not hand over yet.
 
 #### Builder JDK for Gradle recipes
 

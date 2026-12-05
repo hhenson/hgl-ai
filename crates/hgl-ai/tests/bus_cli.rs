@@ -501,6 +501,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             free_gb: Some(500),
             toolchains: Default::default(),
             updated_at: "20261204T090000Z".into(),
+            outgoing: None,
         };
         bridge.host_put(&host).await.unwrap();
         builder_bus.builder_put(&builder_record).await.unwrap();

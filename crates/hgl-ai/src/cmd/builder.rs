@@ -1,7 +1,9 @@
 //! `hgl-ai builder`: the builder service of this host (and of the remotes it drives as a
 //! proxy), the fleet's builders, and draining or retiring one (docs/build.md).
 
+use std::ffi::OsString;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hgl_ai_build::service::{self, Settings, gate_key};
 use hgl_ai_bus::Bus;
@@ -18,11 +20,28 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this). When the
-    /// binary is replaced, finish the running jobs and exit 75 for a restart.
+    /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this). With
+    /// --systemd-notify, SIGHUP hands the builder over to its replacement: no new job;
+    /// running ones finish. When the binary is replaced, the managed builder starts its
+    /// other unit and hands over to it; otherwise it finishes the running jobs and exits
+    /// 75 for a restart.
     Run {
         #[arg(long, hide = true)]
         require_seatbelt: bool,
+        /// Time to let running builds finish after SIGHUP (default: the longest step
+        /// `time` of the recipes this builder serves).
+        #[arg(long, value_name = "DURATION", value_parser = super::bridge::handover_timeout)]
+        handover_timeout: Option<Duration>,
+        /// Wait for systemd's readiness handshake when started as its managed unit.
+        #[arg(long, hide = true)]
+        systemd_notify: bool,
+    },
+    /// Start the other service unit of this builder with the current binary, configuration
+    /// and drop-ins, and hand over to it (Linux; run as the builder's account).
+    Handover {
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// The fleet's builders and their health.
     List,
@@ -113,14 +132,111 @@ where
     lanes()
 }
 
-pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+/// The incoming builder's self-checks before it signals readiness (hgl-ai#1122): every
+/// `[builder.sdk]` prefix is a directory, and this host's lanes find every
+/// `[builder] toolchains` tool. A failing replacement leaves the incumbent selected.
+fn self_checks(cfg: &hgl_ai_config::Config, lanes: &[Arc<service::Lane>]) -> anyhow::Result<()> {
+    sdk_check(&cfg.builder.sdk)?;
+    for lane in lanes.iter().filter(|l| l.proxy.is_none()) {
+        let probe = lane.exec.probe(&cfg.builder.toolchains).map_err(|e| {
+            anyhow::anyhow!("builder {}: probing its toolchains: {e:?}", lane.label)
+        })?;
+        let missing: Vec<&str> = cfg
+            .builder
+            .toolchains
+            .iter()
+            .filter(|t| !probe.toolchains.contains_key(*t))
+            .map(String::as_str)
+            .collect();
+        anyhow::ensure!(
+            missing.is_empty(),
+            "builder {}: [builder] toolchains not found on its PATH: {}",
+            lane.label,
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// Every `[builder.sdk]` prefix names a directory.
+fn sdk_check(sdk: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    for (name, prefix) in sdk {
+        let path = hgl_ai_config::expand(prefix)?;
+        anyhow::ensure!(
+            path.is_dir(),
+            "[builder.sdk] {name}: {} is not a directory",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// SIGTERM or SIGINT stops the builder. With `handover` (its A/B units, hgl-ai#1122)
+/// SIGHUP hands it over, installed before readiness; otherwise SIGHUP keeps its default
+/// (the process ends and its service manager restarts it: launchd, Podman).
+fn builder_signals(
+    handover: bool,
+) -> std::io::Result<(watch::Receiver<bool>, watch::Receiver<bool>)> {
+    let (tx, rx) = watch::channel(false);
+    let (hup_tx, hup_rx) = watch::channel(false);
+    #[cfg(unix)]
+    let mut hup = handover
+        .then(|| tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()))
+        .transpose()?;
+    #[cfg(not(unix))]
+    let _ = handover;
+    tokio::spawn(async move {
+        let shutdown = super::bridge::shutdown_signal();
+        tokio::pin!(shutdown);
+        #[cfg(unix)]
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                Some(()) = async { match hup.as_mut() { Some(h) => h.recv().await, None => std::future::pending().await } } => {
+                    tracing::info!("handover requested: no new job; running builds finish");
+                    hup_tx.send_replace(true);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _keep = hup_tx;
+            shutdown.await;
+        }
+        tracing::info!("stopping: cancelling running builds");
+        let _ = tx.send(true);
+    });
+    Ok((rx, hup_rx))
+}
+
+pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    if let Cmd::Handover { dry_run } = args.cmd {
+        return handover(ctx, dry_run);
+    }
     let _config = matches!(args.cmd, Cmd::Run { .. })
         .then(|| super::client::relabel::guard_client(ctx))
         .transpose()?;
+    let notify_socket = match &args.cmd {
+        Cmd::Run {
+            systemd_notify: true,
+            ..
+        } => {
+            anyhow::ensure!(
+                cfg!(target_os = "linux"),
+                "systemd builder readiness requires Linux"
+            );
+            Some(
+                notify_socket
+                    .ok_or_else(|| anyhow::anyhow!("systemd did not supply a readiness socket"))?,
+            )
+        }
+        _ => None,
+    };
     if matches!(
         args.cmd,
         Cmd::Run {
-            require_seatbelt: true
+            require_seatbelt: true,
+            ..
         }
     ) {
         use hgl_ai_seatbelt::probe::NodeCanary;
@@ -158,7 +274,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         None => Bus::connect(&cfg).await?,
     };
     match args.cmd {
-        Cmd::Run { require_seatbelt } => {
+        Cmd::Handover { .. } => unreachable!("handled above"),
+        Cmd::Run {
+            require_seatbelt,
+            handover_timeout,
+            systemd_notify,
+        } => {
             // A `builder` hub user writes verdicts; so does any client of a hub with one
             // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
             // the file, says which: a bare NKey seed names no role.
@@ -206,17 +327,65 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 heartbeat: service::HEARTBEAT,
                 verdict_write_denial,
                 pr_ended,
+                // Its service manager starts it beside an outgoing builder (hgl-ai#1122).
+                wait_for_outgoing: systemd_notify,
+                handover_timeout,
             };
-            let (tx, rx) = watch::channel(false);
-            tokio::spawn(async move {
-                super::bridge::shutdown_signal().await;
-                tracing::info!("stopping: cancelling running builds");
-                let _ = tx.send(true);
+            let (rx, hup) = builder_signals(systemd_notify)?;
+            if let Some(socket) = notify_socket {
+                // Connected, configured and checked: the installer may hand over now.
+                self_checks(&cfg, &lanes)?;
+                super::bridge::notify_ready(&socket)?;
+            }
+            // A replaced binary (hgl-ai#1136): the managed builder starts its other unit
+            // and hands over to it (hgl-ai#1122; that unit's installer sends this one
+            // SIGHUP). Otherwise, or when that fails, it finishes its running jobs and
+            // exits 75 for its service manager to restart it.
+            let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+            let (drain_tx, drain) = watch::channel(false);
+            let successor = if systemd_notify {
+                Some(super::server::real_system(ctx)?)
+            } else {
+                None
+            };
+            let upgrade = tokio::spawn(async move {
+                hgl_ai_bus::upgrade::fired(&mut replaced).await;
+                let handed = match successor {
+                    None => false,
+                    Some(sys) => {
+                        let pid = std::process::id();
+                        let start = move || {
+                            hgl_ai_install::service::hand_over_on_upgrade(
+                                &sys,
+                                hgl_ai_install::service::Service::Builder,
+                                pid,
+                            )
+                            .map_err(|e| e.to_string())
+                        };
+                        match tokio::task::spawn_blocking(start).await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    "starting the replacement builder: {e}; restarting in place"
+                                );
+                                false
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "starting the replacement builder: {e}; restarting in place"
+                                );
+                                false
+                            }
+                        }
+                    }
+                };
+                if !handed {
+                    let _ = drain_tx.send(true);
+                }
             });
-            // A replaced binary restarts the builder between jobs (hgl-ai#1136).
-            let replaced = hgl_ai_bus::upgrade::watch_binary();
-            service::serve_draining(bus, lanes, settings, rx.clone(), replaced.clone()).await?;
-            if *replaced.borrow() && !*rx.borrow() {
+            service::serve_with(bus, lanes, settings, rx.clone(), hup, drain.clone()).await?;
+            upgrade.abort();
+            if *drain.borrow() && !*rx.borrow() {
                 return Ok(hgl_ai_bus::upgrade::EXIT_RESTART);
             }
         }
@@ -247,8 +416,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
+                let handover = b
+                    .outgoing
+                    .as_ref()
+                    .map(|o| format!(" handover: outgoing PID {} has {} jobs left", o.pid, o.jobs))
+                    .unwrap_or_default();
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{handover}{}",
                     b.label,
                     b.platform,
                     b.executor,
@@ -279,9 +453,34 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+/// `builder handover`: the other unit with this builder's current unit and drop-ins.
+fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
+    let real = super::server::real_system(ctx)?;
+    let dry = hgl_ai_install::DryRun::new(&real);
+    let sys: &dyn hgl_ai_install::System = if dry_run { &dry } else { &real };
+    hgl_ai_install::service::handover(sys, hgl_ai_install::service::Service::Builder)
+        .map_err(super::server::lift)?;
+    Ok(EXIT_OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#1122: readiness needs every `[builder.sdk]` prefix to exist.
+    #[test]
+    fn an_sdk_prefix_that_is_not_a_directory_fails_readiness() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sdk = std::collections::BTreeMap::new();
+        sdk.insert("hgraph".to_string(), d.path().display().to_string());
+        sdk_check(&sdk).unwrap();
+        sdk.insert(
+            "missing".to_string(),
+            d.path().join("gone").display().to_string(),
+        );
+        let e = sdk_check(&sdk).unwrap_err().to_string();
+        assert!(e.contains("[builder.sdk] missing"), "{e}");
+    }
 
     /// hgl-ai#559 review (r5 4): with no local builder and every remote refused, the
     /// builder ends with an error, and the controller has its alert first.

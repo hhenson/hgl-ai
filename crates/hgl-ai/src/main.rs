@@ -139,7 +139,7 @@ enum Command {
 
 fn main() {
     let cli = Cli::parse();
-    let notify_socket = if matches!(&cli.command, Command::Bridge(_)) {
+    let notify_socket = if matches!(&cli.command, Command::Bridge(_) | Command::Builder(_)) {
         let socket = std::env::var_os("NOTIFY_SOCKET");
         for name in [
             "NOTIFY_SOCKET",
@@ -364,7 +364,7 @@ fn dispatch(
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
         Command::Build(a) => Box::pin(cmd::build::run(ctx, a)),
         Command::Precheck(a) => Box::pin(cmd::precheck::run(ctx, a)),
-        Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a)),
+        Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a, notify_socket)),
         Command::Lan(a) => Box::pin(cmd::lan::run(ctx, a)),
     }
 }

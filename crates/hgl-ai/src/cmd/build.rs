@@ -1720,6 +1720,7 @@ mod tests {
             free_gb: None,
             toolchains: Default::default(),
             updated_at: String::new(),
+            outgoing: None,
         }
     }
 
