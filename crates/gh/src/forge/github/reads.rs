@@ -1,6 +1,7 @@
 //! The GitHub provider's REST reads for slice 2b (#830): issues, pull requests by branch or
-//! state, conversation comments with ids, pull request identity, and (slice 2d) a submodule's
-//! pinned commit.
+//! state, conversation comments with ids, pull request identity, (slice 2d) a submodule's
+//! pinned commit, and (#926) a file at a commit, whether `main` moved past a merge and the
+//! inline review comments.
 //! Paths, `per_page`, bounded reads and response schemas stay here.
 
 use serde_json::Value;
@@ -8,7 +9,10 @@ use serde_json::Value;
 use super::{GithubForge, parse_pr};
 use crate::bot::Comment;
 use crate::exec::{self, Gh};
-use crate::forge::{BranchPull, BranchPulls, CommentRecord, IssueSummary, OpenPull, PullIdentity};
+use crate::forge::{
+    BranchPull, BranchPulls, CommentRecord, InlineComment, IssueSummary, OpenPull, PullIdentity,
+    RepoFile,
+};
 use crate::{Error, Result, invalid};
 
 /// The most a listing of open pull requests or comments may read.
@@ -231,7 +235,7 @@ pub(super) async fn gitlink<G: Gh>(
     path: &str,
     rev: &str,
 ) -> Result<Option<String>> {
-    let query = crate::forge::gitlink_query(path, rev)?;
+    let query = crate::forge::contents_query(path, rev)?;
     let v = match forge
         .get(&format!("repos/{}/{query}", forge.full(repo)))
         .await
@@ -255,6 +259,119 @@ pub(crate) fn gitlink_of(v: &Value) -> Result<Option<String>> {
         .and_then(Value::as_str)
         .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
         .map(str::to_owned))
+}
+
+/// The most a file read may read: GitHub's base64 content has line breaks, which JSON escapes.
+pub(crate) const FILE_MAX: usize = 2 * hgl_ai_bus::MAX_VALUE_BYTES;
+/// The most a comparison read may read.
+const COMPARE_MAX: usize = 4 * hgl_ai_bus::MAX_VALUE_BYTES;
+
+/// The calls the landed configuration made before the port (#926), unchanged.
+pub(super) async fn file_at<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    repo: &str,
+    path: &str,
+    rev: &str,
+) -> Result<Option<RepoFile>> {
+    let query = crate::forge::contents_query(path, rev)?;
+    let response = match forge
+        .read_bounded(&format!("repos/{}/{query}", forge.full(repo)), FILE_MAX)
+        .await
+    {
+        Err(Error::BoundedReadNotFound) => return Ok(None),
+        other => other?,
+    };
+    let v: Value = serde_json::from_str(&response)
+        .map_err(|_| invalid(format!("invalid GitHub file response for {path}")))?;
+    repo_file_of(&v, path).map(Some)
+}
+
+/// A contents entry's file (the GitHub and Forgejo contents APIs share the shape): a `file`
+/// with base64 content and a full blob id; anything else is an error.
+pub(crate) fn repo_file_of(v: &Value, path: &str) -> Result<RepoFile> {
+    let text = |k: &str| v.get(k).and_then(Value::as_str);
+    let (Some("file"), Some("base64"), Some(blob), Some(content)) =
+        (text("type"), text("encoding"), text("sha"), text("content"))
+    else {
+        return Err(invalid(format!(
+            "expected a file with base64 content for {path}"
+        )));
+    };
+    if hgl_ai_proto::check_head(blob).is_err() {
+        return Err(invalid(format!(
+            "expected a file with base64 content for {path}"
+        )));
+    }
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let content = STANDARD
+        .decode(content.replace('\n', ""))
+        .map_err(|_| invalid(format!("invalid file encoding for {path}")))?;
+    Ok(RepoFile {
+        blob: blob.to_owned(),
+        content,
+    })
+}
+
+/// One commit of `merge...tip` is enough: GitHub's status says which side is ahead.
+pub(super) async fn moved_past<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    repo: &str,
+    merge: &str,
+    tip: &str,
+) -> Result<bool> {
+    let path = format!(
+        "repos/{}/compare/{merge}...{tip}?per_page=1",
+        forge.full(repo)
+    );
+    let response = forge.read_bounded(&path, COMPARE_MAX).await?;
+    let compare: Value = serde_json::from_str(&response)
+        .map_err(|_| invalid("invalid GitHub main comparison response"))?;
+    match compare["status"].as_str() {
+        Some("ahead" | "diverged") => Ok(true),
+        Some("behind" | "identical") => Ok(false),
+        _ => Err(invalid("invalid GitHub main comparison status")),
+    }
+}
+
+/// The pull request's review comments, read as the review record read them before the port.
+pub(super) async fn inline_comments<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<InlineComment>> {
+    let path = format!(
+        "repos/{}/pulls/{number}/comments?per_page=100",
+        forge.full(repo)
+    );
+    let list = crate::review_record::list(forge.gh, &path, "bot inline findings").await?;
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    Ok(list
+        .iter()
+        .map(|c| InlineComment {
+            author: c
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            created_at: text(c, "created_at"),
+            reply: c.get("in_reply_to_id").and_then(Value::as_u64).is_some(),
+            commit: text(c, "original_commit_id"),
+            path: text(c, "path"),
+            line: c.get("original_line").and_then(Value::as_u64),
+        })
+        .collect())
+}
+
+/// `main`'s commit from a bounded read of its reference at `path` (`gh bump`'s check).
+pub(crate) async fn main_head_at<G: Gh>(gh: &G, path: &str) -> Result<String> {
+    let response = gh.read_bounded(path, false, 16 << 10).await?;
+    let reference: Value = serde_json::from_str(&response)
+        .map_err(|_| invalid("invalid GitHub main reference response"))?;
+    reference["object"]["sha"]
+        .as_str()
+        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("GitHub main reference has no valid commit"))
 }
 
 #[cfg(test)]

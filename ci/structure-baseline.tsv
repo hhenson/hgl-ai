@@ -94,9 +94,7 @@ gh-bound	crates/gh/src/pins.rs	10	gate group's runner use; reads move to the por
 gh-bound	crates/gh/src/precheck.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/release.rs	2	release group's runner use; onto the port before step 6 (#952)
 gh-bound	crates/gh/src/release_back/port.rs	3	release group's runner use; onto the port before step 6 (#952)
-gh-bound	crates/gh/src/repo_config.rs	6	gate group's runner use; reads move to the port (slice 2b, #871)
-gh-bound	crates/gh/src/review_record.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
-gh-bound	crates/gh/src/review_record/precheck.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
+gh-bound	crates/gh/src/review_record.rs	1	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/review_record/report.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing.rs	15	coordinator's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing/checks.rs	7	coordinator's runner use; reads move to the port (slice 2b, #871)
@@ -125,7 +123,7 @@ edge	gate>release	2	a flow on release; allowed down the crate map (CRATE-4)
 edge	gate>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	release>coord	1	release group's edges into the flows; step 6 (#952) cuts them
 edge	release>forge	7	release group's edges into the flows; step 6 (#952) cuts them
-edge	release>gate	7	release group's edges into the flows; step 6 (#952) cuts them
+edge	release>gate	6	release group's edges into the flows; step 6 (#952) cuts them
 edge	release>train	1	release group's edges into the flows; step 6 (#952) cuts them
 edge	train>coord	8	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>forge	6	a flow on the port; allowed down the crate map (CRATE-4)

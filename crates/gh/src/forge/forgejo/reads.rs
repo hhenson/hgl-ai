@@ -6,9 +6,10 @@ use serde_json::Value;
 use super::{ForgejoForge, MAX_JSON, check_sha, parse_pr, resp, sha_at, str_at};
 use crate::bot::Comment;
 use crate::bot::Review;
+use crate::forge::github;
 use crate::forge::{
     BranchPull, BranchPulls, CheckRun, CheckSummary, CommentRecord, Conversation, Forge,
-    HeadCommit, IssueSummary, OpenPull, OpenPullEvidence, PullIdentity,
+    HeadCommit, InlineComment, IssueSummary, OpenPull, OpenPullEvidence, PullIdentity, RepoFile,
 };
 use crate::table::Checks;
 use crate::{Result, invalid};
@@ -220,7 +221,7 @@ impl ForgejoForge<'_> {
         path: &str,
         rev: &str,
     ) -> Result<Option<String>> {
-        let query = crate::forge::gitlink_query(path, rev)?;
+        let query = crate::forge::contents_query(path, rev)?;
         let api = self.repo_api(repo)?;
         match self
             .get_opt("submodule", &format!("{api}/{query}"), ITEM_MAX)
@@ -229,6 +230,49 @@ impl ForgejoForge<'_> {
             None => Ok(None),
             Some(v) => crate::forge::github::gitlink_of(&v),
         }
+    }
+
+    /// The file at `path` in `rev` (#926): Forgejo's contents API answers as GitHub's does.
+    pub(super) async fn read_file(
+        &self,
+        repo: &str,
+        path: &str,
+        rev: &str,
+    ) -> Result<Option<RepoFile>> {
+        let query = crate::forge::contents_query(path, rev)?;
+        let api = self.repo_api(repo)?;
+        match self
+            .get_opt("file", &format!("{api}/{query}"), github::FILE_MAX)
+            .await?
+        {
+            None => Ok(None),
+            Some(v) => github::repo_file_of(&v, path).map(Some),
+        }
+    }
+
+    /// The pull request's review comments (#926), each conversation's opening comment first:
+    /// Forgejo names no comment a reply, so a later comment of a conversation is one.
+    pub(super) async fn read_inline_comments(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<InlineComment>> {
+        let mut out = Vec::new();
+        for c in self.conversations(repo, number).await? {
+            for (i, comment) in c.comments.iter().enumerate() {
+                out.push(InlineComment {
+                    author: str_at(comment, "/user/login").unwrap_or_default(),
+                    created_at: str_at(comment, "/created_at"),
+                    reply: i > 0,
+                    commit: sha_at(comment, "/original_commit_id")
+                        .or_else(|| sha_at(comment, "/commit_id"))
+                        .map(str::to_owned),
+                    path: Some(c.path.clone()),
+                    line: u64::try_from(c.signed).ok().filter(|line| *line > 0),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// The login of this provider's own credential: the principal its writes are made as

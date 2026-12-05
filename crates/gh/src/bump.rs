@@ -120,7 +120,7 @@ impl BumpRepo {
 
     pub(crate) async fn main_head<G: Gh>(&self, gh: &G) -> Result<String> {
         let path = self.endpoint(&format!("repos/{}/git/ref/heads/main", self.full()));
-        crate::repo_config::main_head_at(gh, &path).await
+        crate::forge::github::main_head_at(gh, &path).await
     }
 }
 
