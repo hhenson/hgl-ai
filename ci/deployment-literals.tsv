@@ -495,6 +495,7 @@ docs/protocol.md	hgl_spec	1	deployment	Operator guidance embeds a deployment val
 docs/protocol.md	r1	1	protocol	r1 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	w3	1	protocol	w3 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	w4	1	protocol	w4 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
+docs/protocol.md	w5	1	protocol	w5 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	win1	1	protocol	win1 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	~/.codex/auth.json	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	~/.codex/sessions/**/rollout-*.jsonl	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

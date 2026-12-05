@@ -11,6 +11,7 @@ pub mod client;
 pub mod config;
 pub mod console;
 pub mod doctor;
+pub mod event;
 pub mod forge;
 pub mod gh;
 pub mod note;

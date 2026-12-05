@@ -638,6 +638,8 @@ fn strip_hpub_header(frame: &[u8], header_name: &str) -> Vec<u8> {
 mod accounts;
 #[path = "live/builder.rs"]
 mod builder;
+#[path = "live/events.rs"]
+mod events;
 #[path = "live/feeds.rs"]
 mod feeds;
 #[path = "live/hub.rs"]

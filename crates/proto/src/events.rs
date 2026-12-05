@@ -1,0 +1,312 @@
+//! Hub events (design/components/hub.md §2, §6, §8): one file-backed stream, one
+//! subject per kind, no receiver. A part that decides or notices something publishes an
+//! event and knows nothing of who listens; each responder reads through its own durable.
+//! Migration slice E1 (hgl-ai#1006) adds the kinds, the envelope, the stream and the
+//! reader; E2 adds the producers, later slices the responders.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::*;
+
+/// The events stream.
+pub const STREAM_EVENTS: &str = "HGL_EVENTS";
+
+/// One subject per kind: `hgl.events.<kind>`.
+pub const EVENTS_PREFIX: &str = "hgl.events";
+
+/// How long an event is kept: transport, not record (hub.md §5).
+pub const EVENTS_MAX_AGE: Duration = Duration::from_secs(14 * 86_400);
+
+/// `Nats-Msg-Id` deduplication window; the event's `id` is the message id, so a retry
+/// or a redelivery is dropped (hub.md §1, §6).
+pub const EVENTS_DUPLICATE_WINDOW: Duration = Duration::from_secs(86_400);
+
+/// Current event envelope version.
+pub const EVENT_VERSION: u32 = 1;
+
+/// Longest event id (subject-safe tokens only).
+pub const EVENT_ID_MAX: usize = 160;
+
+string_enum!(
+    /// The kinds of hub event (hub.md §2 and the events table). None names a receiver.
+    EventKind, "event kind", {
+    Ready => "ready",
+    Receipt => "receipt",
+    Verdict => "verdict",
+    #[serde(rename = "not-run")]
+    NotRun => "not-run",
+    Blocked => "blocked",
+    Question => "question",
+    Merged => "merged",
+    Escaped => "escaped",
+    Failed => "failed",
+    #[serde(rename = "soft-limit")]
+    SoftLimit => "soft-limit",
+    #[serde(rename = "allowance-spent")]
+    AllowanceSpent => "allowance-spent",
+    Run => "run",
+    Usage => "usage",
+    Stall => "stall",
+    Tick => "tick",
+    #[serde(rename = "decision-routing")]
+    DecisionRouting => "decision-routing",
+    #[serde(rename = "decision-controller")]
+    DecisionController => "decision-controller",
+    #[serde(rename = "decision-owner")]
+    DecisionOwner => "decision-owner",
+    Gate => "gate",
+    Issue => "issue",
+    Comment => "comment",
+    Review => "review",
+    Push => "push",
+});
+
+impl EventKind {
+    /// The kind's one subject, `hgl.events.<kind>`.
+    pub fn subject(self) -> String {
+        format!("{EVENTS_PREFIX}.{}", self.as_str())
+    }
+
+    /// Kinds inherently about a code revision (hub.md §2): an event of one of these
+    /// kinds must name the repository and the exact 40-character commit. The other
+    /// kinds are about a run, a seat, a host, a schedule or a decision, which may or
+    /// may not touch code.
+    pub fn needs_code(self) -> bool {
+        matches!(
+            self,
+            EventKind::Ready
+                | EventKind::Receipt
+                | EventKind::Verdict
+                | EventKind::NotRun
+                | EventKind::Merged
+                | EventKind::Escaped
+                | EventKind::Gate
+                | EventKind::Review
+                | EventKind::Push
+        )
+    }
+}
+
+/// The publisher's stamp: a seat, or a service (the forge adaptor, the usage service,
+/// the watcher, the scheduler, a host). 1 to 63 lowercase letters, digits or `._-`,
+/// starting with a letter.
+pub fn check_publisher(p: &str) -> Result<(), ProtoError> {
+    let ok = (1..=63).contains(&p.len())
+        && p.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && p.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b));
+    if ok {
+        Ok(())
+    } else {
+        Err(ProtoError::Note(format!(
+            "publisher {p:?}: 1 to 63 lowercase letters, digits or ._- starting with a letter"
+        )))
+    }
+}
+
+/// One hub event: a stable `id`, the publisher's `at` and `by` stamps, one [`EventKind`],
+/// and, for an event about code, the repository and the exact 40-character commit. No
+/// field names a receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub v: u32,
+    pub id: String,
+    pub at: String,
+    pub by: String,
+    pub kind: EventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+impl Event {
+    /// Validate the envelope before it is published or after it is read.
+    pub fn check(&self) -> Result<(), ProtoError> {
+        if self.v != EVENT_VERSION {
+            return Err(ProtoError::Note(format!("unsupported version {}", self.v)));
+        }
+        let id = self.id.as_bytes();
+        let id_ok = !id.is_empty()
+            && id.len() <= EVENT_ID_MAX
+            && id
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if !id_ok {
+            return Err(ProtoError::Note(format!(
+                "event id {:?}: 1 to {EVENT_ID_MAX} letters, digits, - or _",
+                self.id
+            )));
+        }
+        check_stamp(&self.at)?;
+        check_publisher(&self.by)?;
+        if let Some(repo) = &self.repo {
+            crate::build::check_repo(repo)?;
+        }
+        if let Some(commit) = &self.commit {
+            if self.repo.is_none() {
+                return Err(ProtoError::Note(
+                    "an event with a commit must name the repository".into(),
+                ));
+            }
+            check_head(commit)?;
+        }
+        if self.kind.needs_code() && (self.repo.is_none() || self.commit.is_none()) {
+            return Err(ProtoError::Note(format!(
+                "a `{}` event names the repository and the exact commit",
+                self.kind
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: EventKind) -> Event {
+        Event {
+            v: EVENT_VERSION,
+            id: "w5-20261205T041100Z-ready-365".into(),
+            at: "20261205T041100Z".into(),
+            by: "w5".into(),
+            kind,
+            repo: Some("hgl-ai".into()),
+            commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        }
+    }
+
+    #[test]
+    fn every_kind_round_trips_and_has_its_own_subject() {
+        let mut subjects = Vec::new();
+        for kind in EventKind::ALL {
+            let e = event(*kind);
+            let wire = serde_json::to_string(&e).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&wire).unwrap(), e);
+            assert_eq!(e.kind.as_str().parse::<EventKind>().unwrap(), *kind);
+            let subject = kind.subject();
+            assert!(subject.starts_with("hgl.events."));
+            assert!(!subject[11..].contains('.'));
+            subjects.push(subject);
+        }
+        subjects.sort();
+        subjects.dedup();
+        assert_eq!(subjects.len(), EventKind::ALL.len(), "one subject per kind");
+    }
+
+    #[test]
+    fn checks_hold_the_envelope_to_shape() {
+        event(EventKind::Ready).check().unwrap();
+        // An unscoped kind (a run, a tick, a question) needs no repo or commit.
+        for kind in [EventKind::Run, EventKind::Tick, EventKind::Question] {
+            assert!(
+                Event {
+                    repo: None,
+                    commit: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_ok(),
+                "{kind}"
+            );
+        }
+
+        let bad_version = Event {
+            v: 2,
+            ..event(EventKind::Ready)
+        };
+        assert!(
+            bad_version
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("version")
+        );
+
+        for (field, value) in [
+            ("id", String::new()),
+            ("id", "x".repeat(EVENT_ID_MAX + 1)),
+            ("id", "has a space".into()),
+            ("at", "20261205T041100".into()),
+            ("at", "20261305T041100Z".into()),
+            ("at", "20261205T246100Z".into()),
+            ("by", String::new()),
+            ("by", "W5".into()),
+            ("by", "1abc".into()),
+            ("by", "x".repeat(64)),
+            ("commit", "8a5c3d26".into()),
+            ("commit", "F53393F1A64070639CDB34A8AD9EF0A752CE3101".into()),
+            ("repo", "no-such/repo..x".into()),
+        ] {
+            let mut e = event(EventKind::Ready);
+            match field {
+                "id" => e.id = value.clone(),
+                "at" => e.at = value.clone(),
+                "by" => e.by = value.clone(),
+                "commit" => e.commit = Some(value.clone()),
+                "repo" => e.repo = Some(value.clone()),
+                _ => unreachable!(),
+            }
+            assert!(e.check().is_err(), "{field} {value:?}");
+        }
+    }
+
+    /// A code-scoped kind names the repository and the exact commit; a commit without
+    /// a repository is invalid on any kind.
+    #[test]
+    fn code_scoped_kinds_require_the_repository_and_the_exact_commit() {
+        for kind in EventKind::ALL.iter().copied().filter(|k| k.needs_code()) {
+            assert!(
+                Event {
+                    repo: None,
+                    commit: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_err(),
+                "{kind} without code"
+            );
+            assert!(
+                Event {
+                    commit: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_err(),
+                "{kind} without a commit"
+            );
+            assert!(
+                Event {
+                    repo: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_err(),
+                "{kind} without a repository"
+            );
+            assert!(event(kind).check().is_ok(), "{kind} with both");
+        }
+        // A commit never travels without its repository, whatever the kind.
+        assert!(
+            Event {
+                repo: None,
+                ..event(EventKind::Run)
+            }
+            .check()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn publisher_stamps_accept_seats_and_services() {
+        for ok in ["w5", "builder-1", "console", "forge-adaptor", "a.b"] {
+            assert!(check_publisher(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "W5", "1x", "-x", ".x", "x y", &"x".repeat(64)] {
+            assert!(check_publisher(bad).is_err(), "{bad}");
+        }
+    }
+}
