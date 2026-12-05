@@ -71,8 +71,9 @@
 #   PATH lacks, so each step puts it first on PATH (a tool:uv need would be not-run). The developer environment does not persist between steps. msvc-cmake.cmd,
 #   on the builder's PATH, calls VsDevCmd -arch=x64 and then runs cmake; the wheel
 #   build calls cmake and the compiler itself, so the step adopts the environment
-#   that `msvc-cmake.cmd -E environment` prints. Until hgraph#1994 lands (target_link.h
-#   symbols are not exported), the link fails, as the release's does.
+#   that `msvc-cmake.cmd -E environment` prints. The link failure these steps first
+#   reproduced (hgraph#1994: target_link.h symbols not exported) is fixed from hgraph
+#   e659fb5a (hgraph#1996).
 repo = "hgraph"
 
 [[source]]
