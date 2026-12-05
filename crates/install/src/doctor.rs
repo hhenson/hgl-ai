@@ -1709,13 +1709,7 @@ mod tests {
         assert!(check.detail.contains("owner"));
 
         let mut per_repo = example.replace("default_profile = \"github\"\n", "");
-        for repo in [
-            "hgl-compiler",
-            "hgl_spec",
-            "hgl_core",
-            "hgl-project",
-            "homebrew-hgraph",
-        ] {
+        for repo in &cfg.github.repos {
             per_repo.push_str(&format!("[forge.repos.{repo}]\nprofile = \"github\"\n"));
         }
         let cfg: Config = toml::from_str(&per_repo).unwrap();
