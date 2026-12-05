@@ -69,8 +69,12 @@ fn env() -> Env {
     let (_bare, seed) = remote(&git, &root, "demo");
     let pushes = root.join("pushes.log");
     let wrapper = root.join("git-wrapper");
+    // Written under a private name and renamed into place: the published path is never
+    // open for writing, so an exec cannot meet it mid-write with ETXTBSY (a flake the
+    // build saw on linux192 under load, hgl-ai#864).
+    let published = root.join("git-wrapper.tmp");
     std::fs::write(
-        &wrapper,
+        &published,
         format!(
             r#"#!/bin/sh
 for a in "$@"; do
@@ -96,8 +100,9 @@ exec git "$@"
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&published, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::rename(&published, &wrapper).unwrap();
     let mut counted = git.clone();
     counted.program = wrapper;
     let github = hgl_ai_config::Github {
