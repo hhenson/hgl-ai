@@ -197,7 +197,6 @@ impl ForgejoProvider {
 
     async fn fetch_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<String>> {
         let mut bodies = Vec::new();
-        let mut page = 1usize;
         let over_cap = || invalid("Forgejo comments pagination incomplete: page limit reached");
         let mut pages = Pages::new(
             format!(
@@ -223,12 +222,14 @@ impl ForgejoProvider {
                     bodies.push(body.to_string());
                 }
             }
-            // Without a next link, a full page is followed by the next page number.
+            // Without a next link, a full page is followed by the next page number, counted
+            // over every page fetched, linked or not.
             let flow = if items.len() >= PAGE_LIMIT {
-                page += 1;
                 Flow::FollowOr(format!(
-                    "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page={page}",
-                    self.api_base, self.owner
+                    "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page={}",
+                    self.api_base,
+                    self.owner,
+                    pages.number() + 1
                 ))
             } else {
                 Flow::Follow
@@ -277,7 +278,6 @@ impl ForgejoProvider {
         if wanted.is_empty() {
             return Ok(found);
         }
-        let mut page = 1usize;
         let over_cap =
             || invalid("Forgejo closed pull request scan incomplete: page limit reached");
         let mut pages = Pages::new(
@@ -332,12 +332,14 @@ impl ForgejoProvider {
             if found.len() == wanted.len() {
                 return Ok(found);
             }
-            // Without a next link, a full page is followed by the next page number.
+            // Without a next link, a full page is followed by the next page number, counted
+            // over every page fetched, linked or not.
             let flow = if items.len() >= PAGE_LIMIT {
-                page += 1;
                 Flow::FollowOr(format!(
-                    "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page={page}",
-                    self.api_base, self.owner
+                    "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page={}",
+                    self.api_base,
+                    self.owner,
+                    pages.number() + 1
                 ))
             } else {
                 Flow::Follow
