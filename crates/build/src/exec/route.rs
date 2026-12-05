@@ -60,10 +60,11 @@ impl Target {
     }
 }
 
-/// The target in `ssh -G` output (`keyword value` lines, keywords in lower case).
+/// The target in `ssh -G` output (`keyword value` lines, keywords in lower case; `ssh -G`
+/// always prints `hostname` and `port`).
 pub fn target(config: &str) -> Option<Target> {
     let mut name = None;
-    let mut port = 22;
+    let mut port = None;
     let mut own = None;
     for line in config.lines() {
         let Some((k, v)) = line.trim().split_once(' ') else {
@@ -72,7 +73,7 @@ pub fn target(config: &str) -> Option<Target> {
         let v = v.trim();
         match k {
             "hostname" => name = Some(v.to_string()),
-            "port" => port = v.parse().ok()?,
+            "port" => port = Some(v.parse().ok()?),
             "proxycommand" | "proxyjump" | "hostkeyalias"
                 if !v.eq_ignore_ascii_case("none") && own.is_none() =>
             {
@@ -85,7 +86,11 @@ pub fn target(config: &str) -> Option<Target> {
     if own.is_none() && name.parse::<std::net::IpAddr>().is_ok() {
         own = Some("hostname is an address, not a Tailscale name".into());
     }
-    Some(Target { name, port, own })
+    Some(Target {
+        name,
+        port: port?,
+        own,
+    })
 }
 
 /// Connects through `dial` on the path the resolver chooses for `target`, falling back to

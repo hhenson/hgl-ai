@@ -228,25 +228,32 @@ fn ssh_g_output_names_the_target() {
     assert_eq!(t, peer(2200));
     assert_eq!(t.key_alias(), format!("[{PEER}]:2200"));
     assert_eq!(
-        target(&format!("hostname {PEER}\n")).unwrap().key_alias(),
+        target(&format!("hostname {PEER}\nport 22\n"))
+            .unwrap()
+            .key_alias(),
         PEER
     );
     // `none` turns a route off.
-    let t = target(&format!("hostname {PEER}\nproxycommand none\n")).unwrap();
+    let t = target(&format!("hostname {PEER}\nport 22\nproxycommand none\n")).unwrap();
     assert_eq!(t.own, None);
     for own in [
         "proxycommand nc %h %p",
         "proxyjump bastion",
         "hostkeyalias other",
     ] {
-        let t = target(&format!("hostname {PEER}\n{own}\n")).unwrap();
+        let t = target(&format!("hostname {PEER}\nport 22\n{own}\n")).unwrap();
         assert!(t.own.is_some(), "{own}");
     }
-    let t = target(&format!("hostname {}\n", Ipv4Addr::new(100, 64, 0, 7))).unwrap();
+    let t = target(&format!(
+        "hostname {}\nport 22\n",
+        Ipv4Addr::new(100, 64, 0, 7)
+    ))
+    .unwrap();
     assert_eq!(
         t.own.as_deref(),
         Some("hostname is an address, not a Tailscale name")
     );
     assert_eq!(target("port 22\n"), None);
-    assert_eq!(target(&format!("hostname {PEER}\nport x\n")), None);
+    assert_eq!(target(&format!("hostname {PEER}\n")), None);
+    assert_eq!(target(&format!("hostname {PEER}\nport 22\nport x\n")), None);
 }
