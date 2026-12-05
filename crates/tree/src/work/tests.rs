@@ -69,8 +69,12 @@ fn env() -> Env {
     let (_bare, seed) = remote(&git, &root, "demo");
     let pushes = root.join("pushes.log");
     let wrapper = root.join("git-wrapper");
+    // Written under a private name and renamed into place: the published path is never
+    // open for writing, so an exec cannot meet it mid-write with ETXTBSY (a flake the
+    // build saw on linux192 under load, hgl-ai#864).
+    let published = root.join("git-wrapper.tmp");
     std::fs::write(
-        &wrapper,
+        &published,
         format!(
             r#"#!/bin/sh
 for a in "$@"; do
@@ -96,8 +100,9 @@ exec git "$@"
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&published, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::rename(&published, &wrapper).unwrap();
     let mut counted = git.clone();
     counted.program = wrapper;
     let github = hgl_ai_config::Github {
@@ -789,6 +794,14 @@ fn no_hook_runs_in_a_step() {
 
 impl Env {
     /// A step stopped at `until`, as a bridge killed there would be.
+    ///
+    /// The step stops only while committing a change, so the caller must leave one it
+    /// cannot miss: a change of the same size as the index's entry for the path, made
+    /// in the entry's timestamp tick, matches the entry's stat and `git add` skips it
+    /// without a content check (the racy-clean window, hgl-ai#864; the staging copy's
+    /// preserved timestamp keeps the check in force, hgl-ai#907). The step then finishes
+    /// instead of stopping, as `a_merge_cannot_start_while_a_recovery_holds_the_index` did
+    /// on linux192. Write a different-size change.
     fn stopped_at(&self, until: Until) {
         assert!(
             self.trees
@@ -932,7 +945,10 @@ fn a_users_merge_after_a_stopped_step_is_left_alone() {
     e.git
         .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
         .unwrap();
-    e.write("c.txt", "ours\n");
+    // Not the checked-out content's size (hgl-ai#864): a change of the same size as the
+    // index's entry, made in the entry's timestamp tick, is invisible to `git add`'s
+    // stat check, and the step would then stop nowhere for the fixture to catch.
+    e.write("c.txt", "ours, not base\n");
     e.stopped_at(Until::Installed);
     let made = e.head();
     assert_eq!(e.status(), "", "the index was installed");
@@ -1354,7 +1370,8 @@ fn a_merge_cannot_start_while_a_recovery_holds_the_index() {
         .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
         .unwrap();
     let parent = e.head();
-    e.write("c.txt", "ours\n");
+    // Not the checked-out content's size: see the note at `stopped_at` (hgl-ai#864).
+    e.write("c.txt", "ours, not base\n");
     e.stopped_at(Until::Ref);
     let made = e.head();
     e.git
@@ -1419,7 +1436,8 @@ fn a_conflict_recreated_under_the_same_merge_is_left_alone() {
     e.git
         .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
         .unwrap();
-    e.write("c.txt", "ours\n");
+    // Not the checked-out content's size: see the note at `stopped_at` (hgl-ai#864).
+    e.write("c.txt", "ours, not base\n");
     e.git
         .run(&src, ["commit", "--quiet", "-am", "ours"])
         .unwrap();
