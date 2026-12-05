@@ -205,7 +205,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
     `mode = drain` drains every builder. A shutdown cancels running builds and returns
-    their jobs to the inbox. On restart a builder marks its abandoned running jobs
+    their jobs to the inbox. A replaced binary does not: the builder takes no new job,
+    lets the running ones finish and publish, then exits 75 and the service manager
+    starts the new binary (hgl-ai#1136). On restart a builder marks its abandoned running jobs
     `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
   - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's

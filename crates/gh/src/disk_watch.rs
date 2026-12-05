@@ -329,9 +329,11 @@ pub async fn check(bus: &Bus, sender: &Seat, limits: &Limits) -> crate::Result<(
 
 pub async fn run(bus: &Bus, sender: &Seat, limits: &Limits) {
     loop {
+        let unit = hgl_ai_bus::upgrade::work().unit().await;
         if let Err(e) = check(bus, sender, limits).await {
             tracing::warn!("disk watch: {e}");
         }
+        drop(unit);
         tokio::time::sleep(CHECK_EVERY).await;
     }
 }

@@ -705,7 +705,7 @@ pub async fn restore(app: &Arc<App>, bus: &Arc<Bus>) {
         app.auth.persist(crate::auth::Persist::P1(unsent));
     }
     let b = bus.clone();
-    tokio::spawn(persist_loop(
+    let persisting = tokio::spawn(persist_loop(
         rx,
         |p| persist_key(p).to_owned(),
         move |p| {
@@ -724,6 +724,7 @@ pub async fn restore(app: &Arc<App>, bus: &Arc<Bus>) {
         },
         RECONNECT,
     ));
+    *app.persisting.lock().expect("persisting") = Some(persisting);
 }
 
 /// Connect to the hub (retrying), then start the background work.
@@ -774,9 +775,17 @@ async fn tls_config(cert: &str, key: &str) -> Result<axum_server::tls_rustls::Ru
     ))
 }
 
-/// Serve the console until the process is stopped: HTTPS with the configured certificate,
-/// or plain HTTP on loopback behind a TLS proxy.
-pub async fn run(cfg: hgl_ai_config::Config) -> Result<(), Error> {
+/// How long requests in flight may take to finish once the console is asked to stop.
+pub const STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// Serve the console until `stop` resolves: HTTPS with the configured certificate, or
+/// plain HTTP on loopback behind a TLS proxy. On `stop` (hgl-ai#1136: the binary was
+/// replaced) it takes no new connection, lets the requests in flight finish within
+/// [`STOP_GRACE`], then writes the state they changed to the hub ([`flush`]).
+pub async fn run(
+    cfg: hgl_ai_config::Config,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let app = Arc::new(App::new(cfg)?);
     let addr = app.console.listen_addr().map_err(Error::Config)?;
@@ -805,10 +814,17 @@ pub async fn run(cfg: hgl_ai_config::Config) -> Result<(), Error> {
                 }
             });
             eprintln!("console: https on {addr} for {}", app.auth.origin());
+            let handle = axum_server::Handle::new();
+            let stopping = handle.clone();
+            tokio::spawn(async move {
+                stop.await;
+                stopping.graceful_shutdown(Some(STOP_GRACE));
+            });
             axum_server::bind_rustls(addr, tls)
+                .handle(handle)
                 .serve(router.into_make_service())
                 .await
-                .map_err(|e| Error::Io(format!("serving on {addr}: {e}")))
+                .map_err(|e| Error::Io(format!("serving on {addr}: {e}")))?;
         }
         _ => {
             let l = tokio::net::TcpListener::bind(addr)
@@ -818,16 +834,107 @@ pub async fn run(cfg: hgl_ai_config::Config) -> Result<(), Error> {
                 "console: http on {addr} (loopback, behind a TLS proxy) for {}",
                 app.auth.origin()
             );
-            axum::serve(l, router)
+            serve_until(l, router, stop, STOP_GRACE)
                 .await
-                .map_err(|e| Error::Io(format!("serving on {addr}: {e}")))
+                .map_err(|e| Error::Io(format!("serving on {addr}: {e}")))?;
         }
+    }
+    flush(&app, STOP_GRACE).await;
+    Ok(())
+}
+
+/// Serve `router` on `l` until `stop`; then requests in flight get `grace` to finish.
+async fn serve_until(
+    l: tokio::net::TcpListener,
+    router: axum::Router,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+    grace: Duration,
+) -> std::io::Result<()> {
+    let (stopped_tx, stopped) = tokio::sync::oneshot::channel::<()>();
+    let signal = async move {
+        stop.await;
+        let _ = stopped_tx.send(());
+    };
+    let serving = axum::serve(l, router).with_graceful_shutdown(signal);
+    let overdue = async {
+        if stopped.await.is_ok() {
+            tokio::time::sleep(grace).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        r = serving => r,
+        () = overdue => {
+            tracing::warn!(?grace, "stopping with requests still open");
+            Ok(())
+        }
+    }
+}
+
+/// Write what is queued for the hub (sessions, the `p2` batch, undelivered `p1`) before
+/// the process ends, within `grace`: later changes are not queued.
+pub async fn flush(app: &App, grace: Duration) {
+    app.auth.detach();
+    let persisting = app.persisting.lock().expect("persisting").take();
+    if let Some(p) = persisting
+        && tokio::time::timeout(grace, p).await.is_err()
+    {
+        tracing::warn!(
+            ?grace,
+            "stopping before the console's state reached the hub"
+        );
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// hgl-ai#1136: a stop (the binary replaced) lets the request in flight finish and
+    /// answer, then the server ends; it takes no new connection after the stop.
+    #[tokio::test]
+    async fn a_stop_finishes_the_request_in_flight() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (e, r) = (entered.clone(), release.clone());
+        let router = axum::Router::new().route(
+            "/slow",
+            axum::routing::get(move || {
+                let (e, r) = (e.clone(), r.clone());
+                async move {
+                    e.notify_one();
+                    r.notified().await;
+                    "done"
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            let _ = stop_rx.await;
+        };
+        let server = tokio::spawn(serve_until(l, router, stop, Duration::from_secs(3600)));
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        entered.notified().await;
+        stop_tx.send(()).unwrap();
+        // The listener closes at the stop, before the request in flight ends.
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!server.is_finished(), "the server ended mid-request");
+        release.notify_one();
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with("done"), "{answer}");
+        server.await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn persistence_isolates_keys_and_replaces_failed_snapshots() {

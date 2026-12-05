@@ -150,9 +150,11 @@ pub async fn run(bus: &Bus) {
     let mut idx = NotesIndex::default();
     let mut written: Option<String> = None;
     loop {
+        let unit = hgl_ai_bus::upgrade::work().unit().await;
         if let Err(e) = keep(bus, &mut idx, &mut written).await {
             tracing::warn!("{}: {e}", state::KEY_TASKS);
         }
+        drop(unit);
         tokio::time::sleep(TASKS_EVERY).await;
     }
 }
@@ -420,9 +422,11 @@ pub mod inbox_watch {
 
     pub async fn run(bus: &Bus, controller: &Seat, sender: &Seat, threshold: Duration) {
         loop {
+            let unit = hgl_ai_bus::upgrade::work().unit().await;
             if check(bus, controller, sender, threshold).await.is_err() {
                 tracing::warn!("controller inbox watchdog could not finish its check");
             }
+            drop(unit);
             tokio::time::sleep(INBOX_CHECK_EVERY).await;
         }
     }

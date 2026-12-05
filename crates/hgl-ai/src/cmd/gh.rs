@@ -956,12 +956,25 @@ async fn run_coordinator(
     let hub = policy
         .main_node
         .then_some((cfg.host.as_str(), policy.portable));
-    tokio::select! {
-        r = github => r,
-        () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
-        () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
-        () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
-    }
+    let serving = async {
+        tokio::select! {
+            r = github => r,
+            () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
+            () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+            () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
+        }
+    };
+    // A replaced binary: the round and checks in progress finish, then a restart
+    // (hgl-ai#1136).
+    let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+    let stop = hgl_ai_bus::upgrade::fired(&mut replaced);
+    Box::pin(hgl_ai_bus::upgrade::until_stopped(
+        hgl_ai_bus::upgrade::work(),
+        serving,
+        stop,
+    ))
+    .await
+    .unwrap_or(Ok(hgl_ai_bus::upgrade::EXIT_RESTART))
 }
 
 async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {

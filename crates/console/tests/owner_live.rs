@@ -594,7 +594,10 @@ async fn unreadable_disk_notices_do_not_block_http_startup() {
         .unwrap()
         .port();
     h.cfg.console.as_mut().unwrap().listen = format!("127.0.0.1:{port}");
-    let server = tokio::spawn(hgl_ai_console::service::run(h.cfg.clone()));
+    let server = tokio::spawn(hgl_ai_console::service::run(
+        h.cfg.clone(),
+        std::future::pending(),
+    ));
 
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::new();
@@ -652,7 +655,10 @@ async fn run_restores_sessions_before_the_first_request() {
         .port();
     let addr = format!("127.0.0.1:{port}");
     h.cfg.console.as_mut().unwrap().listen = addr.clone();
-    let server = tokio::spawn(hgl_ai_console::service::run(h.cfg.clone()));
+    let server = tokio::spawn(hgl_ai_console::service::run(
+        h.cfg.clone(),
+        std::future::pending(),
+    ));
     until("the restarted listener", || async {
         tokio::net::TcpStream::connect(&addr).await.ok().map(|_| ())
     })

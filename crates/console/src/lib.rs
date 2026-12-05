@@ -74,6 +74,8 @@ pub struct App {
     pub(crate) disk_write: tokio::sync::Mutex<()>,
     /// The state kept on the hub has been taken back.
     pub(crate) restored: std::sync::atomic::AtomicBool,
+    /// Writes queued state to the hub; ends once [`Auth::detach`] drops its queue.
+    pub(crate) persisting: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// This app's fold, watched and steered by its own test only.
     #[cfg(test)]
     pub(crate) fold_probe: service::tests::FoldProbe,
@@ -112,6 +114,7 @@ impl App {
             disk_sending: Mutex::default(),
             disk_write: tokio::sync::Mutex::new(()),
             restored: std::sync::atomic::AtomicBool::new(false),
+            persisting: Mutex::default(),
             #[cfg(test)]
             fold_probe: Default::default(),
         })

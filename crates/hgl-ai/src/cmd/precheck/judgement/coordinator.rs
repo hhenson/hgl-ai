@@ -121,9 +121,11 @@ impl<R: Runner> Coordinator<R> {
 
     pub(crate) async fn shadow_worker(&self, gh: &impl Gh, bus: &Bus, s: &Settings) {
         loop {
+            let unit = hgl_ai_bus::upgrade::work().unit().await;
             if self.shadow_pass(gh, bus, s).await.is_err() {
                 tracing::warn!("could not drain shadow pre-checks");
             }
+            drop(unit);
             tokio::select! {
                 _ = self.wake.notified() => (),
                 _ = tokio::time::sleep(s.coord_interval) => (),
