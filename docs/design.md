@@ -295,10 +295,13 @@ fast = "gemini-3.8-flash"
 
 [[seat]]
 name = "w1"
-role = "implementor"                   # controller|architect|triage|implementor|reviewer
+role = "implementor"                   # deprecated (hgl-ai#1071): controller|architect|triage|implementor|reviewer
 runtime = "codex"                      # claude|codex|agy|kimi
-tier = "frontier"                      # or `model = "<slug>"` to pin one
-effort = "high"
+model = "<slug>"                       # the model this seat runs; changing it is one line
+family = "gpt"                         # its family (default: the runtime's own)
+effort = "high"                        # the thinking level: low|medium|high|xhigh|max
+cost = "plentiful"                     # what it costs the fleet: scarce|plentiful
+qualities = ["fast on small tasks"]    # what is known about the seat, one line each
 fallback = [{ runtime = "agy", family = "claude", tier = "frontier" }]
 
 [builder]                              # all optional

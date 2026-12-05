@@ -1,7 +1,9 @@
 //! `hgl-ai seat add|list|remove`: this host's seats in `config.toml` (docs/design.md §3).
 
+use std::fmt::Write as _;
+
 use anyhow::{Context as _, bail};
-use hgl_ai_config::{Binding, Config, SeatConfig};
+use hgl_ai_config::{Binding, Config, CostClass, SeatConfig};
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 
 use super::{Ctx, EXIT_OK};
@@ -36,6 +38,7 @@ struct AddArgs {
     #[arg(long)]
     profile: Option<String>,
     /// frontier, balanced or fast; the model comes from `[models.<family>]`.
+    /// Deprecated: pin `--model` instead (removed with `--role` in hgl-ai#1071).
     #[arg(long)]
     tier: Option<Tier>,
     /// claude, gpt or gemini (default: the runtime's own).
@@ -44,9 +47,17 @@ struct AddArgs {
     /// Pin one model slug instead of a tier.
     #[arg(long, value_name = "SLUG")]
     model: Option<String>,
-    /// Reasoning effort: low, medium, high, xhigh or max.
+    /// Reasoning effort (the thinking level): low, medium, high, xhigh or max.
     #[arg(long, value_name = "E")]
     effort: Option<String>,
+    /// What the seat's model costs the fleet: scarce or plentiful
+    /// (design/components/seats.md).
+    #[arg(long)]
+    cost: Option<CostClass>,
+    /// What is known about the seat, one line (repeatable), e.g. `careful`
+    /// (design/components/seats.md).
+    #[arg(long, value_name = "Q")]
+    quality: Vec<String>,
     /// A binding to move to after a quota refusal, in order (repeatable):
     /// RUNTIME:FAMILY:TIER, optionally :EFFORT.
     #[arg(long, value_name = "RUNTIME:FAMILY:TIER", value_parser = fallback)]
@@ -91,6 +102,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     model: a.model,
                     effort: a.effort,
                 },
+                cost: a.cost,
+                qualities: a.quality,
                 fallback: a.fallback,
                 memcap_gb: None,
                 headless: a.headless,
@@ -143,9 +156,15 @@ fn binding(cfg: &Config, b: &Binding) -> String {
     }
 }
 
-/// `w1 implementor codex gpt/gpt-6.1-sol effort high; fallback agy claude/claude-opus-5-5`
+/// `w1 implementor codex gpt/gpt-6.1-sol effort high; cost plentiful; qualities careful; fallback agy claude/claude-opus-5-5`
 fn describe(cfg: &Config, s: &SeatConfig) -> String {
     let mut line = format!("{} {} {}", s.name, s.role, binding(cfg, &s.binding));
+    if let Some(c) = s.cost {
+        let _ = write!(line, "; cost {c}");
+    }
+    if !s.qualities.is_empty() {
+        let _ = write!(line, "; qualities {}", s.qualities.join(", "));
+    }
     if !s.fallback.is_empty() {
         let f: Vec<String> = s.fallback.iter().map(|b| binding(cfg, b)).collect();
         line.push_str("; fallback ");
@@ -164,6 +183,8 @@ fn json(cfg: &Config, s: &SeatConfig) -> serde_json::Value {
     let mut v = one(&s.binding);
     v["seat"] = s.name.as_str().into();
     v["role"] = s.role.as_str().into();
+    v["cost"] = s.cost.map(|c| c.to_string()).into();
+    v["qualities"] = s.qualities.as_slice().into();
     v["fallback"] = s.fallback.iter().map(one).collect::<Vec<_>>().into();
     v["memcap_gb"] = s.memcap_gb.unwrap_or(cfg.limits.memcap_gb).into();
     v

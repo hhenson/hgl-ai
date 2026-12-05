@@ -323,6 +323,8 @@ async fn single_user_checks_all_file_logins_including_fallbacks() {
         name: Seat::new("worker").unwrap(),
         role: Role::Implementor,
         binding: binding(Runtime::Claude),
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![binding(Runtime::Codex), binding(Runtime::Agy)],
         memcap_gb: None,
         headless: false,

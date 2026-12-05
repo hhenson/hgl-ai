@@ -192,6 +192,8 @@ fn controllers_are_not_served_unless_named() {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: None,
         headless: false,

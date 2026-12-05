@@ -16,6 +16,8 @@ fn controller_config(h: &H) -> Config {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: None,
         headless: true,
