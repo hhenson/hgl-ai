@@ -8,6 +8,21 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
+/// hgl-ai#907: the private index a step stages into keeps the index's timestamp. Git
+/// content-checks entries written in the same tick as the index; a copy stamped "now"
+/// drops every entry from that check, and a change that leaves the size unchanged (made
+/// within the timestamp's granularity) is then missed by `git add`.
+#[test]
+fn a_staged_copy_keeps_the_index_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index");
+    std::fs::write(&index, b"DIRC stub").unwrap();
+    let to = dir.path().join("staged");
+    staging_copy(dir.path(), &to).unwrap();
+    let stamp = std::fs::metadata(&index).unwrap().modified().unwrap();
+    assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), stamp);
+}
+
 use super::*;
 use crate::testing::{commit, git, remote};
 use crate::{Create, Layout, Seat, TaskKey, Trees};
