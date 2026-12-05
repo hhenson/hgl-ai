@@ -1211,7 +1211,7 @@ a CLI session directory, and encrypted `redacted_thinking` is skipped.
 
 An event names no receiver (design/components/hub.md §2, §6): a part that decides or
 notices something publishes one on `HGL_EVENTS` and knows nothing of who listens. Each
-responder reads through its own durable, so an event waits for a responder that is
+responder is to read through its own durable, so an event waits for a responder that is
 away. `hgl-ai event tail [--kind K]` reads the newest events.
 
 ```json
@@ -1232,8 +1232,11 @@ away. `hgl-ai event tail [--kind K]` reads the newest events.
   `decision-owner`, `gate`, and the forge's own `issue`, `comment`, `review`, `push`.
 - The `id` is the message id: a retry or a redelivery within the dedup window is
   dropped. The `at` stamp and the `by` publisher (a seat or a service, 1 to 63
-  lowercase letters, digits or `._-`) are validated. An event about code names the
-  repository and the exact 40-character `commit`; no field names a receiver.
-- Who may publish each kind is a row per kind per hub role in the access table:
-  only a builder publishes `verdict`, only the console or the operator an owner's
-  decision. The rows bind once the hub's per-role accounts are cut over.
+  lowercase letters, digits or `._-`, starting with a letter) are validated. An event
+  about code names the repository and the exact 40-character `commit`; a commit never
+  travels without its repository, and a code-scoped kind (`ready`, `receipt`,
+  `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
+  `push`) requires both. No field names a receiver.
+- Who may publish each kind is to be a row per kind per hub role in the access table
+  (E2): only a builder is to publish `verdict`, only the console or the operator an
+  owner's decision. The rows bind once the hub's per-role accounts are cut over.

@@ -2071,6 +2071,26 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
             .status
             .success()
     );
+
+    // A malformed retained row is skipped, never hiding the valid events.
+    let client = async_nats::ConnectOptions::with_token(hub.token())
+        .connect(&hub.url)
+        .await
+        .unwrap();
+    async_nats::jetstream::new(client)
+        .publish("hgl.events.ready", "not an event".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let ready: Vec<hgl_ai_proto::Event> = serde_json::from_str(&ok(
+        &hub.run(&["--json", "event", "tail", "--kind", "ready"])
+    ))
+    .unwrap();
+    assert_eq!(
+        ready.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
 }
 
 #[cfg(feature = "integration-tests")]

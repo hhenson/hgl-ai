@@ -68,6 +68,25 @@ impl EventKind {
     pub fn subject(self) -> String {
         format!("{EVENTS_PREFIX}.{}", self.as_str())
     }
+
+    /// Kinds inherently about a code revision (hub.md §2): an event of one of these
+    /// kinds must name the repository and the exact 40-character commit. The other
+    /// kinds are about a run, a seat, a host, a schedule or a decision, which may or
+    /// may not touch code.
+    pub fn needs_code(self) -> bool {
+        matches!(
+            self,
+            EventKind::Ready
+                | EventKind::Receipt
+                | EventKind::Verdict
+                | EventKind::NotRun
+                | EventKind::Merged
+                | EventKind::Escaped
+                | EventKind::Gate
+                | EventKind::Review
+                | EventKind::Push
+        )
+    }
 }
 
 /// The publisher's stamp: a seat, or a service (the forge adaptor, the usage service,
@@ -127,7 +146,18 @@ impl Event {
             crate::build::check_repo(repo)?;
         }
         if let Some(commit) = &self.commit {
+            if self.repo.is_none() {
+                return Err(ProtoError::Note(
+                    "an event with a commit must name the repository".into(),
+                ));
+            }
             check_head(commit)?;
+        }
+        if self.kind.needs_code() && (self.repo.is_none() || self.commit.is_none()) {
+            return Err(ProtoError::Note(format!(
+                "a `{}` event names the repository and the exact commit",
+                self.kind
+            )));
         }
         Ok(())
     }
@@ -170,16 +200,19 @@ mod tests {
     #[test]
     fn checks_hold_the_envelope_to_shape() {
         event(EventKind::Ready).check().unwrap();
-        // A kind-less envelope names no receiver, and needs no repo or commit.
-        assert!(
-            Event {
-                repo: None,
-                commit: None,
-                ..event(EventKind::Run)
-            }
-            .check()
-            .is_ok()
-        );
+        // An unscoped kind (a run, a tick, a question) needs no repo or commit.
+        for kind in [EventKind::Run, EventKind::Tick, EventKind::Question] {
+            assert!(
+                Event {
+                    repo: None,
+                    commit: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_ok(),
+                "{kind}"
+            );
+        }
 
         let bad_version = Event {
             v: 2,
@@ -219,6 +252,52 @@ mod tests {
             }
             assert!(e.check().is_err(), "{field} {value:?}");
         }
+    }
+
+    /// A code-scoped kind names the repository and the exact commit; a commit without
+    /// a repository is invalid on any kind.
+    #[test]
+    fn code_scoped_kinds_require_the_repository_and_the_exact_commit() {
+        for kind in EventKind::ALL.iter().copied().filter(|k| k.needs_code()) {
+            assert!(
+                Event {
+                    repo: None,
+                    commit: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_err(),
+                "{kind} without code"
+            );
+            assert!(
+                Event {
+                    commit: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_err(),
+                "{kind} without a commit"
+            );
+            assert!(
+                Event {
+                    repo: None,
+                    ..event(kind)
+                }
+                .check()
+                .is_err(),
+                "{kind} without a repository"
+            );
+            assert!(event(kind).check().is_ok(), "{kind} with both");
+        }
+        // A commit never travels without its repository, whatever the kind.
+        assert!(
+            Event {
+                repo: None,
+                ..event(EventKind::Run)
+            }
+            .check()
+            .is_err()
+        );
     }
 
     #[test]

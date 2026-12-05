@@ -153,6 +153,43 @@ async fn an_invalid_event_is_refused(layout: Layout) {
         let err = admin.publish_hub_event(&e).await.unwrap_err();
         assert!(err.to_string().contains("invalid event"), "{field}: {err}");
     }
+    // A code-scoped kind needs both the repository and the exact commit; a commit
+    // never travels without its repository, whatever the kind.
+    for (id, e) in [
+        (
+            "no-repo",
+            Event {
+                repo: None,
+                ..event("w5-bad", EventKind::Ready)
+            },
+        ),
+        (
+            "no-commit",
+            Event {
+                commit: None,
+                ..event("w5-bad", EventKind::Ready)
+            },
+        ),
+        (
+            "commit-without-repo",
+            Event {
+                repo: None,
+                ..event("w5-bad", EventKind::Run)
+            },
+        ),
+    ] {
+        let err = admin.publish_hub_event(&e).await.unwrap_err();
+        assert!(err.to_string().contains("invalid event"), "{id}: {err}");
+    }
+    // An unscoped kind stays valid without either.
+    admin
+        .publish_hub_event(&Event {
+            repo: None,
+            commit: None,
+            ..event("w5-tick", EventKind::Tick)
+        })
+        .await
+        .unwrap();
 }
 
 // The read row is the seat's: `hgl-ai event tail` works with a seat credential on the

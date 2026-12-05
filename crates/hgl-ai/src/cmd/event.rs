@@ -31,10 +31,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let rows = bus
                 .history(STREAM_EVENTS, &filter, chrono::DateTime::UNIX_EPOCH, n)
                 .await?;
+            // A malformed retained row is skipped, as `event_find` skips it; it never
+            // hides the valid events around it.
             let events: Vec<Event> = rows
                 .into_iter()
-                .map(|m| serde_json::from_slice(&m.payload))
-                .collect::<Result<_, _>>()?;
+                .filter_map(|m| serde_json::from_slice(&m.payload).ok())
+                .collect();
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&events)?);
             } else {
