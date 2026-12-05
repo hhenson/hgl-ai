@@ -66,6 +66,35 @@ fn candidate_head(
     Ok(None)
 }
 
+/// What lets a tree's checkout replace its recorded branch.
+enum Adoption {
+    /// An open task PR on the checked-out branch, at this exact head.
+    Pr(String),
+    /// The recorded branch's PR has merged: the checkout's own task branch follows it
+    /// (hgl-ai#1094).
+    Merged,
+}
+
+/// `candidate`'s proof: an open task PR, else the merged PR, and no open one, of the
+/// recorded `registered` branch. A failed lookup is no proof.
+fn adoption_proof(
+    lookup: &dyn IssueTitle,
+    repo: &str,
+    issue: u64,
+    candidate: &str,
+    prs: &[u64],
+    registered: Option<&str>,
+) -> Option<Adoption> {
+    if let Ok(Some(head)) = candidate_head(lookup, repo, issue, candidate, prs) {
+        return Some(Adoption::Pr(head));
+    }
+    let registered = registered.filter(|b| *b != candidate)?;
+    // Done: a merged PR, and none open on the branch since.
+    (matches!(lookup.branch_merged(repo, registered), Ok(true))
+        && matches!(lookup.open_branch_head(repo, registered), Ok(None)))
+    .then_some(Adoption::Merged)
+}
+
 /// Where a turn runs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -817,11 +846,19 @@ impl<B: BusApi> Bridge<B> {
                         let candidate = branch.clone();
                         let task_issue = task.issue;
                         let prs = named_prs(&job.notes, &repo);
+                        let registered = file.branch.clone();
                         let proof = tokio::task::spawn_blocking(move || {
-                            candidate_head(lookup.as_ref(), &repo, task_issue, &candidate, &prs)
+                            adoption_proof(
+                                lookup.as_ref(),
+                                &repo,
+                                task_issue,
+                                &candidate,
+                                &prs,
+                                registered.as_deref(),
+                            )
                         })
                         .await;
-                        if let Ok(Ok(Some(head))) = proof {
+                        if let Ok(Some(proof)) = proof {
                             let key = self.trees.record(&dir, &file, 0).key();
                             let size_dir = dir.clone();
                             let size = tokio::task::spawn_blocking(move || {
@@ -842,9 +879,11 @@ impl<B: BusApi> Bridge<B> {
                             let (trees, d, mut f, b) =
                                 (self.trees.clone(), dir.clone(), file.clone(), branch);
                             match tokio::task::spawn_blocking(move || {
-                                trees
-                                    .adopt_branch(&d, &mut f, &b, &head)
-                                    .map(|adopted| (adopted, f))
+                                match proof {
+                                    Adoption::Pr(head) => trees.adopt_branch(&d, &mut f, &b, &head),
+                                    Adoption::Merged => trees.follow_branch(&d, &mut f, &b),
+                                }
+                                .map(|adopted| (adopted, f))
                             })
                             .await
                             {
@@ -1314,11 +1353,19 @@ impl<B: BusApi> Bridge<B> {
             let candidate = branch.clone();
             let task_issue = task.issue;
             let prs = named_prs(&job.notes, &repo);
+            let registered = f.branch.clone();
             let proof = tokio::task::spawn_blocking(move || {
-                candidate_head(lookup.as_ref(), &repo, task_issue, &candidate, &prs)
+                adoption_proof(
+                    lookup.as_ref(),
+                    &repo,
+                    task_issue,
+                    &candidate,
+                    &prs,
+                    registered.as_deref(),
+                )
             })
             .await;
-            if let Ok(Ok(Some(head))) = proof {
+            if let Ok(Some(proof)) = proof {
                 let key = self.trees.record(&dir, f, 0).key();
                 let size_dir = dir.clone();
                 let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
@@ -1328,9 +1375,13 @@ impl<B: BusApi> Bridge<B> {
                 if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
                     let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
                     if let Ok(Ok((true, adopted))) = tokio::task::spawn_blocking(move || {
-                        trees
-                            .adopt_branch(&d, &mut updated, &branch, &head)
-                            .map(|adopted| (adopted, updated))
+                        match proof {
+                            Adoption::Pr(head) => {
+                                trees.adopt_branch(&d, &mut updated, &branch, &head)
+                            }
+                            Adoption::Merged => trees.follow_branch(&d, &mut updated, &branch),
+                        }
+                        .map(|adopted| (adopted, updated))
                     })
                     .await
                     {

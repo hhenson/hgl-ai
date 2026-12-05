@@ -890,14 +890,76 @@ impl Trees {
         branch: &str,
         head: &str,
     ) -> Result<bool> {
+        hgl_ai_proto::check_head(head).map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
+        self.adopt(dir, file, branch, Some(head))
+    }
+
+    /// Follow the checkout to its own branch once the recorded one is done (hgl-ai#1094): the
+    /// caller has seen the recorded branch's PR merged. Only a branch named for this task and
+    /// pushed to origin, with a clean checkout that fast-forwards to the push, is followed.
+    pub fn follow_branch(&self, dir: &Path, file: &mut TaskFile, branch: &str) -> Result<bool> {
+        let [a, b] = slug::branch_starts(&self.github.branch_prefix, file.issue);
+        if !branch.starts_with(&a) && !branch.starts_with(&b) {
+            return Ok(false);
+        }
+        self.adopt(dir, file, branch, None)
+    }
+
+    /// `hgl-ai tree set-branch`: the operator names the branch the checkout is on. No PR
+    /// proof and no task-name check; the branch must be on origin and the checkout clean.
+    /// Refused when the checkout is elsewhere. Already recorded is not an error.
+    pub fn set_branch(&self, dir: &Path, file: &mut TaskFile, branch: &str) -> Result<()> {
+        hgl_ai_proto::check_branch(branch)
+            .map_err(|_| TreeError::Invalid("invalid branch name".into()))?;
+        if file.review {
+            return Err(TreeError::Invalid("a review tree has no branch".into()));
+        }
+        if file.local() == Some(branch) {
+            return Ok(());
+        }
+        if !self.checkout_matches_branch(dir, branch)? {
+            return Err(TreeError::BranchBlocked(format!(
+                "the checkout is not on {}",
+                refresh_label(branch)
+            )));
+        }
+        if self.adopt(dir, file, branch, None)? {
+            return Ok(());
+        }
+        Err(TreeError::BranchBlocked(format!(
+            "{} is not on origin, or the checkout has changes or cannot be brought to it",
+            refresh_label(branch)
+        )))
+    }
+
+    fn checkout_matches_branch(&self, dir: &Path, branch: &str) -> Result<bool> {
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        Ok(out.ok && out.stdout.trim() == branch)
+    }
+
+    /// `expected`: the head a PR proof named, which the fetched tip must equal. With none,
+    /// the proof is the caller's, and a branch origin lacks is not adopted.
+    fn adopt(
+        &self,
+        dir: &Path,
+        file: &mut TaskFile,
+        branch: &str,
+        expected: Option<&str>,
+    ) -> Result<bool> {
         let _guard = self.lock_clone(&file.repo)?;
         if self.adoption_candidate(dir, file)?.as_deref() != Some(branch) {
             return Ok(false);
         }
-        hgl_ai_proto::check_head(head).map_err(|_| TreeError::Invalid("invalid PR head".into()))?;
         let clone = self.ensure_clone(&file.repo)?;
-        let (tracking, pushed) = self.fetch_pr_tip(&clone, branch)?;
-        if !pushed.eq_ignore_ascii_case(head) {
+        let (tracking, pushed) = match (self.fetch_pr_tip(&clone, branch), expected) {
+            (Ok(tip), _) => tip,
+            (Err(_), None) => return Ok(false),
+            (Err(e), Some(_)) => return Err(e),
+        };
+        if expected.is_some_and(|head| !pushed.eq_ignore_ascii_case(head)) {
             return Err(TreeError::BranchBlocked(
                 "the pushed PR head has moved since the lookup".into(),
             ));
