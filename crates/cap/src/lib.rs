@@ -789,6 +789,8 @@ pub struct CapOutcome {
     pub peak_bytes: Option<u64>,
     /// `false` when `systemd-run` failed before the command started.
     pub started: bool,
+    /// A TERM, INT or HUP received by [`run`] was forwarded to the command.
+    pub forwarded: bool,
 }
 
 impl CapOutcome {
@@ -917,6 +919,7 @@ impl CapChild {
         let mut time_limit = false;
         let mut stopped = false;
         let mut memory_limit = false;
+        let mut forwarded = false;
         let mut watchdog_kills = 0u64;
         let mut peak: Option<u64> = None;
         let mut next_sample = Instant::now();
@@ -936,6 +939,7 @@ impl CapChild {
             }
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
+                    forwarded = true;
                     signal_tree(me, scope_cg.as_deref(), sig, None, pgid);
                 }
             }
@@ -997,6 +1001,7 @@ impl CapChild {
             oom_kills: watchdog_kills,
             peak_bytes: peak,
             started: true,
+            forwarded,
         };
         if let Some(file) = &self.report {
             let text = read_limited(file.path(), SMALL_READ).unwrap_or_default();
@@ -1308,8 +1313,18 @@ pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result
         }
     };
     let outcome = child.supervise(Some(&RECEIVED))?;
+    // A signal may have arrived after the supervisor's last check; any signal
+    // received means the user ended the run.
+    let interrupted = outcome.forwarded || RECEIVED.load(Ordering::SeqCst) != 0;
     drop(forwarding);
-    if !outcome.started && method == Method::Scope {
+    // Retry without the scope only when the scope itself failed: a run that was
+    // interrupted, stopped or reached a limit must not rerun the command (hgl-ai#1140).
+    if !outcome.started
+        && method == Method::Scope
+        && !interrupted
+        && !outcome.stopped
+        && !outcome.limit_reached()
+    {
         eprintln!("{PREFIX}: systemd-run did not start a scope; retrying without it");
         return run_with(spec, Method::Rlimit, argv);
     }
@@ -1471,6 +1486,7 @@ mod tests {
             oom_kills: 0,
             peak_bytes: None,
             started: true,
+            forwarded: false,
         }
     }
 

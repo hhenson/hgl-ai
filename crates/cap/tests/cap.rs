@@ -63,6 +63,17 @@ fn helper() {
             }
             std::process::exit(0);
         }
+        // A scope run whose command exits 42: the test tells the two runs apart by
+        // the status, so a fallback to `Method::Rlimit` shows as 42 instead of 143.
+        ["run-with-scope", size] => {
+            let spec = CapSpec::new(size.parse::<u64>().unwrap() << 20);
+            let argv: Vec<std::ffi::OsString> = ["sh", "-c", "exit 42"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            let code = hgl_ai_cap::run_with(&spec, Method::Scope, &argv).unwrap();
+            std::process::exit(code);
+        }
         _ => panic!("unknown helper mode {mode}"),
     }
 }
@@ -240,6 +251,49 @@ fn stopper_ends_the_tree() {
             "{m:?} {o:?}"
         );
     }
+}
+
+/// A TERM forwarded before the scope's inner shell wrote `started` ends the run; it
+/// is not a reason to fall back to `Method::Rlimit` and rerun the command the user
+/// just interrupted (hgl-ai#1140). A stand-in `systemd-run` on the helper's `PATH`
+/// never writes the report; its marker file says the cap has spawned it.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_forwarded_signal_before_start_is_not_rerun() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("scope-started");
+    let fake = dir.path().join("systemd-run");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\ncase \" $* \" in *--property=MemoryMax=*) : > \"$HGL_AI_CAP_TEST_SCOPE_READY\"; exec sleep 30;; esac\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = helper_cmd("run-with-scope:256");
+    let mut child = cmd
+        .env("PATH", path)
+        .env("HGL_AI_CAP_TEST_SCOPE_READY", &ready)
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(Instant::now() < end, "the stand-in scope never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: the helper is our child; TERM is a signal `run` forwards.
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    let status = child.wait().unwrap();
+    // 42 is the command an Rlimit fallback would rerun; 143 is the forwarded TERM.
+    assert_eq!(status.code(), Some(STATUS_TERM), "{status:?}");
 }
 
 #[test]
