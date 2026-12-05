@@ -1,4 +1,5 @@
-# hgl-compiler (draft): the CI jobs of .github/workflows/ci.yml as steps.
+# hgl-compiler (draft): the CI jobs of .github/workflows/ci.yml and the
+# macOS C++ suite of .github/workflows/release.yml (`cpp-macos`) as steps.
 # The C++ steps need the hgraph SDK and its dependency prefix on the builder:
 #   [builder.sdk]
 #   hgraph = "~/sdk/hgraph"            # scripts/provision-hgraph-sdk.sh TAG DIR
@@ -9,6 +10,14 @@
 # pinned hgl_spec and hgl_core) are checked out with the head.
 repo = "hgl-compiler"
 env = { CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+
+# The runtime library's unit tests use doctest; the job downloads it at
+# configure. A macOS builder step has no network (hgl-ai#636), so it is a
+# pinned source, passed as -DFETCHCONTENT_SOURCE_DIR_DOCTEST.
+[[source]]
+name = "doctest"
+url = "https://codeload.github.com/doctest/doctest/tar.gz/refs/tags/v2.5.3"
+sha256 = "174ebc4e769928959614789c5b4e9c3d0a0f81a62bb608756b127bfebfb21331"
 
 # --- lint (ci.yml `lint`) ---
 
@@ -28,10 +37,16 @@ time = "40m"
 parser = "cargo"
 
 # --- test (ci.yml `test`, all three platforms) ---
+# On macOS the release's cpp-macos runs the workspace tests with the
+# dependencies at opt-level=3 (the --config flag); the other platforms keep
+# ci.yml's command. cpp-macos also sets the SDK environment for this step,
+# which these tests do not need (ci.yml's macOS test job runs them without
+# it): that stays a difference, recorded here.
 
 [[step]]
 name = "test"
-run = "cargo test --workspace --locked --message-format=json"
+run.default = "cargo test --workspace --locked --message-format=json"
+run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
 memcap_gb = 64
 time = "60m"
 parser = "cargo"
@@ -149,3 +164,136 @@ memcap_gb = 32
 time = "60m"
 parser = "hgl-test"
 needs = ["step:core-cases", "sdk:hgraph", "sdk:hgraph-deps"]
+
+# --- cpp-macos (release.yml `cpp-macos`): the macOS C++ suite ---
+# The job runs before a release on the self-hosted macOS arm64 runner with
+# Apple clang and deployment target 26.0. Its steps have recipe steps here,
+# split as the Linux `cpp` section above is, so that each keeps one parser
+# (a build step and its ctest, the SDK's cargo tests and core's cases):
+#   Run the Rust workspace tests                    -> test (its macos run)
+#   Run the C++ runtime tests                       -> macos-runtime-plain, macos-runtime-plain-test
+#   Run the C++ runtime tests with sanitizers       -> macos-runtime-sanitize, macos-runtime-sanitize-test
+#   Run the SDK and pinned core checks              -> macos-sdk-plain, macos-core-cases
+#   Run the SDK and pinned core checks with sanitizers -> macos-sdk-sanitize, macos-core-cases-sanitize
+# Deliberate differences from the job:
+# - No Actions caches: the SDK and its dependency prefix come from the
+#   builder's [builder.sdk] (needs = ["sdk:hgraph", "sdk:hgraph-deps"], as on
+#   Linux), made with scripts/provision-hgraph-sdk.sh $(cat HGRAPH_TAG) and
+#   Apple clang at deployment target 26.0; the Rust caches are the builder's
+#   own, not the job's restored ones.
+# - Build trees go under $HGL_AI_BUILD_DIR (cpp-macos-plain, cpp-macos-sanitize),
+#   not target/cpp-macos; CARGO_TARGET_DIR and TMPDIR come from the harness.
+#   The plain run's native cache is the recipe's HGL_NATIVE_CACHE (the job's
+#   native-plain); the sanitized run gets its own, native-sanitize.
+# - --message-format=json is added where the parsers read cargo output.
+# - The job's SDKROOT and compiler paths are the runner's; here the SDK the
+#   builder holds already pins the same toolchain, and CC/CXX name clang.
+# - The job sets HGL_BUILD_JOBS, which only its packaging and provisioning
+#   scripts read; the steps leave it out.
+# The sanitized steps set address_limit = false (ASan under `hgl-ai cap`).
+
+[[step]]
+name = "macos-runtime-plain"
+run = '''
+set -e
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+build="$HGL_AI_BUILD_DIR/cpp-macos-plain"
+cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DFETCHCONTENT_SOURCE_DIR_DOCTEST="$HGL_AI_SOURCE_DOCTEST/doctest-2.5.3"
+cmake --build "$build"
+'''
+platforms = ["macos"]
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS" }
+memcap_gb = 64
+time = "30m"
+parser = "clang"
+needs = ["sdk:hgraph", "sdk:hgraph-deps", "source:doctest"]
+
+[[step]]
+name = "macos-runtime-plain-test"
+run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && ctest --test-dir "$HGL_AI_BUILD_DIR/cpp-macos-plain" --output-on-failure'
+platforms = ["macos"]
+memcap_gb = 32
+time = "20m"
+parser = "ctest"
+needs = ["step:macos-runtime-plain"]
+
+[[step]]
+name = "macos-runtime-sanitize"
+run = '''
+set -e
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+build="$HGL_AI_BUILD_DIR/cpp-macos-sanitize"
+cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHGLRT_SANITIZE=ON \
+  -DFETCHCONTENT_SOURCE_DIR_DOCTEST="$HGL_AI_SOURCE_DOCTEST/doctest-2.5.3"
+cmake --build "$build"
+'''
+platforms = ["macos"]
+address_limit = false
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS" }
+memcap_gb = 64
+time = "30m"
+parser = "clang"
+needs = ["sdk:hgraph", "sdk:hgraph-deps", "source:doctest"]
+
+[[step]]
+name = "macos-runtime-sanitize-test"
+run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && ctest --test-dir "$HGL_AI_BUILD_DIR/cpp-macos-sanitize" --output-on-failure'
+platforms = ["macos"]
+address_limit = false
+memcap_gb = 32
+time = "20m"
+parser = "ctest"
+needs = ["step:macos-runtime-sanitize"]
+
+# The SDK tests (--test cpp -- --ignored) and core's cases, as the job runs
+# them: the workspace's own crates are already built with the dependencies
+# at opt-level=3 by the test step, in the same Cargo target directory.
+[[step]]
+name = "macos-sdk-plain"
+run = "export PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\" && cargo test -p hgl_cli --locked --config \"profile.dev.package.'*'.opt-level=3\" --test cpp --message-format=json -- --ignored --test-threads=4"
+platforms = ["macos"]
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CARGO_BUILD_JOBS = "8", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "" }
+memcap_gb = 64
+time = "90m"
+parser = "cargo"
+needs = ["sdk:hgraph", "sdk:hgraph-deps"]
+
+[[step]]
+name = "macos-core-cases"
+run = '''
+set -e
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+cargo build --locked --config "profile.dev.package.'*'.opt-level=3" --bin hgl
+cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core
+'''
+platforms = ["macos"]
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CARGO_BUILD_JOBS = "8", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "" }
+memcap_gb = 64
+time = "60m"
+parser = "lines"
+needs = ["sdk:hgraph", "sdk:hgraph-deps"]
+
+[[step]]
+name = "macos-sdk-sanitize"
+run = "export PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\" && cargo test -p hgl_cli --locked --config \"profile.dev.package.'*'.opt-level=3\" --test cpp --message-format=json -- --ignored --test-threads=4"
+platforms = ["macos"]
+address_limit = false
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CARGO_BUILD_JOBS = "8", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
+memcap_gb = 64
+time = "120m"
+parser = "cargo"
+needs = ["sdk:hgraph", "sdk:hgraph-deps"]
+
+# The hgl binary built by macos-core-cases, checked again under the
+# sanitizers, as the job's sanitized step does.
+[[step]]
+name = "macos-core-cases-sanitize"
+run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core'
+platforms = ["macos"]
+address_limit = false
+env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CARGO_BUILD_JOBS = "8", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
+memcap_gb = 64
+time = "90m"
+parser = "lines"
+needs = ["step:macos-core-cases", "sdk:hgraph", "sdk:hgraph-deps"]
