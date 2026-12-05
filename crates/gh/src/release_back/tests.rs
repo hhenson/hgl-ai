@@ -4678,11 +4678,15 @@ async fn fence_before_transfer_blocks_empty_and_existing_writes_before_lock_move
 /// A transition claim that expires while its first fork-epoch push is pending MUST NOT retry
 /// against or overwrite a successor claimant's epoch; the winner's record write and public-ref
 /// update MUST both succeed.
+///
+/// The expiry is scripted, not waited out: the test removes the paused claimant's claim with
+/// the recovery snapshot API (`Bus::lock_snapshot` + `LockSnapshot::release_unchanged`), which
+/// stands in for the bucket TTL and leaves exactly the state an expiry does (the key gone, the
+/// holder's next refresh `LeaseLost`, a successor's claim a later generation). The hub keeps its
+/// default `locks_max_age`, so no lease can expire under scheduler load (hgl-ai#945).
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
-    use std::time::Duration;
-
     use super::git::ReleaseWorkspace;
     use super::store::lease_key;
     use crate::Error;
@@ -4711,21 +4715,18 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
         "stale claim must leave winner's fork epoch untouched"
     );
 
-    // 2. Live JetStream with `locks_max_age = 1s`: pause Claimant 1's first fork-epoch push
-    //    past the claim TTL, let Claimant 2 complete takeover on the same fork endpoint, then
-    //    resume Claimant 1. Claimant 1 MUST fail with `Error::LeaseLost` without overwriting
-    //    Claimant 2's fork epoch, and BOTH Claimant 2's record write AND public-ref push succeed!
+    // 2. Live JetStream: pause Claimant 1's first fork-epoch push, expire its transition claim
+    //    deterministically (delete it at its revision, the state a TTL expiry leaves behind),
+    //    let Claimant 2 complete takeover on the same fork endpoint, then resume Claimant 1.
+    //    Claimant 1 MUST fail with `Error::LeaseLost` without overwriting Claimant 2's fork
+    //    epoch, and BOTH Claimant 2's record write AND public-ref push succeed!
     let Some(hub) = crate::live_tests::hub() else {
         return;
     };
     let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
         .await
         .unwrap();
-    bus.provision_with(hgl_ai_bus::ProvisionOptions {
-        locks_max_age: Duration::from_secs(1),
-    })
-    .await
-    .unwrap();
+    bus.provision().await.unwrap();
     let store = BusReleaseStore::new(&bus);
 
     let fork = GitFixture::new("claim-ttl-fork");
@@ -4770,21 +4771,18 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
     });
 
     // Wait until Claimant 1 has acquired the transition claim and is paused right before its
-    // first fork-epoch Git push, then wait for Claimant 1's claim to expire past `locks_max_age = 1s`.
+    // first fork-epoch Git push, then remove the claim the way a TTL expiry would: the key
+    // gone at the revision Claimant 1 last refreshed, so its next refresh fails `LeaseLost`.
     entered_rx.await.unwrap();
-    let expiry_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while bus
-        .lock_get(&super::store::claim_key("claim-ttl"))
+    let claim_snapshot = bus
+        .lock_snapshot(&super::store::claim_key("claim-ttl"))
         .await
         .unwrap()
-        .is_some()
-    {
-        assert!(
-            std::time::Instant::now() < expiry_deadline,
-            "claimant-1 transition claim did not expire within 10s"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        .expect("claimant-1 holds the transition claim while paused");
+    assert!(
+        claim_snapshot.release_unchanged().await.unwrap(),
+        "the paused transition claim must still be claimant-1's"
+    );
 
     // Claimant 2 acquires the expired transition claim and completes takeover cleanly.
     let l2 = store
