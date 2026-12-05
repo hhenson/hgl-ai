@@ -1,6 +1,6 @@
 //! Live tests of `HGL_EVENTS` (hgl-ai#1006, E1): the stream, the envelope, the
-//! message-id dedup and restart persistence. The publish rows per kind and the
-//! responders' durables come with the producers (E2) and later slices.
+//! message-id dedup, the publish rows, the responders' durables and restart
+//! persistence.
 
 use super::*;
 use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS};
@@ -294,10 +294,110 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
     }
 }
 
+/// The provisioning makes each responder's durable: every event waits there while
+/// the responder is away (hub.md §6).
+async fn provision_makes_the_responders_durables(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let stream = hub.raw().await.get_stream(STREAM_EVENTS).await.unwrap();
+    for responder in hgl_ai_proto::EVENT_RESPONDERS {
+        let info = stream
+            .consumer_info(&hgl_ai_proto::responder_consumer(responder))
+            .await
+            .unwrap_or_else(|e| panic!("{responder}: {e}"));
+        assert_eq!(
+            info.config.deliver_policy,
+            jetstream::consumer::DeliverPolicy::All,
+            "{responder}"
+        );
+        assert_eq!(
+            info.config.ack_policy,
+            jetstream::consumer::AckPolicy::Explicit,
+            "{responder}"
+        );
+        assert_eq!(
+            info.config.filter_subjects,
+            vec![format!("{EVENTS_PREFIX}.>")],
+            "{responder}"
+        );
+    }
+}
+
+/// An event published while its responder is away is delivered once when it returns;
+/// a republication with the same id was already dropped at publish.
+async fn an_event_waits_for_an_away_responder_and_is_delivered_once(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let coord = hub.as_role(HubRole::Coord).await;
+    let first = admin
+        .publish_hub_event(&event("w5-away", EventKind::Ready))
+        .await
+        .unwrap();
+    assert!(!first.duplicate);
+    // No responder read it yet: a redelivery (a republication) is dropped by id.
+    let again = admin
+        .publish_hub_event(&event("w5-away", EventKind::Ready))
+        .await
+        .unwrap();
+    assert!(again.duplicate);
+
+    let mut feed = coord.events_feed("coordinator").await.unwrap();
+    let got = feed.next(SHORT).await.unwrap().unwrap();
+    assert_eq!(got.seq, first.seq);
+    got.ack().await.unwrap();
+    assert!(
+        feed.next(SHORT).await.unwrap().is_none(),
+        "nothing but the one event"
+    );
+    // Delivered once, never redelivered.
+    let info = hub
+        .raw()
+        .await
+        .get_stream(STREAM_EVENTS)
+        .await
+        .unwrap()
+        .consumer_info(&hgl_ai_proto::responder_consumer("coordinator"))
+        .await
+        .unwrap();
+    assert_eq!((info.num_pending, info.num_redelivered), (0, 0));
+}
+
+/// An event published while its responder is away survives a hub restart and is
+/// delivered once when the responder returns.
+async fn an_away_event_survives_a_hub_restart(layout: Layout) {
+    let Some(mut hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let sent = admin
+        .publish_hub_event(&event("w5-away-restart", EventKind::Blocked))
+        .await
+        .unwrap();
+    drop(admin);
+    drop(bus);
+
+    hub.restart();
+    let coord = hub.as_role(HubRole::Coord).await;
+    let mut feed = coord.events_feed("coordinator").await.unwrap();
+    let got = feed.next(SHORT).await.unwrap().unwrap();
+    assert_eq!(got.seq, sent.seq);
+    got.ack().await.unwrap();
+    assert!(feed.next(SHORT).await.unwrap().is_none());
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     provision_makes_the_events_stream,
+    provision_makes_the_responders_durables,
     an_event_is_published_and_found,
     events_survive_a_hub_restart,
     a_republished_event_is_dropped,
     an_invalid_event_is_refused,
+    an_event_waits_for_an_away_responder_and_is_delivered_once,
+    an_away_event_survives_a_hub_restart,
 } }

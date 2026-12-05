@@ -214,8 +214,15 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .expect(&what);
                         let got = pull(&c, 2).await;
                         assert_eq!(got.len(), 2, "{what}");
+                        // The screen's inbox delivers the screen's notes; the event
+                        // responders' durables the seeded events.
+                        let want = if stream == hgl_ai_proto::STREAM_EVENTS {
+                            "hgl.events.seed".to_string()
+                        } else {
+                            Seat::screen().subject()
+                        };
                         for m in got {
-                            assert_eq!(m.subject.as_str(), Seat::screen().subject());
+                            assert_eq!(m.subject.as_str(), want, "{what}");
                             m.double_ack().await.expect(&what);
                         }
                         assert_eq!(

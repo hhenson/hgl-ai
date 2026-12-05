@@ -476,6 +476,22 @@ impl Bus {
         Ok(found)
     }
 
+    /// The provisioned durable of one event responder (hub.md §6): the admin makes it,
+    /// the responder's role pulls from and acknowledges it; the access table grants no
+    /// create. An event published while the responder is away waits there, and a
+    /// republication with the same id was already dropped at publish.
+    pub async fn events_feed(&self, responder: &str) -> Result<Feed> {
+        let consumer = self
+            .js
+            .get_consumer_from_stream(
+                hgl_ai_proto::responder_consumer(responder),
+                hgl_ai_proto::STREAM_EVENTS,
+            )
+            .await
+            .map_err(|e| nats(&format!("opening the events feed {responder}"), e))?;
+        Ok(Feed { consumer })
+    }
+
     /// Publish an owner event once on a subject unique to its source reply or action.
     /// Returns false if the subject has already been used, even after the dedup window.
     pub async fn publish_slack_event(&self, subject: &str, payload: &[u8]) -> Result<bool> {

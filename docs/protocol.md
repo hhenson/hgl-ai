@@ -104,7 +104,7 @@ before hub users takes one shared token until it moves.
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
-| Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver (§12) |
+| Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
@@ -1214,8 +1214,12 @@ a CLI session directory, and encrypted `redacted_thinking` is skipped.
 
 An event names no receiver (design/components/hub.md §2, §6): a part that decides or
 notices something publishes one on `HGL_EVENTS` and knows nothing of who listens. Each
-responder is to read through its own durable, so an event waits for a responder that is
-away. `hgl-ai event tail [--kind K]` reads the newest events.
+responder reads through its own provisioned durable, `ev-<responder>` — one each for
+`coordinator`, `console`, `controller`, `notifier`, `pin-updater`, `recipe-refresher`,
+`watcher`, `forge-adaptor`, `usage-service` and `state-projector` — so an event
+published while a responder is away waits there and is delivered once when the
+responder pulls; the role that will run a responder pulls from and acknowledges its
+durables only. `hgl-ai event tail [--kind K]` reads the newest events.
 
 ```json
 {
