@@ -457,7 +457,12 @@ impl HostOps for Local {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
     fn is_dir(&self, path: &str) -> Result<bool, HostError> {
-        Ok(std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
+        // A directory itself, not a link (or junction) to one, as
+        // `crate::exec::ssh` and `crates/bridge/src/reclaim.rs` read it.
+        Ok(
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
+        )
     }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
@@ -1034,6 +1039,24 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory itself, not a link to one (hgl-ai#1160), as the remote dialects read
+    /// it: on Windows a junction's `symlink_metadata` reports a directory too, and only
+    /// `is_symlink` tells it apart.
+    #[test]
+    fn is_dir_is_the_directory_itself_not_a_link_to_one() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let is_dir = |p: &Path| local.is_dir(p.to_str().unwrap()).unwrap();
+        assert!(is_dir(&dir));
+        assert!(!is_dir(&link));
+        assert!(!is_dir(&fixture.path().join("absent")));
+    }
+
     #[test]
     fn console_foreground_keeps_host_execution_and_service_steps_require_the_profile() {
         assert_eq!(
