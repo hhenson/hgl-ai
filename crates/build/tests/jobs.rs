@@ -2258,8 +2258,18 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     r.hup = hup;
     r.svc = Some(outgoing);
     store::recipe_put(&r.bus, &recipe, None).await.unwrap();
-    let link = r.socket_path.join("win1.sock");
     let state = r.root.join("winbox");
+    // What `build shell` borrows: the link, wherever the socket directory puts it.
+    let shell = Conn::borrowed(
+        "win1",
+        &state.display().to_string(),
+        fake_ssh(),
+        &r.socket_path,
+        Dialect::Posix,
+    )
+    .unwrap();
+    let link = shell.socket().to_path_buf();
+    assert!(!link.as_os_str().is_empty(), "a borrower has a link to use");
     let win1 = |reachable: bool| {
         let bus = r.bus.clone();
         async move {
@@ -2319,14 +2329,6 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     assert!(incoming_socket.exists(), "the incoming master still runs");
 
     // A borrower (`build shell`) uses the incoming master.
-    let shell = Conn::borrowed(
-        "win1",
-        &state.display().to_string(),
-        fake_ssh(),
-        &r.socket_path,
-        Dialect::Posix,
-    )
-    .unwrap();
     assert!(
         shell
             .opts()
