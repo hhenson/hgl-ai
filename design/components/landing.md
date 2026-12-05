@@ -3,9 +3,9 @@
 **Purpose.** Get approved changes onto `main` in order, each proven on the `main` it lands
 on, with no model turn.
 
-**Leans on.** The forge's own merge. Forgejo merges a pull request at a named head commit,
-merges it once its required checks pass, refuses a branch that is behind `main`, and gives
-the right to merge to named identities. hgl-ai sets all of these from its configuration
+**Leans on.** The forge's own merge. Forgejo merges a pull request at a named head commit, and
+only if its required checks have passed; it refuses a branch that is behind `main`, and
+gives the right to merge to named identities. hgl-ai sets all of these from its configuration
 (see [forge](forge.md)).
 
 **Ours.** The lander: the train and the checks the forge cannot express. The pin updater
@@ -44,8 +44,8 @@ after the merge: pins, recipes, seats    responders to `merged`
 ## Required features
 
 1. **The forge merges.** The lander does not redo a merge the forge can do. It readies each
-   change and keeps its statuses and approvals current. The forge merges when they are
-   met. (O1, O7, O8)
+   change and keeps its statuses and approvals current. The lander asks when they are
+   met; the forge checks them again and merges. (O1, O7, O8)
 2. **A train, in Ready order.** Approved changes line up. Each is merged on top of those
    ahead of it and built there. So `main` only gains a change that was built with
    everything ahead of it. The owner can reorder the line. (O2, O3)
