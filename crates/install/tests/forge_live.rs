@@ -525,9 +525,93 @@ required_approvals = 1
     assert!(tamper.ok(), "{}", tamper.body);
     let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
     assert!(
-        failures_except(&c, "forge token scopes")
+        failures_except(&c, "forge token scopes").iter().any(|l| {
+            l.contains("forge protection one") && l.contains("push_whitelist_usernames")
+        }),
+        "{c:#?}"
+    );
+    provision::provision_with_inventory(&sys, &f, &inventory, &client)
+        .await
+        .unwrap();
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
+    assert!(
+        failures_except(&c, "forge token scopes").is_empty(),
+        "{c:#?}"
+    );
+
+    // A label changed by hand is named with the repository and the field, and provisioning
+    // puts it back.
+    let labels = client
+        .send(Req::get("/repos/fleet/one/labels?limit=50&page=1", &admin))
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
+    let label = labels
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["name"].as_str() == Some("ready"))
+        .unwrap();
+    let label_id = label["id"].as_i64().unwrap();
+    let tamper = client
+        .send(Req::with(
+            "PATCH",
+            format!("/repos/fleet/one/labels/{label_id}"),
+            &admin,
+            r##"{"name":"ready","color":"#000000","description":"Ready to take"}"##,
+        ))
+        .await
+        .unwrap();
+    assert!(tamper.ok(), "{}", tamper.body);
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
+    let lines = failures_except(&c, "forge token scopes");
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("forge labels one") && l.contains("ready") && l.contains("color")
+        }),
+        "{c:#?}"
+    );
+    provision::provision_with_inventory(&sys, &f, &inventory, &client)
+        .await
+        .unwrap();
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
+    assert!(
+        failures_except(&c, "forge token scopes").is_empty(),
+        "{c:#?}"
+    );
+
+    // A team's membership changed by hand is named, and provisioning puts it back.
+    let teams = client
+        .send(Req::get("/orgs/fleet/teams?limit=50&page=1", &admin))
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
+    let team_id = teams
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"].as_str() == Some("maintainers"))
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let tamper = client
+        .send(Req::with(
+            "DELETE",
+            format!("/teams/{team_id}/members/owner"),
+            &admin,
+            "{}",
+        ))
+        .await
+        .unwrap();
+    assert!(tamper.ok(), "{}", tamper.body);
+    let c = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
+    let lines = failures_except(&c, "forge token scopes");
+    assert!(
+        lines
             .iter()
-            .any(|l| l.contains("forge protection one")),
+            .any(|l| l.contains("forge teams") && l.contains("maintainers") && l.contains("owner")),
         "{c:#?}"
     );
     provision::provision_with_inventory(&sys, &f, &inventory, &client)

@@ -111,25 +111,8 @@ async fn provision_inner(
             io_at(&lock_path)(e)
         }
     })?;
-    let repositories = inventory.map(|i| {
-        i.repositories
-            .iter()
-            .filter(|(name, _)| f.repos.contains(name))
-            .collect::<BTreeMap<_, _>>()
-    });
-    let team_names = repositories
-        .as_ref()
-        .map(|all| {
-            all.values()
-                .flat_map(|r| {
-                    r.teams
-                        .iter()
-                        .chain(r.protection.merge_teams.iter())
-                        .cloned()
-                })
-                .collect::<BTreeSet<_>>()
-        })
-        .unwrap_or_default();
+    let repositories = inventory.map(|i| scoped_repositories(f, i));
+    let team_names = repositories.as_ref().map(team_names).unwrap_or_default();
     if !team_names.is_empty() {
         require_organization(http, dry, &admin, f.owner()).await?;
     }
@@ -248,7 +231,66 @@ async fn provision_inner(
     Ok(out)
 }
 
-async fn list(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Result<Vec<Value>> {
+/// The repositories of `inventory` this installation provisions: `[forge.repositories]`
+/// narrowed to `[forge_install] repos`. The doctor checks exactly the same set.
+pub(crate) fn scoped_repositories<'a>(
+    f: &'a ForgeInstall,
+    inventory: &'a Forge,
+) -> BTreeMap<&'a String, &'a ForgeRepository> {
+    inventory
+        .repositories
+        .iter()
+        .filter(|(name, _)| f.repos.contains(*name))
+        .collect()
+}
+
+/// Every team name the scoped inventory uses, for repositories and for merges. The provision
+/// creates and fills exactly these teams; the doctor checks exactly these.
+pub(crate) fn team_names(scoped: &BTreeMap<&String, &ForgeRepository>) -> BTreeSet<String> {
+    scoped
+        .values()
+        .flat_map(|r| {
+            r.teams
+                .iter()
+                .chain(r.protection.merge_teams.iter())
+                .cloned()
+        })
+        .collect()
+}
+
+/// One repository's team attachment differences: the configured names that are not attached,
+/// and the attached teams this install manages that the configuration no longer wants. A team
+/// the forge attaches to every repository (`includes_all_repositories`) and a team this
+/// install does not manage are left alone.
+pub(crate) fn repository_team_problems(
+    existing: &[Value],
+    wanted: &BTreeSet<&str>,
+    managed: &BTreeSet<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let missing = wanted
+        .iter()
+        .filter(|name| !existing.iter().any(|v| name_matches(v, name)))
+        .map(|name| name.to_string())
+        .collect();
+    let detached = existing
+        .iter()
+        .filter(|team| team["includes_all_repositories"].as_bool() != Some(true))
+        .filter(|team| {
+            managed.iter().any(|n| name_matches(team, n))
+                && !wanted.iter().any(|n| name_matches(team, n))
+        })
+        .filter_map(|team| team.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    (missing, detached)
+}
+
+pub(crate) async fn list(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    path: &str,
+) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for page in 1..=100 {
         let join = if path.contains('?') { '&' } else { '?' };
@@ -272,7 +314,12 @@ async fn list(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Result<Vec
     )))
 }
 
-async fn list_once(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Result<Vec<Value>> {
+pub(crate) async fn list_once(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    path: &str,
+) -> Result<Vec<Value>> {
     let r = call(http, dry, Req::get(path, admin)).await?;
     if !r.ok() {
         return Err(refused(&format!("GET {path}"), &r));
@@ -282,7 +329,7 @@ async fn list_once(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Resul
         .ok_or_else(|| other(format!("GET {path}: the forge's reply was not a list")))
 }
 
-fn id(value: &Value, what: &str) -> Result<String> {
+pub(crate) fn id(value: &Value, what: &str) -> Result<String> {
     match value.get("id") {
         Some(Value::Number(n)) => Ok(n.to_string()),
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
@@ -302,7 +349,7 @@ fn segment(value: &str) -> String {
     out
 }
 
-fn name_matches(value: &Value, name: &str) -> bool {
+pub(crate) fn name_matches(value: &Value, name: &str) -> bool {
     value
         .get("name")
         .and_then(Value::as_str)
@@ -354,7 +401,7 @@ async fn create_repository(
     }
 }
 
-fn permission_name(permission: ForgeTeamPermission) -> &'static str {
+pub(crate) fn permission_name(permission: ForgeTeamPermission) -> &'static str {
     match permission {
         ForgeTeamPermission::Read => "read",
         ForgeTeamPermission::Write => "write",
@@ -378,7 +425,7 @@ fn team_body(name: &str, permission: ForgeTeamPermission, create: bool) -> Value
     body
 }
 
-fn team_permission_matches(value: &Value, permission: ForgeTeamPermission) -> bool {
+pub(crate) fn team_permission_matches(value: &Value, permission: ForgeTeamPermission) -> bool {
     let actual = value.get("permission").and_then(Value::as_str);
     actual == Some(permission_name(permission))
         || permission == ForgeTeamPermission::Admin && actual == Some("owner")
@@ -502,12 +549,12 @@ async fn ensure_repository_teams(
     let wanted = repository
         .teams
         .iter()
-        .chain(repository.protection.merge_teams.iter())
+        .map(String::as_str)
+        .chain(repository.protection.merge_teams.iter().map(String::as_str))
         .collect::<BTreeSet<_>>();
-    for &name in &wanted {
-        if existing.iter().any(|v| name_matches(v, name)) {
-            continue;
-        }
+    let managed = teams.keys().map(String::as_str).collect::<BTreeSet<_>>();
+    let (missing, detached) = repository_team_problems(&existing, &wanted, &managed);
+    for name in &missing {
         let remote_name = teams.get(name).map(String::as_str).unwrap_or(name);
         let path = format!("{base}/{}", segment(remote_name));
         let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
@@ -516,22 +563,13 @@ async fn ensure_repository_teams(
         }
         out.push(format!("repo {repo}: team {name} added"));
     }
-    for team in &existing {
-        if team["includes_all_repositories"].as_bool() == Some(true) {
-            continue;
+    for name in &detached {
+        let path = format!("{base}/{}", segment(name));
+        let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
+        if !r.ok() {
+            return Err(refused(&format!("DELETE {path}"), &r));
         }
-        let Some(name) = team.get("name").and_then(Value::as_str) else {
-            continue;
-        };
-        let managed = teams.keys().any(|n| name_matches(team, n));
-        if managed && !wanted.iter().any(|n| name_matches(team, n)) {
-            let path = format!("{base}/{}", segment(name));
-            let r = call(http, dry, Req::with("DELETE", &path, admin, "{}")).await?;
-            if !r.ok() {
-                return Err(refused(&format!("DELETE {path}"), &r));
-            }
-            out.push(format!("repo {repo}: team {name} removed"));
-        }
+        out.push(format!("repo {repo}: team {name} removed"));
     }
     Ok(())
 }
@@ -545,7 +583,7 @@ fn label_body(name: &str, label: &ForgeLabel) -> String {
     .to_string()
 }
 
-fn color_eq(a: &str, b: &str) -> bool {
+pub(crate) fn color_eq(a: &str, b: &str) -> bool {
     a.trim_start_matches('#')
         .eq_ignore_ascii_case(b.trim_start_matches('#'))
 }
@@ -1146,6 +1184,45 @@ teams = ["owners"]
         }
         let admin = team_body("owners", ForgeTeamPermission::Admin, true);
         assert!(admin.get("units").is_none());
+    }
+
+    #[test]
+    fn repository_team_problems_match_the_provision() {
+        let wanted: BTreeSet<&str> = BTreeSet::from(["maintainers"]);
+        let managed: BTreeSet<&str> = BTreeSet::from(["maintainers", "reviewers"]);
+        let existing = |v: Value| -> Vec<Value> { v.as_array().unwrap().clone() };
+        // Attached as wanted: clean.
+        let (missing, detached) = repository_team_problems(
+            &existing(json!([{"name": "maintainers"}])),
+            &wanted,
+            &managed,
+        );
+        assert!(missing.is_empty() && detached.is_empty());
+        // A wanted team that is not attached, and a managed team attached but no longer wanted.
+        let (missing, detached) =
+            repository_team_problems(&existing(json!([{"name": "reviewers"}])), &wanted, &managed);
+        assert_eq!(missing, ["maintainers"]);
+        assert_eq!(detached, ["reviewers"]);
+        // An unmanaged attachment and the includes-all team are left alone.
+        let (missing, detached) = repository_team_problems(
+            &existing(json!([
+                {"name": "Owners", "includes_all_repositories": true},
+                {"name": "visitors"},
+                {"name": "reviewers"},
+            ])),
+            &wanted,
+            &managed,
+        );
+        assert_eq!(missing, ["maintainers"]);
+        assert_eq!(detached, ["reviewers"]);
+        // The built-in owner team satisfies its configured name.
+        let (missing, detached) = repository_team_problems(
+            &existing(json!([{"name": "Owners"}])),
+            &BTreeSet::from(["owners"]),
+            &BTreeSet::from(["owners"]),
+        );
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(detached.is_empty(), "{detached:?}");
     }
 
     #[tokio::test]
