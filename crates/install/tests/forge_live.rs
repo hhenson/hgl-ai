@@ -2,8 +2,8 @@
 //! skipped without one; the recipe step needs the tool, so a builder without it reports "not
 //! run"). One forge is started from the rendered `app.ini`, provisioned, and then:
 //!
-//! - a fresh declarative inventory makes its repository, team and label; a second provision
-//!   sends no writes; a hand-changed protection is put back;
+//! - a fresh declarative inventory makes its repository, adopts the built-in owner team, creates
+//!   a write team and label, and sends no writes on its second provision; a hand-changed protection is put back;
 //! - a bridge host's token cannot move `main`, the lander's can, a builder's cannot write,
 //!   and the owner's (an administrator) cannot move it either;
 //! - `doctor` is clean, fails on a version behind the line's latest, fails on a token with
@@ -286,8 +286,8 @@ role = "builder"
     let server = start_server();
     let client = Client::new(&f.url).unwrap();
 
-    // The administrator owns the organization; the declarative inventory creates everything
-    // beneath it. There is no repository before the first provision.
+    // The documented prerequisite: the administrator creates the organization; install and
+    // provision deliberately do not. There is no repository before the first provision.
     let organization = client
         .send(Req::with(
             "POST",
@@ -304,12 +304,18 @@ statuses = ["linux"]
 [teams.maintainers]
 permission = "admin"
 members = ["owner"]
+[teams.owners]
+permission = "admin"
+members = ["owner"]
+[teams.writers]
+permission = "write"
+members = ["bridge-a"]
 [labels.ready]
 color = "#0e8a16"
 description = "Ready to take"
 [repositories.one]
 make = true
-teams = ["maintainers"]
+teams = ["owners", "writers"]
 labels = ["ready"]
 [repositories.one.protection]
 merge_users = ["lander"]
@@ -339,6 +345,25 @@ required_approvals = 1
     )
     .await
     .unwrap();
+    let teams = client
+        .send(Req::get("/orgs/fleet/teams?limit=50&page=1", &admin))
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
+    let teams = teams.as_array().unwrap();
+    assert_eq!(
+        teams
+            .iter()
+            .filter(|t| t["name"].as_str() == Some("Owners"))
+            .count(),
+        1,
+        "the built-in Owners team is adopted, not duplicated: {teams:?}"
+    );
+    assert!(
+        teams.iter().any(|t| t["name"].as_str() == Some("writers")),
+        "the write team with repository units exists: {teams:?}"
+    );
     let rule = client
         .send(Req::get("/repos/fleet/one/branch_protections/main", &admin))
         .await

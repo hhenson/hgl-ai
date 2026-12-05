@@ -111,6 +111,29 @@ async fn provision_inner(
             io_at(&lock_path)(e)
         }
     })?;
+    let repositories = inventory.map(|i| {
+        i.repositories
+            .iter()
+            .filter(|(name, _)| f.repos.contains(name))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let team_names = repositories
+        .as_ref()
+        .map(|all| {
+            all.values()
+                .flat_map(|r| {
+                    r.teams
+                        .iter()
+                        .chain(r.protection.merge_teams.iter())
+                        .cloned()
+                })
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    if !team_names.is_empty() {
+        require_organization(http, dry, &admin, f.owner()).await?;
+    }
+
     let issuer = issuer_key(sys, s)?;
     if let Some(k) = &issuer {
         out.push(format!(
@@ -133,32 +156,11 @@ async fn provision_inner(
         .await?;
     }
 
-    let repositories = inventory.map(|i| {
-        i.repositories
-            .iter()
-            .filter(|(name, _)| f.repos.contains(name))
-            .collect::<BTreeMap<_, _>>()
-    });
     let teams = match inventory {
-        Some(i) => {
-            let names = repositories
-                .as_ref()
-                .expect("an inventory has repositories")
-                .values()
-                .flat_map(|r| {
-                    r.teams
-                        .iter()
-                        .chain(r.protection.merge_teams.iter())
-                        .cloned()
-                })
-                .collect::<BTreeSet<_>>();
-            if names.is_empty() {
-                BTreeMap::new()
-            } else {
-                ensure_teams(http, dry, &admin, f.owner(), i, &names, &mut out).await?
-            }
+        Some(i) if !team_names.is_empty() => {
+            ensure_teams(http, dry, &admin, f.owner(), i, &team_names, &mut out).await?
         }
-        None => BTreeMap::new(),
+        _ => BTreeMap::new(),
     };
 
     for repo in &f.repos {
@@ -270,6 +272,16 @@ async fn list(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Result<Vec
     )))
 }
 
+async fn list_once(http: &dyn Http, dry: bool, admin: &str, path: &str) -> Result<Vec<Value>> {
+    let r = call(http, dry, Req::get(path, admin)).await?;
+    if !r.ok() {
+        return Err(refused(&format!("GET {path}"), &r));
+    }
+    r.json()
+        .and_then(|v| v.as_array().cloned())
+        .ok_or_else(|| other(format!("GET {path}: the forge's reply was not a list")))
+}
+
 fn id(value: &Value, what: &str) -> Result<String> {
     match value.get("id") {
         Some(Value::Number(n)) => Ok(n.to_string()),
@@ -291,11 +303,26 @@ fn segment(value: &str) -> String {
 }
 
 fn name_matches(value: &Value, name: &str) -> bool {
-    value.get("name").and_then(Value::as_str) == Some(name)
+    value
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case(name))
         || value
             .get("lower_name")
             .and_then(Value::as_str)
             .is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+async fn require_organization(http: &dyn Http, dry: bool, admin: &str, owner: &str) -> Result<()> {
+    let path = format!("/orgs/{owner}");
+    let r = call(http, dry, Req::get(&path, admin)).await?;
+    match r.status {
+        200 => Ok(()),
+        404 => Err(other(format!(
+            "forge owner {owner} is not an organization: [forge] teams and merge_teams require an existing organization; create it before `forge provision`"
+        ))),
+        _ => Err(refused(&format!("GET {path}"), &r)),
+    }
 }
 
 async fn create_repository(
@@ -335,6 +362,28 @@ fn permission_name(permission: ForgeTeamPermission) -> &'static str {
     }
 }
 
+const TEAM_UNITS: [&str; 3] = ["repo.code", "repo.issues", "repo.pulls"];
+
+fn team_body(name: &str, permission: ForgeTeamPermission, create: bool) -> Value {
+    let mut body = json!({
+        "name": name,
+        "permission": permission_name(permission),
+    });
+    if permission != ForgeTeamPermission::Admin {
+        body["units"] = json!(TEAM_UNITS);
+    }
+    if create {
+        body["includes_all_repositories"] = json!(false);
+    }
+    body
+}
+
+fn team_permission_matches(value: &Value, permission: ForgeTeamPermission) -> bool {
+    let actual = value.get("permission").and_then(Value::as_str);
+    actual == Some(permission_name(permission))
+        || permission == ForgeTeamPermission::Admin && actual == Some("owner")
+}
+
 async fn ensure_teams(
     http: &dyn Http,
     dry: bool,
@@ -346,22 +395,21 @@ async fn ensure_teams(
 ) -> Result<BTreeMap<String, String>> {
     let base = format!("/orgs/{owner}/teams");
     let existing = list(http, dry, admin, &base).await?;
-    let mut ids = BTreeMap::new();
+    let mut resolved = BTreeMap::new();
     for name in names {
         let team = &inventory.teams[name];
         let found = existing.iter().find(|v| name_matches(v, name));
+        let remote_name = found
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(name)
+            .to_string();
         let team_id = match found {
             Some(v) => {
                 let team_id = id(v, "team")?;
-                if v.get("permission").and_then(Value::as_str)
-                    != Some(permission_name(team.permission))
-                {
+                if !team_permission_matches(v, team.permission) {
                     let path = format!("/teams/{team_id}");
-                    let body = json!({
-                        "name": name,
-                        "permission": permission_name(team.permission),
-                    })
-                    .to_string();
+                    let body = team_body(name, team.permission, false).to_string();
                     let r = call(http, dry, Req::with("PATCH", &path, admin, &body)).await?;
                     if !r.ok() {
                         return Err(refused(&format!("PATCH {path}"), &r));
@@ -371,12 +419,7 @@ async fn ensure_teams(
                 team_id
             }
             None => {
-                let body = json!({
-                    "name": name,
-                    "permission": permission_name(team.permission),
-                    "includes_all_repositories": false,
-                })
-                .to_string();
+                let body = team_body(name, team.permission, true).to_string();
                 let r = call(http, dry, Req::with("POST", &base, admin, &body)).await?;
                 if !r.ok() {
                     return Err(refused(&format!("POST {base}"), &r));
@@ -392,9 +435,9 @@ async fn ensure_teams(
             }
         };
         ensure_team_members(http, dry, admin, name, &team_id, team, out).await?;
-        ids.insert(name.clone(), team_id);
+        resolved.insert(name.clone(), remote_name);
     }
-    Ok(ids)
+    Ok(resolved)
 }
 
 async fn ensure_team_members(
@@ -454,17 +497,19 @@ async fn ensure_repository_teams(
     {
         return Ok(());
     }
-    let existing = list(http, dry, admin, &base).await?;
+    // Forgejo's repository-team list is unpaginated; adding page parameters would repeat it.
+    let existing = list_once(http, dry, admin, &base).await?;
     let wanted = repository
         .teams
         .iter()
         .chain(repository.protection.merge_teams.iter())
         .collect::<BTreeSet<_>>();
-    for name in &wanted {
+    for &name in &wanted {
         if existing.iter().any(|v| name_matches(v, name)) {
             continue;
         }
-        let path = format!("{base}/{}", segment(name));
+        let remote_name = teams.get(name).map(String::as_str).unwrap_or(name);
+        let path = format!("{base}/{}", segment(remote_name));
         let r = call(http, dry, Req::with("PUT", &path, admin, "{}")).await?;
         if !r.ok() {
             return Err(refused(&format!("PUT {path}"), &r));
@@ -1019,6 +1064,113 @@ required_approvals = 1
     }
 
     #[tokio::test]
+    async fn the_builtin_owner_team_is_adopted_and_attached_by_its_forge_name() {
+        let inventory: Forge = toml::from_str(
+            r#"
+[teams.owners]
+permission = "admin"
+members = ["owner"]
+[repositories.one]
+adopt = true
+teams = ["owners"]
+"#,
+        )
+        .unwrap();
+        let owner_team = json!({"id":1,"name":"Owners","permission":"owner"});
+        assert!(name_matches(&owner_team, "owners"));
+        assert!(team_permission_matches(
+            &owner_team,
+            ForgeTeamPermission::Admin
+        ));
+        let http = Scripted::new(move |r| {
+            assert_eq!(r.method, "GET", "the owner team needs no patch: {r:?}");
+            let path = match &r.target {
+                crate::forge::api::Target::Api(p) => p.as_str(),
+                _ => unreachable!(),
+            };
+            match path {
+                "/orgs/fleet/teams?limit=50&page=1" => reply(200, &json!([owner_team]).to_string()),
+                "/teams/1/members?limit=50&page=1" => reply(200, r#"[{"login":"owner"}]"#),
+                other => panic!("unscripted GET {other}"),
+            }
+        });
+        let mut out = Vec::new();
+        let teams = ensure_teams(
+            &http,
+            false,
+            "admin",
+            "fleet",
+            &inventory,
+            &BTreeSet::from(["owners".to_string()]),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(teams["owners"], "Owners");
+
+        let http = Scripted::new(|r| {
+            let path = match &r.target {
+                crate::forge::api::Target::Api(p) => p.as_str(),
+                _ => unreachable!(),
+            };
+            match (r.method, path) {
+                ("GET", "/repos/fleet/one/teams") => reply(200, "[]"),
+                ("PUT", "/repos/fleet/one/teams/Owners") => reply(204, ""),
+                other => panic!("unscripted {other:?}"),
+            }
+        });
+        ensure_repository_teams(
+            &http,
+            false,
+            "admin",
+            "fleet",
+            "one",
+            &inventory.repositories["one"],
+            &teams,
+            &mut out,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn sub_admin_team_create_and_permission_patch_include_repository_units() {
+        for create in [false, true] {
+            let body = team_body("writers", ForgeTeamPermission::Write, create);
+            assert_eq!(body["units"], json!(TEAM_UNITS));
+            assert_eq!(body["permission"], json!("write"));
+            assert_eq!(body.get("includes_all_repositories").is_some(), create);
+        }
+        let admin = team_body("owners", ForgeTeamPermission::Admin, true);
+        assert!(admin.get("units").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_team_inventory_without_an_organization_fails_before_any_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = fake_with_admin(dir.path());
+        let http = Scripted::new(|r| {
+            assert_eq!(r.method, "GET");
+            assert_eq!(format!("{r:?}"), "GET /orgs/fleet (with a token)");
+            reply(404, "{}")
+        });
+        let error = provision_with_inventory(&sys, &f, &inventory(), &http)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("owner fleet is not an organization"),
+            "{error}"
+        );
+        assert!(error.contains("create it before"), "{error}");
+        assert_eq!(http.seen.lock().unwrap().len(), 1);
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        assert!(!dir.path().join("tokens").exists());
+        assert!(!dir.path().join("attest.seed").exists());
+    }
+
+    #[tokio::test]
     async fn a_fresh_declarative_inventory_makes_a_repository_team_label_and_protection() {
         let dir = tempfile::tempdir().unwrap();
         let mut f = forge(dir.path());
@@ -1041,7 +1193,7 @@ required_approvals = 1
                 ("GET", "/repos/fleet/one/collaborators/lander/permission") => {
                     reply(200, r#"{"permission":"write"}"#)
                 }
-                ("GET", "/repos/fleet/one/teams?limit=50&page=1") => reply(200, "[]"),
+                ("GET", "/repos/fleet/one/teams") => reply(200, "[]"),
                 ("PUT", "/repos/fleet/one/teams/maintainers") => reply(204, ""),
                 ("GET", "/repos/fleet/one/labels?limit=50&page=1") => reply(200, "[]"),
                 ("POST", "/repos/fleet/one/labels") => reply(201, "{}"),
@@ -1098,13 +1250,14 @@ required_approvals = 1
             };
             match path {
                 "/users/lander" => reply(200, "{}"),
+                "/orgs/fleet" => reply(200, "{}"),
                 "/orgs/fleet/teams?limit=50&page=1" => reply(200, &json!([team]).to_string()),
                 "/teams/7/members?limit=50&page=1" => reply(200, r#"[{"login":"owner"}]"#),
                 "/repos/fleet/one" => reply(200, "{}"),
                 "/repos/fleet/one/collaborators/lander/permission" => {
                     reply(200, r#"{"permission":"write"}"#)
                 }
-                "/repos/fleet/one/teams?limit=50&page=1" => reply(200, &json!([team]).to_string()),
+                "/repos/fleet/one/teams" => reply(200, &json!([team]).to_string()),
                 "/repos/fleet/one/labels?limit=50&page=1" => {
                     reply(200, &json!([label]).to_string())
                 }

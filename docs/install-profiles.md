@@ -1304,6 +1304,11 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    one marked `adopt` is used where it is, and an absent one is skipped until the import makes it.
    Configured teams are created or adopted with exactly their configured members and permission,
    attached to their repositories, and each configured repository label is created or updated.
+   Read/write teams receive the code, issue and pull-request units. The built-in `Owners` team
+   satisfies an `owners` admin row. Any configured `teams` or `merge_teams` requires the profile
+   owner to be an existing Forgejo organization; provision refuses a user owner before changing
+   anything. Install and provision do not create the organization. A user-owned forge can still
+   provision repositories, labels and protection when neither team field is used.
    The command also makes each user, issues its token with its row's scopes into
    `<data_dir>/tokens/<name>` (mode 0600), gives it its row's permission on each repository, and
    gives the code owner admin. Every resource is read first: a second run changes nothing, and a
@@ -1494,8 +1499,8 @@ approaches a tenth of the saturation figure.
 The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
 hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
 generation with each role's scopes, and `dump`. The integration tier (`forge-integration`,
-needs `forgejo`, `git` and `sqlite3`) creates a fresh organization, repository, team and label,
-proves a second provision sends no writes, covers real pushes for each row, checks `doctor` after
+needs `forgejo`, `git` and `sqlite3`) creates a fresh organization and repository, adopts the
+built-in owner team, creates a write team and label, proves a second provision sends no writes, covers real pushes for each row, checks `doctor` after
 a fresh provision and after a hand protection change is put back, and checks that configured
 status names are not enforced. It also covers `doctor` departures, the token table read by the
 scope check (clean, then failing on an over-scoped token), and an adopted forge with a custom
