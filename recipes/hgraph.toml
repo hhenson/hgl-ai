@@ -53,12 +53,19 @@
 #   steps have no network:
 #     [builder.sdk]
 #     hgraph-python = "~/sdk/hgraph-python"
-#   a venv of CPython 3.12 with the pinned wheel tools and the project's test
-#   environment, made once with network from a checkout of hgraph:
-#     UV_PROJECT_ENVIRONMENT=PREFIX uv sync --frozen --all-extras --all-groups \
-#       --no-install-workspace --python 3.12
-#     uv pip install --python PREFIX/bin/python --only-binary :all: build==1.5.0 \
-#       abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+#   a self-contained CPython 3.12 with the pinned wheel tools and the project's test
+#   environment, made once with network from a checkout of hgraph. It is not a venv:
+#   a venv's python is a symlink into uv's managed Pythons, outside the SDK prefix,
+#   which the step sandbox refuses to run. PREFIX is the interpreter's own directory,
+#   so PREFIX/bin/python is the interpreter itself:
+#     uv python install --install-dir DIR 3.12      (PREFIX is DIR's cpython-3.12.*)
+#     uv export --frozen --all-extras --all-groups --no-emit-workspace --no-hashes \
+#       -o requirements.txt
+#     uv pip install --python PREFIX/bin/python --break-system-packages \
+#       -r requirements.txt
+#     uv pip install --python PREFIX/bin/python --break-system-packages \
+#       --only-binary :all: build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 \
+#       nanobind==2.13.0 pyarrow==26.0.0
 #   date, fmt, spdlog and simdjson, which a wheel build fetches (AppleClang has no
 #   C++20 TZDB, so the project falls back to date/tz), are [[source]]s staged by the
 #   dependency fetch (hgl-ai#636, which needs hgl-ai with recipe sources); the core
@@ -610,7 +617,7 @@ parser = "clang"
 needs = ["sdk:hgraph-python", "tool:cmake", "tool:ninja", "source:date", "source:fmt", "source:spdlog", "source:simdjson"]
 
 [[step]]
-# The test environment is a clone of the SDK venv (APFS copy-on-write), so the
+# The test environment is a clone of the SDK interpreter (APFS copy-on-write), so the
 # SDK stays unchanged; the wheel unpacks into its site-packages beside pyarrow,
 # which the extension's rpath (@loader_path/pyarrow) expects.
 name = "wheel-test-macos"
@@ -638,7 +645,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 needs = ["sdk:hgraph-python", "tool:cmake", "tool:ninja", "step:wheel-macos"]
 
 [[step]]
-# The extension environment on macOS: a clone of the SDK venv (APFS copy-on-write) with
+# The extension environment on macOS: a clone of the SDK interpreter (APFS copy-on-write) with
 # the core wheel unpacked into its site-packages, and OpenSSL 3 from Homebrew
 # (OPENSSL_ROOT_DIR, else `brew --prefix openssl@3`), as the release pins it. The
 # extension wheels are built and audited here, not tested (the owner's choice).
