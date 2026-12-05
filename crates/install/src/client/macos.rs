@@ -448,8 +448,11 @@ mod tests {
     #[test]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
         let dir = tempfile::tempdir().unwrap();
-        let fixture = dir.path();
-        let mut f = Fake::new(fixture, Os::MacOs);
+        // A builder's scratch may sit under /Library (mac256: /Library/_hgl-build/...).
+        // Keep the fixture there too, so every run exercises the script's rewrite.
+        let fixture = dir.path().join("Library");
+        fs::create_dir_all(&fixture).unwrap();
+        let mut f = Fake::new(&fixture, Os::MacOs);
         f.env.exe = "/usr/local/bin/hgl-ai".into();
         let owner_home = f.env.home.clone();
         let record = crate::sys::fake::dscl_user("owner");
@@ -484,23 +487,30 @@ mod tests {
                 !script.contains("private seat fixture")
                     && !script.contains("private builder fixture")
             );
-            // Redirect system paths into the fixture. The shell still executes the
-            // emitted account checks, redirections, lock, plist writes and migration.
+            // Redirect system paths into the fixture. The fixture path itself is
+            // held aside: a builder whose scratch lives under /Library (mac256 runs
+            // steps in /Library/_hgl-build/...) would otherwise have its own path
+            // rewritten a second time. The shell still executes the emitted account
+            // checks, redirections, lock, plist writes and migration.
+            const HELD: &str = "@fixture@";
+            let fixture_text = fixture.to_str().unwrap();
             script
                 .replace(
                     "/usr/local/bin/hgl-ai client configure-daemon",
                     "fixture_configure",
                 )
-                .replace("/Library/", &format!("{}/Library/", fixture.display()))
+                .replace(fixture_text, HELD)
+                .replace("/Library/", &format!("{HELD}/Library/"))
                 .replace(
-                    &format!("$owner_home{}/Library/", fixture.display()),
+                    &format!("$owner_home{HELD}/Library/"),
                     "$owner_home/Library/",
                 )
+                .replace(HELD, fixture_text)
                 .replace(
                     "export PATH",
                     &format!(
                         "export PATH\nfixture={}\n{}",
-                        shell_quote(fixture.to_str().unwrap()),
+                        shell_quote(fixture_text),
                         include_str!("macos-test.sh")
                     ),
                 )
@@ -528,7 +538,12 @@ mod tests {
         };
         let refused = run(&printed(&opts, None));
         assert!(!refused.status.success());
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("--builder-token-file"));
+        let refused_stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            refused_stderr.contains("--builder-token-file"),
+            "status {:?}: {refused_stderr}",
+            refused.status
+        );
         assert_agents_intact();
         assert!(!fixture.join("created").exists());
         let builder_file = f.env.home.join("builder.cred");
