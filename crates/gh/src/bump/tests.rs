@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde_json::json;
 
 use super::*;
@@ -285,6 +287,75 @@ fn version_edits_preserve_every_other_byte() {
         packages.replacen("version='2.3.4'", "version='2.4.0'", 1)
     );
     assert!(lock.rewrite(packages, "1.2.3", "2.4.0").is_err());
+}
+
+/// A bump rewrites only the packages named in the cargo-lock source, so a workspace
+/// member left out keeps its old Cargo.lock entry and `--locked` builds fail
+/// (hgl-ai#1169). Derive the members from the workspace rather than repeating the list.
+#[test]
+fn cargo_lock_source_lists_every_workspace_member() {
+    let config = Config::parse("hgl-ai", CONFIG).unwrap();
+    let release = sources(config.select("hgl-ai", None).unwrap());
+    let listed: BTreeSet<String> = release
+        .version
+        .sources
+        .iter()
+        .find_map(|source| match source {
+            Source::CargoLock { packages, .. } => Some(packages.iter().cloned().collect()),
+            _ => None,
+        })
+        .expect("release.toml declares a cargo-lock source");
+    assert_eq!(listed, workspace_members());
+}
+
+/// Package names of the workspace members, expanding the `workspace.members`
+/// directory globs at the checkout root.
+fn workspace_members() -> BTreeSet<String> {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+
+    fn manifest(path: PathBuf) -> toml::Value {
+        toml::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|_| panic!("cannot parse {}", path.display()))
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let workspace = manifest(root.join("Cargo.toml"))
+        .get("workspace")
+        .cloned()
+        .expect("the checkout root is a workspace manifest");
+    let exclude: HashSet<&str> = workspace
+        .get("exclude")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    let mut names = BTreeSet::new();
+    for pattern in workspace["members"].as_array().expect("workspace members") {
+        let pattern = pattern.as_str().expect("workspace member pattern");
+        let dir = pattern.strip_suffix("/*").unwrap_or_else(|| {
+            panic!("extend this check for the workspace member pattern {pattern:?}")
+        });
+        for entry in std::fs::read_dir(root.join(dir)).expect("workspace member directory") {
+            let member = entry.expect("workspace member entry").path();
+            let relative = member.strip_prefix(&root).expect("member under the root");
+            let manifest_path = member.join("Cargo.toml");
+            if exclude.contains(relative.to_str().expect("UTF-8 member path"))
+                || !manifest_path.is_file()
+            {
+                continue;
+            }
+            let name = manifest(manifest_path)
+                .get("package")
+                .and_then(|package| package.get("name"))
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| panic!("member {} has no package name", member.display()))
+                .to_string();
+            names.insert(name);
+        }
+    }
+    names
 }
 
 #[tokio::test]
