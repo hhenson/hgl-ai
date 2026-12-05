@@ -884,6 +884,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         verdict: None,
+        full: false,
         reply_to: reply.clone(),
         notify: a.notify.clone(),
         requester: requester(Some(&cfg)),

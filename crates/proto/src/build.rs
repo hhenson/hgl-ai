@@ -331,6 +331,14 @@ pub struct Summary {
 }
 
 impl Summary {
+    /// Every step ran as part of a full build: none was chosen or left out by its path
+    /// filter (hgl-ai#1073).
+    pub fn ran_full(&self) -> bool {
+        self.steps
+            .iter()
+            .all(|st| st.selection.is_none_or(|x| x == StepSelection::Full))
+    }
+
     /// Build-level reason, or the first prerequisite failure, for the gate.
     pub fn not_run_reason(&self) -> Option<String> {
         self.reason
@@ -396,6 +404,11 @@ pub struct BuildJob {
     /// selection, and a builder of the platform the name stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
+    /// A full verdict (hgl-ai#1073): every step of the recipe for the platform, none left
+    /// out by its path filter. Written in its own key ([`full_verdict_key`]) and marked
+    /// `scope=full`, so a pass chosen by path never counts as one. Only on a gate build.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
     /// Where the `receipt` goes ([`reply_seat`]).
     pub reply_to: Seat,
     /// A seat that also gets the receipt, so its agent wakes when the build ends.
@@ -518,6 +531,19 @@ pub fn check_base(base: &str) -> Result<(), ProtoError> {
 }
 
 impl BuildJob {
+    /// The key this gate build's verdict goes in under recipe revision `recipe`: the full
+    /// key for a full verdict, else the key of the path-chosen one. `None` for a job that
+    /// is no gate build.
+    pub fn verdict_key(&self, recipe: u64) -> Option<String> {
+        let (name, base) = (self.verdict.as_deref()?, self.base.as_deref()?);
+        let key = if self.full {
+            full_verdict_key
+        } else {
+            verdict_key
+        };
+        Some(key(&self.repo, self.issue, name, &self.head, base, recipe))
+    }
+
     /// Why this job, from the note `n`, cannot be run (it is then terminated): a version,
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
@@ -548,6 +574,9 @@ impl BuildJob {
         {
             return Err("invalid projected train base".into());
         }
+        if self.full && self.verdict.is_none() {
+            return Err("full: only a gate build gives a full verdict".into());
+        }
         if let Some(v) = &self.verdict {
             if self.issue == 0 || self.base.is_none() {
                 return Err(format!(
@@ -573,7 +602,7 @@ impl BuildJob {
             // The base is the `main` commit the verdict binds, not a branch that moves.
             let base = self.base.as_deref().unwrap_or_default();
             super::check_head(base).map_err(|e| format!("verdict {v}: base {e}"))?;
-            super::check_state_key(&verdict_key(&self.repo, self.issue, v, &self.head, base, 0))
+            super::check_state_key(&self.verdict_key(0).unwrap_or_default())
                 .map_err(|e| e.to_string())?;
         }
         if reply_seat(&self.id).ok().as_ref() != Some(&self.reply_to) {
@@ -599,8 +628,26 @@ impl BuildJob {
 /// holds what one build judges, so no build for another head, `main` or recipe can
 /// displace it, and the gate reads only the key of what it needs.
 pub fn verdict_key(repo: &str, pr: u64, name: &str, head: &str, main: &str, recipe: u64) -> String {
+    pair_key(repo, pr, name, &format!("{head} {main} r{recipe}"))
+}
+
+/// The key of a full verdict (hgl-ai#1073): as [`verdict_key`], with `<pair>` taken over
+/// `<head> <main> r<recipe> full`. A path-chosen verdict of the same trio never sits in it,
+/// and a full one never displaces the gate's.
+pub fn full_verdict_key(
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> String {
+    pair_key(repo, pr, name, &format!("{head} {main} r{recipe} full"))
+}
+
+fn pair_key(repo: &str, pr: u64, name: &str, pair: &str) -> String {
     let mut h = Sha256::new();
-    h.update(format!("{head} {main} r{recipe}").as_bytes());
+    h.update(pair.as_bytes());
     format!(
         "{}{name}.{}",
         verdict_prefix(repo, pr),
@@ -689,6 +736,9 @@ pub struct VerdictValue {
     pub until: Option<String>,
     /// Root tree of the prepared checkout on a judged verdict, when recorded.
     pub tree: Option<String>,
+    /// `scope=full` on a judged verdict: every step of the recipe ran, none left out by
+    /// path (hgl-ai#1073).
+    pub full: bool,
     pub reason: Option<String>,
 }
 
@@ -734,6 +784,7 @@ impl VerdictValue {
                 VerdictWord::Pass | VerdictWord::Fail => s.tree.clone(),
                 _ => None,
             },
+            full: false,
             reason,
         })
     }
@@ -757,6 +808,9 @@ impl VerdictValue {
                 && super::check_head(tree).is_ok()
             {
                 v.push_str(&format!(" tree={tree}"));
+            }
+            if self.judged() && self.full {
+                v.push_str(" scope=full");
             }
             if let Some(r) = self.reason.as_deref().and_then(bounded_verdict_reason) {
                 v.push_str(&format!(" {r}"));
@@ -803,6 +857,14 @@ impl VerdictValue {
             tree = Some(id.to_owned());
             rest = more;
         }
+        let mut full = false;
+        if matches!(word, VerdictWord::Pass | VerdictWord::Fail)
+            && let Some((tok, more)) = split_word(rest)
+            && tok == "scope=full"
+        {
+            full = true;
+            rest = more;
+        }
         let reason = Some(rest.trim().to_string()).filter(|r| !r.is_empty());
         Some(VerdictValue {
             head,
@@ -814,6 +876,7 @@ impl VerdictValue {
             delivery,
             until,
             tree,
+            full,
             reason,
         })
     }
@@ -945,6 +1008,7 @@ mod tests {
             recipe_rev: None,
             keep_going: false,
             verdict: None,
+            full: false,
             reply_to: reply_seat(&id).unwrap(),
             notify: Some(Seat::new("w1").unwrap()),
             requester: "w1".into(),
@@ -971,6 +1035,8 @@ mod tests {
         assert!(bad(&|j| j.notify = Some(Seat::broadcast())).contains("notify"));
         assert!(bad(&|j| j.notify = Some(Seat::new("r-x").unwrap())).contains("notify"));
         assert!(bad(&|j| j.head = "b".repeat(40)).contains("differ"));
+        // A full verdict is a gate build's (hgl-ai#1073).
+        assert!(bad(&|j| j.full = true).contains("only a gate build"));
         // A gate build: a pull request, a base, every step, a platform's name.
         let mut gate = job.clone();
         gate.issue = 7;
@@ -987,6 +1053,24 @@ mod tests {
         assert!(bad_gate(&|j| j.verdict = Some("freebsd".into())).contains("platform"));
         assert!(bad_gate(&|j| j.steps = Some(vec!["test".into()])).contains("every step"));
         assert!(bad_gate(&|j| j.recipe_rev = Some(3)).contains("current recipe"));
+        // A full gate build's verdict goes in its own key.
+        let mut full = gate.clone();
+        full.full = true;
+        full.check(&n).unwrap();
+        let main = gate.base.clone().unwrap();
+        assert_eq!(
+            gate.verdict_key(4),
+            Some(verdict_key("demo", 7, "mac", head, &main, 4))
+        );
+        assert_eq!(
+            full.verdict_key(4),
+            Some(full_verdict_key("demo", 7, "mac", head, &main, 4))
+        );
+        assert_eq!(job.verdict_key(4), None);
+        let wire = serde_json::to_string(&full).unwrap();
+        assert!(wire.contains("\"full\":true"), "{wire}");
+        assert_eq!(serde_json::from_str::<BuildJob>(&wire).unwrap(), full);
+        assert!(!serde_json::to_string(&gate).unwrap().contains("full"));
         // A gate build keeps going after a failure (hgl-ai#992).
         let mut going = gate.clone();
         going.keep_going = true;
@@ -1045,6 +1129,7 @@ mod tests {
             delivery: None,
             until: None,
             tree: None,
+            full: false,
             reason: Some("head does not\nmerge onto main".into()),
         };
         let text = v.render();
@@ -1118,6 +1203,90 @@ mod tests {
             let value = VerdictValue::parse(&malformed).unwrap();
             assert!(value.tree.is_none());
             assert_eq!(value.render(), malformed);
+        }
+    }
+
+    /// hgl-ai#1073: a full verdict sits in a key of its own and says `scope=full`; a
+    /// path-chosen one never parses as full.
+    #[test]
+    fn full_verdicts_have_their_own_key_and_scope() {
+        let (h, m) = ("1".repeat(40), "2".repeat(40));
+        let key = full_verdict_key("demo", 7, "linux", &h, &m, 4);
+        assert_ne!(key, verdict_key("demo", 7, "linux", &h, &m, 4));
+        assert_ne!(key, full_verdict_key("demo", 7, "linux", &h, &m, 5));
+        assert!(key.starts_with(&verdict_prefix("demo", 7)));
+        let tree = "3".repeat(40);
+        let full = format!("{h} {m} pass b1 lab1 r4@9 tree={tree} scope=full");
+        let v = VerdictValue::parse(&full).unwrap();
+        assert!(v.full && v.reason.is_none());
+        assert_eq!(v.tree.as_ref(), Some(&tree));
+        assert_eq!(v.render(), full);
+        let failed = format!("{h} {m} fail b1 lab1 r4 scope=full step it failed");
+        let v = VerdictValue::parse(&failed).unwrap();
+        assert!(v.full);
+        assert_eq!(v.reason.as_deref(), Some("step it failed"));
+        assert_eq!(v.render(), failed);
+        let by_path = VerdictValue::parse(&format!("{h} {m} pass b1 lab1 r4 skipped: it")).unwrap();
+        assert!(!by_path.full);
+        assert!(!by_path.render().contains("scope=full"));
+        // Only a judged value carries the scope.
+        let running = VerdictValue {
+            word: VerdictWord::Running,
+            full: true,
+            ..by_path
+        };
+        assert!(!running.render().contains("scope=full"));
+        let not_run = VerdictValue::parse(&format!("{h} - not-run b1 lab1 r4 scope=full")).unwrap();
+        assert!(!not_run.full);
+    }
+
+    #[test]
+    fn a_summary_ran_full_only_with_no_step_chosen_by_path() {
+        let mut s = Summary {
+            builder_job: true,
+            checkout_sha: None,
+            tree: None,
+            v: BUILD_VERSION,
+            id: new_build_id(),
+            repo: "demo".into(),
+            head: None,
+            base: None,
+            base_sha: None,
+            dirty: false,
+            host: "lab1".into(),
+            platform: Platform::Linux,
+            executor: "local".into(),
+            proxy: None,
+            requester: None,
+            status: BuildStatus::Pass,
+            reason: None,
+            not_run_cause: None,
+            recipe_rev: Some(2),
+            started_at: "20261127T083000Z".into(),
+            ended_at: None,
+            wall_ms: 10,
+            log_dir: "logs".into(),
+            steps: vec![StepSummary::new("unit", StepStatus::Pass)],
+            errors: vec![],
+            errors_total: 0,
+            tests: Tests::default(),
+            warnings_total: 0,
+            warnings: BTreeMap::new(),
+        };
+        assert!(s.ran_full());
+        let mut it = StepSummary::new("it", StepStatus::Pass);
+        it.selection = Some(StepSelection::Full);
+        s.steps.push(it);
+        assert!(s.ran_full());
+        for chosen in [
+            StepSelection::Unrelated,
+            StepSelection::Matched,
+            StepSelection::Unavailable,
+            StepSelection::Required,
+            StepSelection::ReleaseTag,
+        ] {
+            s.steps[1].selection = Some(chosen);
+            assert!(!s.ran_full(), "{chosen:?}");
         }
     }
 
