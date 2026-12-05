@@ -27,11 +27,18 @@ feature, each one ends with the objectives it serves.
    and tests every artifact its release publishes, on every platform it publishes for, the
    way the release builds it: the same targets, the same options, the same packaging. If
    the release ships a Python wheel for Windows, a Windows builder builds that wheel, Python
-   bindings included. (O2, O3)
+   bindings included. The one exception is in 7. (O2, O3)
 6. **A change lands on a pass from every platform.** The gate asks for a pass on each
    platform the repository's release publishes for. A platform with no builder holds the
    landing: not run is not a pass. GitHub's CI is a last check when a release is cut, not
-   the first place a platform is built. (O3, O4)
+   the first place a platform is built. The one exception is in 7. (O3, O4)
+7. **Leaving a platform out is the owner's choice, and it is written down.** The owner can
+   decide that the forge does not build an artifact or a platform a release publishes, or
+   does not run a test the release runs. The choice is recorded in the repository, with the
+   recipe: what is left out, who decided, when and why. The recipe then does not build or
+   run it and the gate does not ask for it; it is first run on GitHub, when a release is
+   cut. Nothing is left out by omission: an artifact the release publishes that is neither
+   built nor recorded fails a check before the change lands. (O3, O4, O5)
 
 ## Never
 
@@ -39,8 +46,10 @@ feature, each one ends with the objectives it serves.
 - An integration test run for a change that does not touch its code, except for a release.
 - A release to GitHub whose integration steps did not all pass.
 - A timeout widened to make a test pass.
-- A change landed without a pass from a platform its release publishes for.
-- A build that does less than the release does: an option turned off, a target left out.
+- A change landed without a pass from a platform its release publishes for, unless the
+  owner chose to leave that platform out.
+- A build that does less than the release does: an option turned off, a target left out
+  with no recorded choice of the owner's.
 
 ## Example
 
@@ -55,3 +64,14 @@ export. Linux and macOS export every symbol, so their builds pass; on Windows th
 fails to link. hgraph's release publishes a Windows wheel, so its recipe builds that wheel
 on a Windows builder, and the gate waits for its pass. The change goes back to its
 implementor before it lands, not after a release fails on GitHub.
+
+hgl-ai's release publishes a package for arm64 Linux, and no builder is arm64 Linux. The
+owner chose not to build it on the forge for now. hgl-ai's recipe records that choice,
+with the date and the reason, and the gate asks for passes on x86_64 Linux and macOS only.
+The release still builds the package on GitHub. The choice holds until the owner changes
+it: with the record removed, the package is under 5 and 6 again.
+
+hgraph's release tests its wheels on Python 3.12, 3.13 and 3.14 and runs the plain C++
+tests. The owner chose that the forge runs the 3.12 tests and the AddressSanitizer build
+only. hgraph's recipe records that choice, and GitHub still runs the rest when a release is
+cut.
