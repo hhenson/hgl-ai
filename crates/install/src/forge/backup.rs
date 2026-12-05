@@ -212,10 +212,6 @@ pub fn spawn_quiesce_watchdog_for(
     )))
 }
 
-fn recover_stale_quiesce_state(sys: &dyn System, quiesce_dir: &Path) -> Result<()> {
-    recover_stale_quiesce_state_with(sys, quiesce_dir, Path::new("/proc"))
-}
-
 fn recover_stale_quiesce_state_with(
     sys: &dyn System,
     quiesce_dir: &Path,
@@ -617,8 +613,9 @@ fn snapshot_hub_store(
     staging: &Path,
     archive: &Path,
     store: &Path,
+    proc_root: &Path,
 ) -> Result<()> {
-    recover_stale_quiesce_state(sys, quiesce_dir)?;
+    recover_stale_quiesce_state_with(sys, quiesce_dir, proc_root)?;
     let pid_file = crate::nats::pid_path(store);
     if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
@@ -630,8 +627,8 @@ fn snapshot_hub_store(
         run_ok(sys, &Cmd::new("kill").args(["-0", &pid_str]))?;
         #[cfg(target_os = "linux")]
         {
-            verify_pid_is_store_nats_server(Path::new("/proc"), pid, store)?;
-            verify_cold_store_via_proc(Path::new("/proc"), store, Some(pid))?;
+            verify_pid_is_store_nats_server(proc_root, pid, store)?;
+            verify_cold_store_via_proc(proc_root, store, Some(pid))?;
         }
         let snap_dir = staging.join("hub-snapshot");
         sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
@@ -684,7 +681,7 @@ fn snapshot_hub_store(
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    verify_cold_store_via_proc(Path::new("/proc"), store, None)?;
+    verify_cold_store_via_proc(proc_root, store, None)?;
     #[cfg(not(target_os = "linux"))]
     {
         let out = sys
@@ -753,6 +750,19 @@ pub fn backup_at(
     hub_store_override: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
+    backup_at_with_proc(sys, f, hub_store_override, now, Path::new("/proc"))
+}
+
+/// [`backup_at`] with an explicit procfs root for the quiesce and cold-store PID scans. The unit
+/// tests pass a fake procfs so they never depend on processes running on the host; production and
+/// the path-gated integration tier use the real `/proc`.
+fn backup_at_with_proc(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    hub_store_override: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_root: &Path,
+) -> Result<Vec<String>> {
     let s = f
         .server
         .as_ref()
@@ -805,7 +815,7 @@ pub fn backup_at(
         )));
     }
 
-    recover_stale_quiesce_state(sys, &dump_dir)?;
+    recover_stale_quiesce_state_with(sys, &dump_dir, proc_root)?;
     sys.remove_dir_all(&staging).map_err(io_at(&staging))?;
     sys.mkdir(&staging).map_err(io_at(&staging))?;
     sys.chmod(&staging, 0o700).map_err(io_at(&staging))?;
@@ -897,7 +907,7 @@ pub fn backup_at(
 
     let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
         let staged_hub = staging.join(&hub_name);
-        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store)?;
+        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store, proc_root)?;
         sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
@@ -1616,7 +1626,10 @@ hub_store_dir = "{d}/hub-store"
         let t0 = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let lines = backup_at(&sys, &f, None, t0).unwrap();
+        // Fake procfs root: the cold-store scan must not depend on processes running on the host.
+        let proc_root = dir.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let lines = backup_at_with_proc(&sys, &f, None, t0, &proc_root).unwrap();
         assert!(
             lines
                 .iter()
@@ -1706,7 +1719,10 @@ hub_store_dir = "{d}/hub-store"
         });
 
         let t0 = Utc::now();
-        assert!(backup_at(&sys, &f, None, t0).is_err());
+        // Fake procfs root: the cold-store scan must not depend on processes running on the host.
+        let proc_root = dir.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        assert!(backup_at_with_proc(&sys, &f, None, t0, &proc_root).is_err());
         assert!(!dir.path().join("forge/backup/latest.json").exists());
 
         // Remote doctor check inspects off-host manifest and archives over ssh.
