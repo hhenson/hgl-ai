@@ -382,6 +382,39 @@ fn health_scope(who: Who) -> (Vec<&'static str>, Vec<&'static str>) {
     )
 }
 
+/// The event durables `who` may look up (hgl-ai#1006): its own feeds, per the access
+/// table; the shared token and the admin every responder's; an unknown role the ones
+/// every doctor role may look up.
+fn durable_scope(who: Who) -> Vec<String> {
+    let feeds = |r: Role| -> Vec<String> {
+        crate::users::access_table()
+            .into_iter()
+            .filter_map(|row| match row.target {
+                crate::users::Target::ProvisionedFeed { stream, consumer }
+                    if stream == hgl_ai_proto::STREAM_EVENTS && row.of(r).reads() =>
+                {
+                    Some(consumer)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    match who {
+        Who::Token | Who::Role(Role::Admin) => hgl_ai_proto::EVENT_RESPONDERS
+            .iter()
+            .map(|r| hgl_ai_proto::responder_consumer(r))
+            .collect(),
+        Who::Role(Role::Viewer) => Vec::new(),
+        Who::Role(r) => feeds(r),
+        Who::Unknown => {
+            let mut all = crate::users::DOCTOR_ROLES.map(feeds);
+            let mut common = std::mem::take(&mut all[0]);
+            common.retain(|d| all[1..].iter().all(|r| r.contains(d)));
+            common
+        }
+    }
+}
+
 /// What `hub boundary`'s live probe found (hgl-ai#146). It detects a breach and proves
 /// nothing else: a write it does not see may still have been made, or dropped on its way
 /// (r6 on #192). That the boundary holds is `hub accounts`'s audit of `nats.conf`.
@@ -607,15 +640,33 @@ impl Hub for BusHub {
     async fn health(&self, cfg: &Config) -> Result<Vec<String>, String> {
         let c = connect(cfg).await?;
         let (streams, buckets) = health_scope(c.who);
+        let durables = durable_scope(c.who);
         let mut missing = Vec::new();
+        // The event responders' durables (hgl-ai#1006) are checked through the handle
+        // of the scoped stream lookup itself: a role whose scope has no `HGL_EVENTS`
+        // (the viewer) makes no request for it, a failed lookup is the one missing
+        // report, and a successful one cannot be followed by a silent skip.
+        let mut events = None;
         for s in streams {
-            if c.js.get_stream(s).await.is_err() {
+            if s == hgl_ai_proto::STREAM_EVENTS {
+                match c.js.get_stream(s).await {
+                    Ok(stream) => events = Some(stream),
+                    Err(_) => missing.push(s.to_string()),
+                }
+            } else if c.js.get_stream(s).await.is_err() {
                 missing.push(s.to_string());
             }
         }
         for b in buckets {
             if c.js.get_key_value(b).await.is_err() {
                 missing.push(b.to_string());
+            }
+        }
+        if let Some(events) = events {
+            for d in durables {
+                if events.consumer_info(&d).await.is_err() {
+                    missing.push(format!("{}/{d}", hgl_ai_proto::STREAM_EVENTS));
+                }
             }
         }
         Ok(missing)
@@ -1084,6 +1135,23 @@ mod live {
             .collect();
         want.sort();
         assert_eq!(names, want);
+        assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+        // `doctor` checks the event responders' durables too (hgl-ai#1006): a removed
+        // one is reported, and the provisioning puts it back.
+        let events = js.get_stream(hgl_ai_proto::STREAM_EVENTS).await.unwrap();
+        events
+            .delete_consumer(&hgl_ai_proto::responder_consumer("console"))
+            .await
+            .unwrap();
+        assert_eq!(
+            BusHub.health(&cfg).await.unwrap(),
+            vec![format!(
+                "{}/{}",
+                hgl_ai_proto::STREAM_EVENTS,
+                hgl_ai_proto::responder_consumer("console")
+            )]
+        );
+        BusHub.provision(&cfg, &sys).await.unwrap();
         assert!(BusHub.health(&cfg).await.unwrap().is_empty());
         // A shared token writes anything, the canary too, by either route.
         assert_eq!(

@@ -241,14 +241,17 @@ crates/install/src/system.rs	coord	1	protocol	coord is a protocol role or docume
 crates/install/src/system.rs	~/.config/hgl-ai/hub.token	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	~/.local/share/hgl-ai/system-units	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/train.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
+crates/install/src/users/access_events.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/access_events.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	CONTROLLER	1	protocol	CONTROLLER is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	COORD	1	protocol	COORD is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	coord	1	protocol	coord is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
+crates/install/src/users/single.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/single.rs; only routing identities are deployment settings
 crates/notify/src/email.rs	localhost	2	deployment	Reviewed host deployment literal at crates/notify/src/email.rs; replacement is tracked through #839
 crates/owner/src/event.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/owner/src/event.rs	controller	1	deployment	Configured controller recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/owner/src/lib.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/owner/src/lib.rs; only routing identities are deployment settings
+crates/proto/src/events.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/events.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
@@ -487,7 +490,7 @@ docs/owner.md	w1	1	protocol	w1 is an existing quoted protocol/documentation exam
 docs/protocol.md	.codex	2	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 docs/protocol.md	architect	1	protocol	architect is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
 docs/protocol.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/protocol.md	controller	2	protocol	controller is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
+docs/protocol.md	controller	3	protocol	controller is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
 docs/protocol.md	hgl-compiler	5	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

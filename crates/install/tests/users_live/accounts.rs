@@ -214,8 +214,15 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .expect(&what);
                         let got = pull(&c, 2).await;
                         assert_eq!(got.len(), 2, "{what}");
+                        // The screen's inbox delivers the screen's notes; the event
+                        // responders' durables the seeded events.
+                        let want = if stream == hgl_ai_proto::STREAM_EVENTS {
+                            "hgl.events.seed".to_string()
+                        } else {
+                            Seat::screen().subject()
+                        };
                         for m in got {
-                            assert_eq!(m.subject.as_str(), Seat::screen().subject());
+                            assert_eq!(m.subject.as_str(), want, "{what}");
                             m.double_ack().await.expect(&what);
                         }
                         assert_eq!(
@@ -864,4 +871,85 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             [("build-1".to_string(), true), ("old-1".to_string(), false)]
         );
     }
+}
+
+/// hgl-ai#1006: a responder's doctor reports its own deleted durable, and no other's.
+#[tokio::test]
+async fn a_responders_doctor_reports_its_own_deleted_durable() {
+    use hgl_ai_install::{BusHub, Hub as _};
+    let Some(hub) = Hub::accounts() else { return };
+    let admin = seeded(&hub).await;
+    let cfg = hub.host_cfg("console");
+    assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+
+    let stream = admin.get_stream(hgl_ai_proto::STREAM_EVENTS).await.unwrap();
+    stream
+        .delete_consumer(&hgl_ai_proto::responder_consumer("console"))
+        .await
+        .unwrap();
+    assert_eq!(
+        BusHub.health(&cfg).await.unwrap(),
+        vec![format!("{}/ev-console", hgl_ai_proto::STREAM_EVENTS)]
+    );
+    // Another responder's durable is not this role's to look up: it is not reported
+    // here, whether or not it exists.
+    stream
+        .delete_consumer(&hgl_ai_proto::responder_consumer("coordinator"))
+        .await
+        .unwrap();
+    assert_eq!(
+        BusHub.health(&cfg).await.unwrap(),
+        vec![format!("{}/ev-console", hgl_ai_proto::STREAM_EVENTS)]
+    );
+    // The provisioning puts every responder's durable back.
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+    assert!(
+        BusHub
+            .health(&hub.host_cfg("hub-coord"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// hgl-ai#1006: a viewer has no event stream in its scope, so its doctor makes no
+/// request for one (a request its permissions refuse, which could wait out a timeout)
+/// and returns promptly with nothing missing. The viewer connects on the
+/// single-account layout; on role accounts its account is not rendered yet (#148).
+#[tokio::test]
+async fn a_viewer_doctor_makes_no_event_stream_request() {
+    use hgl_ai_install::{BusHub, Hub as _};
+    let Some(hub) = Hub::start() else { return };
+    seeded(&hub).await;
+    // A refused publish reaches no subscriber and gets no reply; the server's own
+    // log is its only trace. Count the violation lines that name the event stream's
+    // info subject: a control request from the viewer's own credential proves the
+    // counter sees one (so restoring the unconditional lookup would fail here), and
+    // the doctor's run must add none.
+    let log_path = hub.ports_dir.join("nats-server.stderr");
+    let needle = "Publish Violation - Subject \"$JS.API.STREAM.INFO.HGL_EVENTS\"";
+    let count = || {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(needle))
+            .count()
+    };
+    let viewer = hub.raw("viewer").await;
+    viewer
+        .request("$JS.API.STREAM.INFO.HGL_EVENTS", "".into())
+        .await
+        .unwrap_err();
+    let before = count();
+    assert_eq!(before, 1, "the control denial was not logged");
+
+    let cfg = hub.host_cfg("viewer");
+    let health = tokio::time::timeout(Duration::from_secs(15), BusHub.health(&cfg)).await;
+    assert_eq!(health.unwrap().unwrap(), Vec::<String>::new());
+    assert_eq!(
+        count(),
+        before,
+        "the viewer's doctor requested the event stream"
+    );
 }

@@ -1622,14 +1622,60 @@ mod tests {
             let has = |s: &str| services.iter().any(|x| x.subject == s);
             assert!(has("$JS.API.STREAM.INFO.HGL_EVENTS"), "{r}");
             assert!(has("$JS.API.STREAM.MSG.GET.HGL_EVENTS"), "{r}");
+            assert!(stream_reads(r).contains("HGL_EVENTS"), "{r}");
+        }
+        // The provisioned durables: each role pulls from and acknowledges its own
+        // responders' only, and no role may create a consumer (the admin provisions).
+        let feeds = [
+            (Role::Coord, "coordinator"),
+            (Role::Coord, "watcher"),
+            (Role::Console, "console"),
+            (Role::Controller, "controller"),
+            (Role::Lander, "pin-updater"),
+            (Role::Lander, "recipe-refresher"),
+        ];
+        for (role, responder) in feeds {
+            let c = hgl_ai_proto::responder_consumer(responder);
             assert!(
-                !services.iter().any(|s| {
+                role_services(role)
+                    .iter()
+                    .any(|s| s.subject == format!("$JS.API.CONSUMER.MSG.NEXT.HGL_EVENTS.{c}")),
+                "{role} pulls {c}"
+            );
+            assert!(
+                role_services(role)
+                    .iter()
+                    .any(|s| s.subject == format!("$JS.ACK.HGL_EVENTS.{c}.>")),
+                "{role} acks {c}"
+            );
+            for other in ACCOUNT_ROLES.iter().filter(|r| **r != role) {
+                assert!(
+                    !role_services(*other).iter().any(|s| {
+                        s.subject.contains(&format!("HGL_EVENTS.{c}"))
+                            || s.subject == format!("$JS.ACK.HGL_EVENTS.{c}.>")
+                    }),
+                    "{other} reads {c}"
+                );
+            }
+        }
+        // A seat, a builder and a Slack adapter have no consumer on the events stream.
+        for r in [Role::Seat, Role::Builder, Role::Slack, Role::Screen] {
+            assert!(
+                !role_services(r).iter().any(|s| {
                     s.subject.contains("HGL_EVENTS")
                         && (s.subject.contains("CONSUMER") || s.subject.contains("$JS.ACK"))
                 }),
                 "{r} reads events through a consumer"
             );
-            assert!(stream_reads(r).contains("HGL_EVENTS"), "{r}");
+        }
+        for r in ACCOUNT_ROLES {
+            assert!(
+                !role_services(r).iter().any(|s| {
+                    s.subject.contains("CONSUMER.CREATE.HGL_EVENTS")
+                        || s.subject.contains("CONSUMER.DURABLE.CREATE.HGL_EVENTS")
+                }),
+                "{r} creates an events consumer"
+            );
         }
         // One publish row per kind, its publisher only.
         let seat_kinds = [
@@ -1713,6 +1759,34 @@ mod tests {
                 .contains(&EventKind::DecisionOwner.subject())
         );
         assert!(!console.publish_allow.contains(&EventKind::Ready.subject()));
+        // And each role pulls from its own event durables there too.
+        for (r, responders) in [
+            (Role::Coord, ["coordinator", "watcher"].as_slice()),
+            (Role::Console, ["console"].as_slice()),
+            (Role::Controller, ["controller"].as_slice()),
+            (Role::Lander, ["pin-updater", "recipe-refresher"].as_slice()),
+        ] {
+            let p = permissions(r).unwrap();
+            for responder in responders {
+                let c = hgl_ai_proto::responder_consumer(responder);
+                assert!(
+                    p.publish_allow
+                        .contains(&format!("$JS.API.CONSUMER.MSG.NEXT.HGL_EVENTS.{c}")),
+                    "{r} pulls {c}"
+                );
+                assert!(
+                    p.publish_allow
+                        .contains(&format!("$JS.ACK.HGL_EVENTS.{c}.>")),
+                    "{r} acks {c}"
+                );
+            }
+        }
+        assert!(
+            !seat
+                .publish_allow
+                .iter()
+                .any(|a| a.contains("HGL_EVENTS.ev-"))
+        );
     }
 
     /// The canary's grants on one account, as ruled (seq 2068, r6 on #192): the three
