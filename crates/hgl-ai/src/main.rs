@@ -99,6 +99,8 @@ enum Command {
     State(cmd::state::Args),
     /// List live hosts.
     Hosts,
+    /// The dispatch hold: seats that get no notes and start no turns until it clears.
+    Hold(cmd::hold::Args),
     /// List and remove task worktrees.
     Tree(cmd::tree::Args),
     /// Commit and push the running turn's tree, or show its state (`[bridge] work`).
@@ -163,13 +165,14 @@ fn main() {
 
 #[tokio::main]
 async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
-    // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings and GraphQL usage).
+    // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings, GraphQL usage and
+    // the path a builder's remote connection takes).
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(
-                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info",
+                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,hgl_ai_build::exec::route=info",
                 )
             }),
         )
@@ -348,6 +351,7 @@ fn dispatch(
         Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
+        Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),
         Command::Work(a) => Box::pin(cmd::work::run(ctx, a)),
         Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),

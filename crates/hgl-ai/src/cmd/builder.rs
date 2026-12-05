@@ -369,6 +369,15 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 },
             )
             .await?;
+            // A remote's master takes a direct LAN path when one proves the remote's
+            // identity, else Tailscale (hgl-ai#1159, docs/lan-paths.md).
+            let router = Arc::new(hgl_ai_build::exec::route::Router::new(
+                cfg.lan.clone(),
+                service::ssh_program(),
+            ));
+            for conn in lanes.iter().filter_map(|l| l.conn.as_ref()) {
+                conn.route_via(router.clone());
+            }
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
             let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {

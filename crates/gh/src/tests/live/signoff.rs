@@ -25,6 +25,7 @@ async fn register_seats(b: &Bus, s: &crate::Settings) {
         model: "test-model".into(),
         effort: None,
         turn: None,
+        held: None,
     };
     b.host_put(&HostRecord {
         policy: Default::default(),

@@ -4,14 +4,20 @@
 #   down    present: the remote is unreachable (commands exit 255, the master ends)
 #   master  the newest master connection's pid while it runs
 #   log     one line per remote command
+#   lan-down  present: a master dialled at an address (-o HostName=) does not come up
+#   dials   one line per master: the address it dialled, or `alias`
 # Each master belongs to its control socket (the file holds its pid), as with OpenSSH:
 # two processes' masters to one remote are independent.
 ctl=
 master=
 socket=
+hostname=
 while [ $# -gt 0 ]; do
   case $1 in
-    -o) case $2 in ControlPath=*) socket=${2#ControlPath=} ;; esac; shift 2 ;;
+    -o) case $2 in
+          ControlPath=*) socket=${2#ControlPath=} ;;
+          HostName=*) hostname=${2#HostName=} ;;
+        esac; shift 2 ;;
     -O) ctl=$2; shift 2 ;;
     -N) master=1; shift ;;
     --) shift; break ;;
@@ -45,6 +51,11 @@ case $ctl in
     exit 0 ;;
 esac
 if [ -n "$master" ]; then
+  echo "${hostname:-alias}" >> "$state/dials"
+  if [ -n "$hostname" ] && [ -e "$state/lan-down" ]; then
+    echo "ssh: connect to host $hostname port 22: Connection timed out" >&2
+    exit 255
+  fi
   echo $$ > "$state/master"
   echo $$ > "$socket"
   trap 'rm -f "$socket"; forget $$; exit 0' TERM

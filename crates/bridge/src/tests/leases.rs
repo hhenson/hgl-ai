@@ -256,6 +256,7 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
             model: "gpt-6.1-sol".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,

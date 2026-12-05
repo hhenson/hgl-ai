@@ -21,6 +21,7 @@ use base64::Engine as _;
 use hgl_ai_proto::build::Platform;
 use sha2::{Digest, Sha256};
 
+pub use super::route::Dial;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
     Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job,
@@ -430,6 +431,8 @@ pub struct Conn {
     generation: std::sync::atomic::AtomicU64,
     state: Mutex<ConnState>,
     reachable: tokio::sync::watch::Sender<bool>,
+    /// Chooses the master's path (hgl-ai#1159); none: the alias as configured.
+    router: std::sync::OnceLock<Arc<super::route::Router>>,
 }
 
 impl Conn {
@@ -498,11 +501,23 @@ impl Conn {
                 reason: Some("not connected yet".into()),
             }),
             reachable: tx,
+            router: std::sync::OnceLock::new(),
         }))
     }
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The ssh alias this connection dials.
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    /// Let `router` choose the path of each master this connection starts (a LAN
+    /// endpoint or Tailscale, hgl-ai#1159). Set once; a later call is ignored.
+    pub fn route_via(&self, router: Arc<super::route::Router>) {
+        let _ = self.router.set(router);
     }
 
     /// A connection that borrows the proxy's master if it runs, else connects directly.
@@ -677,6 +692,12 @@ impl Conn {
 
     /// Start the master (after closing a stale one) and wait until it answers.
     pub fn connect(&self) -> Result<(), String> {
+        self.connect_via(&Dial::Alias)
+    }
+
+    /// [`Conn::connect`], with the master dialling `dial`. A borrower never starts a
+    /// master, so it ignores `dial`.
+    pub fn connect_via(&self, dial: &Dial) -> Result<(), String> {
         if !self.owned {
             return if self.answers() {
                 self.set(true, None);
@@ -701,7 +722,10 @@ impl Conn {
             "ConnectTimeout=15".into(),
             "ServerAliveInterval=5".into(),
             "ServerAliveCountMax=3".into(),
-        ] {
+        ]
+        .into_iter()
+        .chain(dial.opts())
+        {
             c.arg("-o").arg(o);
         }
         c.args(["-N", "-T"])
@@ -988,20 +1012,28 @@ pub async fn supervise(
             backoff = Duration::from_secs(2);
             every
         } else {
-            let c = conn.clone();
-            match tokio::task::spawn_blocking(move || c.connect()).await {
-                Ok(Ok(())) => {
-                    tracing::info!(remote = %conn.label, "connected");
+            let connected = match conn.router.get() {
+                Some(r) => r.connect(&conn).await,
+                None => {
+                    let c = conn.clone();
+                    tokio::task::spawn_blocking(move || c.connect().map(|()| "ssh alias".into()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                }
+            };
+            match connected {
+                Ok(path) => {
+                    // The chosen path: logged at info by default (docs/lan-paths.md).
+                    tracing::info!(target: "hgl_ai_build::exec::route", remote = %conn.label, "connected: {path}");
                     backoff = Duration::from_secs(2);
                     every
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     tracing::warn!(remote = %conn.label, "unreachable: {e}; retrying in {backoff:?}");
                     let w = backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(300));
                     w
                 }
-                Err(_) => backoff,
             }
         };
         tokio::select! {

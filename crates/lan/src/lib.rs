@@ -210,6 +210,11 @@ impl<P: Probe> Resolver<P> {
         }
     }
 
+    /// The network looks this resolver makes.
+    pub fn probe(&self) -> &P {
+        &self.probe
+    }
+
     /// The probe deadline per step.
     pub fn step(&self) -> Duration {
         Duration::from_millis(self.lan.probe_ms)

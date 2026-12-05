@@ -135,6 +135,10 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
         }
+        // The dispatch hold (hgl-ai#1154): looked at once it clears, in order.
+        if self.hold_back(seat, st, &d).await {
+            return;
+        }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
             && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)

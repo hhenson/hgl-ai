@@ -31,12 +31,16 @@ struct Scratch(PathBuf);
 #[cfg(feature = "integration-tests")]
 impl Scratch {
     fn new(tag: &str) -> Scratch {
+        // A process-wide counter keeps concurrent tests apart (hgl-ai#306): a
+        // wall-clock stamp and the pid can coincide for two tests in the same tick.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let p = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("bus-cli-{tag}-{}-{stamp}", std::process::id()));
+            .join(format!("bus-cli-{tag}-{}-{stamp}-{n}", std::process::id()));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }
@@ -735,6 +739,7 @@ fn bridged_seats_refuse_interactive_waits() {
                 model: "gpt-6.1-sol".into(),
                 effort: None,
                 turn: None,
+                held: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
@@ -1028,6 +1033,81 @@ fn state_commands() {
     assert_eq!(bad.status.code(), Some(1));
 }
 
+/// hgl-ai#1154: `hold set|list|clear` keep `dispatch.hold` by compare-and-set; ids are
+/// never reused, and a clear names what it removes.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hold_commands() {
+    let Some(hub) = Hub::start("hold") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    assert_eq!(ok(&hub.run(&["hold", "list"])), "no dispatch hold\n");
+    let none = hub.run(&["hold", "set", "--reason", "r"]);
+    assert_eq!(none.status.code(), Some(1), "{}", err(&none));
+    let set = ok(&hub.run(&[
+        "hold",
+        "set",
+        "--host",
+        "build-1",
+        "--seat",
+        "w2",
+        "--seat",
+        "w1",
+        "--reason",
+        "storage cutover",
+        "--by",
+        "controller",
+    ]));
+    assert!(
+        set.starts_with("held #1 seats w1 w2 on build-1: storage cutover (by controller at "),
+        "{set}"
+    );
+    let j: serde_json::Value = serde_json::from_str(&ok(
+        &hub.run(&["--json", "hold", "set", "--all", "--reason", "fleet"])
+    ))
+    .unwrap();
+    assert_eq!(j["id"].as_u64(), Some(2));
+    let list = ok(&hub.run(&["hold", "list"]));
+    assert_eq!(list.lines().count(), 2, "{list}");
+    assert!(
+        list.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("#2 every seat: fleet")
+    );
+    let stored: serde_json::Value =
+        serde_json::from_str(&ok(&hub.run(&["state", "get", "dispatch.hold"]))).unwrap();
+    assert_eq!(stored["holds"].as_array().unwrap().len(), 2);
+    let missing = hub.run(&["hold", "clear", "7"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(err(&missing).contains("no hold #7"), "{}", err(&missing));
+    let cleared = ok(&hub.run(&[
+        "hold", "clear", "--host", "build-1", "--seat", "w1", "--seat", "w2",
+    ]));
+    assert!(cleared.starts_with("cleared #1 "), "{cleared}");
+    assert!(ok(&hub.run(&["hold", "clear", "2"])).starts_with("cleared #2 "));
+    assert_eq!(ok(&hub.run(&["hold", "list"])), "no dispatch hold\n");
+    let again = ok(&hub.run(&["hold", "set", "--seat", "w1", "--reason", "r"]));
+    assert!(again.starts_with("held #3 "), "{again}");
+    ok(&hub.run(&["state", "put", "dispatch.hold", "garbage"]));
+    let bad = hub.run(&["hold", "list"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        out(&bad).contains("held until it is fixed"),
+        "{}",
+        out(&bad)
+    );
+    assert!(
+        hub.run(&["hold", "set", "--seat", "w1", "--reason", "r"])
+            .status
+            .code()
+            == Some(1)
+    );
+    ok(&hub.run(&["hold", "clear", "--all"]));
+    assert_eq!(ok(&hub.run(&["hold", "list"])), "no dispatch hold\n");
+}
+
 #[cfg(feature = "integration-tests")]
 #[test]
 fn unreachable_hub_is_status_10() {
@@ -1314,6 +1394,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
                 model: "test".into(),
                 effort: None,
                 turn: None,
+                held: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 100,
@@ -2186,6 +2267,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
                 model: "gpt-6.2-sol".into(),
                 effort: None,
                 turn: None,
+                held: None,
             },
             SeatRecord {
                 profile: None,
@@ -2196,6 +2278,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
                 model: "gpt-6.2-sol".into(),
                 effort: None,
                 turn: None,
+                held: None,
             },
         ],
         memcap_gb: 32,

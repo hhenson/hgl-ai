@@ -1003,3 +1003,85 @@ fn remote_checkouts_take_turns_across_processes() {
     }
     conn.close();
 }
+
+/// Every endpoint answers with the pinned key: the resolver chooses the configured LAN
+/// endpoint.
+struct LanAnswers;
+
+impl hgl_ai_lan::Probe for LanAnswers {
+    async fn via(&self, _peer: &str) -> Option<std::net::IpAddr> {
+        None
+    }
+    async fn answers(&self, _addr: std::net::SocketAddr) -> bool {
+        true
+    }
+    async fn identity(
+        &self,
+        _peer: &str,
+        _addr: std::net::SocketAddr,
+        _s: hgl_ai_lan::Service,
+    ) -> hgl_ai_lan::Identity {
+        hgl_ai_lan::Identity::Verified
+    }
+}
+
+/// hgl-ai#1159: the master to a remote dials a verified LAN endpoint; when that master
+/// does not come up, it is forgotten and the alias (Tailscale) carries the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_master_takes_the_lan_path_and_falls_back_to_tailscale() {
+    use hgl_ai_build::exec::route::{self, Dial, Target};
+    let w = World::new();
+    let Some(conn) = w.conn() else { return };
+    // Built, not written: tracked files carry no deployment addresses.
+    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+    let lan = hgl_ai_config::lan::Lan {
+        peers: vec![hgl_ai_config::lan::Peer {
+            name: "peer-a".into(),
+            endpoints: vec![ip],
+            via: false,
+        }],
+        ..Default::default()
+    };
+    let resolver = hgl_ai_lan::Resolver::new(lan, LanAnswers);
+    let target = Target {
+        name: "peer-a".into(),
+        port: 22,
+        own: None,
+    };
+    let dial = |d: Dial| {
+        let c = conn.clone();
+        async move {
+            tokio::task::spawn_blocking(move || c.connect_via(&d))
+                .await
+                .unwrap()
+        }
+    };
+    let dials = || {
+        std::fs::read_to_string(w.state.join("dials"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let path = route::connect(&resolver, "win1", Some(&target), dial)
+        .await
+        .unwrap();
+    assert!(path.contains(&format!(": lan {ip}:22")), "{path}");
+    assert_eq!(dials(), [ip.to_string()]);
+    assert!(conn.answers(), "commands run over the LAN master");
+    conn.close();
+
+    std::fs::write(w.state.join("lan-down"), "").unwrap();
+    let path = route::connect(&resolver, "win1", Some(&target), dial)
+        .await
+        .unwrap();
+    assert!(
+        path.ends_with(&format!(": tailscale (lan {ip}:22 failed)")),
+        "{path}"
+    );
+    assert_eq!(dials(), [ip.to_string(), ip.to_string(), "alias".into()]);
+    assert!(conn.is_reachable());
+    assert!(conn.answers(), "commands run over the Tailscale master");
+    conn.close();
+}
