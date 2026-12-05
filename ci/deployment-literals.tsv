@@ -562,7 +562,7 @@ recipes/hgraph.toml	curl	1	provenance	Upstream owner of the curl 8.11.1 source a
 recipes/hgraph.toml	fmtlib	1	provenance	Upstream owner of the fmt 12.2.0 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
 recipes/hgraph.toml	gabime	1	provenance	Upstream owner of the spdlog v1.15.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
 recipes/hgraph.toml	github.com	3	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgraph.toml	hgraph	29	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgraph.toml	hgraph	23	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgraph.toml	nghttp2	1	provenance	Upstream owner of the nghttp2 v1.64.0 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS web extension wheel stages it (#1101)
 recipes/hgraph.toml	openssl	1	provenance	Upstream owner of the OpenSSL 3.5.9 release archive, pinned by its sha256, that ext-wheels builds privately for the web extension as the release does (#1101)
 recipes/hgraph.toml	simdjson	1	provenance	Upstream owner of the simdjson v4.6.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
