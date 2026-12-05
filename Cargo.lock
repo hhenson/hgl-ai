@@ -1309,6 +1309,7 @@ dependencies = [
  "hgl-ai-console",
  "hgl-ai-gh",
  "hgl-ai-install",
+ "hgl-ai-lan",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
@@ -1536,6 +1537,20 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "hgl-ai-lan"
+version = "2026.12.4"
+dependencies = [
+ "futures",
+ "hgl-ai-config",
+ "rustls",
+ "rustls-platform-verifier",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

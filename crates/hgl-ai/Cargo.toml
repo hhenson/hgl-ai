@@ -33,6 +33,7 @@ hgl-ai-owner.workspace = true
 hgl-ai-console.workspace = true
 hgl-ai-slack.workspace = true
 hgl-ai-usage.workspace = true
+hgl-ai-lan.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 serde.workspace = true
