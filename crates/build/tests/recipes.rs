@@ -149,6 +149,8 @@ fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
     assert_eq!(
         names(Platform::Windows),
         [
+            "msvc-helpers",
+            "msvc-checks",
             "wheel-msvc",
             "wheel-test-msvc",
             "ext-env-msvc",
@@ -216,16 +218,21 @@ fn hgraph_windows_wheel_enters_the_msvc_environment() {
     use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
     let r = hgraph();
-    let wheel = r.steps.iter().find(|s| s.name == "wheel-msvc").unwrap();
+    let wheel = step_of(&r, "wheel-msvc");
     let run = wheel.run_for(Platform::Windows).unwrap();
-    let env = run
-        .find("msvc-cmake.cmd -E environment")
-        .expect("adopts it");
+    let env = run.find("\nAdopt\n").expect("adopts it");
     let build = run.find("-m build --wheel").expect("builds the wheel");
     assert!(env < build, "the environment is adopted before the build");
     assert!(
         !run.contains("ctest ") && !run.starts_with("cmake "),
         "{run}"
+    );
+    let helpers = step_of(&r, "msvc-helpers")
+        .run_for(Platform::Windows)
+        .unwrap();
+    assert!(
+        helpers.contains("msvc-cmake.cmd -E environment"),
+        "{helpers}"
     );
     assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
 }
@@ -319,8 +326,8 @@ fn hgraph_windows_wheel_mirrors_the_release() {
     use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
     let r = hgraph();
-    let wheel = r.steps.iter().find(|s| s.name == "wheel-msvc").unwrap();
-    let run = wheel.run_for(Platform::Windows).unwrap();
+    let wheel = step_of(&r, "wheel-msvc");
+    let run = full_run(&r, "wheel-msvc", Platform::Windows);
     for flag in [
         "msvc-cmake.cmd -E environment",
         "CMAKE_GENERATOR = \"Ninja\"",
@@ -338,29 +345,29 @@ fn hgraph_windows_wheel_mirrors_the_release() {
         assert!(run.contains(flag), "{flag}: {run}");
     }
     assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
-    for s in [
-        wheel,
-        r.steps
-            .iter()
-            .find(|s| s.name == "wheel-test-msvc")
-            .unwrap(),
-    ] {
-        let run = s.run_for(Platform::Windows).unwrap();
-        let path = run
-            .find("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\"")
-            .unwrap_or_else(|| panic!("{}: uv's directory goes first on PATH", s.name));
-        assert!(
-            path < run.find("uv ").unwrap(),
-            "{}: before the first uv",
-            s.name
-        );
-        assert!(!s.needs().contains(&Need::Tool("uv".into())), "{}", s.name);
-    }
-    let test = r
-        .steps
-        .iter()
-        .find(|s| s.name == "wheel-test-msvc")
+    // uv's directory goes first on PATH, in the helper every other step sources, and no
+    // step needs `tool:uv`, which the non-interactive ssh PATH would fail.
+    let helpers = step_of(&r, "msvc-helpers")
+        .run_for(Platform::Windows)
         .unwrap();
+    let path = helpers
+        .find("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\"")
+        .expect("uv's directory goes first on PATH");
+    assert!(path < helpers.find("Get-Command uv").unwrap());
+    let test = step_of(&r, "wheel-test-msvc");
+    for s in &r.steps {
+        if s.applies(Platform::Windows) {
+            assert!(!s.needs().contains(&Need::Tool("uv".into())), "{}", s.name);
+            let run = s.run_for(Platform::Windows).unwrap();
+            if s.name != "msvc-helpers" && s.name != "msvc-checks" {
+                assert!(
+                    run.contains(". \"$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1\""),
+                    "{}: sources the helper",
+                    s.name
+                );
+            }
+        }
+    }
     let run = test.run_for(Platform::Windows).unwrap();
     assert!(
         run.contains("uv sync --frozen --all-extras --all-groups"),
@@ -385,6 +392,17 @@ fn step_of<'a>(r: &'a Recipe, name: &str) -> &'a hgl_ai_build::Step {
         .iter()
         .find(|s| s.name == name)
         .unwrap_or_else(|| panic!("no step {name}"))
+}
+
+/// A step's script with, on Windows, the helper functions it dot-sources.
+fn full_run(r: &Recipe, name: &str, p: hgl_ai_proto::build::Platform) -> String {
+    let mut text = step_of(r, name).run_for(p).unwrap().to_string();
+    if p == hgl_ai_proto::build::Platform::Windows {
+        for h in ["msvc-helpers", "msvc-checks"] {
+            text.push_str(step_of(r, h).run_for(p).unwrap());
+        }
+    }
+    text
 }
 
 /// hgl-ai#1101: the owner's choice "build the extensions but only test on one platform
@@ -424,7 +442,7 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
         for pkg in PACKAGES {
             let name = format!("ext-{pkg}{suffix}");
             let s = step_of(&r, &name);
-            let run = s.run_for(p).unwrap();
+            let run = full_run(&r, &name, p);
             for want in ["abi3audit", "audit_distribution.py", "--no-isolation", tag] {
                 assert!(run.contains(want), "{name}: {want}");
             }
@@ -533,9 +551,9 @@ fn hgraph_extensions_are_built_everywhere_and_tested_on_linux() {
         let win = step_of(&r, &format!("ext-{pkg}-msvc"))
             .run_for(Platform::Windows)
             .unwrap();
-        assert!(win.contains("msvc-cmake.cmd -E environment"), "{win}");
+        assert!(win.contains(&format!("\nAdopt\n")), "{win}");
         assert!(
-            win.starts_with("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\""),
+            win.trim_end().ends_with(&format!("BuildExt {pkg}")),
             "{win}"
         );
     }
@@ -697,4 +715,42 @@ fn hgraph_extension_steps_follow_the_changed_paths() {
         selected(&r, Platform::Linux, &["extensions/kafka/src/a.cpp"])
             .contains(&"wheel".to_string())
     );
+}
+
+/// hgl-ai#1101: a step to a Windows remote is one encoded PowerShell command of at most
+/// 8000 bytes, the step wrapper's environment lines included; wheel-msvc was refused at
+/// 8950. The wrapper below carries 500 characters more environment than the failed run's
+/// measured one, so a step that passes here has that margin.
+#[test]
+fn hgraph_windows_steps_fit_the_remote_command_limit() {
+    use hgl_ai_build::exec::ssh::{Dialect, MAX_COMMAND};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let dir = "C:/hgl-ai/work/jobs/20261205-063201-1cb832";
+    let env: Vec<(String, String)> = [
+        ("HGL_AI_BUILD_ID", "20261205-063201-1cb832".to_string()),
+        ("HGL_AI_SRC", format!("{dir}/src")),
+        ("HGL_AI_BUILD_DIR", format!("{dir}/build")),
+        ("CARGO_TARGET_DIR", format!("{dir}/build/cargo-target")),
+        ("TMPDIR", format!("{dir}/tmp")),
+        ("HGL_AI_MARGIN", "x".repeat(500)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    let plan = r.plan(Platform::Windows, None).unwrap();
+    assert!(plan.len() >= 10, "{} Windows steps", plan.len());
+    for s in plan {
+        let script = Dialect::PowerShell.step(
+            &format!("{dir}/src"),
+            &env,
+            s.run_for(Platform::Windows).unwrap(),
+        );
+        let command = Dialect::PowerShell.command(&script);
+        assert!(
+            command.is_ok(),
+            "{}: {command:?} (limit {MAX_COMMAND})",
+            s.name
+        );
+    }
 }

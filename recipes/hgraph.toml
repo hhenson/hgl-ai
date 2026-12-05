@@ -638,63 +638,6 @@ artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 needs = ["sdk:hgraph-python", "tool:cmake", "tool:ninja", "step:wheel-macos"]
 
 [[step]]
-name = "wheel-msvc"
-run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "wheel-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
-$venv = "$b/build-venv"
-$py = "$venv/Scripts/python.exe"
-Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue
-Run uv venv --python 3.12 $venv
-Run uv pip install --python $py --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
-foreach ($l in (& msvc-cmake.cmd -E environment)) {
-  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-}
-$env:PATH = "$venv/Scripts;$env:PATH"
-Remove-Item -Recurse -Force "$b/dist" -ErrorAction SilentlyContinue
-$env:CMAKE_GENERATOR = "Ninja"
-$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
-$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
-Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/wheel-build" --outdir "$b/dist" .
-$wheels = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
-if ($wheels.Count -ne 1) { throw "wheel-msvc: expected one hgraph wheel, found $($wheels.Count)" }
-$name = $wheels[0].Name
-if (-not $name.Contains("-cp312-abi3-")) { throw "wheel-msvc: not a cp312 abi3 wheel: $name" }
-if (-not $name.EndsWith("-win_amd64.whl")) { throw "wheel-msvc: not a win_amd64 wheel: $name" }
-Run $py tools/audit_distribution.py "$b/dist/*.whl"
-Run "$venv/Scripts/abi3audit.exe" --strict $wheels[0].FullName
-'''
-platforms = ["windows"]
-time = "90m"
-parser = "msvc"
-needs = ["tool:msvc-cmake", "tool:git"]
-
-[[step]]
-name = "wheel-test-msvc"
-run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "wheel-test-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
-$env:UV_PROJECT_ENVIRONMENT = "$b/wheel-venv"
-Run uv sync --frozen --all-extras --all-groups --no-install-workspace --python 3.12
-$wheels = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
-if ($wheels.Count -ne 1) { throw "wheel-test-msvc: expected one hgraph wheel, found $($wheels.Count)" }
-Run uv pip install --python "$b/wheel-venv/Scripts/python.exe" $wheels[0].FullName
-Run uv run --no-sync --no-build python -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
-Run uv run --no-sync --no-build python -m pytest python/tests -q -m "not wip" --junitxml="$b/pytest.xml"
-Run uv run --no-sync --no-build python tests/python_extension_consumer/check.py
-Run uv run --no-sync --no-build python tests/install_consumer/check.py
-'''
-platforms = ["windows"]
-time = "60m"
-parser = "junit"
-artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
-needs = ["step:wheel-msvc"]
-
-[[step]]
 # The extension environment on macOS: a clone of the SDK venv (APFS copy-on-write) with
 # the core wheel unpacked into its site-packages, and OpenSSL 3 from Homebrew
 # (OPENSSL_ROOT_DIR, else `brew --prefix openssl@3`), as the release pins it. The
@@ -868,34 +811,138 @@ parser = "clang"
 paths = ["CMakeLists.txt", "pyproject.toml", "uv.lock", "cmake/**", "include/**", "src/**", "python/**", "external/**", "tools/**", "extensions/fabric/**", "extensions/persistence/**"]
 needs = ["tool:cmake", "tool:ninja", "step:ext-env-macos", "step:ext-persistence-macos"]
 
+# --- Windows: the helper script, the core wheel, the extension wheels ---
+#
+# A step to a Windows remote is one encoded PowerShell command of at most 8000 bytes
+# (crates/build/src/exec/ssh.rs MAX_COMMAND), the step wrapper's environment lines
+# included, so a step's script stays near 1300 characters. The shared functions are
+# written once into the build directory by the two helper steps (the second appends)
+# and dot-sourced by the others. A unit test keeps every Windows step under the limit.
+
+[[step]]
+# The helper's first part: uv's directory first on PATH (it is not on the non-interactive
+# ssh PATH, so a tool:uv need would be not-run), Run (fails on a native exit status),
+# Adopt (the Visual Studio developer environment, which the wheel builds need because
+# they call cmake and the compiler themselves, as msvc-cmake.cmd -E environment prints
+# it), CmakeEnv (the release's Windows flags; no sccache) and the build directory.
+name = "msvc-helpers"
+run = '''
+@'
+$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "uv is not in $env:USERPROFILE\.local\bin or on PATH" }
+function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
+function Adopt {
+  foreach ($l in (& msvc-cmake.cmd -E environment)) {
+    if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+  }
+}
+function CmakeEnv {
+  $env:CMAKE_GENERATOR = "Ninja"
+  $env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
+  $env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
+}
+$b = $env:HGL_AI_BUILD_DIR
+'@ | Set-Content -Path "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
+'''
+platforms = ["windows"]
+time = "10m"
+parser = "lines"
+needs = ["tool:msvc-cmake"]
+
+[[step]]
+# The helper's second part: CheckCore (the release's name and audit checks of the core
+# wheel) and BuildExt (an extension wheel built against the core wheel, checked, audited
+# and installed). Both read $b, $py and $venv of the calling step.
+name = "msvc-checks"
+run = '''
+@'
+function CheckCore {
+  $w = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
+  if ($w.Count -ne 1) { throw "expected one hgraph wheel, found $($w.Count)" }
+  $n = $w[0].Name
+  if (-not $n.Contains("-cp312-abi3-") -or -not $n.EndsWith("-win_amd64.whl")) { throw "not a cp312 abi3 win_amd64 wheel: $n" }
+  Run $py tools/audit_distribution.py "$b/dist/*.whl"
+  Run "$venv/Scripts/abi3audit.exe" --strict $w[0].FullName
+}
+function BuildExt($p) {
+  Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
+  Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
+  $w = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
+  if ($w.Count -ne 1) { throw "expected one $p wheel, found $($w.Count)" }
+  Run $py "$b/check_wheel.py" $w[0].FullName $p win_amd64
+  Run "$venv/Scripts/abi3audit.exe" --strict $w[0].FullName
+  Run $py "extensions/$p/tools/audit_distribution.py" $w[0].FullName
+  Run uv pip install --python $py --no-deps --force-reinstall $w[0].FullName
+}
+'@ | Add-Content -Path "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
+'''
+platforms = ["windows"]
+time = "10m"
+parser = "lines"
+needs = ["step:msvc-helpers"]
+
+[[step]]
+name = "wheel-msvc"
+run = '''
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
+$venv = "$b/build-venv"
+$py = "$venv/Scripts/python.exe"
+Remove-Item -Recurse -Force $venv, "$b/dist" -ErrorAction SilentlyContinue
+Run uv venv --python 3.12 $venv
+Run uv pip install --python $py --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+Adopt
+$env:PATH = "$venv/Scripts;$env:PATH"
+CmakeEnv
+Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/wheel-build" --outdir "$b/dist" .
+CheckCore
+'''
+platforms = ["windows"]
+time = "90m"
+parser = "msvc"
+needs = ["tool:msvc-cmake", "tool:git", "step:msvc-checks"]
+
+[[step]]
+name = "wheel-test-msvc"
+run = '''
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
+$env:UV_PROJECT_ENVIRONMENT = "$b/wheel-venv"
+Run uv sync --frozen --all-extras --all-groups --no-install-workspace --python 3.12
+$w = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
+if ($w.Count -ne 1) { throw "wheel-test-msvc: expected one hgraph wheel, found $($w.Count)" }
+Run uv pip install --python "$b/wheel-venv/Scripts/python.exe" $w[0].FullName
+Run uv run --no-sync --no-build python -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
+Run uv run --no-sync --no-build python -m pytest python/tests -q -m "not wip" --junitxml="$b/pytest.xml"
+Run uv run --no-sync --no-build python tests/python_extension_consumer/check.py
+Run uv run --no-sync --no-build python tests/install_consumer/check.py
+'''
+platforms = ["windows"]
+time = "60m"
+parser = "junit"
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+needs = ["step:wheel-msvc"]
+
 [[step]]
 # The extension environment on Windows: a fresh uv environment with the pinned tools and
 # the core wheel (no test extra: the extensions are not tested here, the owner's
 # choice), and the wheel-tag check.
 name = "ext-env-msvc"
 run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-env-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
 $venv = "$b/ext-venv"
 $py = "$venv/Scripts/python.exe"
-$wheels = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
-if ($wheels.Count -ne 1) { throw "ext-env-msvc: expected one hgraph wheel, found $($wheels.Count)" }
+$w = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
+if ($w.Count -ne 1) { throw "ext-env-msvc: expected one hgraph wheel, found $($w.Count)" }
 Remove-Item -Recurse -Force $venv, "$b/ext-build" -ErrorAction SilentlyContinue
 Run uv venv --python 3.12 $venv
 Run uv pip install --python $py --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
-Run uv pip install --python $py $wheels[0].FullName
-Set-Content -Path "$b/check_wheel.py" -Value @(
-  "import sys",
-  "from pathlib import Path",
-  "from packaging.tags import Tag",
-  "from packaging.utils import parse_wheel_filename",
-  "wheel, package, platform = Path(sys.argv[1]), sys.argv[2], sys.argv[3]",
-  "name, _, _, tags = parse_wheel_filename(wheel.name)",
-  "assert name == f'hgraph-{package}', wheel.name",
-  "assert Tag('cp312', 'abi3', platform) in tags, (wheel.name, tags)"
-)
+Run uv pip install --python $py $w[0].FullName
+@'
+import sys, pathlib
+from packaging.tags import Tag
+from packaging.utils import parse_wheel_filename as parse
+name, _, _, tags = parse(pathlib.Path(sys.argv[1]).name)
+assert name == "hgraph-" + sys.argv[2] and Tag("cp312", "abi3", sys.argv[3]) in tags, (name, tags)
+'@ | Set-Content -Path "$b/check_wheel.py"
 '''
 platforms = ["windows"]
 time = "30m"
@@ -908,30 +955,15 @@ needs = ["step:wheel-msvc"]
 # which kafka and web need) comes from OPENSSL_ROOT_DIR, else the default install directory.
 name = "ext-kafka-msvc"
 run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-kafka-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
 $venv = "$b/ext-venv"
 $py = "$venv/Scripts/python.exe"
-$p = "kafka"
-foreach ($l in (& msvc-cmake.cmd -E environment)) {
-  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-}
+Adopt
 $env:PATH = "$venv/Scripts;$env:PATH"
 if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
 $env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-$env:CMAKE_GENERATOR = "Ninja"
-$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
-$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
-Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
-Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-$built = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
-if ($built.Count -ne 1) { throw "ext-$p-msvc: expected one $p wheel, found $($built.Count)" }
-Run $py "$b/check_wheel.py" $built[0].FullName $p win_amd64
-Run "$venv/Scripts/abi3audit.exe" --strict $built[0].FullName
-Run $py "extensions/$p/tools/audit_distribution.py" $built[0].FullName
-Run uv pip install --python $py --no-deps --force-reinstall $built[0].FullName
+CmakeEnv
+BuildExt kafka
 '''
 platforms = ["windows"]
 time = "90m"
@@ -944,30 +976,15 @@ needs = ["tool:msvc-cmake", "tool:git", "step:ext-env-msvc"]
 # which kafka and web need) comes from OPENSSL_ROOT_DIR, else the default install directory.
 name = "ext-analytics-msvc"
 run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-analytics-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
 $venv = "$b/ext-venv"
 $py = "$venv/Scripts/python.exe"
-$p = "analytics"
-foreach ($l in (& msvc-cmake.cmd -E environment)) {
-  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-}
+Adopt
 $env:PATH = "$venv/Scripts;$env:PATH"
 if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
 $env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-$env:CMAKE_GENERATOR = "Ninja"
-$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
-$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
-Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
-Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-$built = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
-if ($built.Count -ne 1) { throw "ext-$p-msvc: expected one $p wheel, found $($built.Count)" }
-Run $py "$b/check_wheel.py" $built[0].FullName $p win_amd64
-Run "$venv/Scripts/abi3audit.exe" --strict $built[0].FullName
-Run $py "extensions/$p/tools/audit_distribution.py" $built[0].FullName
-Run uv pip install --python $py --no-deps --force-reinstall $built[0].FullName
+CmakeEnv
+BuildExt analytics
 '''
 platforms = ["windows"]
 time = "90m"
@@ -980,30 +997,15 @@ needs = ["tool:msvc-cmake", "tool:git", "step:ext-env-msvc"]
 # which kafka and web need) comes from OPENSSL_ROOT_DIR, else the default install directory.
 name = "ext-web-msvc"
 run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-web-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
 $venv = "$b/ext-venv"
 $py = "$venv/Scripts/python.exe"
-$p = "web"
-foreach ($l in (& msvc-cmake.cmd -E environment)) {
-  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-}
+Adopt
 $env:PATH = "$venv/Scripts;$env:PATH"
 if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
 $env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-$env:CMAKE_GENERATOR = "Ninja"
-$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
-$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
-Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
-Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-$built = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
-if ($built.Count -ne 1) { throw "ext-$p-msvc: expected one $p wheel, found $($built.Count)" }
-Run $py "$b/check_wheel.py" $built[0].FullName $p win_amd64
-Run "$venv/Scripts/abi3audit.exe" --strict $built[0].FullName
-Run $py "extensions/$p/tools/audit_distribution.py" $built[0].FullName
-Run uv pip install --python $py --no-deps --force-reinstall $built[0].FullName
+CmakeEnv
+BuildExt web
 '''
 platforms = ["windows"]
 time = "90m"
@@ -1016,30 +1018,15 @@ needs = ["tool:msvc-cmake", "tool:git", "step:ext-env-msvc"]
 # which kafka and web need) comes from OPENSSL_ROOT_DIR, else the default install directory.
 name = "ext-persistence-msvc"
 run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-persistence-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
 $venv = "$b/ext-venv"
 $py = "$venv/Scripts/python.exe"
-$p = "persistence"
-foreach ($l in (& msvc-cmake.cmd -E environment)) {
-  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-}
+Adopt
 $env:PATH = "$venv/Scripts;$env:PATH"
 if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
 $env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-$env:CMAKE_GENERATOR = "Ninja"
-$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
-$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
-Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
-Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-$built = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
-if ($built.Count -ne 1) { throw "ext-$p-msvc: expected one $p wheel, found $($built.Count)" }
-Run $py "$b/check_wheel.py" $built[0].FullName $p win_amd64
-Run "$venv/Scripts/abi3audit.exe" --strict $built[0].FullName
-Run $py "extensions/$p/tools/audit_distribution.py" $built[0].FullName
-Run uv pip install --python $py --no-deps --force-reinstall $built[0].FullName
+CmakeEnv
+BuildExt persistence
 '''
 platforms = ["windows"]
 time = "90m"
@@ -1052,30 +1039,15 @@ needs = ["tool:msvc-cmake", "tool:git", "step:ext-env-msvc"]
 # which kafka and web need) comes from OPENSSL_ROOT_DIR, else the default install directory.
 name = "ext-fabric-msvc"
 run = '''
-$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
-if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "ext-fabric-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
-function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
-$b = $env:HGL_AI_BUILD_DIR
+. "$env:HGL_AI_BUILD_DIR/hgraph-msvc.ps1"
 $venv = "$b/ext-venv"
 $py = "$venv/Scripts/python.exe"
-$p = "fabric"
-foreach ($l in (& msvc-cmake.cmd -E environment)) {
-  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
-}
+Adopt
 $env:PATH = "$venv/Scripts;$env:PATH"
 if (-not $env:OPENSSL_ROOT_DIR -and (Test-Path "$env:ProgramFiles/OpenSSL-Win64")) { $env:OPENSSL_ROOT_DIR = "$env:ProgramFiles/OpenSSL-Win64" }
 $env:CMAKE_PREFIX_PATH = (& $py -c "import sysconfig; print(sysconfig.get_path('purelib'))")
-$env:CMAKE_GENERATOR = "Ninja"
-$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
-$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
-Remove-Item -Recurse -Force "$b/$p-dist" -ErrorAction SilentlyContinue
-Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/ext-build/$p/{wheel_tag}" --outdir "$b/$p-dist" "extensions/$p"
-$built = @(Get-ChildItem "$b/$p-dist" -Filter "hgraph_$p-*.whl")
-if ($built.Count -ne 1) { throw "ext-$p-msvc: expected one $p wheel, found $($built.Count)" }
-Run $py "$b/check_wheel.py" $built[0].FullName $p win_amd64
-Run "$venv/Scripts/abi3audit.exe" --strict $built[0].FullName
-Run $py "extensions/$p/tools/audit_distribution.py" $built[0].FullName
-Run uv pip install --python $py --no-deps --force-reinstall $built[0].FullName
+CmakeEnv
+BuildExt fabric
 '''
 platforms = ["windows"]
 time = "90m"
