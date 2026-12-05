@@ -30,11 +30,16 @@
 //! 143, never with a status that passes for a finished run, and
 //! [`CapOutcome::report`] says what happened.
 //!
+//! Before a run, the soft `RLIMIT_NOFILE` is raised to the hard limit (clamped to
+//! the kernel's ceiling on macOS) so the tree inherits it: parallel steps exhaust a
+//! 1024 login or service default long before the host's allowance ([`nofile`]).
+//!
 //! [`run`] is the blocking entry point of `hgl-ai cap`. Other crates wrap a
 //! [`std::process::Command`] in a [`CapCommand`], [`spawn`](CapCommand::spawn)
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
 
+pub mod nofile;
 pub mod procs;
 
 use std::collections::{HashMap, HashSet};
@@ -1287,6 +1292,13 @@ pub fn run(spec: &CapSpec, argv: &[OsString]) -> io::Result<i32> {
 
 /// [`run`] with an explicit method.
 pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result<i32> {
+    // Steps inherit this limit: parallel test and build steps exhaust a low soft
+    // RLIMIT_NOFILE even when the host allows far more (hgl-ai#1157, hgl-ai#1146).
+    if let Err(e) = nofile::raise() {
+        eprintln!(
+            "{PREFIX}: cannot raise the soft file-descriptor limit ({e}); steps keep the current limit"
+        );
+    }
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,

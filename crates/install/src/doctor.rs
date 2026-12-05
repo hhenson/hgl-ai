@@ -1066,6 +1066,13 @@ pub async fn run_with(
                             format!("check the builder service as {user}"),
                         )
                     });
+                    if active
+                        && matches_user
+                        && let Some(pid) = systemd_main_pid(sys, &s.unit())
+                        && let Some(check) = nofile_check(sys, s, pid)
+                    {
+                        out.push(check);
+                    }
                     continue;
                 }
                 if Some(user) != me.as_deref() {
@@ -1093,6 +1100,10 @@ pub async fn run_with(
                         };
                         sys.query(&cmd.timeout(PROBE)).ok().filter(|o| o.ok())
                     });
+                    let pids = result
+                        .as_ref()
+                        .map(|o| active_pids(&o.stdout))
+                        .unwrap_or_default();
                     out.push(match result {
                         Some(o)
                             if o.stdout.lines().any(|l| {
@@ -1121,6 +1132,11 @@ pub async fn run_with(
                             None,
                         ),
                     });
+                    for pid in pids {
+                        if let Some(check) = nofile_check(sys, s, pid) {
+                            out.push(check);
+                        }
+                    }
                     continue;
                 }
             }
@@ -1208,6 +1224,16 @@ pub async fn run_with(
                     format!("{why}: root opens it in the server user's home (hgl-ai#63)"),
                     crate::system::LOG_UPGRADE,
                 ));
+            }
+            if st == State::Running && matches!(s, Service::Bridge | Service::Builder) {
+                let pid = if use_system {
+                    systemd_main_pid(sys, &s.unit())
+                } else {
+                    service::running_pid(sys, s)
+                };
+                if let Some(check) = pid.and_then(|pid| nofile_check(sys, s, pid)) {
+                    out.push(check);
+                }
             }
         }
         if let Some(con) = &c.console {
@@ -1634,6 +1660,36 @@ fn active_units(show: &str) -> Vec<String> {
         .collect()
 }
 
+/// The main PIDs in `systemctl show` output blocks whose state is active.
+fn active_pids(show: &str) -> Vec<u32> {
+    show.split("\n\n")
+        .filter(|block| block.lines().any(|l| l.trim() == "ActiveState=active"))
+        .filter_map(|block| {
+            block
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("MainPID="))
+                .and_then(|p| p.parse().ok())
+                .filter(|p| *p > 0)
+        })
+        .collect()
+}
+
+/// The main PID systemd reports for `unit` under the system manager (Linux).
+fn systemd_main_pid(sys: &dyn System, unit: &str) -> Option<u32> {
+    if sys.env().os != crate::Os::Linux {
+        return None;
+    }
+    sys.query(
+        &Cmd::new("systemctl")
+            .args(["show", "--property=MainPID", "--value", unit])
+            .timeout(PROBE),
+    )
+    .ok()
+    .filter(|o| o.ok())
+    .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+    .filter(|pid| *pid > 0)
+}
+
 fn bridge_running_detail(
     sys: &dyn System,
     hosts: &[hgl_ai_proto::HostRecord],
@@ -1786,6 +1842,60 @@ mod tests {
             Some(200)
         );
         assert_eq!(parse_df("garbage"), None);
+    }
+
+    #[test]
+    fn parses_proc_nofile_limits() {
+        let text = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max open files            1024                 524288               files
+Max locked memory         8388608              8388608              bytes
+";
+        assert_eq!(parse_nofile_limits(text), Some((1024, 524288)));
+        assert_eq!(
+            parse_nofile_limits("Max open files unlimited unlimited files"),
+            Some((u64::MAX, u64::MAX))
+        );
+        assert_eq!(parse_nofile_limits("nothing to see"), None);
+    }
+
+    /// hgl-ai#1157: the daemons raise their own soft limit at startup; doctor reports a
+    /// running one that still has a soft limit below its hard limit.
+    #[tokio::test]
+    async fn doctor_reports_a_low_soft_file_descriptor_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let path = PathBuf::from("/proc/42/limits");
+        let set = |limits: &str| {
+            f.system_files
+                .borrow_mut()
+                .insert(path.clone(), limits.into());
+            f.on(|c: &Cmd| {
+                let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                match (c.program.as_str(), a.as_slice()) {
+                    ("systemctl", [_, "is-active", _]) => Output::success("active\n"),
+                    ("systemctl", args) if args.contains(&"--property=MainPID") => {
+                        Output::success("42\n")
+                    }
+                    _ => Output::success(""),
+                }
+            });
+        };
+        set("Max open files            1024                 524288               files\n");
+        let cs = run(&f, &FakeHub::up()).await;
+        for name in ["bridge file descriptors", "builder file descriptors"] {
+            let c = check(&cs, name).unwrap_or_else(|| panic!("no check {name}"));
+            assert_eq!(c.level, Level::Warn, "{c:?}");
+            assert!(c.detail.contains("soft 1024, hard 524288"), "{c:?}");
+            assert!(c.fix.as_deref().unwrap().contains("restart"), "{c:?}");
+        }
+        // The daemon raised the limit at startup: every descriptor the host allows.
+        set("Max open files            524288               524288               files\n");
+        let cs = run(&f, &FakeHub::up()).await;
+        for name in ["bridge file descriptors", "builder file descriptors"] {
+            let c = check(&cs, name).unwrap_or_else(|| panic!("no check {name}"));
+            assert_eq!(c.level, Level::Ok, "{c:?}");
+        }
     }
 
     #[test]
@@ -2519,13 +2629,17 @@ mod tests {
         let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
         cfg.builder.user = Some("builder".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.system_files.borrow_mut().insert(
+            PathBuf::from("/proc/42/limits"),
+            "Max open files            1024                 524288               files\n".into(),
+        );
         f.on(
             |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
                 ("id", Some("-un")) => Output::success("agents\n"),
                 ("id", _) => Output::success("1001\n"),
-                ("systemctl", Some("--user")) => {
-                    Output::success("LoadState=loaded\nActiveState=active\n")
-                }
+                ("systemctl", Some("--user")) => Output::success(
+                    "Id=hgl-ai-builder.service\nLoadState=loaded\nActiveState=active\nMainPID=42\n",
+                ),
                 ("systemctl", _) => Output::success("LoadState=not-found\nActiveState=inactive\n"),
                 _ => Output::success(""),
             },
@@ -2534,6 +2648,10 @@ mod tests {
         assert!(cs.iter().any(|c| c.name == "service builder"
             && c.level == Level::Ok
             && c.detail.contains("user builder")));
+        // The check reads the other user's process through /proc, not this process's limit.
+        let c = check(&cs, "builder file descriptors").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("soft 1024, hard 524288"), "{c:?}");
     }
 
     #[tokio::test]
@@ -2616,7 +2734,9 @@ mod tests {
                 "hgl-ai-builder-next.service, PID 42"
             ]
         );
+        assert_eq!(active_pids(&both), [7, 42]);
         assert!(active_units("LoadState=loaded\nActiveState=active\n").is_empty());
+        assert!(active_pids("LoadState=loaded\nActiveState=active\n").is_empty());
     }
 
     #[tokio::test]

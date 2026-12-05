@@ -20,6 +20,50 @@ pub(super) fn parse_df(out: &str) -> Option<u64> {
     Some(kb.saturating_mul(1024) / 1_000_000_000)
 }
 
+/// The soft and hard `RLIMIT_NOFILE` in `/proc/<pid>/limits`; `unlimited` is forever.
+pub(super) fn parse_nofile_limits(text: &str) -> Option<(u64, u64)> {
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("Max open files"))?;
+    let mut fields = line.split_whitespace();
+    let value = |f: Option<&str>| match f? {
+        "unlimited" => Some(u64::MAX),
+        v => v.parse().ok(),
+    };
+    // "Max open files <soft> <hard> files".
+    let _ = (fields.next(), fields.next(), fields.next());
+    Some((value(fields.next())?, value(fields.next())?))
+}
+
+/// A running bridge or builder whose soft `RLIMIT_NOFILE` is below its hard limit: its
+/// steps inherit the soft limit, and parallel steps exhaust it (hgl-ai#1157, #1146).
+/// Linux only: neither launchd nor `ps` reports another process's limits, and the
+/// daemons raise their own limit at startup.
+pub(super) fn nofile_check(sys: &dyn System, s: Service, pid: u32) -> Option<Check> {
+    if sys.env().os != crate::Os::Linux {
+        return None;
+    }
+    let path = PathBuf::from(format!("/proc/{pid}/limits"));
+    let (soft, hard) = parse_nofile_limits(&sys.read_to_string(&path).ok()?)?;
+    let name = format!("{} file descriptors", s.short());
+    Some(if soft < hard {
+        Check::warn(
+            name,
+            format!(
+                "soft {soft}, hard {hard}; a step inherits the soft limit and parallel steps can \
+                 exhaust it"
+            ),
+            format!(
+                "restart the {} service: this version raises its soft limit to the hard limit at \
+                 startup",
+                s.short()
+            ),
+        )
+    } else {
+        Check::ok(name, format!("soft {soft}, hard {hard}"))
+    })
+}
+
 /// Where this user's agent CLIs are: the caller's `PATH`, then the one the bridge's unit
 /// records (what turns run with), then `~/.local/bin`. A plain `sudo -u NAME` resets
 /// `PATH`, so the caller's alone can miss them.
