@@ -292,8 +292,11 @@ impl Executor for OfflineFetch {
     ) -> Result<(), hgl_ai_build::exec::HostError> {
         self.inner.cleanup(ws)
     }
-    fn clean_all(&self) -> Result<(), hgl_ai_build::exec::HostError> {
-        self.inner.clean_all()
+    fn clean_all(
+        &self,
+        keep: &std::collections::BTreeSet<String>,
+    ) -> Result<(), hgl_ai_build::exec::HostError> {
+        self.inner.clean_all(keep)
     }
     fn cargo_cache_slots(&self) -> Result<Vec<String>, hgl_ai_build::exec::HostError> {
         self.inner.cargo_cache_slots()

@@ -1,0 +1,232 @@
+//! The runs a lane's builder processes execute now, on this host's disk (hgl-ai#1122).
+//!
+//! During a handover an outgoing builder finishes its runs while the incoming one takes
+//! new jobs; both use the same job, log and cache roots. `<logs>.live/<run id>` is held
+//! with `flock` by the process executing that run and names its process and the job
+//! directories it uses. A process knows its own runs; every other held file is another
+//! process's, and a file nobody holds is left by a process that is gone. The lock goes with
+//! the process, so a crash leaves nothing that looks live.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::lock::FileLock;
+
+/// Serializes adding a job directory with the startup cleanup of job directories.
+const GATE: &str = ".gate";
+
+pub struct Live {
+    dir: PathBuf,
+    own: Mutex<BTreeSet<String>>,
+}
+
+/// One run of this process, registered until dropped.
+pub struct Run {
+    live: Arc<Live>,
+    id: String,
+    lock: FileLock,
+    dirs: Vec<String>,
+}
+
+/// What other processes of the lane are running now.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Others {
+    /// Run id to the PID executing it.
+    pub runs: BTreeMap<String, u32>,
+    /// The job directories they use (names under `jobs/`).
+    pub dirs: BTreeSet<String>,
+}
+
+impl Others {
+    /// The outgoing process, where one runs anything: its PID and its runs.
+    pub fn outgoing(&self) -> Option<(u32, u32)> {
+        let pid = self.runs.values().copied().max()?;
+        Some((pid, self.runs.len() as u32))
+    }
+}
+
+impl Live {
+    /// The registry of the lane whose logs are in `logs`.
+    pub fn new(logs: &Path) -> Arc<Live> {
+        Arc::new(Live {
+            dir: logs.with_extension("live"),
+            own: Mutex::default(),
+        })
+    }
+
+    fn content(&self, dirs: &[String]) -> Vec<u8> {
+        let mut s = format!("pid {}\n", std::process::id());
+        for d in dirs {
+            s.push_str(d);
+            s.push('\n');
+        }
+        s.into_bytes()
+    }
+
+    /// Hold run `id` for this process.
+    pub fn register(self: &Arc<Self>, id: &str) -> io::Result<Run> {
+        hgl_ai_proto::build::check_build_id(id)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let path = self.dir.join(id);
+        let lock = loop {
+            match FileLock::try_lock(&path)? {
+                // A stale file removed between our open and our lock: open the new one.
+                Some(l) if !l.is_at(&path) => continue,
+                Some(l) => break l,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("run {id} is held by another builder process"),
+                    ));
+                }
+            }
+        };
+        lock.rewrite(&self.content(&[]))?;
+        self.own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string());
+        Ok(Run {
+            live: self.clone(),
+            id: id.to_string(),
+            lock,
+            dirs: Vec::new(),
+        })
+    }
+
+    /// Exclude [`Self::add_dir`] while the caller cleans job directories.
+    pub fn gate(&self) -> io::Result<FileLock> {
+        FileLock::lock(&self.dir.join(GATE))
+    }
+
+    /// Record that `run` uses job directory `name`, before it is created.
+    pub fn add_dir(&self, run: &mut Run, name: &str) -> io::Result<()> {
+        if run.dirs.iter().any(|d| d == name) {
+            return Ok(());
+        }
+        let _gate = self.gate()?;
+        run.dirs.push(name.to_string());
+        run.lock.rewrite(&self.content(&run.dirs))
+    }
+
+    /// The runs other processes hold. Files no process holds are removed.
+    pub fn others(&self) -> io::Result<Others> {
+        let mut out = Others::default();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        let own = self.own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if hgl_ai_proto::build::check_build_id(&id).is_err() || own.contains(&id) {
+                continue;
+            }
+            let path = entry.path();
+            match FileLock::try_lock(&path)? {
+                Some(stale) => {
+                    if stale.is_at(&path) {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                None => {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let mut lines = text.lines();
+                    let pid = lines
+                        .next()
+                        .and_then(|l| l.strip_prefix("pid "))
+                        .and_then(|p| p.trim().parse().ok())
+                        .unwrap_or(0);
+                    out.dirs
+                        .extend(lines.filter(|l| !l.is_empty()).map(str::to_string));
+                    out.runs.insert(id, pid);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Run {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Removed while still held: a reader that opened it first finds it gone or held.
+        if self.lock.is_at(&self.live.dir.join(&self.id)) {
+            let _ = std::fs::remove_file(self.live.dir.join(&self.id));
+        }
+        self.live
+            .own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "20261205-100000-aaaaaa";
+    const B: &str = "20261205-100001-bbbbbb";
+
+    /// Two registries on one directory stand for two processes: each sees the other's
+    /// runs and directories, never its own, and a released run is gone for both.
+    #[test]
+    fn each_process_sees_only_the_others_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("lab1");
+        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
+        let mut a = outgoing.register(A).unwrap();
+        outgoing.add_dir(&mut a, "cache-lab1.linux-x").unwrap();
+        outgoing.add_dir(&mut a, &format!("{A}-r1")).unwrap();
+        let b = incoming.register(B).unwrap();
+        let seen = incoming.others().unwrap();
+        assert_eq!(
+            seen.runs,
+            BTreeMap::from([(A.to_string(), std::process::id())])
+        );
+        assert_eq!(
+            seen.dirs,
+            BTreeSet::from(["cache-lab1.linux-x".to_string(), format!("{A}-r1")])
+        );
+        assert_eq!(seen.outgoing(), Some((std::process::id(), 1)));
+        assert_eq!(
+            outgoing.others().unwrap().runs.keys().collect::<Vec<_>>(),
+            [B]
+        );
+        assert!(incoming.register(A).is_err(), "one process per run");
+        drop(a);
+        assert_eq!(incoming.others().unwrap(), Others::default());
+        assert_eq!(incoming.others().unwrap().outgoing(), None);
+        drop(b);
+        assert!(std::fs::read_dir(logs.with_extension("live"))
+            .unwrap()
+            .flatten()
+            .all(|e| e.file_name() == GATE));
+    }
+
+    /// A file left by a process that is gone (no lock on it) is not a live run.
+    #[test]
+    fn a_file_nobody_holds_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("lab1");
+        let dir = logs.with_extension("live");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(A), "pid 1\njob\n").unwrap();
+        let live = Live::new(&logs);
+        assert_eq!(live.others().unwrap(), Others::default());
+        assert!(!dir.join(A).exists());
+        live.register(A).unwrap();
+    }
+}

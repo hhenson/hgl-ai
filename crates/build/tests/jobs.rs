@@ -71,6 +71,8 @@ struct Rig {
     bus: Arc<Bus>,
     heads: [String; 2],
     stop: tokio::sync::watch::Sender<bool>,
+    /// SIGHUP: hand the lanes over (hgl-ai#1122).
+    hup: tokio::sync::watch::Sender<bool>,
     svc: Option<tokio::task::JoinHandle<Result<(), service::ServiceError>>>,
     cfg: hgl_ai_config::Config,
     settings: Settings,
@@ -250,10 +252,19 @@ impl Rig {
                 });
                 f
             }),
+            wait_for_outgoing: false,
+            handover_timeout: None,
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
+        let (hup, hup_rx) = tokio::sync::watch::channel(false);
         let lane = lanes[0].clone();
-        let svc = tokio::spawn(service::serve(svc_bus, lanes, settings.clone(), rx));
+        let svc = tokio::spawn(service::serve_with_handover(
+            svc_bus,
+            lanes,
+            settings.clone(),
+            rx,
+            hup_rx,
+        ));
         Some(Rig {
             lane,
             cut,
@@ -266,6 +277,7 @@ impl Rig {
             bus,
             heads: [heads[0].clone(), heads[1].clone()],
             stop,
+            hup,
             svc: Some(svc),
         })
     }
@@ -343,6 +355,35 @@ impl Rig {
             rx,
         ));
         (tx, h)
+    }
+
+    /// The incoming builder of a handover, with configuration `cfg` (as its service
+    /// manager starts it: waiting for the outgoing one to give up the label).
+    fn incoming(
+        &self,
+        cfg: &hgl_ai_config::Config,
+        timeout: Option<Duration>,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<(), service::ServiceError>>,
+    ) {
+        let lanes = service::lanes(cfg, PathBuf::from("ssh")).unwrap();
+        let settings = Settings {
+            wait_for_outgoing: true,
+            handover_timeout: timeout,
+            ..self.settings.clone()
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (hup, hup_rx) = tokio::sync::watch::channel(false);
+        let h = tokio::spawn(service::serve_with_handover(
+            self.bus.clone(),
+            lanes,
+            settings,
+            rx,
+            hup_rx,
+        ));
+        (tx, hup, h)
     }
 
     /// Stop the builder service; the hub stays.
@@ -1772,4 +1813,217 @@ time = "2m"
     );
     assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
     r.stop().await;
+}
+
+/// Wait for `cond` with a generous watchdog (no timing assertion).
+async fn until<F: std::future::Future<Output = bool>>(what: &str, mut cond: impl FnMut() -> F) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cond().await {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The recipe of the handover tests: `long` waits for a file, `quick` does not; both
+/// log the SDK prefix the builder gives them and the build id, one line per run.
+fn handover_recipe(root: &Path) -> String {
+    let marks = root.join("marks");
+    let go = root.join("go");
+    format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nneeds = [\"sdk:demo\"]\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID $HGL_SDK_DEMO\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nneeds = [\"sdk:demo\"]\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID $HGL_SDK_DEMO\\\" >> {m} && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    )
+}
+
+fn marks(r: &Rig) -> Vec<String> {
+    std::fs::read_to_string(r.root.join("marks"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The job directories run `id` holds, from this host's run registry.
+fn job_dirs(r: &Rig, id: &str) -> Vec<String> {
+    let path = r.root.join("work/builder/logs/lab1.live").join(id);
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// hgl-ai#1122, the issue's proof: with a long build running, the builder's configuration
+/// changes (`[builder.sdk]`) and it hands over. The running build finishes and passes in
+/// the outgoing process; a build queued during the handover runs on the incoming one with
+/// the new configuration, beside it (both within `concurrency` 2); the label is `active`
+/// throughout and its record names the outgoing builder while it finishes; no job runs
+/// twice and the two use different cache slots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
+    let Some(mut r) = Rig::start_with(Opts {
+        concurrency: Some(2),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (old, new) = (r.root.join("sdk-old"), r.root.join("sdk-new"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    // The outgoing builder was started with the old prefix; restart it so it has one.
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.sdk.insert("demo".into(), old.display().to_string());
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &handover_recipe(&r.root), None)
+        .await
+        .unwrap();
+
+    let mut long = r.job("20261205-090000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send(&long).await;
+    until("the long build did not start", || async {
+        marks(&r).iter().any(|m| m.starts_with("long "))
+    })
+    .await;
+    let outgoing_dirs = job_dirs(&r, &long.id);
+    assert_eq!(outgoing_dirs.len(), 1, "{outgoing_dirs:?}");
+
+    // The new configuration, in the incoming builder, which waits for the label.
+    let mut next = r.cfg.clone();
+    next.builder.sdk.insert("demo".into(), new.display().to_string());
+    let (in_stop, _in_hup, incoming) = r.incoming(&next, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not take the label", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.outgoing.as_ref().is_some_and(|o| o.jobs == 1))
+    })
+    .await;
+
+    let mut quick = r.job("20261205-090001-bbbbbb", &r.heads[1]);
+    quick.steps = Some(vec!["quick".into()]);
+    r.send(&quick).await;
+    let mut states = Vec::new();
+    let quick_done = r.receipt(&quick.id).await;
+    assert_eq!(quick_done.status, BuildStatus::Pass, "{quick_done:?}");
+    for b in r.bus.builders().await.unwrap() {
+        states.push(b.state.clone());
+        assert!(b.busy <= b.slots, "{b:?}");
+    }
+    // Queued during the handover: the incoming builder ran it, beside the long one.
+    let m = marks(&r);
+    assert!(
+        m.contains(&format!("quick {} {}", quick.id, new.display())),
+        "{m:?}"
+    );
+    assert!(
+        !m.iter().any(|l| l.starts_with("long ") && l.ends_with(&*new.display().to_string())),
+        "{m:?}"
+    );
+    assert!(r.svc.as_ref().is_some_and(|h| !h.is_finished()), "the outgoing builder still runs");
+    // The incoming build neither reused nor removed the slot the outgoing one holds.
+    assert!(outgoing_dirs[0].starts_with("cache-"), "{outgoing_dirs:?}");
+    let held = r.root.join("work/builder/jobs").join(&outgoing_dirs[0]);
+    assert!(held.join("src/f.txt").is_file(), "{}", held.display());
+
+    std::fs::write(r.root.join("go"), "").unwrap();
+    let long_done = r.receipt(&long.id).await;
+    assert_eq!(long_done.status, BuildStatus::Pass, "{long_done:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .expect("the outgoing builder ends once its builds are done");
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    until("the incoming builder still names an outgoing one", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "lab1" && b.outgoing.is_none())
+    })
+    .await;
+    for b in r.bus.builders().await.unwrap() {
+        states.push(b.state.clone());
+    }
+    assert!(states.iter().all(|s| s == "active"), "{states:?}");
+
+    // Each job ran once, in one process, in its own slot.
+    let m = marks(&r);
+    assert_eq!(m.iter().filter(|l| l.contains(&long.id)).count(), 1, "{m:?}");
+    assert_eq!(m.iter().filter(|l| l.contains(&quick.id)).count(), 1, "{m:?}");
+    assert!(
+        m.contains(&format!("long {} {}", long.id, old.display())),
+        "{m:?}"
+    );
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}
+
+/// hgl-ai#1122 item 7: at the handover deadline the outgoing builder stops its running
+/// build, which ends `stopped` (the sender may run it again), and the builder ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_handover_deadline_stops_the_outgoing_builds() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let sdk = r.root.join("sdk-old");
+    std::fs::create_dir_all(&sdk).unwrap();
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.sdk.insert("demo".into(), sdk.display().to_string());
+    let (stop, hup, outgoing) = r.incoming(&cfg, Some(Duration::from_secs(1)));
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &handover_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let mut long = r.job("20261205-091000-cccccc", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send(&long).await;
+    until("the long build did not start", || async {
+        marks(&r).iter().any(|m| m.starts_with("long "))
+    })
+    .await;
+    let _ = r.hup.send(true);
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Stopped, "{s:?}");
+    assert!(
+        s.reason.as_deref().is_some_and(|w| w.contains("handover deadline")),
+        "{s:?}"
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|b| b.label == "lab1")
+            .map(|b| b.state.as_str())
+            .collect::<Vec<_>>(),
+        ["active"],
+        "the label stays active for the incoming builder"
+    );
 }

@@ -218,16 +218,21 @@ impl Dialect {
     }
 
     fn cache_slots(self, path: &str) -> String {
+        self.dirs(path, "cache-*")
+    }
+
+    /// The names of the directories in `path` matching `pattern` (a literal glob).
+    fn dirs(self, path: &str, pattern: &str) -> String {
         let p = self.quote(path);
         match self {
             Dialect::PowerShell => format!(
                 "if (!(Test-Path -LiteralPath {p} -ErrorAction Stop)) {{ exit 0 }}\n\
-                 Get-ChildItem -LiteralPath {p} -Directory -Force -Filter 'cache-*' -ErrorAction Stop | ForEach-Object {{ $_.Name }}"
+                 Get-ChildItem -LiteralPath {p} -Directory -Force -Filter '{pattern}' -ErrorAction Stop | ForEach-Object {{ $_.Name }}"
             ),
             Dialect::Posix => format!(
                 "if [ ! -e {p} ]; then exit 0; fi\n\
                  cd {p} || exit 1\n\
-                 find . ! -name . -prune -type d -name 'cache-*' -exec printf '%s\\0' {{}} +"
+                 find . ! -name . -prune -type d -name '{pattern}' -exec printf '%s\\0' {{}} +"
             ),
         }
     }
@@ -1017,6 +1022,26 @@ impl ShellExecutor {
         }
     }
 
+    /// Run a [`Dialect::dirs`] listing of `dir`: the directory names.
+    fn list_dirs(&self, listing: &str, dir: &str) -> Result<Vec<String>, HostError> {
+        let out = self.exec(listing, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "listing {dir}: {}",
+                last_line(out.stderr.as_bytes())
+            )));
+        }
+        Ok(match self.dialect {
+            Dialect::Posix => out
+                .stdout
+                .split('\0')
+                .filter_map(|name| name.strip_prefix("./"))
+                .map(str::to_string)
+                .collect(),
+            Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
+        })
+    }
+
     fn kill_orphans(&self) -> Result<(), HostError> {
         let pids = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
         for (n, pid) in pids.iter().enumerate() {
@@ -1453,30 +1478,25 @@ impl Executor for Ssh {
         remove_job(self, ws)
     }
 
-    fn clean_all(&self) -> Result<(), HostError> {
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
         self.kill_orphans()?;
-        self.remove(&format!("{}/jobs", self.work_dir))
+        let jobs = format!("{}/jobs", self.work_dir);
+        if keep.is_empty() {
+            return self.remove(&jobs);
+        }
+        // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
+        for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
+            if !keep.contains(&name) {
+                self.remove(&format!("{jobs}/{name}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
         let dir = self.cargo_cache_dir();
-        let out = self.exec(&self.dialect.cache_slots(&dir), SHORT)?;
-        if !out.ok {
-            return Err(HostError::Failed(format!(
-                "listing Cargo cache {dir}: {}",
-                last_line(out.stderr.as_bytes())
-            )));
-        }
-        Ok(match self.dialect {
-            Dialect::Posix => out
-                .stdout
-                .split('\0')
-                .filter_map(|name| name.strip_prefix("./"))
-                .map(str::to_string)
-                .collect(),
-            Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
-        })
+        self.list_dirs(&self.dialect.cache_slots(&dir), &dir)
     }
 
     fn cargo_cache_path(&self, slot: &str) -> String {

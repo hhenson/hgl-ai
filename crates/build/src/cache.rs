@@ -1,6 +1,11 @@
 //! A builder's Cargo intermediate cache. Each slot has a stable checkout path and
 //! one owner from before checkout through cleanup. An interrupted slot is discarded
 //! instead of being lent to a build that could overlap a surviving process.
+//!
+//! An outgoing and an incoming builder share the index during a handover (hgl-ai#1122):
+//! the owner of a slot holds `<id>.lock` with `flock` from reservation to release, and
+//! eviction holds it while it deletes, so neither process lends or evicts a slot the
+//! other uses. `.index.lock` orders reading and writing the records across processes.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,9 +19,9 @@ use hgl_ai_proto::build::{builder_inbox, check_build_id, new_build_id};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::{Executor, HostError};
+use crate::lock::FileLock;
 
 pub(crate) struct Cache {
-    // The builder's service lease excludes other processes from this index.
     index: PathBuf,
     namespace: String,
     limit: u64,
@@ -54,6 +59,8 @@ pub(crate) struct Lease {
     previous_bytes: Option<u64>,
     released: bool,
     pub path: String,
+    /// Held until the slot is released: no other process lends or evicts it.
+    slot: Option<FileLock>,
 }
 
 impl Cache {
@@ -73,23 +80,35 @@ impl Cache {
             return Ok(None);
         }
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let _index = self.lock_index()?;
         let entries = self.entries()?;
-        let warm = entries.iter().rev().find(|e| {
+        let mut warm = None;
+        for e in entries.iter().rev().filter(|e| {
             !live.contains(&e.id)
                 && e.record
                     .as_ref()
                     .is_some_and(|r| r.repo == repo && r.reusable())
-        });
-        let id = warm.map_or_else(
-            || loop {
-                let id = new_build_id();
-                if entries.iter().all(|e| e.id != id) {
-                    break id;
-                }
-            },
-            |e| e.id.clone(),
-        );
-        let previous_bytes = warm.and_then(|e| e.record.as_ref()?.bytes);
+        }) {
+            if let Some(held) = self.try_slot(&e.id)? {
+                warm = Some((e, held));
+                break;
+            }
+        }
+        let (id, previous_bytes, slot) = match warm {
+            Some((e, held)) => (e.id.clone(), e.record.as_ref().and_then(|r| r.bytes), held),
+            None => {
+                let id = loop {
+                    let id = new_build_id();
+                    if entries.iter().all(|e| e.id != id) {
+                        break id;
+                    }
+                };
+                let held = self.try_slot(&id)?.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::AlreadyExists, "a new slot is held")
+                })?;
+                (id, None, held)
+            }
+        };
         let path = ex.cargo_cache_path(&self.slot_name(&id));
         self.write(&id, repo, previous_bytes, true)?;
         live.insert(id.clone());
@@ -100,7 +119,23 @@ impl Cache {
             previous_bytes,
             released: false,
             path,
+            slot: Some(slot),
         }))
+    }
+
+    /// Hold the cross-process index lock (records read and written under it).
+    fn lock_index(&self) -> io::Result<FileLock> {
+        FileLock::lock(&self.index.join(".index.lock"))
+    }
+
+    fn slot_lock_path(&self, id: &str) -> PathBuf {
+        self.index.join(id).with_extension("lock")
+    }
+
+    /// Hold slot `id`, or `None` when another process (or lease) holds it. Called under
+    /// the index lock, which also orders the removal of its lock file.
+    fn try_slot(&self, id: &str) -> io::Result<Option<FileLock>> {
+        FileLock::try_lock(&self.slot_lock_path(id))
     }
 
     fn slot_name(&self, id: &str) -> String {
@@ -211,14 +246,18 @@ impl Cache {
     ) -> Result<(), HostError> {
         let mut failed = BTreeSet::new();
         let mut error = None;
-        while let Some(id) = self
+        while let Some((id, _held)) = self
             .next_eviction(&failed, over_limit_only)
             .map_err(index_error)?
         {
             let slot = self.slot_name(&id);
             let result = remove(&slot).and_then(|()| {
                 let _live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-                fs::remove_file(self.record_path(&id)).map_err(index_error)
+                let _index = self.lock_index().map_err(index_error)?;
+                fs::remove_file(self.record_path(&id)).map_err(index_error)?;
+                // Still held, under the index lock: nobody else has it open.
+                let _ = fs::remove_file(self.slot_lock_path(&id));
+                Ok(())
             });
             match result {
                 Ok(()) => (),
@@ -237,32 +276,44 @@ impl Cache {
         &self,
         failed: &BTreeSet<String>,
         over_limit_only: bool,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<Option<(String, FileLock)>> {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let _index = self.lock_index()?;
         let entries = self.entries()?;
-        let idle = entries.iter().filter(|e| !live.contains(&e.id));
+        // Idle: no lease of this process nor of another one (an outgoing or incoming
+        // builder) holds it.
+        let mut idle = Vec::new();
+        for e in entries.iter().filter(|e| !live.contains(&e.id)) {
+            if let Some(held) = self.try_slot(&e.id)? {
+                idle.push((e, held));
+            }
+        }
         let used = idle
-            .clone()
-            .filter_map(|e| e.record.as_ref()?.bytes)
+            .iter()
+            .filter_map(|(e, _)| e.record.as_ref()?.bytes)
             .fold(0u64, u64::saturating_add);
         if over_limit_only && used <= self.limit {
             return Ok(None);
         }
-        let mut candidates = idle.filter(|e| !failed.contains(&e.id));
-        let mut candidate = candidates
-            .clone()
-            .find(|e| !e.record.as_ref().is_some_and(Record::reusable));
+        let open = |(_, (e, _)): &(usize, &(&Entry, FileLock))| !failed.contains(&e.id);
+        let mut candidate = idle
+            .iter()
+            .enumerate()
+            .filter(open)
+            .find(|(_, (e, _))| !e.record.as_ref().is_some_and(Record::reusable))
+            .map(|(i, _)| i);
         if candidate.is_none() && used > self.limit {
-            candidate = candidates.next();
+            candidate = idle.iter().enumerate().find(open).map(|(i, _)| i);
         }
-        if let Some(entry) = candidate
-            && let Some(r) = &entry.record
+        let Some(i) = candidate else { return Ok(None) };
+        let (entry, held) = idle.swap_remove(i);
+        if let Some(r) = &entry.record
             && r.reusable()
         {
             // A partial or interrupted deletion must never leave a reusable slot.
             self.write(&entry.id, &r.repo, r.bytes, true)?;
         }
-        Ok(candidate.map(|e| e.id.clone()))
+        Ok(Some((entry.id.clone(), held)))
     }
 }
 
@@ -308,6 +359,10 @@ impl Lease {
 
     fn release(&mut self, bytes: Option<u64>, reusable: bool) {
         let mut live = self.cache.live.lock().unwrap_or_else(|e| e.into_inner());
+        let index = self.cache.lock_index();
+        if let Err(e) = &index {
+            tracing::warn!("locking the Cargo cache index for {}: {e}", self.path);
+        }
         let update = match bytes {
             Some(_) => self.cache.write(&self.id, &self.repo, bytes, !reusable),
             // A checkout failure on a fresh slot never created a Cargo directory.
@@ -318,6 +373,8 @@ impl Lease {
             tracing::warn!("recording Cargo cache {}: {e}", self.path);
         }
         live.remove(&self.id);
+        self.slot.take();
+        drop(index);
         self.released = true;
     }
 }
@@ -536,6 +593,46 @@ mod tests {
         assert!(
             !Path::new(&parallel_path).exists(),
             "idle bytes exceeded the cap"
+        );
+    }
+
+    /// hgl-ai#1122: an outgoing and an incoming builder on one index (two `Cache`s stand
+    /// for the two processes). Neither lends nor evicts a slot the other holds, and a
+    /// slot the outgoing one releases is the incoming one's to reuse.
+    #[test]
+    fn two_processes_never_share_or_evict_a_held_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let index = dir.path().join("index");
+        let outgoing = Arc::new(Cache::new(&index, "test".into(), 1));
+        let incoming = Arc::new(Cache::new(&index, "test".into(), 1));
+        let warm = outgoing.reserve("demo", &ex).unwrap().unwrap();
+        fill(&warm, 1);
+        let warm_path = warm.path.clone();
+        warm.finish(&ex, true);
+
+        // The outgoing builder runs a job in the warm slot (checked out: discard).
+        let running = outgoing.reserve("demo", &ex).unwrap().unwrap();
+        assert_eq!(running.path, warm_path);
+        incoming.clean(&ex).unwrap();
+        incoming.prune(&ex).unwrap();
+        assert!(Path::new(&warm_path).exists(), "a held slot is never evicted");
+        let other = incoming.reserve("demo", &ex).unwrap().unwrap();
+        assert_ne!(other.path, warm_path, "a held slot is never lent");
+        fill(&other, 1);
+
+        // The outgoing job ends while the incoming one runs: its pruning spares that slot.
+        running.finish(&ex, true);
+        assert!(Path::new(&other.path).exists());
+        let other_path = other.path.clone();
+        other.finish(&ex, true);
+        assert!(Path::new(&other_path).exists());
+        // Both warm and neither held now: the incoming builder may reuse each.
+        let a = incoming.reserve("demo", &ex).unwrap().unwrap();
+        let b = incoming.reserve("demo", &ex).unwrap().unwrap();
+        assert_eq!(
+            BTreeSet::from([a.path.clone(), b.path.clone()]),
+            BTreeSet::from([warm_path, other_path])
         );
     }
 

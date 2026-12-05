@@ -1521,7 +1521,7 @@ fn a_shell_checkout_survives_a_builder_starting() {
         Default::default(),
         hgl_ai_tree::Git::default(),
     )
-    .clean_all()
+    .clean_all(&Default::default())
     .unwrap();
     std::fs::write(&go, "").unwrap();
     let mut child = child;

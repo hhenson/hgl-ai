@@ -440,6 +440,18 @@ pub struct BuilderRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toolchains: BTreeMap<String, String>,
     pub updated_at: String,
+    /// A handover in progress (hgl-ai#1122): the outgoing process of this builder still
+    /// finishing its jobs. They count in `busy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outgoing: Option<OutgoingBuilder>,
+}
+
+/// The outgoing process of a builder handing over to its replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingBuilder {
+    pub pid: u32,
+    /// Its jobs not finished yet.
+    pub jobs: u32,
 }
 
 impl BuilderRecord {

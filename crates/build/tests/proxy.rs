@@ -590,6 +590,8 @@ time = "2m"
         heartbeat: Duration::from_secs(2),
         verdict_write_denial: None,
         pr_ended: None,
+        wait_for_outgoing: false,
+        handover_timeout: None,
     };
     // A leftover job directory that cannot be removed yet: no job may start before the
     // startup cleanup is done.
