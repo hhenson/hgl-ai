@@ -36,6 +36,31 @@ fn served(h: &H, name: &str) -> bool {
         .is_some_and(|r| r.seats.iter().any(|s| s.seat.as_str() == name))
 }
 
+fn controller_harness() -> (H, Config) {
+    let mut h = harness();
+    h.opts.hold_poll = Duration::from_secs(1);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let mut cfg = h.cfg.clone();
+    cfg.seats.push(SeatConfig {
+        name: seat("claude"),
+        role: Role::Controller,
+        binding: Binding {
+            profile: None,
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Frontier),
+            model: None,
+            effort: None,
+        },
+        fallback: vec![],
+        memcap_gb: None,
+        headless: true,
+    });
+    cfg.validate().unwrap();
+    (h, cfg)
+}
+
 /// A held seat runs nothing for its queued notes and acknowledges none; the heartbeat
 /// shows the hold and the count. Cleared, each note runs once, in stream order.
 #[tokio::test(start_paused = true)]
@@ -195,4 +220,91 @@ async fn an_ending_note_waits_and_keeps_its_place() {
     assert_eq!(h.calls("codex").len(), 2);
     assert!(h.bus.sent_containing("dropped duplicate").is_empty());
     stop_paused(tx, j).await;
+}
+
+/// While reading the dispatch hold fails (via `break_read`), non-controller seats fail
+/// closed and stay held, whereas the controller remains exempt and runs its deliveries; once
+/// `fix_read` restores readable state, the held worker delivery runs and acks.
+async fn assert_fail_closed_with_controller_exempt(
+    issue: u64,
+    expected_reason: &str,
+    break_read: impl FnOnce(&FakeBus),
+    fix_read: impl FnOnce(&FakeBus),
+) {
+    let (h, cfg) = controller_harness();
+    break_read(&h.bus);
+    let (tx, j) = h.start_with(&cfg, &["w1", "claude"]);
+    let w1_seq = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            issue,
+            &format!("[claude] Assign: demo#{issue}"),
+        ),
+    );
+    let ctrl_seq = h.bus.push(
+        "claude",
+        Note::new(
+            seat("coord"),
+            seat("claude"),
+            Kind::Note,
+            "[coord] Alert: check hold",
+        ),
+    );
+    paused_until("controller served while worker held", || {
+        h.bus.events(ctrl_seq) == [Ev::Ack]
+            && held(&h, "w1").is_some_and(|x| x.id.is_none() && x.queued == 1)
+    })
+    .await;
+    settle(Duration::from_secs(5)).await;
+    let x = held(&h, "w1").unwrap();
+    assert!(x.id.is_none(), "{x:?}");
+    assert!(x.reason.contains(expected_reason), "{x:?}");
+    assert_eq!(h.calls("claude").len(), 1, "controller ran its delivery");
+    assert!(served(&h, "claude") && held(&h, "claude").is_none());
+    assert!(h.calls("codex").is_empty(), "worker held while read fails");
+    assert!(h.bus.events(w1_seq).is_empty());
+    assert!(
+        h.bus.progressed(w1_seq),
+        "worker kept delivery alive while held"
+    );
+
+    fix_read(&h.bus);
+    paused_until("worker acked after hold recovered", || {
+        h.bus.events(w1_seq) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 1);
+    paused_until("worker hold cleared from heartbeat", || {
+        served(&h, "w1") && held(&h, "w1").is_none()
+    })
+    .await;
+    stop_paused(tx, j).await;
+}
+
+/// An unreadable hold record in hub state holds non-controller seats, while the controller
+/// seat remains exempt so it can still receive deliveries and clear the hold.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_hold_exempts_the_controller_while_holding_other_seats() {
+    assert_fail_closed_with_controller_exempt(
+        75,
+        "dispatch.hold:",
+        |bus| bus.set_state(KEY, "not json"),
+        |bus| bus.clear_state(KEY),
+    )
+    .await;
+}
+
+/// A hub/bus error when reading the dispatch hold fails closed for non-controller seats
+/// while keeping the controller exempt; once hub state answers again, held deliveries run.
+#[tokio::test(start_paused = true)]
+async fn a_bus_error_reading_the_hold_holds_other_seats_and_exempts_the_controller() {
+    assert_fail_closed_with_controller_exempt(
+        76,
+        "the dispatch hold could not be read",
+        |bus| bus.set_state_down(true),
+        |bus| bus.set_state_down(false),
+    )
+    .await;
 }
