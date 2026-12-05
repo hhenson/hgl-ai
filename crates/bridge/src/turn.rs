@@ -287,6 +287,82 @@ mod tests {
         assert_eq!(newest_handoff(&[n(9, Kind::Question)]), None);
     }
 
+    /// hgl-ai#1129: a provider's short flag value (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`)
+    /// must not corrupt the session id a turn records; the saved id resumes unchanged.
+    #[test]
+    fn a_short_flag_value_leaves_the_saved_session_id_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = hgl_ai_tree::TaskFile {
+            seat: Seat::new("w32").unwrap(),
+            repo: "hgl-ai".into(),
+            issue: 1129,
+            review: false,
+            head: None,
+            branch: Some("codex/q1129-fix".into()),
+            base: "origin/main".into(),
+            main: None,
+            start: "c".repeat(40),
+            created_at: "20261205T000000Z".into(),
+            conflicts: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            handoff_seq: None,
+            assign_done_seq: None,
+            local_branch: None,
+        };
+        hgl_ai_tree::write_task(dir.path(), &task).unwrap();
+        // The masker a provider launch builds: every secret-shaped value of the provider
+        // goes through `Masker::add`, the flag `0` among them.
+        let mut masker = proc::Masker::default();
+        masker.add(b"0");
+        masker.add(b"fake-token-123456789");
+        let id = "16ce0b0c-0d4f-4a1e-8f0a-9d3e5f7a1bc0";
+        let mut parser = Parser::new(Runtime::Claude);
+        for line in [
+            format!(r#"{{"type":"system","session_id":"{id}"}}"#),
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{id}"}}"#
+            ),
+        ] {
+            parser.line(&masker.line(&line));
+        }
+        let parsed = parser.finish(true, "");
+        assert_eq!(
+            parsed.session_id.as_deref(),
+            Some(id),
+            "the stream reached the parser intact"
+        );
+        save_session(dir.path(), "claude", parsed.session_id.as_deref().unwrap()).unwrap();
+        let saved = hgl_ai_tree::read_task(dir.path()).unwrap().sessions["claude"].clone();
+        assert_eq!(saved, id, "the saved id is the session's id");
+        let resolved = hgl_ai_config::Resolved {
+            runtime: Runtime::Claude,
+            profile: None,
+            family: hgl_ai_proto::Family::Claude,
+            model: "claude-opus-5-5".into(),
+            effort: None,
+        };
+        let writable: Vec<PathBuf> = Vec::new();
+        let input = TurnInput {
+            prompt: "P",
+            resolved: &resolved,
+            resume: Some(&saved),
+            cwd: dir.path(),
+            writable: &writable,
+            capture: false,
+        };
+        let args: Vec<String> = adapter::command(Path::new("claude"), &input)
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[at + 1], id, "--resume carries the saved id unchanged");
+    }
+
     /// hgl-ai#55: a kept tree's class follows the newest record, and the handoff that moved
     /// the task back from another tree sets it.
     #[test]
