@@ -1,8 +1,5 @@
 //! `hgl-ai doctor`: check configuration, hub, agent CLIs, skills, services and disk.
 
-use std::future::Future;
-use std::pin::Pin;
-
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::forge::{self, Forge};
@@ -42,7 +39,7 @@ impl doctor::ForgeFiles for PortFiles {
         cfg: &'a Config,
         repo: &'a str,
         path: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>> {
+    ) -> doctor::MainFile<'a> {
         Box::pin(async move {
             let settings = hgl_ai_gh::Settings::from_config(cfg)
                 .map_err(|_| "invalid forge settings".to_string())?;

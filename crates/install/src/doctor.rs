@@ -111,8 +111,8 @@ mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod recipes;
-pub use recipes::ForgeFiles;
 use recipes::checks as recipe_checks;
+pub use recipes::{ForgeFiles, MainFile};
 mod separation;
 mod single_user;
 mod train;
@@ -3495,9 +3495,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 _: &'a Config,
                 repo: &'a str,
                 path: &'a str,
-            ) -> std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>,
-            > {
+            ) -> MainFile<'a> {
                 let out = (repo, path) == ("hgl-ai", "recipes/hgl-ai.toml");
                 Box::pin(async move { Ok(out.then(|| b"active\n".to_vec())) })
             }

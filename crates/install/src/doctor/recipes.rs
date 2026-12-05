@@ -10,17 +10,15 @@ use hgl_ai_config::Config;
 use super::Check;
 use crate::hub::Hub;
 
+/// A file's content on `main`: `Ok(None)` when there is none there.
+pub type MainFile<'a> = Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>>;
+
 /// Reads a file on a repository's `main` through the forge port, which the provider serves
 /// (CRATE-1): `doctor` names no forge, owner or provider. The `hgl-ai` binary supplies it.
 pub trait ForgeFiles: Send + Sync {
     /// `path` on `main` of `repo`, from the forge `cfg` resolves `repo` to; `Ok(None)` when
     /// `main` has no such file. An error is short and carries no reply text.
-    fn main_file<'a>(
-        &'a self,
-        cfg: &'a Config,
-        repo: &'a str,
-        path: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>>;
+    fn main_file<'a>(&'a self, cfg: &'a Config, repo: &'a str, path: &'a str) -> MainFile<'a>;
 }
 
 enum SourceRead {
@@ -161,11 +159,12 @@ mod tests {
     use crate::hub::fake::FakeHub;
 
     type Reply = Result<Option<Vec<u8>>, String>;
+    type Replies = Box<dyn Fn(&str, &str) -> Reply + Send + Sync>;
 
     /// Replies from a function of repository and path; records each read.
     struct Files {
         seen: Mutex<Vec<(String, String)>>,
-        reply: Box<dyn Fn(&str, &str) -> Reply + Send + Sync>,
+        reply: Replies,
     }
 
     impl Files {
@@ -181,12 +180,7 @@ mod tests {
     }
 
     impl ForgeFiles for Files {
-        fn main_file<'a>(
-            &'a self,
-            _: &'a Config,
-            repo: &'a str,
-            path: &'a str,
-        ) -> Pin<Box<dyn Future<Output = Reply> + Send + 'a>> {
+        fn main_file<'a>(&'a self, _: &'a Config, repo: &'a str, path: &'a str) -> MainFile<'a> {
             self.seen.lock().unwrap().push((repo.into(), path.into()));
             let out = (self.reply)(repo, path);
             Box::pin(async move { out })
