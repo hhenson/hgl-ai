@@ -237,6 +237,21 @@ impl Transport for Http {
     }
 }
 
+/// The headers a [`Reply`] carries: for each name, its first value on the wire, cut to
+/// [`MAX_HEADER`] characters. A name whose first value is not text is left out, never
+/// answered by a later value of the same name.
+pub(crate) fn reply_headers(map: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    map.keys()
+        .filter_map(|name| {
+            let value = map.get(name)?.to_str().ok()?;
+            Some((
+                name.as_str().to_owned(),
+                value.chars().take(MAX_HEADER).collect(),
+            ))
+        })
+        .collect()
+}
+
 /// Send `req` and read at most `max` bytes of its reply.
 async fn exchange(req: reqwest::RequestBuilder, max: usize) -> Result<Reply> {
     let mut resp = req.send().await.map_err(|e| {
@@ -249,17 +264,7 @@ async fn exchange(req: reqwest::RequestBuilder, max: usize) -> Result<Reply> {
         })
     })?;
     let status = resp.status().as_u16();
-    let headers = resp
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| {
-            let value = value.to_str().ok()?;
-            Some((
-                name.as_str().to_owned(),
-                value.chars().take(MAX_HEADER).collect(),
-            ))
-        })
-        .collect();
+    let headers = reply_headers(resp.headers());
     if resp.content_length().is_some_and(|n| n > max as u64) {
         return Err(Error::ResponseTooLarge);
     }

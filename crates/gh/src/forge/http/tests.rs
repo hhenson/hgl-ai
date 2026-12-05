@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::scripted::Scripted;
+use super::transport::reply_headers;
 use super::{Http, JSON, Method, Paging, Reply, Request, Transport, read_pages};
 use crate::{Error, Result};
 
@@ -291,11 +292,15 @@ async fn an_oversized_body_is_an_error() {
 
 #[tokio::test]
 async fn a_token_in_a_url_header_or_body_does_not_reach_an_error() {
-    // A port nothing listens on: the request fails before any reply.
-    let port = {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // A listener that closes each connection unanswered: the request fails before any
+    // reply, and the port stays this test's while it runs.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
     let http = Http::new().unwrap();
     let body = json!({ "token": SECRET });
     let authorization = format!("token {SECRET}");
@@ -328,4 +333,38 @@ async fn the_scripted_fake_cannot_write() {
         .unwrap_err();
     assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
     assert!(fake.calls().is_empty());
+}
+
+#[test]
+fn a_header_keeps_its_first_wire_value_even_when_that_is_not_text() {
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+    let total = HeaderName::from_static("x-total-count");
+    let link = HeaderName::from_static("link");
+    let mut map = HeaderMap::new();
+    map.append(&total, HeaderValue::from_bytes(b"\xff3").unwrap());
+    map.append(&total, HeaderValue::from_static("3"));
+    map.append(
+        &link,
+        HeaderValue::from_static("<https://forge.example/a>; rel=next"),
+    );
+    map.append(
+        &link,
+        HeaderValue::from_static("<https://forge.example/b>; rel=next"),
+    );
+    let reply = Reply {
+        status: 200,
+        headers: reply_headers(&map),
+        body: String::new(),
+    };
+    assert_eq!(
+        reply.header("x-total-count"),
+        None,
+        "a later value never stands in"
+    );
+    assert_eq!(
+        reply.header("link"),
+        Some("<https://forge.example/a>; rel=next")
+    );
+    assert_eq!(reply.headers.len(), 1);
 }
