@@ -67,6 +67,7 @@ struct Rig {
     _nats: Nats,
     _tmp: tempfile::TempDir,
     _socket_tmp: tempfile::TempDir,
+    socket_path: PathBuf,
     root: PathBuf,
     bus: Arc<Bus>,
     heads: [String; 2],
@@ -273,6 +274,7 @@ impl Rig {
             _nats: n,
             _tmp: tmp,
             _socket_tmp: socket_tmp,
+            socket_path: socket_path.clone(),
             root,
             bus,
             heads: [heads[0].clone(), heads[1].clone()],
@@ -302,9 +304,13 @@ impl Rig {
     }
 
     async fn send(&self, j: &BuildJob) {
+        self.send_to(j, "builder-lab1").await;
+    }
+
+    async fn send_to(&self, j: &BuildJob, inbox: &str) {
         let mut n = Note::new(
             Seat::new("w1").unwrap(),
-            Seat::new("builder-lab1").unwrap(),
+            Seat::new(inbox).unwrap(),
             Kind::Build,
             serde_json::to_string(j).unwrap(),
         );
@@ -368,7 +374,12 @@ impl Rig {
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<Result<(), service::ServiceError>>,
     ) {
-        let lanes = service::lanes(cfg, PathBuf::from("ssh")).unwrap();
+        let sockets = self.socket_path.clone();
+        let lanes =
+            service::lanes_with(cfg, fake_ssh(), move |label, alias, program, _, dialect| {
+                hgl_ai_build::exec::ssh::Conn::new(label, alias, program, &sockets, dialect)
+            })
+            .unwrap();
         let settings = Settings {
             wait_for_outgoing: true,
             handover_timeout: timeout,
@@ -2048,5 +2059,171 @@ async fn the_handover_deadline_stops_the_outgoing_builds() {
             .collect::<Vec<_>>(),
         ["active"],
         "the label stays active for the incoming builder"
+    );
+}
+
+/// hgl-ai#1122 review r6: a remote lane hands over too. Each process runs its own SSH
+/// master: the incoming builder's connection neither closes the outgoing one's master
+/// (its remote build goes on and passes) nor is closed when the outgoing builder ends
+/// (a remote build after that still runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_lane_hands_over_with_its_own_ssh_master() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let go = r.root.join("go");
+    let marks = r.root.join("marks");
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    // The outgoing builder, managed: restart the rig's service as one. Two slots on the
+    // remote: one for the outgoing build, one for the incoming builder.
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.remote[0].concurrency = 2;
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let remote_ready = || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && b.reachable)
+    };
+    until("the remote lane did not connect", remote_ready).await;
+
+    let mut long = r.job("20261205-120000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote long build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until(
+        "the incoming builder did not take the remote lane",
+        || async {
+            r.bus
+                .builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "win1" && b.outgoing.is_some() && b.reachable)
+        },
+    )
+    .await;
+    let mut quick = r.job("20261205-120001-bbbbbb", &r.heads[1]);
+    quick.steps = Some(vec!["quick".into()]);
+    r.send_to(&quick, "builder-win1").await;
+    let s = r.receipt(&quick.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    // The incoming builder's master left the outgoing one's session alone.
+    std::fs::write(&go, "").unwrap();
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+
+    // The outgoing builder closed its own master only.
+    let mut after = r.job("20261205-120002-cccccc", &r.heads[1]);
+    after.steps = Some(vec!["quick".into()]);
+    r.send_to(&after, "builder-win1").await;
+    let s = r.receipt(&after.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let m = std::fs::read_to_string(&marks).unwrap();
+    for id in [&long.id, &quick.id, &after.id] {
+        assert_eq!(m.matches(id.as_str()).count(), 1, "{m}");
+    }
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}
+
+/// hgl-ai#1122 review r6: a remote build whose connection drops waits for the remote; when
+/// the handover deadline comes first, it ends `stopped` with the steps it ran, and is not
+/// returned to the inbox for the incoming builder to run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deadline_stops_a_remote_build_waiting_to_reconnect() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    r.halt().await;
+    let cfg = r.cfg.clone();
+    let (stop, hup, outgoing) = r.incoming(&cfg, Some(Duration::from_secs(1)));
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let long = r.job("20261205-121000-dddddd", &r.heads[0]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    // The remote goes away mid-step; the build waits to reconnect.
+    std::fs::write(r.root.join("winbox/down"), "").unwrap();
+    until("the build did not lose its remote", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && !b.reachable)
+    })
+    .await;
+    let _ = r.hup.send(true);
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Stopped, "{s:?}");
+    assert!(
+        s.reason
+            .as_deref()
+            .is_some_and(|w| w.contains("handover deadline")),
+        "{s:?}"
+    );
+    assert_eq!(s.steps.len(), 1, "the steps it ran: {s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(
+        std::fs::read_to_string(&marks)
+            .unwrap()
+            .matches(long.id.as_str())
+            .count(),
+        1
     );
 }

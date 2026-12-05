@@ -744,12 +744,13 @@ pub(crate) fn lock_install(sys: &dyn System, s: Service) -> Result<Option<Bridge
     ab_units::lock(sys, s)
 }
 
-/// Whether an outgoing unit of `s` is still draining (Linux A/B units).
-pub fn handover_in_progress(sys: &dyn System, s: Service) -> Result<bool> {
+/// Under the install lock of `s`: finish or undo an interrupted handover, then whether an
+/// outgoing unit still drains (Linux A/B units).
+pub fn recover_handover(sys: &dyn System, s: Service) -> Result<bool> {
     if sys.env().os != Os::Linux || !ab_units::paired(s) {
         return Ok(false);
     }
-    ab_units::in_progress(sys, s)
+    ab_units::recover(sys, s)
 }
 
 /// Start the other unit of `s` with the selected unit's file and drop-ins and hand over

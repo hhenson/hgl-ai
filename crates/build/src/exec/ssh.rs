@@ -390,11 +390,17 @@ struct ConnState {
 
 /// The proxy's connection to one remote: an OpenSSH master (`ControlMaster`) that this
 /// process starts, checks and closes; every command goes through its control socket.
+///
+/// The socket is this connection's own (`<label>.<pid>-<n>.sock`): during a handover the
+/// outgoing and incoming builders each run a master and never check, close or unlink the
+/// other's (hgl-ai#1122). `<label>.sock` links to the newest one for borrowers.
 pub struct Conn {
     pub label: String,
     alias: String,
     program: PathBuf,
     socket: PathBuf,
+    /// The stable name borrowers use, linked to an owner's socket while its master runs.
+    link: Option<PathBuf>,
     dir: PathBuf,
     log: PathBuf,
     dialect: Dialect,
@@ -442,13 +448,19 @@ impl Conn {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let runtime = runtime.filter(|p| !p.as_os_str().is_empty());
-        let socket = if !owned
+        let (socket, link) = if !owned
             && runtime.is_none()
             && dir.join(format!("{label}.sock")).as_os_str().len() > socket_limit()
         {
-            PathBuf::new()
+            (PathBuf::new(), None)
+        } else if owned {
+            let own = format!("{label}.{}", owner_tag());
+            (
+                control_socket(dir, &own, runtime)?,
+                control_socket(dir, label, runtime).ok(),
+            )
         } else {
-            control_socket(dir, label, runtime)?
+            (control_socket(dir, label, runtime)?, None)
         };
         let (tx, _) = tokio::sync::watch::channel(false);
         Ok(Arc::new(Conn {
@@ -457,6 +469,7 @@ impl Conn {
             program,
             log: dir.join(format!("{label}.log")),
             socket,
+            link,
             dir: dir.to_path_buf(),
             dialect,
             owned,
@@ -700,6 +713,7 @@ impl Conn {
                 return Err(why);
             }
             if self.control("check") && self.answers() {
+                self.publish_link();
                 self.set(true, None);
                 return Ok(());
             }
@@ -712,6 +726,27 @@ impl Conn {
         }
     }
 
+    /// Point the borrowers' name at this process's socket (replacing it atomically).
+    fn publish_link(&self) {
+        let Some(link) = &self.link else { return };
+        let mut tmp = link.clone().into_os_string();
+        tmp.push(format!(".{}.tmp", owner_tag()));
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::os::unix::fs::symlink(&self.socket, &tmp)
+            .and_then(|()| std::fs::rename(&tmp, link))
+        {
+            tracing::warn!(
+                "linking {} to {}: {e}",
+                link.display(),
+                self.socket.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Close this process's own master and remove its socket, and the borrowers' link
+    /// while it still names it. Another process's master is never touched.
     fn stop_master(&self) {
         if self.socket.exists() || self.lock().master.is_some() {
             let _ = self.control("exit");
@@ -721,6 +756,11 @@ impl Conn {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&self.socket);
+        if let Some(link) = &self.link
+            && std::fs::read_link(link).is_ok_and(|to| to == self.socket)
+        {
+            let _ = std::fs::remove_file(link);
+        }
     }
 
     /// Close the master connection.
@@ -777,6 +817,28 @@ fn control_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::R
         ));
     }
     Ok(socket)
+}
+
+/// A short name for one owned connection of this process: its PID and a counter, in
+/// base 36 (socket names are length-limited).
+fn owner_tag() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{}", base36(std::process::id()), base36(n))
+}
+
+fn base36(mut n: u32) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(digits[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ASCII")
 }
 
 fn socket_limit() -> usize {

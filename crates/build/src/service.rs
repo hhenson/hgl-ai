@@ -1458,9 +1458,11 @@ async fn execute_job(
         shell: false,
     };
     let mut retried = false;
+    // The first attempt's steps, while a retry waits for the remote.
+    let mut started: Option<Summary> = None;
     loop {
         if cancel.is_cancelled() {
-            return None;
+            return stopped_at_deadline(lane, started);
         }
         // A retry checks out in a directory of its own (`<id>-r1`): the first attempt's
         // may still be waiting for its cleanup.
@@ -1645,8 +1647,9 @@ async fn execute_job(
             }
             retried = true;
             if !wait_reachable(lane, cancel).await {
-                return None;
+                return stopped_at_deadline(lane, Some(driven.summary));
             }
+            started = Some(driven.summary);
             retry_stale(lane).await;
             continue;
         }
@@ -1657,11 +1660,7 @@ async fn execute_job(
             .iter()
             .any(|x| x.status == StepStatus::Stopped);
         if cancel.is_cancelled() && unfinished && lane.expired.load(Ordering::SeqCst) {
-            // Stopped at the handover deadline (hgl-ai#1122): final; the sender may rerun it.
-            let mut s = driven.summary;
-            s.status = BuildStatus::Stopped;
-            s.reason = Some("stopped at the outgoing builder's handover deadline".into());
-            return Some(s);
+            return stopped_at_deadline(lane, Some(driven.summary));
         }
         if cancel.is_cancelled() && unfinished {
             // Not the partial aggregate (a failed step before it under --keep-going): the
@@ -1677,6 +1676,17 @@ async fn execute_job(
         }
         return Some(driven.summary);
     }
+}
+
+/// A started build cancelled at the handover deadline (hgl-ai#1122) ends `stopped`, final:
+/// the sender may run it again; never back to the inbox, where the incoming builder would
+/// run its steps again unasked. `None` (back to the inbox) otherwise, or before any step.
+fn stopped_at_deadline(lane: &Lane, started: Option<Summary>) -> Option<Summary> {
+    let mut s = started.filter(|_| lane.expired.load(Ordering::SeqCst))?;
+    s.status = BuildStatus::Stopped;
+    s.ended_at.get_or_insert_with(utc_now_stamp);
+    s.reason = Some("stopped at the outgoing builder's handover deadline".into());
+    Some(s)
 }
 
 /// A gate build only on a builder of the platform its verdict names: no builder speaks

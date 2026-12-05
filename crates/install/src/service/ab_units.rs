@@ -172,6 +172,21 @@ pub(super) fn in_progress(sys: &dyn System, s: Service) -> Result<bool> {
     })
 }
 
+/// Under the install lock: finish or undo a handover an interrupted install journaled
+/// (as [`prepare`] does, without refusing), then whether an outgoing unit still drains.
+pub(super) fn recover(sys: &dyn System, s: Service) -> Result<bool> {
+    if let Selection::Starting(slot) | Selection::Switching(slot) = Selection::read(sys, s)? {
+        let retirement = slot.other().retirement_override(sys, s);
+        if !sys.exists(&retirement) && !slot.ready(sys, s)? {
+            abandon_start(sys, s, slot)?;
+        } else if !sys.dry_run() {
+            Selection::Switching(slot).write(sys, s)?;
+            complete_switch(sys, s, slot)?;
+        }
+    }
+    in_progress(sys, s)
+}
+
 pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
     match Selection::read(sys, s)? {
         Selection::Starting(slot) | Selection::Switching(slot) => {
@@ -726,6 +741,48 @@ mod tests {
             e.contains("builder handover is in progress") && e.contains("builder list"),
             "{e}"
         );
+    }
+
+    /// hgl-ai#1122 review r6: an install interrupted after journaling its replacement is
+    /// finished or undone on the next install, never skipped as a drain forever.
+    #[test]
+    fn a_retried_install_replays_an_interrupted_builder_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        let b = Service::Builder;
+        sys.write(&Slot::A.path(&sys, b), b"unit", 0o644).unwrap();
+        sys.write(&Slot::B.path(&sys, b), b"unit", 0o644).unwrap();
+
+        // Stopped before the replacement started: undone, the incumbent stays selected.
+        Selection::Starting(Slot::B).write(&sys, b).unwrap();
+        builder_status(&sys, "active", "inactive");
+        assert!(
+            !recover(&sys, b).unwrap(),
+            "nothing drains: install goes on"
+        );
+        assert_eq!(
+            Selection::read(&sys, b).unwrap(),
+            Selection::Active(Slot::A)
+        );
+
+        // Stopped after it was ready, before SIGHUP: switched, the outgoing one drains.
+        Selection::Starting(Slot::B).write(&sys, b).unwrap();
+        builder_status(&sys, "active", "active");
+        sys.cmds.borrow_mut().clear();
+        assert!(recover(&sys, b).unwrap(), "the outgoing builder drains");
+        assert_eq!(
+            Selection::read(&sys, b).unwrap(),
+            Selection::Active(Slot::B)
+        );
+        assert!(
+            sys.runs().contains(
+                &"systemctl --user kill --kill-whom=main --signal=HUP hgl-ai-builder.service"
+                    .to_string()
+            )
+        );
+        // Once it has exited, the next install proceeds.
+        builder_status(&sys, "inactive", "active");
+        assert!(!recover(&sys, b).unwrap());
     }
 
     /// `builder handover`: the other unit gets the running unit's own file and drop-ins;

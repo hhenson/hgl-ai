@@ -1062,7 +1062,8 @@ lease and host lock) to the incoming one, finishes its running builds, releases 
 cache slots and exits 0. The label stays `active` throughout. The incoming builder takes
 at most `concurrency` minus the outgoing one's running builds, and its startup recovery
 leaves the outgoing one's runs, job directories and cache slots alone. Drop-ins are
-carried as for the bridge.
+carried as for the bridge. An install interrupted mid-handover is finished or undone by
+the next install.
 
 `builder run --handover-timeout` bounds the wait (default: the longest step `time` of
 the active recipes for the builder's platforms). At the deadline the remaining builds
@@ -1070,7 +1071,9 @@ end `stopped`; the sender may run them again. `hgl-ai builder list` shows a hand
 progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the selected
 unit and its PID, and both units of a separate builder account. An install during a
 handover leaves the builder as it is; rerun it once the outgoing builder exits.
-Windows builders behind the ssh proxy run in its process and hand over with it. macOS
+Windows builders behind the ssh proxy run in its process and hand over with it; each
+process runs its own SSH master (`<label>.<pid>-<n>.sock`, linked as `<label>.sock` for
+`build shell`), so neither closes the other's connection. macOS
 builders (launchd) do not hand over yet.
 
 #### Builder JDK for Gradle recipes

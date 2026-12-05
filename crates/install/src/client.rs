@@ -261,9 +261,10 @@ pub async fn configure(
 }
 
 /// Install the builder's service; on Linux its two units hand over to each other
-/// (hgl-ai#1122). While an outgoing builder still drains, say so and leave it be.
+/// (hgl-ai#1122). An interrupted handover is finished or undone first; while an outgoing
+/// builder still drains, say so and leave it be. Called under the builder's install lock.
 fn install_builder_service(sys: &dyn System, data_dir: &std::path::Path) -> Result<()> {
-    if service::handover_in_progress(sys, Service::Builder)? {
+    if service::recover_handover(sys, Service::Builder)? {
         sys.say(
             "builder: a handover is in progress; rerun this install, or `hgl-ai builder handover`, once the outgoing builder has finished (`hgl-ai builder list`)",
         );

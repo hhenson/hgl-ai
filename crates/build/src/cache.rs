@@ -280,33 +280,13 @@ impl Cache {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         let _index = self.lock_index()?;
         let entries = self.entries()?;
-        // Idle: no lease of this process nor of another one (an outgoing or incoming
-        // builder) holds it.
-        let mut idle = Vec::new();
-        for e in entries.iter().filter(|e| !live.contains(&e.id)) {
-            if let Some(held) = self.try_slot(&e.id)? {
-                idle.push((e, held));
-            }
-        }
-        let used = idle
-            .iter()
-            .filter_map(|(e, _)| e.record.as_ref()?.bytes)
-            .fold(0u64, u64::saturating_add);
-        if over_limit_only && used <= self.limit {
+        let idle = entries.iter().filter(|e| !live.contains(&e.id));
+        let chosen = choose_eviction(idle, failed, self.limit, over_limit_only, |id| {
+            self.try_slot(id)
+        })?;
+        let Some((entry, held)) = chosen else {
             return Ok(None);
-        }
-        let open = |(_, (e, _)): &(usize, &(&Entry, FileLock))| !failed.contains(&e.id);
-        let mut candidate = idle
-            .iter()
-            .enumerate()
-            .filter(open)
-            .find(|(_, (e, _))| !e.record.as_ref().is_some_and(Record::reusable))
-            .map(|(i, _)| i);
-        if candidate.is_none() && used > self.limit {
-            candidate = idle.iter().enumerate().find(open).map(|(i, _)| i);
-        }
-        let Some(i) = candidate else { return Ok(None) };
-        let (entry, held) = idle.swap_remove(i);
+        };
         if let Some(r) = &entry.record
             && r.reusable()
         {
@@ -315,6 +295,47 @@ impl Cache {
         }
         Ok(Some((entry.id.clone(), held)))
     }
+}
+
+/// The slot to evict among `idle` (oldest first), held with `probe`: the oldest one that
+/// cannot be reused, else, over the limit, the oldest one. A slot `probe` finds held
+/// (`None`) is in use by another process and neither counts nor goes. Each probe is let
+/// go at once but for the two candidates: at most three held at a time, however many
+/// slots there are (hgl-ai#1122 review r6).
+fn choose_eviction<'a, L>(
+    idle: impl Iterator<Item = &'a Entry>,
+    failed: &BTreeSet<String>,
+    limit: u64,
+    over_limit_only: bool,
+    mut probe: impl FnMut(&str) -> io::Result<Option<L>>,
+) -> io::Result<Option<(&'a Entry, L)>> {
+    let mut used = 0u64;
+    let mut unusable: Option<(&Entry, L)> = None;
+    let mut oldest: Option<(&Entry, L)> = None;
+    for e in idle {
+        let Some(held) = probe(&e.id)? else {
+            continue;
+        };
+        used = used.saturating_add(e.record.as_ref().and_then(|r| r.bytes).unwrap_or(0));
+        if failed.contains(&e.id) || unusable.is_some() {
+            continue;
+        }
+        if !e.record.as_ref().is_some_and(Record::reusable) {
+            // An unusable slot goes first: the oldest idle one is not needed then.
+            unusable = Some((e, held));
+            oldest = None;
+        } else if oldest.is_none() {
+            oldest = Some((e, held));
+        }
+    }
+    if over_limit_only && used <= limit {
+        return Ok(None);
+    }
+    Ok(match unusable {
+        Some(c) => Some(c),
+        None if used > limit => oldest,
+        None => None,
+    })
 }
 
 fn index_error(e: io::Error) -> HostError {
@@ -637,6 +658,65 @@ mod tests {
             BTreeSet::from([a.path.clone(), b.path.clone()]),
             BTreeSet::from([warm_path, other_path])
         );
+    }
+
+    /// hgl-ai#1122 review r6: choosing a slot to evict holds at most three locks, however
+    /// many idle slots there are, and still counts every idle slot's bytes.
+    #[test]
+    fn choosing_an_eviction_holds_few_locks() {
+        struct Guard(std::rc::Rc<std::cell::Cell<(usize, usize)>>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let (n, peak) = self.0.get();
+                self.0.set((n - 1, peak));
+            }
+        }
+        let count = std::rc::Rc::new(std::cell::Cell::new((0usize, 0usize)));
+        let entries: Vec<Entry> = (0..500)
+            .map(|i| Entry {
+                id: format!("20261205-1{:05}-000000", i),
+                modified: SystemTime::UNIX_EPOCH,
+                record: Some(Record {
+                    repo: "demo".into(),
+                    bytes: Some(1),
+                    discard: i == 400,
+                }),
+            })
+            .collect();
+        let probe = |_: &str| {
+            let (n, peak) = count.get();
+            count.set((n + 1, peak.max(n + 1)));
+            Ok(Some(Guard(count.clone())))
+        };
+        let (e, _held) = choose_eviction(entries.iter(), &BTreeSet::new(), 10, false, probe)
+            .unwrap()
+            .unwrap();
+        assert_eq!(e.id, entries[400].id, "the unusable slot goes first");
+        assert!(count.get().1 <= 3, "peak {}", count.get().1);
+        // Within the cap and nothing unusable: none; over it: the oldest.
+        let usable: Vec<&Entry> = entries.iter().filter(|e| e.id != entries[400].id).collect();
+        let none = choose_eviction(
+            usable.iter().copied(),
+            &BTreeSet::new(),
+            1000,
+            false,
+            |_| Ok(Some(())),
+        );
+        assert!(none.unwrap().is_none());
+        let (e, ()) = choose_eviction(usable.iter().copied(), &BTreeSet::new(), 10, true, |_| {
+            Ok(Some(()))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(e.id, entries[0].id);
+        // A slot held elsewhere neither counts nor goes.
+        let held_elsewhere =
+            choose_eviction(usable.iter().copied(), &BTreeSet::new(), 10, true, |id| {
+                Ok((id != entries[0].id).then_some(()))
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(held_elsewhere.0.id, entries[1].id);
     }
 
     #[test]
