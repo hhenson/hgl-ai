@@ -391,7 +391,10 @@ pub async fn serve_with_handover(
                 Some(t) => t,
                 None => handover_timeout(&bus, &platforms).await,
             };
-            tracing::info!(?timeout, "handover requested: taking no new job; finishing running builds");
+            tracing::info!(
+                ?timeout,
+                "handover requested: taking no new job; finishing running builds"
+            );
             let _ = deadline_tx.send(Handing::Until(tokio::time::Instant::now() + timeout));
         })
     };
@@ -550,7 +553,7 @@ async fn lane_loop(
             // The outgoing builder of this host, whose release went unanswered: the lease
             // expires unless it is refreshed, which that builder no longer does.
             Err(hgl_ai_bus::BusError::Held { holder: old, .. })
-                if waiting && same_host(&old, &host, &lane.host_id) =>
+                if settings.wait_for_outgoing && same_host(&old, &host, &lane.host_id) =>
             {
                 tracing::info!(builder = %lane.label, "waiting for {old} to give back the lease");
                 let mut outer = outer.clone();
@@ -571,6 +574,7 @@ async fn lane_loop(
             Err(e) => return Err(e.into()),
         }
     };
+    tracing::info!(builder = %lane.label, "serving the label");
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
@@ -702,7 +706,9 @@ async fn lane_loop(
                         // An outgoing builder's job directories are live (hgl-ai#1122); it
                         // adds none while this holds the gate.
                         let io = |e: std::io::Error| {
-                            crate::exec::HostError::Failed(format!("this host's running builds: {e}"))
+                            crate::exec::HostError::Failed(format!(
+                                "this host's running builds: {e}"
+                            ))
                         };
                         let _gate = l.runs.gate().map_err(io)?;
                         let keep = l.runs.others().map_err(io)?.dirs;
@@ -967,9 +973,7 @@ async fn lane_loop(
                 // publish that result, build nothing again.
                 let out = match claim {
                     Claim::Saved(s) => JobOutcome::Publish(s),
-                    Claim::Run => {
-                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run).await
-                    }
+                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run).await,
                 };
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
@@ -1015,7 +1019,10 @@ async fn lane_loop(
     let handing_over = handover.load(Ordering::SeqCst)
         && fatal.is_none()
         && lost.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-        && log_error.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        && log_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
     if handing_over {
         // From here the incoming builder speaks for the label: no presence, no record.
         lane.handed_over.store(true, Ordering::SeqCst);
@@ -1169,10 +1176,9 @@ async fn abandon_runs(
     lease: &tokio::sync::Mutex<Option<hgl_ai_bus::Lease>>,
 ) -> Result<(), store::StoreError> {
     // An outgoing builder's runs are live (hgl-ai#1122), whatever the hub says.
-    let others = lane
-        .runs
-        .others()
-        .map_err(|e| store::StoreError::Other(format!("reading this host's running builds: {e}")))?;
+    let others = lane.runs.others().map_err(|e| {
+        store::StoreError::Other(format!("reading this host's running builds: {e}"))
+    })?;
     for key in bus.build_keys("run.").await? {
         let id = &key["run.".len()..];
         if hgl_ai_proto::build::check_build_id(id).is_err() || others.runs.contains_key(id) {

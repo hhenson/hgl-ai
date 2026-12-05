@@ -1066,6 +1066,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                         .map(|o| o.stdout.trim().to_string());
                     let result = uid.and_then(|uid| {
                         let cmd = match env.os {
+                            // Either unit of the pair may be the selected one (hgl-ai#1122).
                             crate::Os::Linux => Cmd::new("systemctl").args([
                                 "--user",
                                 "--machine",
@@ -1073,8 +1074,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                                 "--no-ask-password",
                                 "show",
                                 "-p",
-                                "LoadState,ActiveState",
+                                "Id,LoadState,ActiveState,MainPID",
                                 &s.unit(),
+                                "hgl-ai-builder-next.service",
                             ]),
                             crate::Os::MacOs => Cmd::new("launchctl")
                                 .args(["print", &format!("gui/{uid}/{}", s.label())]),
@@ -1087,7 +1089,15 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                                 matches!(l.trim(), "ActiveState=active" | "state = running")
                             }) =>
                         {
-                            Check::ok(name, format!("running (user {user})"))
+                            let units = active_units(&o.stdout);
+                            Check::ok(
+                                name,
+                                if units.is_empty() {
+                                    format!("running (user {user})")
+                                } else {
+                                    format!("running (user {user}, {})", units.join("; "))
+                                },
+                            )
                         }
                         Some(_) => Check::fail(
                             name,
@@ -1145,6 +1155,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             live_hosts.as_deref().unwrap_or_default(),
                             &c.host,
                         )
+                    } else if let Some(unit) = (s == Service::Builder)
+                        .then(|| service::service_detail(sys, s))
+                        .flatten()
+                    {
+                        format!("running ({unit})")
                     } else {
                         "running".to_string()
                     },
@@ -1572,13 +1587,30 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
     }
 }
 
+/// The active units in `systemctl show -p Id,ActiveState,MainPID` output for several
+/// units (blocks separated by blank lines): `<unit>, PID <pid>` each. During a builder
+/// handover both units run: the outgoing one drains.
+fn active_units(show: &str) -> Vec<String> {
+    show.split("\n\n")
+        .filter(|block| block.lines().any(|l| l.trim() == "ActiveState=active"))
+        .filter_map(|block| {
+            let field = |k: &str| block.lines().find_map(|l| l.trim().strip_prefix(k));
+            let id = field("Id=")?;
+            Some(match field("MainPID=").filter(|p| *p != "0") {
+                Some(pid) => format!("{id}, PID {pid}"),
+                None => id.to_string(),
+            })
+        })
+        .collect()
+}
+
 fn bridge_running_detail(
     sys: &dyn System,
     hosts: &[hgl_ai_proto::HostRecord],
     local_host: &str,
 ) -> String {
     let mut detail = "running".to_string();
-    if let Some(unit) = service::bridge_service_detail(sys) {
+    if let Some(unit) = service::service_detail(sys, Service::Bridge) {
         detail.push_str(&format!(" ({unit})"));
     }
     for record in hosts.iter().filter(|h| h.host == local_host) {
@@ -2534,6 +2566,27 @@ mod tests {
                 "{cs:?}"
             );
         }
+    }
+
+    /// hgl-ai#1122: a separate builder account's units, both shown in one query; during
+    /// a handover both run.
+    #[test]
+    fn the_running_builder_units_are_named() {
+        let one = "Id=hgl-ai-builder.service\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n\n\
+                   Id=hgl-ai-builder-next.service\nLoadState=loaded\nActiveState=active\nMainPID=42\n";
+        assert_eq!(active_units(one), ["hgl-ai-builder-next.service, PID 42"]);
+        let both = one.replace(
+            "ActiveState=inactive\nMainPID=0",
+            "ActiveState=active\nMainPID=7",
+        );
+        assert_eq!(
+            active_units(&both),
+            [
+                "hgl-ai-builder.service, PID 7",
+                "hgl-ai-builder-next.service, PID 42"
+            ]
+        );
+        assert!(active_units("LoadState=loaded\nActiveState=active\n").is_empty());
     }
 
     #[tokio::test]

@@ -1881,7 +1881,9 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
     // The outgoing builder was started with the old prefix; restart it so it has one.
     r.halt().await;
     let mut cfg = r.cfg.clone();
-    cfg.builder.sdk.insert("demo".into(), old.display().to_string());
+    cfg.builder
+        .sdk
+        .insert("demo".into(), old.display().to_string());
     let (stop, hup, outgoing) = r.incoming(&cfg, None);
     r.stop = stop;
     r.hup = hup;
@@ -1902,7 +1904,9 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
 
     // The new configuration, in the incoming builder, which waits for the label.
     let mut next = r.cfg.clone();
-    next.builder.sdk.insert("demo".into(), new.display().to_string());
+    next.builder
+        .sdk
+        .insert("demo".into(), new.display().to_string());
     let (in_stop, _in_hup, incoming) = r.incoming(&next, None);
     let _ = r.hup.send(true);
     until("the incoming builder did not take the label", || async {
@@ -1932,10 +1936,14 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
         "{m:?}"
     );
     assert!(
-        !m.iter().any(|l| l.starts_with("long ") && l.ends_with(&*new.display().to_string())),
+        !m.iter()
+            .any(|l| l.starts_with("long ") && l.ends_with(&*new.display().to_string())),
         "{m:?}"
     );
-    assert!(r.svc.as_ref().is_some_and(|h| !h.is_finished()), "the outgoing builder still runs");
+    assert!(
+        r.svc.as_ref().is_some_and(|h| !h.is_finished()),
+        "the outgoing builder still runs"
+    );
     // The incoming build neither reused nor removed the slot the outgoing one holds.
     assert!(outgoing_dirs[0].starts_with("cache-"), "{outgoing_dirs:?}");
     let held = r.root.join("work/builder/jobs").join(&outgoing_dirs[0]);
@@ -1948,14 +1956,17 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
         .await
         .expect("the outgoing builder ends once its builds are done");
     assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
-    until("the incoming builder still names an outgoing one", || async {
-        r.bus
-            .builders()
-            .await
-            .unwrap()
-            .iter()
-            .any(|b| b.label == "lab1" && b.outgoing.is_none())
-    })
+    until(
+        "the incoming builder still names an outgoing one",
+        || async {
+            r.bus
+                .builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "lab1" && b.outgoing.is_none())
+        },
+    )
     .await;
     for b in r.bus.builders().await.unwrap() {
         states.push(b.state.clone());
@@ -1964,8 +1975,16 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
 
     // Each job ran once, in one process, in its own slot.
     let m = marks(&r);
-    assert_eq!(m.iter().filter(|l| l.contains(&long.id)).count(), 1, "{m:?}");
-    assert_eq!(m.iter().filter(|l| l.contains(&quick.id)).count(), 1, "{m:?}");
+    assert_eq!(
+        m.iter().filter(|l| l.contains(&long.id)).count(),
+        1,
+        "{m:?}"
+    );
+    assert_eq!(
+        m.iter().filter(|l| l.contains(&quick.id)).count(),
+        1,
+        "{m:?}"
+    );
     assert!(
         m.contains(&format!("long {} {}", long.id, old.display())),
         "{m:?}"
@@ -1988,7 +2007,9 @@ async fn the_handover_deadline_stops_the_outgoing_builds() {
     std::fs::create_dir_all(&sdk).unwrap();
     r.halt().await;
     let mut cfg = r.cfg.clone();
-    cfg.builder.sdk.insert("demo".into(), sdk.display().to_string());
+    cfg.builder
+        .sdk
+        .insert("demo".into(), sdk.display().to_string());
     let (stop, hup, outgoing) = r.incoming(&cfg, Some(Duration::from_secs(1)));
     r.stop = stop;
     r.hup = hup;
@@ -2007,7 +2028,9 @@ async fn the_handover_deadline_stops_the_outgoing_builds() {
     let s = r.receipt(&long.id).await;
     assert_eq!(s.status, BuildStatus::Stopped, "{s:?}");
     assert!(
-        s.reason.as_deref().is_some_and(|w| w.contains("handover deadline")),
+        s.reason
+            .as_deref()
+            .is_some_and(|w| w.contains("handover deadline")),
         "{s:?}"
     );
     let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())

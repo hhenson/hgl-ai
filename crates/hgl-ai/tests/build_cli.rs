@@ -2143,3 +2143,109 @@ fn build_watch_wrapper_omits_a_blank_watermark() {
         assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     }
 }
+
+/// hgl-ai#1122, real processes and signals: `builder run --systemd-notify` signals
+/// readiness; its replacement, started beside it, signals readiness too and waits for the
+/// label; SIGHUP makes the first hand over and exit 0, and the replacement serves the label,
+/// which stays `active`.
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
+#[test]
+fn a_sighup_hands_the_builder_over_to_its_ready_replacement() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let Some(hub) = Hub::start("builder-handover") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let name = format!("hgl-builder-cli-ready-{}", std::process::id());
+    let receiver =
+        UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap()).unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let home = hub.dir.0.join("builder-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let log = |n: &str| std::fs::read_to_string(hub.dir.0.join(n)).unwrap_or_default();
+    let start = |n: &str| {
+        Proc(
+            hub.cmd(&["builder", "run", "--systemd-notify"])
+                .env("HOME", &home)
+                .env("HGL_AI_LOG", "info")
+                .env("NOTIFY_SOCKET", format!("@{name}"))
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(hub.dir.0.join(n)).unwrap())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let ready = |n: &str| {
+        let mut m = [0; 32];
+        let len = receiver
+            .recv(&mut m)
+            .unwrap_or_else(|e| panic!("no readiness from {n}: {e}\n{}", log(n)));
+        assert_eq!(&m[..len], b"READY=1");
+    };
+    let until = |what: &str, n: &str, cond: &mut dyn FnMut() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !cond() {
+            assert!(Instant::now() < deadline, "{what}\n{}", log(n));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let active = || {
+        let o = hub.run(&["--json", "builder", "list"]);
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|r| serde_json::from_str::<BuilderRecord>(r).ok())
+            .any(|b| b.label == "lab1" && b.state == "active")
+    };
+
+    let mut outgoing = start("outgoing.log");
+    ready("outgoing.log");
+    until(
+        "the first builder serves the label",
+        "outgoing.log",
+        &mut || log("outgoing.log").contains("serving the label") && active(),
+    );
+    let mut incoming = start("incoming.log");
+    ready("incoming.log");
+    until(
+        "the replacement waits for the label",
+        "incoming.log",
+        &mut || log("incoming.log").contains("waiting for the outgoing builder"),
+    );
+    assert!(!log("incoming.log").contains("serving the label"));
+
+    let hup = Command::new("kill")
+        .args(["-HUP", &outgoing.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(hup.success());
+    until("the outgoing builder exits", "outgoing.log", &mut || {
+        outgoing.0.try_wait().unwrap().is_some()
+    });
+    let status = outgoing.0.wait().unwrap();
+    assert!(status.success(), "{status:?}\n{}", log("outgoing.log"));
+    until(
+        "the replacement serves the label",
+        "incoming.log",
+        &mut || log("incoming.log").contains("serving the label"),
+    );
+    assert!(active(), "the label stays active");
+    assert!(
+        incoming.0.try_wait().unwrap().is_none(),
+        "{}",
+        log("incoming.log")
+    );
+
+    let term = Command::new("kill")
+        .args(["-TERM", &incoming.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    until("the replacement stops", "incoming.log", &mut || {
+        incoming.0.try_wait().unwrap().is_some()
+    });
+}

@@ -1,23 +1,36 @@
-//! User-manager state for the Linux bridge's two service units.
+//! User-manager state for the Linux services with two units, the bridge's and the
+//! builder's (hgl-ai#1122): the incoming unit signals readiness, the outgoing one drains
+//! on SIGHUP and exits.
 
 use super::*;
 
-const NEXT: &str = "hgl-ai-bridge-next.service";
-const FIRST: &str = "hgl-ai-bridge.service";
-const SELECTION: &str = "hgl-ai-bridge.slot";
 const RETIREMENT: &str = "90-hgl-ai-retirement.conf";
 
-#[derive(Clone, Copy)]
+/// The services installed as two alternating units on Linux.
+pub(super) fn paired(s: Service) -> bool {
+    matches!(s, Service::Bridge | Service::Builder)
+}
+
+/// Where `hgl-ai <short> ...` reports a handover in progress.
+fn status_hint(s: Service) -> &'static str {
+    match s {
+        Service::Builder => "`hgl-ai builder list`",
+        _ => "`hgl-ai bridge status`",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Slot {
     A,
     B,
 }
 
 impl Slot {
-    pub(super) fn name(self) -> &'static str {
+    /// `hgl-ai-<short>.service` or `hgl-ai-<short>-next.service`.
+    pub(super) fn name(self, s: Service) -> String {
         match self {
-            Self::A => FIRST,
-            Self::B => NEXT,
+            Self::A => s.unit(),
+            Self::B => format!("hgl-ai-{}-next.service", s.short()),
         }
     }
 
@@ -28,21 +41,22 @@ impl Slot {
         }
     }
 
-    fn path(self, sys: &dyn System) -> PathBuf {
-        unit_path(sys.env(), Service::Bridge).with_file_name(self.name())
+    fn path(self, sys: &dyn System, s: Service) -> PathBuf {
+        unit_path(sys.env(), s).with_file_name(self.name(s))
     }
 
-    fn dropins(self, sys: &dyn System) -> PathBuf {
-        self.path(sys).with_file_name(format!("{}.d", self.name()))
+    fn dropins(self, sys: &dyn System, s: Service) -> PathBuf {
+        self.path(sys, s)
+            .with_file_name(format!("{}.d", self.name(s)))
     }
 
-    fn retirement_override(self, sys: &dyn System) -> PathBuf {
-        self.dropins(sys).join(RETIREMENT)
+    fn retirement_override(self, sys: &dyn System, s: Service) -> PathBuf {
+        self.dropins(sys, s).join(RETIREMENT)
     }
 
     /// The operator's drop-ins: every `*.conf` but the retirement override, by name.
-    fn operator_dropins(self, sys: &dyn System) -> Result<Vec<String>> {
-        let dir = self.dropins(sys);
+    fn operator_dropins(self, sys: &dyn System, s: Service) -> Result<Vec<String>> {
+        let dir = self.dropins(sys, s);
         Ok(sys
             .list_dir(&dir)
             .map_err(io_at(&dir))?
@@ -51,29 +65,27 @@ impl Slot {
             .collect())
     }
 
-    fn status(self, sys: &dyn System) -> Result<String> {
-        let out = sys.query(&user_systemctl(sys, &["is-active", self.name()]));
+    fn status(self, sys: &dyn System, s: Service) -> Result<String> {
+        let name = self.name(s);
+        let out = sys.query(&user_systemctl(sys, &["is-active", &name]));
         let state = out.as_ref().map(|o| o.stdout.trim()).unwrap_or_default();
         match state {
             "active" | "inactive" | "failed" | "activating" | "deactivating" | "maintenance"
             | "reloading" | "refreshing" => Ok(state.to_owned()),
-            _ if !sys.exists(&self.path(sys)) => Ok("inactive".into()),
-            _ => Err(other(format!(
-                "could not determine the state of {}",
-                self.name()
-            ))),
+            _ if !sys.exists(&self.path(sys, s)) => Ok("inactive".into()),
+            _ => Err(other(format!("could not determine the state of {name}"))),
         }
     }
 
-    fn ready(self, sys: &dyn System) -> Result<bool> {
+    fn ready(self, sys: &dyn System, s: Service) -> Result<bool> {
         Ok(matches!(
-            self.status(sys)?.as_str(),
+            self.status(sys, s)?.as_str(),
             "active" | "reloading" | "refreshing"
         ))
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Selection {
     Legacy,
     Active(Slot),
@@ -83,25 +95,29 @@ pub(super) enum Selection {
     Switching(Slot),
 }
 
+fn selection_path(sys: &dyn System, s: Service) -> PathBuf {
+    unit_path(sys.env(), s).with_file_name(format!("hgl-ai-{}.slot", s.short()))
+}
+
 impl Selection {
-    fn read(sys: &dyn System) -> Result<Self> {
-        let path = Slot::A.path(sys).with_file_name(SELECTION);
+    fn read(sys: &dyn System, s: Service) -> Result<Self> {
+        let path = selection_path(sys, s);
         match sys.read_to_string(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Legacy),
             Err(e) => Err(io_at(&path)(e)),
-            Ok(s) => match s.trim() {
+            Ok(text) => match text.trim() {
                 "a" => Ok(Self::Active(Slot::A)),
                 "b" => Ok(Self::Active(Slot::B)),
                 "start a" => Ok(Self::Starting(Slot::A)),
                 "start b" => Ok(Self::Starting(Slot::B)),
                 "switch a" => Ok(Self::Switching(Slot::A)),
                 "switch b" => Ok(Self::Switching(Slot::B)),
-                _ => Err(other("invalid bridge unit selection")),
+                _ => Err(other(format!("invalid {} unit selection", s.short()))),
             },
         }
     }
 
-    fn write(self, sys: &dyn System) -> Result<()> {
+    fn write(self, sys: &dyn System, s: Service) -> Result<()> {
         let value = match self {
             Self::Active(Slot::A) => "a\n",
             Self::Active(Slot::B) => "b\n",
@@ -111,7 +127,7 @@ impl Selection {
             Self::Switching(Slot::B) => "switch b\n",
             Self::Legacy => unreachable!(),
         };
-        let path = Slot::A.path(sys).with_file_name(SELECTION);
+        let path = selection_path(sys, s);
         sys.write(&path, value.as_bytes(), 0o600)
             .map_err(io_at(&path))
     }
@@ -125,19 +141,17 @@ impl Selection {
     }
 }
 
-pub(super) fn selected(sys: &dyn System) -> Result<Slot> {
-    Ok(Selection::read(sys)?.slot())
+pub(super) fn selected(sys: &dyn System, s: Service) -> Result<Slot> {
+    Ok(Selection::read(sys, s)?.slot())
 }
 
-/// Serialize changes to this user's systemd units, including the client config
-/// that will be read by the replacement. The file is just a local manager lock.
-pub(super) fn lock(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
+/// Serialize changes to this user's units of `s`, including the client config that will
+/// be read by the replacement. The file is just a local manager lock.
+pub(super) fn lock(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallGuard>> {
     if sys.dry_run() || sys.env().os != Os::Linux {
         return Ok(None);
     }
-    let path = Slot::A
-        .path(sys)
-        .with_file_name("hgl-ai-bridge.install.lock");
+    let path = unit_path(sys.env(), s).with_file_name(format!("hgl-ai-{}.install.lock", s.short()));
     sys.mkdir(path.parent().expect("unit directory"))
         .map_err(io_at(&path))?;
     lock_file(&path).map(Some)
@@ -147,76 +161,91 @@ fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
     run_ok(sys, &user_systemctl(sys, args)).map(drop)
 }
 
-pub(super) fn prepare(sys: &dyn System) -> Result<Selection> {
-    match Selection::read(sys)? {
+/// Whether the standby unit of `s` is still running: an outgoing process draining.
+pub(super) fn in_progress(sys: &dyn System, s: Service) -> Result<bool> {
+    Ok(match Selection::read(sys, s)? {
+        Selection::Starting(_) | Selection::Switching(_) => true,
+        selected => matches!(
+            selected.slot().other().status(sys, s)?.as_str(),
+            "active" | "reloading" | "deactivating" | "refreshing"
+        ),
+    })
+}
+
+pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
+    match Selection::read(sys, s)? {
         Selection::Starting(slot) | Selection::Switching(slot) => {
-            let retirement = slot.other().retirement_override(sys);
-            if !sys.exists(&retirement) && !slot.ready(sys)? {
+            let retirement = slot.other().retirement_override(sys, s);
+            if !sys.exists(&retirement) && !slot.ready(sys, s)? {
                 // The outgoing unit could not have received HUP yet. This also
                 // recovers an older journal that wrote "switch" before start.
-                return abandon_start(sys, slot);
+                return abandon_start(sys, s, slot);
             }
             if !sys.dry_run() {
-                Selection::Switching(slot).write(sys)?;
-                complete_switch(sys, slot)?;
+                Selection::Switching(slot).write(sys, s)?;
+                complete_switch(sys, s, slot)?;
             }
-            Err(other(
-                "previous bridge installation was interrupted during handover; check `hgl-ai bridge status` and retry the install once the outgoing bridge exits",
-            ))
+            Err(other(format!(
+                "previous {short} installation was interrupted during handover; check {} and retry the install once the outgoing {short} exits",
+                status_hint(s),
+                short = s.short(),
+            )))
         }
         selected => {
             let standby = selected.slot().other();
             if matches!(
-                standby.status(sys)?.as_str(),
+                standby.status(sys, s)?.as_str(),
                 "active" | "reloading" | "deactivating" | "refreshing"
             ) {
-                return Err(other(
-                    "bridge handover is in progress; retry the install once the outgoing bridge exits",
-                ));
+                return Err(other(format!(
+                    "{short} handover is in progress; retry the install once the outgoing {short} exits ({})",
+                    status_hint(s),
+                    short = s.short(),
+                )));
             }
             Ok(selected)
         }
     }
 }
 
-fn abandon_start(sys: &dyn System, replacement: Slot) -> Result<Selection> {
+fn abandon_start(sys: &dyn System, s: Service, replacement: Slot) -> Result<Selection> {
     // Cancel any queued restart of the failed replacement before allowing new
     // configuration. The incumbent has kept serving throughout this phase.
-    disable_standby(sys, replacement)?;
+    disable_standby(sys, s, replacement)?;
     let incumbent = Selection::Active(replacement.other());
-    incumbent.write(sys)?;
+    incumbent.write(sys, s)?;
     Ok(incumbent)
 }
 
-fn disable_standby(sys: &dyn System, slot: Slot) -> Result<()> {
-    if sys.exists(&slot.path(sys)) {
-        command(sys, &["disable", "--now", slot.name()])?;
+fn disable_standby(sys: &dyn System, s: Service, slot: Slot) -> Result<()> {
+    if sys.exists(&slot.path(sys, s)) {
+        command(sys, &["disable", "--now", &slot.name(s)])?;
     }
     Ok(())
 }
 
-fn write_unit(sys: &dyn System, spec: &Spec, slot: Slot, reload: bool) -> Result<()> {
-    let retirement = slot.retirement_override(sys);
+fn write_unit(sys: &dyn System, s: Service, unit: &str, slot: Slot, reload: bool) -> Result<()> {
+    let retirement = slot.retirement_override(sys, s);
     sys.remove_file(&retirement).map_err(io_at(&retirement))?;
-    let path = slot.path(sys);
-    let unit = render_systemd(spec);
+    let path = slot.path(sys, s);
     let unit = if reload {
-        unit
+        unit.to_owned()
     } else {
-        unit.replace(BRIDGE_RELOAD, "")
+        unit.replace(HANDOVER_RELOAD, "")
     };
     sys.write(&path, unit.as_bytes(), 0o644)
         .map_err(io_at(&path))
 }
 
-/// Copy the operator's drop-ins of `from` (a `toolchain.conf` that extends `PATH`) onto
-/// `to`, replacing those of the same name, so a handover keeps them (hgl-ai#713). Others
-/// on `to` are kept and named; `doctor` warns while the slots' environments differ.
-fn carry_dropins(sys: &dyn System, from: Slot, to: Slot) -> Result<()> {
-    let carried = from.operator_dropins(sys)?;
+/// Copy the operator's drop-ins of `from` (a `toolchain.conf` that extends `PATH`, an
+/// `Environment=` naming an SDK) onto `to`, replacing those of the same name, so a
+/// handover keeps them (hgl-ai#713). Others on `to` are kept and named; `doctor` warns
+/// while the bridge slots' environments differ.
+fn carry_dropins(sys: &dyn System, s: Service, from: Slot, to: Slot) -> Result<()> {
+    let carried = from.operator_dropins(sys, s)?;
     for name in &carried {
-        let src = from.dropins(sys).join(name);
-        let dst = to.dropins(sys).join(name);
+        let src = from.dropins(sys, s).join(name);
+        let dst = to.dropins(sys, s).join(name);
         let data = sys.read(&src).map_err(io_at(&src))?;
         let mode = sys.mode(&src).unwrap_or(0o644);
         sys.write(&dst, &data, mode).map_err(io_at(&dst))?;
@@ -225,12 +254,12 @@ fn carry_dropins(sys: &dyn System, from: Slot, to: Slot) -> Result<()> {
         sys.say(&format!(
             "carried drop-ins {} from {} to {}",
             carried.join(", "),
-            from.name(),
-            to.name()
+            from.name(s),
+            to.name(s)
         ));
     }
     let kept: Vec<_> = to
-        .operator_dropins(sys)?
+        .operator_dropins(sys, s)?
         .into_iter()
         .filter(|f| !carried.contains(f))
         .collect();
@@ -238,8 +267,8 @@ fn carry_dropins(sys: &dyn System, from: Slot, to: Slot) -> Result<()> {
         sys.say(&format!(
             "kept drop-ins {} of {}, which {} lacks; remove them there if they are stale",
             kept.join(", "),
-            to.name(),
-            from.name()
+            to.name(s),
+            from.name(s)
         ));
     }
     Ok(())
@@ -249,126 +278,164 @@ fn carry_dropins(sys: &dyn System, from: Slot, to: Slot) -> Result<()> {
 /// rewrites the standby unit itself, so the drop-ins are what a handover can lose.
 pub(crate) fn slot_environments(
     sys: &dyn System,
-) -> Option<[(&'static str, std::collections::BTreeMap<String, String>); 2]> {
+    s: Service,
+) -> Option<[(String, std::collections::BTreeMap<String, String>); 2]> {
     let env = |slot: Slot| {
         Some((
-            slot.name(),
-            systemd_environment(sys, &slot.path(sys), true)?,
+            slot.name(s),
+            systemd_environment(sys, &slot.path(sys, s), true)?,
         ))
     };
     Some([env(Slot::A)?, env(Slot::B)?])
 }
 
 pub(super) fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
-    let selection = prepare(sys)?;
+    install_unit(sys, spec.service, &render_systemd(spec))
+}
+
+/// Start the other unit with the selected one's own unit file and drop-ins, and hand
+/// over to it: a configuration change with no new unit (`hgl-ai builder handover`).
+pub(super) fn handover(sys: &dyn System, s: Service) -> Result<()> {
+    let selection = Selection::read(sys, s)?;
+    let Selection::Active(slot) = selection else {
+        return match selection {
+            Selection::Legacy => Err(other(format!(
+                "this {short} was installed without a second unit; reinstall it (`hgl-ai client install`) to enable handover",
+                short = s.short()
+            ))),
+            _ => prepare(sys, s).map(drop),
+        };
+    };
+    prepare(sys, s)?;
+    if slot.status(sys, s)? != "active" {
+        return Err(other(format!(
+            "{} is not running; start it (`systemctl --user start {}`) instead",
+            slot.name(s),
+            slot.name(s)
+        )));
+    }
+    let path = slot.path(sys, s);
+    let unit = sys.read_to_string(&path).map_err(io_at(&path))?;
+    install_unit(sys, s, &unit)
+}
+
+fn install_unit(sys: &dyn System, s: Service, unit: &str) -> Result<()> {
+    let selection = prepare(sys, s)?;
     let slot = selection.slot();
     let standby = slot.other();
-    disable_standby(sys, standby)?;
-    if matches!(selection, Selection::Active(_)) && slot.status(sys)? == "active" {
-        carry_dropins(sys, slot, standby)?;
-        write_unit(sys, spec, standby, true)?;
+    disable_standby(sys, s, standby)?;
+    if matches!(selection, Selection::Active(_)) && slot.status(sys, s)? == "active" {
+        carry_dropins(sys, s, slot, standby)?;
+        write_unit(sys, s, unit, standby, true)?;
         command(sys, &["daemon-reload"])?;
-        Selection::Starting(standby).write(sys)?;
-        if let Err(e) = command(sys, &["start", standby.name()]) {
+        Selection::Starting(standby).write(sys, s)?;
+        if let Err(e) = command(sys, &["start", &standby.name(s)]) {
             // A manager reply can be lost after the replacement is already live.
             // Keep the journal in that case so recovery leaves its turns alone.
-            if !standby.ready(sys)? {
-                abandon_start(sys, standby)?;
+            if !standby.ready(sys, s)? {
+                abandon_start(sys, s, standby)?;
             }
             return Err(e);
         }
-        Selection::Switching(standby).write(sys)?;
-        return complete_switch(sys, standby);
+        Selection::Switching(standby).write(sys, s)?;
+        complete_switch(sys, s, standby)?;
+        sys.say(&format!(
+            "{}: handed over to {}; the outgoing one finishes its work",
+            s.short(),
+            standby.name(s)
+        ));
+        return Ok(());
     }
 
     let known = matches!(selection, Selection::Active(_));
-    write_unit(sys, spec, slot, known)?;
+    write_unit(sys, s, unit, slot, known)?;
     command(sys, &["daemon-reload"])?;
-    command(sys, &["enable", slot.name()])?;
-    command(sys, &["restart", slot.name()])?;
+    command(sys, &["enable", &slot.name(s)])?;
+    command(sys, &["restart", &slot.name(s)])?;
     if !known {
         // An interrupted legacy restart must never make the old process HUP-eligible.
-        Selection::Active(slot).write(sys)?;
-        write_unit(sys, spec, slot, true)?;
+        Selection::Active(slot).write(sys, s)?;
+        write_unit(sys, s, unit, slot, true)?;
         command(sys, &["daemon-reload"])?;
     }
     Ok(())
 }
 
-fn complete_switch(sys: &dyn System, replacement: Slot) -> Result<()> {
+fn complete_switch(sys: &dyn System, s: Service, replacement: Slot) -> Result<()> {
     let old = replacement.other();
+    let (new_name, old_name) = (replacement.name(s), old.name(s));
     // Each command is safe to replay from the recorded choice. Only a journaled
     // replacement can take this path. New installs during a drain are refused.
-    command(sys, &["enable", replacement.name()])?;
-    let retirement = old.retirement_override(sys);
+    command(sys, &["enable", &new_name])?;
+    let retirement = old.retirement_override(sys, s);
     sys.write(&retirement, b"[Service]\nRestart=no\n", 0o644)
         .map_err(io_at(&retirement))?;
     command(sys, &["daemon-reload"])?;
     if !sys.dry_run() {
         let restart = sys.query(&user_systemctl(
             sys,
-            &["show", "--property=Restart", "--value", old.name()],
+            &["show", "--property=Restart", "--value", &old_name],
         ));
         if !restart.is_ok_and(|o| o.ok() && o.stdout.trim() == "no") {
             return Err(other(format!(
-                "could not confirm automatic restarts are disabled for {}",
-                old.name()
+                "could not confirm automatic restarts are disabled for {old_name}"
             )));
         }
     }
-    command(sys, &["disable", old.name()])?;
-    if old.status(sys)? == "active" {
+    command(sys, &["disable", &old_name])?;
+    if old.status(sys, s)? == "active" {
         let sent = command(
             sys,
-            &["kill", "--kill-whom=main", "--signal=HUP", old.name()],
+            &["kill", "--kill-whom=main", "--signal=HUP", &old_name],
         );
-        if sent.is_err() && !matches!(old.status(sys)?.as_str(), "inactive" | "failed") {
+        if sent.is_err() && !matches!(old.status(sys, s)?.as_str(), "inactive" | "failed") {
             sent?;
         }
     } else {
-        command(sys, &["stop", old.name()])?;
+        command(sys, &["stop", &old_name])?;
     }
-    Selection::Active(replacement).write(sys)
+    Selection::Active(replacement).write(sys, s)
 }
 
-pub(super) fn stop(sys: &dyn System) -> Result<()> {
-    let _lock = lock(sys)?;
-    if sys.exists(&Slot::B.path(sys)) {
-        command(sys, &["stop", FIRST, NEXT])
+pub(super) fn stop(sys: &dyn System, s: Service) -> Result<()> {
+    let _lock = lock(sys, s)?;
+    if sys.exists(&Slot::B.path(sys, s)) {
+        command(sys, &["stop", &Slot::A.name(s), &Slot::B.name(s)])
     } else {
-        command(sys, &["stop", FIRST])
+        command(sys, &["stop", &Slot::A.name(s)])
     }
 }
 
-pub(super) fn uninstall(sys: &dyn System) -> Result<()> {
-    let _lock = lock(sys)?;
+pub(super) fn uninstall(sys: &dyn System, s: Service) -> Result<()> {
+    let _lock = lock(sys, s)?;
     for slot in [Slot::A, Slot::B] {
-        let path = slot.path(sys);
+        let path = slot.path(sys, s);
         if sys.exists(&path) {
-            let _ = command(sys, &["disable", "--now", slot.name()]);
+            let _ = command(sys, &["disable", "--now", &slot.name(s)]);
             sys.remove_file(&path).map_err(io_at(&path))?;
         }
-        let retirement = slot.retirement_override(sys);
+        let retirement = slot.retirement_override(sys, s);
         sys.remove_file(&retirement).map_err(io_at(&retirement))?;
     }
-    let path = Slot::A.path(sys).with_file_name(SELECTION);
+    let path = selection_path(sys, s);
     sys.remove_file(&path).map_err(io_at(&path))?;
     command(sys, &["daemon-reload"])
 }
 
-pub(super) fn running_unit(sys: &dyn System) -> Result<String> {
-    let name = selected(sys)?.name();
+/// The selected unit and its process: `<unit>, PID <pid>`.
+pub(super) fn running_unit(sys: &dyn System, s: Service) -> Result<String> {
+    let name = selected(sys, s)?.name(s);
     let pid = sys
         .query(&user_systemctl(
             sys,
-            &["show", "--property=MainPID", "--value", name],
+            &["show", "--property=MainPID", "--value", &name],
         ))
         .ok()
         .and_then(|o| o.stdout.trim().parse::<u32>().ok())
         .filter(|pid| *pid > 0);
     Ok(match pid {
         Some(pid) => format!("{name}, PID {pid}"),
-        None => name.into(),
+        None => name,
     })
 }
 
@@ -377,6 +444,11 @@ mod tests {
     use super::*;
     use crate::Output;
     use crate::sys::fake::Fake;
+
+    const S: Service = Service::Bridge;
+    const FIRST: &str = "hgl-ai-bridge.service";
+    const NEXT: &str = "hgl-ai-bridge-next.service";
+    const SELECTION: &str = "hgl-ai-bridge.slot";
 
     fn spec() -> Spec {
         Spec {
@@ -406,11 +478,11 @@ mod tests {
     fn interrupted_migration_never_signals_the_legacy_process() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        let unit = Slot::A.path(&sys);
+        let unit = Slot::A.path(&sys, S);
         let path = unit.with_file_name(SELECTION);
         // A previously written on-disk reload command does not prove the running
         // legacy bridge can handle HUP.
-        sys.write(&unit, BRIDGE_RELOAD.as_bytes(), 0o644).unwrap();
+        sys.write(&unit, HANDOVER_RELOAD.as_bytes(), 0o644).unwrap();
         let checked_unit = unit.clone();
         sys.on(move |cmd| {
             let line = cmd.line();
@@ -421,7 +493,7 @@ mod tests {
                 assert!(
                     !std::fs::read_to_string(&checked_unit)
                         .unwrap()
-                        .contains(BRIDGE_RELOAD)
+                        .contains(HANDOVER_RELOAD)
                 );
                 return Output::failure(1, "interrupted");
             }
@@ -433,7 +505,7 @@ mod tests {
         sys.cmds.borrow_mut().clear();
         install(&sys, &spec()).unwrap();
         assert_eq!(sys.read_to_string(&path).unwrap(), "a\n");
-        assert!(sys.read_to_string(&unit).unwrap().contains(BRIDGE_RELOAD));
+        assert!(sys.read_to_string(&unit).unwrap().contains(HANDOVER_RELOAD));
         assert_eq!(
             sys.runs()
                 .iter()
@@ -448,11 +520,11 @@ mod tests {
     fn the_recorded_slot_controls_install_start_restart_and_hint() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        Selection::Active(Slot::A).write(&sys).unwrap();
-        sys.write(&Slot::A.path(&sys), b"old", 0o644).unwrap();
+        Selection::Active(Slot::A).write(&sys, S).unwrap();
+        sys.write(&Slot::A.path(&sys, S), b"old", 0o644).unwrap();
         for slot in [Slot::A, Slot::B] {
-            let old = slot.name();
-            let new = slot.other().name();
+            let old = slot.name(S);
+            let new = slot.other().name(S);
             match slot {
                 Slot::A => status(&sys, "active", "inactive"),
                 Slot::B => status(&sys, "inactive", "active"),
@@ -466,7 +538,7 @@ mod tests {
             assert!(runs.contains(&format!(
                 "systemctl --user kill --kill-whom=main --signal=HUP {old}"
             )));
-            assert_eq!(selected(&sys).unwrap().name(), new);
+            assert_eq!(selected(&sys, S).unwrap().name(S), new);
 
             status(&sys, "active", "active");
             sys.cmds.borrow_mut().clear();
@@ -500,10 +572,10 @@ mod tests {
     fn a_handover_carries_operator_dropins_to_the_incoming_slot() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        Selection::Active(Slot::A).write(&sys).unwrap();
-        write_unit(&sys, &spec(), Slot::A, true).unwrap();
+        Selection::Active(Slot::A).write(&sys, S).unwrap();
+        write_unit(&sys, S, &render_systemd(&spec()), Slot::A, true).unwrap();
         let toolchain = "[Service]\nEnvironment=\"PATH=%h/.local/bin:/usr/bin\"\n";
-        let (a, b) = (Slot::A.dropins(&sys), Slot::B.dropins(&sys));
+        let (a, b) = (Slot::A.dropins(&sys, S), Slot::B.dropins(&sys, S));
         sys.write(&a.join("toolchain.conf"), toolchain.as_bytes(), 0o600)
             .unwrap();
         sys.write(&a.join("notes.txt"), b"not a drop-in", 0o644)
@@ -552,11 +624,146 @@ mod tests {
             recorded_path(&sys, Service::Bridge).as_deref(),
             Some("/opt/sdk/bin:/usr/bin")
         );
-        let [(_, ea), (_, eb)] = slot_environments(&sys).unwrap();
+        let [(_, ea), (_, eb)] = slot_environments(&sys, S).unwrap();
         assert_eq!(ea, eb, "both slots' drop-ins agree after the round trip");
         assert_eq!(
-            Slot::A.operator_dropins(&sys).unwrap(),
+            Slot::A.operator_dropins(&sys, S).unwrap(),
             ["old.conf", "toolchain.conf"]
+        );
+    }
+
+    fn builder_spec() -> Spec {
+        Spec {
+            service: Service::Builder,
+            program: PathBuf::from("/usr/local/bin/hgl-ai"),
+            args: vec!["builder".into(), "run".into()],
+            env: vec![("PATH".into(), "/usr/bin".into())],
+            log: None,
+        }
+    }
+
+    fn builder_status(sys: &Fake, first: &'static str, next: &'static str) {
+        sys.on(move |cmd| {
+            let state = match cmd.line().as_str() {
+                "systemctl --user is-active hgl-ai-builder.service" => first,
+                "systemctl --user is-active hgl-ai-builder-next.service" => next,
+                line if line.starts_with("systemctl --user show --property=Restart --value ") => {
+                    "no"
+                }
+                _ => "",
+            };
+            Output::success(state)
+        });
+    }
+
+    /// hgl-ai#1122: the builder's units alternate as the bridge's do. Its unit signals
+    /// readiness and drains on SIGHUP; an `Environment=` drop-in naming an SDK goes with
+    /// the handover; the outgoing unit is retired and sent SIGHUP, never stopped.
+    #[test]
+    fn the_builder_hands_over_between_its_two_units() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        let b = Service::Builder;
+        let unit = render_systemd(&builder_spec());
+        assert!(unit.contains("Type=notify\n"), "{unit}");
+        assert!(unit.contains("ExecStart=/usr/local/bin/hgl-ai builder run --systemd-notify\n"));
+        assert!(unit.contains("NotifyAccess=main\n") && unit.contains(HANDOVER_RELOAD));
+
+        // A builder installed before its second unit: restarted, then handover-capable.
+        sys.write(&Slot::A.path(&sys, b), b"[Service]\nType=simple\n", 0o644)
+            .unwrap();
+        builder_status(&sys, "active", "inactive");
+        install(&sys, &builder_spec()).unwrap();
+        assert!(!sys.runs().iter().any(|c| c.contains("--signal=HUP")));
+        assert_eq!(
+            sys.read_to_string(&Slot::A.path(&sys, b).with_file_name("hgl-ai-builder.slot"))
+                .unwrap(),
+            "a\n"
+        );
+        let sdk = "[Service]\nEnvironment=\"HGL_SDK=/opt/hgraph/2\"\n";
+        sys.write(
+            &Slot::A.dropins(&sys, b).join("sdk.conf"),
+            sdk.as_bytes(),
+            0o644,
+        )
+        .unwrap();
+
+        sys.cmds.borrow_mut().clear();
+        install(&sys, &builder_spec()).unwrap();
+        let runs = sys.runs();
+        assert!(
+            runs.contains(&"systemctl --user start hgl-ai-builder-next.service".to_string()),
+            "{runs:?}"
+        );
+        assert!(
+            runs.contains(
+                &"systemctl --user kill --kill-whom=main --signal=HUP hgl-ai-builder.service"
+                    .to_string()
+            ),
+            "{runs:?}"
+        );
+        assert!(
+            !runs
+                .iter()
+                .any(|c| c.contains("stop hgl-ai-builder.service")),
+            "{runs:?}"
+        );
+        assert_eq!(selected(&sys, b).unwrap(), Slot::B);
+        assert_eq!(
+            sys.read_to_string(&Slot::B.dropins(&sys, b).join("sdk.conf"))
+                .unwrap(),
+            sdk
+        );
+        assert!(Slot::A.retirement_override(&sys, b).exists());
+        // The bridge's units are another pair.
+        assert_eq!(Selection::read(&sys, S).unwrap(), Selection::Legacy);
+
+        // While the outgoing builder drains, a second handover waits for it.
+        builder_status(&sys, "active", "active");
+        assert!(in_progress(&sys, b).unwrap());
+        let e = install(&sys, &builder_spec()).unwrap_err().to_string();
+        assert!(
+            e.contains("builder handover is in progress") && e.contains("builder list"),
+            "{e}"
+        );
+    }
+
+    /// `builder handover`: the other unit gets the running unit's own file and drop-ins;
+    /// a builder without the second unit, or not running, is refused.
+    #[test]
+    fn a_handover_with_no_upgrade_reuses_the_running_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        let b = Service::Builder;
+        builder_status(&sys, "active", "inactive");
+        assert!(
+            handover(&sys, b)
+                .unwrap_err()
+                .to_string()
+                .contains("reinstall it"),
+            "a legacy builder"
+        );
+        Selection::Active(Slot::A).write(&sys, b).unwrap();
+        let unit = render_systemd(&builder_spec()) + "# operator edit\n";
+        sys.write(&Slot::A.path(&sys, b), unit.as_bytes(), 0o644)
+            .unwrap();
+        builder_status(&sys, "inactive", "inactive");
+        assert!(
+            handover(&sys, b)
+                .unwrap_err()
+                .to_string()
+                .contains("not running")
+        );
+        builder_status(&sys, "active", "inactive");
+        sys.cmds.borrow_mut().clear();
+        handover(&sys, b).unwrap();
+        assert_eq!(sys.read_to_string(&Slot::B.path(&sys, b)).unwrap(), unit);
+        assert_eq!(selected(&sys, b).unwrap(), Slot::B);
+        assert!(
+            sys.runs().contains(
+                &"systemctl --user kill --kill-whom=main --signal=HUP hgl-ai-builder.service"
+                    .to_string()
+            )
         );
     }
 
@@ -564,8 +771,8 @@ mod tests {
     fn a_stopped_or_activating_selection_reuses_its_slot() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        Selection::Active(Slot::B).write(&sys).unwrap();
-        sys.write(&Slot::A.path(&sys), b"old", 0o644).unwrap();
+        Selection::Active(Slot::B).write(&sys, S).unwrap();
+        sys.write(&Slot::A.path(&sys, S), b"old", 0o644).unwrap();
         for state in ["inactive", "activating", "failed"] {
             status(&sys, "activating", state);
             sys.cmds.borrow_mut().clear();
@@ -587,8 +794,8 @@ mod tests {
         for journal in [Selection::Starting(Slot::B), Selection::Switching(Slot::B)] {
             let dir = tempfile::tempdir().unwrap();
             let sys = Fake::new(dir.path(), Os::Linux);
-            journal.write(&sys).unwrap();
-            sys.write(&Slot::B.path(&sys), b"recorded replacement", 0o644)
+            journal.write(&sys, S).unwrap();
+            sys.write(&Slot::B.path(&sys, S), b"recorded replacement", 0o644)
                 .unwrap();
             status(&sys, "active", "active");
             assert!(
@@ -598,10 +805,10 @@ mod tests {
                     .contains("interrupted")
             );
             assert_eq!(
-                sys.read_to_string(&Slot::B.path(&sys)).unwrap(),
+                sys.read_to_string(&Slot::B.path(&sys, S)).unwrap(),
                 "recorded replacement"
             );
-            assert_eq!(selected(&sys).unwrap().name(), NEXT);
+            assert_eq!(selected(&sys, S).unwrap().name(S), NEXT);
             assert!(!sys.runs().iter().any(|command| command.contains(" start ")));
             assert_eq!(
                 sys.runs()
@@ -625,9 +832,9 @@ mod tests {
     fn retiring_unit_cannot_restart_after_a_crash_and_is_rearmed_on_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        Selection::Active(Slot::A).write(&sys).unwrap();
-        write_unit(&sys, &spec(), Slot::A, true).unwrap();
-        let retirement = Slot::A.retirement_override(&sys);
+        Selection::Active(Slot::A).write(&sys, S).unwrap();
+        write_unit(&sys, S, &render_systemd(&spec()), Slot::A, true).unwrap();
+        let retirement = Slot::A.retirement_override(&sys, S);
         let override_path = retirement.clone();
         let armed = std::cell::Cell::new(true);
         sys.on(move |cmd| match cmd.line().as_str() {
@@ -659,22 +866,22 @@ mod tests {
         install(&sys, &spec()).unwrap();
         assert!(!retirement.exists());
         assert!(
-            sys.read_to_string(&Slot::A.path(&sys))
+            sys.read_to_string(&Slot::A.path(&sys, S))
                 .unwrap()
                 .contains("Restart=on-failure")
         );
-        assert_eq!(selected(&sys).unwrap().name(), FIRST);
+        assert_eq!(selected(&sys, S).unwrap().name(S), FIRST);
     }
 
     #[test]
     fn competing_local_installers_cannot_change_the_selection_together() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        let held = lock(&sys).unwrap().unwrap();
+        let held = lock(&sys, S).unwrap().unwrap();
         let fork_copy = held.0.try_clone().unwrap();
-        assert!(lock(&sys).is_err());
+        assert!(lock(&sys, S).is_err());
         drop(held);
-        assert!(lock(&sys).is_ok());
+        assert!(lock(&sys, S).is_ok());
         drop(fork_copy);
     }
 
@@ -682,8 +889,9 @@ mod tests {
     fn an_unreadable_standby_state_keeps_both_units_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
-        Selection::Active(Slot::A).write(&sys).unwrap();
-        sys.write(&Slot::B.path(&sys), b"standby", 0o644).unwrap();
+        Selection::Active(Slot::A).write(&sys, S).unwrap();
+        sys.write(&Slot::B.path(&sys, S), b"standby", 0o644)
+            .unwrap();
         status(&sys, "active", "");
         assert!(
             install(&sys, &spec())

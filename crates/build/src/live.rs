@@ -210,10 +210,12 @@ mod tests {
         assert_eq!(incoming.others().unwrap(), Others::default());
         assert_eq!(incoming.others().unwrap().outgoing(), None);
         drop(b);
-        assert!(std::fs::read_dir(logs.with_extension("live"))
-            .unwrap()
-            .flatten()
-            .all(|e| e.file_name() == GATE));
+        assert!(
+            std::fs::read_dir(logs.with_extension("live"))
+                .unwrap()
+                .flatten()
+                .all(|e| e.file_name() == GATE)
+        );
     }
 
     /// A file left by a process that is gone (no lock on it) is not a live run.

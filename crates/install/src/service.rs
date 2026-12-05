@@ -7,8 +7,8 @@ use crate::env::{Env, Os};
 use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
-mod bridge_units;
-pub(crate) use bridge_units::slot_environments;
+mod ab_units;
+pub(crate) use ab_units::slot_environments;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -327,8 +327,8 @@ pub fn system_account(sys: &dyn System, s: Service) -> Option<(String, Option<Pa
 pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     let env = sys.env();
     let mut path = unit_path(env, s);
-    if env.os == Os::Linux && s == Service::Bridge {
-        path.set_file_name(bridge_units::selected(sys).ok()?.name());
+    if env.os == Os::Linux && ab_units::paired(s) {
+        path.set_file_name(ab_units::selected(sys, s).ok()?.name(s));
     }
     if env.os == Os::MacOs && sys.exists(&system_unit_path(env.os, s)) {
         path = system_unit_path(env.os, s);
@@ -508,7 +508,8 @@ pub fn unit_path(env: &Env, s: Service) -> PathBuf {
     }
 }
 
-const BRIDGE_RELOAD: &str = "ExecReload=/bin/kill -HUP $MAINPID\n";
+/// SIGHUP: drain for the incoming unit of an A/B pair (the bridge's, the builder's).
+const HANDOVER_RELOAD: &str = "ExecReload=/bin/kill -HUP $MAINPID\n";
 
 /// One quoted `Environment=` line.
 pub(crate) fn systemd_env(k: &str, v: &str) -> String {
@@ -536,7 +537,9 @@ pub fn render_systemd(spec: &Spec) -> String {
         .chain(spec.args.iter().cloned())
         .map(|w| systemd_word(&w))
         .collect();
-    if spec.service == Service::Bridge {
+    // Both units of a pair signal readiness (hgl-ai#1122) and drain on SIGHUP.
+    let paired = ab_units::paired(spec.service);
+    if paired {
         exec.push("--systemd-notify".into());
     }
     let mut s = format!(
@@ -548,16 +551,12 @@ pub fn render_systemd(spec: &Spec) -> String {
          Type={}\n\
          ExecStart={}\n",
         spec.service.description(),
-        if spec.service == Service::Bridge {
-            "notify"
-        } else {
-            "simple"
-        },
+        if paired { "notify" } else { "simple" },
         exec.join(" ")
     );
-    if spec.service == Service::Bridge {
+    if paired {
         s.push_str("NotifyAccess=main\n");
-        s.push_str(BRIDGE_RELOAD);
+        s.push_str(HANDOVER_RELOAD);
     }
     for (k, v) in &spec.env {
         s.push_str(&systemd_env(k, v));
@@ -679,7 +678,7 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
         sys.mkdir(logs).map_err(io_at(logs))?;
     }
     match env.os {
-        Os::Linux if spec.service == Service::Bridge => bridge_units::install(sys, spec)?,
+        Os::Linux if ab_units::paired(spec.service) => ab_units::install(sys, spec)?,
         Os::Linux => {
             sys.write(&path, render_systemd(spec).as_bytes(), 0o644)
                 .map_err(io_at(&path))?;
@@ -730,17 +729,49 @@ pub(crate) fn lock_file(path: &Path) -> Result<BridgeInstallGuard> {
     Ok(BridgeInstallGuard(file))
 }
 
-pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
-    let guard = bridge_units::lock(sys)?;
+/// Lock the units of `s` (the bridge's or the builder's) and finish or refuse an
+/// interrupted or running handover, before the configuration its replacement reads.
+pub(crate) fn prepare_install(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallGuard>> {
+    let guard = ab_units::lock(sys, s)?;
     if sys.env().os == Os::Linux {
-        bridge_units::prepare(sys)?;
+        ab_units::prepare(sys, s)?;
     }
     Ok(guard)
 }
 
-pub(crate) fn bridge_service_detail(sys: &dyn System) -> Option<String> {
-    if sys.env().os == Os::Linux {
-        return bridge_units::running_unit(sys).ok();
+/// Lock the units of `s` without checking for a handover.
+pub(crate) fn lock_install(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallGuard>> {
+    ab_units::lock(sys, s)
+}
+
+/// Whether an outgoing unit of `s` is still draining (Linux A/B units).
+pub fn handover_in_progress(sys: &dyn System, s: Service) -> Result<bool> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return Ok(false);
+    }
+    ab_units::in_progress(sys, s)
+}
+
+/// Start the other unit of `s` with the selected unit's file and drop-ins and hand over
+/// to it: a configuration change with no new unit (Linux; hgl-ai#1122).
+pub fn handover(sys: &dyn System, s: Service) -> Result<()> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return Err(other(format!(
+            "a handover of the {} needs its two Linux service units",
+            s.short()
+        )));
+    }
+    let _lock = ab_units::lock(sys, s)?;
+    ab_units::handover(sys, s)
+}
+
+/// The selected unit of `s` and its process, for doctor (Linux A/B units).
+pub(crate) fn service_detail(sys: &dyn System, s: Service) -> Option<String> {
+    if sys.env().os == Os::Linux && ab_units::paired(s) {
+        return ab_units::running_unit(sys, s).ok();
+    }
+    if s != Service::Bridge {
+        return None;
     }
     let (_, target) = launchd_target(sys, Service::Bridge).ok()?;
     let out = sys
@@ -757,8 +788,8 @@ pub(crate) fn bridge_service_detail(sys: &dyn System) -> Option<String> {
 }
 
 fn selected_unit(sys: &dyn System, s: Service) -> Result<String> {
-    if sys.env().os == Os::Linux && s == Service::Bridge {
-        return Ok(bridge_units::selected(sys)?.name().into());
+    if sys.env().os == Os::Linux && ab_units::paired(s) {
+        return Ok(ab_units::selected(sys, s)?.name(s));
     }
     Ok(s.unit())
 }
@@ -766,8 +797,8 @@ fn selected_unit(sys: &dyn System, s: Service) -> Result<String> {
 pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
         Os::Linux => {
-            let _lock = if s == Service::Bridge {
-                bridge_units::lock(sys)?
+            let _lock = if ab_units::paired(s) {
+                ab_units::lock(sys, s)?
             } else {
                 None
             };
@@ -897,8 +928,8 @@ pub fn hub_restart_line(sys: &dyn System, units: hgl_ai_config::Units) -> String
 pub fn restart(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
         Os::Linux => {
-            let _lock = if s == Service::Bridge {
-                bridge_units::lock(sys)?
+            let _lock = if ab_units::paired(s) {
+                ab_units::lock(sys, s)?
             } else {
                 None
             };
@@ -921,7 +952,7 @@ pub fn restart(sys: &dyn System, s: Service) -> Result<()> {
 
 pub fn stop(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
-        Os::Linux if s == Service::Bridge => bridge_units::stop(sys),
+        Os::Linux if ab_units::paired(s) => ab_units::stop(sys, s),
         Os::Linux => run_ok(sys, &systemctl(&["stop", &s.unit()])).map(drop),
         Os::MacOs => {
             let (_, target) = launchd_target(sys, s)?;
@@ -937,7 +968,7 @@ pub fn stop(sys: &dyn System, s: Service) -> Result<()> {
 pub fn uninstall(sys: &dyn System, s: Service) -> Result<()> {
     let path = unit_path(sys.env(), s);
     match sys.env().os {
-        Os::Linux if s == Service::Bridge => bridge_units::uninstall(sys)?,
+        Os::Linux if ab_units::paired(s) => ab_units::uninstall(sys, s)?,
         Os::Linux => {
             if sys.exists(&path) {
                 // Tolerate a unit systemd no longer knows.

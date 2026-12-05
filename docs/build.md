@@ -192,10 +192,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     to merge onto). The builder checks it out under `<work_root>/builder/jobs/` from its
     clone in `clones/<repo>` (submodules too), runs the recipe, and removes the checkout
     (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
-    One process serves a builder: it holds a `flock` on this host and the lease
+    One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder
-    run` refuses to start. A lease lost, or not confirmed for half the bucket's
+    run` refuses to start. On Linux the service hands over between two units (hgl-ai#1122,
+    docs/install-profiles.md): the incoming builder (`--systemd-notify`) waits for the
+    lock, the outgoing one gives up the lease and the lock on SIGHUP and finishes its
+    builds. Each process holds its running builds in `logs/<label>.live/` and its cache
+    slots with a `flock`, so neither cleans, evicts or reuses the other's. A lease lost, or not confirmed for half the bucket's
     `max_age`, or any lane that cannot serve, ends the whole service with an error, and
     the service manager restarts it. Checkouts and removals on one shared clone take
     turns.

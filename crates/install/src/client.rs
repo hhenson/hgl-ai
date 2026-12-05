@@ -133,7 +133,10 @@ pub async fn configure(
     }
     check_url(&o.hub)?;
     let _bridge_install = (daemon.is_none())
-        .then(|| service::prepare_bridge_install(sys))
+        .then(|| service::prepare_install(sys, Service::Bridge))
+        .transpose()?;
+    let _builder_install = (daemon.is_none() && o.builder && o.builder_user.is_none())
+        .then(|| service::lock_install(sys, Service::Builder))
         .transpose()?;
     let env = sys.env();
     let existing = load_config(sys, env)?;
@@ -244,8 +247,7 @@ pub async fn configure(
         sys.say(&format!("builder: install and start the service separately as {user}; remove any old client-user builder service"));
     }
     if o.builder && cfg.builder.user.is_none() {
-        service::install(sys, &Spec::hgl_ai(Service::Builder, sys, &data_dir))?;
-        done(sys, "service: builder started");
+        install_builder_service(sys, &data_dir)?;
     }
     if let Some(l) = service::linger_line(service::linger(sys, o.linger)?) {
         sys.say(&l);
@@ -256,6 +258,45 @@ pub async fn configure(
         sys.say("next: `hgl-ai doctor`");
     }
     Ok(ClientOutcome { hub_error: None })
+}
+
+/// Install the builder's service; on Linux its two units hand over to each other
+/// (hgl-ai#1122). While an outgoing builder still drains, say so and leave it be.
+fn install_builder_service(sys: &dyn System, data_dir: &std::path::Path) -> Result<()> {
+    if service::handover_in_progress(sys, Service::Builder)? {
+        sys.say(
+            "builder: a handover is in progress; rerun this install, or `hgl-ai builder handover`, once the outgoing builder has finished (`hgl-ai builder list`)",
+        );
+        return Ok(());
+    }
+    service::install(sys, &Spec::hgl_ai(Service::Builder, sys, data_dir))?;
+    done(sys, "service: builder started");
+    Ok(())
+}
+
+/// `client install --builder-only` (Linux), as a builder's own account: configure it as
+/// a builder (its builder-role credential; no seats, skills or bridge) and install its
+/// service, handing over from a running one (hgl-ai#1122).
+pub async fn install_builder(
+    sys: &dyn System,
+    hub: &impl Hub,
+    o: &ClientOpts,
+) -> Result<ClientOutcome> {
+    if sys.env().os != crate::Os::Linux {
+        return Err(other("--builder-only installs a Linux builder's service"));
+    }
+    let _units = service::lock_install(sys, Service::Builder)?;
+    let out = configure(sys, hub, o, Some(Service::Builder)).await?;
+    if out.hub_error.is_some() {
+        return Ok(out);
+    }
+    let env = sys.env();
+    let cfg = load_config(sys, env)?.ok_or_else(|| other("config.toml was not written"))?;
+    install_builder_service(sys, &env.expand(&cfg.paths.data_dir))?;
+    if let Some(l) = service::linger_line(service::linger(sys, o.linger)?) {
+        sys.say(&l);
+    }
+    Ok(out)
 }
 
 /// Remove the bridge service and the skills; keep `config.toml` and the token

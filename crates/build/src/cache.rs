@@ -616,7 +616,10 @@ mod tests {
         assert_eq!(running.path, warm_path);
         incoming.clean(&ex).unwrap();
         incoming.prune(&ex).unwrap();
-        assert!(Path::new(&warm_path).exists(), "a held slot is never evicted");
+        assert!(
+            Path::new(&warm_path).exists(),
+            "a held slot is never evicted"
+        );
         let other = incoming.reserve("demo", &ex).unwrap().unwrap();
         assert_ne!(other.path, warm_path, "a held slot is never lent");
         fill(&other, 1);
