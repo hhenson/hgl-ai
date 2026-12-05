@@ -27,7 +27,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
-use crate::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Probe, Workspace, ssh};
+use crate::exec::{Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Workspace, ssh};
 use crate::live::{self, Live};
 use crate::store;
 
@@ -91,7 +91,7 @@ pub struct Lane {
     gate: Mutex<Gate>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
-    stale: Mutex<Vec<(Workspace, Option<Lease>)>>,
+    stale: Mutex<Vec<Stale>>,
     /// One stale cleanup pass at a time.
     stale_pass: tokio::sync::Mutex<()>,
     /// Job directories of builds running now; no cleanup touches them.
@@ -1296,12 +1296,33 @@ async fn read_gate(bus: &Bus, label: &str) -> Gate {
     }
 }
 
+/// A job's workspace whose cleanup waits for the remote, its slot still held, and whether
+/// the slot is kept for the change once cleanup finishes (hgl-ai#1065).
+type Stale = (Workspace, Option<Lease>, bool);
+
+/// Clean up `ws`, then release its slot, kept for the change if `keep`. On a cleanup error
+/// the slot stays held and comes back for a later retry, which passes the same `keep`.
+fn clean_and_release(
+    cleanup: impl FnOnce() -> Result<(), HostError>,
+    ex: &dyn Executor,
+    lease: Option<Lease>,
+    keep: bool,
+) -> Result<(), Box<(HostError, Option<Lease>)>> {
+    if let Err(e) = cleanup() {
+        return Err(Box::new((e, lease)));
+    }
+    if let Some(lease) = lease {
+        lease.finish(ex, keep);
+    }
+    Ok(())
+}
+
 /// Remove the workspaces whose cleanup waited for the remote, one pass at a time (the
 /// heartbeat and a retrying job both call this), never one a job is using.
 async fn retry_stale(lane: &Arc<Lane>) {
     let _one = lane.stale_pass.lock().await;
     let stale = std::mem::take(&mut *lane.stale.lock().unwrap_or_else(|e| e.into_inner()));
-    for (ws, lease) in stale {
+    for (ws, lease, keep) in stale {
         let live = ws.job.as_ref().is_some_and(|j| {
             lane.live
                 .lock()
@@ -1313,21 +1334,14 @@ async fn retry_stale(lane: &Arc<Lane>) {
         }
         let ex = lane.exec.clone();
         let w = ws.clone();
-        let lease = blocking(move || {
-            if ex.cleanup(&w).is_err() {
-                return Err(Box::new(lease));
-            }
-            if let Some(lease) = lease {
-                lease.finish(ex.as_ref(), false);
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(lease) = lease {
+        let done =
+            blocking(move || clean_and_release(|| ex.cleanup(&w), ex.as_ref(), lease, keep)).await;
+        if let Err(failed) = done {
+            let (_, lease) = *failed;
             lane.stale
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((ws, *lease));
+                .push((ws, lease, keep));
         }
     }
 }
@@ -1682,23 +1696,15 @@ async fn execute_job(
         }
         let (ex, w) = (lane.exec.clone(), ws.clone());
         let keep = !driven.unreachable && ran_to_end(&driven.summary);
-        if let Err(stale) = blocking(move || {
-            if let Err(e) = ex.cleanup(&w) {
-                return Err(Box::new((e, lease)));
-            }
-            if let Some(lease) = lease {
-                lease.finish(ex.as_ref(), keep);
-            }
-            Ok(())
-        })
-        .await
+        if let Err(stale) =
+            blocking(move || clean_and_release(|| ex.cleanup(&w), ex.as_ref(), lease, keep)).await
         {
             let (e, lease) = *stale;
             tracing::warn!(builder = %lane.label, "cleaning up {}: {e:?}; retrying when the remote answers", job.id);
             lane.stale
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((ws, lease));
+                .push((ws, lease, keep));
         }
         if driven.unreachable {
             if retried {
@@ -2221,5 +2227,34 @@ mod tests {
             "a failure then a stop"
         );
         assert!(!with(BuildStatus::Running, &[StepStatus::Running]));
+    }
+
+    /// r15 F2 on #1173: a slot whose cleanup waited for the remote is released, once the
+    /// retry cleans up, as the build left it: a failed build's slot is still kept.
+    #[test]
+    fn a_slot_whose_cleanup_is_retried_keeps_its_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            Default::default(),
+            Default::default(),
+        );
+        let cache = Arc::new(Cache::new(dir.path(), "index".into(), 1));
+        let lease = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        let path = lease.path.clone();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(Path::new(&path).join("artifact"), "x").unwrap();
+        let keep = true;
+        let unreachable = || Err(HostError::Unreachable("dropped".into()));
+        let Err(failed) = clean_and_release(unreachable, &ex, Some(lease), keep) else {
+            panic!("the cleanup failed");
+        };
+        let (_, held) = *failed;
+        assert!(held.is_some(), "the slot stays held until cleanup finishes");
+        assert!(cache.change_slots().is_empty(), "not lent while held");
+        assert!(clean_and_release(|| Ok(()), &ex, held, keep).is_ok());
+        let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        assert_eq!(again.path, path, "kept for the change's next build");
+        assert!(again.warm());
     }
 }
