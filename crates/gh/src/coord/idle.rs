@@ -226,6 +226,7 @@ mod tests {
             model: "test".into(),
             effort: None,
             turn: None,
+            held: None,
         }
     }
 

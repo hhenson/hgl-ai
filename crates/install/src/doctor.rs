@@ -3921,6 +3921,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 started_at: String::new(),
                 runbook: None,
             }),
+            held: None,
         });
         let detail = bridge_running_detail(&f, &[old], "example");
         assert!(

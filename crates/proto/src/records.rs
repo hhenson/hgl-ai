@@ -132,6 +132,20 @@ pub struct SeatRecord {
     /// The turn the seat runs now; absent when it runs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<SeatTurn>,
+    /// The dispatch hold on the seat (hgl-ai#1154); absent when none, and from older bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<SeatHeld>,
+}
+
+/// A held seat as its host advertises it: why, and how many notes wait for the clear.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeatHeld {
+    /// The hold's id; absent when the hold could not be read (held to be safe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub reason: String,
+    /// Notes the bridge has taken from the inbox and keeps for the clear.
+    pub queued: u64,
 }
 
 /// A seat's running turn, as its host advertises it (§9).

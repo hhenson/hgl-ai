@@ -131,7 +131,8 @@ in numeric order.
     refusal with no binding left to move to (every 10 min), a tree that cannot
     be prepared yet (from 60 s, doubling to 16 min; the controller is told once),
     `HGL_ENDED` that cannot be read or written (every 15 s), the gates
-    (ROLE-18, ROLE-19), a turn lock another process holds.
+    (ROLE-18, ROLE-19), a turn lock another process holds, the dispatch hold
+    (`dispatch.hold`, §8; a turn that fails or is killed under it is held too).
   - *Real failure* (a crash, a memory or time limit, a turn that could not be
     started this time): counted per note in `<data_dir>/bridge/failures/<seat>.json`
     and naked with a 15 s delay. At the fifth the bridge sends `term` and a
@@ -714,6 +715,7 @@ standing Ready while it is retained.
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
+| `dispatch.hold` | `hgl-ai hold` (operator, controller) | JSON `{"next","holds":[{"id","host","seats","reason","by","at"}]}`, written by compare-and-set (hgl-ai#1154). A hold covers a seat when its `host` (if any) serves it and it names the seat or, naming none, any seat but the controller. A covered seat's bridge delivers no notes and starts no turns: queued notes stay unacked, kept alive and in order, and are looked at once it clears; a turn killed under it is held, not naked. A value that does not parse, or cannot be read, holds every seat but the controller. Each bridge reads it again every 15 s while held, and before each turn. |
 | `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
 | `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
@@ -980,7 +982,10 @@ clients have no stream-creation grant.
 ```
 
 `turn` is the seat's running turn, absent when it runs none: its task (absent for the
-inbox), `"review": true` in a review tree, and when it started.
+inbox), `"review": true` in a review tree, and when it started. `held` is the
+dispatch hold on the seat (§8 `dispatch.hold`), absent when none: `{"id","reason","queued"}`,
+`id` absent when the hold could not be read, `queued` the notes the bridge keeps for the
+clear. `hgl-ai bridge status` and `hgl-ai hold list` print it.
 
 `host` is a configured label, never a network name or address.
 During an upgrade, the two bridges publish independently and transfer seats

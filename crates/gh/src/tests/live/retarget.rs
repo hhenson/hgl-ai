@@ -39,6 +39,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
                 model: family.to_string(),
                 effort: None,
                 turn: None,
+                held: None,
             })
             .collect(),
         memcap_gb: 64,

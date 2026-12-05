@@ -375,6 +375,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             model: "test".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
     })
     .await
