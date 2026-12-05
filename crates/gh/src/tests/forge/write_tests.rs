@@ -1015,7 +1015,7 @@ fn stale_pin(s: &mut crate::Settings) -> (String, String) {
 /// own credential) and on Forgejo; nothing is refused for being off the default GitHub.
 #[tokio::test]
 async fn a_pin_sync_reaches_each_repositorys_provider() {
-    use crate::forge::forgejo::transport::scripted::Scripted;
+    use crate::forge::http::scripted::Scripted;
     use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
     let at = |c: char| c.to_string().repeat(40);
     let git_ref = |c: char| json!({"object": {"sha": at(c)}}).to_string();

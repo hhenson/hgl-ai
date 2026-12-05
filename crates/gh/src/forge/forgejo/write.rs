@@ -17,9 +17,9 @@
 use serde_json::{Value, json};
 
 use super::findings::{self, Resolved};
-use super::transport::{Method, Reply};
 use super::{Conversation, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at, str_at};
 use crate::forge::Fence;
+use crate::forge::http::{Method, Reply, Request};
 use crate::forge::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, ForgeWrite, GitlinkCommit,
     IssueRef, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch, Rerun,
@@ -92,8 +92,15 @@ impl ForgejoForge<'_> {
             .token
             .as_deref()
             .ok_or_else(|| Error::Auth("no forge write credential for this repository".into()))?;
+        let authorization = format!("token {token}");
         self.transport
-            .send(method, &self.url(relative), body, token, MAX_JSON)
+            .send(Request::write(
+                method,
+                &self.url(relative),
+                body,
+                Some(&authorization),
+                MAX_JSON,
+            ))
             .await
     }
 

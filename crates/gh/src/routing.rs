@@ -2877,7 +2877,7 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn a_routing_write_reaches_each_repositorys_provider() {
-        use crate::forge::forgejo::transport::scripted::Scripted;
+        use crate::forge::http::scripted::Scripted;
         use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
         let Some(hub) = crate::live_tests::hub() else {
             return;
