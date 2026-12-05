@@ -175,6 +175,49 @@ impl Reply {
     }
 }
 
+impl Reply {
+    /// A `gh api --include` answer as a reply: the status line's code (200 when there is
+    /// none), its header fields, and the body after them. Output that does not start with a
+    /// status line is all body (200); a status line and fields with no blank line after
+    /// them leave an empty body.
+    pub fn from_included(raw: &str) -> Self {
+        let (head, body) = split_included(raw);
+        let Some(head) = head else {
+            return Self::new(200, raw);
+        };
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(200);
+        let mut reply = Self::new(status, body);
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                reply = reply.with_header(name.trim(), value.trim());
+            }
+        }
+        reply
+    }
+}
+
+/// The status line and header fields `gh api --include` prints, and the body after the
+/// first blank line (`\r\n\r\n` or `\n\n`, whichever comes first). Output that does not
+/// start with a status line is all body.
+pub(crate) fn split_included(t: &str) -> (Option<&str>, &str) {
+    if !t.starts_with("HTTP/") {
+        return (None, t);
+    }
+    let end = [("\r\n\r\n", 4), ("\n\n", 2)]
+        .iter()
+        .filter_map(|(sep, n)| t.find(sep).map(|i| (i, *n)))
+        .min();
+    match end {
+        Some((i, n)) => (Some(&t[..i]), &t[i + n..]),
+        None => (Some(t), ""),
+    }
+}
+
 impl fmt::Debug for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reply")

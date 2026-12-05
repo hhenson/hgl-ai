@@ -246,6 +246,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     reports, a step whose `needs step:` prerequisite failed (or was skipped for that
     reason) is skipped with its reason, and the summary counts passed, failed and skipped
     steps. The failed step still makes the verdict `fail`.
+  - A full verdict (hgl-ai#1073): a gate job with `full` runs every step of the recipe
+    for its platform, none left out by path. It writes its verdict in the full key
+    (`<pair>` over `<head> <main> r<rev> full`) with `scope=full` after `tree`. Only a
+    build in which no step was chosen or left out by path is marked so; a path-chosen
+    pass never counts as full, and a full verdict never fills the gate's key. A job
+    with `full` and no verdict is refused.
   - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and

@@ -80,19 +80,39 @@ impl Git {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        Command::new(&self.program)
-            .args(args)
-            .current_dir(cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| TreeError::io(&self.program, e))
+        let args: Vec<OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+        // A program exec'd while it is open for writing fails with ETXTBSY before it
+        // runs (hgl-ai#1083: on a busy build host a just-written test `git` wrapper is
+        // opened for writing again by another process between its write and its first
+        // exec). Nothing ran, so retrying is side-effect-free; a program that stays
+        // busy fails as before. No sleep: the failed spawn and a yield are the pacing.
+        let mut busy = None;
+        for _ in 0..200 {
+            match Command::new(&self.program)
+                .args(&args)
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_COMMON_DIR")
+                .envs(self.env.iter().map(|(k, v)| (k, v)))
+                .envs(env.iter().map(|(k, v)| (k, v)))
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("LC_ALL", "C")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(out) => return Ok(out),
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    busy = Some(e);
+                    std::thread::yield_now();
+                }
+                Err(e) => return Err(TreeError::io(&self.program, e)),
+            }
+        }
+        Err(TreeError::io(
+            &self.program,
+            busy.expect("busy after 200 attempts"),
+        ))
     }
 
     /// Run and return stdout bytes unchanged, including non-UTF-8 patch content.

@@ -283,6 +283,7 @@ impl Rig {
             recipe_rev: None,
             keep_going: false,
             verdict: None,
+            full: false,
             reply_to: reply_seat(id).unwrap_or_else(|_| Seat::new("r-x").unwrap()),
             notify: None,
             requester: "w1".into(),
@@ -770,6 +771,71 @@ time = "2m"
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let v = VerdictValue::parse(&v.unwrap()).unwrap();
     assert_eq!(v.word, VerdictWord::Fail);
+    r.stop().await;
+}
+
+/// hgl-ai#1073: a full gate build runs a step whose paths the change does not touch and
+/// writes its pass, marked `scope=full`, in the full key. The gate build of the same pair
+/// leaves that step out by path, and its pass is not full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_verdict_runs_a_step_the_change_does_not_touch() {
+    use hgl_ai_proto::build::{
+        StepSelection, StepStatus, VerdictValue, VerdictWord, full_verdict_key, new_build_id,
+    };
+
+    let Some(r) = Rig::start().await else { return };
+    // The change from heads[0] to heads[1] touches only f.txt.
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "test -f f.txt"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "integration"
+run = "true"
+paths = ["other/**"]
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let rev = recipe_rev(&r).await;
+
+    let by_path = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    send_pr(&r, &by_path).await;
+    let s = r.receipt(&by_path.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Skipped);
+    assert_eq!(it.selection, Some(StepSelection::Unrelated));
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let v = VerdictValue::parse(&v.unwrap()).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass);
+    assert!(!v.full, "a pass chosen by path is never full: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("skipped: integration"));
+
+    let mut full = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    full.full = true;
+    send_pr(&r, &full).await;
+    let s = r.receipt(&full.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Pass);
+    assert_eq!(it.selection, Some(StepSelection::Full));
+    let key = full_verdict_key("demo", 7, mine(), &r.heads[1], &r.heads[0], rev);
+    let text = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let v = VerdictValue::parse(&text).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass, "{text}");
+    assert!(v.full && v.reason.is_none(), "{text}");
+    assert_eq!(v.id.as_ref(), Some(&full.id));
+    assert_eq!(r.bus.state_get(&key).await.unwrap().unwrap().value, text);
+    // The path-chosen verdict stays as it was.
+    let (_, kept) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&kept.unwrap()).unwrap().id.as_ref(),
+        Some(&by_path.id)
+    );
     r.stop().await;
 }
 

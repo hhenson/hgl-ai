@@ -8,6 +8,7 @@
 
 mod transport;
 
+pub(crate) use transport::split_included;
 pub use transport::{Boxed, Http, JSON, Method, Reply, Request, TEXT, Transport};
 
 #[cfg(test)]
@@ -147,6 +148,18 @@ pub(crate) fn next_link(reply: &Reply) -> Result<Option<String>> {
     }
 }
 
+/// The first `next` target among every `Link` field of `reply`, in wire order (the `gh`
+/// runner's reading). A field that is not text is malformed.
+fn first_next_link(reply: &Reply) -> Result<Option<String>> {
+    for field in reply.header_values("link") {
+        let field = field.ok_or_else(|| invalid("malformed Link header"))?;
+        if let Some(next) = parse_next_links(field)?.into_iter().next() {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
 /// The one `next` target of every `Link` field of `reply` (release-back's reading): each
 /// target is checked by [`check_same_api_base`] against `api_base`, a field that is not text
 /// is an error, and two different targets are an error.
@@ -238,7 +251,7 @@ pub(crate) fn check_same_api_base(api_base: &str, candidate: &str) -> Result<Str
 }
 
 /// How a paged read finds its next page in a reply's `Link` header.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) enum Links<'a> {
     /// [`next_link`], kept under this API base by [`continuation_in_scope`]; read after the
     /// page is taken, its errors named for the read (the Forgejo provider).
@@ -246,6 +259,19 @@ pub(crate) enum Links<'a> {
     /// [`next_link_checked`] against this API base; read before the page is taken, its own
     /// errors returned (release-back).
     Checked(&'a str),
+    /// [`first_next_link`], read after the page is taken, its parse errors returned; the
+    /// guard refuses a target with the caller's own error (the `gh` runner's reads).
+    Guarded(&'a (dyn Fn(&str) -> Result<()> + Send + Sync)),
+}
+
+impl std::fmt::Debug for Links<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scoped(base) => f.debug_tuple("Scoped").field(base).finish(),
+            Self::Checked(base) => f.debug_tuple("Checked").field(base).finish(),
+            Self::Guarded(_) => f.write_str("Guarded(..)"),
+        }
+    }
 }
 
 /// The bounds of one paged read.
@@ -354,7 +380,7 @@ impl<'a> Pages<'a> {
         }
         self.link = match self.paging.links {
             Links::Checked(api_base) => next_link_checked(reply, api_base)?,
-            Links::Scoped(_) => None,
+            Links::Scoped(_) | Links::Guarded(_) => None,
         };
         Ok(())
     }
@@ -375,6 +401,13 @@ impl<'a> Pages<'a> {
                         what,
                         "the next page is outside the configured API base; not followed",
                     ));
+                }
+                link
+            }
+            Links::Guarded(guard) => {
+                let link = first_next_link(reply)?;
+                if let Some(n) = &link {
+                    guard(n)?;
                 }
                 link
             }
