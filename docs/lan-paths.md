@@ -1,8 +1,8 @@
 # Direct LAN paths between fleet hosts
 
-hgl-ai#1159, slice 1: the per-peer path resolver (crate `hgl-ai-lan`). Bulk ssh paths
-(slice 2) and provider endpoints (slice 3) adopt it later. The console, NATS and the forge
-stay on Tailscale.
+hgl-ai#1159: the per-peer path resolver (crate `hgl-ai-lan`, slice 1) and the builder's
+remote connections (slice 2). Provider endpoints (slice 3) adopt it later. The console,
+NATS and the forge stay on Tailscale.
 
 ## Resolution
 
@@ -57,6 +57,27 @@ name = "<tailscale-name>"
 endpoints = ["<wired-address>", "<wifi-address>"]   # preferred first
 via = false               # skip Tailscale's endpoint for this peer
 ```
+
+## Builder remotes
+
+A proxy builder's master connection to a `[[builder.remote]]` (docs/build.md §2a) carries
+the remote's git commands, its step output and its artifacts. The builder resolves the
+path before each master it starts:
+
+- The remote's Tailscale name is the `HostName` that `ssh -G ALIAS` reports. Its pin is
+  the one ssh checks: `HostName`, or `[HostName]:port` off port 22.
+- A LAN path: the master dials the endpoint with `HostName=<address>` and
+  `HostKeyAlias=<pin name>`, so ssh still checks the key pinned to the Tailscale name.
+- A LAN master that does not come up (refused, timed out, another key): a warning, the path
+  is forgotten, and the alias is dialled as configured (Tailscale).
+- The alias is used as configured, unprobed, when the ssh configuration picks its own route
+  (`ProxyCommand`, `ProxyJump`, `HostKeyAlias`) or `HostName` is an address.
+- Each connect logs `connected: <path>` at `info`; the default log filter includes it
+  (`hgl_ai_build::exec::route`).
+- A master keeps its path until it drops; the reconnect resolves again.
+
+Git fetch and push go to the forge over HTTPS. The forge listens on the tailnet only, so
+they stay on Tailscale until a LAN listener is decided.
 
 ## Commands
 

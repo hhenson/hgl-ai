@@ -7,6 +7,7 @@
 
 pub(crate) mod fetch;
 pub mod local;
+pub mod route;
 pub(crate) mod source;
 pub mod ssh;
 pub(crate) mod toolchain;

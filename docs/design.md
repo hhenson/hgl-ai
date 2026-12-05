@@ -32,7 +32,7 @@ no GitHub or git library.
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
 | `usage` | Runtime usage sources, account fingerprints and the `usage show` table (PROTO-23). | `proto` |
 | `console` | The owner's web console: pages, the telemetry page (`web/`), its API, passkey and OAuth sign-in, the fold, ticks. | `proto`, `config`, `bus`, `owner`, `notify` |
-| `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree` |
+| `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection, LAN first), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree`, `lan` |
 | `lan` | Per-peer path resolver: a direct LAN endpoint that passes a probe and an identity check, else Tailscale; the ssh ProxyCommand (`docs/lan-paths.md`). | `config` |
 | `hgl-ai` | The `clap` command line; thin over the crates. | all |
 

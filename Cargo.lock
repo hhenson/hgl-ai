@@ -1371,6 +1371,7 @@ dependencies = [
  "hgl-ai-bus",
  "hgl-ai-cap",
  "hgl-ai-config",
+ "hgl-ai-lan",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
  "hgl-ai-test-hub",
