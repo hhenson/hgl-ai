@@ -335,8 +335,11 @@ standing Ready while it is retained.
   removal that fails (a salvage patch that cannot be written, a local branch git
   refuses to delete: the task directory then stays, its record set aside before the
   checkout goes, so no turn reuses it) does not undo the end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
-  receipt, tried again every 5 min until it works, and reported then; a later note
-  of the task that runs a turn there takes the tree over instead. A tree whose removal
+  receipt, tried again every 5 min until it works, and reported then. A retry
+  asks for the inbox drain first, and retires without touching the tree once a
+  delivered note newer than the end targets it, or the tree's record names a
+  newer handoff or completed assign (hgl-ai#872): a later note of the task
+  takes the tree over instead. A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that

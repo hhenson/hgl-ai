@@ -882,7 +882,9 @@ impl<B: BusApi> Bridge<B> {
         let mut forced = false;
         let mut caught_up = false;
         let mut sync_pending = false;
-        // Removals owed from before (a restart) are tried at once.
+        // Removals owed from before (a restart) are tried at once, after the inbox has
+        // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
+        // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
@@ -1032,8 +1034,16 @@ impl<B: BusApi> Bridge<B> {
                 _ = tokio::time::sleep_until(release_due.unwrap_or_else(Instant::now)), if release_due.is_some() => {
                     self.tick_release_retry(seat, &mut st).await;
                 }
+                // A note newer than the end retires the removal (hgl-ai#872); one still
+                // in the stream cannot be seen before the inbox hands it over, so a pass
+                // asks for the drain first and removes nothing before it.
                 _ = tokio::time::sleep_until(cleanup_at), if owed && !stopping => {
                     if *control.borrow() != RunState::Serving {
+                        continue;
+                    }
+                    if !caught_up {
+                        let _ = sync_tx.send(());
+                        cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
                     }
                     self.retry_cleanup(seat, &mut st).await;
