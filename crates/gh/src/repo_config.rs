@@ -44,7 +44,7 @@ impl ConfigFile {
 
 async fn first_parent<F: Forge>(forge: &F, repo: &str, merge: &str) -> Result<String> {
     forge
-        .commit_parents(repo, merge)
+        .config_commit_parents(repo, merge)
         .await?
         .into_iter()
         .next()
@@ -124,7 +124,7 @@ pub(crate) async fn activate<F: Forge>(
         // Read the KV revision before checking main. A writer that wins while we
         // check the forge cannot then be overwritten from this snapshot.
         let active = bus.build_get(&key).await?;
-        let main = forge.landing_main_head(repo).await?;
+        let main = forge.config_main_head(repo).await?;
         if main != merge.merge()
             && !forge
                 .file_at(repo, &path, &main)

@@ -1372,6 +1372,12 @@ impl Forge for Split<'_> {
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.real.gitlink(repo, path, rev).await
     }
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        self.real.config_main_head(repo).await
+    }
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        self.real.config_commit_parents(repo, sha).await
+    }
     async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<forge::RepoFile>> {
         self.real.file_at(repo, path, rev).await
     }

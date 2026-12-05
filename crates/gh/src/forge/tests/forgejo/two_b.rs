@@ -1670,3 +1670,22 @@ async fn forgejo_926_inline_comments() {
     );
     cases::inline_comments_name_the_opening_comment(&fx.f).await;
 }
+
+#[tokio::test]
+async fn forgejo_926_config_reads_are_bounded() {
+    let commit_url =
+        |sha: &str| format!("{R}/git/commits/{sha}?stat=false&verification=false&files=false");
+    let fx = forgejo(
+        script()
+            .ok(&format!("{R}/branches/main"), &branch(C_MAIN))
+            .ok(
+                &commit_url(C_HEAD),
+                &commit(C_HEAD, &[C_MAIN, C_OTHER]).to_string(),
+            )
+            .ok(
+                &commit_url(C_OTHER),
+                &crate::forge::conformance_2b::oversize_commit(C_OTHER),
+            ),
+    );
+    cases::config_reads_are_bounded(&fx.f).await;
+}

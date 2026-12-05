@@ -946,6 +946,14 @@ impl Forge for StubForge {
         Err(Error::Unsupported("file_at".into()))
     }
 
+    async fn config_main_head(&self, _repo: &str) -> Result<String> {
+        Err(Error::Unsupported("config_main_head".into()))
+    }
+
+    async fn config_commit_parents(&self, _repo: &str, _sha: &str) -> Result<Vec<String>> {
+        Err(Error::Unsupported("config_commit_parents".into()))
+    }
+
     async fn moved_past(&self, _repo: &str, _merge: &str, _tip: &str) -> Result<bool> {
         Err(Error::Unsupported("moved_past".into()))
     }

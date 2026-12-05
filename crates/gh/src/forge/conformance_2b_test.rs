@@ -215,6 +215,21 @@ pub(crate) mod cases {
         }
     }
 
+    /// Scenario B1 (#926): `main` is at [`MAIN`]; [`HEAD`]'s parents are [`MAIN`] then
+    /// [`OTHER`]; [`OTHER`]'s commit reply is larger than [`forge::CONFIG_COMMIT_MAX`].
+    pub(crate) async fn config_reads_are_bounded(forge: &impl Forge) {
+        assert_eq!(forge.config_main_head("alpha").await.unwrap(), MAIN);
+        assert_eq!(
+            forge.config_commit_parents("alpha", HEAD).await.unwrap(),
+            [MAIN, OTHER]
+        );
+        let oversize = forge.config_commit_parents("alpha", OTHER).await;
+        assert!(
+            matches!(oversize, Err(Error::ResponseTooLarge)),
+            "{oversize:?}"
+        );
+    }
+
     /// Scenario F1 (#926): at [`HEAD`] of `alpha`, `release.toml` is a file holding `x = 1\n`
     /// with blob [`OTHER`], `gone.toml` is absent, `link` a symlink and `bad` a file whose
     /// content is not base64.
@@ -932,6 +947,40 @@ async fn github_gitlink() {
     let gh = FakeGh::default();
     cases::gitlink_refuses_an_unsafe_query(&GithubForge::new(&gh, "org-alpha")).await;
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}
+
+/// A commit reply of `sha` larger than [`forge::CONFIG_COMMIT_MAX`].
+pub(crate) fn oversize_commit(sha: &str) -> String {
+    json!({"sha": sha, "parents": [], "message": "x".repeat(forge::CONFIG_COMMIT_MAX)}).to_string()
+}
+
+#[tokio::test]
+async fn github_config_reads_keep_their_bounds() {
+    let main = json!({"object": {"sha": MAIN}}).to_string();
+    let gh = FakeGh::default()
+        .on("repos/org-alpha/alpha/git/ref/heads/main", &main)
+        .on(
+            &format!("repos/org-alpha/alpha/git/commits/{HEAD}"),
+            &json!({"sha": HEAD, "parents": [{"sha": MAIN}, {"sha": OTHER}]}).to_string(),
+        )
+        .on(
+            &format!("repos/org-alpha/alpha/git/commits/{OTHER}"),
+            &oversize_commit(OTHER),
+        );
+    cases::config_reads_are_bounded(&GithubForge::new(&gh, "org-alpha")).await;
+    // The reference read keeps its 16 KiB bound, below the landing read's.
+    let padded = json!({"object": {"sha": MAIN}, "pad": "x".repeat(forge::CONFIG_MAIN_MAX)});
+    let gh = FakeGh::default().on(
+        "repos/org-alpha/alpha/git/ref/heads/main",
+        &padded.to_string(),
+    );
+    let forge = GithubForge::new(&gh, "org-alpha");
+    let refused = forge.config_main_head("alpha").await;
+    assert!(
+        matches!(refused, Err(Error::ResponseTooLarge)),
+        "{refused:?}"
+    );
+    assert_eq!(forge.landing_main_head("alpha").await.unwrap(), MAIN);
 }
 
 #[tokio::test]

@@ -954,6 +954,11 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
     }
 }
 
+/// The most [`Forge::config_main_head`]'s GitHub reference read may read.
+pub(crate) const CONFIG_MAIN_MAX: usize = 16 << 10;
+/// The most [`Forge::config_commit_parents`] may read.
+pub(crate) const CONFIG_COMMIT_MAX: usize = hgl_ai_bus::MAX_VALUE_BYTES;
+
 /// Functional forge port for the merge gate and the lander (FORGE-2).
 pub trait Forge: Sync {
     /// Optional token for authenticated read-only Git fetches (receipt carry, build trees).
@@ -1304,6 +1309,19 @@ pub trait Forge: Sync {
     ) -> impl Future<Output = Result<Option<String>>> + Send;
 
     // #926: the landed repository configuration and the shadow pre-check's reads.
+
+    /// `main`'s commit for activating landed configuration: GitHub's reference read bounded
+    /// at [`CONFIG_MAIN_MAX`]; Forgejo's branch reply carries the head commit's message, so
+    /// it keeps the landing read's bound.
+    fn config_main_head(&self, repo: &str) -> impl Future<Output = Result<String>> + Send;
+
+    /// Parent commit SHAs of `sha`, from a read bounded at [`CONFIG_COMMIT_MAX`] on every
+    /// provider.
+    fn config_commit_parents(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send;
 
     /// The file at `path` in commit `rev` of `repo`, or `Ok(None)` when `path` is absent
     /// there. Bounded to a configuration file; another kind of entry is an error.
@@ -1984,6 +2002,20 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        match self {
+            Self::Github(f) => f.config_main_head(repo).await,
+            Self::Forgejo(f) => f.config_main_head(repo).await,
+        }
+    }
+
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Github(f) => f.config_commit_parents(repo, sha).await,
+            Self::Forgejo(f) => f.config_commit_parents(repo, sha).await,
+        }
+    }
+
     async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<RepoFile>> {
         match self {
             Self::Github(f) => f.file_at(repo, path, rev).await,
@@ -2315,6 +2347,16 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.guard.check("reading a submodule pin").await?;
         self.forge.gitlink(repo, path, rev).await
+    }
+
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        self.guard.check("reading main").await?;
+        self.forge.config_main_head(repo).await
+    }
+
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        self.guard.check("reading commit parents").await?;
+        self.forge.config_commit_parents(repo, sha).await
     }
 
     async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<RepoFile>> {

@@ -2308,6 +2308,27 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         reads::file_at(self, repo, path, rev).await
     }
 
+    /// The reads the landed configuration made before the port (#926), bounds unchanged.
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        let path = format!("repos/{}/git/ref/heads/main", self.full(repo));
+        let response = self.read_bounded(&path, super::CONFIG_MAIN_MAX).await?;
+        let reference: Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid GitHub main reference response"))?;
+        reference["object"]["sha"]
+            .as_str()
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("GitHub main reference has no valid commit"))
+    }
+
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        let path = format!("repos/{}/git/commits/{sha}", self.full(repo));
+        let response = self.read_bounded(&path, super::CONFIG_COMMIT_MAX).await?;
+        let commit: Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid GitHub merge commit response"))?;
+        parse_commit_parents(&commit, "git/commits")
+    }
+
     async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
         reads::moved_past(self, repo, merge, tip).await
     }

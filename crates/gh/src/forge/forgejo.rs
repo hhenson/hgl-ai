@@ -1476,13 +1476,18 @@ impl<'a> ForgejoForge<'a> {
 
     /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
     async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
+        self.commit_within(repo, sha, MAX_JSON).await
+    }
+
+    /// As [`Self::commit`], the reply bounded at `max` bytes.
+    async fn commit_within(&self, repo: &str, sha: &str, max: usize) -> Result<Option<Value>> {
         check_sha("commit", sha)?;
         let api = self.repo_api(repo)?;
         let commit = self
             .get_opt(
                 "commit",
                 &format!("{api}/git/commits/{sha}?stat=false&verification=false&files=false"),
-                MAX_JSON,
+                max,
             )
             .await?;
         if let Some(c) = &commit
@@ -2276,6 +2281,18 @@ impl Forge for ForgejoForge<'_> {
         rev: &str,
     ) -> Result<Option<crate::forge::RepoFile>> {
         self.read_file(repo, path, rev).await
+    }
+
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        self.landing_main_head(repo).await
+    }
+
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        let commit = self
+            .commit_within(repo, sha, crate::forge::CONFIG_COMMIT_MAX)
+            .await?
+            .ok_or_else(|| not_found("commit"))?;
+        parse_parents("git/commits", &commit)
     }
 
     async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
