@@ -450,6 +450,57 @@ fn a_drop_during_a_step_is_not_a_build_failure() {
     conn.close();
 }
 
+/// hgl-ai#1181: a slot's cleanup removes `build` and `tmp` without following a link
+/// nested inside one (Windows PowerShell 5.1's `Remove-Item -Recurse -Force` deleted
+/// through a junction). The rig's remote shell is POSIX, so a symlink stands in for the
+/// junction; the PowerShell script itself is checked in the unit tests.
+#[test]
+fn cleanup_keeps_the_target_of_a_link_nested_in_a_slot() {
+    let w = World::new();
+    let Some(conn) = w.conn() else { return };
+    conn.connect().unwrap();
+    let ex = Ssh::new(
+        Platform::Windows,
+        Dialect::Posix,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    );
+    let slot = w.remote.join("cargo-cache/windows/cache-test-1");
+    std::fs::create_dir_all(&slot).unwrap();
+    let mut c = w.checkout("20261127-083000-eeeeee");
+    c.slot = Some(slot.display().to_string());
+    let ws = ex.prepare(&c).unwrap();
+
+    // What a step can leave behind: links below `build/` and `tmp/`, at a depth the
+    // top-level check of hgl-ai#1160 never saw.
+    let victim = w.root.join("victim");
+    std::fs::create_dir_all(victim.join("deep")).unwrap();
+    std::fs::write(victim.join("deep/keep.txt"), "mine\n").unwrap();
+    std::fs::create_dir_all(Path::new(&ws.build).join("sub")).unwrap();
+    std::os::unix::fs::symlink(&victim, Path::new(&ws.build).join("sub/link")).unwrap();
+    std::fs::create_dir_all(Path::new(&ws.tmp).join("a/b")).unwrap();
+    std::os::unix::fs::symlink(&victim, Path::new(&ws.tmp).join("a/b/link")).unwrap();
+
+    ex.cleanup(&ws).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(victim.join("deep/keep.txt")).unwrap(),
+        "mine\n",
+        "the link's target is untouched"
+    );
+    assert!(
+        !Path::new(&ws.build).exists(),
+        "the slot's build is removed"
+    );
+    assert!(!Path::new(&ws.tmp).exists(), "the slot's tmp is removed");
+    assert!(
+        Path::new(&ws.src).join("main.c").is_file(),
+        "the slot's checkout is kept"
+    );
+    conn.close();
+}
+
 /// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
 struct Nats(hgl_ai_test_hub::TestHub, String);
 
