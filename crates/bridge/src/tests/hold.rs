@@ -53,6 +53,8 @@ fn controller_harness() -> (H, Config) {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: None,
         headless: true,
