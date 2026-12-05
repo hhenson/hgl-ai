@@ -235,8 +235,9 @@ pub trait Executor: Send + Sync {
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
-    /// Remove every job directory left by an earlier run of this builder.
-    fn clean_all(&self) -> Result<(), HostError>;
+    /// Remove every job directory left by an earlier run of this builder, but those named
+    /// in `keep` (an outgoing builder's, hgl-ai#1122).
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;
     /// Existing Cargo slot directory names in the executor's platform directory.
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError>;
     /// Absolute directory for a slot's Cargo intermediates on this executor's host.

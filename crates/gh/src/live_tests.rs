@@ -516,6 +516,8 @@ impl GateRig {
                 heartbeat: service::HEARTBEAT,
                 verdict_write_denial: None,
                 pr_ended: None,
+                wait_for_outgoing: false,
+                handover_timeout: None,
             };
             let svc_bus = Arc::new(builder_bus);
             let (tx, rx) = tokio::sync::watch::channel(false);

@@ -218,16 +218,21 @@ impl Dialect {
     }
 
     fn cache_slots(self, path: &str) -> String {
+        self.dirs(path, "cache-*")
+    }
+
+    /// The names of the directories in `path` matching `pattern` (a literal glob).
+    fn dirs(self, path: &str, pattern: &str) -> String {
         let p = self.quote(path);
         match self {
             Dialect::PowerShell => format!(
                 "if (!(Test-Path -LiteralPath {p} -ErrorAction Stop)) {{ exit 0 }}\n\
-                 Get-ChildItem -LiteralPath {p} -Directory -Force -Filter 'cache-*' -ErrorAction Stop | ForEach-Object {{ $_.Name }}"
+                 Get-ChildItem -LiteralPath {p} -Directory -Force -Filter '{pattern}' -ErrorAction Stop | ForEach-Object {{ $_.Name }}"
             ),
             Dialect::Posix => format!(
                 "if [ ! -e {p} ]; then exit 0; fi\n\
                  cd {p} || exit 1\n\
-                 find . ! -name . -prune -type d -name 'cache-*' -exec printf '%s\\0' {{}} +"
+                 find . ! -name . -prune -type d -name '{pattern}' -exec printf '%s\\0' {{}} +"
             ),
         }
     }
@@ -385,11 +390,22 @@ struct ConnState {
 
 /// The proxy's connection to one remote: an OpenSSH master (`ControlMaster`) that this
 /// process starts, checks and closes; every command goes through its control socket.
+///
+/// The socket is this connection's own (`<label>.<tag>.sock`, or `<tag>` where that is
+/// too long; the tag names the process and connection): during a handover the outgoing and
+/// incoming builders each run a master and never check, close or unlink the other's
+/// (hgl-ai#1122). `<label>.sock` links to the socket of the lane's owner for borrowers;
+/// a connection whose lane was handed over ([`Conn::retire_link`]) leaves it alone.
 pub struct Conn {
     pub label: String,
     alias: String,
     program: PathBuf,
     socket: PathBuf,
+    /// The stable name borrowers use, linked to an owner's socket while its master runs.
+    link: Option<PathBuf>,
+    /// The lane went to another process: this connection no longer links or unlinks
+    /// `link`. Held while it does, so a retirement waits for a link change in progress.
+    retired: Mutex<bool>,
     dir: PathBuf,
     log: PathBuf,
     dialect: Dialect,
@@ -437,13 +453,18 @@ impl Conn {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let runtime = runtime.filter(|p| !p.as_os_str().is_empty());
-        let socket = if !owned
+        let (socket, link) = if !owned
             && runtime.is_none()
             && dir.join(format!("{label}.sock")).as_os_str().len() > socket_limit()
         {
-            PathBuf::new()
+            (PathBuf::new(), None)
+        } else if owned {
+            (
+                claim_socket(dir, label, runtime)?,
+                control_socket(dir, label, runtime).ok(),
+            )
         } else {
-            control_socket(dir, label, runtime)?
+            (control_socket(dir, label, runtime)?, None)
         };
         let (tx, _) = tokio::sync::watch::channel(false);
         Ok(Arc::new(Conn {
@@ -452,6 +473,8 @@ impl Conn {
             program,
             log: dir.join(format!("{label}.log")),
             socket,
+            link,
+            retired: Mutex::new(false),
             dir: dir.to_path_buf(),
             dialect,
             owned,
@@ -695,6 +718,7 @@ impl Conn {
                 return Err(why);
             }
             if self.control("check") && self.answers() {
+                self.publish_link();
                 self.set(true, None);
                 return Ok(());
             }
@@ -707,6 +731,41 @@ impl Conn {
         }
     }
 
+    /// The lane of this connection went to another builder process (a handover): from now
+    /// on only that process points `<label>.sock` at its master; this one never changes it.
+    pub fn retire_link(&self) {
+        *self.retired.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Point the borrowers' name at this process's socket (replacing it atomically), while
+    /// this process owns the lane.
+    fn publish_link(&self) {
+        let Some(link) = &self.link else { return };
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if *retired {
+            return;
+        }
+        let mut tmp = link.clone().into_os_string();
+        // This connection's own socket name: no other live connection writes this file.
+        tmp.push(".");
+        tmp.push(self.socket.file_name().unwrap_or_default());
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::os::unix::fs::symlink(&self.socket, &tmp)
+            .and_then(|()| std::fs::rename(&tmp, link))
+        {
+            tracing::warn!(
+                "linking {} to {}: {e}",
+                link.display(),
+                self.socket.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Close this process's own master and remove its socket, and the borrowers' link
+    /// while it still names it. Another process's master is never touched.
     fn stop_master(&self) {
         if self.socket.exists() || self.lock().master.is_some() {
             let _ = self.control("exit");
@@ -716,6 +775,14 @@ impl Conn {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&self.socket);
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the lane's owner changes the link: no other process replaces it meanwhile.
+        if !*retired
+            && let Some(link) = &self.link
+            && std::fs::read_link(link).is_ok_and(|to| to == self.socket)
+        {
+            let _ = std::fs::remove_file(link);
+        }
     }
 
     /// Close the master connection.
@@ -774,6 +841,91 @@ fn control_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::R
     Ok(socket)
 }
 
+/// Base-36 digits: socket names are short and case-insensitive file systems keep them apart.
+const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Owned sockets of this process's live connections (hgl-ai#1122): a slot is reused only
+/// once the connection that held it has dropped.
+static CLAIMED: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// The tag of slot `slot` of this process: its PID in five base-36 digits (any Linux or
+/// macOS PID) and the slot in `width` base-36 digits. Unique among the processes of the
+/// host (a fixed-width PID first); no dot, so it never looks like another file here.
+fn owner_tag(slot: usize, width: u32) -> String {
+    let mut tag = format!("{:0>5}", base36(std::process::id()));
+    for i in (0..width).rev() {
+        tag.push(DIGITS[slot / DIGITS.len().pow(i) % DIGITS.len()] as char);
+    }
+    tag
+}
+
+/// The slot digits a bare tag has room for in `dir` (one to three): every label whose
+/// `<label>.sock` fits there shares this width, so labels of two or more characters
+/// share at least 36² names and one-character labels (36 of them at most) 36.
+fn slot_width(dir: &Path) -> u32 {
+    let room = socket_limit().saturating_sub(dir.as_os_str().len() + 1);
+    room.saturating_sub(5).clamp(1, 3) as u32
+}
+
+/// A socket for a new owned connection to `label`: the first slot no live connection of
+/// this process holds at that path. Its name stays within the budget [`own_socket`]
+/// states, however many connections came before.
+fn claim_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::Result<PathBuf> {
+    let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    let width = slot_width(dir);
+    let slots = DIGITS.len().pow(width);
+    for slot in 0..slots {
+        let socket = own_socket(dir, label, &owner_tag(slot, width), runtime)?;
+        if claimed.insert(socket.clone()) {
+            return Ok(socket);
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{label}: this process already holds {slots} connections there"
+    )))
+}
+
+/// Give back a socket [`claim_socket`] returned.
+fn release_socket(socket: &Path) {
+    CLAIMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(socket);
+}
+
+/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (its
+/// slot width fits wherever `<label>.sock` does), else in the private runtime directory
+/// as [`control_socket`] does.
+fn own_socket(
+    dir: &Path,
+    label: &str,
+    tag: &str,
+    runtime: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    for name in [format!("{label}.{tag}.sock"), tag.to_string()] {
+        let socket = dir.join(name);
+        if socket.as_os_str().len() <= socket_limit() {
+            return Ok(socket);
+        }
+    }
+    control_socket(dir, &format!("{label}.{tag}"), runtime)
+}
+
+fn base36(mut n: u32) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(digits[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ASCII")
+}
+
 fn socket_limit() -> usize {
     // OpenSSH appends a dot and 16 random characters before bind, plus NUL.
     // SAFETY: zero is a valid sockaddr_un value; only the array length is read.
@@ -795,6 +947,9 @@ impl Drop for Conn {
         if let Some(mut c) = self.lock().master.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if self.owned {
+            release_socket(&self.socket);
         }
     }
 }
@@ -1015,6 +1170,26 @@ impl ShellExecutor {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Run a [`Dialect::dirs`] listing of `dir`: the directory names.
+    fn list_dirs(&self, listing: &str, dir: &str) -> Result<Vec<String>, HostError> {
+        let out = self.exec(listing, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "listing {dir}: {}",
+                last_line(out.stderr.as_bytes())
+            )));
+        }
+        Ok(match self.dialect {
+            Dialect::Posix => out
+                .stdout
+                .split('\0')
+                .filter_map(|name| name.strip_prefix("./"))
+                .map(str::to_string)
+                .collect(),
+            Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
+        })
     }
 
     fn kill_orphans(&self) -> Result<(), HostError> {
@@ -1453,30 +1628,25 @@ impl Executor for Ssh {
         remove_job(self, ws)
     }
 
-    fn clean_all(&self) -> Result<(), HostError> {
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
         self.kill_orphans()?;
-        self.remove(&format!("{}/jobs", self.work_dir))
+        let jobs = format!("{}/jobs", self.work_dir);
+        if keep.is_empty() {
+            return self.remove(&jobs);
+        }
+        // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
+        for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
+            if !keep.contains(&name) {
+                self.remove(&format!("{jobs}/{name}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
         let dir = self.cargo_cache_dir();
-        let out = self.exec(&self.dialect.cache_slots(&dir), SHORT)?;
-        if !out.ok {
-            return Err(HostError::Failed(format!(
-                "listing Cargo cache {dir}: {}",
-                last_line(out.stderr.as_bytes())
-            )));
-        }
-        Ok(match self.dialect {
-            Dialect::Posix => out
-                .stdout
-                .split('\0')
-                .filter_map(|name| name.strip_prefix("./"))
-                .map(str::to_string)
-                .collect(),
-            Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
-        })
+        self.list_dirs(&self.dialect.cache_slots(&dir), &dir)
     }
 
     fn cargo_cache_path(&self, slot: &str) -> String {
@@ -1561,6 +1731,133 @@ mod tests {
         );
         let too_long = PathBuf::from("x".repeat(socket_limit() - "/r.sock".len() + 1));
         assert!(control_socket(&too_long, label, None).is_err());
+    }
+
+    /// hgl-ai#1122 review r6: where `<label>.sock` fits, an owner's socket fits too, with
+    /// no runtime directory; past that, the runtime directory as before.
+    #[test]
+    fn an_owned_socket_fits_wherever_the_label_socket_did() {
+        let tag = owner_tag(0, 1);
+        assert_eq!(tag.len(), 6, "{tag}");
+        assert!(!tag.contains('.'));
+        for label in ["r", "win1", "a-long-remote-label"] {
+            let edge = socket_limit() - format!("/{label}.sock").len();
+            for len in [edge.saturating_sub(10), edge] {
+                let dir = PathBuf::from("x".repeat(len));
+                assert!(control_socket(&dir, label, None).is_ok());
+                let own = own_socket(&dir, label, &tag, None).unwrap();
+                assert!(own.as_os_str().len() <= socket_limit(), "{}", own.display());
+                assert_ne!(own, control_socket(&dir, label, None).unwrap());
+            }
+            let too_long = PathBuf::from("x".repeat(edge + 1));
+            assert!(control_socket(&too_long, label, None).is_err());
+            if format!("{label}.sock").len() > tag.len() {
+                // Still room for the bare tag: one past the label socket's edge.
+                assert!(own_socket(&too_long, label, &tag, None).is_ok());
+            }
+        }
+        // A real directory at the edge, without XDG_RUNTIME_DIR: the owner starts. (None
+        // can be made where the temporary directory itself is already too long.)
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        if let Some(edge) = socket_limit()
+            .checked_sub("/win1.sock".len() + base.as_os_str().len() + 1)
+            .filter(|n| *n > 0)
+        {
+            let dir = base.join("d".repeat(edge));
+            assert_eq!(dir.join("win1.sock").as_os_str().len(), socket_limit());
+            let conn = Conn::make(
+                "win1",
+                "host",
+                "ssh".into(),
+                &dir,
+                Dialect::Posix,
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(conn.socket().starts_with(&dir) && conn.socket() != dir.join("win1.sock"));
+            assert_eq!(conn.link.as_deref(), Some(dir.join("win1.sock").as_path()));
+        }
+        // Readable where there is room.
+        let own = own_socket(Path::new("/s"), "win1", &tag, None).unwrap();
+        assert_eq!(own, Path::new("/s").join(format!("win1.{tag}.sock")));
+    }
+
+    /// hgl-ai#1122 review r6: however many connections a process makes, an owned socket's
+    /// name stays six characters at a one-character label's `<label>.sock` edge: 36 live
+    /// ones per path, each its own; a slot is reused once its connection drops.
+    #[test]
+    fn owned_socket_names_stay_bounded() {
+        let label = "b";
+        let dir = PathBuf::from("y".repeat(socket_limit() - format!("/{label}.sock").len()));
+        assert!(control_socket(&dir, label, None).is_ok(), "the old edge");
+        let mut held = Vec::new();
+        for _ in 0..36 {
+            let socket = claim_socket(&dir, label, None).unwrap();
+            assert!(
+                socket.as_os_str().len() <= socket_limit(),
+                "{}",
+                socket.display()
+            );
+            assert_eq!(socket.file_name().unwrap().len(), 6, "{}", socket.display());
+            held.push(socket);
+        }
+        let distinct: std::collections::BTreeSet<_> = held.iter().collect();
+        assert_eq!(distinct.len(), 36);
+        assert!(claim_socket(&dir, label, None).is_err(), "a 37th live one");
+        release_socket(&held[7]);
+        assert_eq!(claim_socket(&dir, label, None).unwrap(), held[7]);
+        // Far more connections over time: never a longer name.
+        for _ in 0..2000 {
+            let socket = claim_socket(&dir, label, None).unwrap_or_else(|_| {
+                release_socket(&held[0]);
+                claim_socket(&dir, label, None).unwrap()
+            });
+            assert_eq!(socket.file_name().unwrap().len(), 6);
+            release_socket(&socket);
+        }
+        for socket in &held {
+            release_socket(socket);
+        }
+    }
+
+    /// hgl-ai#1122 review r6: at the edge of two-character labels, 37 distinct labels (more
+    /// than one-character slots) are live at once, each with its own socket within the
+    /// old budget; the bare names never collide across labels or widths.
+    #[test]
+    fn distinct_labels_share_a_wider_slot_space() {
+        let dir = PathBuf::from("z".repeat(socket_limit() - "/aa.sock".len()));
+        assert_eq!(slot_width(&dir), 2);
+        let labels: Vec<String> = (0..37)
+            .map(|i| format!("{}{}", DIGITS[i / 36] as char, DIGITS[i % 36] as char))
+            .collect();
+        let mut held = Vec::new();
+        for label in &labels {
+            assert!(
+                control_socket(&dir, label, None).is_ok(),
+                "{label}: the old edge"
+            );
+            let socket = claim_socket(&dir, label, None).unwrap();
+            assert!(
+                socket.as_os_str().len() <= socket_limit(),
+                "{}",
+                socket.display()
+            );
+            held.push(socket);
+        }
+        let distinct: std::collections::BTreeSet<_> = held.iter().collect();
+        assert_eq!(distinct.len(), 37);
+        // One width per directory; the PID is fixed-width, so widths never meet.
+        assert_eq!(
+            slot_width(&PathBuf::from("z".repeat(socket_limit() - "/a.sock".len()))),
+            1
+        );
+        assert_eq!(slot_width(Path::new("/s")), 3);
+        assert_ne!(owner_tag(36, 2), owner_tag(1, 1));
+        for socket in &held {
+            release_socket(socket);
+        }
     }
 
     #[test]

@@ -692,6 +692,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         free_gb: None,
         toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        outgoing: None,
     };
     b.builder_put(&builder).await.unwrap();
 

@@ -397,6 +397,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         free_gb: None,
         toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        outgoing: None,
     };
     r.b.builder_put(&builder).await.unwrap();
     builder

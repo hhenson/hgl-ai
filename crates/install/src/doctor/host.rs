@@ -45,7 +45,7 @@ pub(super) fn client_path(sys: &dyn System) -> String {
 pub(super) fn bridge_service_checks(sys: &dyn System, used: &[Runtime]) -> Vec<Check> {
     let mut out = Vec::new();
     if sys.env().os == crate::Os::Linux
-        && let Some([(a, ea), (b, eb)]) = service::slot_environments(sys)
+        && let Some([(a, ea), (b, eb)]) = service::slot_environments(sys, Service::Bridge)
     {
         let keys: std::collections::BTreeSet<&String> = ea.keys().chain(eb.keys()).collect();
         let differ: Vec<&str> = keys

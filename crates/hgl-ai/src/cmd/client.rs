@@ -127,6 +127,11 @@ struct InstallArgs {
     /// Record the OS user running a separately installed builder.
     #[arg(long, conflicts_with = "no_builder")]
     builder_user: Option<String>,
+    /// Linux, as a builder's own account: configure it as a builder (--token-file its
+    /// builder-role credential) and install only its service. A running builder hands
+    /// over to the new one.
+    #[arg(long, conflicts_with_all = ["single_user", "client_user", "builder_runtime", "builder_token_file", "no_builder", "builder_user", "print_root_steps"])]
+    builder_only: bool,
     /// Print what would change; change nothing.
     #[arg(long)]
     dry_run: bool,
@@ -242,6 +247,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         client::check_daemon_credential(&real, &o, service)
             .await
             .map_err(lift)?;
+        return Ok(EXIT_OK);
+    }
+    if a.builder_only {
+        anyhow::ensure!(
+            daemon.is_none() && real.env().os == Os::Linux,
+            "--builder-only installs a Linux builder's service with client install"
+        );
+        let out = client::install_builder(pick(a.dry_run), &BusHub, &o)
+            .await
+            .map_err(lift)?;
+        if let Some(e) = out.hub_error {
+            eprintln!("hgl-ai: {e}");
+            return Ok(EXIT_UNREACHABLE);
+        }
         return Ok(EXIT_OK);
     }
     if real.env().os == Os::MacOs && daemon.is_none() {
