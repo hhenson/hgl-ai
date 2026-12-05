@@ -289,9 +289,13 @@ async fn accounts_refuse_every_write_outside_a_row() {
 async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    // Every kind's subject is probed even where no role has the row yet (hgl-ai#1006:
+    // `merged`, `tick` and the forge's own kinds are refused for every role until their
+    // publisher exists), so a role without the row is refused for each kind.
     let patterns: Vec<String> = access_table()
         .iter()
         .filter_map(|r| write_pattern(&r.target))
+        .chain(hgl_ai_proto::EventKind::ALL.iter().map(|k| k.subject()))
         .chain([
             format!("$KV.{KV_SCREEN}.>"),
             format!("$KV.{}.>", hgl_ai_proto::KV_PRECHECK),
