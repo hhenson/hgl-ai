@@ -1072,8 +1072,9 @@ progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the 
 unit and its PID, and both units of a separate builder account. An install during a
 handover leaves the builder as it is; rerun it once the outgoing builder exits.
 Windows builders behind the ssh proxy run in its process and hand over with it; each
-process runs its own SSH master (`<label>.<pid>-<n>.sock`, linked as `<label>.sock` for
-`build shell`), so neither closes the other's connection. macOS
+process runs its own SSH master (`<label>.<tag>.sock`, or `<tag>` where that is too
+long), so neither closes the other's connection. `<label>.sock` links `build shell` to
+the master of the lane's current owner. macOS
 builders (launchd) do not hand over yet.
 
 #### Builder JDK for Gradle recipes

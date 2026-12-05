@@ -1024,8 +1024,12 @@ async fn lane_loop(
             .unwrap_or_else(|e| e.into_inner())
             .is_none();
     if handing_over {
-        // From here the incoming builder speaks for the label: no presence, no record.
+        // From here the incoming builder speaks for the label: no presence, no record,
+        // and the borrowers' link to an SSH master is its to set.
         lane.handed_over.store(true, Ordering::SeqCst);
+        if let Some(conn) = &lane.conn {
+            conn.retire_link();
+        }
     } else {
         // Shutdown: stop running builds; they clean up and return their jobs.
         for c in running.lock().unwrap_or_else(|e| e.into_inner()).values() {

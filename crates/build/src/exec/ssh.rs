@@ -391,9 +391,11 @@ struct ConnState {
 /// The proxy's connection to one remote: an OpenSSH master (`ControlMaster`) that this
 /// process starts, checks and closes; every command goes through its control socket.
 ///
-/// The socket is this connection's own (`<label>.<pid>-<n>.sock`): during a handover the
-/// outgoing and incoming builders each run a master and never check, close or unlink the
-/// other's (hgl-ai#1122). `<label>.sock` links to the newest one for borrowers.
+/// The socket is this connection's own (`<label>.<tag>.sock`, or `<tag>` where that is
+/// too long; the tag names the process and connection): during a handover the outgoing and
+/// incoming builders each run a master and never check, close or unlink the other's
+/// (hgl-ai#1122). `<label>.sock` links to the socket of the lane's owner for borrowers;
+/// a connection whose lane was handed over ([`Conn::retire_link`]) leaves it alone.
 pub struct Conn {
     pub label: String,
     alias: String,
@@ -401,6 +403,9 @@ pub struct Conn {
     socket: PathBuf,
     /// The stable name borrowers use, linked to an owner's socket while its master runs.
     link: Option<PathBuf>,
+    /// The lane went to another process: this connection no longer links or unlinks
+    /// `link`. Held while it does, so a retirement waits for a link change in progress.
+    retired: Mutex<bool>,
     dir: PathBuf,
     log: PathBuf,
     dialect: Dialect,
@@ -454,9 +459,8 @@ impl Conn {
         {
             (PathBuf::new(), None)
         } else if owned {
-            let own = format!("{label}.{}", owner_tag());
             (
-                control_socket(dir, &own, runtime)?,
+                own_socket(dir, label, &owner_tag(), runtime)?,
                 control_socket(dir, label, runtime).ok(),
             )
         } else {
@@ -470,6 +474,7 @@ impl Conn {
             log: dir.join(format!("{label}.log")),
             socket,
             link,
+            retired: Mutex::new(false),
             dir: dir.to_path_buf(),
             dialect,
             owned,
@@ -726,9 +731,20 @@ impl Conn {
         }
     }
 
-    /// Point the borrowers' name at this process's socket (replacing it atomically).
+    /// The lane of this connection went to another builder process (a handover): from now
+    /// on only that process points `<label>.sock` at its master; this one never changes it.
+    pub fn retire_link(&self) {
+        *self.retired.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Point the borrowers' name at this process's socket (replacing it atomically), while
+    /// this process owns the lane.
     fn publish_link(&self) {
         let Some(link) = &self.link else { return };
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if *retired {
+            return;
+        }
         let mut tmp = link.clone().into_os_string();
         tmp.push(format!(".{}.tmp", owner_tag()));
         let tmp = PathBuf::from(tmp);
@@ -756,7 +772,10 @@ impl Conn {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&self.socket);
-        if let Some(link) = &self.link
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the lane's owner changes the link: no other process replaces it meanwhile.
+        if !*retired
+            && let Some(link) = &self.link
             && std::fs::read_link(link).is_ok_and(|to| to == self.socket)
         {
             let _ = std::fs::remove_file(link);
@@ -819,12 +838,31 @@ fn control_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::R
     Ok(socket)
 }
 
-/// A short name for one owned connection of this process: its PID and a counter, in
-/// base 36 (socket names are length-limited).
+/// A short name for one owned connection of this process: its PID in five base-36 digits
+/// (any Linux or macOS PID) and a counter: six characters for its first 36 connections,
+/// unique among the processes of the host. No dot: it never looks like another file here.
 fn owner_tag() -> String {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{}-{}", base36(std::process::id()), base36(n))
+    format!("{:0>5}{}", base36(std::process::id()), base36(n))
+}
+
+/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (no
+/// longer than `<label>.sock` for the first 36 connections of a process), else in the
+/// private runtime directory as [`control_socket`] does.
+fn own_socket(
+    dir: &Path,
+    label: &str,
+    tag: &str,
+    runtime: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    for name in [format!("{label}.{tag}.sock"), tag.to_string()] {
+        let socket = dir.join(name);
+        if socket.as_os_str().len() <= socket_limit() {
+            return Ok(socket);
+        }
+    }
+    control_socket(dir, &format!("{label}.{tag}"), runtime)
 }
 
 fn base36(mut n: u32) -> String {
@@ -1643,6 +1681,54 @@ mod tests {
         );
         let too_long = PathBuf::from("x".repeat(socket_limit() - "/r.sock".len() + 1));
         assert!(control_socket(&too_long, label, None).is_err());
+    }
+
+    /// hgl-ai#1122 review r6: where `<label>.sock` fits, an owner's socket fits too, with
+    /// no runtime directory; past that, the runtime directory as before.
+    #[test]
+    fn an_owned_socket_fits_wherever_the_label_socket_did() {
+        let tag = owner_tag();
+        assert_eq!(tag.len(), 6, "{tag}");
+        assert!(!tag.contains('.'));
+        for label in ["r", "win1", "a-long-remote-label"] {
+            let edge = socket_limit() - format!("/{label}.sock").len();
+            for len in [edge.saturating_sub(10), edge] {
+                let dir = PathBuf::from("x".repeat(len));
+                assert!(control_socket(&dir, label, None).is_ok());
+                let own = own_socket(&dir, label, &tag, None).unwrap();
+                assert!(own.as_os_str().len() <= socket_limit(), "{}", own.display());
+                assert_ne!(own, control_socket(&dir, label, None).unwrap());
+            }
+            let too_long = PathBuf::from("x".repeat(edge + 1));
+            assert!(control_socket(&too_long, label, None).is_err());
+            if format!("{label}.sock").len() > tag.len() {
+                // Still room for the bare tag: one past the label socket's edge.
+                assert!(own_socket(&too_long, label, &tag, None).is_ok());
+            }
+        }
+        // A real directory at the edge, without XDG_RUNTIME_DIR: the owner starts.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let edge = socket_limit() - "/win1.sock".len() - base.as_os_str().len() - 1;
+        let dir = base.join("d".repeat(edge));
+        assert_eq!(dir.join("win1.sock").as_os_str().len(), socket_limit());
+        let conn = Conn::make(
+            "win1",
+            "host",
+            "ssh".into(),
+            &dir,
+            Dialect::Posix,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(conn.socket().starts_with(&dir) && conn.socket() != dir.join("win1.sock"));
+        assert_eq!(conn.link.as_deref(), Some(dir.join("win1.sock").as_path()));
+        // Readable where there is room.
+        let own = own_socket(Path::new("/s"), "win1", &tag, None).unwrap();
+        assert_eq!(own, Path::new("/s").join(format!("win1.{tag}.sock")));
+        let other = owner_tag();
+        assert_ne!(other, tag, "each connection its own");
     }
 
     #[test]

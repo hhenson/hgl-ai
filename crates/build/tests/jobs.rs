@@ -2227,3 +2227,120 @@ async fn the_deadline_stops_a_remote_build_waiting_to_reconnect() {
         1
     );
 }
+
+/// hgl-ai#1122 review r6: `build shell` borrows the master `<label>.sock` links to. After
+/// a handover the link names the incoming builder's master; an outage that makes both
+/// builders reconnect, and the outgoing builder's end, leave it there; a borrower connects
+/// through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_borrowers_link_follows_the_lane_owner() {
+    use hgl_ai_build::exec::ssh::{Conn, Dialect};
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.remote[0].concurrency = 2;
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let link = r.socket_path.join("win1.sock");
+    let state = r.root.join("winbox");
+    let win1 = |reachable: bool| {
+        let bus = r.bus.clone();
+        async move {
+            bus.builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "win1" && b.reachable == reachable)
+        }
+    };
+    until("the outgoing master is not linked", || async {
+        std::fs::read_link(&link).is_ok_and(|t| t.exists())
+    })
+    .await;
+    let outgoing_socket = std::fs::read_link(&link).unwrap();
+
+    let long = r.job("20261205-130000-aaaaaa", &r.heads[0]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until("the link does not name the incoming master", || async {
+        std::fs::read_link(&link).is_ok_and(|t| t != outgoing_socket && t.exists())
+    })
+    .await;
+    let incoming_socket = std::fs::read_link(&link).unwrap();
+
+    // An outage: both masters end; both builders reconnect, each on its own socket, in
+    // whatever order.
+    let master = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    let (old_out, old_in) = (master(&outgoing_socket), master(&incoming_socket));
+    std::fs::write(state.join("down"), "").unwrap();
+    until("the masters did not end", || async {
+        !outgoing_socket.exists() && !incoming_socket.exists()
+    })
+    .await;
+    std::fs::remove_file(state.join("down")).unwrap();
+    until("both builders did not reconnect", || async {
+        let (out, inc) = (master(&outgoing_socket), master(&incoming_socket));
+        !out.is_empty() && out != old_out && !inc.is_empty() && inc != old_in
+    })
+    .await;
+    until("the incoming builder is not reachable again", || win1(true)).await;
+    assert_eq!(std::fs::read_link(&link).unwrap(), incoming_socket);
+
+    std::fs::write(&go, "").unwrap();
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(std::fs::read_link(&link).unwrap(), incoming_socket);
+    assert!(incoming_socket.exists(), "the incoming master still runs");
+
+    // A borrower (`build shell`) uses the incoming master.
+    let shell = Conn::borrowed(
+        "win1",
+        &state.display().to_string(),
+        fake_ssh(),
+        &r.socket_path,
+        Dialect::Posix,
+    )
+    .unwrap();
+    assert!(
+        shell
+            .opts()
+            .iter()
+            .any(|o| *o == *format!("ControlPath={}", link.display())),
+        "{:?}",
+        shell.opts()
+    );
+    shell.connect().unwrap();
+
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    assert!(!link.exists(), "the owner removed its link at its end");
+}
