@@ -64,6 +64,22 @@ impl Bus {
             })
             .await
             .map_err(|e| nats("provisioning stream HGL_ROUTING", e))?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: hgl_ai_proto::STREAM_EVENTS.into(),
+                description: Some("hgl-ai events".into()),
+                subjects: vec![format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)],
+                // Transport, not record (hub.md §5): kept as long as a note.
+                retention: stream::RetentionPolicy::Limits,
+                discard: stream::DiscardPolicy::Old,
+                storage: stream::StorageType::File,
+                max_age: hgl_ai_proto::EVENTS_MAX_AGE,
+                duplicate_window: hgl_ai_proto::EVENTS_DUPLICATE_WINDOW,
+                max_message_size: (MAX_VALUE_BYTES + (64 << 10)) as i32,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning stream HGL_EVENTS", e))?;
         self.provision_screen_inbox(screen_controller).await?;
         self.js
             .create_or_update_stream(stream::Config {

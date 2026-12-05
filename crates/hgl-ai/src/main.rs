@@ -38,6 +38,8 @@ enum Command {
         #[arg(long, value_parser = ["podman"])]
         builder_runtime: Option<String>,
     },
+    /// Read hub events (`HGL_EVENTS`).
+    Event(cmd::event::Args),
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltProbe {
@@ -334,6 +336,7 @@ fn dispatch(
         Command::Doctor { builder_runtime } => {
             Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
         }
+        Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),

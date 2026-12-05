@@ -32,6 +32,7 @@ use crate::{Result, io_at, other, token};
 
 mod access_build;
 mod access_canary;
+mod access_events;
 mod access_notes;
 mod access_owner;
 mod access_screen;
@@ -270,6 +271,7 @@ pub fn access_table() -> Vec<Row> {
     [
         access_notes::rows(),
         access_owner::rows(),
+        access_events::rows(),
         access_turns::rows(),
         access_state::rows(),
         access_usage::rows(),
@@ -1574,6 +1576,45 @@ mod tests {
         );
         let console = stream_reads(Role::Console);
         assert!(console.contains("KV_HGL_CONSOLE") && !console.contains("KV_HGL_SLACK"));
+    }
+
+    /// hgl-ai#1006 E1: `HGL_EVENTS` is read by sequence only (`hgl-ai event tail`), by
+    /// the roles that will read events. No role has a publish row yet: the rows come
+    /// with the producers (E2), and bind once the per-role accounts are cut over.
+    #[test]
+    fn events_are_read_by_sequence_and_published_by_no_role_yet() {
+        for r in [Role::Seat, Role::Coord, Role::Builder, Role::Console] {
+            let services = role_services(r);
+            let has = |s: &str| services.iter().any(|x| x.subject == s);
+            assert!(has("$JS.API.STREAM.INFO.HGL_EVENTS"), "{r}");
+            assert!(has("$JS.API.STREAM.MSG.GET.HGL_EVENTS"), "{r}");
+            assert!(
+                !services.iter().any(|s| {
+                    s.subject.contains("HGL_EVENTS")
+                        && (s.subject.contains("CONSUMER") || s.subject.contains("$JS.ACK"))
+                }),
+                "{r} reads events through a consumer"
+            );
+            assert!(
+                !services
+                    .iter()
+                    .any(|s| s.subject.starts_with("hgl.events.")),
+                "{r} publishes events"
+            );
+            assert!(stream_reads(r).contains("HGL_EVENTS"), "{r}");
+        }
+        for r in [Role::Slack, Role::Screen, Role::Viewer] {
+            assert!(!stream_reads(r).contains("HGL_EVENTS"), "{r}");
+        }
+        // On the single-account layout the seat's wildcard reads cover the stream, and
+        // nothing grants the event subjects themselves.
+        let seat = permissions(Role::Seat).unwrap();
+        assert!(
+            !seat
+                .publish_allow
+                .iter()
+                .any(|a| a.starts_with("hgl.events."))
+        );
     }
 
     /// The canary's grants on one account, as ruled (seq 2068, r6 on #192): the three

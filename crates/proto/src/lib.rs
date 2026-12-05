@@ -16,6 +16,10 @@ pub mod runbook;
 pub mod screen;
 pub mod timer;
 pub mod usage;
+pub use events::{
+    EVENT_ID_MAX, EVENT_VERSION, EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE, EVENTS_PREFIX, Event,
+    EventKind, STREAM_EVENTS, check_publisher,
+};
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,
     UsageRecord, account_fingerprint, check_account, check_label, usage_key, usage_label_key,
@@ -67,6 +71,7 @@ mod note;
 mod power;
 mod records;
 pub use power::{NodePolicy, Power};
+pub mod events;
 mod seat;
 pub mod turns;
 
