@@ -103,7 +103,7 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
             "late": {"nodes": [{"author":{"login":author}, "body":format!("[codex] Ready: demo#{number} at {}", r.head), "createdAt":format!("2026-11-29T00:00:0{}Z", number - 7)}]}
         })
     };
-    let batch = json!({"data":{"rateLimit":{"remaining":4900}, "r0":{"pullRequests":{"nodes":[node(7,"octo"),node(8,"octo"),node(9,"foreign")]}}}}).to_string();
+    let batch = json!({"data":{"rateLimit":{"remaining":4900}, "r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[node(7,"octo"),node(8,"octo"),node(9,"foreign")]}}}}).to_string();
     let pr = |number| {
         json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
@@ -303,7 +303,7 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
         "mergeable_state":"clean","head":{"sha":merged,"ref":branch},"base":{"ref":"main"},"draft":false});
     let batch = |main: &str| {
         json!({"data":{"rateLimit":{"remaining":4900},"r0":{
-        "main":{"target":{"oid":main}}, "pullRequests":{"nodes":[{"number":7,"headRefOid":merged,"headRefName":branch,"baseRefName":"main",
+        "main":{"target":{"oid":main}}, "pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":7,"headRefOid":merged,"headRefName":branch,"baseRefName":"main",
         "late":{"nodes":[{"createdAt":t1,"author":{"login":"octo"},"body":format!("[codex] Ready: demo#7 at {own}")},
             {"createdAt":"2026-11-29T00:01:00Z","author":{"login":"octo"},"body":format!("[codex] Approved at {own}")}]}}]}}}})
     };
@@ -354,9 +354,15 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
     assert!(notes[0].note.body.contains(&r.head));
     assert!(notes[0].note.body.contains("new Ready"));
     let (infos, _, _) = crate::coord::round(&before, &s).await.unwrap();
-    let lines = crate::pipeline::lines(&r.b, &s, &infos, &batch(&r.m1), "")
-        .await
-        .unwrap();
+    let lines = crate::pipeline::lines(
+        &r.b,
+        &s,
+        &infos,
+        &crate::forge::github::round::parse_round(&batch(&r.m1), &s.repos).unwrap(),
+        "",
+    )
+    .await
+    .unwrap();
     assert!(
         lines.contains("checking readmission history") && lines.contains(&r.head),
         "{lines}"
@@ -440,7 +446,7 @@ async fn conflicting_train_pair() {
     };
     let batch = json!({"data":{
         "rateLimit":{"remaining":4900},
-        "r0":{"pullRequests":{"nodes":[
+        "r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[
             node(7, &r.head, "2026-11-29T00:00:00Z"),
             node(8, &follower, "2026-11-29T00:00:01Z")
         ]}}
@@ -706,7 +712,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
         .to_string()
     };
     let github = |head: &str, observed: &str, at: &str| {
-        let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{
+        let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},
             "nodes":[node(7,observed,at),node(8,&tail,start)]}}}})
         .to_string();
         auto_land_fixture(
@@ -1152,8 +1158,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
     }));
     let node = json!({"number":7, "headRefOid":r.head, "headRefName":"feature", "baseRefName":"main",
         "late":{"nodes":[{"author":{"login":"octo"}, "body":format!("[codex] Ready: demo#7 at {}", r.head), "createdAt":"2026-11-29T00:00:00Z"}]}});
-    let batch =
-        json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[node]}}}});
+    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[node]}}}});
     let github = |recovered: bool| {
         let conclusion = if checks && !recovered {
             "failure"
@@ -1182,7 +1187,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", &json!({"total_count":1,"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
+        .on("/check-runs?", &json!({"total_count":1,"check_runs":[{"id":1,"head_sha":r.head,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
         .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .once("issues/7/comments?", &reviewed)
         .on("issues/7/comments?", &json!(posted).to_string())
@@ -1348,7 +1353,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
                 &fixture("comments-clean.json").replace(HEAD, &head),
             );
     }
-    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"main":{"target":{"oid":r.m1}},"pullRequests":{"nodes":nodes}}}});
+    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"main":{"target":{"oid":r.m1}},"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}});
     let gh = auto_land_fixture(
         gh.on("api graphql", &batch.to_string()),
         &s.full("demo"),
@@ -1450,7 +1455,8 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
             .collect::<Vec<_>>()
     );
     let (mut infos, _, _) = crate::coord::round(&gh, &s).await.unwrap();
-    let table = crate::pipeline::lines(&r.b, &s, &infos, &batch, "")
+    let round = crate::forge::github::round::parse_round(&batch, &s.repos).unwrap();
+    let table = crate::pipeline::lines(&r.b, &s, &infos, &round, "")
         .await
         .unwrap();
     let rows: Vec<Value> = table
@@ -1469,7 +1475,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         .unwrap()
         .row
         .head = r.m1.clone();
-    let moved = crate::pipeline::lines(&r.b, &s, &infos, &batch, "")
+    let moved = crate::pipeline::lines(&r.b, &s, &infos, &round, "")
         .await
         .unwrap();
     assert!(
@@ -1598,7 +1604,7 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
     let batch = json!({
         "data": {
             "rateLimit": {"remaining": 4900, "resetAt":"2100-01-01T00:00:00Z"},
-            "r0": {"pullRequests": {"nodes": [
+            "r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": [
                 node(7, &r.head, "octo"),
                 node(8, &follower, "octo"),
                 node(11, &third, "octo"),
@@ -1777,33 +1783,19 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 
 struct AllowMerge;
 
-/// Review finding 2 on #869: a train write of a repository whose forge is not the default
-/// GitHub is refused before any read or recorded change, not after a read of the default host
-/// found the comment it would have posted. The scripted executor has no answer to give, so
-/// any call would show as an error of another kind.
+/// #920 (was review finding 2 on #869): a train step of a repository on a second GitHub
+/// profile or on Forgejo is no longer refused for being off the default GitHub: its first
+/// read goes to that repository's provider (unscripted here, so the step stops there with
+/// that provider's error), and nothing goes to the default GitHub or is recorded.
 #[tokio::test]
-async fn a_repository_on_another_forge_is_refused_before_any_read_or_record() {
+async fn a_train_step_reaches_each_repositorys_provider() {
+    use crate::forge::forgejo::transport::scripted::Scripted;
+    use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let mut s = settings();
-    s.resolved_repos.insert(
-        s.repo_name("alpha"),
-        crate::forge::ResolvedRepo::new(
-            "alpha",
-            crate::forge::ForgeProvider::Github,
-            "hhenson",
-            "https://ghe.example/web",
-            "https://ghe.example/service/v3",
-            "https://ghe.example/web/hhenson/alpha.git",
-        ),
-    );
     let head = "a".repeat(40);
     let ahead = "b".repeat(40);
-    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
-        .await
-        .unwrap();
-    let mut snap = train::read(&b, "alpha").await.unwrap();
-    snap.train.cars.push(train::Car {
+    let car = train::Car {
         pr: 7,
         own: head.clone(),
         ready_at: "20261129T000000Z".into(),
@@ -1819,42 +1811,75 @@ async fn a_repository_on_another_forge_is_refused_before_any_read_or_record() {
         rebuild: false,
         unproven: false,
         tool_merges: vec![],
-    });
-    let gh = FakeGh::default();
-    let unsupported = |r: Result<(), Error>| {
-        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
     };
-    unsupported(
-        train::sendback(
-            &gh,
-            &s,
-            &b,
-            "alpha",
-            &lock,
-            &mut snap,
-            0,
-            &ahead,
-            &AllowMerge,
-        )
-        .await,
-    );
-    unsupported(train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 0, &AllowMerge).await);
-    unsupported(
-        train::merge_car(
-            &gh,
-            &s,
-            &b,
-            "alpha",
-            &lock,
-            &mut snap,
-            0,
-            &ahead,
-            "unused",
-            false,
-            &AllowMerge,
-        )
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
-        .map(|_| ()),
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(car);
+    let steps = async |gh: &FakeGh, s: &crate::Settings, snap: &mut train::Snapshot| {
+        let mut results = vec![
+            train::sendback(gh, s, &b, "alpha", &lock, snap, 0, &ahead, &AllowMerge).await,
+            train::leave_failed(gh, s, &b, "alpha", &lock, snap, 0, &AllowMerge).await,
+        ];
+        results.push(
+            train::merge_car(
+                gh,
+                s,
+                &b,
+                "alpha",
+                &lock,
+                snap,
+                0,
+                &ahead,
+                "unused",
+                false,
+                &AllowMerge,
+            )
+            .await
+            .map(|_| ()),
+        );
+        results
+    };
+    let reached = |results: Vec<Result<(), Error>>| {
+        for r in results {
+            assert!(
+                r.is_err(),
+                "unscripted, so the step stops at its first read"
+            );
+            assert!(!matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = settings();
+    crate::testutil::on_second_github_profile(&mut s, "alpha", dir.path());
+    let gh = FakeGh::default();
+    reached(steps(&gh, &s, &mut snap).await);
+    let calls = gh.recorded_tokens();
+    assert!(calls.len() >= 3, "{calls:?}");
+    for (call, token) in &calls {
+        assert!(call.contains(PROFILE_API), "{call}");
+        assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{call}");
+    }
+    assert!(snap.train.pending.is_none(), "nothing was recorded");
+
+    let mut s = settings();
+    crate::testutil::on_forgejo(&mut s, "alpha", dir.path());
+    let gh = FakeGh::default();
+    let forgejo = std::sync::Arc::new(Scripted::new(FORGEJO_API));
+    let results = crate::forge::test_transport::CURRENT
+        .scope(forgejo.clone(), steps(&gh, &s, &mut snap))
+        .await;
+    reached(results);
+    let owner = s.owner_for("alpha").to_owned();
+    let asked = forgejo.calls();
+    assert!(asked.len() >= 3, "{asked:?}");
+    assert!(
+        asked
+            .iter()
+            .all(|u| u.starts_with(&format!("repos/{owner}/alpha/"))),
+        "{asked:?}"
     );
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
     assert!(snap.train.pending.is_none(), "nothing was recorded");
@@ -3698,7 +3723,7 @@ async fn excluded_proven_car_resets_before_departure_and_recovers() {
             )
             .on(
                 "api graphql",
-                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
+                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#,
             ),
         &s.full("alpha"),
         &ahead,
@@ -5025,7 +5050,8 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
     for i in 0..s.repos.len() {
-        batch["data"][format!("r{i}")] = serde_json::json!({"pullRequests":{"nodes":[]}});
+        batch["data"][format!("r{i}")] =
+            serde_json::json!({"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}});
     }
     let batch = batch.to_string();
     let gh = FakeGh::default()
@@ -5243,7 +5269,8 @@ async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() 
         let main = serde_json::json!({"object":{"sha":new}}).to_string();
         let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
         for i in 0..s.repos.len() {
-            batch["data"][format!("r{i}")] = serde_json::json!({"pullRequests":{"nodes":[]}});
+            batch["data"][format!("r{i}")] =
+                serde_json::json!({"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}});
         }
         let gh = FakeGh::default()
             .on("pulls/7", &pr)
@@ -6886,7 +6913,7 @@ async fn worker_observed_idle_skips_non_yielded_left_while_dry_run_and_yielded_s
     lock.release().await;
 
     let gh = FakeGh::default()
-        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[]}}}}"#)
+        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#)
         .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", r.m1));
 
     let worker = train::step(&gh, s, &r.b, "demo", url, false, None)
@@ -6923,7 +6950,7 @@ async fn worker_observed_idle_skips_non_yielded_left_while_dry_run_and_yielded_s
     lock.release().await;
 
     let gh_yielded = FakeGh::default()
-        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[]}}}}"#)
+        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#)
         .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", r.m1));
     let _ = train::step(&gh_yielded, s, &r.b, "demo", url, false, None)
         .await
@@ -6976,7 +7003,7 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     let batch = json!({
         "data": {
             "rateLimit": {"remaining": 4900, "resetAt": "2100-01-01T00:00:00Z"},
-            "r0": {"pullRequests": {"nodes": [
+            "r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": [
                 node(7, &r.head, 0),
                 node(8, &unresolved_head, 1),
                 node(9, &risk_head, 2),

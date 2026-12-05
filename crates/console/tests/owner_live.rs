@@ -1,7 +1,10 @@
-//! The owner channel end to end against a real `nats-server` with hub users (skipped
-//! without one): an agent asks, the console folds and notifies, the signed-in owner
-//! answers in the console, and the asker's inbox gets the answer from `owner`. A seat's
-//! forged answer is refused.
+//! The owner channel end to end against a real `nats-server` with hub users: an agent
+//! asks, the console folds and notifies, the signed-in owner answers in the console, and
+//! the asker's inbox gets the answer from `owner`. A seat's forged answer is refused.
+//! Integration tier only (hgl-ai#939, hgl-ai#305): compiled only under
+//! `--features integration-tests`, where a missing `nats-server` fails the test.
+
+#![cfg(feature = "integration-tests")]
 
 mod common;
 

@@ -300,6 +300,18 @@ pub struct Tap {
     pub bottle_tag: String,
     /// The formula text the stanza is placed after; it must occur exactly once.
     pub anchor: String,
+    /// The login that opens a release workflow's tap pull request: the bot login of the App
+    /// installed on the tap alone (FORGE-12), such as `<app-slug>[bot]`. Unset, the tap's
+    /// owner, as with the former owner token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_author: Option<String>,
+}
+
+impl Tap {
+    /// The login a release workflow's tap pull request must be opened by.
+    pub fn pr_author_or<'a>(&'a self, owner: &'a str) -> &'a str {
+        self.pr_author.as_deref().unwrap_or(owner)
+    }
 }
 
 impl Default for Tap {
@@ -311,6 +323,7 @@ impl Default for Tap {
             bottle_workflow: "homebrew-bottle.yml".into(),
             bottle_tag: "arm64_tahoe".into(),
             anchor: "  license \"MIT\"\n\n".into(),
+            pr_author: None,
         }
     }
 }
@@ -366,9 +379,15 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
 }
 
 /// A path in a sensitive hgl-ai crate stays tier 3 until it is explicitly cleared.
+///
+/// `crates/forge/` and `crates/release/` take files from `crates/gh` (docs/design.md §13,
+/// CRATE-6) and are listed before any move, so a build that classifies without the move's
+/// baseline reads every moved path as tier 3.
 pub fn unlisted_sensitive_path(path: &str) -> bool {
     const SENSITIVE_CRATES: &[&str] = &[
         "crates/gh/",
+        "crates/forge/",
+        "crates/release/",
         "crates/console/",
         "crates/owner/",
         "crates/install/",
@@ -545,6 +564,20 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_crates_split_from_gh_are_sensitive_before_any_move() {
+        for path in [
+            "crates/forge/src/lib.rs",
+            "crates/forge/src/github.rs",
+            "crates/release/src/bump.rs",
+            "crates/gh/src/forge/github.rs",
+        ] {
+            assert!(unlisted_sensitive_path(path), "{path}");
+        }
+        assert!(!unlisted_sensitive_path("crates/forger/src/lib.rs"));
+        assert!(!unlisted_sensitive_path("crates/gh/Cargo.toml"));
+    }
 
     #[test]
     fn train_wait_minutes_defaults_and_must_be_positive() {

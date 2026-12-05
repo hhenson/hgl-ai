@@ -1,70 +1,30 @@
 //! Live JetStream regressions for priority dispatch after a seat restart.
 
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, Delivery, Inbox, InboxOptions};
 use hgl_ai_proto::{Kind, Note, Seat};
+use hgl_ai_test_hub::{HubOptions, TestHub};
 
 struct Hub {
-    child: Child,
-    _dir: tempfile::TempDir,
+    _inner: TestHub,
     url: String,
     token: String,
 }
 
 impl Hub {
     fn start() -> Option<Self> {
-        let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|p| p.join("nats-server"))
-            .find(|p| p.is_file());
-        let Some(bin) = bin else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
-        let dir = tempfile::tempdir().unwrap();
         let token = format!("priority{}", std::process::id());
-        let child = Command::new(bin)
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-            .arg("-sd")
-            .arg(dir.path().join("store"))
-            .arg("--ports_file_dir")
-            .arg(dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let ports: PathBuf = dir.path().join(format!("nats-server_{}.ports", child.id()));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v["nats"][0].as_str().map(str::to_owned));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "nats-server did not report its port"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let inner = HubOptions::flags()
+            .auth_token(&token)
+            .require(true)
+            .try_start()?;
+        let url = inner.url().to_string();
         Some(Self {
-            child,
-            _dir: dir,
+            _inner: inner,
             url,
             token,
         })
-    }
-}
-
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

@@ -230,6 +230,9 @@ The receipt counts once that commit is on main.
 Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
 rule should have caught, and set each `disputes` entry to `upheld` or `false-positive`.
 Post each receipt's findings as a PR review comment at the exact head as well.
+Pass the review text itself, or read it from standard input
+(`forge review REPO PR comment HEAD - < FILE`); never pass a file name as BODY —
+it is posted literally. Check the posted review's body after posting.
 Reply on each advisory bot thread at the reviewed head. Send back fixes, defer
 to a linked issue, or dismiss the finding with a reason. Resolve threads once addressed.
 For a batch, review the integration diff and each member diff. Use the JSON

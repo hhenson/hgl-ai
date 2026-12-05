@@ -14,7 +14,6 @@ hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true
 hgl-ai-owner.workspace = true
-hgl-ai-gh.workspace = true
 hgl-ai-notify.workspace = true
 tokio.workspace = true
 futures.workspace = true
@@ -38,8 +37,12 @@ ring = "0.17"
 include_dir = "0.7.4"
 pulldown-cmark-escape = "=0.11.0"
 
+[features]
+integration-tests = []
+
 [dev-dependencies]
 tempfile.workspace = true
 hgl-ai-install.workspace = true
+hgl-ai-test-hub.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }

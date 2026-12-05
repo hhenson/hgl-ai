@@ -17,7 +17,6 @@ use hgl_ai_proto::build::verdict_platform;
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{TreeRecord, Verdict, check_head, utc_now_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::builds::Observed;
 use crate::gate::{Kind, Outcome, SeenReceipt};
@@ -285,22 +284,21 @@ struct Read {
     labels: BTreeMap<u64, Vec<String>>,
 }
 
-fn read_of(batch: &Value, index: usize) -> Read {
-    let repo = &batch["data"][format!("r{index}")];
+fn read_of(repo: Option<&crate::forge::RepoRound>) -> Read {
+    let Some(repo) = repo else {
+        return Read::default();
+    };
     Read {
-        main: repo["main"]["target"]["oid"]
-            .as_str()
+        main: repo
+            .main
+            .as_deref()
             .filter(|sha| check_head(sha).is_ok())
             .map(String::from),
-        labels: table::nodes(repo, &["pullRequests"])
+        labels: repo
+            .pulls
             .iter()
-            .filter_map(|pr| {
-                let labels = table::nodes(pr, &["labels"])
-                    .iter()
-                    .filter_map(|l| l["name"].as_str().map(String::from))
-                    .collect();
-                Some((pr["number"].as_u64()?, labels))
-            })
+            .flatten()
+            .map(|pr| (pr.number, pr.labels.clone()))
             .collect(),
     }
 }
@@ -849,7 +847,7 @@ pub(crate) async fn lines(
     bus: &Bus,
     s: &Settings,
     infos: &[PrInfo],
-    batch: &Value,
+    read: &crate::forge::Round,
     table: &str,
 ) -> Result<String> {
     if !s.repos.iter().any(|r| s.train_allowed(r)) {
@@ -864,11 +862,11 @@ pub(crate) async fn lines(
         now: utc_now_stamp(),
     };
     let mut out = format!("{READ_LINE}{}\n", round.now);
-    for (index, repo) in s.repos.iter().enumerate() {
+    for repo in &s.repos {
         if !s.train_allowed(repo) {
             continue;
         }
-        let entries = match repo_entries(bus, &round, repo, &read_of(batch, index)).await {
+        let entries = match repo_entries(bus, &round, repo, &read_of(read.repo(repo))).await {
             Ok(entries) => entries,
             Err(Error::Invalid(_)) => {
                 tracing::warn!("invalid train state or order for {repo}: no pipeline");

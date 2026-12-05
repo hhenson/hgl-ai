@@ -135,7 +135,7 @@ pub(crate) async fn push_owner_tag(
             resolved.repo
         )
     };
-    if crate::repo_config::main_head_at(gh, &main_ref_path).await? != main {
+    if crate::forge::github::main_head_at(gh, &main_ref_path).await? != main {
         return Err(invalid("main moved during tag preparation; rerun gh bump"));
     }
     guard.check("pushing owner-authorised tag").await?;

@@ -3,14 +3,17 @@
 //! steps, streaming, the time limit's kill, cleanup, a dropped connection and its
 //! reconnect, an unreachable remote holding its jobs, and shutdown. The remote shell here
 //! is POSIX `sh`; that PowerShell runs the Windows scripts as intended is checked only
-//! against a real Windows host. The service tests need `nats-server` on `PATH`.
+//! against a real Windows host. Integration tier only (hgl-ai#305, hgl-ai#940): the
+//! service tests need `nats-server` on `PATH`, and a missing one fails them.
+
+#![cfg(feature = "integration-tests")]
 
 #[path = "support/short.rs"]
 mod short;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -446,50 +449,27 @@ fn a_drop_during_a_step_is_not_a_build_failure() {
     conn.close();
 }
 
-struct Nats(Child, #[allow(dead_code)] tempfile::TempDir, String, String);
+/// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
+struct Nats(hgl_ai_test_hub::TestHub, String);
 
-impl Drop for Nats {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+impl Nats {
+    fn url(&self) -> &str {
+        self.0.url()
+    }
+
+    fn token(&self) -> &str {
+        &self.1
     }
 }
 
-fn nats() -> Option<Nats> {
-    let bin = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("nats-server"))
-        .find(|p| p.is_file());
-    let Some(bin) = bin else {
-        eprintln!("skipped: nats-server is not on PATH");
-        return None;
-    };
-    let dir = tempfile::Builder::new().prefix("hbn").tempdir().unwrap();
+fn nats() -> Nats {
     let token = format!("proxy{}", std::process::id());
-    let child = Command::new(bin)
-        .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-        .arg("-sd")
-        .arg(dir.path().join("store"))
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = dir.path().join(format!("nats-server_{}.ports", child.id()));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let url = loop {
-        if let Some(u) = std::fs::read_to_string(&ports)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v["nats"][0].as_str().map(String::from))
-        {
-            break u;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    Some(Nats(child, dir, url, token))
+    let hub = hgl_ai_test_hub::HubOptions::flags()
+        .auth_token(&token)
+        .require(true)
+        .try_start()
+        .expect("nats-server is required on PATH in the integration tier");
+    Nats(hub, token)
 }
 
 async fn until<F: std::future::Future<Output = bool>>(
@@ -566,8 +546,12 @@ fn job(id: &str, head: &str) -> (Note, Seat) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_builder_holds_jobs_while_unreachable_retries_a_drop_and_cleans_up_at_shutdown() {
-    let Some(n) = nats() else { return };
-    let bus = Arc::new(Bus::connect_url(&n.2, Some(n.3.clone())).await.unwrap());
+    let n = nats();
+    let bus = Arc::new(
+        Bus::connect_url(n.url(), Some(n.token().to_string()))
+            .await
+            .unwrap(),
+    );
     bus.provision().await.unwrap();
     let w = World::new();
     if w.conn().is_none() {

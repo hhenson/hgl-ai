@@ -38,10 +38,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The structure ratchet judges against the baseline at the merge base with main.
+          fetch-depth: 0
       - name: Reject new deployment literals
         run: |
           python3 -m unittest ci/test_deployment_literals.py
           python3 ci/check-deployment-literals.py
+      - name: Hold the structure ratchet
+        env:
+          HGL_AI_STRUCTURE_BASE: origin/${{ github.base_ref || 'main' }}
+        run: |
+          python3 -m unittest ci/test_structure.py
+          python3 ci/check-structure.py
       - name: Install the Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
@@ -193,14 +202,28 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
-            --steps build-signal-integration,build-handoff-integration,receipt-cli-integration,gh-bot-integration,gh-gate-integration,fetch-integration,bridge-kimi-integration,controller-delivery-integration,bridge-work-integration --pr-base "$PR_BASE" \
+            --steps build-signal-integration,build-handoff-integration,build-jobs-integration,receipt-cli-integration,gh-bot-integration,gh-gate-integration,gh-live-integration,precheck-evaluate-integration,fetch-integration,bridge-proc-integration,bridge-kimi-integration,controller-delivery-integration,bridge-work-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Hub health integration
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
-            --steps hub-health-integration,author-ledger-integration,controller-release-authority-integration --pr-base "$PR_BASE" \
+            --steps hub-health-integration,install-hub-integration,author-ledger-integration,controller-release-authority-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      - name: CLI real-hub integration
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps hgl-ai-cli-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      - name: Bus, console and Slack integration
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps bus-integration,console-integration,slack-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Cap stopper integration
         env:

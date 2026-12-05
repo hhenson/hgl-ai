@@ -1241,7 +1241,7 @@ async fn a_pin_pull_request_opened_at_another_head_is_not_landed() {
             &format!("contents/hgl-compiler?ref={main}"),
             "gh: Not Found (HTTP 404)",
         )
-        .on("pulls?state=open", "[]")
+        .on("hgl-project/pulls?head=", "[]")
         .on("hgl-project/git/ref/heads/main", &git_ref(&main))
         .fail("git/ref/heads/codex/", "gh: Not Found (HTTP 404)")
         .on(
@@ -1292,7 +1292,7 @@ async fn f7_r3_a_rename_from_an_unrelated_path_refuses_branch_reuse() {
             &format!("contents/hgl-compiler?ref={main}"),
             "gh: Not Found (HTTP 404)",
         )
-        .on("pulls?state=open", "[]")
+        .on("hgl-project/pulls?head=", "[]")
         .on("hgl-project/git/ref/heads/main", &git_ref(&main))
         .on("git/ref/heads/codex/", &git_ref(&tip))
         .on(

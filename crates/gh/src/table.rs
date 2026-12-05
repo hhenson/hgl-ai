@@ -15,20 +15,21 @@
 //! skips fields after TOTAL. A `# taskpr` line names the same-repository open PR on a task's current branch.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use hgl_ai_proto::Family;
 use regex::Regex;
-use serde_json::Value;
 
-use crate::bot::{
-    BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_mark_across,
-};
+use crate::bot::{BotState, BotView, NoteState, by_note_authors, note_state, ready_mark_across};
 use hgl_ai_proto::TreeRecord;
 
+use crate::forge::{Forge, HeadCommit, OpenPullEvidence, Round};
 use crate::{Error, Result, short, state};
+
+#[cfg(test)]
+pub(crate) use crate::forge::github::round::{batch_query, parse_batch, parse_rate};
 
 /// `CHECKS` of a row: the head commit's status check rollup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,49 +121,125 @@ static READY_FAMILY_PAIR: LazyLock<Regex> = LazyLock::new(|| {
 static READY_MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?(\S+)$").unwrap());
 
+/// A label word in its own matched emphasis or code: `**Family:**`, `*Model*:`, `` `Author:` ``.
+static READY_LABEL_MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|\s)(\*\*|__|\*|_|`)((?:model\s+family|family/model|model|author|family)(?:\s*[:=])?)(\*\*|__|\*|_|`)(\s|[:=]|$)",
+    )
+    .unwrap()
+});
+
 /// What a trusted Ready comment declares about its author's model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadyFamily {
     None,
     Declared(Family),
-    /// A `family` field whose whole value is not a family name: nothing is recorded from the
-    /// comment, and no other field of it stands in.
+    /// A declaration whose whole value is not a family name as written: nothing is recorded
+    /// from the comment, and no other field of it stands in.
     Invalid,
 }
 
+/// Text without its outer Markdown, and whether that was a code span, whose contents are
+/// literal.
+#[derive(Debug, Clone, Copy)]
+struct Unwrapped<'a> {
+    text: &'a str,
+    code: bool,
+}
+
 /// `text` without matched Markdown emphasis (`**x**`, `*x*`) and then one matched code span
-/// (`` `x` ``) around it. A code span's contents are literal, so nothing inside is removed.
-fn unwrapped(mut text: &str) -> &str {
+/// (`` `x` ``) around it. A wrapper counts only when its inner text holds no marker of its
+/// own kind, so `**a** **b**` and `` `a` `b` `` are two spans each and stay as they are.
+fn unwrapped(mut text: &str) -> Unwrapped<'_> {
     while let Some(inner) = ["**", "*"].iter().find_map(|w| {
         text.strip_prefix(w)
             .and_then(|t| t.strip_suffix(w))
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.contains(w))
     }) {
         text = inner;
     }
-    text.strip_prefix('`')
+    match text
+        .strip_prefix('`')
         .and_then(|t| t.strip_suffix('`'))
-        .filter(|t| !t.is_empty())
-        .unwrap_or(text)
+        .filter(|t| !t.is_empty() && !t.contains('`'))
+    {
+        Some(inner) => Unwrapped {
+            text: inner,
+            code: true,
+        },
+        None => Unwrapped { text, code: false },
+    }
 }
 
-/// Whether `field` (an optional `Model:` label, then one word) names a model of `family`.
-fn names_model_of(field: &str, family: &str) -> bool {
-    READY_MODEL.captures(field).is_some_and(|m| {
-        unwrapped(&m[1])
-            .get(..family.len() + 1)
-            .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{family}-")))
-    })
+/// `field` with each label word's own matched markup removed (`**Family:** x` reads as
+/// `Family: x`), so a marked label is checked like a plain one. Values keep their markup.
+fn unmarked_labels(field: &str) -> String {
+    let mut text = field.to_owned();
+    loop {
+        let next = READY_LABEL_MARKUP
+            .replace_all(&text, |c: &regex::Captures| {
+                if c[2] == c[4] {
+                    format!("{}{}{}", &c[1], &c[3], &c[5])
+                } else {
+                    c[0].to_owned()
+                }
+            })
+            .into_owned();
+        // Each pass only shortens the text, so this ends.
+        if next == text {
+            return text;
+        }
+        text = next;
+    }
+}
+
+/// One field of a Ready comment: its text without outer markup or label markup.
+struct Field {
+    text: String,
+    /// The whole field was a code span: nothing inside it is markup but a label's.
+    code: bool,
+}
+
+impl Field {
+    fn new(raw: &str) -> Field {
+        let outer = unwrapped(raw.trim());
+        Field {
+            text: unmarked_labels(outer.text),
+            code: outer.code,
+        }
+    }
+
+    /// A value captured from this field, as written: literal inside a code span, else
+    /// without its own matched markup.
+    fn value<'a>(&self, raw: &'a str) -> &'a str {
+        if self.code { raw } else { unwrapped(raw).text }
+    }
+
+    /// The model `text` of this field (an optional `Model:` label, then one word) names.
+    fn model<'a>(&self, text: &'a str) -> Option<&'a str> {
+        READY_MODEL
+            .captures(text)
+            .and_then(|m| m.get(1))
+            .map(|m| self.value(m.as_str()))
+    }
+}
+
+/// Whether `model` is a model of `family` (`<family>-...`).
+fn is_model_of(model: &str, family: &str) -> bool {
+    model
+        .get(..family.len() + 1)
+        .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{family}-")))
 }
 
 /// The family a Ready comment declares. A comment is split into fields at punctuation, and
 /// only a whole field counts, so prose around a declaration never supplies the value:
-/// first the fields with the word `family` beside one value, where each whole value must be
-/// a valid family name or the comment is `Invalid`; else a lone family name whose model
-/// (`<family>-...`) is a field of the same line or the same field. A model alone declares
-/// nothing.
+/// first the fields with the word `family` (plain or in its own markup) beside one value,
+/// where each whole value must be a valid family name or the comment is `Invalid`; else a
+/// lone name whose model (`<family>-...`) is a field of the same line or the same field,
+/// and which must then be a family name as written or the comment is `Invalid`. A code
+/// span's contents are literal in both. A model alone declares nothing.
 pub(crate) fn ready_family(body: &str) -> ReadyFamily {
-    let lines: Vec<Vec<&str>> = body
+    let lines: Vec<Vec<Field>> = body
         .lines()
         .enumerate()
         .map(|(i, line)| {
@@ -173,10 +250,7 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
             } else {
                 line
             };
-            READY_FIELD_SPLIT
-                .split(line)
-                .map(|f| unwrapped(f.trim()))
-                .collect()
+            READY_FIELD_SPLIT.split(line).map(Field::new).collect()
         })
         .collect();
     // Every explicit field is checked: one invalid value rejects the comment in either order.
@@ -184,11 +258,24 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
         .iter()
         .flatten()
         .filter_map(|f| {
-            READY_FAMILY_FIRST
-                .captures(f)
-                .or_else(|| READY_FAMILY_LAST.captures(f))
+            let Some(m) = READY_FAMILY_FIRST
+                .captures(&f.text)
+                .or_else(|| READY_FAMILY_LAST.captures(&f.text))
+            else {
+                // Markup this parser does not read (`` `Family: ``x``` ``, `**Family:* x`)
+                // still makes a declaration, and fails closed rather than being skipped.
+                let bare: String = f.text.chars().filter(|c| !"*_`".contains(*c)).collect();
+                let declares =
+                    READY_FAMILY_FIRST.is_match(&bare) || READY_FAMILY_LAST.is_match(&bare);
+                return declares.then_some(None);
+            };
+            Some(
+                f.value(m.get(1)?.as_str())
+                    .to_ascii_lowercase()
+                    .parse()
+                    .ok(),
+            )
         })
-        .map(|m| unwrapped(&m[1]).to_ascii_lowercase().parse().ok())
         .collect();
     if let Some(first) = explicit.first() {
         return match first {
@@ -198,24 +285,35 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
     }
     for line in &lines {
         for (i, field) in line.iter().enumerate() {
-            let name = if let Some(m) = READY_FAMILY_ALONE.captures(field)
-                && line
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| j != i && names_model_of(other, unwrapped(&m[1])))
-            {
-                m.get(1)
-            } else if let Some(m) = READY_FAMILY_PAIR.captures(field)
-                && names_model_of(&m[2], unwrapped(&m[1]))
-            {
-                m.get(1)
+            let (name, own_model) = if let Some(m) = READY_FAMILY_ALONE.captures(&field.text) {
+                (m.get(1), None)
+            } else if let Some(m) = READY_FAMILY_PAIR.captures(&field.text) {
+                (m.get(1), m.get(2))
             } else {
-                None
+                continue;
             };
-            if let Some(Ok(family)) =
-                name.map(|n| unwrapped(n.as_str()).to_ascii_lowercase().parse())
-            {
-                return ReadyFamily::Declared(family);
+            let Some(name) = name.map(|n| n.as_str()) else {
+                continue;
+            };
+            // The model is matched against the name without markup, so a marked name beside
+            // its model is still seen; it must then be a family name as written.
+            let bare = name.trim_matches(['*', '`']);
+            let paired = match own_model {
+                Some(model) => field
+                    .model(model.as_str())
+                    .is_some_and(|m| is_model_of(m, bare)),
+                None => line.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && other
+                            .model(&other.text)
+                            .is_some_and(|m| is_model_of(m, bare))
+                }),
+            };
+            if paired {
+                return match field.value(name).to_ascii_lowercase().parse() {
+                    Ok(family) => ReadyFamily::Declared(family),
+                    Err(_) => ReadyFamily::Invalid,
+                };
             }
         }
     }
@@ -232,6 +330,16 @@ pub struct RateLimit {
 }
 
 impl RateLimit {
+    /// The allowance a provider without one reports: never low, so no `hold` follows it.
+    pub fn unmetered() -> Self {
+        Self {
+            limit: 0,
+            cost: 0,
+            remaining: u64::MAX,
+            reset_at: String::new(),
+        }
+    }
+
     pub(crate) fn before_next_page(&self, floor: u64) -> Result<()> {
         if self.low(floor) {
             return Err(Error::GraphqlReserve(self.clone()));
@@ -256,7 +364,9 @@ pub struct Table {
 impl Table {
     pub fn render(&self) -> String {
         let mut s = format!("# read {}\n", self.read);
-        if let Some(r) = &self.rate {
+        // An unmetered provider (Forgejo) reports no allowance: nothing to publish, and the
+        // table reads back without one.
+        if let Some(r) = self.rate.as_ref().filter(|r| **r != RateLimit::unmetered()) {
             s.push_str(&format!(
                 "# cost {} remaining {} resetAt {}\n",
                 r.cost, r.remaining, r.reset_at
@@ -396,24 +506,29 @@ pub(crate) struct TrainMerge {
     pub parent: String,
 }
 
-const TRAIN_MERGE_FIELDS: &str = "oid messageHeadline author { user { login } }
-    signature { isValid wasSignedByGitHub } parents(first: 1) { totalCount nodes { oid } }";
-
 impl TrainMerge {
-    fn from_commit(commit: &Value, pr: u64, head: &str, authors: &[String]) -> Option<Self> {
-        if commit["oid"].as_str()? != head
-            || commit.pointer("/parents/totalCount")?.as_u64()? != 2
-            || !commit.pointer("/signature/isValid")?.as_bool()?
-            || !commit.pointer("/signature/wasSignedByGitHub")?.as_bool()?
-            || !crate::bot::is_note_author(commit.pointer("/author/user/login")?.as_str()?, authors)
+    /// The train's own merge for `pr` at `head`: a two-parent commit the forge signed,
+    /// authored by a note author, headed `Train merge for #PR (own SHA)`.
+    pub(crate) fn from_head(
+        commit: &HeadCommit,
+        pr: u64,
+        head: &str,
+        authors: &[String],
+    ) -> Option<Self> {
+        if commit.sha != head
+            || commit.parent_count? != 2
+            || !commit.signature_valid?
+            || !commit.signed_by_forge?
+            || !crate::bot::is_note_author(commit.author.as_deref()?, authors)
         {
             return None;
         }
-        let own = commit["messageHeadline"]
-            .as_str()?
+        let own = commit
+            .headline
+            .as_deref()?
             .strip_prefix(&format!("Train merge for #{pr} (own "))?
             .strip_suffix(')')?;
-        let parent = commit.pointer("/parents/nodes/0/oid")?.as_str()?;
+        let parent = commit.first_parent.as_deref()?;
         hgl_ai_proto::check_head(own).ok()?;
         hgl_ai_proto::check_head(parent).ok()?;
         Some(Self {
@@ -422,253 +537,81 @@ impl TrainMerge {
         })
     }
 
+    /// The train merge at `head` of `pr`, read from the forge.
     pub(crate) async fn read(
-        gh: &impl crate::exec::Gh,
+        forge: &impl Forge,
         settings: &crate::Settings,
         repo: &str,
         pr: u64,
         head: &str,
     ) -> Result<Option<Self>> {
-        let query = format!(
-            "query TrainMergeParent($owner: String!, $name: String!, $oid: GitObjectID!) {{
-              repository(owner: $owner, name: $name) {{
-                object(oid: $oid) {{ ... on Commit {{ {TRAIN_MERGE_FIELDS} }} }}
-              }}
-            }}"
-        );
-        let pages = crate::exec::graphql(
-            gh,
-            &query,
-            &[
-                ("owner", settings.owner.clone()),
-                ("name", repo.into()),
-                ("oid", head.into()),
-            ],
-            false,
-        )
-        .await
-        .map_err(crate::redacted_gh_error(
-            "checking the train merge's first parent",
-        ))?;
-        Ok(pages
-            .first()
-            .and_then(|page| page.pointer("/data/repository/object"))
-            .and_then(|commit| Self::from_commit(commit, pr, head, &settings.note_authors)))
+        Ok(forge
+            .head_commit(repo, head)
+            .await?
+            .and_then(|commit| Self::from_head(&commit, pr, head, &settings.note_authors)))
     }
 }
 
-/// The coordinator's query: one request for every repository (aliases `r0`, `r1`, ...).
-/// Comments are read from both ends, so the bot's early summary comment and its latest
-/// word are both seen on a long pull request.
-pub fn batch_query(n_repos: usize) -> String {
-    let vars: String = (0..n_repos).map(|i| format!(", $r{i}: String!")).collect();
-    let repos: String = (0..n_repos)
-        .map(|i| format!("  r{i}: repository(owner: $owner, name: $r{i}) {{ ...R }}\n"))
-        .collect();
-    format!(
-        "query CoordinatorScan($owner: String!{vars}, $endCursor: String) {{
-  rateLimit {{ cost remaining resetAt limit }}
-{repos}}}
-fragment R on Repository {{
-  name
-  main: ref(qualifiedName: \"refs/heads/main\") {{ target {{ oid }} }}
-  pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
-    totalCount
-    pageInfo {{ hasNextPage endCursor }}
-    nodes {{
-      number isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url
-      labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
-      reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
-      early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
-      late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
-      reviews(last: 30) {{ nodes {{ author {{ login }} commit {{ oid }} state url }} }}
-      commits(last: 1) {{ nodes {{ commit {{ {TRAIN_MERGE_FIELDS} statusCheckRollup {{ state contexts(first: 0) {{
-        checkRunCount checkRunCountsByState {{ state count }}
-        statusContextCount statusContextCountsByState {{ state count }}
-      }} }} }} }} }}
-    }}
-  }}
-}}"
-    )
-}
-
-/// Train discovery needs only the selected repository's heads and authenticated note windows.
-pub(crate) fn train_query() -> String {
-    format!(
-        "query TrainReady($owner: String!, $r0: String!, $endCursor: String) {{
-  rateLimit {{ cost remaining resetAt limit }}
-  r0: repository(owner: $owner, name: $r0) {{
-    pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
-      pageInfo {{ hasNextPage endCursor }}
-      nodes {{
-        number isDraft headRefOid headRefName baseRefName url
-        labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
-        commits(last: 1) {{ nodes {{ commit {{ {TRAIN_MERGE_FIELDS} }} }} }}
-        early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
-        late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
-      }}
-    }}
-  }}
-}}"
-    )
-}
-
-/// The `nodes` of the connection at `path`; none when absent.
-pub(crate) fn nodes<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
-    let mut v = v;
-    for p in path {
-        match v.get(p) {
-            Some(x) => v = x,
-            None => return &[],
-        }
-    }
-    v.get("nodes")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
-}
-
-fn resp(msg: impl Into<String>) -> Error {
-    Error::Response {
-        what: "graphql batch".into(),
-        msg: msg.into(),
-    }
-}
-
-/// Rows of one batched response, in the order of `repos` then by number, the rate limit,
-/// and the repositories the response had nothing for.
-pub fn parse_batch(
-    v: &Value,
-    repos: &[String],
+/// The rows of a round, in the order of its repositories then by number.
+pub fn rows(
+    round: &Round,
     bot: &str,
     note_authors: &[String],
     owner: &str,
     read: &str,
-) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
-    let data = v.get("data").ok_or_else(|| resp("no data"))?;
-    let rate = parse_rate(data)?;
+) -> Vec<PrInfo> {
     let mut out = Vec::new();
-    let mut missing = Vec::new();
-    for (i, repo) in repos.iter().enumerate() {
-        let Some(r) = data.get(format!("r{i}")).filter(|r| !r.is_null()) else {
-            missing.push(repo.clone());
-            continue;
-        };
-        let mut infos: Vec<PrInfo> = nodes(r, &["pullRequests"])
+    for repo in &round.repos {
+        let mut infos: Vec<PrInfo> = repo
+            .pulls
             .iter()
-            .filter_map(|p| pr_info(repo, p, bot, note_authors, owner, read))
+            .flatten()
+            .map(|p| pr_info(&repo.repo, p, bot, note_authors, owner, read))
             .collect();
         infos.sort_by_key(|i| i.row.number);
         out.extend(infos);
     }
-    Ok((out, rate, missing))
+    out
 }
 
-/// The `rateLimit` of a batched response's `data`.
-pub fn parse_rate(data: &Value) -> Result<RateLimit> {
-    let rl = data.get("rateLimit").ok_or_else(|| resp("no rateLimit"))?;
-    Ok(RateLimit {
-        limit: rl["limit"].as_u64().unwrap_or(5000),
-        cost: rl.get("cost").and_then(Value::as_u64).unwrap_or(0),
-        remaining: rl
-            .get("remaining")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| resp("no rateLimit.remaining"))?,
-        reset_at: rl
-            .get("resetAt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    })
-}
-
-/// Comments read from each end of a pull request (`early`, `late` in [`batch_query`]).
-const EARLY: usize = 10;
-const LATE: usize = 30;
-
-/// When the comments read from both ends do not meet, the `createdAt` of the first `late`
-/// comment: the comments before it back to the `early` ones were not read. Without
-/// `totalCount`, both full windows count as a gap. A gap with no `late` time to give is
-/// `now` (fail closed: nothing before it is known).
-fn unread_gap(p: &Value, read: usize, now: &str) -> Option<String> {
-    let (early, late) = (nodes(p, &["early"]), nodes(p, &["late"]));
-    let total = p
-        .get("early")
-        .and_then(|e| e.get("totalCount"))
-        .and_then(Value::as_u64);
-    let gap = match total {
-        Some(t) => t > read as u64,
-        None => early.len() >= EARLY && late.len() >= LATE,
-    };
-    if !gap {
-        return None;
-    }
-    let first = late
-        .iter()
-        .filter_map(|c| c.get("createdAt").and_then(Value::as_str))
-        .min();
-    Some(first.unwrap_or(now).to_string())
-}
-
-fn pr_info(
+/// One open pull request's row and Ready evidence, read at `read`.
+pub(crate) fn pr_info(
     repo: &str,
-    p: &Value,
+    p: &OpenPullEvidence,
     bot: &str,
     note_authors: &[String],
     owner: &str,
     read: &str,
-) -> Option<PrInfo> {
-    let number = p.get("number")?.as_u64()?;
-    let head = p.get("headRefOid")?.as_str()?.to_string();
-    let unresolved = nodes(p, &["reviewThreads"])
-        .iter()
-        .filter(|t| t.get("isResolved").and_then(Value::as_bool) == Some(false))
-        .count() as u64;
-    let mut seen = HashSet::new();
-    let comments: Vec<Comment> = nodes(p, &["early"])
-        .iter()
-        .chain(nodes(p, &["late"]))
-        .filter(|c| match c.get("databaseId").and_then(Value::as_u64) {
-            Some(id) => seen.insert(id),
-            None => true,
-        })
-        .map(Comment::from_graphql)
-        .collect();
-    let reviews: Vec<Review> = nodes(p, &["reviews"])
-        .iter()
-        .map(Review::from_graphql)
-        .collect();
-    let view = BotView::of(bot, &comments, &reviews);
-    // Across an unread run only the late comments count: the run may hold a later note.
-    let gap = unread_gap(p, comments.len(), read);
-    let late: Vec<Comment>;
-    let read_notes = match gap {
-        Some(_) => {
-            late = nodes(p, &["late"])
-                .iter()
-                .map(Comment::from_graphql)
-                .collect();
-            &late
-        }
-        None => &comments,
+) -> PrInfo {
+    let number = p.number;
+    let head = p.head.clone();
+    let comments = &p.conversation.read;
+    let view = BotView::of(bot, comments, &p.reviews);
+    // Across an unread run only the later comments count: the run may hold a later note.
+    // A gap with no later time to give is `read` (fail closed: nothing before it is known).
+    let gap = p
+        .conversation
+        .gap
+        .as_ref()
+        .map(|g| g.resume_at.clone().unwrap_or_else(|| read.to_string()));
+    let read_notes = match &p.conversation.gap {
+        Some(g) => &g.after,
+        None => comments,
     };
     // Only the fleet's own comments change a note state (anyone can comment).
     let notes = by_note_authors(read_notes, note_authors);
     let carried_ready_at = crate::bot::carried_ready_at(&notes, &head).map(str::to_owned);
     let mark = ready_mark_across(&notes, &head, gap.as_deref());
-    let commit = nodes(p, &["commits"])
-        .first()
-        .and_then(|c| c.get("commit"))
-        .filter(|c| c.get("oid").and_then(Value::as_str) == Some(head.as_str()));
-    let train_merge = commit.and_then(|c| TrainMerge::from_commit(c, number, &head, note_authors));
+    let train_merge = p
+        .head_commit
+        .as_ref()
+        .and_then(|c| TrainMerge::from_head(c, number, &head, note_authors));
     let train_ready_at = train_merge
         .as_ref()
         .filter(|m| m.parent == m.own)
         .and_then(|m| {
             crate::bot::ready_mark_for_train(&notes, &head, Some(&m.own), gap.as_deref()).at
         });
-    let rollup = commit.and_then(|c| c.get("statusCheckRollup"));
-    let state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
     let mut ready_families: Vec<Family> = comments
         .iter()
         .filter(|comment| crate::bot::is_note_author(&comment.author, note_authors))
@@ -690,15 +633,9 @@ fn pr_info(
         .collect();
     ready_families.sort();
     ready_families.dedup();
-    let labels: Vec<String> = nodes(p, &["labels"])
-        .iter()
-        .filter_map(|label| label["name"].as_str().map(String::from))
-        .collect();
-    Some(PrInfo {
-        risk_high: p
-            .pointer("/labels/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            == Some(true)
+    let labels = p.labels.clone();
+    PrInfo {
+        risk_high: !p.labels_complete
             || labels
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case("risk-high")),
@@ -706,38 +643,26 @@ fn pr_info(
         row: Row {
             repo: repo.to_string(),
             number,
-            draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+            draft: p.draft,
             bot: match view.state_at(&head) {
                 BotState::None
-                    if !bot.is_empty()
-                        && crate::bot_request::requested(&comments, owner, &head) =>
+                    if !bot.is_empty() && crate::bot_request::requested(comments, owner, &head) =>
                 {
                     BotState::Requested
                 }
                 state => state,
             },
-            unresolved,
-            checks: Checks::from_rollup(state),
+            unresolved: p.unresolved_threads,
+            checks: p.checks.map_or(Checks::None, |c| c.state),
             updated: read.to_string(),
             head: head.clone(),
             detail: PrDetail {
-                counts: rollup.and_then(check_counts),
+                counts: p.checks.and_then(|c| c.counts),
             },
         },
-        branch: p
-            .get("headRefName")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .into(),
-        cross_repository: p
-            .get("isCrossRepository")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        base: p
-            .get("baseRefName")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .into(),
+        branch: p.branch.clone(),
+        cross_repository: p.cross_repository,
+        base: p.base.clone(),
         note: note_state(&notes),
         ready_families,
         ready_at: mark.at,
@@ -746,37 +671,9 @@ fn pr_info(
         train_merge,
         train_ready_at,
         comment_gap: gap.is_some(),
-        url: p
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        url: p.url.clone(),
         review_url: view.review_url(&head).map(String::from),
-    })
-}
-
-/// Checks passed and in all of a `statusCheckRollup`: check runs that succeeded, were
-/// neutral or skipped, and status contexts that succeeded.
-fn check_counts(rollup: &Value) -> Option<(u64, u64)> {
-    let c = rollup.get("contexts")?;
-    let n = |k: &str| c.get(k).and_then(Value::as_u64);
-    let passed = |k: &str, ok: &[&str]| -> u64 {
-        c.get(k)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|s| {
-                s.get("state")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| ok.contains(&s))
-            })
-            .filter_map(|s| s.get("count").and_then(Value::as_u64))
-            .sum()
-    };
-    let total = n("checkRunCount")? + n("statusContextCount").unwrap_or(0);
-    let ok = passed("checkRunCountsByState", &["SUCCESS", "NEUTRAL", "SKIPPED"])
-        + passed("statusContextCountsByState", &["SUCCESS"]);
-    Some((ok, total))
+    }
 }
 
 /// A time as the protocol writes it: RFC 3339 (`2026-11-27T08:55:49Z`) or the compact
@@ -996,7 +893,21 @@ pub fn table_word(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::github::round::{check_counts, evidence};
     use crate::testutil::{fixture, json};
+    use serde_json::Value;
+
+    /// A pull request node of a round as its row.
+    fn pr_info_json(
+        repo: &str,
+        p: &Value,
+        bot: &str,
+        note_authors: &[String],
+        owner: &str,
+        read: &str,
+    ) -> Option<PrInfo> {
+        evidence(p).map(|e| pr_info(repo, &e, bot, note_authors, owner, read))
+    }
 
     const BOT: &str = "chatgpt-codex-connector";
     const READ: &str = "20260105T120000Z";
@@ -1012,7 +923,7 @@ mod tests {
             pr["labels"] =
                 serde_json::json!({"nodes":[{"name": name}], "pageInfo":{"hasNextPage": more}});
             assert_eq!(
-                pr_info("alpha", &pr, BOT, &[], "owner", READ)
+                pr_info_json("alpha", &pr, BOT, &[], "owner", READ)
                     .unwrap()
                     .risk_high,
                 forwards
@@ -1378,6 +1289,72 @@ mod tests {
         assert!(info.ready_families.is_empty());
     }
 
+    /// r5's PR-table cases at cc166411 (hgl-ai#655), through `parse_batch`: a label in its own
+    /// markup is a label, and a code span's contents stay literal through value validation.
+    #[test]
+    fn ready_markdown_edge_cases_through_the_pr_table() {
+        let families =
+            |body: &str| alpha11_with(&[("octo", body, "2026-01-05T10:00:00Z")]).ready_families;
+        let ready = "[codex] Ready: alpha#11 at 11111111";
+        assert_eq!(
+            families(&format!("{ready}\n**Family:** gpt")),
+            [Family::Gpt]
+        );
+        for body in [
+            format!("{ready}\n**Family:** bad_name\nFamily: claude"),
+            format!("{ready}\nFamily: claude\n**Family:** bad_name"),
+            format!("{ready}\n`Family: **gpt**`"),
+            format!("{ready} (`**gpt**`, gpt-6.2-sol)"),
+        ] {
+            assert_eq!(families(&body), [], "{body}");
+            assert_eq!(ready_family(&body), ReadyFamily::Invalid, "{body}");
+        }
+    }
+
+    /// Label markup is matched on the label alone, in every label form; values keep theirs.
+    #[test]
+    fn ready_family_reads_marked_labels_and_literal_code() {
+        let ready = "[codex] Ready: alpha#7 at 11111111";
+        for line in [
+            "**Family:** gpt",
+            "**Family**: gpt",
+            "*Family:* gpt",
+            "__Family:__ gpt",
+            "`Family:` gpt",
+            "`Family:` `gpt`",
+            "**Family:** **gpt**",
+            "**Family:** `gpt`, **Model:** `gpt-6.2-sol`",
+            "**Model family:** gpt",
+            "**Author:** gpt **family**",
+            "`**Family:** gpt`",
+            "**Model:** gpt-6.2-sol (gpt)",
+            "**Model:** `gpt`, `gpt-6.2-sol`",
+        ] {
+            let body = format!("{ready}\n{line}");
+            assert_eq!(ready_family(&body), declared(Family::Gpt), "{line}");
+        }
+        for line in [
+            "**Family:** bad_name",
+            "**Family:** **gpt*",
+            "`Family:` `**gpt**`",
+            "`Family: *gpt*`",
+            "`Family: ``gpt```",
+            "`gpt family**`, gpt-6.2-sol",
+            "`**gpt**`/gpt-6.2-sol",
+            "w4, `*gpt*`, `gpt-6.2-sol`",
+            "**Family:* gpt",
+            "**Family:** gpt\nFamily: ``bad_name```",
+        ] {
+            let body = format!("{ready}\n{line}");
+            assert_eq!(ready_family(&body), ReadyFamily::Invalid, "{line}");
+        }
+        // Prose stays prose.
+        for line in ["the **family** is done", "**Family** of models"] {
+            let body = format!("{ready}\n{line}");
+            assert_eq!(ready_family(&body), ReadyFamily::None, "{line}");
+        }
+    }
+
     /// Real Ready comments from hgl-ai's last 200 pull requests (#153 to #648), host details
     /// redacted, each with the family it declares. A model name alone declares none.
     #[test]
@@ -1414,7 +1391,7 @@ mod tests {
         let comment = |author: &str, sha: &str| serde_json::json!({"author":{"login":author}, "body":crate::bot_request::body(sha)});
         p["late"]["nodes"] = serde_json::json!([comment("other", head)]);
         assert_eq!(
-            pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+            pr_info_json("alpha", &p, BOT, &fleet(), "owner", READ)
                 .unwrap()
                 .row
                 .bot,
@@ -1423,14 +1400,14 @@ mod tests {
         p["late"]["nodes"] =
             serde_json::json!([comment("owner", "2222222222222222222222222222222222222222")]);
         assert_eq!(
-            pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+            pr_info_json("alpha", &p, BOT, &fleet(), "owner", READ)
                 .unwrap()
                 .row
                 .bot,
             BotState::None
         );
         p["late"]["nodes"] = serde_json::json!([comment("owner", head)]);
-        let row = pr_info("alpha", &p, BOT, &fleet(), "owner", READ)
+        let row = pr_info_json("alpha", &p, BOT, &fleet(), "owner", READ)
             .unwrap()
             .row;
         assert_eq!(row.bot, BotState::Requested);

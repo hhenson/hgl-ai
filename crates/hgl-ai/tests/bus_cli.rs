@@ -1,25 +1,34 @@
 //! The `note`, `state`, `init`, `hosts` and `cap` commands, run as the binary
-//! against a live `nats-server -js` (skipped, with the reason printed, when
-//! `nats-server` is not on `PATH`).
+//! against a live `nats-server -js`. The hub cases compile only in the integration tier
+//! (`--features integration-tests`), where a missing `nats-server` fails.
 
+#[cfg(feature = "integration-tests")]
 use std::io::Write;
+#[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+#[cfg(feature = "integration-tests")]
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bus::{Bus, Credential, parse_credential};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_install::{
     nats::{Auth, render_conf},
     users::{Registry, Role as HubRole},
 };
+#[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{
     Family, HostRecord, KEY_DECISIONS, KV_SCREEN, KV_STATE, Role, Runtime, Seat, SeatRecord,
     screen::{ScreenAction, ScreenLog, ScreenMode, ScreenRule},
 };
 
 /// A scratch directory under cargo's target tmp dir, removed on drop.
+#[cfg(feature = "integration-tests")]
 struct Scratch(PathBuf);
 
+#[cfg(feature = "integration-tests")]
 impl Scratch {
     fn new(tag: &str) -> Scratch {
         let stamp = std::time::SystemTime::now()
@@ -33,6 +42,7 @@ impl Scratch {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -40,6 +50,7 @@ impl Drop for Scratch {
 }
 
 /// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+#[cfg(feature = "integration-tests")]
 fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
     let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
         frontier: f.into(),
@@ -74,71 +85,44 @@ fn models() -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::T
     ])
 }
 
+#[cfg(feature = "integration-tests")]
 struct Hub {
-    child: Child,
+    inner: hgl_ai_test_hub::TestHub,
     url: String,
     dir: Scratch,
     config: PathBuf,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Hub {
     fn start(tag: &str) -> Option<Hub> {
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
+        let dir = Scratch::new(tag);
         let token = format!("cli{}", std::process::id());
-        Self::launch(tag, &token, |cmd, dir| {
-            cmd.args(["-js", "-a", "127.0.0.1", "-p", "-1", "--auth", &token])
-                .arg("-sd")
-                .arg(dir.join("store"));
-        })
+        let opts = hgl_ai_test_hub::HubOptions::flags()
+            .dir(&dir.0)
+            .auth_token(&token)
+            .log_file(dir.0.join("nats.log"));
+        Some(Self::finish(dir, &token, opts))
     }
 
-    fn launch(
+    fn start_conf(
         tag: &str,
         credential: &str,
-        configure: impl FnOnce(&mut Command, &Path),
+        build_conf: impl FnOnce(&Path) -> String,
     ) -> Option<Hub> {
-        let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join("nats-server"))
-            .find(|p| p.is_file())
-        else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
+        hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
         let dir = Scratch::new(tag);
-        let mut cmd = Command::new(bin);
-        configure(&mut cmd, &dir.0);
-        let log = dir.0.join("nats.log");
-        let stderr = dir.0.join("nats.stderr");
-        let mut child = cmd
-            .arg("-l")
-            .arg(&log)
-            .arg("--ports_file_dir")
-            .arg(&dir.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .expect("start nats-server");
-        let ports = dir.0.join(format!("nats-server_{}.ports", child.id()));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "nats-server did not report its port\n{}\n{}",
-                    std::fs::read_to_string(&stderr).unwrap_or_default(),
-                    std::fs::read_to_string(&log).unwrap_or_default(),
-                );
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let conf = build_conf(&dir.0);
+        let opts = hgl_ai_test_hub::HubOptions::conf(conf)
+            .dir(&dir.0)
+            .log_file(dir.0.join("nats.log"));
+        Some(Self::finish(dir, credential, opts))
+    }
+
+    fn finish(dir: Scratch, credential: &str, opts: hgl_ai_test_hub::HubOptions) -> Hub {
+        let inner = opts.start();
+        let url = inner.url().to_string();
         let token_file = dir.0.join("hub.token");
         std::fs::write(&token_file, credential).unwrap();
         let config = dir.0.join("config.toml");
@@ -150,12 +134,20 @@ impl Hub {
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
         cfg.paths.work_root = dir.0.join("work").display().to_string();
         cfg.save(&config).unwrap();
-        Some(Hub {
-            child,
+        Hub {
+            inner,
             url,
             dir,
             config,
-        })
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.inner.port()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop();
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
@@ -231,13 +223,19 @@ impl Hub {
     }
 }
 
-impl Drop for Hub {
+#[cfg(feature = "integration-tests")]
+struct ProcessGroup(Child);
+
+#[cfg(feature = "integration-tests")]
+impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let pgid = self.0.id() as i32;
+        // SAFETY: this test spawned the supervisor as a new process-group leader.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = self.0.wait();
     }
 }
-
+#[cfg(feature = "integration-tests")]
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -246,6 +244,7 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
+#[cfg(feature = "integration-tests")]
 #[track_caller]
 fn ok(o: &Output) -> String {
     assert_eq!(
@@ -287,6 +286,7 @@ async fn train_order_cli_recovers_bad_state_and_reports_lock_contention() {
 
 /// `hgl-ai init`, the system installer's upgrade step, retires the viewer's consumers on
 /// `HGL_TREES`, which it no longer reads (hgl-ai#173), and leaves the fleet's alone.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn init_retires_the_viewers_tree_consumers() {
     let Some(hub) = Hub::start("retire") else {
@@ -430,6 +430,177 @@ fn note_send_requires_proto19_review_receipts() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
+    use std::os::unix::process::CommandExt;
+
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let seat = registry.issue("test-seat", HubRole::Seat, false).unwrap();
+        let builder = registry
+            .issue("test-builder", HubRole::Builder, false)
+            .unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(nats_bin) = hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))
+        else {
+            return;
+        };
+        let Some(mut hub) = Hub::start_conf("startup-provisioning", &admin, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        ok(&hub.run(&["init"]));
+
+        let bridge = Bus::connect_with(&hub.url, parse_credential(&seat).unwrap())
+            .await
+            .unwrap();
+        let builder_bus = Bus::connect_with(&hub.url, parse_credential(&builder).unwrap())
+            .await
+            .unwrap();
+        let host = HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
+            host: "build-1".into(),
+            seats: vec![],
+            memcap_gb: 64,
+            work_root_free_gb: 812,
+            min_free_gb: None,
+            free_measured: false,
+            updated_at: "20261204T090000Z".into(),
+            bridge: Some(hgl_ai_proto::BridgeInstance {
+                id: "machine.instance".into(),
+                pid: 1234,
+                upgrading: false,
+            }),
+            accounts_capable: true,
+        };
+        let builder_record = hgl_ai_proto::build::BuilderRecord {
+            projected_bases: false,
+            power: Default::default(),
+            label: "lab1".into(),
+            inbox: hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            platform: hgl_ai_proto::build::Platform::Linux,
+            arch: "x86_64".into(),
+            image_digest: None,
+            executor: "local".into(),
+            proxy: None,
+            reachable: true,
+            reason: None,
+            state: "active".into(),
+            slots: 1,
+            busy: 0,
+            free_gb: Some(500),
+            toolchains: Default::default(),
+            updated_at: "20261204T090000Z".into(),
+        };
+        bridge.host_put(&host).await.unwrap();
+        builder_bus.builder_put(&builder_record).await.unwrap();
+
+        hub.stop();
+        std::fs::write(
+            hub.dir.0.join("nats.conf"),
+            render_conf("127.0.0.1", hub.port(), &hub.dir.0.join("store"), &auth),
+        )
+        .unwrap();
+        let supervisor_log = hub.dir.0.join(format!("supervisor-{accounts}.log"));
+        let log = std::fs::File::create(&supervisor_log).unwrap();
+        let mut command = hub.cmd(&[
+            "server",
+            "run",
+            "--nats-server",
+            &nats_bin.display().to_string(),
+            "--nats-conf",
+            &hub.dir.0.join("nats.conf").display().to_string(),
+        ]);
+        command
+            .process_group(0)
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        let mut supervisor = ProcessGroup(command.spawn().unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (host_result, builder_result) = tokio::join!(
+                bridge.host_put(&host),
+                builder_bus.builder_put(&builder_record)
+            );
+            if host_result.is_ok() && builder_result.is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "re-registration failed on accounts={accounts}: bridge {host_result:?}; builder {builder_result:?}\n{}",
+                std::fs::read_to_string(&supervisor_log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(supervisor.0.try_wait().unwrap().is_none());
+
+        let admin_js = nats_for(&hub, &admin).await;
+        let config = admin_js
+            .get_stream("KV_HGL_HOSTS")
+            .await
+            .unwrap()
+            .cached_info()
+            .config
+            .clone();
+        assert_eq!(
+            config.storage,
+            async_nats::jetstream::stream::StorageType::Memory
+        );
+        assert_eq!(config.max_age, Duration::from_secs(120));
+        assert_eq!(config.max_messages_per_subject, 1);
+        assert_eq!(config.description.as_deref(), Some("hgl-ai live hosts"));
+        let admin_bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(admin_bus.hosts().await.unwrap(), vec![host]);
+        assert_eq!(admin_bus.builders().await.unwrap(), vec![builder_record]);
+
+        admin_js.delete_key_value("HGL_HOSTS").await.unwrap();
+        let credential = parse_credential(&seat).unwrap().unwrap();
+        let Credential::Nkey { seed, .. } = credential else {
+            unreachable!()
+        };
+        let inbox = parse_credential(&seat)
+            .unwrap()
+            .unwrap()
+            .inbox_prefix()
+            .unwrap();
+        let client = async_nats::ConnectOptions::with_nkey(seed)
+            .custom_inbox_prefix(inbox)
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        let writer_js = if accounts {
+            async_nats::jetstream::with_prefix(client, hgl_ai_proto::HUB_API_PREFIX)
+        } else {
+            async_nats::jetstream::new(client)
+        };
+        let created = writer_js
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: "HGL_HOSTS".into(),
+                storage: async_nats::jetstream::stream::StorageType::Memory,
+                history: 1,
+                max_age: Duration::ZERO,
+                ..Default::default()
+            })
+            .await;
+        assert!(created.is_err(), "a host writer created HGL_HOSTS");
+        assert!(admin_js.get_key_value("HGL_HOSTS").await.is_err());
+    }
+}
+
+#[cfg(feature = "integration-tests")]
 #[test]
 fn notes_send_wait_peek() {
     let Some(hub) = Hub::start("notes") else {
@@ -437,7 +608,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS\n"
+        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_TIMER HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(
@@ -536,6 +707,7 @@ fn notes_send_wait_peek() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn bridged_seats_refuse_interactive_waits() {
     let Some(hub) = Hub::start("bridged") else {
@@ -627,6 +799,7 @@ fn bridged_seats_refuse_interactive_waits() {
 
 /// `note wait` holds the seat lease while it waits, and gives it up when it returns, a
 /// note or a signal ending it (PROTO-6).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_interactive_wait_holds_the_seat_lease() {
     let Some(hub) = Hub::start("held") else {
@@ -790,6 +963,7 @@ async fn periodic_lookup_outcomes_as_the_binary() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn state_commands() {
     let Some(hub) = Hub::start("state") else {
@@ -852,6 +1026,7 @@ fn state_commands() {
     assert_eq!(bad.status.code(), Some(1));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn unreachable_hub_is_status_10() {
     let Some(hub) = Hub::start("unreachable") else {
@@ -926,6 +1101,7 @@ fn cap_passes_status_and_reports_limits() {
 
 /// `usage collect`, `show` and `label` against a live hub, the sources being the captured
 /// fixtures behind stand-in CLIs (PROTO-23, PROTO-24).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn usage_collect_show_label() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1109,6 +1285,7 @@ esac
     assert_eq!(bad.status.code(), Some(1), "{}", err(&bad));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn high_priority_is_restricted_to_controller_and_triage_assignments() {
     let Some(hub) = Hub::start("priority-auth") else {
@@ -1184,6 +1361,7 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
     assert_eq!(peek.matches("priority=high").count(), 3, "{peek}");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn precheck_rules_cli_validates_and_compares_revision() {
     let Some(hub) = Hub::start("precheck") else {
@@ -1226,6 +1404,7 @@ fn precheck_rules_cli_validates_and_compares_revision() {
     assert_eq!(after["revision"], rev);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn screen_commands_audit_and_read_on_both_hub_layouts() {
     for accounts in [false, true] {
@@ -1241,13 +1420,10 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
         } else {
             Auth::Users(&registry)
         };
-        let Some(hub) = Hub::launch("screen", &rules, |cmd, dir| {
-            let conf = dir.join("nats.conf");
+        let Some(hub) = Hub::start_conf("screen", &rules, |dir| {
             let store = dir.join("store");
             std::fs::create_dir_all(&store).unwrap();
-            let text = render_conf("127.0.0.1", 0, &store, &auth);
-            std::fs::write(&conf, text.replace("port: 0\n", "port: -1\n")).unwrap();
-            cmd.arg("-c").arg(conf);
+            render_conf("127.0.0.1", 0, &store, &auth)
         }) else {
             return;
         };
@@ -1417,6 +1593,7 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context {
     let cred = parse_credential(credential).unwrap().unwrap();
     let inbox = cred.inbox_prefix().unwrap();
@@ -1433,6 +1610,7 @@ async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context
     )
 }
 
+#[cfg(feature = "integration-tests")]
 fn landing_operation(repo: &str, head: &str, timeout: u64, once: bool) -> serde_json::Value {
     let gate = serde_json::json!({"repo":repo,"pr":7,"head":head,"triaged":false,
             "hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true});
@@ -1444,6 +1622,7 @@ fn landing_operation(repo: &str, head: &str, timeout: u64, once: bool) -> serde_
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn terminated_landing_helper_releases_its_lease_before_exit() {
     let Some(hub) = Hub::start("helper-stop") else {
@@ -1701,6 +1880,7 @@ esac
 
 /// Enter gate::fill in the real binary. The PR head changes after the gate reads
 /// main, so the tier check must return WAIT and release the acquired lease.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn landing_commands_reach_the_gate_on_the_default_stack() {
     let Some(hub) = Hub::start("helper-gate") else {
@@ -1839,6 +2019,81 @@ async fn route_list_and_show_filter_before_the_limit() {
     assert!(!hub.run(&["route", "show", "missing"]).status.success());
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn event_tail_lists_newest_events_and_filters_by_kind() {
+    let Some(hub) = Hub::start("event") else {
+        return;
+    };
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.provision().await.unwrap();
+    let event = |id: &str, kind: hgl_ai_proto::EventKind| hgl_ai_proto::Event {
+        v: 1,
+        id: id.into(),
+        at: hgl_ai_proto::utc_now_stamp(),
+        by: "w5".into(),
+        kind,
+        repo: Some("hgl-ai".into()),
+        commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+    };
+    bus.publish_hub_event(&event("one", hgl_ai_proto::EventKind::Ready))
+        .await
+        .unwrap();
+    bus.publish_hub_event(&event("two", hgl_ai_proto::EventKind::Run))
+        .await
+        .unwrap();
+
+    let all: Vec<hgl_ai_proto::Event> =
+        serde_json::from_str(&ok(&hub.run(&["--json", "event", "tail"]))).unwrap();
+    assert_eq!(
+        all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one", "two"],
+        "oldest first"
+    );
+    let ready: Vec<hgl_ai_proto::Event> = serde_json::from_str(&ok(
+        &hub.run(&["--json", "event", "tail", "--kind", "ready"])
+    ))
+    .unwrap();
+    assert_eq!(
+        ready.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
+    let runs = ok(&hub.run(&["--json", "event", "tail", "--kind", "run", "--n", "1"]));
+    assert_eq!(
+        serde_json::from_str::<Vec<hgl_ai_proto::Event>>(&runs)
+            .unwrap()
+            .len(),
+        1
+    );
+    // A kind that is not an event kind is refused before the hub.
+    assert!(
+        !hub.run(&["event", "tail", "--kind", "no-such"])
+            .status
+            .success()
+    );
+
+    // A malformed retained row is skipped, never hiding the valid events.
+    let client = async_nats::ConnectOptions::with_token(hub.token())
+        .connect(&hub.url)
+        .await
+        .unwrap();
+    async_nats::jetstream::new(client)
+        .publish("hgl.events.ready", "not an event".into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let ready: Vec<hgl_ai_proto::Event> = serde_json::from_str(&ok(
+        &hub.run(&["--json", "event", "tail", "--kind", "ready"])
+    ))
+    .unwrap();
+    assert_eq!(
+        ready.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        ["one"]
+    );
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     let Some(hub) = Hub::start("coord-main") else {
@@ -1881,6 +2136,7 @@ async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     assert!(policy.main_node && policy.portable);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end() {
     use hgl_ai_gh::exec::{Gh, Output};
@@ -1892,6 +2148,7 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
             Ok(Output {
                 ok: true,
                 stdout: serde_json::json!({
+                    "number": 467,
                     "state": "open",
                     "labels": [{"name": "ready"}]
                 })

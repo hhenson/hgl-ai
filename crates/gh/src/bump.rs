@@ -7,11 +7,14 @@ mod git;
 pub(crate) use git::resolved_git_url;
 pub(crate) use git::{push_owner_tag, update_branch_if};
 mod publish;
+mod version_port;
 pub(crate) use execute::allowed_bump_author;
 pub use execute::{Execution, Report, execute};
 #[cfg(test)]
 pub(crate) use files::version_only;
 pub(crate) use files::version_only_at;
+pub(crate) use files::{Node as TreeNode, VersionReader, version_only_with};
+pub use version_port::GhVersionPort;
 mod version;
 
 use std::fmt::{self, Write as _};
@@ -47,7 +50,11 @@ pub(crate) struct BumpRepo {
 
 impl BumpRepo {
     pub(crate) fn resolve(s: &Settings, repo: &str) -> Result<Self> {
-        let resolved = s.resolved_repo(repo);
+        Self::from_resolved(s.resolved_repo(repo))
+    }
+
+    /// A GitHub target already resolved, such as the public side of a released-back repository.
+    pub(crate) fn from_resolved(resolved: ResolvedRepo) -> Result<Self> {
         if resolved.provider != ForgeProvider::Github {
             return Err(Error::Unsupported("bump".into()));
         }
@@ -113,7 +120,7 @@ impl BumpRepo {
 
     pub(crate) async fn main_head<G: Gh>(&self, gh: &G) -> Result<String> {
         let path = self.endpoint(&format!("repos/{}/git/ref/heads/main", self.full()));
-        crate::repo_config::main_head_at(gh, &path).await
+        crate::forge::github::main_head_at(gh, &path).await
     }
 }
 

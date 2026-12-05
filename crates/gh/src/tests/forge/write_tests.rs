@@ -185,6 +185,13 @@ fn issues(gh: FakeGh, listed: Value, created: Option<Value>) -> FakeGh {
 
 fn checks(runs: Value, statuses: Value) -> FakeGh {
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
+    // The forge names the commit on every run and status page (#830: checks bind to it).
+    let mut runs = runs;
+    for run in runs.as_array_mut().into_iter().flatten() {
+        if run.get("head_sha").is_none() {
+            run["head_sha"] = json!(HEAD);
+        }
+    }
     FakeGh::default()
         .on(
             &format!("commits/{HEAD}/check-runs"),
@@ -192,7 +199,8 @@ fn checks(runs: Value, statuses: Value) -> FakeGh {
         )
         .on(
             &format!("commits/{HEAD}/status"),
-            &json!({"total_count": count(&statuses), "statuses": statuses}).to_string(),
+            &json!({"total_count": count(&statuses), "sha": HEAD, "statuses": statuses})
+                .to_string(),
         )
         .on("check-runs/77/rerequest", "{}")
 }
@@ -888,64 +896,210 @@ async fn an_issue_carries_its_key_and_is_found_again_only_by_its_writer() {
     assert!(run.gh.calls().iter().any(|c| c.ends_with("api user")));
 }
 
-/// Writes whose sibling reads are not on the port yet refuse a repository whose forge is not
-/// the default GitHub, before acting: a write to one host and reads from another could
-/// authorize or reconcile a write against the wrong forge.
+/// Slice 2d (#920): a Git push of a repository's branch is made as its provider's writer, the
+/// principal of the API writes: the repository's own credential, or the executor's at the
+/// default API. A remote, profile or provider it cannot push as is `cannot satisfy`.
 #[test]
-fn writers_with_unmoved_reads_refuse_a_repository_on_another_forge() {
-    use crate::forge::{ForgeProvider, ResolvedRepo, require_default_profile};
+fn a_push_is_made_as_the_repository_providers_writer() {
+    use crate::forge::push_credential;
+    use crate::testutil::{PROFILE_TOKEN, on_forgejo, on_second_github_profile};
+    let dir = tempfile::tempdir().unwrap();
+    let gh = FakeGh::default();
     let mut s = crate::testutil::settings();
-    assert!(require_default_profile(&s, REPO, "train").is_ok());
-    s.resolved_repos.insert(
-        s.repo_name(REPO),
-        ResolvedRepo::new(
-            REPO,
-            ForgeProvider::Github,
-            FLEET_USER,
-            "https://ghe.example",
-            "https://ghe.example/api/v3",
-            format!("https://ghe.example/{FLEET_USER}/alpha.git"),
-        ),
+    let own = format!("https://github.com/{}.git", s.full(REPO));
+    assert_eq!(push_credential(&gh, &s, REPO, &own).unwrap(), None);
+    // A local rehearsal path has no forge principal: the executor's.
+    assert_eq!(
+        push_credential(&gh, &s, REPO, "/srv/rehearsal").unwrap(),
+        None
     );
-    let e = require_default_profile(&s, REPO, "train").unwrap_err();
-    assert!(matches!(e, crate::Error::Unsupported(_)), "{e}");
+    let unsupported = |r: crate::Result<Option<String>>| {
+        assert!(matches!(r, Err(crate::Error::Unsupported(_))), "{r:?}");
+    };
+    unsupported(push_credential(
+        &gh,
+        &s,
+        REPO,
+        "https://github.com/someone/else.git",
+    ));
+    unsupported(push_credential(
+        &gh,
+        &s,
+        REPO,
+        &format!("git@github.com:{}.git", s.full(REPO)),
+    ));
+
+    on_second_github_profile(&mut s, REPO, dir.path());
+    let profile = format!(
+        "{}/{}/{REPO}",
+        crate::testutil::PROFILE_WEB,
+        s.owner_for(REPO)
+    );
+    for url in [format!("{profile}.git"), profile.clone()] {
+        assert_eq!(
+            push_credential(&gh, &s, REPO, &url).unwrap().as_deref(),
+            Some(PROFILE_TOKEN),
+            "{url}"
+        );
+    }
+    unsupported(push_credential(&gh, &s, REPO, &own));
+
+    // R6 on #983: an installation path differing only by case may be another installation
+    // behind a case-sensitive proxy: refused. The origin and `owner/repo` are not
+    // case-sensitive.
+    let mut installed = s.clone();
+    {
+        let r = installed
+            .resolved_repos
+            .get_mut(&installed.repo_name(REPO))
+            .unwrap();
+        r.web_base = format!("{}/Service", crate::testutil::PROFILE_WEB);
+        r.api_base = format!("{}/Service/api/v3", crate::testutil::PROFILE_WEB);
+        r.clone_url = String::new();
+    }
+    let owner = installed.owner_for(REPO).to_owned();
+    let at = |prefix: &str, owner: &str| format!("{prefix}/{owner}/{REPO}.git");
+    assert_eq!(
+        push_credential(
+            &gh,
+            &installed,
+            REPO,
+            &at("https://ghe.example/Service", &owner)
+        )
+        .unwrap()
+        .as_deref(),
+        Some(PROFILE_TOKEN)
+    );
+    assert_eq!(
+        push_credential(
+            &gh,
+            &installed,
+            REPO,
+            &at("https://GHE.example/Service", &owner.to_ascii_uppercase())
+        )
+        .unwrap()
+        .as_deref(),
+        Some(PROFILE_TOKEN)
+    );
+    for prefix in ["https://ghe.example/service", "https://ghe.example/SERVICE"] {
+        unsupported(push_credential(&gh, &installed, REPO, &at(prefix, &owner)));
+    }
+
+    // Without its own credential the profile's principal is unknown: no push.
+    s.repo_credentials.clear();
+    unsupported(push_credential(&gh, &s, REPO, &format!("{profile}.git")));
+
+    let mut s = crate::testutil::settings();
+    on_forgejo(&mut s, REPO, dir.path());
+    let url = s.resolved_repo(REPO).clone_url;
+    unsupported(push_credential(&gh, &s, REPO, &url));
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }
 
-/// Review finding 3 on #869: a pin sync whose wrapper, or any followed repository, is on
-/// another forge is refused before anything is read, a dry run included, so a pull request
-/// recovered from the default host can never be landed as the wrapper's.
+/// The pin sync's plan for the slice 2d tests: the wrapper pins `left` (followed from the
+/// compiler, at `c`) at `b`, so a dry run would open a pin pull request.
+fn stale_pin(s: &mut crate::Settings) -> (String, String) {
+    let mut pin = s.pins[0].clone();
+    pin.path = "left".into();
+    pin.from = None;
+    pin.submodule = None;
+    s.pins = vec![pin.clone()];
+    (
+        s.wrapper.clone(),
+        pin.repo.clone().expect("a followed repository"),
+    )
+}
+
+/// Slice 2d (#920): a pin sync reads and plans on each repository's own provider, the
+/// wrapper's and the followed repository's, on a second GitHub profile (its API, with its
+/// own credential) and on Forgejo; nothing is refused for being off the default GitHub.
 #[tokio::test]
-async fn a_pin_sync_with_a_repository_on_another_forge_is_refused_before_any_read() {
-    let other = |s: &mut crate::Settings, repo: &str| {
-        s.resolved_repos.insert(
-            s.repo_name(repo),
-            ResolvedRepo::new(
-                repo,
-                ForgeProvider::Github,
-                FLEET_USER,
-                "https://ghe.example",
-                "https://ghe.example/api/v3",
-                format!("https://ghe.example/{FLEET_USER}/{repo}.git"),
-            ),
-        );
+async fn a_pin_sync_reaches_each_repositorys_provider() {
+    use crate::forge::forgejo::transport::scripted::Scripted;
+    use crate::testutil::{FORGEJO_API, PROFILE_API, PROFILE_TOKEN};
+    let at = |c: char| c.to_string().repeat(40);
+    let git_ref = |c: char| json!({"object": {"sha": at(c)}}).to_string();
+    let sub = |c: char| json!({"type": "submodule", "sha": at(c)}).to_string();
+    let base = {
+        let mut s = crate::testutil::settings();
+        stale_pin(&mut s);
+        s
     };
-    let base = crate::testutil::settings();
-    let followed = base
-        .pins
-        .iter()
-        .find_map(|p| p.repo.clone())
-        .expect("a followed repository");
-    for which in [base.wrapper.clone(), followed] {
+    let (wrapper, followed) = stale_pin(&mut base.clone());
+    for which in [wrapper.clone(), followed.clone()] {
+        let dir = tempfile::tempdir().unwrap();
         let mut s = base.clone();
-        other(&mut s, &which);
-        let gh = FakeGh::default();
-        let r = crate::pins::sync(&gh, &s, None, &Default::default(), true).await;
+        crate::testutil::on_second_github_profile(&mut s, &which, dir.path());
+        let gh = FakeGh::default()
+            .on(&format!("{followed}/git/ref/heads/main"), &git_ref('c'))
+            .on(&format!("{wrapper}/git/ref/heads/main"), &git_ref('a'))
+            .on(
+                &format!("{wrapper}/contents/left?ref={}", at('a')),
+                &sub('b'),
+            )
+            .on(&format!("{wrapper}/pulls?head="), "[]");
+        let r = crate::pins::sync(&gh, &s, None, &Default::default(), true)
+            .await
+            .unwrap();
+        assert!(matches!(r, crate::pins::Synced::Would(_)), "{which}: {r:?}");
+        let theirs: Vec<_> = gh
+            .recorded_tokens()
+            .into_iter()
+            .filter(|(c, _)| c.contains(&format!("/{which}/")))
+            .collect();
+        assert!(!theirs.is_empty(), "{which}");
+        for (call, token) in &theirs {
+            assert!(call.contains(PROFILE_API), "{which}: {call}");
+            assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{which}: {call}");
+        }
         assert!(
-            matches!(&r, Err(crate::Error::Unsupported(_))),
+            gh.calls()
+                .iter()
+                .filter(|c| c.contains(PROFILE_API))
+                .all(|c| c.contains(&format!("/{which}/"))),
+            "{which}: {:?}",
+            gh.calls()
+        );
+    }
+
+    // On Forgejo: the reads of that repository go to the Forgejo provider (unscripted here,
+    // so the sync stops there with its error) and none to GitHub.
+    for which in [wrapper.clone(), followed.clone()] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = base.clone();
+        crate::testutil::on_forgejo(&mut s, &which, dir.path());
+        let gh = FakeGh::default()
+            .on(&format!("{followed}/git/ref/heads/main"), &git_ref('c'))
+            .on(&format!("{wrapper}/git/ref/heads/main"), &git_ref('a'));
+        let forgejo = std::sync::Arc::new(Scripted::new(FORGEJO_API));
+        let r = crate::forge::test_transport::CURRENT
+            .scope(
+                forgejo.clone(),
+                crate::pins::sync(&gh, &s, None, &Default::default(), true),
+            )
+            .await;
+        assert!(
+            !matches!(r, Err(crate::Error::Unsupported(_))),
             "{which}: {:?}",
             r.err()
         );
-        assert!(gh.calls().is_empty(), "{which}: {:?}", gh.calls());
+        let owner = s.owner_for(&which).to_owned();
+        let asked = forgejo.calls();
+        assert!(!asked.is_empty(), "{which}");
+        assert!(
+            asked
+                .iter()
+                .all(|u| u.starts_with(&format!("repos/{owner}/{which}/"))),
+            "{which}: {asked:?}"
+        );
+        assert!(forgejo.all_authenticated());
+        assert!(
+            gh.calls()
+                .iter()
+                .all(|c| !c.contains(&format!("/{which}/"))),
+            "{which}: {:?}",
+            gh.calls()
+        );
     }
 }
 

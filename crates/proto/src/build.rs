@@ -255,6 +255,16 @@ pub struct Tests {
     pub failures: Vec<TestFailure>,
 }
 
+/// Why a build did not run, where the prose in [`Summary::reason`] is not enough for a
+/// consumer to tell a request error from a builder failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotRunCause {
+    /// The request selected a step the recipe does not define, or that cannot run on the
+    /// builder's platform. The requester changes the request; it is not a builder fault.
+    InvalidRequest,
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -293,6 +303,9 @@ pub struct Summary {
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What `reason` says in machine terms, where a consumer must not read prose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run_cause: Option<NotRunCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_rev: Option<u64>,
     pub started_at: String,
@@ -547,9 +560,9 @@ impl BuildJob {
                     self.recipe_rev.unwrap_or_default()
                 ));
             }
-            if self.steps.is_some() || self.keep_going {
+            if self.steps.is_some() {
                 return Err(format!(
-                    "verdict {v}: a gate build runs every step selected by the recipe, stopping at the first failure"
+                    "verdict {v}: a gate build runs every step selected by the recipe"
                 ));
             }
             if verdict_platform(v).is_none() {
@@ -973,8 +986,11 @@ mod tests {
         };
         assert!(bad_gate(&|j| j.verdict = Some("freebsd".into())).contains("platform"));
         assert!(bad_gate(&|j| j.steps = Some(vec!["test".into()])).contains("every step"));
-        assert!(bad_gate(&|j| j.keep_going = true).contains("every step"));
         assert!(bad_gate(&|j| j.recipe_rev = Some(3)).contains("current recipe"));
+        // A gate build keeps going after a failure (hgl-ai#992).
+        let mut going = gate.clone();
+        going.keep_going = true;
+        going.check(&n).unwrap();
         // The base is a commit, never a branch that moves under the verdict.
         let mut branch = gate.clone();
         branch.base = Some("main".into());
@@ -1143,6 +1159,7 @@ mod tests {
             requester: None,
             status: BuildStatus::Fail,
             reason: None,
+            not_run_cause: None,
             recipe_rev: Some(2),
             started_at: "20261127T083000Z".into(),
             ended_at: None,

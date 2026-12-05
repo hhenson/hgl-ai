@@ -1,10 +1,13 @@
 //! Live tests against a real nats-server with a temporary store, on both account
-//! layouts and with a shared token. Skipped when nats-server is absent from PATH.
+//! layouts and with a shared token. Integration tier only (hgl-ai#939, hgl-ai#305):
+//! compiled only under `--features integration-tests`, where a missing nats-server
+//! fails the test.
+
+#![cfg(feature = "integration-tests")]
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream;
@@ -16,11 +19,13 @@ use hgl_ai_proto::{
     Family, HUB_API_PREFIX, HostRecord, KV_LOCKS, Kind, Note, Role, Runtime, SLACK_FEED,
     SLACK_OWNER_FILTER, STREAM_OWNER, Seat, SeatRecord, TaskKey, TreeRecord,
 };
+use hgl_ai_test_hub::{HubOptions, TestHub};
 
 struct Hub {
-    child: Child,
-    dir: tempfile::TempDir,
+    inner: TestHub,
+    _dir: tempfile::TempDir,
     url: String,
+    layout: Layout,
     credentials: BTreeMap<HubRole, String>,
 }
 
@@ -35,10 +40,6 @@ enum Layout {
 impl Hub {
     /// Start a hub on a port it picks itself, or print why not and return `None`.
     fn start(layout: Layout) -> Option<Hub> {
-        let Some(bin) = find_on_path("nats-server") else {
-            eprintln!("skipped: nats-server is not on PATH");
-            return None;
-        };
         let dir = tempfile::tempdir().expect("tempdir");
         let token = format!(
             "t{}x{}",
@@ -50,6 +51,7 @@ impl Hub {
             (HubRole::Admin, "admin"),
             (HubRole::Seat, "agent"),
             (HubRole::Coord, "coord"),
+            (HubRole::Lander, "lander"),
             (HubRole::Builder, "builder"),
             (HubRole::Console, "console"),
             (HubRole::Slack, "slack"),
@@ -79,73 +81,58 @@ impl Hub {
                 conf.replace_range(start..end, "");
             }
         }
-        std::fs::write(dir.path().join("nats.conf"), conf).unwrap();
-        let child = Self::spawn(&bin, dir.path(), "-1");
-        let mut hub = Hub {
-            child,
-            dir,
-            url: String::new(),
+        let log_path = dir.path().join("nats.log");
+        let inner = HubOptions::conf(conf)
+            .dir(dir.path())
+            .log_file(log_path)
+            .require(true)
+            .try_start()?;
+        let url = inner.url().to_string();
+        Some(Hub {
+            inner,
+            _dir: dir,
+            url,
+            layout,
             credentials,
-        };
-        hub.wait_for_port();
-        Some(hub)
+        })
     }
 
-    fn spawn(bin: &Path, dir: &Path, port: &str) -> Child {
-        Command::new(bin)
-            .arg("-c")
-            .arg(dir.join("nats.conf"))
-            .args(["-p", port])
-            .arg("-l")
-            .arg(dir.join("nats.log"))
-            .arg("--ports_file_dir")
-            .arg(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start nats-server")
+    fn dir(&self) -> &Path {
+        self.inner.dir()
+    }
+
+    fn stop(&mut self) {
+        self.inner.stop();
     }
 
     fn restart(&mut self) {
-        self.child.kill().expect("stop nats-server");
-        self.child.wait().expect("reap nats-server");
-        let bin = find_on_path("nats-server").expect("find nats-server for restart");
-        self.child = Self::spawn(&bin, self.dir.path(), "-1");
-        self.wait_for_port();
+        self.inner.restart();
+        self.url = self.inner.url().to_string();
     }
 
     /// Stop the server and start another (a new server id) on the same port and store, so
     /// a client reconnects to it.
     fn restart_same_port(&mut self) {
-        let port = self.url.rsplit(':').next().unwrap().to_string();
-        self.child.kill().expect("stop nats-server");
-        self.child.wait().expect("reap nats-server");
-        let bin = find_on_path("nats-server").expect("find nats-server for restart");
-        self.child = Self::spawn(&bin, self.dir.path(), &port);
-        self.wait_for_port();
+        self.inner.restart_same_port();
+        self.url = self.inner.url().to_string();
     }
 
-    fn wait_for_port(&mut self) {
-        let ports = self
-            .dir
-            .path()
-            .join(format!("nats-server_{}.ports", self.child.id()));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        self.url = loop {
-            let found = std::fs::read_to_string(&ports)
-                .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                .and_then(|v| v["nats"][0].as_str().map(String::from));
-            if let Some(url) = found {
-                break url;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "nats-server did not report its port"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        };
+    /// Gracefully stop the hub and start it again on the same port and store (TIMER-20's
+    /// same-store restart: the file streams and buckets keep their keys; memory streams
+    /// and their consumers are gone).
+    fn restart_graceful_same_port(&mut self) {
+        self.inner.restart_graceful_same_port();
+        self.url = self.inner.url().to_string();
+    }
+
+    /// The hub users of a `call` role on this layout (`docs/design.md` §10.3): what
+    /// `hgl-ai init` and the hub-start provisioning pass to `Bus::provision_timer`. A
+    /// token hub has no users.
+    fn timer_call_users(&self) -> Vec<String> {
+        match self.layout {
+            Layout::Token => Vec::new(),
+            _ => vec!["coord".into(), "lander".into()],
+        }
     }
 
     async fn bus(&self) -> Bus {
@@ -186,19 +173,6 @@ impl Hub {
         };
         opts.connect(&self.url).await.expect("raw connect")
     }
-}
-
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
 }
 
 fn seat(s: &str) -> Seat {
@@ -664,6 +638,8 @@ fn strip_hpub_header(frame: &[u8], header_name: &str) -> Vec<u8> {
 mod accounts;
 #[path = "live/builder.rs"]
 mod builder;
+#[path = "live/events.rs"]
+mod events;
 #[path = "live/feeds.rs"]
 mod feeds;
 #[path = "live/hub.rs"]

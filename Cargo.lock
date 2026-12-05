@@ -1294,7 +1294,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hgl-ai"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -1313,6 +1313,7 @@ dependencies = [
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
  "hgl-ai-slack",
+ "hgl-ai-test-hub",
  "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
@@ -1331,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-bridge"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "async-nats",
  "chrono",
@@ -1342,6 +1343,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
+ "hgl-ai-test-hub",
  "hgl-ai-tree",
  "hgl-ai-usage",
  "libc",
@@ -1358,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-build"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -1370,6 +1372,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
+ "hgl-ai-test-hub",
  "hgl-ai-tree",
  "libc",
  "regex",
@@ -1386,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-bus"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "async-nats",
  "bytes",
@@ -1396,6 +1399,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-install",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "nkeys",
  "semver",
  "serde",
@@ -1409,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-cap"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "libc",
  "tempfile",
@@ -1418,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-config"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1434,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-console"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "axum",
  "axum-server",
@@ -1444,11 +1448,11 @@ dependencies = [
  "hex",
  "hgl-ai-bus",
  "hgl-ai-config",
- "hgl-ai-gh",
  "hgl-ai-install",
  "hgl-ai-notify",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "hmac 0.12.1",
  "include_dir",
  "p256",
@@ -1471,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-gh"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "async-nats",
  "base64 0.22.1",
@@ -1483,6 +1487,7 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "hgl-ai-usage",
  "libc",
  "regex",
@@ -1491,6 +1496,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -1503,7 +1509,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-install"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "async-nats",
  "chrono",
@@ -1516,6 +1522,7 @@ dependencies = [
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
+ "hgl-ai-test-hub",
  "hgl-ai-usage",
  "libc",
  "nkeys",
@@ -1533,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-notify"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "base64 0.22.1",
  "hgl-ai-config",
@@ -1550,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-owner"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "chrono",
  "hex",
@@ -1567,10 +1574,12 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-proto"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "hex",
+ "nkeys",
  "regex",
  "serde",
  "serde_json",
@@ -1580,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-seatbelt"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "hex",
  "libc",
@@ -1592,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-slack"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1605,6 +1614,7 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-test-hub",
  "libc",
  "pulldown-cmark-escape",
  "reqwest",
@@ -1621,8 +1631,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hgl-ai-test-hub"
+version = "2026.12.4"
+dependencies = [
+ "libc",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hgl-ai-tree"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "chrono",
  "hex",
@@ -1641,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "hgl-ai-usage"
-version = "2026.12.3"
+version = "2026.12.4"
 dependencies = [
  "chrono",
  "hgl-ai-config",

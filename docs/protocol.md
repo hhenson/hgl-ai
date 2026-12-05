@@ -104,6 +104,7 @@ before hub users takes one shared token until it moves.
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
+| Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver (§12) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
@@ -953,7 +954,11 @@ earlier one; a record outlives the notes stream by a day.
 ## 9. Host record
 
 Each bridge writes `HGL_HOSTS/bridge.<host>.<id>` every 30 s, and at once when it
-takes or releases a seat, starts or ends a turn, or begins a handover:
+takes or releases a seat, starts or ends a turn, or begins a handover. The hub
+service supervises NATS with `hgl-ai server run`, which provisions the streams and
+buckets as the admin on every start. After a hub restart restores the memory-backed
+bucket with its standard TTL, the next bridge or builder heartbeat registers again;
+clients have no stream-creation grant.
 
 ```json
 {
@@ -1201,3 +1206,37 @@ turns request
 `model_reasoning_summary=concise` only when the seat's turns are captured; Claude
 thinking blocks and agy thinking steps are read from the supervised stream, never from
 a CLI session directory, and encrypted `redacted_thinking` is skipped.
+
+## 12. Events
+
+An event names no receiver (design/components/hub.md §2, §6): a part that decides or
+notices something publishes one on `HGL_EVENTS` and knows nothing of who listens. Each
+responder is to read through its own durable, so an event waits for a responder that is
+away. `hgl-ai event tail [--kind K]` reads the newest events.
+
+```json
+{
+  "v": 1,
+  "id": "w5-20261205T041100Z-ready-365",
+  "at": "20261205T041100Z",
+  "by": "w5",
+  "kind": "ready",
+  "repo": "hgl-ai",
+  "commit": "f53393f1a64070639cdb34a8ad9ef0a752ce3101"
+}
+```
+
+- One subject per kind, `hgl.events.<kind>`: `ready`, `receipt`, `verdict`, `not-run`,
+  `blocked`, `question`, `merged`, `escaped`, `failed`, `soft-limit`, `allowance-spent`,
+  `run`, `usage`, `stall`, `tick`, `decision-routing`, `decision-controller`,
+  `decision-owner`, `gate`, and the forge's own `issue`, `comment`, `review`, `push`.
+- The `id` is the message id: a retry or a redelivery within the dedup window is
+  dropped. The `at` stamp and the `by` publisher (a seat or a service, 1 to 63
+  lowercase letters, digits or `._-`, starting with a letter) are validated. An event
+  about code names the repository and the exact 40-character `commit`; a commit never
+  travels without its repository, and a code-scoped kind (`ready`, `receipt`,
+  `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
+  `push`) requires both. No field names a receiver.
+- Who may publish each kind is to be a row per kind per hub role in the access table
+  (E2): only a builder is to publish `verdict`, only the console or the operator an
+  owner's decision. The rows bind once the hub's per-role accounts are cut over.

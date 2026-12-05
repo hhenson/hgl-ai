@@ -79,6 +79,9 @@ pub(super) struct Record {
     status_after: Option<u64>,
     report: Option<Report>,
     done: bool,
+    /// FORGE-17's fields (M's tree, R, the publication intent, supersession), kept as written.
+    #[serde(flatten, default)]
+    extra: serde_json::Map<String, Value>,
 }
 impl Record {
     fn branch(&self) -> String {
@@ -105,6 +108,37 @@ impl Record {
             }
         }
     }
+
+    /// The fields publication checks read, for a version FORGE-17 publishes at R.
+    pub(super) fn for_publication(name: &str, next: &str, tag: &str) -> Self {
+        Record {
+            name: name.into(),
+            base: String::new(),
+            current: String::new(),
+            next: next.into(),
+            tag: tag.into(),
+            target: None,
+            revision: 0,
+            created: String::new(),
+            merge_targets: Vec::new(),
+            head: None,
+            pr: None,
+            landed: None,
+            tag_intent: false,
+            tagged: false,
+            status_after: None,
+            report: None,
+            done: false,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+/// A repository released back from the fork (FORGE-17): its tag goes on the release commit.
+pub(crate) fn released_back(s: &Settings, repo: &str) -> bool {
+    s.release_config
+        .as_ref()
+        .is_some_and(|c| c.repos.contains_key(&hgl_ai_proto::repo_key(repo)))
 }
 
 struct Journal<'a> {
@@ -414,6 +448,7 @@ async fn run<G: Gh>(
             status_after: None,
             report: None,
             done: false,
+            extra: serde_json::Map::new(),
         };
         let active = bus
             .build_get(&release::config_key(repo))
@@ -650,6 +685,13 @@ impl<G: Gh> Operation<'_, G> {
             api,
             ..
         } = *self;
+        if released_back(s, repo) {
+            // FORGE-17: the merge commit is M on the fork; the tag goes on R once it is public.
+            return Err(invalid(format!(
+                "{repo} is released back: the version change landed as {}; tag and publish it at the release commit with `hgl-ai gh release publish {repo}`",
+                crate::short(&merged)
+            )));
+        }
         let deadline = self.deadline()?;
         let tag_lock = LandLock::acquire(
             bus,

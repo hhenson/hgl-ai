@@ -162,6 +162,16 @@ pub fn overall(steps: &[StepSummary]) -> BuildStatus {
     }
 }
 
+/// The step outcomes the text summary counts: passed, failed and skipped.
+fn step_counts(s: &Summary) -> (usize, usize, usize) {
+    let count = |status: StepStatus| s.steps.iter().filter(|x| x.status == status).count();
+    (
+        count(StepStatus::Pass),
+        count(StepStatus::Fail),
+        count(StepStatus::Skipped),
+    )
+}
+
 pub fn ms(ms: u64) -> String {
     if ms < 10_000 {
         format!("{:.1}s", ms as f64 / 1000.0)
@@ -272,6 +282,13 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
+    }
+    if !s.steps.is_empty() {
+        let (passed, failed, skipped) = step_counts(s);
+        let _ = writeln!(
+            o,
+            "  steps: {passed} passed, {failed} failed, {skipped} skipped"
+        );
     }
     let wname = s
         .steps
@@ -431,6 +448,7 @@ mod tests {
             requester: None,
             status: BuildStatus::Fail,
             reason: None,
+            not_run_cause: None,
             recipe_rev: Some(1),
             started_at: "20261127T083000Z".into(),
             ended_at: None,
@@ -521,5 +539,26 @@ mod tests {
         assert_eq!(ms(1500), "1.5s");
         assert_eq!(ms(75_000), "75s");
         assert_eq!(ms(200_000), "3m20s");
+    }
+
+    /// hgl-ai#992: a gate build that kept going reports each outcome on its own line and
+    /// keeps every skip's reason, while its overall status stays failed.
+    #[test]
+    fn kept_going_steps_are_counted_by_outcome() {
+        let mut s = sample();
+        let mut failed = StepSummary::new("failed", StepStatus::Fail);
+        failed.exit = Some(1);
+        let mut dependent = StepSummary::new("dependent", StepStatus::Skipped);
+        dependent.reason = Some("needs step failed, which did not pass".into());
+        s.steps.extend([
+            StepSummary::new("passed", StepStatus::Pass),
+            failed,
+            dependent,
+        ]);
+        assert_eq!(s.status, overall(&s.steps));
+        let t = render(&s);
+        assert!(t.contains("steps: 1 passed, 1 failed, 1 skipped"), "{t}");
+        assert!(t.contains("needs step failed, which did not pass"), "{t}");
+        assert_eq!(step_counts(&s), (1, 1, 1));
     }
 }

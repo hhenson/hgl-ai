@@ -138,8 +138,11 @@ merge commit. It waits for the tag workflows, checks each published archive's
 SHA-256 against its sidecar, and verifies the tap PR against the formula
 template from that commit. The status digest includes the commit, assets
 and tap PR. Use `--merge tap` on the initial invocation to merge that target
-after its CI passes, or `--merge-tap` when there is one tap target. The tap workflow needs a `TAP_TOKEN` with **Contents**
-and **Pull requests** write access to the configured tap.
+after its CI passes, or `--merge-tap` when there is one tap target. The tap job mints its
+token from an App installed on the tap alone: set the repository variable `TAP_APP_ID` and
+the Actions secret `TAP_APP_PRIVATE_KEY`. `TAP_TOKEN` is not read. GitHub then names the
+App's bot as the tap PR's author; set its login, for example `[github.tap] pr_author =
+"<app-slug>[bot]"`, or verification refuses the PR (unset, the tap's owner is expected).
 
 Re-run the same command after an interruption. If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.
@@ -148,9 +151,36 @@ a new release. Resolve the blocker or wait for the run to finish.
 
 The [Release workflow](../.github/workflows/release.yml) builds the Linux x86_64
 and arm64 and macOS arm64 archives, verifies their SHA-256 sidecars, and checks
-the Homebrew formula. On a tag push it uploads the verified files to a draft,
-publishes the release, and opens the formula PR in the tap. A manual
-`workflow_dispatch` builds and verifies without publishing.
+the Homebrew formula. Runs of one tag never overlap. Each tag run first asks GitHub
+(`ci/release-plan.sh`): a published release whose assets match their sidecars skips
+building and publishing; an earlier run at the tag's commit with a successful build and
+live artifacts is adopted, so one tag is built once; otherwise it builds, unless the
+draft already holds assets. Publishing checks every asset already in the draft before
+it changes any (`ci/publish-release.sh`). Every tag run ends with the tap step
+(`ci/release-tap.sh`): it opens the formula PR when there is none and checks one found,
+open or merged, for the rendered formula or that plus a verified bottle stanza. A manual
+`workflow_dispatch` on a branch builds and verifies without publishing; on a release tag
+it needs the inputs `intent` and `release_commit` and runs as a push does.
+
+A repository released back from the fork (`[release.repos.<repo>]`) is tagged at its
+release commit R, not at the merge commit (FORGE-17). `gh bump` stops once the version
+change has landed. The owner then runs:
+
+```sh
+hgl-ai gh release publish REPO [--history squash] [--once]
+```
+
+It releases the version commit back, records R, stores the publication intent, pushes
+the tag at R with the owner's credential, adopts the tag's run or, with none after 10
+minutes, starts the workflow on the tag, and verifies the assets and the tap PR at R.
+Only the tag push uses the owner's credential; the reads, the workflow start and the
+verification use the fleet App's token from `[release] api_token_file`.
+Exit 3 means waiting; run it again. A version whose candidate cannot pass is superseded
+by the owner alone, and is never tagged:
+
+```sh
+hgl-ai gh release supersede REPO VERSION
+```
 
 If the tag points to the wrong commit, the owner recreates it at the commit
 that merged the version bump.

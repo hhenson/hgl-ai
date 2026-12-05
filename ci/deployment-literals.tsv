@@ -24,6 +24,8 @@ README.md	hgraph	1	deployment	Operator guidance embeds a deployment value; subst
 README.md	hhenson	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 README.md	~/.config/hgl-ai/hub.token	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 README.md	~/build-1.cred	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+ci/check-structure.py	coord	1	protocol	coord names a module group of the structure ratchet (docs/design.md §13, CRATE-5), not a seat
+ci/test_structure.py	coord	1	protocol	coord names a module group in the structure ratchet's test tree (CRATE-5), not a seat
 ci/forge-api-spike.py	127.0.0.1	1	protocol	Loopback address of the disposable forge and the stub provider that the spike starts for itself; a local test fixture, not a deployment host
 ci/forge-snapshot-to-dump.py	github.com	2	provenance	The dump's repo.yml records the GitHub repository the snapshot was taken from (clone_addr and original_url): provenance of the imported data, not a runtime default (#827)
 ci/forge-snapshot-to-dump.py	yaml.org	1	protocol	The YAML timestamp tag URI (tag:yaml.org,2002:timestamp) the dump writer names: a protocol constant
@@ -129,19 +131,19 @@ crates/console/web/dist/	www.w3.org	39	provenance	W3C XML/SVG namespace identifi
 crates/console/web/src/Decisions.tsx	controller	3	protocol	controller is a protocol role or documentation label in crates/console/web/src/Decisions.tsx; only routing identities are deployment settings
 crates/console/web/src/Turns.tsx	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/Turns.tsx; only routing identities are deployment settings
 crates/console/web/src/api.ts	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/api.ts; only routing identities are deployment settings
-crates/gh/src/backlog.rs	r0	1	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/backlog.rs, not a deployment route
-crates/gh/src/backlog.rs	r1	1	protocol	r1 is an existing quoted protocol/documentation example in crates/gh/src/backlog.rs, not a deployment route
 crates/gh/src/bot.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/gh/src/buildwatch.rs	triage	2	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/coord.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/coord.rs	r0	2	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/coord.rs, not a deployment route
 crates/gh/src/coord/alerts.rs	1024	1	protocol	1024 is the privileged-port boundary used by coordinator alert policy, not a configured endpoint
 crates/gh/src/coord/harvest.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/coord/harvest.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/exec.rs	github.com	6	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/gh/src/forge/github/backlog.rs	r0	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/gh/src/forge/github/backlog.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/gh/src/forge/github/round.rs	r0	7	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/gh/src/forge/github/round.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
 crates/gh/src/gate.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/intake.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/intent.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/gh/src/intent.rs; only routing identities are deployment settings
@@ -151,17 +153,11 @@ crates/gh/src/precheck.rs	0.0.0.0	1	protocol	0.0.0.0 is an address-class validat
 crates/gh/src/precheck.rs	127.0.0.1	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/precheck.rs	localhost	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/review_record/report.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/routing.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/routing/checks.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/table.rs	claude-opus-5-5	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/table.rs	claude-sonnet-5-5	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/table.rs	gpt-6.1-terra	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/table.rs	r0	1	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/table.rs, not a deployment route
-crates/gh/src/table.rs	r1	1	protocol	r1 is an existing quoted protocol/documentation example in crates/gh/src/table.rs, not a deployment route
 crates/gh/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tier.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-crates/gh/src/train.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/train.rs	r0	2	protocol	r0 is an existing quoted protocol/documentation example in crates/gh/src/train.rs, not a deployment route
 crates/gh/src/train/history.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
@@ -289,6 +285,7 @@ crates/seatbelt/src/profiles/net-seat.sb	localhost:22	1	deployment	Sandbox probe
 crates/seatbelt/src/profiles/single-user-seat.sb	localhost	2	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
 crates/slack/src/lib.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/slack/src/web.rs	127.0.0.1	2	deployment	Provider/Slack endpoint or runtime home moves to provider and notification configuration (#850/#854)
+crates/test-hub/src/lib.rs	127.0.0.1	5	protocol	Loopback address of the shared local test-hub fixture (`nats-server` on loopback); a local test fixture, not a deployment host
 crates/tree/src/lib.rs	bridge@hgl-ai.invalid	1	deployment	Local bridge/builder Git author identity moves to role-specific install configuration (#853)
 crates/tree/src/slug.rs	hgl-compiler	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/usage/src/auth.rs	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
@@ -472,6 +469,7 @@ docs/install-profiles.md	~/.ssh/config	1	deployment	Operator guidance embeds a d
 docs/install-profiles.md	~/builder.cred	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	~/hub.token	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	~/seat.cred	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/install-profiles.md	~/.jdks/temurin-25	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install.md	.config/hgl-ai	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install.md	127.0.0.1	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install.md	127.0.0.1:4222	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -497,6 +495,7 @@ docs/protocol.md	hgl_spec	1	deployment	Operator guidance embeds a deployment val
 docs/protocol.md	r1	1	protocol	r1 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	w3	1	protocol	w3 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	w4	1	protocol	w4 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
+docs/protocol.md	w5	1	protocol	w5 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	win1	1	protocol	win1 is an existing quoted protocol/documentation example in docs/protocol.md, not a deployment route
 docs/protocol.md	~/.codex/auth.json	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	~/.codex/sessions/**/rollout-*.jsonl	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

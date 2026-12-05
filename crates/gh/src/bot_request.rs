@@ -101,7 +101,7 @@ fn owner_forge<'a, G: Gh>(gh: &'a G, s: &Settings, repo: &str) -> Result<GithubF
 }
 
 async fn verify_owner_with_forge<G: Gh>(forge: &GithubForge<'_, G>) -> Result<()> {
-    let login = forge.authenticated_login().await?;
+    let login = forge.writer_login().await?;
     let expected = forge.resolved().owner.as_str();
     if login.is_empty() || !login.eq_ignore_ascii_case(expected) {
         return Err(invalid(format!(

@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use super::git::{GitAuth, GitEndpoint};
 use crate::exec::Gh;
+use crate::forge::http::parse_next_links;
 use crate::{Error, Result, Settings, invalid, short};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,7 +94,7 @@ pub(crate) fn read_token_file(path: &str) -> Result<String> {
     Ok(token)
 }
 
-fn basic_git_auth(token: &str) -> GitAuth {
+pub(crate) fn basic_git_auth(token: &str) -> GitAuth {
     let encoded = STANDARD.encode(format!("x-access-token:{token}"));
     GitAuth::HttpAuthHeader(format!("Basic {encoded}"))
 }
@@ -138,123 +139,6 @@ pub(crate) fn check_same_api_base(api_base: &str, candidate: &str) -> Result<Str
         ));
     }
     Ok(next.to_string())
-}
-
-/// Split `input` on `delim` only when outside `<...>` angle brackets and `"..."` quoted strings.
-fn split_outside_angles_and_quotes(input: &str, delim: char) -> Result<Vec<&str>> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_angles = false;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    for (idx, ch) in input.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-        } else if in_angles {
-            if ch == '>' {
-                in_angles = false;
-            }
-        } else {
-            match ch {
-                '<' => in_angles = true,
-                '"' => in_quotes = true,
-                c if c == delim => {
-                    parts.push(&input[start..idx]);
-                    start = idx + c.len_utf8();
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if in_angles || in_quotes || escaped {
-        return Err(invalid("malformed Link header"));
-    }
-    parts.push(&input[start..]);
-    Ok(parts)
-}
-
-/// Unquote an RFC 8288 parameter value (`"..."` with `\"`/`\\` escapes, or bare token).
-fn unquote_link_param(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        let mut out = String::with_capacity(inner.len());
-        let mut escaped = false;
-        for ch in inner.chars() {
-            if escaped {
-                out.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else {
-                out.push(ch);
-            }
-        }
-        if escaped {
-            return Err(invalid("malformed Link header parameter"));
-        }
-        Ok(out)
-    } else if trimmed.starts_with('"') || trimmed.ends_with('"') {
-        Err(invalid("malformed Link header parameter"))
-    } else {
-        Ok(trimmed.to_string())
-    }
-}
-
-/// Extract all `rel="next"` target URLs from a single RFC 8288 `Link` header field.
-///
-/// Parses `,` link boundaries and `;` parameter boundaries strictly outside `<...>` targets
-/// and `"..."` quoted parameter values, so cursors containing commas or quoted parameters
-/// containing commas/semicolons are preserved intact.
-pub(crate) fn parse_next_links(header: &str) -> Result<Vec<String>> {
-    let mut targets = Vec::new();
-    for raw_part in split_outside_angles_and_quotes(header, ',')? {
-        let part = raw_part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let Some(after_open) = part.strip_prefix('<') else {
-            continue;
-        };
-        let Some(gt_idx) = after_open.find('>') else {
-            return Err(invalid("malformed Link header"));
-        };
-        let target = after_open[..gt_idx].trim();
-        let params_str = after_open[gt_idx + 1..].trim();
-        let mut is_next = false;
-        for raw_param in split_outside_angles_and_quotes(params_str, ';')? {
-            let param = raw_param.trim();
-            if param.is_empty() {
-                continue;
-            }
-            let Some((k, v)) = param.split_once('=') else {
-                continue;
-            };
-            if k.trim().eq_ignore_ascii_case("rel") {
-                let unquoted = unquote_link_param(v)?;
-                if unquoted
-                    .split_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("next"))
-                {
-                    is_next = true;
-                }
-            }
-        }
-        if is_next {
-            if target.is_empty() {
-                return Err(invalid("empty pagination continuation URL in Link header"));
-            }
-            targets.push(target.to_string());
-        }
-    }
-    Ok(targets)
 }
 
 /// Inspect all `Link` header fields and validate every `rel="next"` continuation URL.
@@ -1050,6 +934,11 @@ impl ProfileRoutingPort {
         }
     }
 
+    /// The repository this port serves for `repo`: the fork's, or the public side's (#837).
+    pub fn resolved_target(&self, repo: &str) -> Result<ResolvedRepo> {
+        self.resolve_target(&repo_key(repo))
+    }
+
     fn resolve_target(&self, repo: &str) -> Result<ResolvedRepo> {
         let key = repo_key(repo);
         match self.role {
@@ -1129,6 +1018,13 @@ impl ProfileRoutingPort {
     /// reads and replies, `release_back::public`). FORGE-10: the release identity's credential
     /// (`[release.credentials]`, used for Git pushes) is never used here, and there is no
     /// fallback to it: without `[release] api_token_file` the call fails closed.
+    /// The fleet App's token for `repo`'s public side (`[release] api_token_file`): reads,
+    /// a workflow start and publication checks (FORGE-10, FORGE-12; #837). Never the release
+    /// identity's or the owner's credential.
+    pub fn fleet_app_token(&self, repo: &str) -> Result<String> {
+        Ok(self.api_target(repo)?.1)
+    }
+
     pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedRepo, String)> {
         let resolved = self.resolve_target(&repo_key(repo))?;
         let file = self

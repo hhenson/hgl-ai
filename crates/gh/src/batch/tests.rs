@@ -1,18 +1,27 @@
 use std::process::Command;
+#[cfg(feature = "integration-tests")]
 use std::sync::Mutex;
+#[cfg(feature = "integration-tests")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{
     BatchMemberVerdict, BatchReviewReceipt, HostRecord, Role, Runtime, Seat, SeatRecord, TaskKey,
 };
+#[cfg(feature = "integration-tests")]
 use serde_json::{Value, json};
 
 use super::*;
+#[cfg(feature = "integration-tests")]
 use crate::exec::Output;
+#[cfg(feature = "integration-tests")]
 use crate::live_tests::{bus, hub};
 
+#[cfg(feature = "integration-tests")]
 const REPO: &str = "hgl-ai";
+#[cfg(feature = "integration-tests")]
 const DRAFT: u64 = 99;
+#[cfg(feature = "integration-tests")]
 const SECRET: &str = concat!("ghp_", "123456789012345678901234567890123456");
 
 fn git(path: &std::path::Path, args: &[&str]) -> String {
@@ -63,6 +72,7 @@ impl Repo {
         self.dir.path().to_str().unwrap()
     }
 
+    #[cfg(feature = "integration-tests")]
     fn head(&self, branch: &str) -> Option<String> {
         let out = Command::new("git")
             .current_dir(self.dir.path())
@@ -75,6 +85,7 @@ impl Repo {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct Writes {
     draft: Option<Value>,
@@ -84,8 +95,12 @@ struct Writes {
     patches: usize,
     check_reads: usize,
     fail: Option<&'static str>,
+    /// Every call, and those to a second GitHub profile's API (#920).
+    calls: usize,
+    profile_calls: usize,
 }
 
+#[cfg(feature = "integration-tests")]
 struct Github<'a> {
     git: &'a Repo,
     settings: &'a Settings,
@@ -95,6 +110,7 @@ struct Github<'a> {
     foreign_writer: AtomicBool,
 }
 
+#[cfg(feature = "integration-tests")]
 impl<'a> Github<'a> {
     fn new(git: &'a Repo, settings: &'a Settings) -> Self {
         Self {
@@ -124,6 +140,7 @@ impl<'a> Github<'a> {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl Gh for Github<'_> {
     fn git_write_token(&self) -> Result<Option<&str>> {
         Ok(None)
@@ -135,14 +152,32 @@ impl Gh for Github<'_> {
             .iter()
             .position(|a| a == "-X")
             .map(|i| args[i + 1].as_str());
+        // A second GitHub profile's calls (#920) name its host (REST under its API, GraphQL
+        // beside it); they are counted and served as the default API's are.
+        let profile = format!("{}/", crate::testutil::PROFILE_API);
+        writes.calls += 1;
+        if args
+            .iter()
+            .any(|a| a.starts_with(&format!("{}/", crate::testutil::PROFILE_WEB)))
+        {
+            writes.profile_calls += 1;
+        }
+        let rel = |a: &'_ String| -> String { a.strip_prefix(&profile).unwrap_or(a).to_owned() };
         let path = args
             .iter()
-            .find_map(|a| a.strip_prefix(&format!("repos/{}/", self.settings.full(REPO))))
+            .map(rel)
+            .find_map(|a| {
+                a.strip_prefix(&format!("repos/{}/", self.settings.full(REPO)))
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| {
                 args.iter()
-                    .find(|a| *a == "graphql" || *a == "user")
+                    .map(rel)
+                    .find(|a| a == "graphql" || a == "user" || a.ends_with("/api/graphql"))
+                    .map(|a| if a == "user" { a } else { "graphql".into() })
                     .unwrap()
             });
+        let path = path.as_str();
         let fail = |writes: &mut Writes, stage: &str| {
             if writes.fail == Some(stage) {
                 writes.fail = None;
@@ -183,8 +218,9 @@ impl Gh for Github<'_> {
             (Some("POST"), path) if path.starts_with("issues/") && path.ends_with("/comments") => {
                 let pr = path.split('/').nth(1).unwrap().parse::<u64>().unwrap();
                 writes.posts += 1;
+                let id = writes.comments.len() + 1;
                 writes.comments.push(
-                    json!({"pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
+                    json!({"id": id, "pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
                 );
                 if fail(&mut writes, "comment-posted") {
                     return error();
@@ -202,8 +238,11 @@ impl Gh for Github<'_> {
                 if fail(&mut writes, "branch-pushed") {
                     return error();
                 }
-                if writes.draft.is_some() {
-                    json!([{"number":DRAFT}])
+                if let Some(draft) = &writes.draft {
+                    let branch = draft["head"].as_str().unwrap();
+                    json!([{"number":DRAFT, "body":"", "base":{"ref":"main"},
+                        "head":{"ref":branch, "sha":self.git.head(branch).unwrap(),
+                            "repo":{"full_name":self.settings.full(REPO)}}}])
                 } else {
                     json!([])
                 }
@@ -248,7 +287,7 @@ impl Gh for Github<'_> {
             (None, path) if path.starts_with("issues/") => {
                 json!({"number": path.split('/').nth(1).unwrap().parse::<u64>().unwrap(),
                     "labels":[], "pull_request": {},
-                    "repository_url": format!("https://api.github.com/repos/{}", self.settings.full(REPO))})
+                    "repository_url": format!("{}/repos/{}", self.settings.resolved_repo(REPO).api_base, self.settings.full(REPO))})
             }
             (None, path) if path.starts_with("commits/") => {
                 let sha = path.split('/').nth(1).unwrap();
@@ -275,9 +314,9 @@ impl Gh for Github<'_> {
                             })
                         })
                         .collect();
-                    json!({"check_runs": checks})
+                    json!({"total_count": checks.len(), "check_runs": checks})
                 } else {
-                    json!({"sha": sha, "statuses":[]})
+                    json!({"sha": sha, "total_count": 0, "statuses":[]})
                 }
             }
             _ => panic!("unexpected fake request {args:?}"),
@@ -290,6 +329,7 @@ impl Gh for Github<'_> {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 async fn register(bus: &Bus, repo: &Repo) {
     let seat = Seat::new("w1").unwrap();
     for member in &repo.members {
@@ -341,6 +381,7 @@ async fn register(bus: &Bus, repo: &Repo) {
     .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     let reviewer = Seat::new("r1").unwrap();
     let body = serde_json::to_string(&BatchReviewReceipt {
@@ -375,39 +416,45 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     note
 }
 
-/// Review finding 1 on #869: a batch of a repository whose forge is not the default GitHub is
-/// refused before its intent is saved or a branch is pushed, not after a push the draft's
-/// creation could not follow.
+/// #920 (was review finding 1 on #869): a batch of a repository on a second GitHub profile
+/// is no longer refused for being off the default GitHub: its draft is opened through that
+/// profile's provider, every API call to the profile's host.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
-async fn batch_on_another_forge_is_refused_before_any_intent_or_push() {
+async fn batch_on_a_second_github_profile_writes_through_its_provider() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
     let repo = Repo::new(&["one", "two", "three"]);
     register(&bus, &repo).await;
+    let dir = tempfile::tempdir().unwrap();
     let mut s = crate::testutil::settings();
     s.repos.push(REPO.into());
     s.clone_url = repo.url().into();
-    s.resolved_repos.insert(
-        s.repo_name(REPO),
-        crate::forge::ResolvedRepo::new(
-            REPO,
-            crate::forge::ForgeProvider::Github,
-            s.owner.clone(),
-            "https://ghe.example/web",
-            "https://ghe.example/service/v3",
-            repo.url(),
-        ),
-    );
+    crate::testutil::on_second_github_profile(&mut s, REPO, dir.path());
+    // The branch is pushed to the local rehearsal repository (no forge principal).
+    s.resolved_repos
+        .get_mut(&s.repo_name(REPO))
+        .unwrap()
+        .clone_url = repo.url().into();
     let gh = Github::new(&repo, &s);
-    let err = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
+    let batch = open(&gh, &s, &bus, REPO, repo.members.clone(), false)
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
-    assert!(read(&bus, REPO, 1).await.is_err(), "no intent was saved");
-    assert!(repo.head("codex/batch-hgl-ai-1").is_none(), "no push");
-    assert_eq!(gh.writes.lock().unwrap().creates, 0);
+        .unwrap();
+    assert_eq!(batch.draft_pr, Some(DRAFT));
+    assert_eq!(
+        repo.head("codex/batch-hgl-ai-1").as_deref(),
+        Some(batch.tip.as_str())
+    );
+    let writes = gh.writes.lock().unwrap();
+    assert_eq!(writes.creates, 1);
+    assert!(writes.profile_calls > 0);
+    assert_eq!(
+        writes.profile_calls, writes.calls,
+        "every call to the profile's API"
+    );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_hold_preserves_until_before_github_access() {
     let Some(hub) = hub() else { return };
@@ -474,6 +521,7 @@ async fn batch_orders_two_parent_commits_and_skips_a_conflict() {
     assert!(stale.is_err());
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_restarts_and_carries_only_with_green_ci() {
     let Some(hub) = hub() else { return };
@@ -557,7 +605,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
         Some(Verdict::Findings)
     );
     gh.writes.lock().unwrap().comments.push(json!({
-        "pr": 1,
+        "id": 1000, "pr": 1,
         "user": {"login":"foreign"},
         "body": format!(
             "[{}] Sent back: {REPO}#1 at {}\n\nBatch 1 (#99), reviewed at `{}`. Fix the findings on this PR and send Ready for a focused single-PR re-review.\n",
@@ -651,6 +699,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_refuses_push_between_member_checks_and_publication() {
     let Some(hub) = hub() else { return };
@@ -695,6 +744,7 @@ async fn batch_rejects_stacked_members_in_either_order() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     let Some(hub) = hub() else { return };
@@ -770,6 +820,7 @@ async fn batch_can_drop_several_findings_and_review_an_undrafted_tip() {
     assert_eq!(gh.writes.lock().unwrap().posts, 2);
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned() {
     let Some(hub) = hub() else { return };
@@ -831,4 +882,122 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
         notes.is_empty(),
         "no note should be published at a superseded head"
     );
+}
+
+/// r6 5868 item 4 and #920: the preflight checks the login of the repository provider's
+/// writer, and the Git push is made as that same principal (its own credential where it has
+/// one); on a second GitHub profile both are that profile's. A remote, profile or provider it
+/// cannot push to as that principal is `cannot satisfy` before any request.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn batch_checks_the_account_that_writes() {
+    use crate::testutil::{PROFILE_API, PROFILE_TOKEN, on_forgejo, on_second_github_profile};
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let base = {
+        let mut s = crate::testutil::settings();
+        s.repos.push(REPO.into());
+        s.clone_url = format!("https://github.com/{}.git", s.full(REPO));
+        s
+    };
+    let writer = base.note_authors[0].clone();
+    let user = |login: &str| {
+        crate::exec::fake::FakeGh::default().on("user", &json!({"login": login}).to_string())
+    };
+    let preflight = async |s: &Settings, gh: &crate::exec::fake::FakeGh| {
+        let service = Service {
+            gh,
+            settings: s,
+            bus: &bus,
+            repo: REPO,
+        };
+        let checked = service.writer_preflight().await;
+        checked.and_then(|()| service.push_credential())
+    };
+    let unsupported = |r: Result<Option<String>>| {
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    };
+
+    // The executor's principal at the default API: its login and its push.
+    let gh = user(&writer);
+    assert_eq!(preflight(&base, &gh).await.unwrap(), None);
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    assert!(tokens.iter().all(|(_, t)| t.is_none()), "{tokens:?}");
+    // A writer who is not a note author is refused.
+    assert!(preflight(&base, &user("stranger")).await.is_err());
+
+    // The repository's own credential (#831): the login read, the API writes and the push are
+    // all made as it, one principal.
+    let dir = tempfile::tempdir().unwrap();
+    let mut own = base.clone();
+    let token = dir.path().join("own.token");
+    std::fs::write(&token, "own-writer-token\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    own.repo_credentials.insert(
+        REPO.into(),
+        crate::forge::RoleCredential {
+            role: None,
+            token_file: Some(token),
+            landing_token_file: None,
+        },
+    );
+    let gh = user(&writer);
+    assert_eq!(
+        preflight(&own, &gh).await.unwrap().as_deref(),
+        Some("own-writer-token")
+    );
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    assert!(
+        tokens
+            .iter()
+            .all(|(_, t)| t.as_deref() == Some("own-writer-token")),
+        "{tokens:?}"
+    );
+
+    // r6 5984 finding 2: the Git push must reach this repository; an SSH, other-repository
+    // or other-host destination is refused before any request.
+    for url in [
+        format!("git@github.com:{}.git", base.full(REPO)),
+        "https://github.com/someone/else.git".to_string(),
+        format!("https://git.example.test/{}.git", base.full(REPO)),
+    ] {
+        let mut s = base.clone();
+        s.clone_url = url.clone();
+        let gh = user(&writer);
+        unsupported(preflight(&s, &gh).await);
+        assert!(gh.calls().is_empty(), "{url}");
+    }
+
+    // A second GitHub profile: its writer's login, read from its API with its credential,
+    // and its push made with that credential.
+    let mut profile = base.clone();
+    on_second_github_profile(&mut profile, REPO, dir.path());
+    let gh = user(&writer);
+    assert_eq!(
+        preflight(&profile, &gh).await.unwrap().as_deref(),
+        Some(PROFILE_TOKEN)
+    );
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    for (call, token) in &tokens {
+        assert!(call.contains(PROFILE_API), "{call}");
+        assert_eq!(token.as_deref(), Some(PROFILE_TOKEN), "{call}");
+    }
+    // That profile without its own credential has no known principal for a push.
+    profile.repo_credentials.clear();
+    let gh = user(&writer);
+    unsupported(preflight(&profile, &gh).await);
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+
+    // Forgejo: its provider answers that it cannot push as its writer; nothing goes to GitHub.
+    let mut forgejo = base.clone();
+    on_forgejo(&mut forgejo, REPO, dir.path());
+    let gh = user(&writer);
+    unsupported(preflight(&forgejo, &gh).await);
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }

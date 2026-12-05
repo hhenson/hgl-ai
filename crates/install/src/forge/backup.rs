@@ -212,10 +212,6 @@ pub fn spawn_quiesce_watchdog_for(
     )))
 }
 
-fn recover_stale_quiesce_state(sys: &dyn System, quiesce_dir: &Path) -> Result<()> {
-    recover_stale_quiesce_state_with(sys, quiesce_dir, Path::new("/proc"))
-}
-
 fn recover_stale_quiesce_state_with(
     sys: &dyn System,
     quiesce_dir: &Path,
@@ -287,6 +283,7 @@ fn is_nats_cmd(comm: &str, cmdline: &[String]) -> bool {
             == Some("nats-server")
 }
 
+#[cfg(target_os = "linux")]
 fn extract_nats_store_dir(cmdline: &[String]) -> Option<PathBuf> {
     let mut conf_path: Option<PathBuf> = None;
     let mut iter = cmdline.iter().skip(1);
@@ -317,13 +314,13 @@ fn extract_nats_store_dir(cmdline: &[String]) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn proc_owner(proc_pid: &Path) -> Option<(u32, u32)> {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::metadata(proc_pid).ok().map(|m| (m.uid(), m.gid()))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn store_blocks_foreign_uid(
     canon_store: &Path,
     proc_uid: u32,
@@ -350,6 +347,7 @@ fn store_blocks_foreign_uid(
 }
 
 /// Positively verify `pid` from `<store>/nats.pid` is a `nats-server` owning `store`.
+#[cfg(target_os = "linux")]
 fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> Result<()> {
     let canon_store = std::fs::canonicalize(store).map_err(|e| {
         other(format!(
@@ -388,6 +386,7 @@ fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcStatus {
     Reaped,
@@ -396,6 +395,7 @@ enum ProcStatus {
     Ambiguous,
 }
 
+#[cfg(target_os = "linux")]
 fn parse_proc_status(proc_pid: &Path) -> ProcStatus {
     match std::fs::read_to_string(proc_pid.join("status")) {
         Ok(status) => {
@@ -435,6 +435,7 @@ fn parse_proc_status(proc_pid: &Path) -> ProcStatus {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn proc_exited(proc_pid: &Path) -> bool {
     matches!(
         parse_proc_status(proc_pid),
@@ -442,6 +443,7 @@ fn proc_exited(proc_pid: &Path) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
 fn proc_disjoint_foreign(
     proc_pid: &Path,
     canon_store: &Path,
@@ -452,22 +454,15 @@ fn proc_disjoint_foreign(
     if canon_configured.is_some_and(|other_sd| other_sd != canon_store) {
         return true;
     }
-    #[cfg(unix)]
-    {
-        !configured.is_some_and(|sd| sd.starts_with(canon_store))
-            && self_uid.is_some_and(|su| {
-                proc_owner(proc_pid)
-                    .is_some_and(|(pu, pg)| store_blocks_foreign_uid(canon_store, pu, pg, su))
-            })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (proc_pid, configured, self_uid);
-        false
-    }
+    !configured.is_some_and(|sd| sd.starts_with(canon_store))
+        && self_uid.is_some_and(|su| {
+            proc_owner(proc_pid)
+                .is_some_and(|(pu, pg)| store_blocks_foreign_uid(canon_store, pu, pg, su))
+        })
 }
 
 /// Verify via `proc_root` (`/proc`) that no other process holds descriptors or is configured to write `store`.
+#[cfg(target_os = "linux")]
 fn verify_cold_store_via_proc(
     proc_root: &Path,
     store: &Path,
@@ -487,10 +482,7 @@ fn verify_cold_store_via_proc(
         ))
     })?;
     let self_pid = std::process::id();
-    #[cfg(unix)]
     let self_uid = proc_owner(&proc_root.join(self_pid.to_string())).map(|(u, _)| u);
-    #[cfg(not(unix))]
-    let self_uid: Option<u32> = None;
     let mut active = Vec::new();
     for entry_res in entries {
         let entry = entry_res.map_err(|e| {
@@ -621,8 +613,9 @@ fn snapshot_hub_store(
     staging: &Path,
     archive: &Path,
     store: &Path,
+    proc_root: &Path,
 ) -> Result<()> {
-    recover_stale_quiesce_state(sys, quiesce_dir)?;
+    recover_stale_quiesce_state_with(sys, quiesce_dir, proc_root)?;
     let pid_file = crate::nats::pid_path(store);
     if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
@@ -634,8 +627,8 @@ fn snapshot_hub_store(
         run_ok(sys, &Cmd::new("kill").args(["-0", &pid_str]))?;
         #[cfg(target_os = "linux")]
         {
-            verify_pid_is_store_nats_server(Path::new("/proc"), pid, store)?;
-            verify_cold_store_via_proc(Path::new("/proc"), store, Some(pid))?;
+            verify_pid_is_store_nats_server(proc_root, pid, store)?;
+            verify_cold_store_via_proc(proc_root, store, Some(pid))?;
         }
         let snap_dir = staging.join("hub-snapshot");
         sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
@@ -688,7 +681,7 @@ fn snapshot_hub_store(
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    verify_cold_store_via_proc(Path::new("/proc"), store, None)?;
+    verify_cold_store_via_proc(proc_root, store, None)?;
     #[cfg(not(target_os = "linux"))]
     {
         let out = sys
@@ -757,6 +750,19 @@ pub fn backup_at(
     hub_store_override: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>> {
+    backup_at_with_proc(sys, f, hub_store_override, now, Path::new("/proc"))
+}
+
+/// [`backup_at`] with an explicit procfs root for the quiesce and cold-store PID scans. The unit
+/// tests pass a fake procfs so they never depend on processes running on the host; production and
+/// the path-gated integration tier use the real `/proc`.
+fn backup_at_with_proc(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    hub_store_override: Option<&Path>,
+    now: DateTime<Utc>,
+    proc_root: &Path,
+) -> Result<Vec<String>> {
     let s = f
         .server
         .as_ref()
@@ -809,7 +815,7 @@ pub fn backup_at(
         )));
     }
 
-    recover_stale_quiesce_state(sys, &dump_dir)?;
+    recover_stale_quiesce_state_with(sys, &dump_dir, proc_root)?;
     sys.remove_dir_all(&staging).map_err(io_at(&staging))?;
     sys.mkdir(&staging).map_err(io_at(&staging))?;
     sys.chmod(&staging, 0o700).map_err(io_at(&staging))?;
@@ -901,7 +907,7 @@ pub fn backup_at(
 
     let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
         let staged_hub = staging.join(&hub_name);
-        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store)?;
+        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store, proc_root)?;
         sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
@@ -1620,7 +1626,10 @@ hub_store_dir = "{d}/hub-store"
         let t0 = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let lines = backup_at(&sys, &f, None, t0).unwrap();
+        // Fake procfs root: the cold-store scan must not depend on processes running on the host.
+        let proc_root = dir.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let lines = backup_at_with_proc(&sys, &f, None, t0, &proc_root).unwrap();
         assert!(
             lines
                 .iter()
@@ -1710,7 +1719,10 @@ hub_store_dir = "{d}/hub-store"
         });
 
         let t0 = Utc::now();
-        assert!(backup_at(&sys, &f, None, t0).is_err());
+        // Fake procfs root: the cold-store scan must not depend on processes running on the host.
+        let proc_root = dir.path().join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        assert!(backup_at_with_proc(&sys, &f, None, t0, &proc_root).is_err());
         assert!(!dir.path().join("forge/backup/latest.json").exists());
 
         // Remote doctor check inspects off-host manifest and archives over ssh.
@@ -1828,7 +1840,7 @@ hub_store_dir = "{d}/hub-store"
         let _ = s;
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn proc_quiesce_verification_rejects_recycled_pids_inaccessible_nats_and_hidepid() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};

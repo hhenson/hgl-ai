@@ -20,9 +20,13 @@ use super::super::replies::marker;
 use super::super::store::{
     BumpBinding, IntakeRecord, MemoryReleaseStore, ReleaseLease, ReleaseStore,
 };
+use super::super::version::VersionRecord;
 use super::super::{AttemptState, History, PrepareOpts, ReleaseBackRecord};
 use super::{GitFixture, ScriptedPort, fixed_time, run_git, seed_cutover_baseline, test_identity};
 use crate::{Error, Result};
+
+/// Slice 4c: FORGE-17 and FORGE-12 on the hub, over this module's harness.
+mod version;
 
 const REPLY_AUTHOR: &str = "release-app[bot]";
 const PUBLIC_ISSUE: u64 = 501;
@@ -249,6 +253,8 @@ struct CrashStore {
     after: AtomicBool,
     /// A successor takes the lease over right before this write number (1-based; 0 never).
     take_over_at: AtomicUsize,
+    version_writes: AtomicUsize,
+    version_crash_at: AtomicUsize,
 }
 
 impl CrashStore {
@@ -333,6 +339,37 @@ impl ReleaseStore for CrashStore {
 
     fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>> {
         self.inner.load_intake(repo)
+    }
+
+    fn load_version<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(VersionRecord, u64)>>> {
+        self.inner.load_version(repo)
+    }
+
+    /// Version writes crash at `version_crash_at`, before or (with `after`) after the write.
+    fn save_version<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a VersionRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let n = self.version_writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.version_crash_at.load(Ordering::SeqCst) {
+                self.version_crash_at.store(0, Ordering::SeqCst);
+                if self.after.load(Ordering::SeqCst) {
+                    self.inner
+                        .save_version(repo, record, expected_revision)
+                        .await?;
+                }
+                return Err(crate::invalid("scripted crash"));
+            }
+            self.inner
+                .save_version(repo, record, expected_revision)
+                .await
+        })
     }
 }
 

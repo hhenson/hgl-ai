@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::Lander;
 use crate::gate::LandedMerge;
 use crate::lock::LandLock;
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 use crate::store;
 use crate::{Result, state};
 
@@ -278,7 +278,7 @@ pub(crate) async fn fault(bus: &Bus, what: &str) -> Result<()> {
 }
 
 /// A blind write, for a test to set the hub up.
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -> Result<()> {
     let text = serde_json::to_string(p).expect("a landing record encodes");
     store::put_latest(bus, &key(repo, pr), &text).await?;
@@ -286,7 +286,7 @@ pub(crate) async fn put_for_test(bus: &Bus, repo: &str, pr: u64, p: &Progress) -
 }
 
 /// A blind delete, for a test to set the hub up.
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn delete_for_test(bus: &Bus, repo: &str, pr: u64) -> Result<()> {
     bus.state_del(&key(repo, pr)).await?;
     Ok(())

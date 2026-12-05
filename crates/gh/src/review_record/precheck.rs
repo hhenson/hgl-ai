@@ -7,11 +7,9 @@ use hgl_ai_bus::{Bus, BusError, StreamNote};
 use hgl_ai_proto::precheck::{RuleCounters, valid_rule_id};
 use hgl_ai_proto::{DisputeOutcome, Kind, Note, ReviewReceipt, Seat, SendbackClass};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::list;
-use crate::exec::Gh;
+use crate::forge::Forge;
 use crate::lock::LandLock;
 use crate::routing::{CheckRequest, routed_id};
 use crate::{Result, Settings, bot, invalid};
@@ -438,38 +436,26 @@ struct Prediction {
 type Locations = BTreeSet<(String, u64)>;
 
 async fn bot_locations(
-    gh: &impl Gh,
+    forge: &impl Forge,
     s: &Settings,
-    full: &str,
+    repo: &str,
     pr: u64,
     at: DateTime<Utc>,
 ) -> Result<BTreeMap<String, Locations>> {
     let mut found: BTreeMap<String, Locations> = BTreeMap::new();
-    let path = format!("repos/{full}/pulls/{pr}/comments?per_page=100");
-    for comment in list(gh, &path, "bot inline findings").await? {
-        let text = |field| comment.get(field).and_then(Value::as_str);
-        let number = |field| comment.get(field).and_then(Value::as_u64);
-        if bot::is_bot(
-            comment
-                .pointer("/user/login")
-                .and_then(Value::as_str)
-                .unwrap_or(""),
-            &s.review_bot,
-        ) && text("created_at")
-            .and_then(crate::table::parse_time)
-            .is_some_and(|time| time <= at)
-            && number("in_reply_to_id").is_none()
-            && let (Some(head), Some(file), Some(line)) = (
-                text("original_commit_id"),
-                text("path"),
-                number("original_line"),
-            )
-            && hgl_ai_proto::check_head(head).is_ok()
+    for comment in forge.inline_comments(repo, pr).await? {
+        if bot::is_bot(&comment.author, &s.review_bot)
+            && comment
+                .created_at
+                .as_deref()
+                .and_then(crate::table::parse_time)
+                .is_some_and(|time| time <= at)
+            && !comment.reply
+            && let (Some(head), Some(file), Some(line)) =
+                (comment.commit, comment.path, comment.line)
+            && hgl_ai_proto::check_head(&head).is_ok()
         {
-            found
-                .entry(head.into())
-                .or_default()
-                .insert((file.into(), line));
+            found.entry(head).or_default().insert((file, line));
         }
     }
     Ok(found)
@@ -674,7 +660,7 @@ fn score(
 }
 
 pub(super) async fn landed(
-    gh: &impl Gh,
+    forge: &impl Forge,
     s: &Settings,
     bus: &Bus,
     lock: &LandLock,
@@ -730,7 +716,7 @@ pub(super) async fn landed(
         }
     }
     let locations = if models.iter().any(|(_, _, shadow)| *shadow) {
-        bot_locations(gh, s, &full, pr, at).await?
+        bot_locations(forge, s, repo, pr, at).await?
     } else {
         BTreeMap::new()
     };

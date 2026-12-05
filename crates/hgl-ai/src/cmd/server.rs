@@ -14,6 +14,14 @@ pub struct Args {
 enum Sub {
     /// Install nats-server, its configuration and token, and the hub service; provision the hub.
     Install(Box<InstallArgs>),
+    /// Run and provision the hub under its service manager.
+    #[command(hide = true)]
+    Run {
+        #[arg(long, value_name = "FILE")]
+        nats_server: std::path::PathBuf,
+        #[arg(long, value_name = "FILE")]
+        nats_conf: std::path::PathBuf,
+    },
     /// Start the hub services.
     Start {
         /// Print the root steps of a system install; run none.
@@ -301,6 +309,21 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 .await
                 .map_err(lift)?;
         }
+        Sub::Run {
+            nats_server,
+            nats_conf,
+        } => {
+            server::run_hub(
+                &BusHub,
+                &ctx.load_config()?,
+                &real,
+                &nats_server,
+                &nats_conf,
+                std::time::Duration::from_secs(install::HUB_WAIT_SECS),
+            )
+            .await
+            .map_err(lift)?;
+        }
         Sub::Start { print_root_steps } if server_user(&real).is_some() => {
             if let Some(s) =
                 install::system::control(&real, "start", print_root_steps).map_err(lift)?
@@ -332,7 +355,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 rotate,
                 dry_run,
             } => {
-                server::user_add(pick(dry_run), &name, role, nkey.as_deref(), rotate)
+                server::user_add(pick(dry_run), &BusHub, &name, role, nkey.as_deref(), rotate)
+                    .await
                     .map_err(lift)?;
             }
             UserCmd::List => {

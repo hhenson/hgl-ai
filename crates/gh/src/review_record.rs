@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::{self, Gh};
+use crate::forge::{Forge, ReviewEvent};
 use crate::landing::LandedMerge;
 use crate::table::parse_time;
 use crate::{Result, Settings, invalid, routing, state};
@@ -60,7 +61,7 @@ pub(crate) fn label_tier(pr: &Value) -> Option<u8> {
 
 // Pagination captures only bounded stdout. Discard external diagnostics and JSON errors
 // here so no title, branch, body, or API response is copied into a landing or status error.
-async fn list<G: Gh>(gh: &G, path: &str, what: &str) -> Result<Vec<Value>> {
+pub(crate) async fn list<G: Gh>(gh: &G, path: &str, what: &str) -> Result<Vec<Value>> {
     const MAX_BYTES: usize = 16 << 20;
     let fail = || invalid(format!("could not read {what} for the review record"));
     let raw = gh.read_bounded(path, true, MAX_BYTES).await.map_err(|e| {
@@ -83,22 +84,21 @@ fn before(value: &str, cutoff: DateTime<Utc>) -> Option<DateTime<Utc>> {
 
 fn comment_metrics(
     s: &Settings,
-    comments: &[Value],
-    reviews: &[Value],
+    comments: &[Comment],
+    reviews: &[ReviewEvent],
     merged_at: DateTime<Utc>,
     record: &mut ReviewRecord,
 ) {
     let mut ready_at = None;
     let mut reviewed = HashSet::new();
     for review in reviews {
-        let review_at = review.get("submitted_at").and_then(Value::as_str);
-        let who = review
-            .pointer("/user/login")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if bot::is_bot(who, &s.review_bot)
-            && review_at.and_then(|at| before(at, merged_at)).is_some()
-            && let Some(head) = review.get("commit_id").and_then(Value::as_str)
+        if bot::is_bot(&review.author, &s.review_bot)
+            && review
+                .submitted_at
+                .as_deref()
+                .and_then(|at| before(at, merged_at))
+                .is_some()
+            && let Some(head) = review.commit.as_deref()
             && check_head(head).is_ok()
         {
             reviewed.insert(head.to_owned());
@@ -107,8 +107,7 @@ fn comment_metrics(
     }
 
     let mut summaries = HashSet::new();
-    for value in comments {
-        let comment = Comment::from_rest(value);
+    for comment in comments {
         let Some(at) = before(&comment.created_at, merged_at) else {
             continue;
         };
@@ -208,8 +207,11 @@ struct LandingReview<'a> {
     receipts: &'a [(u64, ReviewReceipt)],
 }
 
-pub(crate) async fn landed_line<G: Gh>(
-    gh: &G,
+/// The `landed.log` line of a confirmed merge, with its review record. The pull request's
+/// comments, reviews and inline review comments are read through the repository's forge
+/// (FORGE-2, #926).
+pub(crate) async fn landed_line<F: Forge>(
+    forge: &F,
     s: &Settings,
     bus: &Bus,
     repo: &str,
@@ -224,21 +226,11 @@ pub(crate) async fn landed_line<G: Gh>(
     let Some(at) = merge.merged_at else {
         return Ok(record.line(&hgl_ai_proto::utc_now_stamp(), repo, pr, merge.merge()));
     };
-    let full = s.full(repo);
-    let comments = format!("repos/{full}/issues/{pr}/comments?per_page=100");
-    let reviews = format!("repos/{full}/pulls/{pr}/reviews?per_page=100");
-    let (comments, reviews, (turns, receipts)) = tokio::try_join!(
-        list(gh, &comments, "PR comments"),
-        async {
-            if s.review_bot.is_empty() {
-                Ok(Vec::new())
-            } else {
-                list(gh, &reviews, "PR reviews").await
-            }
-        },
+    let (activity, (turns, receipts)) = tokio::try_join!(
+        forge.review_activity(repo, pr, !s.review_bot.is_empty()),
         review_notes(bus, s, repo, pr, merge.review_tier, at),
     )?;
-    comment_metrics(s, &comments, &reviews, at, &mut record);
+    comment_metrics(s, &activity.comments, &activity.reviews, at, &mut record);
     record.reviewer_turns = turns;
     let evidence = LandingReview {
         repo,
@@ -247,7 +239,7 @@ pub(crate) async fn landed_line<G: Gh>(
         at,
         receipts: &receipts,
     };
-    record.precheck = precheck::landed(gh, s, bus, lock, &evidence)
+    record.precheck = precheck::landed(forge, s, bus, lock, &evidence)
         .await?
         .map(|ledger| PrecheckSummary {
             rounds: ledger.rounds,
@@ -316,6 +308,16 @@ mod tests {
         };
         let reviews: Vec<Value> =
             serde_json::from_str(&crate::testutil::fixture("reviews-findings.json")).unwrap();
+        let text = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_owned);
+        let reviews: Vec<ReviewEvent> = reviews
+            .iter()
+            .map(|r| ReviewEvent {
+                author: text(r, "/user/login").unwrap_or_default(),
+                commit: text(r, "/commit_id"),
+                submitted_at: text(r, "/submitted_at"),
+            })
+            .collect();
+        let comments: Vec<Comment> = comments.iter().map(Comment::from_rest).collect();
         comment_metrics(
             &s,
             &comments,

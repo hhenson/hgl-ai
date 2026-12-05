@@ -1,6 +1,4 @@
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::time::Instant;
 
 use crate::cmd::precheck::judgement::Coordinator;
 use hgl_ai_config::Config;
@@ -426,60 +424,16 @@ async fn judgement_rechecks_trusted_ready_before_and_after_a_model_turn() {
 }
 
 struct Hub {
-    child: Child,
-    _scratch: tempfile::TempDir,
+    _inner: hgl_ai_test_hub::TestHub,
     url: String,
 }
 
-impl Drop for Hub {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 fn hub() -> Option<Hub> {
-    let Some(program) = std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join("nats-server"))
-        .find(|path| path.is_file())
-    else {
-        eprintln!("skipped: nats-server is not on PATH");
-        return None;
-    };
-    let scratch = tempfile::tempdir().unwrap();
-    let child = Command::new(program)
-        .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
-        .arg(scratch.path().join("store"))
-        .arg("--ports_file_dir")
-        .arg(scratch.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let ports = scratch
-        .path()
-        .join(format!("nats-server_{}.ports", child.id()));
-    let mut hub = Hub {
-        child,
-        _scratch: scratch,
-        url: String::new(),
-    };
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let info = std::fs::read_to_string(&ports)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        if let Some(url) = info.as_ref().and_then(|v| v["nats"][0].as_str()) {
-            hub.url = url.into();
-            return Some(hub);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "nats-server did not report its port"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let inner = hgl_ai_test_hub::HubOptions::flags()
+        .require(cfg!(feature = "integration-tests"))
+        .try_start()?;
+    let url = inner.url().to_string();
+    Some(Hub { _inner: inner, url })
 }
 
 async fn bus(hub: &Hub) -> Bus {

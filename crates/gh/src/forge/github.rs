@@ -20,10 +20,16 @@ use crate::{Error, Result, invalid, redacted_gh_error};
 use super::{
     ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState,
-    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
+    ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
+    TierPullSnapshot,
 };
 
+mod backlog;
+mod intake;
+mod reads;
+pub(crate) use reads::{FILE_MAX, gitlink_of, main_head_at, repo_file_of};
+pub(crate) mod round;
 mod write;
 
 /// GitHub's first comparison page lists at most this many files.
@@ -69,6 +75,9 @@ const CLOSING_ISSUES: &str =
   } }
 }";
 
+/// The most every page of one check listing may read together.
+const CHECKS_MAX: usize = 8 << 20;
+
 /// Characters of a GitHub error message shown in a merge diagnostic line.
 const SHOWN: usize = 200;
 
@@ -84,6 +93,24 @@ fn decode<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T> {
         what: what.into(),
         msg: e.to_string(),
     })
+}
+
+/// Web URL of an issue on GitHub.
+pub(crate) fn issue_url(resolved: &ResolvedRepo, number: u64) -> String {
+    format!(
+        "{}/{}/issues/{number}",
+        resolved.web_base.trim_end_matches('/'),
+        resolved.full_name()
+    )
+}
+
+/// Web URL of a pull request on GitHub.
+pub(crate) fn pr_url(resolved: &ResolvedRepo, number: u64) -> String {
+    format!(
+        "{}/{}/pull/{number}",
+        resolved.web_base.trim_end_matches('/'),
+        resolved.full_name()
+    )
 }
 
 pub(crate) fn is_default_api_base(api_base: &str) -> bool {
@@ -669,6 +696,7 @@ pub(crate) fn parse_review_threads_for(
                 id,
                 resolved,
                 first_comment,
+                seen: None,
             });
         }
     }
@@ -706,7 +734,7 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 /// Opens the file nonblocking on Unix so a FIFO or special file cannot hang before the
 /// handle metadata check, validates `is_file()` + mode `0600` + size on that open handle,
 /// and bounds the read to 4097 bytes.
-fn read_role_token(path: &std::path::Path) -> Result<String> {
+pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
     use std::io::Read as _;
     const MAX_TOKEN_BYTES: u64 = 4096;
     let err = || Error::Auth("could not read forge role credential".into());
@@ -838,6 +866,66 @@ impl<G: Gh> Gh for ScopedGh<'_, G> {
     }
 }
 
+/// The GitHub provider's fleet-wide reads (FORGE-2, 2b): one batched GraphQL query per
+/// round across the configured repositories, under the coordinator's reserve.
+pub(crate) struct GithubFleet<'a, G> {
+    gh: &'a G,
+    /// The settings with only the GitHub-served repositories.
+    settings: crate::Settings,
+    /// The role token the subset's repositories share, if one is configured.
+    read_token: Option<String>,
+}
+
+impl<'a, G> GithubFleet<'a, G> {
+    /// The reader for `settings.repos`, all served under `credential`.
+    pub(crate) fn new(
+        gh: &'a G,
+        settings: crate::Settings,
+        credential: &RoleCredential,
+    ) -> Result<Self> {
+        let read_token = match &credential.token_file {
+            Some(path) => Some(read_role_token(path)?),
+            None => None,
+        };
+        Ok(Self {
+            gh,
+            settings,
+            read_token,
+        })
+    }
+
+    /// The executor under the subset's principal.
+    fn scoped(&self) -> ScopedGh<'_, G> {
+        ScopedGh {
+            gh: self.gh,
+            token: self.read_token.as_deref(),
+        }
+    }
+}
+
+impl<G: Gh> super::FleetReads for GithubFleet<'_, G> {
+    async fn open_pull_requests(&self) -> Result<super::Round> {
+        let batch = round::read_batch(&self.scoped(), &self.settings).await?;
+        round::parse_round(&batch, &self.settings.repos)
+    }
+
+    async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
+        backlog::read(&self.scoped(), &self.settings, now).await
+    }
+
+    async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
+        intake::read(&self.scoped(), &self.settings, from).await
+    }
+
+    async fn check_access(&self) -> Result<()> {
+        exec::check_auth(&self.scoped()).await
+    }
+
+    async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
+        round::graphql_reset(&self.scoped()).await
+    }
+}
+
 struct TierPrCount {
     base_sha: String,
     head_sha: String,
@@ -850,6 +938,8 @@ pub struct GithubForge<'a, G> {
     resolved: ResolvedRepo,
     credential: RoleCredential,
     read_token: Option<String>,
+    /// The read allowance kept back from paginated GraphQL reads.
+    reserve: Option<u64>,
     /// Last observed PR file count per `(repo, number)` from `tier_pull`, used internally by
     /// `pull_diff_stats` to enforce GitHub's 300-file completeness rule without extra round-trips.
     tier_pr_counts: Mutex<BTreeMap<(String, u64), TierPrCount>>,
@@ -887,8 +977,15 @@ impl<'a, G> GithubForge<'a, G> {
             resolved: normalized,
             credential,
             read_token,
+            reserve: None,
             tier_pr_counts: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Keep `floor` of the read allowance back from paginated reads.
+    pub fn with_reserve(mut self, floor: u64) -> Self {
+        self.reserve = Some(floor);
+        self
     }
 
     #[cfg(test)]
@@ -899,6 +996,7 @@ impl<'a, G> GithubForge<'a, G> {
             resolved: legacy_resolved_repo(owner, "repo", &clone_url),
             credential: RoleCredential::default(),
             read_token: None,
+            reserve: None,
             tier_pr_counts: Mutex::new(BTreeMap::new()),
         }
     }
@@ -982,7 +1080,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 return Err(resp(relative, "empty response page"));
             }
             pages.extend(decoded);
-            next = headers.and_then(exec::next_link);
+            next = exec::next_link(headers)?;
             if let Some(n) = &next
                 && !continuation_in_scope(api_base, n)
             {
@@ -996,11 +1094,6 @@ impl<G: Gh> GithubForge<'_, G> {
             }
         }
         Ok(pages)
-    }
-
-    pub(crate) async fn authenticated_login(&self) -> Result<String> {
-        let user = self.get("user").await?;
-        Ok(user["login"].as_str().unwrap_or("").to_owned())
     }
 
     pub(crate) async fn issue_comments_raw(&self, repo: &str, number: u64) -> Result<Vec<Value>> {
@@ -1054,7 +1147,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 return Err(invalid("empty bounded GitHub page"));
             }
             text.push_str(body);
-            let Some(url) = headers.and_then(exec::next_link) else {
+            let Some(url) = exec::next_link(headers)? else {
                 return Ok(text);
             };
             if !continuation_in_scope(api_base, &url) {
@@ -1063,6 +1156,12 @@ impl<G: Gh> GithubForge<'_, G> {
             next = url;
         }
         Err(Error::ResponseTooLarge)
+    }
+
+    /// Every page of a bounded paginated read, each as returned.
+    async fn bounded_value_pages(&self, relative: &str, max: usize) -> Result<Vec<Value>> {
+        let body = self.read_bounded_pages(relative, max).await?;
+        exec::parse_stream(relative, &body)
     }
 
     async fn bounded_pages<T: DeserializeOwned>(&self, relative: &str) -> Result<Vec<T>> {
@@ -1676,16 +1775,41 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             other => other,
         };
         let pages = self
-            .get_pages(&format!(
-                "repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"
-            ))
+            .bounded_value_pages(
+                &format!("repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"),
+                CHECKS_MAX,
+            )
             .await
             .map_err(safe_error)?;
+        // Checks at `head` are checks of `head`: every run and status page must name it; one
+        // naming another commit, or none, is refused.
+        if pages.iter().any(|page| {
+            page["check_runs"].as_array().is_some_and(|runs| {
+                runs.iter().any(|run| {
+                    !run["head_sha"]
+                        .as_str()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+                })
+            })
+        }) {
+            return Err(resp("check runs", "a check run of another commit"));
+        }
         let mut checks = parse_latest_checks_pages(&pages).map_err(safe_error)?;
         let status_pages = self
-            .get_pages(&format!("repos/{r}/commits/{head}/status?per_page=100"))
+            .bounded_value_pages(
+                &format!("repos/{r}/commits/{head}/status?per_page=100"),
+                CHECKS_MAX,
+            )
             .await
             .map_err(safe_error)?;
+        // A page that reports statuses must name `head`; any page naming another commit is
+        // refused. An empty page without a SHA contributes nothing to attribute.
+        if status_pages.iter().any(|page| match page["sha"].as_str() {
+            Some(sha) => !sha.eq_ignore_ascii_case(head),
+            None => page["statuses"].as_array().is_none_or(|s| !s.is_empty()),
+        }) {
+            return Err(resp("commit status", "a status page of another commit"));
+        }
         checks.extend(parse_commit_statuses_pages(&status_pages).map_err(safe_error)?);
         Ok(checks)
     }
@@ -1922,6 +2046,41 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
+    /// The review record's reads as they were before the port: the same calls, and the same
+    /// refusal for a page that does not read.
+    async fn review_activity(
+        &self,
+        repo: &str,
+        number: u64,
+        reviews: bool,
+    ) -> Result<ReviewActivity> {
+        let full = self.full(repo);
+        let comments = format!("repos/{full}/issues/{number}/comments?per_page=100");
+        let review_path = format!("repos/{full}/pulls/{number}/reviews?per_page=100");
+        let (comments, reviews) = tokio::try_join!(
+            crate::review_record::list(self.gh, &comments, "PR comments"),
+            async {
+                if reviews {
+                    crate::review_record::list(self.gh, &review_path, "PR reviews").await
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )?;
+        let text = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_owned);
+        Ok(ReviewActivity {
+            comments: comments.iter().map(Comment::from_rest).collect(),
+            reviews: reviews
+                .iter()
+                .map(|r| ReviewEvent {
+                    author: text(r, "/user/login").unwrap_or_default(),
+                    commit: text(r, "/commit_id"),
+                    submitted_at: text(r, "/submitted_at"),
+                })
+                .collect(),
+        })
+    }
+
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
         self.write_json("POST", &path, &serde_json::json!({"body": body}))
@@ -2097,6 +2256,85 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 status: safe_merge_status(&v).into(),
             },
         })
+    }
+
+    async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<super::OpenPullEvidence>> {
+        let endpoint = self.graphql_endpoint()?;
+        round::train_pulls(
+            &self.scoped_gh(),
+            &endpoint,
+            self.owner(),
+            repo,
+            self.reserve,
+        )
+        .await
+    }
+
+    async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<super::HeadCommit>> {
+        let endpoint = self.graphql_endpoint()?;
+        round::commit_evidence(&self.scoped_gh(), &endpoint, self.owner(), repo, sha).await
+    }
+
+    async fn issue(&self, repo: &str, number: u64) -> Result<Option<super::IssueSummary>> {
+        reads::issue(self, repo, number).await
+    }
+
+    async fn branch_pulls(
+        &self,
+        repo: &str,
+        branch: &str,
+        which: super::BranchPulls,
+    ) -> Result<Vec<super::BranchPull>> {
+        reads::branch_pulls(self, repo, branch, which).await
+    }
+
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<super::OpenPull>> {
+        reads::open_pulls(self, repo).await
+    }
+
+    async fn comment_records(&self, repo: &str, number: u64) -> Result<Vec<super::CommentRecord>> {
+        reads::comment_records(self, repo, number).await
+    }
+
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<super::PullIdentity> {
+        reads::pull_identity(self, repo, number).await
+    }
+
+    async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
+        reads::gitlink(self, repo, path, rev).await
+    }
+
+    async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<super::RepoFile>> {
+        reads::file_at(self, repo, path, rev).await
+    }
+
+    /// The reads the landed configuration made before the port (#926), bounds unchanged.
+    async fn config_main_head(&self, repo: &str) -> Result<String> {
+        let path = format!("repos/{}/git/ref/heads/main", self.full(repo));
+        let response = self.read_bounded(&path, super::CONFIG_MAIN_MAX).await?;
+        let reference: Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid GitHub main reference response"))?;
+        reference["object"]["sha"]
+            .as_str()
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("GitHub main reference has no valid commit"))
+    }
+
+    async fn config_commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        let path = format!("repos/{}/git/commits/{sha}", self.full(repo));
+        let response = self.read_bounded(&path, super::CONFIG_COMMIT_MAX).await?;
+        let commit: Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid GitHub merge commit response"))?;
+        parse_commit_parents(&commit, "git/commits")
+    }
+
+    async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
+        reads::moved_past(self, repo, merge, tip).await
+    }
+
+    async fn inline_comments(&self, repo: &str, number: u64) -> Result<Vec<super::InlineComment>> {
+        reads::inline_comments(self, repo, number).await
     }
 }
 

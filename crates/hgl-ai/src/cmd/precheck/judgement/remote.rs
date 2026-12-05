@@ -78,7 +78,7 @@ impl Runner for RemoteRunner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(super) fn scripted_timeout(timeout: Duration) -> RemoteRunner {
     RemoteRunner {
         timeout,
