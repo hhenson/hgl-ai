@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use reqwest::{Client, RequestBuilder, StatusCode, header::RETRY_AFTER};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ struct Metadata {
     event_payload: Marker,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Marker {
     pub event: String,
     pub question: String,
@@ -85,6 +85,104 @@ struct Page {
     next_cursor: String,
 }
 
+/// A Slack Web API refusal, classified by whether sending the same request
+/// again can succeed. The feed loop logs a permanent refusal once and
+/// acknowledges the message instead of retrying it forever.
+#[derive(Debug)]
+pub struct ApiError {
+    method: &'static str,
+    code: String,
+    permanent: bool,
+}
+
+impl ApiError {
+    fn new(method: &'static str, code: impl Into<String>, permanent: bool) -> Self {
+        Self {
+            method,
+            code: code.into(),
+            permanent,
+        }
+    }
+
+    fn transient(method: &'static str, code: &str) -> Self {
+        Self::new(method, code, false)
+    }
+
+    /// True when the error is a refusal an unchanged retry would repeat.
+    pub fn permanent(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<Self>()
+            .is_some_and(|error| error.permanent)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.method, self.code)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// Slack error codes that reject the same request however often it is retried.
+fn permanent_code(code: &str) -> bool {
+    const PERMANENT: &[&str] = &[
+        "access_denied",
+        "account_inactive",
+        "cant_delete_message",
+        "cant_update_message",
+        "channel_is_archived",
+        "channel_not_found",
+        "edit_window_closed",
+        "ekm_access_denied",
+        "file_deleted",
+        "file_not_found",
+        "invalid_arg_name",
+        "invalid_arguments",
+        "invalid_array_arg",
+        "invalid_auth",
+        "invalid_blocks",
+        "invalid_blocks_format",
+        "invalid_charset",
+        "invalid_form_data",
+        "invalid_json",
+        "invalid_name",
+        "invalid_post_type",
+        "invalid_payload",
+        "invalid_permissions",
+        "invalid_special_channel",
+        "invalid_token",
+        "invalid_types",
+        "is_archived",
+        "message_not_found",
+        "missing_scope",
+        "msg_too_long",
+        "no_permission",
+        "no_text",
+        "not_allowed_token_type",
+        "not_authed",
+        "not_in_channel",
+        "not_visible",
+        "restricted_action",
+        "team_access_not_granted",
+        "thread_not_found",
+        "token_expired",
+        "token_revoked",
+        "too_many_attachments",
+        "too_many_blocks",
+        "user_not_found",
+        "user_not_visible",
+    ];
+    PERMANENT.contains(&code)
+}
+
+/// HTTP statuses that reject the request itself. 408 and 429 stay retryable.
+fn permanent_status(status: StatusCode) -> bool {
+    status.is_client_error()
+        && status != StatusCode::REQUEST_TIMEOUT
+        && status != StatusCode::TOO_MANY_REQUESTS
+}
+
 impl Web {
     pub fn new(base: String, origins: Vec<String>, app: String, bot: String) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -117,7 +215,7 @@ impl Web {
         let response = request
             .send()
             .await
-            .map_err(|_| anyhow::anyhow!("{method}: request failed"))?;
+            .map_err(|_| ApiError::transient(method, "request failed"))?;
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             // Slack sends delta seconds. Keep the method unavailable to both loops.
             let now = Instant::now();
@@ -134,11 +232,12 @@ impl Web {
                 .or_insert(until);
             return Err(RetryAfter(until.saturating_duration_since(now)).into());
         }
-        ensure!(
-            response.status().is_success(),
-            "{method}: HTTP {}",
-            response.status()
-        );
+        if !response.status().is_success() {
+            let status = response.status();
+            return Err(
+                ApiError::new(method, format!("HTTP {status}"), permanent_status(status)).into(),
+            );
+        }
         let private_history = if method == "auth.test" {
             let scopes = response
                 .headers()
@@ -156,7 +255,7 @@ impl Web {
         let body: serde_json::Value = response
             .json()
             .await
-            .map_err(|_| anyhow::anyhow!("{method}: unreadable response"))?;
+            .map_err(|_| ApiError::transient(method, "unreadable response"))?;
         if body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             let code = body
                 .get("error")
@@ -167,13 +266,14 @@ impl Web {
                         && s.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
                 })
                 .unwrap_or("unknown_error");
-            bail!("{method}: {code}");
+            return Err(ApiError::new(method, code, permanent_code(code)).into());
         }
         ensure!(
             private_history,
             "the Slack bot token must be scoped to private channel history"
         );
-        serde_json::from_value(body).map_err(|_| anyhow::anyhow!("{method}: incomplete response"))
+        serde_json::from_value(body)
+            .map_err(|_| ApiError::transient(method, "incomplete response").into())
     }
 
     pub async fn identify(&self) -> Result<Bot> {
@@ -339,16 +439,19 @@ impl Web {
         blocks: &[Value],
     ) -> Result<()> {
         let method = "chat.update";
+        let mut request = json!({
+            "channel": channel, "ts": ts, "text": text, "mrkdwn": false, "parse": "none",
+            "metadata": Metadata { event_type: METADATA_TYPE.into(), event_payload: marker }
+        });
+        if !blocks.is_empty() {
+            request["blocks"] = json!(blocks);
+        }
         self.call::<Value>(
             method,
             self.client
                 .post(format!("{}/{method}", self.base))
                 .bearer_auth(&self.bot)
-                .json(&json!({
-                    "channel": channel, "ts": ts, "text": text, "mrkdwn": false, "parse": "none",
-                "blocks": blocks,
-                    "metadata": Metadata { event_type: METADATA_TYPE.into(), event_payload: marker }
-                })),
+                .json(&request),
         )
         .await?;
         Ok(())
@@ -441,5 +544,51 @@ impl Web {
             request = request.query(&[("cursor", cursor)]);
         }
         self.call(method, request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permanent_refusals_are_not_retried_and_transient_ones_are() {
+        for code in [
+            "invalid_blocks",
+            "invalid_blocks_format",
+            "msg_too_long",
+            "channel_not_found",
+            "not_in_channel",
+            "missing_scope",
+            "invalid_auth",
+        ] {
+            assert!(permanent_code(code), "{code}");
+        }
+        for code in [
+            "internal_error",
+            "service_unavailable",
+            "ratelimited",
+            "request_timeout",
+            "unknown_error",
+        ] {
+            assert!(!permanent_code(code), "{code}");
+        }
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+        ] {
+            assert!(permanent_status(status), "{status}");
+        }
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert!(!permanent_status(status), "{status}");
+        }
     }
 }
