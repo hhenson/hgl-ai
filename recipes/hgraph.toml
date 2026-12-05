@@ -34,6 +34,32 @@
 # Arrow (CI's no-Arrow configuration): win128's uv Python is 3.14, and the
 # pyarrow path needs 3.12. FetchContent downloads fmt, spdlog, simdjson and Catch2
 # at configure with the builder's Git.
+#
+# The release wheel (hgl-ai#1101): macOS and Windows build the core wheel with the
+# Python bindings, as release-wheels.yml does through release-platform-wheel.yml
+# (cp312 stable ABI), then run the Python suite on it as Linux does. Deliberate
+# differences from the release: no sccache (HGRAPH_ENABLE_COMPILER_CACHE=OFF; it
+# cannot write under the step profile, and a remote has none); the suite runs on
+# Python 3.12 only (the release tests 3.12, 3.13 and 3.14); no OpenSSL 3 pin, which
+# serves the web extension's curl and the core wheel does not build it; the build
+# runs at most 8 jobs on macOS (the release runner uses 1), 4 on Windows.
+#   macOS (wheel-macos, wheel-test-macos) needs an SDK prefix, because profiled
+#   steps have no network:
+#     [builder.sdk]
+#     hgraph-python = "~/sdk/hgraph-python"
+#   a venv of CPython 3.12 with the pinned wheel tools and the project's test
+#   environment, made once with network from a checkout of hgraph:
+#     UV_PROJECT_ENVIRONMENT=PREFIX uv sync --frozen --all-extras --all-groups \
+#       --no-install-workspace --python 3.12
+#     uv pip install --python PREFIX/bin/python --only-binary :all: build==1.5.0 \
+#       abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+#   fmt, spdlog and simdjson, which a wheel build always fetches, are [[source]]s;
+#   the macOS wheel does not link a Homebrew copy.
+#   Windows (wheel-msvc, wheel-test-msvc) has the network: uv makes CPython 3.12
+#   environments with the same pins. msvc-cmake.cmd prints the developer
+#   environment (`-E environment`), which the step adopts, because the wheel build
+#   calls cmake and the compiler itself. Until hgraph#1994 lands (target_link.h
+#   symbols are not exported), the link fails, as the release's does.
 repo = "hgraph"
 
 [[source]]
@@ -45,6 +71,21 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 name = "catch2"
 url = "https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.6.0"
 sha256 = "485932259a75c7c6b72d4b874242c489ea5155d17efa345eb8cc72159f49f356"
+
+[[source]]
+name = "fmt"
+url = "https://codeload.github.com/fmtlib/fmt/tar.gz/refs/tags/12.2.0"
+sha256 = "8b852bb5aa6e7d8564f9e81394055395dd1d1936d38dfd3a17792a02bebd7af0"
+
+[[source]]
+name = "spdlog"
+url = "https://codeload.github.com/gabime/spdlog/tar.gz/refs/tags/v1.15.3"
+sha256 = "15a04e69c222eb6c01094b5c7ff8a249b36bb22788d72519646fb85feb267e67"
+
+[[source]]
+name = "simdjson"
+url = "https://codeload.github.com/simdjson/simdjson/tar.gz/refs/tags/v4.6.4"
+sha256 = "b091107844fe928158c5c2265c20360fff312889ddf7ebc4528a0f0f8f2ff9cd"
 
 [[step]]
 name = "deps"
@@ -267,3 +308,112 @@ time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
 needs = ["step:wheel"]
+
+# --- macOS and Windows: the release wheel (hgl-ai#1101) ---
+
+[[step]]
+name = "wheel-macos"
+run = '''
+set -eu
+py="$HGL_SDK_HGRAPH_PYTHON/bin/python"
+jobs=$(sysctl -n hw.ncpu); [ "$jobs" -le 8 ] || jobs=8
+rm -rf "$HGL_AI_BUILD_DIR/dist"
+export CC=/usr/bin/clang CXX=/usr/bin/clang++ MACOSX_DEPLOYMENT_TARGET=26.0
+export CMAKE_GENERATOR=Ninja CMAKE_BUILD_PARALLEL_LEVEL="$jobs"
+export CMAKE_ARGS="-DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 \
+-DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+-DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_spdlog=ON \
+-DFETCHCONTENT_SOURCE_DIR_DATE=$HGL_AI_SOURCE_DATE/date-3.0.4 \
+-DFETCHCONTENT_SOURCE_DIR_FMT=$HGL_AI_SOURCE_FMT/fmt-12.2.0 \
+-DFETCHCONTENT_SOURCE_DIR_SPDLOG=$HGL_AI_SOURCE_SPDLOG/spdlog-1.15.3 \
+-DFETCHCONTENT_SOURCE_DIR_SIMDJSON=$HGL_AI_SOURCE_SIMDJSON/simdjson-4.6.4"
+"$py" -m build --wheel --no-isolation --skip-dependency-check \
+  "-Cbuild-dir=$HGL_AI_BUILD_DIR/wheel-build" --outdir "$HGL_AI_BUILD_DIR/dist" .
+set -- "$HGL_AI_BUILD_DIR"/dist/hgraph-*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel-macos: expected one hgraph wheel, found: $*" >&2; exit 1; }
+"$py" tools/audit_distribution.py "$HGL_AI_BUILD_DIR/dist/*.whl"
+case "$1" in *-cp312-abi3-*) ;; *) echo "wheel-macos: not a cp312 abi3 wheel: $1" >&2; exit 1;; esac
+case "$1" in *-macosx_26_0_arm64.whl) ;; *) echo "wheel-macos: not a macosx_26_0_arm64 wheel: $1" >&2; exit 1;; esac
+"$HGL_SDK_HGRAPH_PYTHON/bin/abi3audit" --strict "$1"
+'''
+platforms = ["macos"]
+memcap_gb = 64
+time = "90m"
+parser = "clang"
+needs = ["sdk:hgraph-python", "tool:cmake", "tool:ninja", "source:date", "source:fmt", "source:spdlog", "source:simdjson"]
+
+[[step]]
+# The test environment is a clone of the SDK venv (APFS copy-on-write), so the
+# SDK stays unchanged; the wheel unpacks into its site-packages beside pyarrow,
+# which the extension's rpath (@loader_path/pyarrow) expects.
+name = "wheel-test-macos"
+run = '''
+set -eu
+py="$HGL_SDK_HGRAPH_PYTHON/bin/python"
+set -- "$HGL_AI_BUILD_DIR"/dist/hgraph-*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel-test-macos: expected one hgraph wheel, found: $*" >&2; exit 1; }
+venv="$HGL_AI_BUILD_DIR/wheel-venv"
+rm -rf "$venv"
+cp -Rc "$HGL_SDK_HGRAPH_PYTHON" "$venv"
+py="$venv/bin/python"
+"$py" -m zipfile -e "$1" "$("$py" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+"$py" -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
+"$py" -m pytest python/tests -q -m "not wip" --junitxml="$HGL_AI_BUILD_DIR/pytest.xml"
+'''
+platforms = ["macos"]
+memcap_gb = 32
+time = "60m"
+parser = "junit"
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+needs = ["sdk:hgraph-python", "step:wheel-macos"]
+
+[[step]]
+name = "wheel-msvc"
+run = '''
+function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
+$b = $env:HGL_AI_BUILD_DIR
+$venv = "$b/build-venv"
+$py = "$venv/Scripts/python.exe"
+Remove-Item -Recurse -Force $venv -ErrorAction SilentlyContinue
+Run uv venv --python 3.12 $venv
+Run uv pip install --python $py --only-binary :all: ninja==1.13.0 build==1.5.0 abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
+foreach ($l in (& msvc-cmake.cmd -E environment)) {
+  if ($l -match '^([^=]+)=(.*)$') { [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process") }
+}
+$env:PATH = "$venv/Scripts;$env:PATH"
+Remove-Item -Recurse -Force "$b/dist" -ErrorAction SilentlyContinue
+$env:CMAKE_GENERATOR = "Ninja"
+$env:CMAKE_BUILD_PARALLEL_LEVEL = "4"
+$env:CMAKE_ARGS = '-DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>"'
+Run $py -m build --wheel --no-isolation --skip-dependency-check "-Cbuild-dir=$b/wheel-build" --outdir "$b/dist" .
+$wheels = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
+if ($wheels.Count -ne 1) { throw "wheel-msvc: expected one hgraph wheel, found $($wheels.Count)" }
+$name = $wheels[0].Name
+if (-not $name.Contains("-cp312-abi3-")) { throw "wheel-msvc: not a cp312 abi3 wheel: $name" }
+if (-not $name.EndsWith("-win_amd64.whl")) { throw "wheel-msvc: not a win_amd64 wheel: $name" }
+Run $py tools/audit_distribution.py "$b/dist/*.whl"
+Run "$venv/Scripts/abi3audit.exe" --strict $wheels[0].FullName
+'''
+platforms = ["windows"]
+time = "90m"
+parser = "msvc"
+needs = ["tool:msvc-cmake", "tool:uv", "tool:git"]
+
+[[step]]
+name = "wheel-test-msvc"
+run = '''
+function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
+$b = $env:HGL_AI_BUILD_DIR
+$env:UV_PROJECT_ENVIRONMENT = "$b/wheel-venv"
+Run uv sync --frozen --all-extras --all-groups --no-install-workspace --python 3.12
+$wheels = @(Get-ChildItem "$b/dist" -Filter "hgraph-*.whl")
+if ($wheels.Count -ne 1) { throw "wheel-test-msvc: expected one hgraph wheel, found $($wheels.Count)" }
+Run uv pip install --python "$b/wheel-venv/Scripts/python.exe" $wheels[0].FullName
+Run uv run --no-sync --no-build python -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
+Run uv run --no-sync --no-build python -m pytest python/tests -q -m "not wip" --junitxml="$b/pytest.xml"
+'''
+platforms = ["windows"]
+time = "60m"
+parser = "junit"
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+needs = ["tool:uv", "step:wheel-msvc"]

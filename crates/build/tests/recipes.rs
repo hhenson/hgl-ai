@@ -170,10 +170,22 @@ fn hgraph_windows_steps_use_the_msvc_environment() {
     let r = hgraph();
     let plan = r.plan(Platform::Windows, None).unwrap();
     let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["configure-msvc", "build-msvc", "test-msvc"]);
+    assert_eq!(
+        names,
+        [
+            "configure-msvc",
+            "build-msvc",
+            "test-msvc",
+            "wheel-msvc",
+            "wheel-test-msvc"
+        ]
+    );
     for s in &plan {
         let run = s.run_for(Platform::Windows).unwrap();
-        assert!(run.contains("msvc-cmake.cmd "), "{}: {run}", s.name);
+        // wheel-test-msvc compiles nothing: it installs and runs the built wheel.
+        if s.name != "wheel-test-msvc" {
+            assert!(run.contains("msvc-cmake.cmd "), "{}: {run}", s.name);
+        }
         assert!(
             !run.contains("ctest ") && !run.starts_with("cmake "),
             "{}: {run}",
@@ -196,4 +208,149 @@ fn hgraph_deps_bounds_uv_installs_before_installing() {
         .expect("bound exported");
     let install = run.find("uv\" pip install").expect("an install");
     assert!(bound < install, "the bound follows the first install");
+}
+
+/// hgl-ai#1101: macOS builds the release's core wheel (release-platform-wheel.yml,
+/// macos-26) offline. fmt, spdlog and simdjson, which a wheel build always fetches,
+/// and date come from staged sources at the directory each archive unpacks to; the
+/// Python tools come from an SDK venv. The wheel is checked as the release checks it.
+#[test]
+fn hgraph_macos_wheel_mirrors_the_release() {
+    use hgl_ai_build::recipe::{Need, source_var};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let plan = r.plan(Platform::Macos, None).unwrap();
+    let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        &names[names.len() - 2..],
+        ["wheel-macos", "wheel-test-macos"]
+    );
+    let wheel = r.steps.iter().find(|s| s.name == "wheel-macos").unwrap();
+    let run = wheel.run_for(Platform::Macos).unwrap();
+    for flag in [
+        "MACOSX_DEPLOYMENT_TARGET=26.0",
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0",
+        "-DHGRAPH_WARNINGS_AS_ERRORS=ON",
+        "-DHGRAPH_ENABLE_COMPILER_CACHE=OFF",
+        "-DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+        "CC=/usr/bin/clang CXX=/usr/bin/clang++",
+        "CMAKE_GENERATOR=Ninja",
+        "-m build --wheel --no-isolation --skip-dependency-check",
+        "tools/audit_distribution.py",
+        "-cp312-abi3-",
+        "-macosx_26_0_arm64.whl",
+        "abi3audit\" --strict",
+    ] {
+        assert!(run.contains(flag), "{flag}: {run}");
+    }
+    for (name, cmake, top) in [
+        ("date", "DATE", "date-"),
+        ("fmt", "FMT", "fmt-"),
+        ("spdlog", "SPDLOG", "spdlog-"),
+        ("simdjson", "SIMDJSON", "simdjson-"),
+    ] {
+        let src = r.sources.iter().find(|s| s.name == name).unwrap();
+        let tag = src.url.rsplit_once('/').unwrap().1;
+        let tag = tag.trim_start_matches('v').trim_end_matches(".tar.gz");
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=${}/{top}{tag}",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{want}: {run}");
+        assert!(wheel.needs().contains(&Need::Source(name.into())));
+    }
+    assert!(wheel.needs().contains(&Need::Sdk("hgraph-python".into())));
+    let test = r
+        .steps
+        .iter()
+        .find(|s| s.name == "wheel-test-macos")
+        .unwrap();
+    let run = test.run_for(Platform::Macos).unwrap();
+    assert!(
+        run.contains("-m pytest python/tests -q -m \"not wip\""),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("wheel-macos".into())));
+    for s in [wheel, test] {
+        for p in [Platform::Linux, Platform::Windows] {
+            assert!(!s.applies(p), "{}: {p}", s.name);
+        }
+    }
+}
+
+/// hgl-ai#1101: Windows builds the same wheel through the developer environment, which
+/// the step adopts from msvc-cmake.cmd because the wheel build runs cmake itself. The
+/// release's Windows flags are kept; the suite installs the wheel as the Linux one does.
+#[test]
+fn hgraph_windows_wheel_mirrors_the_release() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let wheel = r.steps.iter().find(|s| s.name == "wheel-msvc").unwrap();
+    let run = wheel.run_for(Platform::Windows).unwrap();
+    for flag in [
+        "msvc-cmake.cmd -E environment",
+        "CMAKE_GENERATOR = \"Ninja\"",
+        "-DHGRAPH_WARNINGS_AS_ERRORS=OFF",
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>",
+        "uv venv --python 3.12",
+        "pyarrow==26.0.0",
+        "-m build --wheel --no-isolation --skip-dependency-check",
+        "-cp312-abi3-",
+        "-win_amd64.whl",
+        "tools/audit_distribution.py",
+        "abi3audit.exe\" --strict",
+    ] {
+        assert!(run.contains(flag), "{flag}: {run}");
+    }
+    assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
+    assert!(wheel.needs().contains(&Need::Tool("uv".into())));
+    let test = r
+        .steps
+        .iter()
+        .find(|s| s.name == "wheel-test-msvc")
+        .unwrap();
+    let run = test.run_for(Platform::Windows).unwrap();
+    assert!(
+        run.contains("uv sync --frozen --all-extras --all-groups"),
+        "{run}"
+    );
+    assert!(
+        run.contains("-m pytest python/tests -q -m \"not wip\""),
+        "{run}"
+    );
+    assert!(test.needs().contains(&Need::Step("wheel-msvc".into())));
+    for s in [wheel, test] {
+        for p in [Platform::Linux, Platform::Macos] {
+            assert!(!s.applies(p), "{}: {p}", s.name);
+        }
+    }
+}
+
+/// hgl-ai#1101: the Linux plan is the one it was; the new steps are for the other two.
+#[test]
+fn hgraph_linux_plan_has_no_macos_or_windows_wheel_steps() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let names: Vec<_> = r
+        .plan(Platform::Linux, None)
+        .unwrap()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "deps",
+            "configure",
+            "build",
+            "test",
+            "asan-configure",
+            "asan-build",
+            "asan-test",
+            "wheel",
+            "wheel-test"
+        ]
+    );
 }
