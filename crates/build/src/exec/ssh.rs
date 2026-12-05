@@ -849,31 +849,40 @@ const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 static CLAIMED: Mutex<std::collections::BTreeSet<PathBuf>> =
     Mutex::new(std::collections::BTreeSet::new());
 
-/// The tag of slot `slot` (below 36) of this process: its PID in five base-36 digits (any
-/// Linux or macOS PID) and the slot's digit. Always six characters, unique among the
-/// processes of the host; no dot, so it never looks like another file here.
-fn owner_tag(slot: usize) -> String {
-    format!(
-        "{:0>5}{}",
-        base36(std::process::id()),
-        DIGITS[slot % DIGITS.len()] as char
-    )
+/// The tag of slot `slot` of this process: its PID in five base-36 digits (any Linux or
+/// macOS PID) and the slot in `width` base-36 digits. Unique among the processes of the
+/// host (a fixed-width PID first); no dot, so it never looks like another file here.
+fn owner_tag(slot: usize, width: u32) -> String {
+    let mut tag = format!("{:0>5}", base36(std::process::id()));
+    for i in (0..width).rev() {
+        tag.push(DIGITS[slot / DIGITS.len().pow(i) % DIGITS.len()] as char);
+    }
+    tag
 }
 
-/// A socket for a new owned connection to `label`: the first of the 36 slots no live
-/// connection of this process holds at that path. Its name stays within the budget
-/// [`own_socket`] states, however many connections came before.
+/// The slot digits a bare tag has room for in `dir` (one to three): every label whose
+/// `<label>.sock` fits there shares this width, so labels of two or more characters
+/// share at least 36² names and one-character labels (36 of them at most) 36.
+fn slot_width(dir: &Path) -> u32 {
+    let room = socket_limit().saturating_sub(dir.as_os_str().len() + 1);
+    room.saturating_sub(5).clamp(1, 3) as u32
+}
+
+/// A socket for a new owned connection to `label`: the first slot no live connection of
+/// this process holds at that path. Its name stays within the budget [`own_socket`]
+/// states, however many connections came before.
 fn claim_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::Result<PathBuf> {
     let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
-    for slot in 0..DIGITS.len() {
-        let socket = own_socket(dir, label, &owner_tag(slot), runtime)?;
+    let width = slot_width(dir);
+    let slots = DIGITS.len().pow(width);
+    for slot in 0..slots {
+        let socket = own_socket(dir, label, &owner_tag(slot, width), runtime)?;
         if claimed.insert(socket.clone()) {
             return Ok(socket);
         }
     }
     Err(std::io::Error::other(format!(
-        "{label}: this process already holds {} connections there",
-        DIGITS.len()
+        "{label}: this process already holds {slots} connections there"
     )))
 }
 
@@ -885,8 +894,8 @@ fn release_socket(socket: &Path) {
         .remove(socket);
 }
 
-/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (six
-/// characters: never longer than `<label>.sock`), else in the private runtime directory
+/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (its
+/// slot width fits wherever `<label>.sock` does), else in the private runtime directory
 /// as [`control_socket`] does.
 fn own_socket(
     dir: &Path,
@@ -1728,7 +1737,7 @@ mod tests {
     /// no runtime directory; past that, the runtime directory as before.
     #[test]
     fn an_owned_socket_fits_wherever_the_label_socket_did() {
-        let tag = owner_tag(0);
+        let tag = owner_tag(0, 1);
         assert_eq!(tag.len(), 6, "{tag}");
         assert!(!tag.contains('.'));
         for label in ["r", "win1", "a-long-remote-label"] {
@@ -1776,11 +1785,11 @@ mod tests {
     }
 
     /// hgl-ai#1122 review r6: however many connections a process makes, an owned socket's
-    /// name stays six characters at the `<label>.sock` edge: 36 live ones per path, each
-    /// its own; a slot is reused once its connection drops.
+    /// name stays six characters at a one-character label's `<label>.sock` edge: 36 live
+    /// ones per path, each its own; a slot is reused once its connection drops.
     #[test]
     fn owned_socket_names_stay_bounded() {
-        let label = "bounded-claims";
+        let label = "b";
         let dir = PathBuf::from("y".repeat(socket_limit() - format!("/{label}.sock").len()));
         assert!(control_socket(&dir, label, None).is_ok(), "the old edge");
         let mut held = Vec::new();
@@ -1808,6 +1817,44 @@ mod tests {
             assert_eq!(socket.file_name().unwrap().len(), 6);
             release_socket(&socket);
         }
+        for socket in &held {
+            release_socket(socket);
+        }
+    }
+
+    /// hgl-ai#1122 review r6: at the edge of two-character labels, 37 distinct labels (more
+    /// than one-character slots) are live at once, each with its own socket within the
+    /// old budget; the bare names never collide across labels or widths.
+    #[test]
+    fn distinct_labels_share_a_wider_slot_space() {
+        let dir = PathBuf::from("z".repeat(socket_limit() - "/aa.sock".len()));
+        assert_eq!(slot_width(&dir), 2);
+        let labels: Vec<String> = (0..37)
+            .map(|i| format!("{}{}", DIGITS[i / 36] as char, DIGITS[i % 36] as char))
+            .collect();
+        let mut held = Vec::new();
+        for label in &labels {
+            assert!(
+                control_socket(&dir, label, None).is_ok(),
+                "{label}: the old edge"
+            );
+            let socket = claim_socket(&dir, label, None).unwrap();
+            assert!(
+                socket.as_os_str().len() <= socket_limit(),
+                "{}",
+                socket.display()
+            );
+            held.push(socket);
+        }
+        let distinct: std::collections::BTreeSet<_> = held.iter().collect();
+        assert_eq!(distinct.len(), 37);
+        // One width per directory; the PID is fixed-width, so widths never meet.
+        assert_eq!(
+            slot_width(&PathBuf::from("z".repeat(socket_limit() - "/a.sock".len()))),
+            1
+        );
+        assert_eq!(slot_width(Path::new("/s")), 3);
+        assert_ne!(owner_tag(36, 2), owner_tag(1, 1));
         for socket in &held {
             release_socket(socket);
         }
