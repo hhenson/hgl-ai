@@ -286,13 +286,7 @@ pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictVa
         && let Some(m) = crate::request::movement(bus, id).await?
         && !m.owns_verdict(&v)
     {
-        // Keep only a pending build hint so another gate can follow this ID.
-        v.word = VerdictWord::Running;
-        v.builder = None;
-        v.delivery = None;
-        v.tree = None;
-        v.until = None;
-        v.reason = None;
+        v.demote();
     }
     Ok(Some(v))
 }

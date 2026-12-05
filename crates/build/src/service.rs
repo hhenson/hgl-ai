@@ -1269,6 +1269,7 @@ async fn execute_job(
             } else {
                 driver::Trigger::Full
             },
+            gate: job.verdict.is_some(),
             env: driver::build_env(&job.id, &ws),
             cargo: lease
                 .as_ref()

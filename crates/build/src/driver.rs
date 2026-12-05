@@ -47,6 +47,9 @@ pub struct Options {
     pub only: Option<Vec<String>>,
     pub keep_going: bool,
     pub trigger: Trigger,
+    /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
+    /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
+    pub gate: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -310,7 +313,7 @@ pub fn drive(
     if runs_a_step
         && !cancel.is_cancelled()
         && meta.builder_job
-        && matches!(opts.trigger, Trigger::PullRequest { .. })
+        && opts.gate
         && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {

@@ -881,6 +881,18 @@ impl VerdictValue {
         })
     }
 
+    /// Keep only a pending build hint, so another gate can follow this build's id: the
+    /// value of a displaced writer judges nothing.
+    pub fn demote(&mut self) {
+        self.word = VerdictWord::Running;
+        self.builder = None;
+        self.delivery = None;
+        self.tree = None;
+        self.full = false;
+        self.until = None;
+        self.reason = None;
+    }
+
     /// For this head merged onto this main.
     pub fn is_for(&self, head: &str, main: &str) -> bool {
         self.head == head && self.main == main
@@ -1238,6 +1250,13 @@ mod tests {
         assert!(!running.render().contains("scope=full"));
         let not_run = VerdictValue::parse(&format!("{h} - not-run b1 lab1 r4 scope=full")).unwrap();
         assert!(!not_run.full);
+        // A displaced writer's full pass keeps only the hint of its build.
+        let mut displaced = VerdictValue::parse(&full).unwrap();
+        displaced.demote();
+        assert_eq!(displaced.word, VerdictWord::Running);
+        assert!(!displaced.full && displaced.tree.is_none() && displaced.builder.is_none());
+        assert_eq!(displaced.id.as_deref(), Some("b1"));
+        assert_eq!(displaced.render(), format!("{h} {m} running b1 - r4"));
     }
 
     #[test]
