@@ -3055,7 +3055,19 @@ unit_dir = "{d}/units"
             "no file was made in it"
         );
         drop(held);
-        sys.lock_exclusive(&d).unwrap();
+        // A child another test forks shares the descriptor until it execs: retry while
+        // one still holds it.
+        let mut tries = 0;
+        loop {
+            match sys.lock_exclusive(&d) {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && tries < 1_000_000 => {
+                    tries += 1;
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
     }
 
     #[cfg(unix)]

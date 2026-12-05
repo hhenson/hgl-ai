@@ -982,7 +982,8 @@ pub async fn run_with(
             if env.os == crate::Os::MacOs && client(s) {
                 let state = service::system_state(sys, s);
                 let account = service::system_account(sys, s);
-                let plist = service::system_unit_path(env.os, s);
+                // The builder's selected daemon of its two (hgl-ai#1122).
+                let plist = service::daemon_plist(sys, s);
                 if state != State::NotInstalled || account.is_some() || sys.exists(&plist) {
                     let user = account.as_ref().map(|(user, _)| user.as_str());
                     let expected = match s {
@@ -996,8 +997,13 @@ pub async fn run_with(
                             "correct the LaunchDaemon UserName",
                         )
                     } else {
-                        let detail =
+                        let mut detail =
                             user.map_or_else(|| "system".into(), |u| format!("system, user {u}"));
+                        if s == Service::Builder
+                            && let Some(daemons) = service::daemon_pair::detail(sys)
+                        {
+                            detail.push_str(&format!("; {daemons}"));
+                        }
                         match state {
                             State::Running => Check::ok(name, format!("running ({detail})")),
                             State::Stopped => Check::fail(
@@ -2510,6 +2516,48 @@ mod tests {
                 "{cs:?}"
             );
         }
+    }
+
+    /// hgl-ai#1122: of the builder's two daemons, doctor checks the journal's, and names
+    /// the outgoing one while it drains.
+    #[tokio::test]
+    async fn macos_builder_reports_the_selected_daemon_and_a_handover() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let mut cfg = Config::new("build-1");
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.system_files
+            .borrow_mut()
+            .insert(service::daemon_pair::journal_path(), "b\n".into());
+        let next = "/Library/LaunchDaemons/io.github.hhenson.hgl-ai.builder-next.plist";
+        f.on(move |c| {
+            let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            match (c.program.as_str(), a.as_slice()) {
+                ("id", ["-un"]) => Output::success("agents\n"),
+                ("launchctl", ["print", "system/io.github.hhenson.hgl-ai.builder-next"]) => {
+                    Output::success("\tstate = running\n\tpid = 41\n")
+                }
+                ("launchctl", ["print", "system/io.github.hhenson.hgl-ai.builder"]) => {
+                    Output::success("\tstate = running\n\tpid = 40\n")
+                }
+                ("launchctl", _) => Output::failure(113, "no such job"),
+                ("plutil", ["-extract", "UserName", "raw", "-o", "-", p]) if *p == next => {
+                    Output::success("builder")
+                }
+                _ => Output::failure(1, "not found"),
+            }
+        });
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = cs.iter().find(|c| c.name == "service builder").unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(
+            c.detail.contains(
+                "user builder; io.github.hhenson.hgl-ai.builder-next, PID 41; \
+                 outgoing io.github.hhenson.hgl-ai.builder, PID 40"
+            ),
+            "{c:?}"
+        );
     }
 
     #[tokio::test]

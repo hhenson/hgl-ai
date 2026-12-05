@@ -442,8 +442,9 @@ step and no unit change (hgl-ai#1136).
   Screen and precheck bridges finish their running work and exit 75.
 - Builder: a Linux user unit starts the other unit with its own unit and drop-ins and
   hands over on the SIGHUP that follows (Builder handover (Linux)); it exits 0. Any
-  other builder, or a unit whose standby cannot start, takes no new job, lets running
-  jobs finish and publish, and exits 75. SIGTERM still cancels them.
+  other builder (a macOS daemon, whose account cannot start the other one), or a unit
+  whose standby cannot start, takes no new job, lets running jobs finish and publish,
+  and exits 75. SIGTERM still cancels them.
 - Coordinator: the round or check in progress finishes; then it exits.
 - Console: takes no new connection; requests in flight get 30 seconds, then the
   queued state is written to the hub.
@@ -1101,8 +1102,33 @@ handover leaves the builder as it is; rerun it once the outgoing builder exits.
 Windows builders behind the ssh proxy run in its process and hand over with it; each
 process runs its own SSH master (`<label>.<tag>.sock`, or `<tag>` where that is too
 long), so neither closes the other's connection. `<label>.sock` links `build shell` to
-the master of the lane's current owner. macOS
-builders (launchd) do not hand over yet.
+the master of the lane's current owner.
+
+#### Builder handover (macOS)
+
+The macOS builder account has two LaunchDaemons, the builder's label and the same with
+`-next`, with the same handover. A root-owned journal, `builder.slot` in the daemon log
+directory, names the selected one (`a`, `b`, `start <x>`, `switch <x>`, as the Linux
+selection file). The owner's `client install` script, and `hgl-ai builder handover` run
+as the owner (its root steps; `--dry-run` prints them), start the other daemon: the
+install with its new plist, the handover with the selected daemon's own. The first
+install over a single builder daemon, a stopped builder or a change of builder account
+restarts it instead, and writes the other daemon disabled.
+
+The incoming daemon (`builder run --launchd-slot <x> --ready-file <file>`) runs the same
+self-checks after it has connected to the hub, then writes its PID to
+`builder-<x>.ready` in its data directory. The script waits up to five minutes for that
+PID to be the one launchd runs. If the daemon exits or the time passes, it is booted out
+and disabled and the incumbent stays selected. On readiness the script journals the
+switch, disables the outgoing daemon and sends it SIGHUP (`launchctl kill HUP`); it
+hands over as on Linux and exits 0, which launchd does not restart. A retired daemon
+that launchd restarts anyway (after a crash) finds the other one selected and exits 0.
+A disabled daemon is not loaded at boot. launchd has no drop-ins: the plist is the whole
+definition; both daemons append to the builder's daemon log. An install interrupted
+mid-handover is finished or undone by the next one; an install during a handover
+configures the accounts and leaves the builder as it is. `doctor` names the selected
+daemon and its PID, and the outgoing one while it drains. A replaced binary restarts
+the selected daemon in place (Upgrading the binary).
 
 #### Builder JDK for Gradle recipes
 

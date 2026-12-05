@@ -19,13 +19,30 @@ fn status_hint(s: Service) -> &'static str {
     }
 }
 
+/// One of a pair: the first unit or daemon, or the `-next` one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Slot {
+pub enum Slot {
     A,
     B,
 }
 
 impl Slot {
+    /// `a` or `b`, as the selection file and `builder run --launchd-slot` write it.
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "a" => Some(Self::A),
+            "b" => Some(Self::B),
+            _ => None,
+        }
+    }
+
     /// `hgl-ai-<short>.service` or `hgl-ai-<short>-next.service`.
     pub(super) fn name(self, s: Service) -> String {
         match self {
@@ -34,7 +51,7 @@ impl Slot {
         }
     }
 
-    fn other(self) -> Self {
+    pub fn other(self) -> Self {
         match self {
             Self::A => Self::B,
             Self::B => Self::A,
@@ -86,7 +103,7 @@ impl Slot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Selection {
+pub(crate) enum Selection {
     Legacy,
     Active(Slot),
     /// The incumbent is selected until its replacement signals readiness.
@@ -105,16 +122,21 @@ impl Selection {
         match sys.read_to_string(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Legacy),
             Err(e) => Err(io_at(&path)(e)),
-            Ok(text) => match text.trim() {
-                "a" => Ok(Self::Active(Slot::A)),
-                "b" => Ok(Self::Active(Slot::B)),
-                "start a" => Ok(Self::Starting(Slot::A)),
-                "start b" => Ok(Self::Starting(Slot::B)),
-                "switch a" => Ok(Self::Switching(Slot::A)),
-                "switch b" => Ok(Self::Switching(Slot::B)),
-                _ => Err(other(format!("invalid {} unit selection", s.short()))),
-            },
+            Ok(text) => Self::parse(&text)
+                .ok_or_else(|| other(format!("invalid {} unit selection", s.short()))),
         }
+    }
+
+    /// `a`, `b`, `start a|b` or `switch a|b` (the macOS builder's journal has the same).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Some(slot) = text.strip_prefix("start ") {
+            return Slot::parse(slot).map(Self::Starting);
+        }
+        if let Some(slot) = text.strip_prefix("switch ") {
+            return Slot::parse(slot).map(Self::Switching);
+        }
+        Slot::parse(text).map(Self::Active)
     }
 
     fn write(self, sys: &dyn System, s: Service) -> Result<()> {
@@ -132,7 +154,7 @@ impl Selection {
             .map_err(io_at(&path))
     }
 
-    fn slot(self) -> Slot {
+    pub(crate) fn slot(self) -> Slot {
         match self {
             Self::Legacy => Slot::A,
             Self::Starting(replacement) => replacement.other(),
