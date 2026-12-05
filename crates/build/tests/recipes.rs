@@ -117,15 +117,70 @@ fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
             s.name
         );
     }
+    let mac = r.plan(Platform::Macos, None).unwrap();
+    let configure = mac.iter().find(|s| s.name == "configure-host").unwrap();
+    assert!(
+        host_tool(configure),
+        "macos: configure-host checks host tools"
+    );
     for p in [Platform::Macos, Platform::Windows] {
         let plan = r.plan(p, None).unwrap();
-        let configure = plan.iter().find(|s| s.name == "configure-host").unwrap();
-        assert!(
-            host_tool(configure),
-            "{p}: configure-host checks host tools"
-        );
         assert!(plan.iter().all(|s| s.name != "deps"), "{p}: no deps step");
     }
+}
+
+/// hgl-ai#636: macOS steps have no network, and AppleClang has no C++20 TZDB. So
+/// configure-host gets date/tz and Catch2 as staged sources, at the directory each
+/// archive unpacks to, and does not use sccache, which cannot write under the step
+/// profile.
+#[test]
+fn hgraph_macos_configure_reads_staged_sources() {
+    use hgl_ai_build::recipe::{Need, source_var};
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let configure = r.steps.iter().find(|s| s.name == "configure-host").unwrap();
+    let run = configure.run_for(Platform::Macos).unwrap();
+    assert!(run.contains("-DHGRAPH_ENABLE_COMPILER_CACHE=OFF"), "{run}");
+    for (name, cmake, top) in [("date", "DATE", "date-"), ("catch2", "CATCH2", "Catch2-")] {
+        let src = r.sources.iter().find(|s| s.name == name).unwrap();
+        let tag = src
+            .url
+            .rsplit_once("/v")
+            .unwrap()
+            .1
+            .trim_end_matches(".tar.gz");
+        let want = format!(
+            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=\"${}/{top}{tag}\"",
+            source_var(name)
+        );
+        assert!(run.contains(&want), "{want}: {run}");
+        assert!(configure.needs().contains(&Need::Source(name.into())));
+    }
+    for p in [Platform::Linux, Platform::Windows] {
+        assert!(!configure.applies(p), "{p}");
+    }
+}
+
+/// hgl-ai#636: win128 found no C++ compiler: a step started outside the Visual Studio
+/// developer environment. Every Windows step enters it through the builder's wrapper.
+#[test]
+fn hgraph_windows_steps_use_the_msvc_environment() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let plan = r.plan(Platform::Windows, None).unwrap();
+    let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["configure-msvc", "build-msvc", "test-msvc"]);
+    for s in &plan {
+        let run = s.run_for(Platform::Windows).unwrap();
+        assert!(run.contains("msvc-cmake.cmd "), "{}: {run}", s.name);
+        assert!(
+            !run.contains("ctest ") && !run.starts_with("cmake "),
+            "{}: {run}",
+            s.name
+        );
+    }
+    assert!(plan[0].needs().contains(&Need::Tool("msvc-cmake".into())));
 }
 
 /// hgl-ai#692 review: an unbounded `uv pip install` aborted under an address-space
