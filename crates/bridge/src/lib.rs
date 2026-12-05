@@ -1035,13 +1035,14 @@ impl<B: BusApi> Bridge<B> {
                     self.tick_release_retry(seat, &mut st).await;
                 }
                 // A note newer than the end retires the removal (hgl-ai#872); one still
-                // in the stream cannot be seen before the inbox hands it over, so a pass
-                // asks for the drain first and removes nothing before it.
+                // in the stream or the channel cannot be seen before the inbox hands it
+                // over, so a pass asks for the drain first and removes nothing before it
+                // (start_next's idiom: caught up and the channel empty).
                 _ = tokio::time::sleep_until(cleanup_at), if owed && !stopping => {
                     if *control.borrow() != RunState::Serving {
                         continue;
                     }
-                    if !caught_up {
+                    if !caught_up || !rx.is_empty() {
                         let _ = sync_tx.send(());
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;

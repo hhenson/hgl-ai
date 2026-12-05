@@ -1028,7 +1028,7 @@ async fn a_cleanup_retry_replayed_across_a_restart_keeps_the_reassigned_tree() {
         h.bus.trees().contains_key("build-1.w1.demo-90"),
         "still registered"
     );
-    assert!(owed(&h, 90).is_none(), "the owed removal retired");
+    paused_until("the owed removal retired", || owed(&h, 90).is_none()).await;
     stop_paused(tx, j).await;
 }
 
