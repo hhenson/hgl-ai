@@ -51,7 +51,8 @@
 #   wheel does not link a Homebrew copy.
 #   Windows (wheel-msvc, wheel-test-msvc) runs in PowerShell on a remote driven by a
 #   proxy builder, with the network: uv makes CPython 3.12 environments with the same
-#   pins. The developer environment does not persist between steps. msvc-cmake.cmd,
+#   pins. uv lives in the builder account's .local\bin, which the non-interactive ssh
+#   PATH lacks, so each step puts it first on PATH (a tool:uv need would be not-run). The developer environment does not persist between steps. msvc-cmake.cmd,
 #   on the builder's PATH, calls VsDevCmd -arch=x64 and then runs cmake; the wheel
 #   build calls cmake and the compiler itself, so the step adopts the environment
 #   that `msvc-cmake.cmd -E environment` prints. Until hgraph#1994 lands (target_link.h
@@ -277,6 +278,8 @@ needs = ["sdk:hgraph-python", "step:wheel-macos"]
 [[step]]
 name = "wheel-msvc"
 run = '''
+$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "wheel-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
 function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
 $b = $env:HGL_AI_BUILD_DIR
 $venv = "$b/build-venv"
@@ -304,11 +307,13 @@ Run "$venv/Scripts/abi3audit.exe" --strict $wheels[0].FullName
 platforms = ["windows"]
 time = "90m"
 parser = "msvc"
-needs = ["tool:msvc-cmake", "tool:uv", "tool:git"]
+needs = ["tool:msvc-cmake", "tool:git"]
 
 [[step]]
 name = "wheel-test-msvc"
 run = '''
+$env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) { throw "wheel-test-msvc: uv is not in $env:USERPROFILE\.local\bin or on PATH" }
 function Run { & $args[0] $args[1..($args.Length - 1)]; if ($LASTEXITCODE -ne 0) { throw "failed ($LASTEXITCODE): $args" } }
 $b = $env:HGL_AI_BUILD_DIR
 $env:UV_PROJECT_ENVIRONMENT = "$b/wheel-venv"
@@ -323,4 +328,4 @@ platforms = ["windows"]
 time = "60m"
 parser = "junit"
 artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
-needs = ["tool:uv", "step:wheel-msvc"]
+needs = ["step:wheel-msvc"]

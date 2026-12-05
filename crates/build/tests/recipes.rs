@@ -304,7 +304,24 @@ fn hgraph_windows_wheel_mirrors_the_release() {
         assert!(run.contains(flag), "{flag}: {run}");
     }
     assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
-    assert!(wheel.needs().contains(&Need::Tool("uv".into())));
+    for s in [
+        wheel,
+        r.steps
+            .iter()
+            .find(|s| s.name == "wheel-test-msvc")
+            .unwrap(),
+    ] {
+        let run = s.run_for(Platform::Windows).unwrap();
+        let path = run
+            .find("$env:PATH = \"$env:USERPROFILE\\.local\\bin;$env:PATH\"")
+            .unwrap_or_else(|| panic!("{}: uv's directory goes first on PATH", s.name));
+        assert!(
+            path < run.find("uv ").unwrap(),
+            "{}: before the first uv",
+            s.name
+        );
+        assert!(!s.needs().contains(&Need::Tool("uv".into())), "{}", s.name);
+    }
     let test = r
         .steps
         .iter()
