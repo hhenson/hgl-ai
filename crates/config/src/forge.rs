@@ -21,6 +21,12 @@ impl ForgeProvider {
         }
     }
 
+    /// Whether this provider is GitHub. Config names the provider (CRATE-1); callers that map
+    /// it onto their own types ask here instead of branching on the variants (FORGE-2).
+    pub fn is_github(self) -> bool {
+        self == Self::Github
+    }
+
     /// The provider's name in a message.
     pub fn display_name(self) -> &'static str {
         match self {
