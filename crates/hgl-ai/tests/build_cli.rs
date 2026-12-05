@@ -27,14 +27,40 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Scratch {
+        // A process-wide counter keeps concurrent tests apart: a wall-clock stamp
+        // and the pid can coincide for two tests starting in the same tick, which
+        // let one test see another's logs and recipe (hgl-ai#306).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let p = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("build-cli-{tag}-{}-{stamp}", std::process::id()));
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "build-cli-{tag}-{}-{stamp}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
+    }
+}
+
+#[test]
+fn concurrent_scratch_dirs_are_distinct() {
+    let dirs: Vec<Scratch> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            handles.push(scope.spawn(|| Scratch::new("turn-term")));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    for d in &dirs {
+        assert!(
+            seen.insert(d.0.clone()),
+            "duplicate scratch dir: {}",
+            d.0.display()
+        );
     }
 }
 
