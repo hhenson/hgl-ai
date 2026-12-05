@@ -253,19 +253,53 @@ impl Cache {
             .into_iter()
             .map(|e| self.slot_name(&e.id))
             .collect();
+        self.remove_unindexed(ex, &indexed)?;
+        self.prune(ex)
+    }
+
+    /// Remove the slot directories not in `indexed`, a read of the index from before the
+    /// executor's directory was listed. During a handover (hgl-ai#1122) the outgoing
+    /// builder may have reserved a slot since that read and be checking it out: each one
+    /// is checked again under the index lock, and removed only with no record and its
+    /// lock taken here, held until it is gone.
+    fn remove_unindexed(
+        &self,
+        ex: &dyn Executor,
+        indexed: &BTreeSet<String>,
+    ) -> Result<(), HostError> {
         let platform_suffix = format!(".{}-", ex.platform());
         for slot in ex.cargo_cache_slots()? {
-            if let Some((label, id)) = slot
+            let Some((label, id)) = slot
                 .strip_prefix("cache-")
                 .and_then(|s| s.rsplit_once(&platform_suffix))
-                && builder_inbox(label).is_ok()
-                && check_build_id(id).is_ok()
-                && !indexed.contains(&slot)
+            else {
+                continue;
+            };
+            if builder_inbox(label).is_err()
+                || check_build_id(id).is_err()
+                || indexed.contains(&slot)
             {
-                ex.remove_cargo_cache(&ex.cargo_cache_path(&slot))?;
+                continue;
             }
+            let held = {
+                let _index = self.lock_index().map_err(index_error)?;
+                if self.record_path(id).exists() {
+                    continue;
+                }
+                match self.try_slot(id).map_err(index_error)? {
+                    Some(held) => held,
+                    None => continue,
+                }
+            };
+            let removed = ex.remove_cargo_cache(&ex.cargo_cache_path(&slot));
+            let index = self.lock_index();
+            // Still held, under the index lock: nobody else has it open.
+            let _ = fs::remove_file(self.slot_lock_path(id));
+            drop(held);
+            drop(index);
+            removed?;
         }
-        self.prune(ex)
+        Ok(())
     }
 
     pub fn needs_retry(&self) -> bool {
@@ -833,6 +867,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(held_elsewhere.0.id, entries[1].id);
+    }
+
+    /// r16 round 4 on #1153: an incoming builder's startup cleanup read the index before
+    /// the outgoing builder reserved a slot and made its directory. The slot is checked
+    /// again under the index lock and kept; a slot nobody indexed or holds goes.
+    #[test]
+    fn startup_cleanup_keeps_a_slot_reserved_since_its_index_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let index = dir.path().join("index");
+        let namespace = format!("lab1.{}", ex.platform());
+        let outgoing = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        let incoming = Arc::new(Cache::new(&index, namespace, 1));
+        let stale = BTreeSet::new();
+        let reserved = outgoing.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        fill(&reserved, 1);
+        let orphan = ex.cargo_cache_path(&incoming.slot_name("20261127-090000-000001"));
+        fs::create_dir_all(&orphan).unwrap();
+
+        incoming.remove_unindexed(&ex, &stale).unwrap();
+        assert!(
+            Path::new(&reserved.path).exists(),
+            "a reserved slot is kept"
+        );
+        assert!(!Path::new(&orphan).exists(), "an orphan goes");
+        assert!(!incoming.slot_lock_path("20261127-090000-000001").exists());
+
+        // Held but not yet recorded (between the lock and the record): kept too.
+        let id = "20261127-090000-000002";
+        let _held = outgoing.try_slot(id).unwrap().unwrap();
+        let unrecorded = ex.cargo_cache_path(&incoming.slot_name(id));
+        fs::create_dir_all(&unrecorded).unwrap();
+        incoming.remove_unindexed(&ex, &stale).unwrap();
+        assert!(Path::new(&unrecorded).exists(), "a held slot is kept");
+        reserved.finish(&ex, true);
     }
 
     #[test]
