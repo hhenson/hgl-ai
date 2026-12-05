@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::http::continuation_in_scope;
+use super::http::{Flow, Links, Pages, Paging, Reply, continuation_in_scope};
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::gate::FileList;
@@ -1028,40 +1028,43 @@ impl<G: Gh> GithubForge<'_, G> {
 
     async fn get_pages(&self, relative: &str) -> Result<Vec<Value>> {
         let scoped = self.scoped_gh();
-        let first = self.endpoint(relative);
         let api_base = self.api_base();
-        let mut pages = Vec::new();
-        let mut next = Some(first);
-        let mut asked = 0;
-        while let Some(p) = next.take() {
-            asked += 1;
-            if asked > exec::MAX_PAGES {
-                return Err(resp(
-                    relative,
-                    &format!("more than {} pages", exec::MAX_PAGES),
-                ));
+        let over_cap = || resp(relative, &format!("more than {} pages", exec::MAX_PAGES));
+        let in_scope = |n: &str| {
+            if continuation_in_scope(api_base, n) {
+                return Ok(());
             }
+            Err(resp(
+                relative,
+                &format!(
+                    "the next page is outside the configured API base ({}); not followed",
+                    n.chars().take(80).collect::<String>()
+                ),
+            ))
+        };
+        let mut pages = Pages::new(
+            self.endpoint(relative),
+            Paging {
+                what: relative,
+                links: Links::Guarded(&in_scope),
+                max_pages: exec::MAX_PAGES,
+                max_total: usize::MAX,
+                over_cap: Some(&over_cap),
+            },
+        );
+        let mut values = Vec::new();
+        while let Some(p) = pages.next_url()? {
             let t = exec::text(&scoped, vec!["api".into(), "--include".into(), p]).await?;
-            let (headers, body) = exec::split_included(&t);
-            let decoded = exec::parse_stream(relative, body)?;
+            let reply = Reply::from_included(&t);
+            pages.receive(&reply)?;
+            let decoded = exec::parse_stream(relative, &reply.body)?;
             if decoded.is_empty() {
                 return Err(resp(relative, "empty response page"));
             }
-            pages.extend(decoded);
-            next = exec::next_link(headers)?;
-            if let Some(n) = &next
-                && !continuation_in_scope(api_base, n)
-            {
-                return Err(resp(
-                    relative,
-                    &format!(
-                        "the next page is outside the configured API base ({}); not followed",
-                        n.chars().take(80).collect::<String>()
-                    ),
-                ));
-            }
+            values.extend(decoded);
+            pages.advance(&reply, Flow::Follow)?;
         }
-        Ok(pages)
+        Ok(values)
     }
 
     pub(crate) async fn issue_comments_raw(&self, repo: &str, number: u64) -> Result<Vec<Value>> {
@@ -1093,37 +1096,15 @@ impl<G: Gh> GithubForge<'_, G> {
 
     async fn read_bounded_pages(&self, relative: &str, max: usize) -> Result<String> {
         let api_base = self.api_base();
-        let mut text = String::new();
-        let mut remaining = max;
-        let mut next = self.endpoint(relative);
-        for page_index in 0..exec::MAX_PAGES {
-            let page = self
-                .gh
-                .read_bounded_page_with_token(&next, true, remaining, self.read_token.as_deref())
-                .await
-                .map_err(|error| match error {
-                    Error::BoundedReadNotFound if page_index > 0 => {
-                        invalid("missing continuation of bounded GitHub response")
-                    }
-                    error => error,
-                })?;
-            remaining = remaining
-                .checked_sub(page.len())
-                .ok_or(Error::ResponseTooLarge)?;
-            let (headers, body) = exec::split_included(&page);
-            if body.trim().is_empty() {
-                return Err(invalid("empty bounded GitHub page"));
+        let in_scope = |n: &str| {
+            if continuation_in_scope(api_base, n) {
+                Ok(())
+            } else {
+                Err(invalid("invalid next page for bounded GitHub response"))
             }
-            text.push_str(body);
-            let Some(url) = exec::next_link(headers)? else {
-                return Ok(text);
-            };
-            if !continuation_in_scope(api_base, &url) {
-                return Err(invalid("invalid next page for bounded GitHub response"));
-            }
-            next = url;
-        }
-        Err(Error::ResponseTooLarge)
+        };
+        let transport = exec::GhTransport::with_token(self.gh, self.read_token.as_deref());
+        exec::read_bounded_pages(&transport, self.endpoint(relative), max, &in_scope).await
     }
 
     /// Every page of a bounded paginated read, each as returned.

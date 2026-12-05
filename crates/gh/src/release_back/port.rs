@@ -538,7 +538,7 @@ impl<G: Gh> GithubProvider<G> {
                 if out.stdout.len() > MAX_API_BYTES {
                     return Err(Error::ResponseTooLarge);
                 }
-                Ok(reply_from_include(&out.stdout))
+                Ok(Reply::from_included(&out.stdout))
             }
         }
     }
@@ -665,35 +665,6 @@ impl<G: Gh> GithubProvider<G> {
         }
         Ok(None)
     }
-}
-
-/// A `gh api --include` answer as a reply: its status (200 when it carries none), its
-/// header fields, and the body after them.
-fn reply_from_include(raw: &str) -> Reply {
-    if !raw.starts_with("HTTP/") {
-        return Reply::new(200, raw);
-    }
-    let sep = raw
-        .find("\r\n\r\n")
-        .map(|i| (i, 4))
-        .or_else(|| raw.find("\n\n").map(|i| (i, 2)));
-    let Some((idx, len)) = sep else {
-        return Reply::new(200, raw);
-    };
-    let head = &raw[..idx];
-    let mut lines = head.lines();
-    let status = lines
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or(200);
-    let mut reply = Reply::new(status, &raw[idx + len..]);
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            reply = reply.with_header(name.trim(), value.trim());
-        }
-    }
-    reply
 }
 
 #[derive(Deserialize)]

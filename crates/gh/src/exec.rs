@@ -8,6 +8,9 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::forge::http::{
+    Boxed, Flow, JSON, Links, Method, Pages, Paging, Reply, Request, Transport,
+};
 use crate::{Error, Result};
 
 mod conditional;
@@ -145,38 +148,16 @@ pub trait Gh: Sync {
             if !paginate {
                 return self.read_bounded_page(path, false, max).await;
             }
-            let mut text = String::new();
-            let mut remaining = max;
-            let mut next = path.to_owned();
-            for page_index in 0..MAX_PAGES {
-                let page = self
-                    .read_bounded_page(&next, true, remaining)
-                    .await
-                    .map_err(|error| match error {
-                        Error::BoundedReadNotFound if page_index > 0 => {
-                            crate::invalid("missing continuation of bounded GitHub response")
-                        }
-                        error => error,
-                    })?;
-                remaining = remaining
-                    .checked_sub(page.len())
-                    .ok_or(Error::ResponseTooLarge)?;
-                let (headers, body) = split_included(&page);
-                if body.trim().is_empty() {
-                    return Err(crate::invalid("empty bounded GitHub page"));
-                }
-                text.push_str(body);
-                let Some(url) = next_link(headers)? else {
-                    return Ok(text);
-                };
-                if origin_of(&url) != Some(API_ORIGIN) {
-                    return Err(crate::invalid(
+            let on_api = |next: &str| {
+                if origin_of(next) == Some(API_ORIGIN) {
+                    Ok(())
+                } else {
+                    Err(crate::invalid(
                         "invalid next page for bounded GitHub response",
-                    ));
+                    ))
                 }
-                next = url;
-            }
-            Err(Error::ResponseTooLarge)
+            };
+            read_bounded_pages(&GhTransport::runner(self), path.to_owned(), max, &on_api).await
         }
     }
 
@@ -1499,36 +1480,139 @@ pub(crate) const MAX_PAGES: usize = crate::forge::http::MAX_PAGES;
 /// elsewhere than GitHub's API (or the first page's origin) is not followed.
 pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
     let origin = origin_of(path).unwrap_or(API_ORIGIN).to_string();
-    let mut pages = Vec::new();
-    let mut next = Some(path.to_string());
-    let mut asked = 0;
-    while let Some(p) = next.take() {
-        asked += 1;
-        if asked > MAX_PAGES {
-            return Err(Error::Response {
-                what: path.into(),
-                msg: format!("more than {MAX_PAGES} pages"),
-            });
+    let over_cap = || Error::Response {
+        what: path.into(),
+        msg: format!("more than {MAX_PAGES} pages"),
+    };
+    // A next page that is not followed leaves the read incomplete: a failed read, never the
+    // pages so far as the whole (r5's F11 at b8b0ef2b on #257).
+    let same_origin = |n: &str| {
+        if origin_of(n) == Some(origin.as_str()) {
+            return Ok(());
         }
-        let t = text(gh, s(&["api", "--include", &p])).await?;
-        let (headers, body) = split_included(&t);
-        pages.extend(parse_stream(path, body)?);
-        next = next_link(headers)?;
-        // A next page that is not followed leaves the read incomplete: a failed read, never
-        // the pages so far as the whole (r5's F11 at b8b0ef2b on #257).
-        if let Some(n) = &next
-            && origin_of(n) != Some(origin.as_str())
-        {
-            return Err(Error::Response {
-                what: path.into(),
-                msg: format!(
-                    "the next page is elsewhere ({}); not followed",
-                    n.chars().take(80).collect::<String>()
-                ),
-            });
+        Err(Error::Response {
+            what: path.into(),
+            msg: format!(
+                "the next page is elsewhere ({}); not followed",
+                n.chars().take(80).collect::<String>()
+            ),
+        })
+    };
+    let mut pages = Pages::new(
+        path.to_string(),
+        Paging {
+            what: path,
+            links: Links::Guarded(&same_origin),
+            max_pages: MAX_PAGES,
+            max_total: usize::MAX,
+            over_cap: Some(&over_cap),
+        },
+    );
+    let mut values = Vec::new();
+    while let Some(p) = pages.next_url()? {
+        let reply = Reply::from_included(&text(gh, s(&["api", "--include", &p])).await?);
+        pages.receive(&reply)?;
+        values.extend(parse_stream(path, &reply.body)?);
+        pages.advance(&reply, Flow::Follow)?;
+    }
+    Ok(values)
+}
+
+/// Every page of a bounded paginated read through `transport`, bodies joined: each page
+/// asked for with what is left of `max`, the next named by the page's `Link` header and
+/// refused by `guard` with its own error. A first page that is absent is
+/// [`Error::BoundedReadNotFound`]; a later one, an empty page, and more than [`MAX_PAGES`]
+/// pages (as [`Error::ResponseTooLarge`]) fail the read.
+pub(crate) async fn read_bounded_pages<T: Transport + ?Sized>(
+    transport: &T,
+    first: String,
+    max: usize,
+    guard: &(dyn Fn(&str) -> Result<()> + Send + Sync),
+) -> Result<String> {
+    let over_cap = || Error::ResponseTooLarge;
+    let mut pages = Pages::new(
+        first,
+        Paging {
+            what: "bounded GitHub response",
+            links: Links::Guarded(guard),
+            max_pages: MAX_PAGES,
+            max_total: max,
+            over_cap: Some(&over_cap),
+        },
+    );
+    let mut text = String::new();
+    while let Some(url) = pages.next_url()? {
+        let reply = transport
+            .send(Request::get(&url, JSON, None, max - text.len()))
+            .await
+            .map_err(|error| match error {
+                Error::BoundedReadNotFound if pages.number() > 1 => {
+                    crate::invalid("missing continuation of bounded GitHub response")
+                }
+                error => error,
+            })?;
+        pages.receive(&reply)?;
+        if reply.body.trim().is_empty() {
+            return Err(crate::invalid("empty bounded GitHub page"));
+        }
+        text.push_str(&reply.body);
+        pages.advance(&reply, Flow::Follow)?;
+    }
+    Ok(text)
+}
+
+/// The `gh` runner as a [`Transport`] (CRATE-2): a `GET` is one bounded `gh api --include`
+/// read ([`Gh::read_bounded_page`], or [`Gh::read_bounded_page_with_token`] with a role
+/// credential), so a checked runner checks before each page. A failed run is the runner's
+/// error ([`Error::BoundedReadNotFound`] for a `404`). The runner sends its own credential
+/// and media type: a request that names an authorization, a write and a body are refused.
+pub(crate) struct GhTransport<'a, G: ?Sized> {
+    gh: &'a G,
+    /// `None`: the runner's own read; `Some`: the role credential override, as given.
+    role: Option<Option<&'a str>>,
+}
+
+impl<'a, G: Gh + ?Sized> GhTransport<'a, G> {
+    /// Reads with the runner's own credential.
+    pub(crate) fn runner(gh: &'a G) -> Self {
+        Self { gh, role: None }
+    }
+
+    /// Reads with a role credential override when `token` is `Some`.
+    pub(crate) fn with_token(gh: &'a G, token: Option<&'a str>) -> Self {
+        Self {
+            gh,
+            role: Some(token),
         }
     }
-    Ok(pages)
+}
+
+impl<G: Gh + ?Sized> Transport for GhTransport<'_, G> {
+    fn send<'b>(&'b self, request: Request<'b>) -> Boxed<'b, Result<Reply>> {
+        Box::pin(async move {
+            if request.method != Method::Get
+                || request.body.is_some()
+                || request.authorization.is_some()
+            {
+                return Err(Error::Unsupported(
+                    "the gh runner transport reads (GET) with its own credential".into(),
+                ));
+            }
+            let raw = match self.role {
+                None => {
+                    self.gh
+                        .read_bounded_page(request.url, true, request.max)
+                        .await?
+                }
+                Some(token) => {
+                    self.gh
+                        .read_bounded_page_with_token(request.url, true, request.max, token)
+                        .await?
+                }
+            };
+            Ok(Reply::from_included(&raw))
+        })
+    }
 }
 
 /// GitHub's REST API, where a relative path goes.
@@ -1572,39 +1656,7 @@ pub(crate) fn url_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// The status line and headers `gh api --include` prints, and the body after them. Output
-/// without them (a runner that does not print them) is all body.
-pub(crate) fn split_included(t: &str) -> (Option<&str>, &str) {
-    if !t.starts_with("HTTP/") {
-        return (None, t);
-    }
-    let end = [("\r\n\r\n", 4), ("\n\n", 2)]
-        .iter()
-        .filter_map(|(sep, n)| t.find(sep).map(|i| (i, *n)))
-        .min();
-    match end {
-        Some((i, n)) => (Some(&t[..i]), &t[i + n..]),
-        None => (Some(t), ""),
-    }
-}
-
-/// The first target with a `next` relation among the included Link headers.
-pub(crate) fn next_link(headers: Option<&str>) -> Result<Option<String>> {
-    for (name, value) in headers
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-    {
-        if name.trim().eq_ignore_ascii_case("link")
-            && let Some(next) = crate::forge::http::parse_next_links(value)?
-                .into_iter()
-                .next()
-        {
-            return Ok(Some(next));
-        }
-    }
-    Ok(None)
-}
+pub(crate) use crate::forge::http::split_included;
 
 /// The first `pageInfo` of a GraphQL page: whether there is a next page, and its cursor.
 fn page_info(v: &Value) -> Option<(bool, Option<String>)> {
@@ -2148,6 +2200,156 @@ mod tests {
 
     /// r5's finding 11 on #257: one request per page, the next from the `Link` header (only
     /// on the same origin), GraphQL from `pageInfo`; output without headers is one page.
+    /// A runner that records which bounded read each page went through.
+    struct Which(fake::FakeGh, std::sync::Mutex<Vec<&'static str>>);
+
+    impl Gh for Which {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+            self.0.exec(args, stdin).await
+        }
+
+        async fn read_bounded_page(
+            &self,
+            path: &str,
+            include_headers: bool,
+            max: usize,
+        ) -> Result<String> {
+            self.1.lock().unwrap().push("runner");
+            self.0.read_bounded_page(path, include_headers, max).await
+        }
+
+        async fn read_bounded_page_with_token(
+            &self,
+            path: &str,
+            include_headers: bool,
+            max: usize,
+            token: Option<&str>,
+        ) -> Result<String> {
+            self.1.lock().unwrap().push("role");
+            self.0
+                .read_bounded_page_with_token(path, include_headers, max, token)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gh_transport_reads_one_included_page_and_refuses_the_rest() {
+        let url = "https://api.github.com/repos/o/r/issues";
+        let answer =
+            "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/x?page=2>; rel=\"next\"\r\n\r\n[1]";
+        let gh = Which(
+            fake::FakeGh::default().on(&format!("--include -- {url}"), answer),
+            Default::default(),
+        );
+        let reply = GhTransport::runner(&gh)
+            .send(Request::get(url, JSON, None, 1 << 10))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            reply.header("link"),
+            Some("<https://api.github.com/x?page=2>; rel=\"next\"")
+        );
+        assert_eq!(reply.body, "[1]");
+        GhTransport::with_token(&gh, Some("role-token"))
+            .send(Request::get(url, JSON, None, 1 << 10))
+            .await
+            .unwrap();
+        GhTransport::with_token(&gh, None)
+            .send(Request::get(url, JSON, None, 1 << 10))
+            .await
+            .unwrap();
+        assert_eq!(*gh.1.lock().unwrap(), ["runner", "role", "role"]);
+        let tokens: Vec<_> = gh.0.recorded_tokens().into_iter().map(|(_, t)| t).collect();
+        assert_eq!(tokens, [None, Some("role-token".to_owned()), None]);
+        // Each page is bounded by the runner: an answer over `max` is too large.
+        let err = GhTransport::runner(&gh)
+            .send(Request::get(url, JSON, None, 8))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::ResponseTooLarge), "{err:?}");
+
+        let body = serde_json::json!({});
+        let calls = gh.0.calls().len();
+        for request in [
+            Request::write(Method::Post, url, Some(&body), None, 1 << 10),
+            Request::write(Method::Delete, url, None, None, 1 << 10),
+            Request::get(url, JSON, Some("token x"), 1 << 10),
+        ] {
+            let err = GhTransport::runner(&gh).send(request).await.unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        }
+        assert_eq!(gh.0.calls().len(), calls, "a refused request runs nothing");
+    }
+
+    #[tokio::test]
+    async fn a_bounded_paged_read_follows_links_on_the_api_and_fails_whole() {
+        let first = "repos/o/r/issues";
+        let two = "https://api.github.com/repos/o/r/issues?page=2";
+        let page = |body: &str, next: Option<&str>| {
+            let link = next
+                .map(|n| format!("Link: <{n}>; rel=\"next\"\r\n"))
+                .unwrap_or_default();
+            format!("HTTP/2.0 200 OK\r\n{link}\r\n{body}")
+        };
+        let gh = fake::FakeGh::default()
+            .once(&format!("-- {first}"), &page("[1]", Some(two)))
+            .once(&format!("-- {two}"), &page("[2]", None));
+        assert_eq!(
+            gh.read_bounded(first, true, 1 << 10).await.unwrap(),
+            "[1][2]"
+        );
+        assert_eq!(gh.calls().len(), 2);
+
+        // A first page that is absent is a missing resource; a later one fails the read.
+        let gh = fake::FakeGh::default().fail(&format!("-- {first}"), "HTTP 404: Not Found");
+        let err = gh.read_bounded(first, true, 1 << 10).await.unwrap_err();
+        assert!(matches!(err, Error::BoundedReadNotFound), "{err:?}");
+        let gh = fake::FakeGh::default()
+            .once(&format!("-- {first}"), &page("[1]", Some(two)))
+            .fail(&format!("-- {two}"), "HTTP 404: Not Found");
+        let err = gh.read_bounded(first, true, 1 << 10).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing continuation of bounded GitHub response"),
+            "{err}"
+        );
+
+        // A next page off the API is not followed, and an empty page fails the read.
+        let gh = fake::FakeGh::default().once(
+            &format!("-- {first}"),
+            &page(
+                "[1]",
+                Some("https://elsewhere.example/repos/o/r/issues?page=2"),
+            ),
+        );
+        let err = gh.read_bounded(first, true, 1 << 10).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid next page for bounded GitHub response"),
+            "{err}"
+        );
+        assert_eq!(gh.calls().len(), 1);
+        let gh = fake::FakeGh::default().once(&format!("-- {first}"), &page(" ", None));
+        let err = gh.read_bounded(first, true, 1 << 10).await.unwrap_err();
+        assert!(
+            err.to_string().contains("empty bounded GitHub page"),
+            "{err}"
+        );
+
+        // The pages share one bound: page 2 is asked for with what page 1 left.
+        let (one, two_body) = ("1".repeat(80), "2".repeat(130));
+        let read = |max: usize| {
+            let gh = fake::FakeGh::default()
+                .once(&format!("-- {first}"), &page(&one, Some(two)))
+                .once(&format!("-- {two}"), &page(&two_body, None));
+            async move { gh.read_bounded(first, true, max).await }
+        };
+        let err = read(200).await.unwrap_err();
+        assert!(matches!(err, Error::ResponseTooLarge), "{err:?}");
+        assert_eq!(read(260).await.unwrap().len(), 210);
+    }
+
     #[tokio::test]
     async fn pages_one_request_each() {
         let page_two = "https://api.github.com/repositories/5/issues?page=2";
