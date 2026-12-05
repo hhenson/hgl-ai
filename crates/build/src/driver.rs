@@ -175,6 +175,47 @@ fn read_log(p: &Path) -> Vec<u8> {
     b
 }
 
+/// The repository a checkout belongs to, from its `origin` remote's URL (the last path
+/// segment, without `.git`). `None` when the checkout has no origin, or it does not name
+/// a repository: a plain directory, a fixture, or a remote Git cannot read.
+fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
+    let out = exec
+        .git(&ws.src, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|o| o.ok)?;
+    repo_from_url(out.stdout.trim())
+}
+
+fn repo_from_url(url: &str) -> Option<String> {
+    if url.lines().count() != 1 {
+        return None;
+    }
+    let last = url.trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    hgl_ai_proto::build::check_repo(name).ok()?;
+    Some(name.to_owned())
+}
+
+/// Why a checkout of `checkout` must not run a recipe for `recipe_repo` recorded as
+/// `meta_repo`'s build (hgl-ai#887). Both repositories are named, so the operator can
+/// tell which side the wrong one is. `None` when they agree.
+fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Option<String> {
+    if meta_repo == checkout && recipe_repo == checkout {
+        return None;
+    }
+    Some(if meta_repo == recipe_repo {
+        format!(
+            "the checkout belongs to {checkout}, not {meta_repo}: the {meta_repo} recipe \
+             was not run"
+        )
+    } else {
+        format!(
+            "the checkout belongs to {checkout}; the build is for {meta_repo} and its \
+             recipe for {recipe_repo}: no step ran"
+        )
+    })
+}
+
 pub fn drive(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -216,6 +257,19 @@ pub fn drive(
         };
         s.checkout_sha = Some(sha.to_owned());
         s.tree = Some(tree.to_owned());
+    }
+    // hgl-ai#887: a local recipe is selected by repository, but the checkout is the
+    // caller's. Another repository's checkout fails a recipe's first step (a missing
+    // manifest) and would be recorded as that repository's failure. Diagnose it before
+    // any step runs. A builder job's checkout is its own repository's by construction.
+    if !meta.builder_job
+        && let Some(checkout) = checkout_repo(exec, ws)
+        && let Some(why) = repository_mismatch(&meta.repo, &recipe.repo, &checkout)
+    {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
     }
     let platform = exec.platform();
     let plan = match recipe.plan(platform, opts.only.as_deref()) {
@@ -509,5 +563,49 @@ pub fn drive(
     Driven {
         summary: s,
         unreachable: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{repo_from_url, repository_mismatch};
+
+    /// hgl-ai#887: the checkout's repository is read from the last segment of its
+    /// origin URL, in each form Git accepts.
+    #[test]
+    fn an_origin_url_names_its_repository() {
+        for (url, want) in [
+            ("https://forge.example.test/owner/demo.git", Some("demo")),
+            ("https://forge.example.test/owner/demo", Some("demo")),
+            ("https://forge.example.test/owner/demo.git/", Some("demo")),
+            ("git@forge.example.test:owner/demo.git", Some("demo")),
+            ("ssh://git@forge.example.test/owner/demo.git", Some("demo")),
+            ("/srv/git/demo.git", Some("demo")),
+            ("https://forge.example.test/owner/.git", None),
+            ("https://forge.example.test/owner/demo?ref=main", None),
+            ("", None),
+        ] {
+            assert_eq!(repo_from_url(url).as_deref(), want, "{url}");
+        }
+    }
+
+    /// hgl-ai#887: a mismatch names both repositories; agreement is no diagnosis.
+    #[test]
+    fn a_repository_mismatch_names_both_repositories() {
+        assert_eq!(repository_mismatch("demo", "demo", "demo"), None);
+        let why = repository_mismatch("hgl-compiler", "hgl-compiler", "hgl_core").unwrap();
+        assert!(
+            why.contains("hgl_core") && why.contains("hgl-compiler"),
+            "{why}"
+        );
+        let why = repository_mismatch("hgl-compiler", "hgl_core", "hgl_core").unwrap();
+        assert!(
+            why.contains("hgl_core") && why.contains("hgl-compiler"),
+            "{why}"
+        );
+        let why = repository_mismatch("hgl-ai", "hgl-compiler", "hgl_core").unwrap();
+        for repo in ["hgl_core", "hgl-compiler", "hgl-ai"] {
+            assert!(why.contains(repo), "{repo}: {why}");
+        }
     }
 }

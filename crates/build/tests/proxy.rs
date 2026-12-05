@@ -70,7 +70,9 @@ impl World {
     fn new() -> World {
         let tmp = tempfile::Builder::new().prefix("hb").tempdir().unwrap();
         let root = tmp.path().to_path_buf();
-        let bare = root.join("origin.git");
+        // The URL's last segment is the repository's name, as a builder's clone URL is
+        // (hgl-ai#887).
+        let bare = root.join("demo.git");
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
         let seed = root.join("seed");
