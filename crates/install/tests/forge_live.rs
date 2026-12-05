@@ -315,7 +315,7 @@ color = "#0e8a16"
 description = "Ready to take"
 [repositories.one]
 make = true
-teams = ["owners", "writers"]
+teams = ["writers"]
 labels = ["ready"]
 [repositories.one.protection]
 merge_users = ["lander"]
@@ -336,7 +336,9 @@ required_approvals = 1
         "{lines:?}"
     );
     assert!(lines.iter().any(|l| l == "repo one: created"), "{lines:?}");
-    // A second run is reads only: every resource, permission and protection is already exact.
+    // The repository omits owners: Forgejo keeps the includes-all Owners team attached, and a
+    // second run is reads only rather than repeatedly trying to detach it. Every other resource,
+    // permission and protection is already exact too.
     provision::provision_with_inventory(
         &sys,
         &f,

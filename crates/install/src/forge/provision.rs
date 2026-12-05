@@ -517,6 +517,9 @@ async fn ensure_repository_teams(
         out.push(format!("repo {repo}: team {name} added"));
     }
     for team in &existing {
+        if team["includes_all_repositories"].as_bool() == Some(true) {
+            continue;
+        }
         let Some(name) = team.get("name").and_then(Value::as_str) else {
             continue;
         };
