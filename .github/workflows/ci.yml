@@ -236,6 +236,15 @@ jobs:
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
             --steps cap-stopper-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
+      # The per-step logs of a failed run, for diagnosing a red step off-host.
+      - name: Upload build logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs-${{ matrix.os }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/build-logs
+          if-no-files-found: ignore
+          retention-days: 7
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
         run: cargo clean --workspace
       - if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.cache.outputs.cache-hit != 'true'
