@@ -393,6 +393,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 1,
         free_gb: None,
         toolchains: Default::default(),
@@ -1499,6 +1500,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         train_base: job.train_base.clone(),
         issue: job.issue,
         shell: false,
+        slot: None,
     };
     let ws = exec.prepare(&checkout).unwrap();
     assert_eq!(ws.base_sha, job.base);

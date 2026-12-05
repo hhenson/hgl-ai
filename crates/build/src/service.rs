@@ -326,6 +326,11 @@ impl Lane {
             .to_string(),
             slots: self.slots,
             busy: self.load(),
+            change_slots: self
+                .cargo_cache
+                .as_ref()
+                .map(|cache| cache.change_slots())
+                .unwrap_or_default(),
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             updated_at: utc_now_stamp(),
@@ -1310,7 +1315,7 @@ async fn retry_stale(lane: &Arc<Lane>) {
         let w = ws.clone();
         let lease = blocking(move || {
             if ex.cleanup(&w).is_err() {
-                return Err(lease);
+                return Err(Box::new(lease));
             }
             if let Some(lease) = lease {
                 lease.finish(ex.as_ref(), false);
@@ -1322,7 +1327,7 @@ async fn retry_stale(lane: &Arc<Lane>) {
             lane.stale
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((ws, lease));
+                .push((ws, *lease));
         }
     }
 }
@@ -1505,6 +1510,7 @@ async fn execute_job(
         base: job.base.clone(),
         issue: job.issue,
         shell: false,
+        slot: None,
     };
     let mut retried = false;
     // The first attempt's steps, while a retry waits for the remote.
@@ -1522,29 +1528,28 @@ async fn execute_job(
         let ex = lane.exec.clone();
         let cache = lane.cargo_cache.clone().filter(|_| !retried);
         let (live, run) = (lane.runs.clone(), run.clone());
+        let change = hgl_ai_proto::build::change_key(job.issue, &job.head);
         let (prepared, lease) = blocking(move || {
-            let lease = cache.and_then(|cache| match cache.reserve(&c.repo, ex.as_ref()) {
-                Ok(lease) => lease,
-                Err(e) => {
-                    tracing::warn!("reserving the Cargo cache for {}: {e}", c.repo);
-                    None
+            let lease =
+                cache.and_then(|cache| match cache.reserve(&c.repo, &change, ex.as_ref()) {
+                    Ok(lease) => lease,
+                    Err(e) => {
+                        tracing::warn!("reserving a build slot for {} {change}: {e}", c.repo);
+                        None
+                    }
+                });
+            c.slot = lease.as_ref().map(|lease| lease.path.clone());
+            // A job directory under `jobs/` is recorded before it exists: an incoming
+            // builder's cleanup keeps it. A slot's is not under `jobs/`; its lock keeps it.
+            if lease.is_none() {
+                let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = live.add_dir(&mut run, &c.id) {
+                    return (
+                        Err(Prep::NotRun(format!("recording the job directory: {e}"))),
+                        None,
+                    );
                 }
-            });
-            if let Some(lease) = &lease {
-                c.id = lease.checkout_id();
             }
-            // Recorded before the directory exists: an incoming builder's cleanup keeps it.
-            let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = live.add_dir(&mut run, &c.id) {
-                if let Some(lease) = lease {
-                    lease.checkout_failed(ex.as_ref());
-                }
-                return (
-                    Err(Prep::NotRun(format!("recording the job directory: {e}"))),
-                    None,
-                );
-            }
-            drop(run);
             match ex.prepare(&c) {
                 Ok(ws) => (Ok(ws), lease),
                 Err(e) => {

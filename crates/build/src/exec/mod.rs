@@ -95,6 +95,9 @@ pub struct Checkout {
     /// A `build shell` checkout: under `shells/`, which a builder's startup cleanup of
     /// `jobs/` leaves alone.
     pub shell: bool,
+    /// The build slot to check out in (hgl-ai#1064): its directory, whose checkout is
+    /// updated in place, so that only the files that differ get a new time.
+    pub slot: Option<String>,
 }
 
 /// Where a build runs: paths on the executor's host (`/`-separated).
@@ -109,6 +112,9 @@ pub struct Workspace {
     pub clone: Option<String>,
     /// The commit the checkout merged `head` onto, where it had a base.
     pub base_sha: Option<String>,
+    /// `job` is a build slot: [`Executor::cleanup`] removes its `build` and `tmp` and
+    /// keeps its checkout and Cargo outputs for the change's next build.
+    pub slot: bool,
 }
 
 /// Why a checkout did not happen.
@@ -268,6 +274,8 @@ pub(crate) trait HostOps: Executor {
     /// checkout or a removal.
     fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
     fn exists(&self, path: &str) -> Result<bool, HostError>;
+    /// `path` is a directory itself, not a link to one.
+    fn is_dir(&self, path: &str) -> Result<bool, HostError>;
     fn mkdirs(&self, path: &str) -> Result<(), HostError>;
     fn remove(&self, path: &str) -> Result<(), HostError>;
 }
@@ -339,13 +347,14 @@ fn project_base(
 }
 
 /// Check out `c` under `root`: a bare clone per repository (`clones/<repo>`, fetched),
-/// and `jobs/<id>/src` a detached worktree at `head`, or at `base` with `head` merged.
+/// and `jobs/<id>/src` (or the slot's `src`) a detached worktree at `head`, or at `base`
+/// with `head` merged.
 pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
     let clone = format!("{root}/clones/{}", c.repo);
-    let job = if c.shell {
-        format!("{root}/shells/{}", c.id)
-    } else {
-        job_dir(root, &c.id)
+    let job = match &c.slot {
+        Some(slot) => slot.clone(),
+        None if c.shell => format!("{root}/shells/{}", c.id),
+        None => job_dir(root, &c.id),
     };
     let src = format!("{job}/src");
     // One checkout or removal at a time on the shared clone: git locks its config and
@@ -435,10 +444,6 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             }
         }
     };
-    h.remove(&job)?;
-    h.mkdirs(&format!("{job}/build"))?;
-    h.mkdirs(&format!("{job}/tmp"))?;
-    let _ = h.git(&clone, &["worktree", "prune"])?;
     let ws = Workspace {
         src: src.clone(),
         build: format!("{job}/build"),
@@ -446,17 +451,35 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
         job: Some(job.clone()),
         clone: Some(clone.clone()),
         base_sha: c.base.as_ref().map(|_| start.clone()),
+        slot: c.slot.is_some(),
     };
-    let add = h.git(
-        &clone,
-        &["worktree", "add", "--quiet", "--detach", &src, &start],
-    )?;
-    if !add.ok {
-        let _ = remove_job_locked(h, &ws);
-        return Err(Prep::NotRun(format!(
-            "git worktree add: {}",
-            first_line(&add.stderr)
-        )));
+    let in_place = if ws.slot {
+        h.remove(&ws.build)?;
+        h.remove(&ws.tmp)?;
+        let updated = update_in_place(h, &clone, &src, &[&start, &c.head])?;
+        if !updated {
+            h.remove(&src)?;
+        }
+        updated
+    } else {
+        h.remove(&job)?;
+        false
+    };
+    h.mkdirs(&ws.build)?;
+    h.mkdirs(&ws.tmp)?;
+    let _ = h.git(&clone, &["worktree", "prune"])?;
+    if !in_place {
+        let add = h.git(
+            &clone,
+            &["worktree", "add", "--quiet", "--detach", &src, &start],
+        )?;
+        if !add.ok {
+            let _ = remove_job_locked(h, &ws);
+            return Err(Prep::NotRun(format!(
+                "git worktree add: {}",
+                first_line(&add.stderr)
+            )));
+        }
     }
     if c.base.is_some() {
         let msg = format!(
@@ -493,7 +516,59 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
     Ok(ws)
 }
 
-/// Remove a job's worktree and directory.
+/// Move a slot's existing checkout to `start` (the first of `next`, the commits the
+/// job checks out), discarding what the last build left: git writes only the files
+/// that differ. `false` when there is no usable checkout.
+///
+/// The last build's steps could write the checkout, so no git runs in it before its
+/// `.git` is written again from the clone, which steps cannot write (a planted
+/// repository's configuration would run commands outside the step's profile). A
+/// checkout that is not a directory of the slot's own (a link elsewhere) is made
+/// again. So is one where the last checkout or a commit of this job has submodules:
+/// git trusts a submodule's `.git` in the same way, and `clean` never removes a
+/// `.git` a step left in a tracked directory, which a later commit can make a
+/// submodule.
+fn update_in_place(
+    h: &dyn HostOps,
+    clone: &str,
+    src: &str,
+    next: &[&str],
+) -> Result<bool, HostError> {
+    let dot_git = format!("{src}/.git");
+    if !h.is_dir(src)? || !h.exists(&dot_git)? {
+        return Ok(false);
+    }
+    h.remove(&dot_git)?;
+    // Its status says nothing: it also reports the `.git` it has just written.
+    let _ = h.git(clone, &["worktree", "repair", src])?;
+    if !h.exists(&dot_git)? {
+        return Ok(false);
+    }
+    let head = h.git(src, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    let head = head.stdout.trim();
+    if hgl_ai_proto::check_head(head).is_err() {
+        return Ok(false);
+    }
+    for commit in std::iter::once(head).chain(next.iter().copied()) {
+        let modules = format!("{commit}:.gitmodules");
+        if h.git(clone, &["cat-file", "-e", &modules])?.ok {
+            return Ok(false);
+        }
+    }
+    let start = next[0];
+    for args in [
+        &["reset", "--hard", "--quiet"][..],
+        &["checkout", "--force", "--detach", "--quiet", start],
+        &["clean", "-ffdxq"],
+    ] {
+        if !h.git(src, args)?.ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Remove a job's worktree and directory; of a slot, only its `build` and `tmp`.
 pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
     let _guard = match &ws.clone {
         Some(c) => Some(h.lock_clone(c)?),
@@ -505,6 +580,10 @@ pub(crate) fn remove_job(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostErro
 /// [`remove_job`] with the clone already locked (inside [`checkout`]).
 fn remove_job_locked(h: &dyn HostOps, ws: &Workspace) -> Result<(), HostError> {
     let Some(job) = &ws.job else { return Ok(()) };
+    if ws.slot {
+        h.remove(&ws.build)?;
+        return h.remove(&ws.tmp);
+    }
     if let Some(clone) = &ws.clone
         && h.exists(&format!("{clone}/HEAD"))?
     {

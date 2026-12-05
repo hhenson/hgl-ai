@@ -446,6 +446,10 @@ pub struct BuilderRecord {
     pub state: String,
     pub slots: u32,
     pub busy: u32,
+    /// The build slots it holds (hgl-ai#1064), most recently used first, at most
+    /// [`CHANGE_SLOTS_LISTED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_slots: Vec<ChangeSlot>,
     /// Free space where its builds run, in GB (10^9 bytes), where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_gb: Option<u64>,
@@ -465,6 +469,28 @@ pub struct OutgoingBuilder {
     pub pid: u32,
     /// Its jobs not finished yet.
     pub jobs: u32,
+}
+
+/// A builder's build slot (hgl-ai#1064): a checkout of one change of a repository, updated
+/// in place across the change's heads, with its build outputs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ChangeSlot {
+    pub repo: String,
+    /// [`change_key`].
+    pub change: String,
+}
+
+/// Bound on [`BuilderRecord::change_slots`].
+pub const CHANGE_SLOTS_LISTED: usize = 100;
+
+/// The change a job builds, which names its build slot: `pr/<n>` for a pull request,
+/// otherwise `head/<sha>`, the head being its own change.
+pub fn change_key(issue: u64, head: &str) -> String {
+    if issue > 0 {
+        format!("pr/{issue}")
+    } else {
+        format!("head/{head}")
+    }
 }
 
 impl BuilderRecord {

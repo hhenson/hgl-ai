@@ -997,11 +997,14 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 ```json
 {"label": "win1", "inbox": "builder-win1", "platform": "windows", "executor": "ssh",
  "proxy": "lab1", "reachable": true, "state": "active", "slots": 1, "busy": 0,
+ "change_slots": [{"repo": "demo", "change": "pr/42"}],
  "free_gb": 410, "toolchains": {"git": "git version 2.53.0"}, "updated_at": "20261127T083000Z"}
 ```
 
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
-`retired`.
+`retired`. `slots` counts the jobs it runs at once. `change_slots` lists the build slots
+it holds (`docs/build.md`), most recently used first, at most 100: `change` is `pr/<n>`,
+or `head/<sha>` for a job without a pull request.
 
 ### Sleep and wake
 

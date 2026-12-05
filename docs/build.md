@@ -189,9 +189,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
     one (`--builder LABEL` to choose); an unreachable one holds the job until it is back.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
-    to merge onto). The builder checks it out under `<work_root>/builder/jobs/` from its
-    clone in `clones/<repo>` (submodules too), runs the recipe, and removes the checkout
-    (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
+    to merge onto). The builder checks it out in the change's build slot (below), or under
+    `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
+    (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
+    and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder
@@ -215,14 +216,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
     `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
-  - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
-    work directory. A cache slot belongs to one repository and one job at a time.
-    It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
-    outputs for every job. Its intermediates are partitioned by checkout path and prepared
-    Git tree, including the base merge. Only passing jobs that finish cleanup leave reusable slots.
-    Set `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
-    disable). The builder evicts the least recently used idle slots to that limit.
-    Active jobs can temporarily exceed it.
+  - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
+    `head/<sha>` for a job without a pull request. It is a directory in
+    `cargo-cache/<platform>/` under the executor's work directory, with the change's
+    checkout (`src`), its Cargo final outputs (`target`) and intermediates
+    (`intermediates`, Cargo 1.91+), and the job's `build` and `tmp`. The next job of
+    the change checks out in the same slot, updated in place (reset, checkout, `clean
+    -ffdx`, then the base merge), so only the files that differ get a new time and
+    Cargo rebuilds what depends on them. Two changes never share a slot, and a slot
+    serves one job at a time: a second job of a busy change gets a new slot. `build`
+    and `tmp` are removed when the job ends. Only passing jobs that finish cleanup keep
+    their slot; the builder record lists the slots held (`change_slots`). Set
+    `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
+    disable slots: each job then checks out fresh under `jobs/`). The builder evicts the
+    least recently used idle slots to that limit. Active jobs can temporarily exceed it.
 - **BUILD-7 — Metrics.** Every run's summary is kept on the hub (`HGL_BUILD/run.<id>`, with
   a retention limit) so the console can chart build time, failure rate and peak memory per
   repository, step and platform. The hub keeps the first 20 errors and failures of each
@@ -345,13 +352,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `<data_dir>/builder/ssh/`, mode 0700), checks it on its heartbeat and reconnects with
   backoff. A job in flight when it drops is *remote unreachable*, not a failure, and is
   retried once on reconnect; jobs wait while it is down.
-- **BUILD-13 — How it runs.** Git checks out the head under `<work_dir>/jobs/` on the
-  remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
+- **BUILD-13 — How it runs.** Git checks out the head in a build slot (or under
+  `<work_dir>/jobs/`) on the remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
   -EncodedCommand <step>` (no machine-wide policy change), its output streamed back into
   the proxy's log and parsed there. The proxy enforces the time limit: on expiry or cancel
   it kills the remote tree (`taskkill /T /F`), then the session. No memory cap on Windows.
-  The job directory is always removed; a shutdown kills the running tree, removes job
-  directories and closes the connection.
+  The job directory is always removed, and of a slot its `build` and `tmp`; a shutdown
+  kills the running tree, removes job directories and closes the connection.
 - **BUILD-14 — Debugging.** `hgl-ai build shell --platform P [REPO] [--head SHA]` opens an
   interactive shell in a fresh checkout on this host's builder of P (over ssh for a
   remote), removed when the shell ends. It checks out under `shells/`, which a builder's

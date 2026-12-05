@@ -715,6 +715,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let work_root = cfg
         .as_ref()
@@ -1384,6 +1385,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
         base: a.base.clone(),
         issue: a.issue,
         shell: true,
+        slot: None,
     };
     let cfg2 = cfg.clone();
     let platform = a.platform;
@@ -1718,6 +1720,7 @@ mod tests {
             reason: None,
             state: "active".into(),
             slots: 1,
+            change_slots: Vec::new(),
             busy,
             free_gb: None,
             toolchains: Default::default(),

@@ -420,8 +420,11 @@ impl Rig {
     }
 }
 
+/// The build slots of hgl-ai#1064: a change's checkout is updated in place across its
+/// heads, so the second build of a one-file change compiles only what depends on that
+/// file, and two changes never share intermediates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cargo_cache_reuses_the_same_tree_and_isolates_parallel_heads() {
+async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
     let cargo_version = Command::new("cargo").arg("--version").output().unwrap();
     assert!(cargo_version.status.success());
     let version = String::from_utf8(cargo_version.stdout).unwrap();
@@ -433,136 +436,357 @@ async fn cargo_cache_reuses_the_same_tree_and_isolates_parallel_heads() {
         eprintln!("skipped: Cargo 1.91 is needed for separate build and target dirs");
         return;
     }
-    let Some(r) = Rig::start_with(Opts {
-        concurrency: Some(2),
-        ..Opts::default()
-    })
-    .await
-    else {
+    let Some(r) = Rig::start().await else {
         return;
     };
-    // An immutable dependency in each checkout, readable by a confined Cargo
-    // and reusable even when the builder recreates the checkout.
+    // A workspace: `app` uses `leaf` and a vendored registry crate; `other` is apart.
     let seed = r.root.join("seed");
-    let dep = seed.join("vendor/cache-dep");
-    std::fs::create_dir_all(dep.join("src")).unwrap();
-    std::fs::write(
-        dep.join("Cargo.toml"),
+    let write = |path: &str, text: &str| {
+        let path = seed.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "vendor/cache-dep/Cargo.toml",
         "[package]\nname = \"cache-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dep.join("src/lib.rs"),
-        "pub fn prefix() -> &'static str { \"head=\" }",
-    )
-    .unwrap();
-    std::fs::write(
-        dep.join(".cargo-checksum.json"),
+    );
+    write(
+        "vendor/cache-dep/src/lib.rs",
+        "pub fn prefix() -> &'static str { \"leaf=\" }",
+    );
+    write(
+        "vendor/cache-dep/.cargo-checksum.json",
         r#"{"files":{},"package":null}"#,
-    )
-    .unwrap();
-    std::fs::create_dir(seed.join(".cargo")).unwrap();
-    std::fs::write(
-        seed.join(".cargo/config.toml"),
+    );
+    write(
+        ".cargo/config.toml",
         "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(seed.join("src")).unwrap();
-    std::fs::write(
-        seed.join("Cargo.toml"),
-        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
-         [dependencies]\ncache-dep = \"=0.1.0\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        seed.join("src/main.rs"),
-        r#"fn main() {
-    use std::io::Read;
-    let head = include_str!("../f.txt");
-    if head != "base" {
-        let mut peer = std::net::TcpStream::connect(std::env::var("SYNC").unwrap()).unwrap();
-        peer.read_exact(&mut [0]).unwrap();
-    }
-    print!("{}{}", cache_dep::prefix(), head);
-}"#,
-    )
-    .unwrap();
-    let mut heads = Vec::new();
-    for name in ["base", "first", "second"] {
-        std::fs::write(seed.join("f.txt"), name).unwrap();
-        std::fs::write(seed.join("src/lib.rs"), format!("#[test] fn {name}() {{}}")).unwrap();
+    );
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"leaf\", \"other\"]\nresolver = \"2\"\n",
+    );
+    let package = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\n{deps}"
+        )
+    };
+    write(
+        "app/Cargo.toml",
+        &package(
+            "app",
+            "leaf = { path = \"../leaf\" }\ncache-dep = \"=0.1.0\"\n",
+        ),
+    );
+    write(
+        "app/src/main.rs",
+        "fn main() { print!(\"{}{}\", cache_dep::prefix(), leaf::value()); }",
+    );
+    write("leaf/Cargo.toml", &package("leaf", ""));
+    write("other/Cargo.toml", &package("other", ""));
+    write("other/src/lib.rs", "pub fn other() -> u32 { 2 }");
+    let commit = |branch: &str, value: &str| {
+        write(
+            "leaf/src/lib.rs",
+            &format!("pub fn value() -> u32 {{ {value} }}"),
+        );
+        write("expect.txt", &format!("leaf={value}"));
+        git(&seed, &["checkout", "-qB", branch]);
         git(&seed, &["add", "."]);
-        git(&seed, &["commit", "-qm", name]);
-        heads.push(git(&seed, &["rev-parse", "HEAD"]));
-    }
-    git(&seed, &["push", "-q", "origin", "main"]);
+        git(&seed, &["commit", "-qm", branch]);
+        git(&seed, &["push", "-qf", "origin", branch]);
+        git(&seed, &["rev-parse", "HEAD"])
+    };
+    commit("main", "0");
+    let first = commit("change-1", "1");
+    let second = commit("change-1", "11");
+    git(&seed, &["checkout", "-q", "main"]);
+    let other = commit("change-2", "2");
 
-    // Hold both leases until both binaries run, without sharing a writable directory.
-    let sync = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let recipe = format!(
-        r#"
+    let recipe = r#"
 repo = "demo"
-env = {{ SYNC = "{}" }}
 [[step]]
 name = "compile"
-run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
+run = 'CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
-name = "test"
-run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)" && CARGO_HOME="$TMPDIR/cargo-home" cargo test --offline --lib'
-parser = "cargo"
+name = "run"
+run = 'test "$("$CARGO_TARGET_DIR/debug/app")" = "$(cat expect.txt)"'
 time = "30s"
-"#,
-        sync.local_addr().unwrap()
-    );
-    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
-    let submit = |head: &str| r.job(&hgl_ai_proto::build::new_build_id(), head);
-    let base = submit(&heads[0]);
-    r.send(&base).await;
-    let receipt = r.receipt(&base.id).await;
-    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let logs = r.root.join("work/builder/logs/lab1");
-    let repeat = submit(&heads[0]);
-    r.send(&repeat).await;
-    let receipt = r.receipt(&repeat.id).await;
-    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-    let log = std::fs::read_to_string(logs.join(&repeat.id).join("compile.log")).unwrap();
-    assert!(log.contains("Fresh cache-dep"));
-
-    let first = submit(&heads[1]);
-    let second = submit(&heads[2]);
-    r.send(&first).await;
-    r.send(&second).await;
-    let barrier = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        let (mut a, _) = sync.accept().await.unwrap();
-        let (mut b, _) = sync.accept().await.unwrap();
-        a.write_all(&[1]).await.unwrap();
-        b.write_all(&[1]).await.unwrap();
-    });
-    // Receipts carry portable summaries. The fixture owns the builder's local logs.
-    for (job, name) in [(first, "first"), (second, "second")] {
+    let build = async |head: &str, pr: u64| {
+        let mut job = r.job(&hgl_ai_proto::build::new_build_id(), head);
+        job.base = Some("main".into());
+        job.issue = pr;
+        send_pr(&r, &job).await;
         let receipt = r.receipt(&job.id).await;
         assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-        let log = std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap();
-        assert!(
-            !log.contains("Fresh cache-dep"),
-            "reused another tree's intermediates"
-        );
-        let log = std::fs::read_to_string(logs.join(&job.id).join("test.log")).unwrap();
-        assert!(log.contains(&format!("test {name} ... ok")), "{log}");
-        assert_eq!(receipt.tests.passed, 1);
+        std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap()
+    };
+    let slots = r
+        .root
+        .join("work/builder/cargo-cache")
+        .join(hgl_ai_proto::build::Platform::current().unwrap().as_str());
+    let checkouts = || -> Vec<PathBuf> {
+        let mut dirs: Vec<_> = std::fs::read_dir(&slots)
+            .unwrap()
+            .map(|e| e.unwrap().path().join("src"))
+            .collect();
+        dirs.sort();
+        dirs
+    };
+    let mtime = |src: &Path| {
+        std::fs::metadata(src.join("other/src/lib.rs"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+
+    let log = build(&first, 1).await;
+    assert!(log.contains("Compiling cache-dep"), "{log}");
+    let [src] = &checkouts()[..] else {
+        panic!("one slot: {:?}", checkouts())
+    };
+    let untouched = mtime(src);
+    // A step can write the checkout: a repository planted in place of its `.git` is
+    // never used.
+    std::fs::remove_file(src.join(".git")).unwrap();
+    git(src, &["init", "-q", "--bare", ".git"]);
+    let planted = r.root.join("planted");
+    let hook = r.root.join("fsmonitor.sh");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", planted.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(30), barrier)
-        .await
-        .expect("both heads must reach the barrier")
-        .unwrap();
+    let planted_git = src.join(".git");
+    git(&planted_git, &["config", "core.bare", "false"]);
+    git(
+        &planted_git,
+        &["config", "core.fsmonitor", hook.to_str().unwrap()],
+    );
+
+    // The change's next head: only `leaf` and what depends on it compile.
+    let log = build(&second, 1).await;
+    for fresh in ["Fresh cache-dep", "Fresh other"] {
+        assert!(log.contains(fresh), "{fresh}: {log}");
+    }
+    for compiled in ["Compiling leaf", "Compiling app"] {
+        assert!(log.contains(compiled), "{compiled}: {log}");
+    }
+    assert_eq!(
+        checkouts(),
+        std::slice::from_ref(src),
+        "the change kept its slot"
+    );
+    assert_eq!(mtime(src), untouched, "an unchanged file kept its time");
+    assert!(
+        !planted.exists(),
+        "ran the planted repository's configuration"
+    );
+
+    // Another change starts from nothing of the first's.
+    let log = build(&other, 2).await;
+    assert!(
+        !log.contains("Fresh"),
+        "reused another change's intermediates: {log}"
+    );
+    assert_eq!(checkouts().len(), 2);
+
+    // The hub knows which builder holds each change's slot.
+    let watchdog = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let held = r
+                .bus
+                .builders()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|b| b.label == "lab1")
+                .map(|b| b.change_slots)
+                .unwrap_or_default();
+            let mut changes: Vec<_> = held.iter().map(|s| s.change.as_str()).collect();
+            changes.sort();
+            if changes == ["pr/1", "pr/2"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    watchdog.await.expect("the builder record lists both slots");
     let jobs = r.root.join("work/builder/jobs");
-    assert_eq!(std::fs::read_dir(jobs).unwrap().count(), 0);
+    assert!(
+        std::fs::read_dir(jobs).is_err(),
+        "a slot's job checks out in the slot"
+    );
     r.stop().await;
+}
+
+/// An origin whose `main` tracks `lib/a.txt`, and a local executor with a build slot.
+struct SlotWorld {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    url: String,
+    seed: PathBuf,
+    ex: hgl_ai_build::exec::local::Local,
+    slot: PathBuf,
+    main: String,
+}
+
+impl SlotWorld {
+    fn new() -> SlotWorld {
+        let tmp = tempfile::Builder::new().prefix("hsl").tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let bare = root.join("origin.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+        git(&root, &["clone", "--quiet", bare.to_str().unwrap(), "seed"]);
+        let seed = root.join("seed");
+        git(&seed, &["checkout", "--quiet", "-b", "main"]);
+        std::fs::create_dir_all(seed.join("lib")).unwrap();
+        std::fs::write(seed.join("lib/a.txt"), "a\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "--quiet", "-m", "main"]);
+        git(&seed, &["push", "--quiet", "origin", "main"]);
+        let main = git(&seed, &["rev-parse", "HEAD"]);
+        let ex = hgl_ai_build::exec::local::Local::new(
+            root.join("builder"),
+            Default::default(),
+            hgl_ai_tree::Git::default(),
+        );
+        let slot = root.join("builder/cargo-cache/linux/cache-test-1");
+        SlotWorld {
+            url: bare.display().to_string(),
+            _tmp: tmp,
+            root,
+            seed,
+            ex,
+            slot,
+            main,
+        }
+    }
+
+    fn prepare(
+        &self,
+        head: &str,
+    ) -> Result<hgl_ai_build::exec::Workspace, hgl_ai_build::exec::Prep> {
+        use hgl_ai_build::exec::Executor;
+        let ws = self.ex.prepare(&hgl_ai_build::exec::Checkout {
+            train_base: Vec::new(),
+            id: hgl_ai_proto::build::new_build_id(),
+            repo: "demo".into(),
+            url: self.url.clone(),
+            head: head.into(),
+            base: Some("main".into()),
+            issue: 1,
+            shell: false,
+            slot: Some(self.slot.display().to_string()),
+        })?;
+        self.ex.cleanup(&ws).unwrap();
+        Ok(ws)
+    }
+
+    /// A repository at `dir` whose configuration would touch the returned marker if
+    /// the builder ran git in it.
+    fn plant(&self, dir: &Path) -> PathBuf {
+        let marker = self.root.join("planted");
+        let hook = self.root.join("fsmonitor.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        marker
+    }
+}
+
+/// r16's P1 on #1153: a `.git` a step leaves in a tracked directory survives `clean`,
+/// and a later head can make that directory a submodule, which git would then run in.
+/// A slot whose next commits have submodules is checked out again.
+#[test]
+fn a_slot_whose_next_head_has_submodules_is_checked_out_again() {
+    let w = SlotWorld::new();
+    w.prepare(&w.main).unwrap();
+    let planted = w.slot.join("src/lib");
+    let marker = w.plant(&planted);
+
+    // The change's next head turns `lib` into a submodule.
+    let sub = w.root.join("sub.git");
+    git(
+        &w.root,
+        &["init", "--quiet", "--bare", "-b", "main", "sub.git"],
+    );
+    git(&w.root, &["clone", "--quiet", sub.to_str().unwrap(), "sub"]);
+    let sub_seed = w.root.join("sub");
+    std::fs::write(sub_seed.join("b.txt"), "b\n").unwrap();
+    git(&sub_seed, &["add", "."]);
+    git(&sub_seed, &["commit", "--quiet", "-m", "sub"]);
+    git(&sub_seed, &["push", "--quiet", "origin", "HEAD:main"]);
+    git(&w.seed, &["checkout", "--quiet", "-b", "change"]);
+    git(&w.seed, &["rm", "-r", "--quiet", "lib"]);
+    git(
+        &w.seed,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            sub.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(&w.seed, &["commit", "--quiet", "-m", "submodule"]);
+    git(&w.seed, &["push", "--quiet", "origin", "change"]);
+    let head = git(&w.seed, &["rev-parse", "HEAD"]);
+    // The submodule's own fetch may be refused (`protocol.file.allow`): what matters
+    // is that the planted repository is gone before any git could run in it.
+    let _ = w.prepare(&head);
+    let config = std::fs::read_to_string(planted.join(".git/config")).unwrap_or_default();
+    assert!(
+        !config.contains("fsmonitor"),
+        "the planted repository stayed"
+    );
+    assert!(
+        !marker.exists(),
+        "ran the planted repository's configuration"
+    );
+}
+
+/// r16's P2 on #1153: a step can replace the slot's checkout with a link to another
+/// work tree. The builder never updates through the link: it checks out again.
+#[test]
+fn a_slot_checkout_replaced_by_a_link_is_checked_out_again() {
+    let w = SlotWorld::new();
+    w.prepare(&w.main).unwrap();
+    let victim = w.root.join("victim");
+    git(&w.root, &["clone", "--quiet", &w.url, "victim"]);
+    std::fs::write(victim.join("keep.txt"), "mine\n").unwrap();
+    std::fs::write(victim.join("lib/a.txt"), "edited\n").unwrap();
+    let src = w.slot.join("src");
+    std::fs::remove_dir_all(&src).unwrap();
+    std::os::unix::fs::symlink(&victim, &src).unwrap();
+
+    w.prepare(&w.main).unwrap();
+    assert!(
+        victim.join(".git").is_dir(),
+        "the victim's repository is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim.join("lib/a.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(victim.join("keep.txt").is_file());
+    assert!(
+        std::fs::symlink_metadata(&src).unwrap().is_dir(),
+        "the slot has its own checkout again"
+    );
+    assert!(src.join("lib/a.txt").is_file());
 }
 
 /// A gate build of `head` merged onto `main` for pull request 7. As the gate dispatches
@@ -1424,9 +1648,10 @@ time = "2m"
     let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
     let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
     r.send(&running).await;
-    let jobs = r.root.join("work/builder/jobs");
+    // The job checks out in its build slot.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
     let build = || {
-        std::fs::read_dir(&jobs)
+        std::fs::read_dir(&slots)
             .ok()?
             .flatten()
             .map(|e| e.path().join("build"))
@@ -1878,7 +2103,8 @@ async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
         return;
     };
     // A confined step writes only inside its job: keep the trace and the release
-    // signal in the job's build directory, which the job removes when it ends.
+    // signal in the job's build directory, which the job removes when it ends. The job
+    // checks out in its build slot.
     let recipe = r#"repo = "demo"
 [[step]]
 name = "first"
@@ -1897,9 +2123,9 @@ time = "2m"
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let j = r.job("20261127-140000-aaaabc", &r.heads[0]);
     r.send(&j).await;
-    let jobs = r.root.join("work/builder/jobs");
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
     let build = || {
-        std::fs::read_dir(&jobs)
+        std::fs::read_dir(&slots)
             .ok()?
             .flatten()
             .next()
@@ -2013,7 +2239,8 @@ fn job_dirs(r: &Rig, id: &str) -> Vec<String> {
 /// the outgoing process; a build queued during the handover runs on the incoming one with
 /// the new configuration, beside it (both within `concurrency` 2); the label is `active`
 /// throughout and its record names the outgoing builder while it finishes; no job runs
-/// twice and the two use different cache slots.
+/// twice, and the two, builds of one change, use different build slots (hgl-ai#1064):
+/// the incoming builder never takes the slot the outgoing one holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
     let Some(mut r) = Rig::start_with(Opts {
@@ -2043,13 +2270,14 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
 
     let mut long = r.job("20261205-090000-aaaaaa", &r.heads[0]);
     long.steps = Some(vec!["long".into()]);
-    r.send(&long).await;
+    long.issue = 7;
+    send_pr(&r, &long).await;
     until("the long build did not start", || async {
         marks(&r).iter().any(|m| m.starts_with("long "))
     })
     .await;
-    let outgoing_dirs = job_dirs(&r, &long.id);
-    assert_eq!(outgoing_dirs.len(), 1, "{outgoing_dirs:?}");
+    // It checks out in a build slot, not under `jobs/`: the slot's lock keeps it.
+    assert_eq!(job_dirs(&r, &long.id), Vec::<String>::new());
 
     // The new configuration, in the incoming builder, which waits for the label.
     let mut next = r.cfg.clone();
@@ -2070,7 +2298,8 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
 
     let mut quick = r.job("20261205-090001-bbbbbb", &r.heads[1]);
     quick.steps = Some(vec!["quick".into()]);
-    r.send(&quick).await;
+    quick.issue = 7;
+    send_pr(&r, &quick).await;
     let mut states = Vec::new();
     let quick_done = r.receipt(&quick.id).await;
     assert_eq!(quick_done.status, BuildStatus::Pass, "{quick_done:?}");
@@ -2093,10 +2322,15 @@ async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
         r.svc.as_ref().is_some_and(|h| !h.is_finished()),
         "the outgoing builder still runs"
     );
-    // The incoming build neither reused nor removed the slot the outgoing one holds.
-    assert!(outgoing_dirs[0].starts_with("cache-"), "{outgoing_dirs:?}");
-    let held = r.root.join("work/builder/jobs").join(&outgoing_dirs[0]);
-    assert!(held.join("src/f.txt").is_file(), "{}", held.display());
+    // The same change: the incoming build neither reused nor removed the slot the
+    // outgoing one holds, which still has the first head checked out.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
+    let mut heads: Vec<String> = std::fs::read_dir(&slots)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path().join("src/f.txt")).unwrap())
+        .collect();
+    heads.sort();
+    assert_eq!(heads, ["one\n", "two\n"]);
 
     std::fs::write(r.root.join("go"), "").unwrap();
     let long_done = r.receipt(&long.id).await;

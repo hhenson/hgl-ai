@@ -456,6 +456,9 @@ impl HostOps for Local {
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
+    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
+        Ok(std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
+    }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
     }
@@ -915,6 +918,7 @@ cargo fetch --offline --locked --target "$host""#;
                 job: Some(e.path().display().to_string()),
                 clone: None,
                 base_sha: None,
+                slot: false,
             };
             self.remove(ws.job.as_deref().unwrap_or_default())?;
         }
@@ -1103,6 +1107,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let step = StepSpec {
             cargo: Some(CargoPaths::Task {
@@ -1177,6 +1182,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
         let mut grants = Vec::new();
@@ -1230,6 +1236,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let local = Local::new(
             fixture.path().into(),
