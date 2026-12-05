@@ -8,6 +8,8 @@ use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
 mod ab_units;
+pub mod daemon_pair;
+pub use ab_units::Slot;
 pub(crate) use ab_units::slot_environments;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,7 +197,7 @@ pub fn system_log_unsafe(sys: &dyn System, s: Service) -> Option<String> {
                 .query(
                     &Cmd::new("launchctl")
                         .arg("print")
-                        .arg(format!("system/{}", s.label())),
+                        .arg(format!("system/{}", daemon_label(sys, s))),
                 )
                 .ok()
                 .filter(|o| o.ok())?;
@@ -245,6 +247,11 @@ pub fn render_systemd_system(spec: &Spec, user: &str, group: &str, home: &Path) 
 /// [`DAEMON_LOG_DIR`], whatever `spec.log` says: launchd opens `StandardOutPath` as
 /// root (hgl-ai#63).
 pub fn render_launchd_daemon(spec: &Spec, user: &str, home: &Path) -> String {
+    render_launchd_daemon_as(spec, &spec.service.label(), user, home)
+}
+
+/// [`render_launchd_daemon`] with the launchd label `label` (the builder's second daemon).
+fn render_launchd_daemon_as(spec: &Spec, label: &str, user: &str, home: &Path) -> String {
     let mut sp = spec.clone();
     sp.log = system_log_path(Os::MacOs, spec.service);
     sp.env
@@ -254,7 +261,7 @@ pub fn render_launchd_daemon(spec: &Spec, user: &str, home: &Path) -> String {
     } else {
         ""
     };
-    let agent = render_launchd(&sp);
+    let agent = render_launchd_as(&sp, label);
     agent.replacen(
         "  <key>ProgramArguments</key>",
         &format!(
@@ -265,8 +272,24 @@ pub fn render_launchd_daemon(spec: &Spec, user: &str, home: &Path) -> String {
     )
 }
 
+/// A macOS client daemon's launchd label: the builder's selected daemon (hgl-ai#1122).
+pub(crate) fn daemon_label(sys: &dyn System, s: Service) -> String {
+    match s {
+        Service::Builder => daemon_pair::label(daemon_pair::selected(sys)),
+        _ => s.label(),
+    }
+}
+
+/// A macOS daemon's plist: the builder's selected daemon's (hgl-ai#1122).
+pub(crate) fn daemon_plist(sys: &dyn System, s: Service) -> PathBuf {
+    match s {
+        Service::Builder => daemon_pair::plist(daemon_pair::selected(sys)),
+        _ => system_unit_path(Os::MacOs, s),
+    }
+}
+
 pub(crate) fn daemon_property(sys: &dyn System, s: Service, key: &str) -> Option<String> {
-    let plist = system_unit_path(Os::MacOs, s);
+    let plist = daemon_plist(sys, s);
     sys.query(
         &Cmd::new("plutil")
             .args(["-extract", key, "raw", "-o", "-"])
@@ -330,8 +353,8 @@ pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     if env.os == Os::Linux && ab_units::paired(s) {
         path.set_file_name(ab_units::selected(sys, s).ok()?.name(s));
     }
-    if env.os == Os::MacOs && sys.exists(&system_unit_path(env.os, s)) {
-        path = system_unit_path(env.os, s);
+    if env.os == Os::MacOs && sys.exists(&daemon_plist(sys, s)) {
+        path = daemon_plist(sys, s);
     }
     let path = match env.os {
         Os::Linux => systemd_environment(sys, &path, false)?.remove("PATH"),
@@ -476,7 +499,7 @@ pub fn system_state(sys: &dyn System, s: Service) -> State {
             }
         }
         Os::MacOs => {
-            let target = format!("system/{}", s.label());
+            let target = format!("system/{}", daemon_label(sys, s));
             match sys.query(&Cmd::new("launchctl").args(["print", &target])) {
                 Ok(o) if o.ok() => {
                     if o.stdout.lines().any(|l| l.trim() == "state = running") {
@@ -486,7 +509,7 @@ pub fn system_state(sys: &dyn System, s: Service) -> State {
                     }
                 }
                 // `print` knows only loaded jobs.
-                _ if sys.exists(&system_unit_path(Os::MacOs, s)) => State::Unloaded,
+                _ if sys.exists(&daemon_plist(sys, s)) => State::Unloaded,
                 _ => State::NotInstalled,
             }
         }
@@ -583,6 +606,10 @@ fn xml(s: &str) -> String {
 }
 
 pub fn render_launchd(spec: &Spec) -> String {
+    render_launchd_as(spec, &spec.service.label())
+}
+
+fn render_launchd_as(spec: &Spec, label: &str) -> String {
     let mut s = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -590,7 +617,7 @@ pub fn render_launchd(spec: &Spec) -> String {
     );
     s.push_str(&format!(
         "  <key>Label</key>\n  <string>{}</string>\n",
-        xml(&spec.service.label())
+        xml(label)
     ));
     s.push_str("  <key>ProgramArguments</key>\n  <array>\n");
     for w in std::iter::once(spec.program.display().to_string()).chain(spec.args.iter().cloned()) {

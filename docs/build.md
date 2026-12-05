@@ -195,9 +195,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder
-    run` refuses to start. On Linux the service hands over between two units (hgl-ai#1122,
-    docs/install-profiles.md): the incoming builder (`--systemd-notify`) waits for the
-    lock, the outgoing one gives up the lease and the lock on SIGHUP and finishes its
+    run` refuses to start. The service hands over between two units on Linux and two
+    LaunchDaemons on macOS (hgl-ai#1122, docs/install-profiles.md): the incoming builder
+    (`--systemd-notify`, `--launchd-slot`) waits for the lock, the outgoing one gives up the lease and the lock on SIGHUP and finishes its
     builds. Each process holds its running builds in `logs/<label>.live/` and its cache
     slots with a `flock`, so neither cleans, evicts or reuses the other's. A lease lost, or not confirmed for half the bucket's
     `max_age`, or any lane that cannot serve, ends the whole service with an error, and

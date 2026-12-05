@@ -21,10 +21,10 @@ pub struct Args {
 #[derive(clap::Subcommand)]
 enum Cmd {
     /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this). With
-    /// --systemd-notify, SIGHUP hands the builder over to its replacement: no new job;
-    /// running ones finish. When the binary is replaced, the managed builder starts its
-    /// other unit and hands over to it; otherwise it finishes the running jobs and exits
-    /// 75 for a restart.
+    /// --systemd-notify or --launchd-slot, SIGHUP hands the builder over to its
+    /// replacement: no new job; running ones finish. When the binary is replaced, the
+    /// managed Linux builder starts its other unit and hands over to it; otherwise it
+    /// finishes the running jobs and exits 75 for a restart.
     Run {
         #[arg(long, hide = true)]
         require_seatbelt: bool,
@@ -33,11 +33,19 @@ enum Cmd {
         #[arg(long, value_name = "DURATION", value_parser = super::bridge::handover_timeout)]
         handover_timeout: Option<Duration>,
         /// Wait for systemd's readiness handshake when started as its managed unit.
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, conflicts_with = "launchd_slot")]
         systemd_notify: bool,
+        /// macOS: started as this LaunchDaemon (`a` or `b`) of the builder's two
+        /// (hgl-ai#1122). Exits 0 at once when the other one is selected; otherwise
+        /// writes its PID to --ready-file once ready, and hands over on SIGHUP.
+        #[arg(long, hide = true, requires = "ready_file", value_parser = launchd_slot)]
+        launchd_slot: Option<hgl_ai_install::service::Slot>,
+        #[arg(long, hide = true, requires = "launchd_slot")]
+        ready_file: Option<std::path::PathBuf>,
     },
     /// Start the other service unit of this builder with the current binary, configuration
-    /// and drop-ins, and hand over to it (Linux; run as the builder's account).
+    /// and drop-ins, and hand over to it (Linux, run as the builder's account; macOS, run
+    /// as the installing owner: its LaunchDaemons).
     Handover {
         /// Print what would change; change nothing.
         #[arg(long)]
@@ -171,6 +179,30 @@ fn sdk_check(sdk: &std::collections::BTreeMap<String, String>) -> anyhow::Result
     Ok(())
 }
 
+fn launchd_slot(s: &str) -> Result<hgl_ai_install::service::Slot, String> {
+    hgl_ai_install::service::Slot::parse(s).ok_or_else(|| "expected `a` or `b`".into())
+}
+
+/// A builder daemon launchd restarted after it was retired (hgl-ai#1122): the journal
+/// selects the other one. It exits 0, which launchd does not restart.
+fn retired_daemon(slot: hgl_ai_install::service::Slot, journal: &std::path::Path) -> bool {
+    let text = std::fs::read_to_string(journal).ok();
+    hgl_ai_install::service::daemon_pair::retired(slot, text.as_deref())
+}
+
+/// The macOS builder daemon's readiness (hgl-ai#1122): its PID in `path`, replaced whole,
+/// for the installer to compare with the daemon launchd runs.
+fn write_ready(path: &std::path::Path) -> anyhow::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("--ready-file {} has no directory", path.display()))?;
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".builder-ready.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{}\n", std::process::id()))?;
+    std::fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("writing {}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// SIGTERM or SIGINT stops the builder. With `handover` (its A/B units, hgl-ai#1122)
 /// SIGHUP hands it over, installed before readiness; otherwise SIGHUP keeps its default
 /// (the process ends and its service manager restarts it: launchd, Podman).
@@ -216,6 +248,24 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     let _config = matches!(args.cmd, Cmd::Run { .. })
         .then(|| super::client::relabel::guard_client(ctx))
         .transpose()?;
+    if let Cmd::Run {
+        launchd_slot: Some(slot),
+        ..
+    } = &args.cmd
+    {
+        anyhow::ensure!(
+            cfg!(target_os = "macos"),
+            "--launchd-slot runs a macOS builder daemon"
+        );
+        let journal = hgl_ai_install::service::daemon_pair::journal_path();
+        if retired_daemon(*slot, &journal) {
+            tracing::info!(
+                "this builder daemon ({}) was handed over from; the other one serves",
+                hgl_ai_install::service::daemon_pair::label(*slot)
+            );
+            return Ok(EXIT_OK);
+        }
+    }
     let notify_socket = match &args.cmd {
         Cmd::Run {
             systemd_notify: true,
@@ -279,6 +329,8 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             require_seatbelt,
             handover_timeout,
             systemd_notify,
+            launchd_slot: _,
+            ready_file,
         } => {
             // A `builder` hub user writes verdicts; so does any client of a hub with one
             // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
@@ -328,14 +380,19 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 verdict_write_denial,
                 pr_ended,
                 // Its service manager starts it beside an outgoing builder (hgl-ai#1122).
-                wait_for_outgoing: systemd_notify,
+                wait_for_outgoing: systemd_notify || ready_file.is_some(),
                 handover_timeout,
             };
-            let (rx, hup) = builder_signals(systemd_notify)?;
+            let (rx, hup) = builder_signals(systemd_notify || ready_file.is_some())?;
             if let Some(socket) = notify_socket {
                 // Connected, configured and checked: the installer may hand over now.
                 self_checks(&cfg, &lanes)?;
                 super::bridge::notify_ready(&socket)?;
+            }
+            if let Some(path) = &ready_file {
+                // The same readiness for the macOS installer, which waits for this file.
+                self_checks(&cfg, &lanes)?;
+                write_ready(path)?;
             }
             // A replaced binary (hgl-ai#1136): the managed builder starts its other unit
             // and hands over to it (hgl-ai#1122; that unit's installer sends this one
@@ -453,9 +510,15 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     Ok(EXIT_OK)
 }
 
-/// `builder handover`: the other unit with this builder's current unit and drop-ins.
+/// `builder handover`: the other unit with this builder's current unit and drop-ins; on
+/// macOS the other LaunchDaemon with the selected one's plist (the owner's root steps,
+/// printed with --dry-run).
 fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
     let real = super::server::real_system(ctx)?;
+    if hgl_ai_install::System::env(&real).os == hgl_ai_install::Os::MacOs {
+        hgl_ai_install::client::macos::handover(&real, dry_run).map_err(super::server::lift)?;
+        return Ok(EXIT_OK);
+    }
     let dry = hgl_ai_install::DryRun::new(&real);
     let sys: &dyn hgl_ai_install::System = if dry_run { &dry } else { &real };
     hgl_ai_install::service::handover(sys, hgl_ai_install::service::Service::Builder)
@@ -466,6 +529,42 @@ fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#1122, macOS: a daemon launchd restarts after it was handed over from exits
+    /// at once; the selected one, or the incoming one of a start, runs.
+    #[test]
+    fn a_retired_builder_daemon_exits_and_the_selected_one_runs() {
+        use hgl_ai_install::service::Slot;
+        let d = tempfile::tempdir().unwrap();
+        let journal = d.path().join("builder.slot");
+        assert!(!retired_daemon(Slot::A, &journal), "no journal");
+        std::fs::write(&journal, "start b\n").unwrap();
+        assert!(!retired_daemon(Slot::A, &journal));
+        assert!(!retired_daemon(Slot::B, &journal));
+        std::fs::write(&journal, "switch b\n").unwrap();
+        assert!(retired_daemon(Slot::A, &journal));
+        std::fs::write(&journal, "b\n").unwrap();
+        assert!(retired_daemon(Slot::A, &journal));
+        assert!(!retired_daemon(Slot::B, &journal));
+    }
+
+    /// The ready file holds this process's PID, written whole.
+    #[test]
+    fn the_ready_file_names_this_process() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(".local/share/hgl-ai/builder-b.ready");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "1\n").unwrap();
+        write_ready(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
 
     /// hgl-ai#1122: readiness needs every `[builder.sdk]` prefix to exist.
     #[test]

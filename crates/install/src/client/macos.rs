@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::ClientOpts;
-use crate::service::{self, Service, Spec};
+use crate::service::{self, Service, Slot, Spec, daemon_pair};
 use crate::sys::shell_quote;
 use crate::{Cmd, Result, System, other};
 
@@ -168,6 +168,26 @@ impl<'a> Account<'a> {
             ],
             log: None,
         };
+        if self.service == Service::Builder {
+            // Two daemons that hand over to each other (hgl-ai#1122).
+            for slot in [Slot::A, Slot::B] {
+                writeln!(
+                    script,
+                    "builder_plist_{}() {{\n    cat <<'HGL_PLIST'\n{}HGL_PLIST\n}}",
+                    slot.letter(),
+                    daemon_pair::render(&spec, slot, self.name, &self.home)
+                )
+                .unwrap();
+            }
+            writeln!(
+                script,
+                "builder_daemon {} {}",
+                self.name,
+                shell_quote(&home.to_string())
+            )
+            .unwrap();
+            return;
+        }
         writeln!(
             script,
             "daemon {} <<'HGL_PLIST'\n{}HGL_PLIST",
@@ -265,13 +285,18 @@ pub fn install(
                 .map(|b| b.name),
         ),
     ] {
-        writeln!(
-            script,
-            "verify_daemon {} {}",
-            service.label(),
-            shell_quote(implicit.unwrap_or_default())
-        )
-        .unwrap();
+        let labels = match service {
+            Service::Builder => vec![daemon_pair::label(Slot::A), daemon_pair::label(Slot::B)],
+            _ => vec![service.label()],
+        };
+        for label in labels {
+            writeln!(
+                script,
+                "verify_daemon {label} {}",
+                shell_quote(implicit.unwrap_or_default())
+            )
+            .unwrap();
+        }
     }
     let accounts = || std::iter::once(&bridge).chain(builder.iter());
     script.push_str("for_accounts() {\n");
@@ -306,6 +331,7 @@ pub fn install(
         )
         .unwrap();
     }
+    writeln!(script, "loaded system/{} || :", daemon_pair::label(Slot::B)).unwrap();
 
     let mut configure = bridge.plan_configuration(
         &mut script,
@@ -318,22 +344,26 @@ pub fn install(
     if let Some(b) = &builder {
         configure.push_str(&b.plan_configuration(&mut script, sys, exe, o, builder_token, None)?);
     }
+    if let Some(b) = &builder {
+        // An interrupted handover is finished or undone before new configuration.
+        writeln!(
+            script,
+            "builder_prepare {} {}",
+            b.name,
+            shell_quote(path_arg(&b.home)?)
+        )
+        .unwrap();
+    }
     script.push_str("for_accounts create_account\n");
     script.push_str(&separate);
     script.push_str("for_accounts prepare_home\n");
     script.push_str(&configure);
     script.push_str(&logs);
     script.push_str("retire_agents\n");
-    for s in [Service::Bridge, Service::Builder] {
-        writeln!(script, "unload system/{}", s.label()).unwrap();
-    }
+    // A running builder hands over in `builder_daemon` instead (hgl-ai#1122).
+    writeln!(script, "unload system/{}", Service::Bridge.label()).unwrap();
     if builder.is_none() {
-        writeln!(
-            script,
-            "sudo rm -f {}",
-            service::system_unit_path(crate::Os::MacOs, Service::Builder).display()
-        )
-        .unwrap();
+        script.push_str("builder_remove\n");
     }
     for account in accounts() {
         account.daemon(&mut script, exe, &owner);
@@ -341,23 +371,34 @@ pub fn install(
     apply(sys, script, print_only, Some(&o.hub))
 }
 
-fn apply(sys: &dyn System, mut script: String, print_only: bool, hub: Option<&str>) -> Result<()> {
+fn apply(sys: &dyn System, script: String, print_only: bool, hub: Option<&str>) -> Result<()> {
+    let (action, preview_flag) = if hub.is_some() {
+        ("client install", "--print-root-steps")
+    } else {
+        ("client uninstall", "--dry-run")
+    };
+    apply_as(sys, script, print_only, action, preview_flag, hub)
+}
+
+fn apply_as(
+    sys: &dyn System,
+    mut script: String,
+    print_only: bool,
+    action: &str,
+    preview_flag: &str,
+    hub: Option<&str>,
+) -> Result<()> {
     script.push_str("HGL_CLIENT_INSTALL");
     sys.say(&script);
     if print_only {
         return Ok(());
     }
-    let (action, preview_flag) = if hub.is_some() {
-        ("install", "--print-root-steps")
-    } else {
-        ("uninstall", "--dry-run")
-    };
-    if !sys.confirm(&format!("Run these macOS client {action} steps?")) {
-        return Err(other(format!("client {action} cancelled")));
+    if !sys.confirm(&format!("Run these macOS {action} steps?")) {
+        return Err(other(format!("{action} cancelled")));
     }
     let output = sys
         .run(&Cmd::new("/bin/sh").args(["-c", &script]).terminal())
-        .map_err(|_| other(format!("cannot run macOS client {action} script")))?;
+        .map_err(|_| other(format!("cannot run macOS {action} script")))?;
     if output.code == Some(10)
         && let Some(url) = hub
     {
@@ -370,7 +411,7 @@ fn apply(sys: &dyn System, mut script: String, print_only: bool, hub: Option<&st
     if !output.ok() {
         // sudo and the configured programs may write private information to stderr.
         return Err(other(format!(
-            "macOS client {action} failed ({}). Use {preview_flag} to review the steps",
+            "macOS {action} failed ({}). Use {preview_flag} to review the steps",
             output.status_text()
         )));
     }
@@ -380,8 +421,13 @@ fn apply(sys: &dyn System, mut script: String, print_only: bool, hub: Option<&st
 /// Remove managed daemons and clean files only inside their own accounts.
 pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> {
     let mut script = format!("#!/bin/sh\n{LOCK}\n{STEPS}\n");
-    for service in [Service::Builder, Service::Bridge] {
-        let plist = service::system_unit_path(crate::Os::MacOs, service);
+    // The builder's two daemons (hgl-ai#1122), then the bridge's.
+    for (service, label) in [
+        (Service::Builder, daemon_pair::label(Slot::A)),
+        (Service::Builder, daemon_pair::label(Slot::B)),
+        (Service::Bridge, Service::Bridge.label()),
+    ] {
+        let plist = Path::new("/Library/LaunchDaemons").join(format!("{label}.plist"));
         let dest = path_arg(&plist)?;
         // Read identities under the same lock as installation. A partial
         // uninstall keeps its plist until the role user's cleanup succeeds.
@@ -401,7 +447,10 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         )
         .unwrap();
         script.push_str("  role_uid=$(id -u \"$role\"); [ \"$role_uid\" != 0 ] && [ \"$role_uid\" != \"$(id -u)\" ] || fail 'unsafe daemon UID'\n");
-        writeln!(script, "  unload system/{}", service.label()).unwrap();
+        writeln!(script, "  unload system/{label}").unwrap();
+        if service == Service::Builder {
+            script.push_str("  sudo -u \"$role\" rm -f \"$home/.local/share/hgl-ai/builder-a.ready\" \"$home/.local/share/hgl-ai/builder-b.ready\"\n");
+        }
         if service == Service::Bridge {
             for rt in hgl_ai_proto::Runtime::ALL {
                 let dir = crate::skill::skill_dir(sys.env(), *rt);
@@ -421,7 +470,76 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         }
         writeln!(script, "  sudo rm -f {dest}\nfi").unwrap();
     }
+    script.push_str("sudo rm -f \"$builder_journal\"\n");
     apply(sys, script, print_only, None)
+}
+
+/// `builder handover` on macOS (hgl-ai#1122): start the builder's other LaunchDaemon
+/// with the selected one's plist (the same binary, arguments and environment; a new
+/// configuration file is read at its start) and hand over to it, as `client install`
+/// does. Run as the installing owner; `print_only` prints the root steps.
+pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
+    let journal = daemon_pair::journal_path();
+    let slot = match sys.read_to_string(&journal) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(other(
+                "this builder was installed without a second daemon; rerun `hgl-ai client install` to enable handover",
+            ));
+        }
+        Err(e) => return Err(crate::io_at(&journal)(e)),
+        Ok(text) => Slot::parse(text.trim()).ok_or_else(|| {
+            other("a builder handover is in progress or was interrupted; rerun `hgl-ai client install` once the outgoing builder has finished (`hgl-ai builder list`)")
+        })?,
+    };
+    let plist = daemon_pair::plist(slot);
+    let mut text = sys.read_to_string(&plist).map_err(crate::io_at(&plist))?;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let role = service::daemon_property(sys, Service::Builder, "UserName")
+        .filter(|u| account_name(u))
+        .ok_or_else(|| other("cannot read the builder daemon's UserName"))?;
+    let home = service::daemon_property(sys, Service::Builder, "EnvironmentVariables.HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| other("cannot read the builder daemon's HOME"))?;
+    let standby = daemon_pair::retarget(&text, slot, &home)?;
+    let home = shell_quote(path_arg(&home)?);
+    let mut script = format!("#!/bin/sh\n{LOCK}\n{STEPS}\n");
+    for s in [Slot::A, Slot::B] {
+        // The plists' owner is the one running this.
+        writeln!(script, "verify_daemon {} {role}", daemon_pair::label(s)).unwrap();
+    }
+    let selected = daemon_pair::label(slot);
+    writeln!(
+        script,
+        "[ \"$(journal)\" = {} ] || fail 'the selected builder daemon changed; rerun hgl-ai builder handover'",
+        slot.letter()
+    )
+    .unwrap();
+    writeln!(script, "builder_prepare {role} {home}").unwrap();
+    script.push_str("[ -z \"$builder_busy\" ] || fail 'a builder handover is in progress'\n");
+    writeln!(
+        script,
+        "[ -n \"$(daemon_pid {selected})\" ] || fail 'the builder ({selected}) is not running; start it with sudo launchctl kickstart system/{selected}'"
+    )
+    .unwrap();
+    for (s, text) in [(slot, &text), (slot.other(), &standby)] {
+        writeln!(
+            script,
+            "builder_plist_{}() {{\n    cat <<'HGL_PLIST'\n{text}HGL_PLIST\n}}",
+            s.letter()
+        )
+        .unwrap();
+    }
+    writeln!(script, "builder_daemon {role} {home}").unwrap();
+    apply_as(
+        sys,
+        script,
+        print_only,
+        "builder handover",
+        "--dry-run",
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -443,6 +561,36 @@ mod tests {
         );
         assert!(error.contains("client uninstall failed") && error.contains("--dry-run"));
         assert!(!error.contains("private subprocess output"));
+    }
+
+    /// Redirect system paths of a printed script into the fixture. The fixture path itself
+    /// is held aside: a builder whose scratch lives under /Library (mac256 runs steps in
+    /// /Library/_hgl-build/...) would otherwise have its own path rewritten a second time.
+    /// The shell still executes the emitted account checks, redirections, lock, plist
+    /// writes and migration.
+    fn redirect(script: &str, fixture: &Path) -> String {
+        const HELD: &str = "@fixture@";
+        let fixture_text = fixture.to_str().unwrap();
+        script
+            .replace(
+                "/usr/local/bin/hgl-ai client configure-daemon",
+                "fixture_configure",
+            )
+            .replace(fixture_text, HELD)
+            .replace("/Library/", &format!("{HELD}/Library/"))
+            .replace(
+                &format!("$owner_home{HELD}/Library/"),
+                "$owner_home/Library/",
+            )
+            .replace(HELD, fixture_text)
+            .replace(
+                "export PATH",
+                &format!(
+                    "export PATH\nfixture={}\n{}",
+                    shell_quote(fixture_text),
+                    include_str!("macos-test.sh")
+                ),
+            )
     }
 
     #[test]
@@ -487,33 +635,7 @@ mod tests {
                 !script.contains("private seat fixture")
                     && !script.contains("private builder fixture")
             );
-            // Redirect system paths into the fixture. The fixture path itself is
-            // held aside: a builder whose scratch lives under /Library (mac256 runs
-            // steps in /Library/_hgl-build/...) would otherwise have its own path
-            // rewritten a second time. The shell still executes the emitted account
-            // checks, redirections, lock, plist writes and migration.
-            const HELD: &str = "@fixture@";
-            let fixture_text = fixture.to_str().unwrap();
-            script
-                .replace(
-                    "/usr/local/bin/hgl-ai client configure-daemon",
-                    "fixture_configure",
-                )
-                .replace(fixture_text, HELD)
-                .replace("/Library/", &format!("{HELD}/Library/"))
-                .replace(
-                    &format!("$owner_home{HELD}/Library/"),
-                    "$owner_home/Library/",
-                )
-                .replace(HELD, fixture_text)
-                .replace(
-                    "export PATH",
-                    &format!(
-                        "export PATH\nfixture={}\n{}",
-                        shell_quote(fixture_text),
-                        include_str!("macos-test.sh")
-                    ),
-                )
+            redirect(&script, &fixture)
         };
         let run = |script: &str| Command::new("sh").args(["-c", script]).output().unwrap();
         let script = printed(&opts, Some("~/builder.cred"));
@@ -656,11 +778,10 @@ mod tests {
                 "<string>{}</string>\n    <string>run</string>",
                 s.short()
             )));
-            assert_eq!(
+            assert!(
                 fs::read_to_string(fixture.join(format!("system.{}", s.label())))
                     .unwrap()
-                    .trim(),
-                "state = running"
+                    .starts_with("\tstate = running\n")
             );
             assert!(!fixture.join(format!("gui.{}", s.label())).exists());
             assert_eq!(
@@ -668,8 +789,138 @@ mod tests {
                 credential
             );
         }
+        // hgl-ai#1122: the first install over a single builder daemon restarts it as
+        // the first of two; the second daemon stays disabled.
+        let (a, b) = (daemon_pair::label(Slot::A), daemon_pair::label(Slot::B));
+        let journal = fixture.join("Library/Application Support/hgl-ai/builder.slot");
+        let daemons = fixture.join("Library/LaunchDaemons");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
+        assert!(fixture.join(format!("disabled.{b}")).exists());
+        assert!(!fixture.join(format!("system.{b}")).exists());
+        assert!(
+            fs::read_to_string(daemons.join(format!("{b}.plist")))
+                .unwrap()
+                .contains("<string>--launchd-slot</string>\n    <string>b</string>")
+        );
+        let file = |name: String| fs::read_to_string(fixture.join(name)).unwrap_or_default();
+        let ready = |slot: &str| {
+            file(format!(
+                "Library/_build/.local/share/hgl-ai/builder-{slot}.ready"
+            ))
+        };
+        let pid = |label: &str| {
+            file(format!("system.{label}"))
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("pid = ").map(str::to_owned))
+                .unwrap()
+        };
+        let first_pid = pid(&a);
+        assert_eq!(ready("a"), format!("{first_pid}\n"), "the daemon's PID");
+
+        // Reinstalling hands over: the second daemon starts, writes its ready file, and
+        // only then the first gets SIGHUP and is disabled; it drains, still loaded.
         let reused = run(&printed(&opts, None));
         assert!(reused.status.success(), "{reused:?}");
+        assert!(
+            String::from_utf8_lossy(&reused.stdout)
+                .contains(&format!("builder: handed over to {b}"))
+        );
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
+        assert_eq!(file(format!("hup.{a}")), "HUP\n");
+        assert!(fixture.join(format!("disabled.{a}")).exists());
+        assert!(!fixture.join(format!("disabled.{b}")).exists());
+        assert_eq!(pid(&a), first_pid, "still draining");
+        assert!(file(format!("system.{b}")).contains("state = running"));
+        assert_eq!(ready("b"), format!("{}\n", pid(&b)));
+        let incoming = pid(&b);
+        let next = fs::read_to_string(daemons.join(format!("{b}.plist"))).unwrap();
+        assert!(next.contains(&format!("<key>Label</key>\n  <string>{b}</string>")));
+        assert!(next.contains("<string>--launchd-slot</string>\n    <string>b</string>"));
+
+        // While the outgoing one drains, an install configures and leaves the builder be.
+        let busy = run(&printed(&opts, None));
+        assert!(busy.status.success(), "{busy:?}");
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("a handover is in progress"));
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
+        assert_eq!(file(format!("hup.{a}")), "HUP\n");
+        assert_eq!(pid(&b), incoming, "the builder left alone");
+        assert_eq!(pid(&a), first_pid);
+
+        // The outgoing one finished. An incoming one that never becomes ready is
+        // abandoned: the running one stays selected and is never signalled.
+        fs::write(
+            fixture.join(format!("system.{a}")),
+            "\tstate = not running\n\tlast exit code = 0\n",
+        )
+        .unwrap();
+        fs::write(fixture.join("not-ready"), "").unwrap();
+        let failed = run(&printed(&opts, None));
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("did not become ready"));
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
+        assert!(!fixture.join(format!("system.{a}")).exists(), "unloaded");
+        assert!(fixture.join(format!("disabled.{a}")).exists());
+        assert!(!fixture.join(format!("hup.{b}")).exists());
+        fs::remove_file(fixture.join("not-ready")).unwrap();
+
+        // `builder handover`: the other daemon from the selected one's own plist, as
+        // launchd has it (unredirected).
+        let fixture_library = format!("{}/Library/", fixture.display());
+        f.system_files
+            .borrow_mut()
+            .insert(daemon_pair::journal_path(), "b\n".into());
+        f.system_files.borrow_mut().insert(
+            daemon_pair::plist(Slot::B),
+            next.replace(&fixture_library, "/Library/"),
+        );
+        let owner_home = f.env.home.clone();
+        let owner_lookup = format!(
+            "dscl . -read {} NFSHomeDirectory",
+            crate::sys::fake::dscl_user("owner")
+        );
+        f.on(move |cmd| {
+            let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                ["-extract", "UserName", ..] => Output::success("_build\n"),
+                ["-extract", "EnvironmentVariables.HOME", ..] => {
+                    Output::success("/Library/_build\n")
+                }
+                ["-un"] => Output::success("owner"),
+                _ if cmd.line() == owner_lookup => {
+                    Output::success(format!("NFSHomeDirectory: {}", owner_home.display()))
+                }
+                _ => Output::failure(1, "not found"),
+            }
+        });
+        f.said.borrow_mut().clear();
+        handover(&f, true).unwrap();
+        let handed = run(&redirect(&f.output(), &fixture));
+        assert!(handed.status.success(), "{handed:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
+        assert_eq!(file(format!("hup.{b}")), "HUP\n");
+        let first = fs::read_to_string(daemons.join(format!("{a}.plist"))).unwrap();
+        assert_eq!(
+            first,
+            daemon_pair::retarget(&next, Slot::B, &fixture.join("Library/_build")).unwrap()
+        );
+
+        // An install interrupted after the incoming daemon was ready finishes the switch.
+        fs::write(&journal, "start b\n").unwrap();
+        fs::write(
+            fixture.join(format!("system.{b}")),
+            "\tstate = running\n\tpid = 200\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.join("Library/_build/.local/share/hgl-ai/builder-b.ready"),
+            "200\n",
+        )
+        .unwrap();
+        let resumed = run(&printed(&opts, None));
+        assert!(resumed.status.success(), "{resumed:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
+        assert_eq!(file(format!("hup.{a}")), "HUP\nHUP\n");
+        assert!(String::from_utf8_lossy(&resumed.stderr).contains("a handover is in progress"));
         fs::write(fixture.join("log-owner.bridge.log"), "owner").unwrap();
         opts.builder = false;
         let result = run(&printed(&opts, Some("~/builder.cred")));
@@ -693,13 +944,10 @@ mod tests {
                 .join(format!("system.{}", Service::Builder.label()))
                 .exists()
         );
-        assert!(
-            !fixture
-                .join(format!(
-                    "Library/LaunchDaemons/{}.plist",
-                    Service::Builder.label()
-                ))
-                .exists()
-        );
+        for label in [&a, &b] {
+            assert!(!daemons.join(format!("{label}.plist")).exists());
+            assert!(!fixture.join(format!("system.{label}")).exists());
+        }
+        assert!(!journal.exists());
     }
 }

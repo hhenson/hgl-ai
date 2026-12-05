@@ -32,32 +32,53 @@ stat() {
 plutil() {
     case "$2" in
         EnvironmentVariables.HGL_AI_CLIENT_OWNER) echo owner ;;
-        UserName) case "$6" in *hub.plist|*coord.plist|*console.plist|*slack.plist) echo server.role ;; *bridge.plist) echo _bot ;; *builder.plist) echo _build ;; *) return 1 ;; esac ;;
+        UserName) case "$6" in *hub.plist|*coord.plist|*console.plist|*slack.plist) echo server.role ;; *bridge.plist) echo _bot ;; *builder.plist|*builder-next.plist) echo _build ;; *) return 1 ;; esac ;;
         *) return 1 ;;
     esac
 }
 launchctl() {
     action=$1 key=${2##*/}
     case "$action" in
-        print) test -f "$fixture/${2%%/*}.$key" || return 113 ;;
+        print) test -f "$fixture/${2%%/*}.$key" || return 113; cat "$fixture/${2%%/*}.$key" ;;
         bootout) rm "$fixture/${2%%/*}.$key" ;;
-        enable) test ! -e "$fixture/gui.$key" ;;
+        enable) test ! -e "$fixture/gui.$key"; rm -f "$fixture/disabled.$key" ;;
+        disable) touch "$fixture/disabled.$key" ;;
+        kill)
+            # The outgoing builder drains: it keeps running.
+            key=${3##*/}
+            [ "$2" = HUP ] && [ -f "$fixture/system.$key" ] || return 3
+            echo HUP >> "$fixture/hup.$key" ;;
         bootstrap)
             [ "$2" = system ] && [ -s "$3" ]
             key=${3##*/}; key=${key%.plist}
             [ ! -e "$fixture/system.$key" ] || return 5
-            log=$fixture/Library/Logs/hgl-ai/${key##*.}.log
+            # launchd refuses to bootstrap a disabled service.
+            [ ! -e "$fixture/disabled.$key" ] || return 5
+            svc=${key##*.}; svc=${svc%-next}
+            log=$fixture/Library/Logs/hgl-ai/$svc.log
             role=$(plutil -extract UserName raw -o - "$3")
             # launchctl can load the job successfully even when launchd cannot
             # open its output and the job exits EX_CONFIG.
             if ! { [ -f "$log" ] && [ ! -L "$log" ] &&
-                [ "$(cat "$fixture/log-owner.${key##*.}.log")" = "$role" ] &&
+                [ "$(cat "$fixture/log-owner.$svc.log")" = "$role" ] &&
                 perl -e 'exit(((stat($ARGV[0]))[2] & 0777) != 0600)' "$log"; }; then
                 echo 'last exit code = 78' > "$fixture/system.$key"
                 return 0
             fi
-            if [ "${key##*.}" = builder ] && [ -e "$fixture/interrupt" ]; then return 5; fi
-            echo "state = running" > "$fixture/system.$key" ;;
+            if [ "$svc" = builder ] && [ -e "$fixture/interrupt" ]; then return 5; fi
+            pid=$(( $(cat "$fixture/pids" 2>/dev/null || echo 100) + 1 ))
+            echo "$pid" > "$fixture/pids"
+            if [ "$svc" = builder ] && [ -e "$fixture/not-ready" ]; then
+                printf '\tstate = spawn scheduled\n\tlast exit code = 1\n' > "$fixture/system.$key"
+                return 0
+            fi
+            printf '\tstate = running\n\tpid = %s\n' "$pid" > "$fixture/system.$key"
+            # The builder daemon writes its PID to its ready file once ready.
+            ready=$(awk 'prev == "<string>--ready-file</string>" { sub(/^[ \t]*<string>/, ""); sub(/<\/string>[ \t]*$/, ""); print; exit } { prev = $1 }' "$3")
+            if [ -n "$ready" ]; then
+                mkdir -p "${ready%/*}"
+                echo "$pid" > "$ready"
+            fi ;;
         *) return 1 ;;
     esac
 }
@@ -87,7 +108,7 @@ sudo() {
             role=$2; shift 2
             case "$1" in
                 /bin/sh) test "$role" != owner ;; # owner home access probe
-                chmod|test) "$@" ;;
+                chmod|test|cat|rm) "$@" ;;
                 /usr/bin/env)
                     case " $* " in
                         *" HOME=$fixture/Library/$role "*" fixture_configure "*) ;;
