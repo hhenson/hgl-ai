@@ -478,7 +478,7 @@ name = "forge-write-integration"
 # `forgejo` on PATH (hgl-ai#833). Forgejo ships Linux builds only.
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- forge::tests::forgejo_live_write"
 platforms = ["linux"]
-paths = ["crates/gh/src/forge/forgejo.rs", "crates/gh/src/forge/forgejo/**", "crates/gh/src/forge/write.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/thread_resolve.rs", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["crates/gh/src/forge/forgejo.rs", "crates/gh/src/forge/forgejo/**", "crates/gh/src/forge/http.rs", "crates/gh/src/forge/http/**", "crates/gh/src/forge/write.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/thread_resolve.rs", "Cargo.*", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "15m"
 parser = "lines"
