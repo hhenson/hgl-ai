@@ -557,6 +557,39 @@ fn until(what: &str, secs: u64, log: &dyn Fn() -> String, mut f: impl FnMut() ->
     }
 }
 
+/// Whether `log` records a finished turn for `seat` whose batch contains `seq`. The bridge
+/// hands one turn every note pending when it starts, so the target can share a turn with
+/// others (`seqs=[1, 3]`); only the singleton form `seqs=[3]` must not be required.
+#[cfg(feature = "integration-tests")]
+fn turn_ended_with(log: &str, seat: &str, seq: u64) -> bool {
+    let start = format!("turn ended seat={seat} seqs=[");
+    log.lines().any(|line| {
+        line.split_once(&start).is_some_and(|(_, rest)| {
+            rest.split_once(']')
+                .is_some_and(|(batch, _)| batch.split(',').any(|s| s.trim().parse() == Ok(seq)))
+        })
+    })
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn turn_ended_with_matches_a_batched_target_but_not_a_dropped_one() {
+    let log = "INFO hgl_ai_bridge: turn ended seat=claude seqs=[1, 3] target=inbox";
+    assert!(turn_ended_with(log, "claude", 3), "target inside a batch");
+    assert!(
+        !turn_ended_with(log, "claude", 2),
+        "a dropped target never matches"
+    );
+    assert!(
+        !turn_ended_with(log, "w1", 3),
+        "another seat's turn does not match"
+    );
+    assert!(
+        !turn_ended_with("turn ended seat=claude seqs=[13]", "claude", 3),
+        "a batch entry sharing digits is not the target"
+    );
+}
+
 #[cfg(feature = "integration-tests")]
 #[test]
 fn the_bridge_serves_a_seat_against_a_live_hub() {
@@ -960,6 +993,13 @@ fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
 
 #[cfg(feature = "integration-tests")]
 fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    // PATH only prepends `dir/bin`: without the fake runtime there, a host `codex` stands
+    // in for it, and a host without one alerts the controller at startup (hgl-ai#1098).
+    assert!(
+        dir.join("bin/codex").is_file(),
+        "fake_codex before starting a bridge in {}",
+        dir.display()
+    );
     fake_gh(&dir.join("bin"));
     let path = format!(
         "{}:{}",
@@ -1636,6 +1676,11 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             effort: None,
             profile: None,
         };
+        // The fake runtime precedes every bridge (step 4's worker included): a host
+        // without `codex` would otherwise send the controller a startup alert that joins
+        // its first turn (hgl-ai#1098).
+        let prompts = codex_home(&dir).join("prompts");
+        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
         cfg.seats = vec![
             SeatConfig {
                 name: Seat::new("claude").unwrap(),
@@ -1762,14 +1807,12 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             .await
             .unwrap();
 
-        let prompts = codex_home(&dir).join("prompts");
-        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
         let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
         until("forged record ignored and note ran", 25, &log, || {
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("forged release must not drop me"))
                 .unwrap_or(false)
-                && log().contains(&format!("turn ended seat=claude seqs=[{must_run}]"))
+                && turn_ended_with(&log(), "claude", must_run)
         });
         let end = Instant::now() + Duration::from_secs(20);
         while !authority
@@ -1946,7 +1989,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("unsigned on shared token must run"))
                 .unwrap_or(false)
-                && log().contains(&format!("turn ended seat=claude seqs=[{unsigned_seq}]"))
+                && turn_ended_with(&log(), "claude", unsigned_seq)
         },
     );
     let signed_bus = shared_bus.with_release_signer_seed(&seed).unwrap();

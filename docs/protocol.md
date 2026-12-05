@@ -343,7 +343,10 @@ standing Ready while it is retained.
   create, else at the base when the branch is not on origin (TREE-START); nothing local
   chooses the commit. A new task keyed to an open PR uses its head branch. Before a turn,
   a clean tree on a different branch may adopt it only when GitHub identifies an open
-  task PR and origin confirms its exact head. At creation, a leftover local branch is
+  task PR and origin confirms its exact head; or when the recorded branch's PR has
+  merged with none open on it, and the branch is pushed and named `<prefix>q<issue>-*`
+  (a task's next PR, hgl-ai#1094). `hgl-ai tree set-branch TREE BRANCH` does the same by
+  the operator's word: the checkout is on BRANCH, clean, and pushed. At creation, a leftover local branch is
   salvaged of the
   commits origin lacks, then set to that head in the step that makes the checkout. Local
   branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch

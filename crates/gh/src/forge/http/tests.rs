@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 use super::scripted::Scripted;
 use super::transport::reply_headers;
-use super::{Http, JSON, Method, Paging, Reply, Request, Transport, read_pages};
+use super::{Flow, Http, JSON, Links, Method, Pages, Paging, Reply, Request, Transport};
 use crate::{Error, Result};
 
 const BASE: &str = "https://forge.example/api/v1";
@@ -18,9 +18,10 @@ const SECRET: &str = "layer-secret-token";
 fn paging(max_pages: usize, max_total: usize) -> Paging<'static> {
     Paging {
         what: "items",
-        scope: BASE,
+        links: Links::Scoped(BASE),
         max_pages,
         max_total,
+        over_cap: None,
     }
 }
 
@@ -33,25 +34,29 @@ async fn read_all(
     let url = format!("{BASE}/{first}");
     let authorization = format!("token {SECRET}");
     let mut bodies = Vec::new();
-    let found = read_pages(
-        transport,
-        Request::get(&url, JSON, Some(&authorization), 1 << 10),
-        paging,
-        |reply| match reply.status {
-            200 => Ok(true),
-            404 => Ok(false),
-            status => Err(Error::Response {
-                what: "items".into(),
-                msg: format!("HTTP {status}"),
-            }),
-        },
-        |reply| {
-            bodies.push(reply.body.clone());
-            Ok(())
-        },
-    )
-    .await?;
-    Ok(found.then_some(bodies))
+    let mut pages = Pages::new(url, paging);
+    while let Some(next) = pages.next_url()? {
+        let reply = transport
+            .send(Request::get(&next, JSON, Some(&authorization), 1 << 10))
+            .await?;
+        match reply.status {
+            200 => {}
+            404 => {
+                pages.absent()?;
+                return Ok(None);
+            }
+            status => {
+                return Err(Error::Response {
+                    what: "items".into(),
+                    msg: format!("HTTP {status}"),
+                });
+            }
+        }
+        pages.receive(&reply)?;
+        bodies.push(reply.body.clone());
+        pages.advance(&reply, Flow::Follow)?;
+    }
+    Ok(Some(bodies))
 }
 
 #[tokio::test]
@@ -192,9 +197,9 @@ fn a_token_in_a_url_header_or_body_does_not_reach_debug() {
     assert!(!shown.contains(SECRET), "{shown}");
 }
 
-/// One request as the loopback server saw it: its request line and whether it carried an
-/// `Authorization` header.
-type Seen = Arc<Mutex<Vec<(String, bool)>>>;
+/// One request as the loopback server saw it: its request line, whether it carried an
+/// `Authorization` header, and its `User-Agent`.
+type Seen = Arc<Mutex<Vec<(String, bool, Option<String>)>>>;
 
 /// Serve `answer(path)` (a whole HTTP response) to each request on a loopback port.
 async fn serve(answer: fn(&str) -> Vec<u8>) -> (String, Seen) {
@@ -221,8 +226,13 @@ async fn serve(answer: fn(&str) -> Vec<u8>) -> (String, Seen) {
             let auth = head
                 .lines()
                 .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+            let agent = head.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("user-agent")
+                    .then(|| value.trim().to_owned())
+            });
             let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-            log.lock().unwrap().push((line, auth));
+            log.lock().unwrap().push((line, auth, agent));
             let _ = stream.write_all(&answer(&path)).await;
             let _ = stream.shutdown().await;
         }
@@ -249,12 +259,64 @@ async fn a_redirect_is_not_followed() {
         .unwrap();
     assert_eq!(reply.status, 302);
     assert_eq!(reply.header("location"), Some("/target"));
-    let seen = seen.lock().unwrap().clone();
+    let seen: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(line, auth, _)| (line.clone(), *auth))
+        .collect();
     assert_eq!(
         seen,
         [("GET /start HTTP/1.1".to_owned(), true)],
         "/target is never asked"
     );
+}
+
+#[tokio::test]
+async fn the_user_agent_is_hgl_ai_and_its_version() {
+    let (base, seen) = serve(redirecting).await;
+    let http = Http::new().unwrap();
+    let url = format!("{base}/ok");
+    http.send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    let agents: Vec<_> = seen.lock().unwrap().iter().map(|s| s.2.clone()).collect();
+    assert_eq!(
+        agents,
+        [Some(
+            concat!("hgl-ai/", env!("CARGO_PKG_VERSION")).to_owned()
+        )]
+    );
+}
+
+/// A `Link` well over 4096 characters: a next link with a long query.
+fn long_link() -> String {
+    format!(
+        "<https://forge.example/api/v1/items?page=2&q={}>; rel=\"next\"",
+        "a".repeat(6000)
+    )
+}
+
+fn long_header(_: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nLink: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        long_link()
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_header_over_4096_characters_is_kept_whole() {
+    let (base, _) = serve(long_header).await;
+    let http = Http::new().unwrap();
+    let url = format!("{base}/items");
+    let reply = http
+        .send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    let link = long_link();
+    assert!(link.len() > 4096);
+    assert_eq!(reply.header("link"), Some(link.as_str()));
 }
 
 fn oversized(path: &str) -> Vec<u8> {
@@ -281,6 +343,40 @@ async fn an_oversized_body_is_an_error() {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ResponseTooLarge), "{path}: {err:?}");
+        let reply = http.send(Request::get(&url, JSON, None, 64)).await.unwrap();
+        assert_eq!(
+            reply.body.len(),
+            64,
+            "{path} within its bound is read whole"
+        );
+    }
+}
+
+fn oversized_error(path: &str) -> Vec<u8> {
+    let body = "x".repeat(64);
+    match path {
+        "/declared" => format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{body}"
+        ),
+        _ => format!("HTTP/1.1 422 Unprocessable Entity\r\nConnection: close\r\n\r\n{body}"),
+    }
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn an_oversized_error_or_write_reply_is_too_large_not_its_status() {
+    let (base, _) = serve(oversized_error).await;
+    let http = Http::new().unwrap();
+    for path in ["/declared", "/streamed"] {
+        let url = format!("{base}{path}");
+        // The write sends no body, so the fixture never closes on unread request bytes.
+        for request in [
+            Request::get(&url, JSON, None, 32),
+            Request::write(Method::Delete, &url, None, None, 32),
+        ] {
+            let err = http.send(request).await.unwrap_err();
+            assert!(matches!(err, Error::ResponseTooLarge), "{path}: {err:?}");
+        }
         let reply = http.send(Request::get(&url, JSON, None, 64)).await.unwrap();
         assert_eq!(
             reply.body.len(),
@@ -366,5 +462,173 @@ fn a_header_keeps_its_first_wire_value_even_when_that_is_not_text() {
         reply.header("link"),
         Some("<https://forge.example/a>; rel=next")
     );
-    assert_eq!(reply.headers.len(), 1);
+    let links: Vec<_> = reply.header_values("link").collect();
+    assert_eq!(
+        links,
+        [
+            Some("<https://forge.example/a>; rel=next"),
+            Some("<https://forge.example/b>; rel=next")
+        ]
+    );
+    let totals: Vec<_> = reply.header_values("x-total-count").collect();
+    assert_eq!(totals, [None, Some("3")], "every field is kept, in order");
+}
+
+#[test]
+fn the_checked_reader_reads_every_link_field_and_refuses_conflicts_and_strangers() {
+    use super::next_link_checked;
+
+    let page = |n: u32| format!("{BASE}/items?page={n}");
+    let ok = Reply::new(200, "")
+        .with_header("link", format!("<{}>; rel=\"prev\"", page(1)))
+        .with_header("link", format!("<{}>; rel=next", page(3)));
+    assert_eq!(next_link_checked(&ok, BASE).unwrap(), Some(page(3)));
+
+    let same = Reply::new(200, "").with_header(
+        "link",
+        format!("<{}>; rel=next, <{}>; rel=\"next\"", page(2), page(2)),
+    );
+    assert_eq!(next_link_checked(&same, BASE).unwrap(), Some(page(2)));
+
+    let conflict = Reply::new(200, "")
+        .with_header("link", format!("<{}>; rel=next", page(2)))
+        .with_header("link", format!("<{}>; rel=next", page(3)));
+    let err = next_link_checked(&conflict, BASE).unwrap_err().to_string();
+    assert!(err.contains("conflicting pagination continuation"), "{err}");
+
+    for (next, want) in [
+        (
+            "https://elsewhere.example/api/v1/items",
+            "foreign pagination continuation",
+        ),
+        (
+            "https://forge.example:8443/api/v1/items",
+            "foreign pagination continuation",
+        ),
+        (
+            "https://forge.example/other/items",
+            "outside configured API prefix",
+        ),
+        (
+            &format!("https://u:{SECRET}@forge.example/api/v1/items") as &str,
+            "embedded credentials",
+        ),
+    ] {
+        let reply = Reply::new(200, "").with_header("link", format!("<{next}>; rel=next"));
+        let err = next_link_checked(&reply, BASE).unwrap_err();
+        let text = format!("{err} {err:?}");
+        assert!(text.contains(want), "{next}: {text}");
+        assert!(!text.contains(SECRET), "{text}");
+    }
+
+    let mut unreadable = Reply::new(200, "");
+    unreadable.headers.push(("link".into(), None));
+    let err = next_link_checked(&unreadable, BASE)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("non-UTF-8 Link header"), "{err}");
+}
+
+/// Every page's body through a checked read whose pages fall back to `page=N+1` when full.
+async fn read_checked(fake: &Scripted, max_pages: usize) -> Result<Vec<String>> {
+    let over_cap = || Error::Invalid("caller's own cap error".into());
+    let mut pages = Pages::new(
+        format!("{BASE}/items?page=1"),
+        Paging {
+            what: "items",
+            links: Links::Checked(BASE),
+            max_pages,
+            max_total: 1 << 20,
+            over_cap: Some(&over_cap),
+        },
+    );
+    let mut bodies = Vec::new();
+    while let Some(url) = pages.next_url()? {
+        let reply = fake.send(Request::get(&url, JSON, None, 1 << 10)).await?;
+        if reply.status == 404 {
+            pages.absent()?;
+            return Ok(bodies);
+        }
+        pages.receive(&reply)?;
+        let flow = if reply.body == "full" {
+            Flow::FollowOr(format!("{BASE}/items?page={}", pages.number() + 1))
+        } else {
+            Flow::Follow
+        };
+        bodies.push(reply.body.clone());
+        pages.advance(&reply, flow)?;
+    }
+    Ok(bodies)
+}
+
+#[tokio::test]
+async fn a_full_page_without_a_next_link_falls_back_to_the_given_url() {
+    let fake = Scripted::new(BASE)
+        .ok("items?page=1", "full")
+        .reply(
+            "items?page=2",
+            200,
+            "full",
+            None,
+            Some(&format!("<{BASE}/items?page=7>; rel=next")),
+        )
+        .ok("items?page=7", "last");
+    assert_eq!(
+        read_checked(&fake, 10).await.unwrap(),
+        ["full", "full", "last"],
+        "a next link wins over the fallback"
+    );
+    assert_eq!(
+        fake.calls(),
+        ["items?page=1", "items?page=2", "items?page=7"]
+    );
+
+    // A later page absent is an error, never a short list.
+    let fake = Scripted::new(BASE)
+        .ok("items?page=1", "full")
+        .status("items?page=2", 404);
+    let err = read_checked(&fake, 10).await.unwrap_err().to_string();
+    assert!(err.contains("a continuation page is missing"), "{err}");
+}
+
+#[tokio::test]
+async fn the_page_cap_gives_the_callers_error() {
+    let fake = Scripted::new(BASE)
+        .ok("items?page=1", "full")
+        .ok("items?page=2", "full")
+        .ok("items?page=3", "last");
+    let err = read_checked(&fake, 2).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m == "caller's own cap error"),
+        "{err:?}"
+    );
+    assert_eq!(fake.calls(), ["items?page=1", "items?page=2"]);
+}
+
+#[tokio::test]
+async fn a_checked_read_refuses_a_foreign_next_link_before_taking_the_page() {
+    let fake = Scripted::new(BASE).reply(
+        "items?page=1",
+        200,
+        "first",
+        None,
+        Some("<https://elsewhere.example/api/v1/items?page=2>; rel=next"),
+    );
+    let mut pages = Pages::new(
+        format!("{BASE}/items?page=1"),
+        Paging {
+            what: "items",
+            links: Links::Checked(BASE),
+            max_pages: 10,
+            max_total: 1 << 20,
+            over_cap: None,
+        },
+    );
+    let url = pages.next_url().unwrap().unwrap();
+    let reply = fake
+        .send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    let err = pages.receive(&reply).unwrap_err().to_string();
+    assert!(err.contains("foreign pagination continuation"), "{err}");
 }

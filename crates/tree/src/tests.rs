@@ -2620,6 +2620,105 @@ fn adoption_candidate_needs_external_proof_and_refuses_a_moved_remote_head() {
 }
 
 #[test]
+fn follow_takes_only_a_pushed_branch_named_for_the_task() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let before = read_task(&c.dir).unwrap();
+    // Another task's branch, pushed: not followed.
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q232-other"])
+        .unwrap();
+    commit(&e.git, &src, "other", "other", "other");
+    e.git
+        .run(&src, ["push", "origin", "codex/q232-other"])
+        .unwrap();
+    assert!(
+        !e.trees
+            .follow_branch(&c.dir, &mut c.file, "codex/q232-other")
+            .unwrap()
+    );
+    // Its own task's branch, not pushed: not followed.
+    e.git
+        .run(&src, ["checkout", "-b", "codex/q231-unpushed"])
+        .unwrap();
+    assert!(
+        !e.trees
+            .follow_branch(&c.dir, &mut c.file, "codex/q231-unpushed")
+            .unwrap()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    // Pushed, and named for the task: followed, at the pushed head.
+    let branch = "codex/q231-next";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let head = commit(&e.git, &src, "next", "next", "next");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    assert!(e.trees.follow_branch(&c.dir, &mut c.file, branch).unwrap());
+    let after = read_task(&c.dir).unwrap();
+    assert_eq!(after.branch.as_deref(), Some(branch));
+    assert_eq!(after.start, head);
+    assert_eq!(
+        e.trees.refresh_branch(&c.dir, &after).unwrap(),
+        Refresh::Current
+    );
+}
+
+#[test]
+fn set_branch_re_points_a_clean_pushed_checkout_and_refuses_the_rest() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let before = read_task(&c.dir).unwrap();
+    // The checkout is not on the branch named, the recorded one included (a stale tree).
+    e.git.run(&src, ["checkout", "-b", "scratch-x"]).unwrap();
+    let recorded = before.branch.clone().unwrap();
+    assert!(e.trees.set_branch(&c.dir, &mut c.file, &recorded).is_err());
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    assert!(
+        e.trees
+            .set_branch(&c.dir, &mut c.file, "scratch-y")
+            .is_err()
+    );
+    // On it, but origin lacks it.
+    assert!(
+        e.trees
+            .set_branch(&c.dir, &mut c.file, "scratch-x")
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    // An invalid name.
+    assert!(e.trees.set_branch(&c.dir, &mut c.file, "-x").is_err());
+    // Pushed with unrelated untracked changes: refused, and unchanged.
+    commit(&e.git, &src, "x", "x", "x");
+    e.git.run(&src, ["push", "origin", "scratch-x"]).unwrap();
+    std::fs::write(src.join("untracked"), "u").unwrap();
+    assert!(
+        e.trees
+            .set_branch(&c.dir, &mut c.file, "scratch-x")
+            .is_err()
+    );
+    assert_eq!(read_task(&c.dir).unwrap(), before);
+    std::fs::remove_file(src.join("untracked")).unwrap();
+    // Any branch name, as the operator says so; again is not an error.
+    e.trees
+        .set_branch(&c.dir, &mut c.file, "scratch-x")
+        .unwrap();
+    assert_eq!(
+        read_task(&c.dir).unwrap().branch.as_deref(),
+        Some("scratch-x")
+    );
+    e.trees
+        .set_branch(&c.dir, &mut c.file, "scratch-x")
+        .unwrap();
+}
+
+#[test]
 fn adoption_retries_after_interrupted_task_record_write() {
     let e = env();
     let mut c = e
