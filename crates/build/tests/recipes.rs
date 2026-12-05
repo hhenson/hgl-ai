@@ -329,8 +329,8 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         if sdk_steps.contains(&s.name.as_str()) {
             let needs = s.needs();
             assert!(
-                needs.contains(&Need::Sdk("hgraph".into())),
-                "{} needs sdk:hgraph",
+                needs.contains(&Need::Sdk("hgraph-sdks".into())),
+                "{} needs sdk:hgraph-sdks",
                 s.name
             );
             assert!(
@@ -1008,4 +1008,44 @@ fn hgraph_windows_steps_fit_the_remote_command_limit() {
             s.name
         );
     }
+}
+
+/// Each hgl-compiler C++ step takes the hgraph SDK of the checkout's own
+/// `HGRAPH_TAG` from the builder's `hgraph-sdks` directory, so one builder
+/// serves main and a pull request that moves the tag at once: no step names a
+/// single SDK prefix, and each stops, naming the tag, where none is installed.
+#[test]
+fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let p =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-compiler.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }"#;
+    let mut seen = 0;
+    for platform in [Platform::Linux, Platform::Macos] {
+        for s in r.plan(platform, None).unwrap() {
+            let needs = s.needs();
+            assert!(
+                !needs.contains(&Need::Sdk("hgraph".into())),
+                "{} names one SDK prefix (sdk:hgraph)",
+                s.name
+            );
+            assert!(
+                !s.env.contains_key("HGL_HGRAPH_SDK"),
+                "{} sets HGL_HGRAPH_SDK in env; its run chooses it by HGRAPH_TAG",
+                s.name
+            );
+            if needs.contains(&Need::Sdk("hgraph-sdks".into())) {
+                seen += 1;
+                let run = s.run_for(platform).unwrap();
+                assert!(
+                    run.trim_start_matches("set -e\n").starts_with(choose),
+                    "{} does not first choose the SDK of HGRAPH_TAG: {run}",
+                    s.name
+                );
+            }
+        }
+    }
+    assert_eq!(seen, 12, "the six Linux and six macOS SDK steps");
 }
