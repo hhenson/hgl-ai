@@ -30,6 +30,8 @@ enum Command {
     Forge(cmd::forge::Args),
     /// Configure this host as a client of a hub.
     Client(cmd::client::Args),
+    /// Check a configuration file against this binary's schema (hgl-ai#942).
+    Config(cmd::config::Args),
     /// Provision the stream and buckets on the hub (idempotent).
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
@@ -244,6 +246,7 @@ fn dispatch(
         Command::Server(a) => Box::pin(cmd::server::run(ctx, a)),
         Command::Forge(a) => Box::pin(cmd::forge::run(ctx, a)),
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
+        Command::Config(a) => Box::pin(cmd::config::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
         #[cfg(target_os = "macos")]
         Command::SeatbeltProbe {

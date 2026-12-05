@@ -47,6 +47,15 @@ impl ProbeCredentials {
         login
     }
 
+    /// Attach the Kimi CLI managed profile name from `[usage.kimi]`, so
+    /// `present(Kimi)` reads the saved OAuth login ([`Sources::with_kimi`] sets
+    /// the same field for the collector). Without it Kimi is never reported
+    /// signed in (hgl-ai#942).
+    pub fn with_kimi_managed(mut self, managed: Option<String>) -> Self {
+        self.kimi_managed = managed;
+        self
+    }
+
     /// Judge availability using the same saved CLI logins as the precheck worker.
     pub fn saved_agent(&self) -> Self {
         let mut saved = self.screen();
