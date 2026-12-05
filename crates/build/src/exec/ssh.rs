@@ -184,12 +184,26 @@ impl Dialect {
         }
     }
 
+    /// Removes `p`. A reparse point (a junction or a symlink) is removed as the link it
+    /// is: `Remove-Item -Recurse` would delete through it (hgl-ai#1160).
     pub fn remove(self, p: &str) -> String {
         match self {
-            Dialect::PowerShell => format!(
-                "if (Test-Path -LiteralPath {0}) {{ Remove-Item -LiteralPath {0} -Recurse -Force -ErrorAction Stop }}",
-                self.quote(p)
-            ),
+            Dialect::PowerShell => {
+                let p = self.quote(p);
+                format!(
+                    "$i = Get-Item -LiteralPath {p} -Force -ErrorAction SilentlyContinue; \
+                     if ($i) {{ \
+                     if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ \
+                     try {{ \
+                     if ($i.PSIsContainer) {{ [IO.Directory]::Delete({p}, $false) }} \
+                     else {{ [IO.File]::Delete({p}) }} \
+                     }} catch {{ Write-Error $_; exit 1 }} \
+                     }} else {{ \
+                     Remove-Item -LiteralPath {p} -Recurse -Force -ErrorAction Stop \
+                     }} \
+                     }}"
+                )
+            }
             Dialect::Posix => format!("rm -rf {}", self.quote(p)),
         }
     }
@@ -1783,6 +1797,44 @@ mod tests {
         assert!(
             ps.contains("PSIsContainer") && ps.contains("ReparsePoint"),
             "{ps}"
+        );
+    }
+
+    /// hgl-ai#1160: a slot path that is a reparse point (a junction or a symlink) is
+    /// removed as the link itself; only a real directory or file recurses.
+    #[test]
+    fn remove_does_not_delete_through_a_reparse_point() {
+        let p = "C:/w/jobs/1/build";
+        let ps = Dialect::PowerShell.remove(p);
+        assert!(
+            ps.contains("Get-Item -LiteralPath 'C:/w/jobs/1/build' -Force"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains("$i.Attributes -band [IO.FileAttributes]::ReparsePoint"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains("[IO.Directory]::Delete('C:/w/jobs/1/build', $false)"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains("[IO.File]::Delete('C:/w/jobs/1/build')"),
+            "{ps}"
+        );
+        // The recursive removal is the non-reparse branch only: the link is never followed.
+        assert!(
+            ps.contains(
+                "else { Remove-Item -LiteralPath 'C:/w/jobs/1/build' -Recurse -Force -ErrorAction Stop }"
+            ),
+            "{ps}"
+        );
+        assert_eq!(ps.matches("-Recurse").count(), 1, "{ps}");
+        assert!(ps.contains("catch { Write-Error $_; exit 1 }"), "{ps}");
+        assert_eq!(
+            Dialect::Posix.remove(p),
+            "rm -rf 'C:/w/jobs/1/build'",
+            "POSIX removes the link itself"
         );
     }
 
