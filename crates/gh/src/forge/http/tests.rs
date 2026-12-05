@@ -197,9 +197,9 @@ fn a_token_in_a_url_header_or_body_does_not_reach_debug() {
     assert!(!shown.contains(SECRET), "{shown}");
 }
 
-/// One request as the loopback server saw it: its request line and whether it carried an
-/// `Authorization` header.
-type Seen = Arc<Mutex<Vec<(String, bool)>>>;
+/// One request as the loopback server saw it: its request line, whether it carried an
+/// `Authorization` header, and its `User-Agent`.
+type Seen = Arc<Mutex<Vec<(String, bool, Option<String>)>>>;
 
 /// Serve `answer(path)` (a whole HTTP response) to each request on a loopback port.
 async fn serve(answer: fn(&str) -> Vec<u8>) -> (String, Seen) {
@@ -226,8 +226,13 @@ async fn serve(answer: fn(&str) -> Vec<u8>) -> (String, Seen) {
             let auth = head
                 .lines()
                 .any(|l| l.to_ascii_lowercase().starts_with("authorization:"));
+            let agent = head.lines().find_map(|l| {
+                let (name, value) = l.split_once(':')?;
+                name.eq_ignore_ascii_case("user-agent")
+                    .then(|| value.trim().to_owned())
+            });
             let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-            log.lock().unwrap().push((line, auth));
+            log.lock().unwrap().push((line, auth, agent));
             let _ = stream.write_all(&answer(&path)).await;
             let _ = stream.shutdown().await;
         }
@@ -254,12 +259,64 @@ async fn a_redirect_is_not_followed() {
         .unwrap();
     assert_eq!(reply.status, 302);
     assert_eq!(reply.header("location"), Some("/target"));
-    let seen = seen.lock().unwrap().clone();
+    let seen: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(line, auth, _)| (line.clone(), *auth))
+        .collect();
     assert_eq!(
         seen,
         [("GET /start HTTP/1.1".to_owned(), true)],
         "/target is never asked"
     );
+}
+
+#[tokio::test]
+async fn the_user_agent_is_hgl_ai_and_its_version() {
+    let (base, seen) = serve(redirecting).await;
+    let http = Http::new().unwrap();
+    let url = format!("{base}/ok");
+    http.send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    let agents: Vec<_> = seen.lock().unwrap().iter().map(|s| s.2.clone()).collect();
+    assert_eq!(
+        agents,
+        [Some(
+            concat!("hgl-ai/", env!("CARGO_PKG_VERSION")).to_owned()
+        )]
+    );
+}
+
+/// A `Link` well over 4096 characters: a next link with a long query.
+fn long_link() -> String {
+    format!(
+        "<https://forge.example/api/v1/items?page=2&q={}>; rel=\"next\"",
+        "a".repeat(6000)
+    )
+}
+
+fn long_header(_: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nLink: {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        long_link()
+    )
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn a_header_over_4096_characters_is_kept_whole() {
+    let (base, _) = serve(long_header).await;
+    let http = Http::new().unwrap();
+    let url = format!("{base}/items");
+    let reply = http
+        .send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    let link = long_link();
+    assert!(link.len() > 4096);
+    assert_eq!(reply.header("link"), Some(link.as_str()));
 }
 
 fn oversized(path: &str) -> Vec<u8> {
@@ -286,6 +343,40 @@ async fn an_oversized_body_is_an_error() {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::ResponseTooLarge), "{path}: {err:?}");
+        let reply = http.send(Request::get(&url, JSON, None, 64)).await.unwrap();
+        assert_eq!(
+            reply.body.len(),
+            64,
+            "{path} within its bound is read whole"
+        );
+    }
+}
+
+fn oversized_error(path: &str) -> Vec<u8> {
+    let body = "x".repeat(64);
+    match path {
+        "/declared" => format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{body}"
+        ),
+        _ => format!("HTTP/1.1 422 Unprocessable Entity\r\nConnection: close\r\n\r\n{body}"),
+    }
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn an_oversized_error_or_write_reply_is_too_large_not_its_status() {
+    let (base, _) = serve(oversized_error).await;
+    let http = Http::new().unwrap();
+    for path in ["/declared", "/streamed"] {
+        let url = format!("{base}{path}");
+        // The write sends no body, so the fixture never closes on unread request bytes.
+        for request in [
+            Request::get(&url, JSON, None, 32),
+            Request::write(Method::Delete, &url, None, None, 32),
+        ] {
+            let err = http.send(request).await.unwrap_err();
+            assert!(matches!(err, Error::ResponseTooLarge), "{path}: {err:?}");
+        }
         let reply = http.send(Request::get(&url, JSON, None, 64)).await.unwrap();
         assert_eq!(
             reply.body.len(),
