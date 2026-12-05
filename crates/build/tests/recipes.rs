@@ -95,9 +95,55 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
     );
 }
 
+/// hgl-ai#1101 (owner ruling, 5 Dec): the recipe requires the release wheel and its
+/// Python 3.12 suite on every platform, and the AddressSanitizer steps on Linux. The
+/// plain C++ ctest steps and the builds that only fed them are gone. Each plan is
+/// exactly what remains, and no step runs ctest outside the sanitizer one.
+#[test]
+fn hgraph_plans_are_the_wheels_and_the_sanitizer() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let names = |p| {
+        r.plan(p, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(Platform::Linux),
+        [
+            "deps",
+            "asan-configure",
+            "asan-build",
+            "asan-test",
+            "wheel",
+            "wheel-test"
+        ]
+    );
+    assert_eq!(names(Platform::Macos), ["wheel-macos", "wheel-test-macos"]);
+    assert_eq!(names(Platform::Windows), ["wheel-msvc", "wheel-test-msvc"]);
+    for s in &r.steps {
+        for p in [Platform::Linux, Platform::Macos, Platform::Windows] {
+            if let Some(run) = s.run_for(p).filter(|_| s.applies(p)) {
+                assert_eq!(
+                    run.contains("ctest "),
+                    s.name == "asan-test",
+                    "{}: only the sanitizer step runs ctest",
+                    s.name
+                );
+            }
+        }
+    }
+    assert!(
+        r.sources.iter().all(|s| s.name != "catch2"),
+        "Catch2 only served the removed tests"
+    );
+}
+
 /// hgl-ai#692 review: Linux steps use the cmake and ninja `deps` provisions, so no
-/// Linux step may need them on the host PATH (that made `configure` not-run on a
-/// host without them). macOS and Windows still check their host tools.
+/// Linux step may need them on the host PATH (that made `asan-configure` not-run on a
+/// host without them). macOS checks its host tools; no other platform has `deps`.
 #[test]
 fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
     use hgl_ai_build::recipe::Need;
@@ -118,81 +164,34 @@ fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
         );
     }
     let mac = r.plan(Platform::Macos, None).unwrap();
-    let configure = mac.iter().find(|s| s.name == "configure-host").unwrap();
-    assert!(
-        host_tool(configure),
-        "macos: configure-host checks host tools"
-    );
+    let wheel = mac.iter().find(|s| s.name == "wheel-macos").unwrap();
+    assert!(host_tool(wheel), "macos: wheel-macos checks host tools");
     for p in [Platform::Macos, Platform::Windows] {
         let plan = r.plan(p, None).unwrap();
         assert!(plan.iter().all(|s| s.name != "deps"), "{p}: no deps step");
     }
 }
 
-/// hgl-ai#636: macOS steps have no network, and AppleClang has no C++20 TZDB. So
-/// configure-host gets date/tz and Catch2 as staged sources, at the directory each
-/// archive unpacks to, and does not use sccache, which cannot write under the step
-/// profile.
-#[test]
-fn hgraph_macos_configure_reads_staged_sources() {
-    use hgl_ai_build::recipe::{Need, source_var};
-    use hgl_ai_proto::build::Platform;
-    let r = hgraph();
-    let configure = r.steps.iter().find(|s| s.name == "configure-host").unwrap();
-    let run = configure.run_for(Platform::Macos).unwrap();
-    assert!(run.contains("-DHGRAPH_ENABLE_COMPILER_CACHE=OFF"), "{run}");
-    for (name, cmake, top) in [("date", "DATE", "date-"), ("catch2", "CATCH2", "Catch2-")] {
-        let src = r.sources.iter().find(|s| s.name == name).unwrap();
-        let tag = src
-            .url
-            .rsplit_once("/v")
-            .unwrap()
-            .1
-            .trim_end_matches(".tar.gz");
-        let want = format!(
-            "-DFETCHCONTENT_SOURCE_DIR_{cmake}=\"${}/{top}{tag}\"",
-            source_var(name)
-        );
-        assert!(run.contains(&want), "{want}: {run}");
-        assert!(configure.needs().contains(&Need::Source(name.into())));
-    }
-    for p in [Platform::Linux, Platform::Windows] {
-        assert!(!configure.applies(p), "{p}");
-    }
-}
-
 /// hgl-ai#636: win128 found no C++ compiler: a step started outside the Visual Studio
-/// developer environment. Every Windows step enters it through the builder's wrapper.
+/// developer environment. The wheel build runs cmake itself, so the Windows wheel step
+/// adopts the environment the builder's wrapper prints, and never runs plain cmake.
 #[test]
-fn hgraph_windows_steps_use_the_msvc_environment() {
+fn hgraph_windows_wheel_enters_the_msvc_environment() {
     use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
     let r = hgraph();
-    let plan = r.plan(Platform::Windows, None).unwrap();
-    let names: Vec<_> = plan.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "configure-msvc",
-            "build-msvc",
-            "test-msvc",
-            "wheel-msvc",
-            "wheel-test-msvc"
-        ]
+    let wheel = r.steps.iter().find(|s| s.name == "wheel-msvc").unwrap();
+    let run = wheel.run_for(Platform::Windows).unwrap();
+    let env = run
+        .find("msvc-cmake.cmd -E environment")
+        .expect("adopts it");
+    let build = run.find("-m build --wheel").expect("builds the wheel");
+    assert!(env < build, "the environment is adopted before the build");
+    assert!(
+        !run.contains("ctest ") && !run.starts_with("cmake "),
+        "{run}"
     );
-    for s in &plan {
-        let run = s.run_for(Platform::Windows).unwrap();
-        // wheel-test-msvc compiles nothing: it installs and runs the built wheel.
-        if s.name != "wheel-test-msvc" {
-            assert!(run.contains("msvc-cmake.cmd "), "{}: {run}", s.name);
-        }
-        assert!(
-            !run.contains("ctest ") && !run.starts_with("cmake "),
-            "{}: {run}",
-            s.name
-        );
-    }
-    assert!(plan[0].needs().contains(&Need::Tool("msvc-cmake".into())));
+    assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
 }
 
 /// hgl-ai#692 review: an unbounded `uv pip install` aborted under an address-space
@@ -326,31 +325,4 @@ fn hgraph_windows_wheel_mirrors_the_release() {
             assert!(!s.applies(p), "{}: {p}", s.name);
         }
     }
-}
-
-/// hgl-ai#1101: the Linux plan is the one it was; the new steps are for the other two.
-#[test]
-fn hgraph_linux_plan_has_no_macos_or_windows_wheel_steps() {
-    use hgl_ai_proto::build::Platform;
-    let r = hgraph();
-    let names: Vec<_> = r
-        .plan(Platform::Linux, None)
-        .unwrap()
-        .iter()
-        .map(|s| s.name.clone())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "deps",
-            "configure",
-            "build",
-            "test",
-            "asan-configure",
-            "asan-build",
-            "asan-test",
-            "wheel",
-            "wheel-test"
-        ]
-    );
 }

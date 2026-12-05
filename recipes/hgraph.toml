@@ -1,9 +1,20 @@
-# hgraph (draft): the native C++ and Python wheel jobs of hgraph's CI as steps.
+# hgraph (draft): the wheel and sanitizer jobs of hgraph's CI as steps.
 # GitHub CI stays hgraph's merge gate; these steps let seats validate on a builder.
 #
-# Linux (hgl-ai#636) follows .github/workflows/native-cpp.yml (native Release),
-# a Debug AddressSanitizer build of the same targets, and the core wheel of
-# release-platform-wheel.yml with test-platform-wheel.yml's Python suite.
+# Owner ruling (5 Dec, hgl-ai#1101): the forge builds what a release publishes, and
+# requires only
+#   (a) the release's core wheel with the Python bindings, built on linux, macos and
+#       windows, with its Python suite passing on Python 3.12 (3.12 only: no 3.13 or
+#       3.14 steps), and
+#   (b) the AddressSanitizer steps on linux.
+# The plain C++ ctest steps (the native Release configure, build and test on Linux,
+# the macOS configure, build and test, the MSVC configure, build and test) are
+# removed: "mostly a neatness" that takes time. Only what the wheel and ASan steps
+# need stays. The GitHub workflows are unchanged.
+#
+# Linux (hgl-ai#636) follows the Debug AddressSanitizer build of native-cpp.yml's
+# targets and the core wheel of release-platform-wheel.yml with
+# test-platform-wheel.yml's Python suite.
 # `deps` fetches the tools CI installs, by exact pin, into a cache per builder
 # account (${XDG_CACHE_HOME:-~/.cache}/hgl-ai/hgraph); no host package is
 # installed. uv is checksum-verified; uv provides a managed CPython 3.12 and
@@ -16,33 +27,14 @@
 # ASan runs without leak detection, as hgraph's debugging guide does
 # (leaks: hgraph#1915, hgraph#1950).
 #
-# macOS (configure-host, build, test) uses the host cmake and ninja and Homebrew
-# packages (Arrow, fmt, spdlog, simdjson), or an optional SDK prefix:
-#   [builder.sdk]
-#   hgraph-deps = "~/sdk/hgraph-deps"
-# It goes on CMAKE_PREFIX_PATH. Profiled steps have no network. AppleClang has no
-# C++20 TZDB, so the project falls back to date/tz, and its tests use Catch2. Both
-# pinned sources come from [[source]] and are staged by the dependency fetch
-# (hgl-ai#636); they need hgl-ai with recipe sources. sccache is off, because it
-# cannot write its cache under the step profile.
-# Windows (configure-msvc, build-msvc, test-msvc) runs in PowerShell on a remote
-# driven by a proxy builder. The developer environment does not persist between
-# steps. msvc-cmake.cmd, on the builder's PATH, calls VsDevCmd -arch=x64 and then
-# runs cmake with its arguments. Every step therefore goes through it; plain cmake
-# finds no C++ compiler. ctest runs through the build tree's `test` target. Like
-# the project's Windows wheel, it does not treat warnings as errors. It builds without
-# Arrow (CI's no-Arrow configuration): win128's uv Python is 3.14, and the
-# pyarrow path needs 3.12. FetchContent downloads fmt, spdlog, simdjson and Catch2
-# at configure with the builder's Git.
-#
-# The release wheel (hgl-ai#1101): macOS and Windows build the core wheel with the
-# Python bindings, as release-wheels.yml does through release-platform-wheel.yml
-# (cp312 stable ABI), then run the Python suite on it as Linux does. Deliberate
-# differences from the release: no sccache (HGRAPH_ENABLE_COMPILER_CACHE=OFF; it
-# cannot write under the step profile, and a remote has none); the suite runs on
-# Python 3.12 only (the release tests 3.12, 3.13 and 3.14); no OpenSSL 3 pin, which
-# serves the web extension's curl and the core wheel does not build it; the build
-# runs at most 8 jobs on macOS (the release runner uses 1), 4 on Windows.
+# macOS and Windows (hgl-ai#1101) build the core wheel with the Python bindings, as
+# release-wheels.yml does through release-platform-wheel.yml (cp312 stable ABI),
+# audit it, then run the Python suite on it as Linux does. Deliberate differences
+# from the release: no sccache (HGRAPH_ENABLE_COMPILER_CACHE=OFF; it cannot write
+# under the step profile, and a remote has none); the suite runs on Python 3.12 only
+# (the owner's ruling); no OpenSSL 3 pin, which serves the web extension's curl and
+# the core wheel does not build it; the build runs at most 8 jobs on macOS (the
+# release runner uses 1), 4 on Windows.
 #   macOS (wheel-macos, wheel-test-macos) needs an SDK prefix, because profiled
 #   steps have no network:
 #     [builder.sdk]
@@ -53,12 +45,16 @@
 #       --no-install-workspace --python 3.12
 #     uv pip install --python PREFIX/bin/python --only-binary :all: build==1.5.0 \
 #       abi3audit==0.0.26 scikit-build-core==1.0.3 nanobind==2.13.0 pyarrow==26.0.0
-#   fmt, spdlog and simdjson, which a wheel build always fetches, are [[source]]s;
-#   the macOS wheel does not link a Homebrew copy.
-#   Windows (wheel-msvc, wheel-test-msvc) has the network: uv makes CPython 3.12
-#   environments with the same pins. msvc-cmake.cmd prints the developer
-#   environment (`-E environment`), which the step adopts, because the wheel build
-#   calls cmake and the compiler itself. Until hgraph#1994 lands (target_link.h
+#   date, fmt, spdlog and simdjson, which a wheel build fetches (AppleClang has no
+#   C++20 TZDB, so the project falls back to date/tz), are [[source]]s staged by the
+#   dependency fetch (hgl-ai#636, which needs hgl-ai with recipe sources); the macOS
+#   wheel does not link a Homebrew copy.
+#   Windows (wheel-msvc, wheel-test-msvc) runs in PowerShell on a remote driven by a
+#   proxy builder, with the network: uv makes CPython 3.12 environments with the same
+#   pins. The developer environment does not persist between steps. msvc-cmake.cmd,
+#   on the builder's PATH, calls VsDevCmd -arch=x64 and then runs cmake; the wheel
+#   build calls cmake and the compiler itself, so the step adopts the environment
+#   that `msvc-cmake.cmd -E environment` prints. Until hgraph#1994 lands (target_link.h
 #   symbols are not exported), the link fails, as the release's does.
 repo = "hgraph"
 
@@ -66,11 +62,6 @@ repo = "hgraph"
 name = "date"
 url = "https://codeload.github.com/HowardHinnant/date/tar.gz/refs/tags/v3.0.4"
 sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
-
-[[source]]
-name = "catch2"
-url = "https://codeload.github.com/catchorg/Catch2/tar.gz/refs/tags/v3.6.0"
-sha256 = "485932259a75c7c6b72d4b874242c489ea5155d17efa345eb8cc72159f49f356"
 
 [[source]]
 name = "fmt"
@@ -145,91 +136,7 @@ parser = "lines"
 patterns = { error = ['^deps: (?P<message>.+)', '^(?P<message>error: .+)', '^(?P<message>.+: FAILED)$'] }
 needs = ["tool:curl", "tool:flock", "tool:sha256sum", "tool:tar", "tool:git"]
 
-[[step]]
-name = "configure"
-run = '''
-. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF \
-  -DHGRAPH_ENABLE_PYTHON_USER_NODES=OFF -DHGRAPH_ENABLE_IDE_PYTHON_HEADER_HINTS=OFF \
-  -DHGRAPH_USE_PYARROW_ARROW=ON -DPython_EXECUTABLE="$HGRAPH_TOOLS/venv/bin/python" \
-  -DHGRAPH_FETCH_SIMDJSON=ON -DHGRAPH_FETCH_DATE=ON -DHGRAPH_ENABLE_DEBUGGER_SMOKE_TESTS=ON \
-  -DHGRAPH_WARNINGS_AS_ERRORS=ON -DHGRAPH_BUILD_KAFKA_EXTENSION=ON \
-  -DHGRAPH_KAFKA_FORCE_FETCH_LIBRDKAFKA=ON -DHGRAPH_BUILD_ANALYTICS_EXTENSION=ON \
-  -DHGRAPH_BUILD_WEB_EXTENSION=ON -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON \
-  -DHGRAPH_BUILD_FABRIC_EXTENSION=ON
-'''
-platforms = ["linux"]
-memcap_gb = 8
-time = "30m"
-parser = "gcc"
-needs = ["step:deps"]
-
-[[step]]
-# macOS: host cmake and ninja; date and Catch2 from the staged sources, and no
-# other FetchContent download (FETCHCONTENT_FULLY_DISCONNECTED).
-name = "configure-host"
-run = '''
-cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON \
-  -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
-  -DFETCHCONTENT_SOURCE_DIR_DATE="$HGL_AI_SOURCE_DATE/date-3.0.4" \
-  -DFETCHCONTENT_SOURCE_DIR_CATCH2="$HGL_AI_SOURCE_CATCH2/Catch2-3.6.0" \
-  -DCMAKE_PREFIX_PATH="${HGL_SDK_HGRAPH_DEPS:-}"
-'''
-platforms = ["macos"]
-memcap_gb = 8
-time = "30m"
-parser = "gcc"
-needs = ["tool:cmake", "tool:ninja", "source:date", "source:catch2"]
-
-[[step]]
-name = "build"
-run.linux = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake --build "$HGL_AI_BUILD_DIR/hgraph"'
-run.default = 'cmake --build "$HGL_AI_BUILD_DIR/hgraph" --parallel'
-platforms = ["linux", "macos"]
-memcap_gb = 64
-time = "90m"
-parser = "gcc"
-needs = ["step:configure", "step:configure-host"]
-
-[[step]]
-name = "test"
-run.linux = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 8'
-run.default = 'ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 4'
-platforms = ["linux", "macos"]
-memcap_gb = 32
-time = "40m"
-parser = "ctest"
-
-# --- Windows: MSVC through the Visual Studio developer environment ---
-
-[[step]]
-name = "configure-msvc"
-run = 'msvc-cmake.cmd -S . -B "$env:HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=OFF -DHGRAPH_ENABLE_COMPILER_CACHE=OFF -DHGRAPH_WITH_ARROW=OFF -DHGRAPH_FETCH_SIMDJSON=ON -DCMAKE_DISABLE_FIND_PACKAGE_Arrow=ON -DCMAKE_DISABLE_FIND_PACKAGE_ArrowCompute=ON -DCMAKE_DISABLE_FIND_PACKAGE_ArrowAcero=ON'
-platforms = ["windows"]
-time = "30m"
-parser = "msvc"
-needs = ["tool:msvc-cmake", "tool:ninja", "tool:git"]
-
-[[step]]
-name = "build-msvc"
-run = 'msvc-cmake.cmd --build "$env:HGL_AI_BUILD_DIR/hgraph" --parallel'
-platforms = ["windows"]
-time = "90m"
-parser = "msvc"
-needs = ["step:configure-msvc"]
-
-[[step]]
-# ctest through the build tree's `test` target, so it runs inside the developer
-# environment as well; CTEST_* give it ctest's options.
-name = "test-msvc"
-run = '$env:CTEST_OUTPUT_ON_FAILURE = "1"; $env:CTEST_PARALLEL_LEVEL = "4"; msvc-cmake.cmd --build "$env:HGL_AI_BUILD_DIR/hgraph" --target test'
-platforms = ["windows"]
-time = "40m"
-parser = "ctest"
-needs = ["step:build-msvc"]
-
-# --- Linux: the same targets in Debug with AddressSanitizer ---
+# --- Linux: the native C++ targets in Debug with AddressSanitizer ---
 
 [[step]]
 name = "asan-configure"
