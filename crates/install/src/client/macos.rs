@@ -179,13 +179,7 @@ impl<'a> Account<'a> {
                 )
                 .unwrap();
             }
-            writeln!(
-                script,
-                "builder_daemon {} {}",
-                self.name,
-                shell_quote(&home.to_string())
-            )
-            .unwrap();
+            script.push_str("builder_daemon\n");
             return;
         }
         writeln!(
@@ -264,7 +258,8 @@ pub fn install(
     }
     let exe = path_arg(&exe)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{STEPS}\nowner_home={}\n",
+        "#!/bin/sh\n{LOCK}\n{STEPS}\n{}owner_home={}\n",
+        daemon_pair::script_vars(),
         shell_quote(path_arg(&owner_home)?)
     );
     writeln!(
@@ -346,13 +341,9 @@ pub fn install(
     }
     if let Some(b) = &builder {
         // An interrupted handover is finished or undone before new configuration.
-        writeln!(
-            script,
-            "builder_prepare {} {}",
-            b.name,
-            shell_quote(path_arg(&b.home)?)
-        )
-        .unwrap();
+        path_arg(&b.home)?;
+        script.push_str(&daemon_pair::script_account(b.name, &b.home));
+        script.push_str("builder_prepare\n");
     }
     script.push_str("for_accounts create_account\n");
     script.push_str(&separate);
@@ -420,14 +411,25 @@ fn apply_as(
 
 /// Remove managed daemons and clean files only inside their own accounts.
 pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> {
-    let mut script = format!("#!/bin/sh\n{LOCK}\n{STEPS}\n");
+    let mut script = format!("#!/bin/sh\n{LOCK}\n{STEPS}\n{}", daemon_pair::script_vars());
     // The builder's two daemons (hgl-ai#1122), then the bridge's.
-    for (service, label) in [
-        (Service::Builder, daemon_pair::label(Slot::A)),
-        (Service::Builder, daemon_pair::label(Slot::B)),
-        (Service::Bridge, Service::Bridge.label()),
+    for (service, label, plist) in [
+        (
+            Service::Builder,
+            daemon_pair::label(Slot::A),
+            daemon_pair::plist(Slot::A),
+        ),
+        (
+            Service::Builder,
+            daemon_pair::label(Slot::B),
+            daemon_pair::plist(Slot::B),
+        ),
+        (
+            Service::Bridge,
+            Service::Bridge.label(),
+            service::system_unit_path(crate::Os::MacOs, Service::Bridge),
+        ),
     ] {
-        let plist = Path::new("/Library/LaunchDaemons").join(format!("{label}.plist"));
         let dest = path_arg(&plist)?;
         // Read identities under the same lock as installation. A partial
         // uninstall keeps its plist until the role user's cleanup succeeds.
@@ -449,7 +451,14 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         script.push_str("  role_uid=$(id -u \"$role\"); [ \"$role_uid\" != 0 ] && [ \"$role_uid\" != \"$(id -u)\" ] || fail 'unsafe daemon UID'\n");
         writeln!(script, "  unload system/{label}").unwrap();
         if service == Service::Builder {
-            script.push_str("  sudo -u \"$role\" rm -f \"$home/.local/share/hgl-ai/builder-a.ready\" \"$home/.local/share/hgl-ai/builder-b.ready\"\n");
+            let ready = |slot| daemon_pair::ready_file(Path::new("$home"), slot);
+            writeln!(
+                script,
+                "  sudo -u \"$role\" rm -f \"{}\" \"{}\"",
+                ready(Slot::A).display(),
+                ready(Slot::B).display()
+            )
+            .unwrap();
         }
         if service == Service::Bridge {
             for rt in hgl_ai_proto::Runtime::ALL {
@@ -503,8 +512,12 @@ pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
         .map(PathBuf::from)
         .ok_or_else(|| other("cannot read the builder daemon's HOME"))?;
     let standby = daemon_pair::retarget(&text, slot, &home)?;
-    let home = shell_quote(path_arg(&home)?);
-    let mut script = format!("#!/bin/sh\n{LOCK}\n{STEPS}\n");
+    path_arg(&home)?;
+    let mut script = format!(
+        "#!/bin/sh\n{LOCK}\n{STEPS}\n{}{}",
+        daemon_pair::script_vars(),
+        daemon_pair::script_account(&role, &home)
+    );
     for s in [Slot::A, Slot::B] {
         // The plists' owner is the one running this.
         writeln!(script, "verify_daemon {} {role}", daemon_pair::label(s)).unwrap();
@@ -516,7 +529,7 @@ pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
         slot.letter()
     )
     .unwrap();
-    writeln!(script, "builder_prepare {role} {home}").unwrap();
+    script.push_str("builder_prepare\n");
     script.push_str("[ -z \"$builder_busy\" ] || fail 'a builder handover is in progress'\n");
     writeln!(
         script,
@@ -531,7 +544,7 @@ pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
         )
         .unwrap();
     }
-    writeln!(script, "builder_daemon {role} {home}").unwrap();
+    script.push_str("builder_daemon\n");
     apply_as(
         sys,
         script,
@@ -792,7 +805,7 @@ mod tests {
         // hgl-ai#1122: the first install over a single builder daemon restarts it as
         // the first of two; the second daemon stays disabled.
         let (a, b) = (daemon_pair::label(Slot::A), daemon_pair::label(Slot::B));
-        let journal = fixture.join("Library/Application Support/hgl-ai/builder.slot");
+        let journal = fixture.join("Library/Logs/hgl-ai/builder.slot");
         let daemons = fixture.join("Library/LaunchDaemons");
         assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
         assert!(fixture.join(format!("disabled.{b}")).exists());

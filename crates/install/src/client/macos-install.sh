@@ -8,8 +8,12 @@ fail() { echo "hgl-ai: $*" >&2; exit 1; }
 
 # Recheck the source of any implicit account choice under the installation
 # lock. A saved script must not revert a later change of owner or role.
+plist_path() {
+    echo "/Library/LaunchDaemons/$1.plist"
+}
+
 verify_daemon() {
-    plist=/Library/LaunchDaemons/$1.plist
+    plist=$(plist_path "$1")
     if [ -f "$plist" ]; then
         previous=$(plutil -extract EnvironmentVariables.HGL_AI_CLIENT_OWNER raw -o - "$plist" 2>/dev/null) || previous=
         [ -z "$previous" ] || [ "$previous" = "$(id -un)" ] || fail "another owner manages $1"
@@ -168,22 +172,27 @@ daemon() {
     sudo launchctl bootstrap system "$dest"
 }
 
-# The builder's two LaunchDaemons (hgl-ai#1122). The root-owned journal names
-# the selected one: "a", "b", "start X" (X starting, the other selected) or
+# The builder's two LaunchDaemons (hgl-ai#1122). The script sets their labels
+# (builder_label_a, _b) and the journal's path (builder_journal); builder_account
+# names the account and its daemons' ready files. The root-owned journal names
+# the selected daemon: "a", "b", "start X" (X starting, the other selected) or
 # "switch X" (X was ready; the other retiring). A daemon that finds the other
 # one selected when launchd (re)starts it exits 0 at once.
-builder_state='/Library/Application Support/hgl-ai'
-builder_journal="$builder_state/builder.slot"
 builder_status='`hgl-ai builder list`'
+builder_busy=
+
+builder_account() {
+    builder_role=$1 builder_ready_a=$2 builder_ready_b=$3
+}
 
 builder_label() {
-    case "$1" in
-        a) echo io.github.hhenson.hgl-ai.builder ;;
-        b) echo io.github.hhenson.hgl-ai.builder-next ;;
-    esac
+    case "$1" in a) echo "$builder_label_a" ;; b) echo "$builder_label_b" ;; esac
 }
 builder_other() {
     case "$1" in a) echo b ;; b) echo a ;; esac
+}
+ready_path() {
+    case "$1" in a) echo "$builder_ready_a" ;; b) echo "$builder_ready_b" ;; esac
 }
 
 journal() {
@@ -200,9 +209,7 @@ journal() {
 }
 
 set_journal() {
-    [ ! -L "$builder_state" ] && { [ ! -e "$builder_state" ] || [ -d "$builder_state" ]; } ||
-        fail "unexpected builder state directory"
-    sudo install -d -o root -g wheel -m 0755 "$builder_state"
+    log_directory "${builder_journal%/*}"
     printf '%s\n' "$1" | root_file "$builder_journal"
 }
 
@@ -220,11 +227,11 @@ daemon_failed() {
 }
 
 # Whether the builder daemon in slot $1 runs and has written its PID to its
-# ready file in $3, the home of its account $2.
+# ready file.
 builder_ready() {
     pid=$(daemon_pid "$(builder_label "$1")")
     [ -n "$pid" ] || return 1
-    ready=$(sudo -u "$2" cat "$3/.local/share/hgl-ai/builder-$1.ready" 2>/dev/null) || return 1
+    ready=$(sudo -u "$builder_role" cat "$(ready_path "$1")" 2>/dev/null) || return 1
     [ "$ready" = "$pid" ]
 }
 
@@ -255,12 +262,10 @@ builder_switch() {
 # journaled. While an outgoing builder drains, builder_busy is set and the
 # running builder is left alone.
 builder_prepare() {
-    role=$1 home=$2
-    builder_busy=
     j=$(journal)
     case "$j" in
         "start "*)
-            if builder_ready "${j#start }" "$role" "$home"; then
+            if builder_ready "${j#start }"; then
                 builder_switch "${j#start }"
             else
                 builder_abandon "${j#start }"
@@ -275,13 +280,12 @@ builder_prepare() {
     fi
 }
 
-# Start the builder as account $1 (home $2) from builder_plist_a or _b. A
-# running builder of that account hands over to the other daemon once that is
-# ready; if it is not, the running one stays selected. Otherwise (the first
-# install, a single daemon from before, a stopped builder, another account)
-# the selected daemon restarts and the other is written disabled.
+# Start the builder from builder_plist_a or _b. A running builder of the same
+# account hands over to the other daemon once that is ready; if it is not, the
+# running one stays selected. Otherwise (the first install, a single daemon
+# from before, a stopped builder, another account) the selected daemon
+# restarts and the other is written disabled.
 builder_daemon() {
-    role=$1 home=$2
     [ -z "$builder_busy" ] || return 0
     j=$(journal)
     current= current_pid= current_role=
@@ -289,25 +293,26 @@ builder_daemon() {
         a|b)
             current=$j
             current_pid=$(daemon_pid "$(builder_label "$j")")
-            current_role=$(plutil -extract UserName raw -o - "/Library/LaunchDaemons/$(builder_label "$j").plist" 2>/dev/null) || current_role= ;;
+            current_role=$(plutil -extract UserName raw -o - "$(plist_path "$(builder_label "$j")")" 2>/dev/null) || current_role= ;;
     esac
-    if [ -n "$current_pid" ] && [ "$current_role" = "$role" ]; then
+    if [ -n "$current_pid" ] && [ "$current_role" = "$builder_role" ]; then
         new=$(builder_other "$current")
         label=$(builder_label "$new")
+        plist=$(plist_path "$label")
         unload "system/$label"
-        "builder_plist_$new" | root_file "/Library/LaunchDaemons/$label.plist"
-        sudo -u "$role" rm -f "$home/.local/share/hgl-ai/builder-$new.ready"
+        "builder_plist_$new" | root_file "$plist"
+        sudo -u "$builder_role" rm -f "$(ready_path "$new")"
         set_journal "start $new"
         sudo launchctl enable "system/$label"
-        sudo launchctl bootstrap system "/Library/LaunchDaemons/$label.plist" || {
+        sudo launchctl bootstrap system "$plist" || {
             builder_abandon "$new"
             fail "cannot start the incoming builder $label; the running one keeps serving"
         }
         tries=0
-        until builder_ready "$new" "$role" "$home"; do
+        until builder_ready "$new"; do
             if [ "$tries" -ge "$builder_ready_tries" ] || daemon_failed "$label"; then
                 builder_abandon "$new"
-                fail "the incoming builder $label did not become ready; the running one keeps serving (sudo tail /Library/Logs/hgl-ai/builder.log)"
+                fail "the incoming builder $label did not become ready; the running one keeps serving (see the builder's daemon log)"
             fi
             tries=$((tries + 1))
             sleep 0.5
@@ -321,7 +326,7 @@ builder_daemon() {
     # The standby gets this account's plist too, disabled: not loaded at boot.
     other=$(builder_other "$new")
     sudo launchctl disable "system/$(builder_label "$other")"
-    "builder_plist_$other" | root_file "/Library/LaunchDaemons/$(builder_label "$other").plist"
+    "builder_plist_$other" | root_file "$(plist_path "$(builder_label "$other")")"
     set_journal "$new"
     "builder_plist_$new" | daemon "$(builder_label "$new")"
 }
@@ -334,7 +339,7 @@ builder_remove() {
     for slot in a b; do
         label=$(builder_label "$slot")
         unload "system/$label"
-        sudo rm -f "/Library/LaunchDaemons/$label.plist"
+        sudo rm -f "$(plist_path "$label")"
     done
     sudo rm -f "$builder_journal"
 }

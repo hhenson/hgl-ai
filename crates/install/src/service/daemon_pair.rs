@@ -1,5 +1,5 @@
 //! The macOS builder's two LaunchDaemons (hgl-ai#1122), as [`super::ab_units`] has the
-//! Linux units: `io.github.hhenson.hgl-ai.builder` and `…builder-next`. The owner-run
+//! Linux units: the builder's label and the same with `-next`. The owner-run
 //! script (`client install`, `builder handover`; `macos-install.sh`) starts the standby
 //! daemon, waits until it writes its ready file, then sends the selected one SIGHUP: it
 //! takes no new job, finishes its running builds and exits 0, which launchd does not
@@ -10,12 +10,10 @@
 use super::ab_units::{Selection, Slot};
 use super::*;
 
-/// Root-owned, readable by every account: the builder's journal.
-pub const STATE_DIR: &str = "/Library/Application Support/hgl-ai";
-
-/// `<STATE_DIR>/builder.slot`.
+/// The builder's journal, `builder.slot` in the daemons' log directory: root owns it and
+/// every account reads it.
 pub fn journal_path() -> PathBuf {
-    Path::new(STATE_DIR).join("builder.slot")
+    Path::new(DAEMON_LOG_DIR).join("builder.slot")
 }
 
 /// The builder daemon's label in `slot`.
@@ -28,13 +26,31 @@ pub fn label(slot: Slot) -> String {
 
 /// The builder daemon's plist in `slot`.
 pub fn plist(slot: Slot) -> PathBuf {
-    Path::new("/Library/LaunchDaemons").join(format!("{}.plist", label(slot)))
+    system_unit_path(Os::MacOs, Service::Builder).with_file_name(format!("{}.plist", label(slot)))
 }
 
 /// Where the daemon of `slot` writes its PID once ready, in its account's `home`.
+/// (Its data directory, as a configuration has it by default.)
 pub fn ready_file(home: &Path, slot: Slot) -> PathBuf {
-    home.join(".local/share/hgl-ai")
+    let data = hgl_ai_config::Paths::default().data_dir;
+    home.join(data.strip_prefix("~/").unwrap_or(&data))
         .join(format!("builder-{}.ready", slot.letter()))
+}
+
+/// The script's names for the builder's daemons and journal (`macos-install.sh`).
+pub(crate) fn script_vars() -> String {
+    format!(
+        "builder_label_a={}\nbuilder_label_b={}\nbuilder_journal={}\n",
+        label(Slot::A),
+        label(Slot::B),
+        crate::sys::shell_quote(&journal_path().display().to_string())
+    )
+}
+
+/// The script's builder account: its name and its daemons' ready files.
+pub(crate) fn script_account(user: &str, home: &Path) -> String {
+    let q = |slot| crate::sys::shell_quote(&ready_file(home, slot).display().to_string());
+    format!("builder_account {user} {} {}\n", q(Slot::A), q(Slot::B))
 }
 
 /// Whether the journal `text` selects the other daemon than `slot`: this one was retired
