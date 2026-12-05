@@ -632,3 +632,80 @@ async fn a_checked_read_refuses_a_foreign_next_link_before_taking_the_page() {
     let err = pages.receive(&reply).unwrap_err().to_string();
     assert!(err.contains("foreign pagination continuation"), "{err}");
 }
+
+#[test]
+fn an_included_answer_reads_as_a_reply() {
+    let reply = Reply::from_included(
+        "HTTP/2.0 404 Not Found\r\nLink: <https://forge.example/a>; rel=next\r\nX-Total: 3\r\n\r\n{}",
+    );
+    assert_eq!(reply.status, 404);
+    assert_eq!(
+        reply.header("link"),
+        Some("<https://forge.example/a>; rel=next")
+    );
+    assert_eq!(reply.header("x-total"), Some("3"));
+    assert_eq!(reply.body, "{}");
+
+    // Not an included answer: all body.
+    assert_eq!(Reply::from_included("[1][2]"), Reply::new(200, "[1][2]"));
+    // A status line and fields with no blank line after them: an empty body.
+    let reply = Reply::from_included("HTTP/2 200\r\nX-A: b");
+    assert_eq!((reply.status, reply.body.as_str()), (200, ""));
+    assert_eq!(reply.header("x-a"), Some("b"));
+    // The first blank line ends the fields, whichever form it takes.
+    let reply = Reply::from_included("HTTP/1.1 200 OK\nX-A: b\n\nx\r\n\r\ny");
+    assert_eq!(reply.body, "x\r\n\r\ny");
+    assert_eq!(reply.header("x-a"), Some("b"));
+}
+
+#[test]
+fn a_guarded_read_takes_the_first_next_across_fields_and_returns_the_guards_error() {
+    let page = |n: u32| format!("{BASE}/items?page={n}");
+    let refuse = |next: &str| {
+        if next.ends_with("page=9") {
+            Err(Error::Response {
+                what: "guard".into(),
+                msg: "refused by the caller".into(),
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let advance = |reply: &Reply| {
+        let mut pages = Pages::new(
+            page(1),
+            Paging {
+                what: "items",
+                links: Links::Guarded(&refuse),
+                max_pages: 10,
+                max_total: 1 << 10,
+                over_cap: None,
+            },
+        );
+        pages.next_url().unwrap();
+        pages.receive(reply)?;
+        pages.advance(reply, Flow::Follow)?;
+        pages.next_url()
+    };
+
+    // A field with no next relation does not end the read: a later field's next is taken.
+    let reply = Reply::new(200, "[]")
+        .with_header("link", format!("<{}>; rel=\"prev\"", page(1)))
+        .with_header("link", format!("<{}>; rel=next", page(2)))
+        .with_header("link", format!("<{}>; rel=next", page(3)));
+    assert_eq!(advance(&reply).unwrap(), Some(page(2)));
+    assert_eq!(advance(&Reply::new(200, "[]")).unwrap(), None);
+
+    let refused = Reply::new(200, "[]").with_header("link", format!("<{}>; rel=next", page(9)));
+    let err = advance(&refused).unwrap_err().to_string();
+    assert!(err.contains("refused by the caller"), "{err}");
+
+    let malformed = Reply::new(200, "[]").with_header("link", format!("<{}; rel=next", page(2)));
+    let err = advance(&malformed).unwrap_err().to_string();
+    assert!(err.contains("malformed Link header"), "{err}");
+
+    let mut not_text = Reply::new(200, "[]");
+    not_text.headers.push(("link".into(), None));
+    let err = advance(&not_text).unwrap_err().to_string();
+    assert!(err.contains("malformed Link header"), "{err}");
+}

@@ -57,8 +57,7 @@ http-client	crates/install/src/forge/api.rs	1	install's Forgejo admin client; st
 http-client	crates/notify/src/lib.rs	1	push notification delivery; not a forge client
 http-client	crates/slack/src/web.rs	1	Slack Web API; not a forge client
 http-client	crates/usage/src/kimi.rs	1	Kimi usage endpoint; not a forge client
-link-header	crates/gh/src/exec.rs	1	the gh runner's next-link reader over #276's parser; step 1 (#947)
-link-header	crates/gh/src/forge/http.rs	1	#276's one Link parser and forge::http's page loop (CRATE-2); also replaces crates/gh/src/forge/forgejo/transport.rs's and crates/gh/src/release_back/port.rs's Link reads (#947)
+link-header	crates/gh/src/forge/http.rs	1	#276's one Link parser and forge::http's page loop (CRATE-2); also replaces crates/gh/src/forge/forgejo/transport.rs's, crates/gh/src/release_back/port.rs's and crates/gh/src/exec.rs's Link reads (#947)
 provider-branch	crates/gh/src/bot_request.rs	1	tests the provider instead of asking the port; #956
 provider-branch	crates/gh/src/bump.rs	1	bump's provider branch; #925 or a task after it (§13.4)
 provider-branch	crates/gh/src/bump/execute.rs	1	bump's provider branch; #925 or a task after it (§13.4)
