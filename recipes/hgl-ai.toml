@@ -548,7 +548,7 @@ name = "release-back-integration"
 # is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- release_back::tests::promote::live_"
 platforms = ["linux", "macos"]
-paths = ["crates/gh/src/release_back.rs", "crates/gh/src/release_back/**", "crates/gh/src/forge/http.rs", "crates/gh/src/forge/http/**", "crates/gh/src/live_tests.rs", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["crates/gh/src/release_back.rs", "crates/gh/src/release_back/**", "crates/gh/src/forge/release_back.rs", "crates/gh/src/forge/github/release_back.rs", "crates/gh/src/forge/forgejo/release_back.rs", "crates/gh/src/forge/http.rs", "crates/gh/src/forge/http/**", "crates/gh/src/live_tests.rs", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"

@@ -34,6 +34,7 @@ mod land;
 mod numstat;
 pub(crate) use fleet::ForgejoFleet;
 mod reads;
+pub(crate) mod release_back;
 mod write;
 
 use std::collections::{BTreeMap, BTreeSet};

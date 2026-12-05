@@ -322,11 +322,12 @@ fn resolve_release_provider(
     } else {
         None
     };
-    Ok(match provider {
-        Some(hgl_ai_config::ForgeProvider::Github) => forge::reconcile::ReleaseProvider::GitHub,
-        Some(hgl_ai_config::ForgeProvider::Forgejo) | None => {
-            forge::reconcile::ReleaseProvider::Forge
-        }
+    // The provider→release-provider mapping is the config enum's own (`is_github`), never a
+    // branch on the provider's variants here (FORGE-2, §13 step 2, hgl-ai#948).
+    Ok(if provider.is_some_and(|p| p.is_github()) {
+        forge::reconcile::ReleaseProvider::GitHub
+    } else {
+        forge::reconcile::ReleaseProvider::Forge
     })
 }
 

@@ -30,6 +30,7 @@ mod backlog;
 mod intake;
 mod reads;
 pub(crate) use reads::{FILE_MAX, gitlink_of, main_head_at, repo_file_of};
+pub(crate) mod release_back;
 pub(crate) mod round;
 mod write;
 
