@@ -14,7 +14,6 @@ hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true
 hgl-ai-owner.workspace = true
-hgl-ai-gh.workspace = true
 hgl-ai-notify.workspace = true
 tokio.workspace = true
 futures.workspace = true

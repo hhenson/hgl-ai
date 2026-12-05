@@ -1448,7 +1448,6 @@ dependencies = [
  "hex",
  "hgl-ai-bus",
  "hgl-ai-config",
- "hgl-ai-gh",
  "hgl-ai-install",
  "hgl-ai-notify",
  "hgl-ai-owner",
