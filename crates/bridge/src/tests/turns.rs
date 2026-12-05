@@ -308,6 +308,8 @@ async fn a_note_at_the_bus_limit_reaches_each_cli_whole_on_stdin() {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: None,
         headless: false,

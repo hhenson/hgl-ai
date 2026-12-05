@@ -1,10 +1,12 @@
 //! `doctor` on the forge (FORGE-3, FORGE-4): the service answers, it is not behind the LTS
-//! line's latest, `main` is protected for the lander alone, and each token has its row's
-//! rights and no others. Reads and refused probes only: nothing is changed.
+//! line's latest, `main` protection matches its configuration (or the lander-only default), and
+//! each token has its row's rights and no others. Reads and refused probes only: nothing is changed.
 
 use std::path::Path;
 
-use hgl_ai_config::{ForgeInstall, ForgeRole, parse_version};
+use hgl_ai_config::{
+    Forge, ForgeInstall, ForgeProtection, ForgeRepository, ForgeRole, parse_version,
+};
 use serde_json::Value;
 
 use super::Check;
@@ -20,7 +22,17 @@ use hgl_ai_config::SeatAccess;
 /// token, and the contexts that consume it (FORGE-19). A host that configures the forge and has
 /// neither a service nor a credential fails: it checks nothing and uses nothing.
 pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<Check> {
-    checks_for_at(sys, f, http, None, chrono::Utc::now()).await
+    checks_inner(sys, f, http, None, chrono::Utc::now(), None).await
+}
+
+/// Check an installation against its declarative inventory as well as its legacy rows.
+pub async fn checks_with_inventory(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: &Forge,
+    http: &dyn Http,
+) -> Vec<Check> {
+    checks_inner(sys, f, http, None, chrono::Utc::now(), Some(inventory)).await
 }
 
 /// [`checks`] with an optional co-located hub store directory (`[server].store_dir`).
@@ -30,7 +42,26 @@ pub async fn checks_for(
     http: &dyn Http,
     configured_hub_store: Option<&Path>,
 ) -> Vec<Check> {
-    checks_for_at(sys, f, http, configured_hub_store, chrono::Utc::now()).await
+    checks_inner(sys, f, http, configured_hub_store, chrono::Utc::now(), None).await
+}
+
+/// [`checks_for`] with the declarative inventory.
+pub async fn checks_for_inventory(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    inventory: &Forge,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+) -> Vec<Check> {
+    checks_inner(
+        sys,
+        f,
+        http,
+        configured_hub_store,
+        chrono::Utc::now(),
+        Some(inventory),
+    )
+    .await
 }
 
 /// [`checks`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
@@ -40,7 +71,7 @@ pub async fn checks_at(
     http: &dyn Http,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
-    checks_for_at(sys, f, http, None, now).await
+    checks_inner(sys, f, http, None, now, None).await
 }
 
 /// [`checks_for`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
@@ -51,9 +82,20 @@ pub async fn checks_for_at(
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
+    checks_inner(sys, f, http, configured_hub_store, now, None).await
+}
+
+async fn checks_inner(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+    now: chrono::DateTime<chrono::Utc>,
+    inventory: Option<&Forge>,
+) -> Vec<Check> {
     let mut out = Vec::new();
     if f.server.is_some() {
-        hub_checks(sys, f, http, configured_hub_store, now, &mut out).await;
+        hub_checks(sys, f, http, configured_hub_store, now, inventory, &mut out).await;
     }
     match &f.credential {
         Some(c) => {
@@ -263,6 +305,7 @@ async fn hub_checks(
     http: &dyn Http,
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
+    inventory: Option<&Forge>,
     out: &mut Vec<Check>,
 ) {
     let Some(s) = &f.server else { return };
@@ -312,8 +355,39 @@ async fn hub_checks(
         format!("{name} {} answers", version_text(running)),
     ));
     out.push(version_check(http, f, &s.releases_url, running).await);
+    // The declarative inventory, read only: every difference the provision would repair,
+    // named (FORGE-4). A repository beyond the inventory, an extra team or label are not
+    // this install's to change and are left alone, as the provision leaves them.
+    if let Some(inventory) = inventory {
+        let scoped = crate::forge::provision::scoped_repositories(f, inventory);
+        let names = crate::forge::provision::team_names(&scoped);
+        if let Some(check) = teams_check(http, f, &admin, inventory, &names).await {
+            out.push(check);
+        }
+        for repo in &f.repos {
+            let Some(repository) = scoped.get(repo).copied() else {
+                continue;
+            };
+            out.push(repository_check(http, f, &admin, repo, repository).await);
+            if !names.is_empty() {
+                out.push(repository_teams_check(http, f, &admin, repo, repository, &names).await);
+            }
+            out.push(labels_check(http, f, &admin, repo, repository, inventory).await);
+        }
+    }
     for repo in &f.repos {
-        out.push(protection_check(http, f, &admin, repo).await);
+        out.push(
+            protection_check(
+                http,
+                f,
+                &admin,
+                repo,
+                inventory
+                    .and_then(|i| i.repositories.get(repo))
+                    .map(|r| &r.protection),
+            )
+            .await,
+        );
         if let Some(co) = f.code_owner.as_deref() {
             out.push(code_owner_check(http, f, &admin, repo, co).await);
         }
@@ -357,6 +431,268 @@ async fn hub_checks(
             configured_hub_store,
             now,
         ));
+    }
+}
+
+/// The configured repository exists on the forge. A `make` one the provision creates; an
+/// `adopt` one the import makes, and the provision skips it until then.
+async fn repository_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    repo: &str,
+    repository: &ForgeRepository,
+) -> Check {
+    let name = format!("forge repository {repo}");
+    match http
+        .send(Req::get(format!("/repos/{}/{repo}", f.owner()), admin))
+        .await
+    {
+        Ok(r) if r.ok() => Check::ok(
+            name,
+            if repository.make {
+                "present"
+            } else {
+                "present (adopted)"
+            },
+        ),
+        Ok(r) if r.status == 404 => {
+            if repository.make {
+                Check::fail(name, "missing", "`hgl-ai forge provision` makes it")
+            } else {
+                Check::fail(
+                    name,
+                    "missing; the import makes it (adopt)",
+                    "the import, then `hgl-ai forge provision`",
+                )
+            }
+        }
+        Ok(r) => Check::fail(
+            name,
+            format!("the forge answered {}", r.status),
+            "check the owner's token",
+        ),
+        Err(e) => Check::fail(name, e, "check the forge service"),
+    }
+}
+
+/// Every team the inventory uses exists with its configured permission and members, and the
+/// organization prerequisite holds. Teams the forge has beyond the inventory are not managed
+/// and are left alone.
+async fn teams_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    inventory: &Forge,
+    names: &std::collections::BTreeSet<String>,
+) -> Option<Check> {
+    if names.is_empty() {
+        return None;
+    }
+    let name = "forge teams";
+    let owner = f.owner();
+    match http.send(Req::get(format!("/orgs/{owner}"), admin)).await {
+        Ok(r) if r.ok() => {}
+        Ok(r) if r.status == 404 => {
+            return Some(Check::fail(
+                name,
+                format!(
+                    "forge owner {owner} is not an organization: [forge] teams and merge_teams require an existing organization"
+                ),
+                "create the organization before `hgl-ai forge provision`",
+            ));
+        }
+        Ok(r) => {
+            return Some(Check::fail(
+                name,
+                format!("the forge answered {}", r.status),
+                "check the owner's token",
+            ));
+        }
+        Err(e) => return Some(Check::fail(name, e, "check the forge service")),
+    }
+    let existing =
+        match crate::forge::provision::list(http, false, admin, &format!("/orgs/{owner}/teams"))
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Some(Check::fail(name, e.to_string(), "check the forge service")),
+        };
+    let mut problems = Vec::new();
+    for team_name in names {
+        let team = &inventory.teams[team_name];
+        let Some(found) = existing
+            .iter()
+            .find(|v| crate::forge::provision::name_matches(v, team_name))
+        else {
+            problems.push(format!("team {team_name} is absent"));
+            continue;
+        };
+        if !crate::forge::provision::team_permission_matches(found, team.permission) {
+            let got = found
+                .get("permission")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            problems.push(format!(
+                "team {team_name} has permission {:?}, [forge] says {}",
+                short(got),
+                crate::forge::provision::permission_name(team.permission)
+            ));
+        }
+        let team_id = match crate::forge::provision::id(found, "team") {
+            Ok(id) => id,
+            Err(e) => {
+                problems.push(format!("team {team_name}: {e}"));
+                continue;
+            }
+        };
+        match crate::forge::provision::list(
+            http,
+            false,
+            admin,
+            &format!("/teams/{team_id}/members"),
+        )
+        .await
+        {
+            Ok(members) => {
+                let current = members
+                    .iter()
+                    .filter_map(|v| v.get("login").and_then(Value::as_str))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let wanted = team
+                    .members
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>();
+                let missing: Vec<_> = wanted.difference(&current).copied().collect();
+                let extra: Vec<_> = current.difference(&wanted).copied().collect();
+                let mut detail = Vec::new();
+                if !missing.is_empty() {
+                    detail.push(format!("missing members {}", missing.join(", ")));
+                }
+                if !extra.is_empty() {
+                    detail.push(format!("extra members {}", extra.join(", ")));
+                }
+                if !detail.is_empty() {
+                    problems.push(format!("team {team_name}: {}", detail.join(", ")));
+                }
+            }
+            Err(e) => problems.push(format!("team {team_name}: cannot read its members: {e}")),
+        }
+    }
+    if problems.is_empty() {
+        Some(Check::ok(
+            name,
+            format!("{} teams match [forge]", names.len()),
+        ))
+    } else {
+        Some(Check::fail(
+            name,
+            problems.join("; "),
+            "`hgl-ai forge provision`",
+        ))
+    }
+}
+
+/// Each configured team is attached to the repository, and no attached team this install
+/// manages is left over from an earlier configuration.
+async fn repository_teams_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    repo: &str,
+    repository: &ForgeRepository,
+    managed: &std::collections::BTreeSet<String>,
+) -> Check {
+    let name = format!("forge teams {repo}");
+    let existing = match crate::forge::provision::list_once(
+        http,
+        false,
+        admin,
+        &format!("/repos/{}/{repo}/teams", f.owner()),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return Check::fail(name, e.to_string(), "check the forge service"),
+    };
+    let wanted = repository
+        .teams
+        .iter()
+        .map(String::as_str)
+        .chain(repository.protection.merge_teams.iter().map(String::as_str))
+        .collect::<std::collections::BTreeSet<_>>();
+    let managed = managed
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let (missing, detached) =
+        crate::forge::provision::repository_team_problems(&existing, &wanted, &managed);
+    let mut problems = Vec::new();
+    for team in &missing {
+        problems.push(format!("team {team} is not attached"));
+    }
+    for team in &detached {
+        problems.push(format!("team {team} is attached but not configured"));
+    }
+    if problems.is_empty() {
+        Check::ok(name, "teams match [forge]")
+    } else {
+        Check::fail(name, problems.join("; "), "`hgl-ai forge provision`")
+    }
+}
+
+/// Each configured label exists on the repository with its configured color and description.
+async fn labels_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    repo: &str,
+    repository: &ForgeRepository,
+    inventory: &Forge,
+) -> Check {
+    let name = format!("forge labels {repo}");
+    let existing = match crate::forge::provision::list(
+        http,
+        false,
+        admin,
+        &format!("/repos/{}/{repo}/labels", f.owner()),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return Check::fail(name, e.to_string(), "check the forge service"),
+    };
+    let mut problems = Vec::new();
+    for label_name in &repository.labels {
+        let label = &inventory.labels[label_name];
+        match existing
+            .iter()
+            .find(|v| v.get("name").and_then(Value::as_str) == Some(label_name.as_str()))
+        {
+            Some(v) => {
+                if !v
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| crate::forge::provision::color_eq(c, &label.color))
+                {
+                    problems.push(format!("label {label_name} color differs"));
+                }
+                if v.get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    != label.description
+                {
+                    problems.push(format!("label {label_name} description differs"));
+                }
+            }
+            None => problems.push(format!("label {label_name} is absent")),
+        }
+    }
+    if problems.is_empty() {
+        Check::ok(name, "labels match [forge]")
+    } else {
+        Check::fail(name, problems.join("; "), "`hgl-ai forge provision`")
     }
 }
 
@@ -444,7 +780,38 @@ pub fn protection_problems(v: &Value, lander: &str) -> Vec<String> {
     p
 }
 
-async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: &str) -> Check {
+fn configured_protection_problems(
+    value: &Value,
+    lander: &str,
+    protection: &ForgeProtection,
+) -> Vec<String> {
+    // The fields the provision owns: the enforced settings when the configuration states
+    // them, else the lander-only landing fields. Another rule's approvals, status checks
+    // and signing are somebody's policy and are never a difference.
+    let fields = if crate::forge::provision::has_enforced_settings(protection) {
+        crate::forge::provision::configured_fields(lander, protection)
+    } else {
+        crate::forge::provision::landing_fields(lander)
+    };
+    fields
+        .as_object()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter(|(key, wanted)| value.get(*key) != Some(*wanted))
+                .map(|(key, _)| format!("{key} differs from [forge]"))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["unreadable".to_string()])
+}
+
+async fn protection_check(
+    http: &dyn Http,
+    f: &ForgeInstall,
+    admin: &str,
+    repo: &str,
+    configured: Option<&ForgeProtection>,
+) -> Check {
     let name = format!("forge protection {repo}");
     let Some(lander) = f.lander() else {
         return Check::fail(
@@ -462,15 +829,24 @@ async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: 
         Ok(r) if r.ok() => {
             let problems = r.json().map_or_else(
                 || vec!["unreadable".to_string()],
-                |v| protection_problems(&v, lander),
+                |v| match configured {
+                    Some(p) => configured_protection_problems(&v, lander, p),
+                    None => protection_problems(&v, lander),
+                },
             );
             if problems.is_empty() {
+                let enforced =
+                    configured.is_some_and(crate::forge::provision::has_enforced_settings);
                 Check::ok(
                     name,
-                    format!(
-                        "{} moves only by {lander}; administrators are bound",
-                        f.main_branch
-                    ),
+                    if enforced {
+                        format!("{} protection matches [forge]", f.main_branch)
+                    } else {
+                        format!(
+                            "{} moves only by {lander}; administrators are bound",
+                            f.main_branch
+                        )
+                    },
                 )
             } else {
                 Check::fail(name, problems.join("; "), "`hgl-ai forge provision`")
@@ -482,7 +858,7 @@ async fn protection_check(http: &dyn Http, f: &ForgeInstall, admin: &str, repo: 
                 "{} has no protection (or the repository is absent)",
                 f.main_branch
             ),
-            "`hgl-ai forge provision` (the import makes the repository)",
+            "`hgl-ai forge provision` (make creates a repository; the import makes an adopted one)",
         ),
         Ok(r) => Check::fail(
             name,
@@ -697,7 +1073,8 @@ role = "builder"
     }
 
     /// A forge as installed: the grants of each user's token follow its row, except where
-    /// `tweak` changes the status of a probe for one token.
+    /// `flip` changes the status of a probe for one token, and the inventory objects follow
+    /// the declarative `[forge]` of the inventory tests.
     struct World {
         version: &'static str,
         latest: &'static str,
@@ -705,6 +1082,18 @@ role = "builder"
         /// (token, scope) pairs whose probe is answered against the row.
         flip: Mutex<Vec<(&'static str, &'static str)>>,
         owner_of: fn(&str) -> (&'static str, ForgeRole),
+        /// `GET /repos/{owner}/{repo}` status.
+        repo: u16,
+        /// `GET /orgs/{owner}` status.
+        org: u16,
+        /// `GET /orgs/{owner}/teams`.
+        teams: Vec<Value>,
+        /// `GET /teams/{id}/members`.
+        members: Vec<Value>,
+        /// `GET /repos/{owner}/{repo}/teams`.
+        repo_teams: Vec<Value>,
+        /// `GET /repos/{owner}/{repo}/labels`.
+        labels: Vec<Value>,
     }
 
     fn owner_of(token: &str) -> (&'static str, ForgeRole) {
@@ -716,6 +1105,25 @@ role = "builder"
         }
     }
 
+    /// The handler owns its state; the test clones what it set up.
+    impl Clone for World {
+        fn clone(&self) -> Self {
+            World {
+                version: self.version,
+                latest: self.latest,
+                protection: self.protection.clone(),
+                flip: Mutex::new(self.flip.lock().unwrap().clone()),
+                owner_of: self.owner_of,
+                repo: self.repo,
+                org: self.org,
+                teams: self.teams.clone(),
+                members: self.members.clone(),
+                repo_teams: self.repo_teams.clone(),
+                labels: self.labels.clone(),
+            }
+        }
+    }
+
     fn world() -> World {
         World {
             version: "15.0.12+gitea-1.22.0",
@@ -723,11 +1131,22 @@ role = "builder"
             protection: protection_body("main", "lander"),
             flip: Mutex::new(Vec::new()),
             owner_of,
+            repo: 200,
+            org: 200,
+            teams: vec![json!({"id": 1, "name": "maintainers", "permission": "admin"})],
+            members: vec![json!({"login": "owner"})],
+            repo_teams: vec![json!({"name": "maintainers"})],
+            labels: vec![json!({
+                "name": "ready",
+                "color": "#0e8a16",
+                "description": "Ready to take",
+            })],
         }
     }
 
     impl World {
-        fn http(self) -> Scripted {
+        fn http(&self) -> Scripted {
+            let w = self.clone();
             Scripted::new(move |r| {
                 let path = match &r.target {
                     Target::Api(p) => p.clone(),
@@ -736,7 +1155,7 @@ role = "builder"
                             200,
                             &format!(
                                 r#"[{{"tag_name":"{}"}},{{"tag_name":"v17.0.2"}}]"#,
-                                self.latest
+                                w.latest
                             ),
                         );
                     }
@@ -744,19 +1163,33 @@ role = "builder"
                 let token = r.token.as_deref().unwrap_or_default();
                 if token == "admintoken" {
                     return match path.as_str() {
-                        "/version" => reply(200, &json!({"version": self.version}).to_string()),
+                        "/version" => reply(200, &json!({"version": w.version}).to_string()),
                         p if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
                         p if p.contains("/collaborators/builder-a/permission") => {
                             reply(200, r#"{"permission":"read"}"#)
                         }
                         p if p.contains("/permission") => reply(200, r#"{"permission":"write"}"#),
                         p if p.contains("branch_protections") => {
-                            reply(200, &self.protection.to_string())
+                            reply(200, &w.protection.to_string())
                         }
+                        "/orgs/fleet" => reply(w.org, "{}"),
+                        p if p.starts_with("/orgs/fleet/teams") => {
+                            reply(200, &serde_json::to_string(&w.teams).unwrap())
+                        }
+                        p if p.contains("/teams/") && p.contains("/members") => {
+                            reply(200, &serde_json::to_string(&w.members).unwrap())
+                        }
+                        p if p.starts_with("/repos/fleet/") && p.ends_with("/teams") => {
+                            reply(200, &serde_json::to_string(&w.repo_teams).unwrap())
+                        }
+                        p if p.starts_with("/repos/fleet/") && p.contains("/labels") => {
+                            reply(200, &serde_json::to_string(&w.labels).unwrap())
+                        }
+                        p if p.starts_with("/repos/fleet/") => reply(w.repo, "{}"),
                         other => panic!("unscripted {other}"),
                     };
                 }
-                let (login, role) = (self.owner_of)(token);
+                let (login, role) = (w.owner_of)(token);
                 if path == "/user" {
                     return reply(200, &json!({"login": login, "is_admin": false}).to_string());
                 }
@@ -765,8 +1198,7 @@ role = "builder"
                     .find(|p| p.method == r.method && p.path_for("fleet", "one") == path)
                     .unwrap_or_else(|| panic!("unscripted probe {path}"));
                 let mut granted = row(role).grants(probe.scope);
-                if self
-                    .flip
+                if w.flip
                     .lock()
                     .unwrap()
                     .contains(&(token_name(token), probe.scope))
@@ -852,6 +1284,48 @@ role = "builder"
         })
     }
 
+    fn inventory() -> Forge {
+        toml::from_str(
+            r##"
+statuses = ["linux"]
+[teams.maintainers]
+permission = "admin"
+members = ["owner"]
+[labels.ready]
+color = "#0E8A16"
+description = "Ready to take"
+[repositories.one]
+make = true
+teams = ["maintainers"]
+labels = ["ready"]
+[repositories.one.protection]
+merge_users = ["lander"]
+merge_teams = ["maintainers"]
+required_statuses = ["linux"]
+require_up_to_date = true
+required_approvals = 1
+"##,
+        )
+        .unwrap()
+    }
+
+    /// A forge whose inventory objects are exactly the provision's output.
+    fn provisioned() -> World {
+        let mut w = world();
+        w.protection = crate::forge::provision::configured_fields(
+            "lander",
+            &inventory().repositories["one"].protection,
+        );
+        w
+    }
+
+    async fn inventory_checks(dir: &std::path::Path, w: &World) -> (Vec<Check>, Scripted) {
+        let sys = setup(dir);
+        let http = w.http();
+        let out = checks_with_inventory(&sys, &forge(dir), &inventory(), &http).await;
+        (out, http)
+    }
+
     #[tokio::test]
     async fn a_forge_as_installed_passes_every_check() {
         let dir = tempfile::tempdir().unwrap();
@@ -864,6 +1338,160 @@ role = "builder"
             by_name(&out, "forge protection one")
                 .detail
                 .contains("lander")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forge_matching_the_inventory_passes_every_check_and_only_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = provisioned();
+        let (out, http) = inventory_checks(dir.path(), &w).await;
+        let bad: Vec<_> = out.iter().filter(|c| c.level != Level::Ok).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+        for name in [
+            "forge repository one",
+            "forge teams",
+            "forge teams one",
+            "forge labels one",
+            "forge protection one",
+        ] {
+            assert_eq!(by_name(&out, name).level, Level::Ok, "{name}");
+        }
+        // The inventory comparison acts as the owner and reads only: the doctor changes
+        // nothing (the fix is I1d). The user-token probes are a separate check.
+        assert!(
+            http.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.token.as_deref() == Some("admintoken"))
+                .all(|r| r.method == "GET"),
+            "an inventory check sent a write as the owner: {:?}",
+            http.seen.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repository_the_inventory_says_to_make_is_reported_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = provisioned();
+        w.repo = 404;
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge repository one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("missing"), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains("provision"), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_repository_still_to_be_adopted_is_reported_with_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = provisioned();
+        w.repo = 404;
+        let mut inv = inventory();
+        let repository = inv.repositories.get_mut("one").unwrap();
+        repository.make = false;
+        repository.adopt = true;
+        let sys = setup(dir.path());
+        let out = checks_with_inventory(&sys, &forge(dir.path()), &inv, &w.http()).await;
+        let c = by_name(&out, "forge repository one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("the import makes it"), "{c:?}");
+        assert!(c.fix.as_deref().unwrap().contains("import"), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn a_team_that_differs_is_named_by_team_and_field() {
+        let dir = tempfile::tempdir().unwrap();
+        // The organization prerequisite.
+        let mut w = provisioned();
+        w.org = 404;
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge teams");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("not an organization"), "{c:?}");
+        // A team the inventory states is absent.
+        let mut w = provisioned();
+        w.teams.clear();
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge teams");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("team maintainers is absent"), "{c:?}");
+        // The permission differs.
+        let mut w = provisioned();
+        w.teams[0]["permission"] = json!("read");
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge teams");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail
+                .contains("team maintainers has permission \"read\", [forge] says admin"),
+            "{c:?}"
+        );
+        // The members differ.
+        let mut w = provisioned();
+        w.members = vec![json!({"login": "stranger"})];
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge teams");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail.contains("missing members owner")
+                && c.detail.contains("extra members stranger"),
+            "{c:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_label_and_an_attachment_that_differ_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        // The label is absent.
+        let mut w = provisioned();
+        w.labels.clear();
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge labels one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("label ready is absent"), "{c:?}");
+        // Its color differs.
+        let mut w = provisioned();
+        w.labels[0]["color"] = json!("#000000");
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge labels one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.detail.contains("label ready color differs"), "{c:?}");
+        // Its description differs.
+        let mut w = provisioned();
+        w.labels[0]["description"] = json!("Something else");
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge labels one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail.contains("label ready description differs"),
+            "{c:?}"
+        );
+        // A configured team is not attached to the repository.
+        let mut w = provisioned();
+        w.repo_teams.clear();
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge teams one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail.contains("team maintainers is not attached"),
+            "{c:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_protection_loosened_by_hand_names_the_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = provisioned();
+        w.protection["merge_whitelist_usernames"] = json!(["lander", "bridge-a"]);
+        let (out, _) = inventory_checks(dir.path(), &w).await;
+        let c = by_name(&out, "forge protection one");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail
+                .contains("merge_whitelist_usernames differs from [forge]"),
+            "{c:?}"
         );
     }
 
@@ -1041,6 +1669,63 @@ role = "builder"
             assert!(!protection_problems(&v, "lander").is_empty(), "{key}");
         }
         assert!(!protection_problems(&json!({}), "lander").is_empty());
+    }
+
+    #[test]
+    fn configured_protection_accepts_merge_teams_and_ignores_unenforced_statuses() {
+        let protection = ForgeProtection {
+            merge_users: vec!["lander".into()],
+            merge_teams: vec!["maintainers".into()],
+            required_statuses: vec!["linux".into()],
+            require_up_to_date: true,
+            required_approvals: 1,
+        };
+        let mut value = crate::forge::provision::configured_fields("lander", &protection);
+        value["enable_status_check"] = json!(true);
+        value["status_check_contexts"] = json!(["hand-policy"]);
+        value["require_signed_commits"] = json!(true);
+        assert!(configured_protection_problems(&value, "lander", &protection).is_empty());
+        assert!(!protection_problems(&value, "lander").is_empty());
+        value["merge_whitelist_teams"] = json!([]);
+        assert!(
+            configured_protection_problems(&value, "lander", &protection)
+                .iter()
+                .any(|p| p.contains("merge_whitelist_teams"))
+        );
+    }
+
+    #[test]
+    fn configured_protection_names_each_loosened_field_and_keeps_unowned_policy() {
+        // No enforced settings: only the landing fields are compared, per field. Approvals and
+        // checks somebody set by hand are not a [forge] difference when the config states none.
+        let protection = ForgeProtection::default();
+        let mut value = crate::forge::provision::landing_fields("lander");
+        value["push_whitelist_usernames"] = json!(["lander", "bridge-a"]);
+        value["required_approvals"] = json!(2);
+        value["enable_status_check"] = json!(true);
+        assert_eq!(
+            configured_protection_problems(&value, "lander", &protection),
+            vec!["push_whitelist_usernames differs from [forge]".to_string()]
+        );
+        // Enforced settings: each enforced field is compared and named.
+        let protection = ForgeProtection {
+            merge_users: vec!["lander".into()],
+            require_up_to_date: true,
+            required_approvals: 1,
+            ..Default::default()
+        };
+        let mut value = crate::forge::provision::configured_fields("lander", &protection);
+        value["required_approvals"] = json!(4);
+        value["block_on_outdated_branch"] = json!(false);
+        let problems = configured_protection_problems(&value, "lander", &protection);
+        assert!(
+            problems.contains(&"required_approvals differs from [forge]".to_string()),
+            "{problems:?}"
+        );
+        assert!(
+            problems.contains(&"block_on_outdated_branch differs from [forge]".to_string()),
+            "{problems:?}"
+        );
     }
 
     // ---- FORGE-19: the contexts that consume the forge on a host ----

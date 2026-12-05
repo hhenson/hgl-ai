@@ -439,6 +439,13 @@ fn index_error(e: io::Error) -> HostError {
 }
 
 impl Lease {
+    /// The slot was kept from an earlier build of the change: the build starts warm.
+    pub fn warm(&self) -> bool {
+        self.previous_bytes.is_some()
+    }
+
+    /// Release the slot after its build; `keep` it for the change's next build when the
+    /// build ran to its end, passed or failed (hgl-ai#1065). A slot over the limit goes.
     pub fn finish(mut self, ex: &dyn Executor, keep: bool) {
         let bytes = if keep {
             match ex.cargo_cache_size(&self.path) {
@@ -637,6 +644,48 @@ mod tests {
         disabled.prune(&ex).unwrap();
         assert!(!Path::new(&b_path).exists());
         assert!(disabled.reserve("b", "pr/1", &ex).unwrap().is_none());
+    }
+
+    /// hgl-ai#1065: removal goes by last use, not by when a slot was made, and keeps the
+    /// idle slots within the bound.
+    #[test]
+    fn the_least_recently_used_slot_goes_under_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let mut cache = Cache::new(dir.path(), "index".into(), 1);
+        cache.limit = 10;
+        let cache = Arc::new(cache);
+        let made = |repo: &str, at: u64| {
+            let lease = cache.reserve(repo, "pr/1", &ex).unwrap().unwrap();
+            fill(&lease, 4);
+            let (path, record) = (lease.path.clone(), cache.record_path(&lease.id));
+            lease.finish(&ex, true);
+            fs::File::open(record)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(at))
+                .unwrap();
+            path
+        };
+        let a = made("a", 1);
+        let b = made("b", 2);
+        // `a` builds again (a failed build keeps its slot too): now the most recent.
+        let again = cache.reserve("a", "pr/1", &ex).unwrap().unwrap();
+        assert_eq!(again.path, a);
+        again.finish(&ex, true);
+        let c = cache.reserve("c", "pr/1", &ex).unwrap().unwrap();
+        fill(&c, 4);
+        let c_path = c.path.clone();
+        c.finish(&ex, true);
+        assert!(Path::new(&a).exists(), "the most recently used stays");
+        assert!(!Path::new(&b).exists(), "the least recently used goes");
+        assert!(Path::new(&c_path).exists());
+        let kept: u64 = cache
+            .entries()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.record.as_ref().and_then(|r| r.bytes))
+            .sum();
+        assert!(kept <= cache.limit, "{kept} bytes kept");
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub struct Meta {
     pub proxy: Option<String>,
     pub requester: Option<String>,
     pub recipe_rev: Option<u64>,
+    /// A builder job's start, warm or cold (hgl-ai#1065).
+    pub slot: Option<hgl_ai_proto::build::SlotUse>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -62,6 +64,7 @@ pub struct Options {
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
         builder_job: meta.builder_job,
+        slot: meta.slot,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,

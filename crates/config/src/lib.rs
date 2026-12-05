@@ -789,21 +789,79 @@ pub struct Binding {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<Family>,
+    /// Deprecated on a seat (removed with `role` in hgl-ai#1071, part 4 of hgl-ai#1036):
+    /// the seat carries its model, so pin `model` instead of naming a tier. Screen
+    /// bindings keep it, and it stays accepted on a seat while hosts upgrade one by one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The thinking level (design/components/seats.md): `low`, `medium`, `high`,
+    /// `xhigh` or `max` where the runtime takes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+}
+
+/// What a seat's model costs the fleet (design/components/seats.md). Carried on the
+/// seat; nothing consumes it yet — routing by cost starts in later parts of hgl-ai#1036.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CostClass {
+    /// A scarce model: kept for what only it can do.
+    Scarce,
+    /// A plentiful model: used first.
+    Plentiful,
+}
+
+impl CostClass {
+    pub const ALL: &'static [CostClass] = &[CostClass::Scarce, CostClass::Plentiful];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CostClass::Scarce => "scarce",
+            CostClass::Plentiful => "plentiful",
+        }
+    }
+}
+
+impl std::fmt::Display for CostClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CostClass {
+    type Err = hgl_ai_proto::ProtoError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "scarce" => Ok(CostClass::Scarce),
+            "plentiful" => Ok(CostClass::Plentiful),
+            _ => Err(hgl_ai_proto::ProtoError::Unknown {
+                what: "cost class",
+                value: s.to_string(),
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeatConfig {
     pub name: Seat,
+    /// Deprecated (removed in hgl-ai#1071, part 4 of hgl-ai#1036): a role bound in the
+    /// host's configuration. A seat is not a role (design/components/roles.md); capability
+    /// rows on the hub take this over (hgl-ai#1069). Accepted until then.
     pub role: Role,
     #[serde(flatten)]
     pub binding: Binding,
+    /// The seat's cost class (design/components/seats.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostClass>,
+    /// What is known about the seat (design/components/seats.md), one line each,
+    /// e.g. `careful` or `fast on small tasks`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback: Vec<Binding>,
     /// Per-seat memory cap; defaults to `limits.memcap_gb`.
@@ -1284,6 +1342,25 @@ impl Config {
                     "seat {} appears twice",
                     s.name
                 )));
+            }
+            if s.qualities.len() > fleet::MAX_ROWS {
+                return Err(ConfigError::Invalid(format!(
+                    "seat {}: at most {} qualities",
+                    s.name,
+                    fleet::MAX_ROWS
+                )));
+            }
+            for q in &s.qualities {
+                if q.trim().is_empty()
+                    || q.len() > fleet::MAX_TEXT
+                    || q.chars().any(char::is_control)
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "seat {}: each quality is one line of at most {} bytes",
+                        s.name,
+                        fleet::MAX_TEXT
+                    )));
+                }
             }
             for b in std::iter::once(&s.binding).chain(&s.fallback) {
                 self.resolve(b)
@@ -1815,6 +1892,286 @@ model = "deepseek-flash[1m]"
             Family::Claude,
             "slug with an effort suffix maps to its family"
         );
+    }
+
+    /// The seat shapes of the fleet's live configuration (linux192, 2026-12-05): every
+    /// runtime, provider-backed and plain, with tier fallbacks and a headless controller.
+    /// Acceptance of hgl-ai#1068: the fleet's real configuration parses, and the same
+    /// seats written in the new fields bind the same models.
+    const FLEET_SEATS: &str = r#"
+[models.claude]
+frontier = "claude-opus-5-5"
+balanced = "claude-sonnet-5-5"
+fast = "claude-haiku-5-5"
+[models.gpt]
+frontier = "gpt-6.2-astra"
+balanced = "gpt-6.2-sol"
+fast = "gpt-6-luna"
+[models.gemini]
+frontier = "gemini-4-neon"
+balanced = "gemini-4-hydrogen"
+fast = "gemini-3.8-flash"
+[models.kimi]
+frontier = "kimi-code/k3.1-pro"
+balanced = "kimi-code/k3"
+fast = "kimi-code/kimi-for-coding"
+
+[profile.claude-hh-ggl]
+runtime = "claude"
+config_dir = "~/.config/hgl-ai/logins/claude-hh-ggl"
+[profile.deepseek]
+runtime = "claude"
+family = "deepseek"
+env_file = "~/.config/hgl-ai/providers/deepseek.env"
+[profile.deepseek-pro]
+runtime = "claude"
+family = "deepseek"
+env_file = "~/.config/hgl-ai/providers/deepseek-pro.env"
+[profile.qwen-local]
+runtime = "claude"
+family = "qwen-local"
+env_file = "~/.config/hgl-ai/providers/qwen-local.env"
+
+[[seat]]
+name = "r1"
+role = "reviewer"
+runtime = "agy"
+model = "gemini-4-carbon"
+effort = "high"
+
+[[seat.fallback]]
+runtime = "agy"
+family = "gemini"
+tier = "frontier"
+effort = "xhigh"
+
+[[seat]]
+name = "triage"
+role = "triage"
+runtime = "claude"
+profile = "claude-hh-ggl"
+model = "claude-sonnet-5-5"
+effort = "high"
+
+[[seat]]
+name = "r13"
+role = "reviewer"
+runtime = "kimi"
+model = "kimi-code/kimi-for-coding"
+effort = "high"
+
+[[seat]]
+name = "r15"
+role = "reviewer"
+runtime = "claude"
+profile = "deepseek"
+family = "deepseek"
+model = "deepseek-flash[1m]"
+
+[[seat]]
+name = "w16"
+role = "implementor"
+runtime = "claude"
+profile = "deepseek-pro"
+family = "deepseek"
+model = "deepseek-v4-pro"
+
+[[seat]]
+name = "w32"
+role = "implementor"
+runtime = "claude"
+profile = "qwen-local"
+family = "qwen-local"
+model = "Qwen3.8-Flash-Next-oQ4e-mtp"
+
+[[seat]]
+name = "controller"
+role = "controller"
+runtime = "claude"
+profile = "claude-hh-ggl"
+model = "claude-opus-5-5"
+effort = "medium"
+headless = true
+
+[[seat.fallback]]
+runtime = "agy"
+family = "gemini"
+tier = "frontier"
+"#;
+
+    /// The same seats rewritten in the new fields (hgl-ai#1068): each carries its cost
+    /// class and qualities; the deprecated `role` and the fallbacks' `tier` stay accepted.
+    fn fleet_seats_new_fields() -> String {
+        let mut new = String::from("host = \"linux192\"\n");
+        for line in FLEET_SEATS.lines() {
+            new.push_str(line);
+            new.push('\n');
+            if let Some(name) = line.strip_prefix("name = ") {
+                let cost = if name == "\"w16\"" {
+                    "scarce"
+                } else {
+                    "plentiful"
+                };
+                let quality = if name == "\"controller\"" {
+                    "careful"
+                } else {
+                    "fast on small tasks"
+                };
+                new.push_str(&format!("cost = \"{cost}\"\nqualities = [\"{quality}\"]\n"));
+            }
+        }
+        new
+    }
+
+    #[test]
+    fn the_fleet_seat_table_parses_in_both_shapes_and_binds_the_same_models() {
+        let old: Config = toml::from_str(&format!("host = \"linux192\"\n{FLEET_SEATS}")).unwrap();
+        old.validate().unwrap();
+        let new: Config = toml::from_str(&fleet_seats_new_fields()).unwrap();
+        new.validate().unwrap();
+        assert_eq!(old.seats.len(), 7);
+        assert_eq!(new.seats.len(), old.seats.len());
+        for s in &old.seats {
+            let old_resolved = old.resolve(&s.binding).unwrap();
+            let new_seat = new.seat(s.name.as_str()).unwrap();
+            let new_resolved = new.resolve(&new_seat.binding).unwrap();
+            assert_eq!(
+                new_resolved, old_resolved,
+                "seat {} binds the same model in both shapes",
+                s.name
+            );
+            assert_eq!(new_seat.fallback.len(), s.fallback.len());
+            for (a, b) in new_seat.fallback.iter().zip(&s.fallback) {
+                assert_eq!(new.resolve(a).unwrap(), old.resolve(b).unwrap());
+            }
+            assert_eq!(s.cost, None, "the old shape carries no cost");
+            assert!(s.qualities.is_empty(), "the old shape carries no qualities");
+            assert_eq!(
+                new_seat.cost.unwrap(),
+                if s.name.as_str() == "w16" {
+                    CostClass::Scarce
+                } else {
+                    CostClass::Plentiful
+                },
+                "{}",
+                s.name
+            );
+            assert_eq!(
+                new_seat.qualities,
+                if s.name.as_str() == "controller" {
+                    ["careful".to_string()]
+                } else {
+                    ["fast on small tasks".to_string()]
+                },
+                "{}",
+                s.name
+            );
+        }
+        let back: Config = toml::from_str(&toml::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back.seats, new.seats);
+    }
+
+    #[test]
+    fn a_seat_in_the_new_fields_binds_the_same_model_as_tier() {
+        let c: Config = toml::from_str(
+            "host = \"h\"\n[models.claude]\nfrontier = \"claude-opus-5-5\"\n\
+             balanced = \"claude-sonnet-5-5\"\nfast = \"claude-haiku-5-5\"\n",
+        )
+        .unwrap();
+        let tier_seat = SeatConfig {
+            name: Seat::new("t1").unwrap(),
+            role: Role::Reviewer,
+            binding: Binding {
+                profile: None,
+                runtime: Runtime::Claude,
+                family: Some(Family::Claude),
+                tier: Some(Tier::Balanced),
+                model: None,
+                effort: Some("high".into()),
+            },
+            cost: None,
+            qualities: Vec::new(),
+            fallback: Vec::new(),
+            memcap_gb: None,
+            headless: false,
+        };
+        // The same seat written in the new fields: the model pinned, cost and
+        // qualities carried. The binding resolves to the same model.
+        let model_seat = SeatConfig {
+            name: Seat::new("t1").unwrap(),
+            role: Role::Reviewer,
+            binding: Binding {
+                profile: None,
+                runtime: Runtime::Claude,
+                family: Some(Family::Claude),
+                tier: None,
+                model: Some("claude-sonnet-5-5".into()),
+                effort: Some("high".into()),
+            },
+            cost: Some(CostClass::Plentiful),
+            qualities: vec!["careful".into()],
+            fallback: Vec::new(),
+            memcap_gb: None,
+            headless: false,
+        };
+        assert_eq!(
+            c.resolve(&tier_seat.binding).unwrap(),
+            c.resolve(&model_seat.binding).unwrap()
+        );
+    }
+
+    #[test]
+    fn seat_cost_and_qualities_round_trip_and_validate() {
+        let old: Config = toml::from_str(
+            r#"
+host = "h"
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "codex"
+model = "gpt-6.2-sol"
+"#,
+        )
+        .unwrap();
+        assert_eq!(old.seats[0].cost, None);
+        assert!(old.seats[0].qualities.is_empty());
+        for (cost, qualities) in [
+            ("", ""),
+            ("cost = \"plentiful\"", ""),
+            (
+                "cost = \"scarce\"",
+                "qualities = [\"careful\", \"fast on small tasks\"]",
+            ),
+        ] {
+            let text = format!(
+                "host = \"h\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\nmodel = \"gpt-6.2-sol\"\n{cost}\n{qualities}\n"
+            );
+            let c: Config = toml::from_str(&text).unwrap();
+            c.validate().unwrap();
+            let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+            assert_eq!(back.seats, c.seats, "{text}");
+        }
+        let long = format!("qualities = [\"{}\"]", "x".repeat(fleet::MAX_TEXT + 1));
+        let many = format!(
+            "qualities = [{}]",
+            vec!["\"q\""; fleet::MAX_ROWS + 1].join(", ")
+        );
+        let bad_qualities = [
+            "qualities = [\"\"]",
+            "qualities = [\"  \"]",
+            "qualities = [\"a\\nb\"]",
+            long.as_str(),
+            many.as_str(),
+        ];
+        for bad in bad_qualities {
+            let text = format!(
+                "host = \"h\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\nmodel = \"gpt-6.2-sol\"\n{bad}\n"
+            );
+            let c: Config = toml::from_str(&text).unwrap();
+            assert!(c.validate().is_err(), "accepted {text:?}");
+        }
+        let unknown_cost = "host = \"h\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\nmodel = \"gpt-6.2-sol\"\ncost = \"free\"\n";
+        assert!(toml::from_str::<Config>(unknown_cost).is_err());
     }
 
     #[test]

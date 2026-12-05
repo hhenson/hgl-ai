@@ -265,6 +265,25 @@ pub enum NotRunCause {
     InvalidRequest,
 }
 
+/// Whether a builder job built in a slot its change had kept (hgl-ai#1065).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SlotUse {
+    /// In the change's slot, kept from an earlier build of the change on this builder.
+    Warm,
+    /// From scratch: the builder held no idle slot of the change, or keeps none.
+    Cold,
+}
+
+impl SlotUse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SlotUse::Warm => "warm",
+            SlotUse::Cold => "cold",
+        }
+    }
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -300,6 +319,10 @@ pub struct Summary {
     /// This run belongs to a builder inbox (including a native builder).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builder_job: bool,
+    /// A builder job's start: warm in its change's slot, or cold (hgl-ai#1065). `None`
+    /// for a local run and until the builder has checked it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<SlotUse>,
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -478,6 +501,16 @@ pub struct ChangeSlot {
     pub repo: String,
     /// [`change_key`].
     pub change: String,
+}
+
+impl ChangeSlot {
+    /// The slot a job of `repo` at `head` for pull request `issue` (0 for none) builds in.
+    pub fn of(repo: &str, issue: u64, head: &str) -> Self {
+        Self {
+            repo: repo.to_string(),
+            change: change_key(issue, head),
+        }
+    }
 }
 
 /// Bound on [`BuilderRecord::change_slots`].
@@ -1301,6 +1334,7 @@ mod tests {
     fn a_summary_ran_full_only_with_no_step_chosen_by_path() {
         let mut s = Summary {
             builder_job: true,
+            slot: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -1369,6 +1403,7 @@ mod tests {
     fn summary_round_trip() {
         let s = Summary {
             builder_job: false,
+            slot: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
