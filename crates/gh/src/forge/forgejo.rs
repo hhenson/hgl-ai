@@ -699,52 +699,59 @@ impl<'a> ForgejoForge<'a> {
         let mut items = Vec::new();
         let mut ids = BTreeSet::new();
         let mut total: Option<usize> = None;
-        let found = http::read_pages(
-            &*self.transport,
-            Request::get(&first, http::JSON, Some(&authorization), MAX_JSON),
+        let mut pages = http::Pages::new(
+            first,
             http::Paging {
                 what,
-                scope: self.api_base(),
+                links: http::Links::Scoped(self.api_base()),
                 max_pages: http::MAX_PAGES,
                 max_total: MAX_LIST,
+                over_cap: None,
             },
-            |reply| read_status(what, reply),
-            |reply| {
-                let count = reply
-                    .header("x-total-count")
-                    .and_then(|t| t.trim().parse::<usize>().ok())
-                    .ok_or_else(|| {
-                        resp(what, "no X-Total-Count; the list cannot be shown complete")
-                    })?;
-                if total.replace(count).is_some_and(|prev| prev != count) {
-                    return Err(resp(what, "X-Total-Count changed between pages"));
+        );
+        while let Some(url) = pages.next_url()? {
+            let reply = self
+                .transport
+                .send(Request::get(
+                    &url,
+                    http::JSON,
+                    Some(&authorization),
+                    MAX_JSON,
+                ))
+                .await?;
+            if !read_status(what, &reply)? {
+                pages.absent()?;
+                return Ok(None);
+            }
+            pages.receive(&reply)?;
+            let count = reply
+                .header("x-total-count")
+                .and_then(|t| t.trim().parse::<usize>().ok())
+                .ok_or_else(|| resp(what, "no X-Total-Count; the list cannot be shown complete"))?;
+            if total.replace(count).is_some_and(|prev| prev != count) {
+                return Err(resp(what, "X-Total-Count changed between pages"));
+            }
+            let page = match serde_json::from_str::<Value>(&reply.body) {
+                Ok(Value::Array(page)) => page,
+                // An empty list some endpoints (an issue's timeline) give as `null`.
+                Ok(Value::Null) if count == 0 => Vec::new(),
+                _ => return Err(resp(what, "page is not a JSON array")),
+            };
+            if page.is_empty() && items.len() < count {
+                return Err(resp(what, "empty page before the list was complete"));
+            }
+            for item in page {
+                if let Some(id) = item.get("id").and_then(Value::as_u64)
+                    && !ids.insert(id)
+                {
+                    return Err(resp(what, "an item repeats across pages"));
                 }
-                let page = match serde_json::from_str::<Value>(&reply.body) {
-                    Ok(Value::Array(page)) => page,
-                    // An empty list some endpoints (an issue's timeline) give as `null`.
-                    Ok(Value::Null) if count == 0 => Vec::new(),
-                    _ => return Err(resp(what, "page is not a JSON array")),
-                };
-                if page.is_empty() && items.len() < count {
-                    return Err(resp(what, "empty page before the list was complete"));
-                }
-                for item in page {
-                    if let Some(id) = item.get("id").and_then(Value::as_u64)
-                        && !ids.insert(id)
-                    {
-                        return Err(resp(what, "an item repeats across pages"));
-                    }
-                    items.push(item);
-                }
-                if items.len() > count {
-                    return Err(resp(what, "more items than X-Total-Count"));
-                }
-                Ok(())
-            },
-        )
-        .await?;
-        if !found {
-            return Ok(None);
+                items.push(item);
+            }
+            if items.len() > count {
+                return Err(resp(what, "more items than X-Total-Count"));
+            }
+            pages.advance(&reply, http::Flow::Follow)?;
         }
         if Some(items.len()) != total {
             return Err(resp(

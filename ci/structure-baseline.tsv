@@ -51,16 +51,14 @@ group	crates/gh/src/tier	gate	gate group: the merge gate, review routing and one
 group	crates/gh/src/train	train	train group: the landing train and review batches (CRATE-4)
 group	crates/gh/src/verdict	gate	gate group: the merge gate, review routing and one landing (CRATE-4)
 http-client	crates/console/src/auth.rs	1	sign-in providers' OAuth calls; not a forge client
-http-client	crates/gh/src/forge/http/transport.rs	1	forge::http's one reqwest transport (CRATE-2); replaces crates/gh/src/forge/forgejo/transport.rs (#947)
-http-client	crates/gh/src/release_back/port.rs	1	release-back's own client; step 1 (#947) puts it on forge::http
+http-client	crates/gh/src/forge/http/transport.rs	1	forge::http's one reqwest transport (CRATE-2); replaces crates/gh/src/forge/forgejo/transport.rs and crates/gh/src/release_back/port.rs (#947)
 http-client	crates/install/src/doctor.rs	1	doctor's model-endpoint probe; not a forge client
 http-client	crates/install/src/forge/api.rs	1	install's Forgejo admin client; step 5 (#951) puts it on hgl-ai-forge::http
 http-client	crates/notify/src/lib.rs	1	push notification delivery; not a forge client
 http-client	crates/slack/src/web.rs	1	Slack Web API; not a forge client
 http-client	crates/usage/src/kimi.rs	1	Kimi usage endpoint; not a forge client
 link-header	crates/gh/src/exec.rs	1	the gh runner's next-link reader over #276's parser; step 1 (#947)
-link-header	crates/gh/src/forge/http.rs	1	#276's one Link parser and forge::http's page loop (CRATE-2); also replaces crates/gh/src/forge/forgejo/transport.rs's Link read (#947)
-link-header	crates/gh/src/release_back/port.rs	1	release-back's Link header reader; step 1 (#947)
+link-header	crates/gh/src/forge/http.rs	1	#276's one Link parser and forge::http's page loop (CRATE-2); also replaces crates/gh/src/forge/forgejo/transport.rs's and crates/gh/src/release_back/port.rs's Link reads (#947)
 provider-branch	crates/gh/src/bot_request.rs	1	tests the provider instead of asking the port; #956
 provider-branch	crates/gh/src/bump.rs	1	bump's provider branch; #925 or a task after it (§13.4)
 provider-branch	crates/gh/src/bump/execute.rs	1	bump's provider branch; #925 or a task after it (§13.4)
