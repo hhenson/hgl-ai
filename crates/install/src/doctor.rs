@@ -3481,6 +3481,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 },
             )]),
             repos: std::collections::BTreeMap::new(),
+            ..Default::default()
         });
         cfg.github.repos = vec!["hgl-ai".into()];
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
