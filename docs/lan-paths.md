@@ -25,8 +25,9 @@ The resolver chooses the first candidate that passes both checks:
   - TLS: the certificate verifies for the Tailscale name. Name TLS peers by their full
     name.
 
-Otherwise the resolver uses Tailscale. A failed identity check logs a warning. The other
-outcomes log at `info`.
+Otherwise the resolver uses Tailscale. A failed identity check logs a warning; an
+unverified endpoint and the chosen path log at `info`. `hgl-ai lan resolve` reports every
+candidate's outcome.
 
 ## Cache and connections in flight
 

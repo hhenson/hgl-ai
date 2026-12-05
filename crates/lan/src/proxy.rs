@@ -32,6 +32,7 @@ pub async fn connect<P: Probe>(
         s,
         Resolution {
             path: Path::Tailscale,
+            cached: false,
             ..r
         },
     ))
