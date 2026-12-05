@@ -32,7 +32,10 @@ async fn serves_https_from_its_own_certificate() {
     // No hub: the console keeps serving while it retries.
     h.cfg.hub.url = "nats://127.0.0.1:1".into();
     h.cfg.hub.token_file = h.dir.path().join("none").display().to_string();
-    let server = tokio::spawn(hgl_ai_console::service::run(h.cfg.clone()));
+    let server = tokio::spawn(hgl_ai_console::service::run(
+        h.cfg.clone(),
+        std::future::pending(),
+    ));
 
     let client = reqwest::Client::builder()
         .add_root_certificate(reqwest::Certificate::from_pem(ck.cert.pem().as_bytes()).unwrap())

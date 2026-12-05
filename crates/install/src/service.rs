@@ -738,6 +738,17 @@ pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<BridgeIn
     Ok(guard)
 }
 
+/// The running bridge `pid` saw its binary replaced (hgl-ai#1136): on Linux, start the
+/// other bridge unit with this one's definition and hand the seats over to it as an
+/// install does (hgl-ai#176); this bridge then gets SIGHUP. An error changes nothing the
+/// caller relies on: it drains and exits for its service manager to restart it.
+pub fn hand_over_bridge(sys: &dyn System, pid: u32) -> Result<()> {
+    if sys.env().os != Os::Linux {
+        return Err(other("no second bridge unit on this system"));
+    }
+    bridge_units::hand_over(sys, pid)
+}
+
 pub(crate) fn bridge_service_detail(sys: &dyn System) -> Option<String> {
     if sys.env().os == Os::Linux {
         return bridge_units::running_unit(sys).ok();

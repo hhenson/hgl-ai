@@ -51,6 +51,7 @@ mod screen;
 mod startup;
 pub mod timers;
 mod turns;
+pub mod upgrade;
 mod usage;
 
 use std::path::Path;

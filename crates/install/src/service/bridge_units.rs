@@ -267,18 +267,7 @@ pub(super) fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     if matches!(selection, Selection::Active(_)) && slot.status(sys)? == "active" {
         carry_dropins(sys, slot, standby)?;
         write_unit(sys, spec, standby, true)?;
-        command(sys, &["daemon-reload"])?;
-        Selection::Starting(standby).write(sys)?;
-        if let Err(e) = command(sys, &["start", standby.name()]) {
-            // A manager reply can be lost after the replacement is already live.
-            // Keep the journal in that case so recovery leaves its turns alone.
-            if !standby.ready(sys)? {
-                abandon_start(sys, standby)?;
-            }
-            return Err(e);
-        }
-        Selection::Switching(standby).write(sys)?;
-        return complete_switch(sys, standby);
+        return switch_to(sys, standby);
     }
 
     let known = matches!(selection, Selection::Active(_));
@@ -293,6 +282,65 @@ pub(super) fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
         command(sys, &["daemon-reload"])?;
     }
     Ok(())
+}
+
+/// Start `standby`, whose unit is written, and retire the selected slot (HUP).
+fn switch_to(sys: &dyn System, standby: Slot) -> Result<()> {
+    command(sys, &["daemon-reload"])?;
+    Selection::Starting(standby).write(sys)?;
+    if let Err(e) = command(sys, &["start", standby.name()]) {
+        // A manager reply can be lost after the replacement is already live.
+        // Keep the journal in that case so recovery leaves its turns alone.
+        if !standby.ready(sys)? {
+            abandon_start(sys, standby)?;
+        }
+        return Err(e);
+    }
+    Selection::Switching(standby).write(sys)?;
+    complete_switch(sys, standby)
+}
+
+/// The running bridge `pid` saw its binary replaced (hgl-ai#1136): start the standby
+/// slot with the selected slot's own unit and drop-ins, so the new binary takes the
+/// seats as an install's handover would, then retire this slot with SIGHUP. Refused,
+/// changing nothing, unless `pid` is the selected slot's active main process and the
+/// standby is idle; the caller then restarts in place.
+pub(super) fn hand_over(sys: &dyn System, pid: u32) -> Result<()> {
+    let _lock = lock(sys)?;
+    let Selection::Active(slot) = prepare(sys)? else {
+        return Err(other("no bridge slot is selected"));
+    };
+    if slot.status(sys)? != "active" || main_pid(sys, slot) != Some(pid) {
+        return Err(other(format!(
+            "this bridge is not the running {}",
+            slot.name()
+        )));
+    }
+    let standby = slot.other();
+    disable_standby(sys, standby)?;
+    carry_dropins(sys, slot, standby)?;
+    let retirement = standby.retirement_override(sys);
+    sys.remove_file(&retirement).map_err(io_at(&retirement))?;
+    let (from, to) = (slot.path(sys), standby.path(sys));
+    let unit = sys.read(&from).map_err(io_at(&from))?;
+    sys.write(&to, &unit, 0o644).map_err(io_at(&to))?;
+    sys.say(&format!(
+        "binary replaced: handing {} over to {}",
+        slot.name(),
+        standby.name()
+    ));
+    switch_to(sys, standby)
+}
+
+fn main_pid(sys: &dyn System, slot: Slot) -> Option<u32> {
+    sys.query(&user_systemctl(
+        sys,
+        &["show", "--property=MainPID", "--value", slot.name()],
+    ))
+    .ok()
+    .filter(|o| o.ok())
+    .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+    .filter(|pid| *pid > 0)
 }
 
 fn complete_switch(sys: &dyn System, replacement: Slot) -> Result<()> {
@@ -357,15 +405,9 @@ pub(super) fn uninstall(sys: &dyn System) -> Result<()> {
 }
 
 pub(super) fn running_unit(sys: &dyn System) -> Result<String> {
-    let name = selected(sys)?.name();
-    let pid = sys
-        .query(&user_systemctl(
-            sys,
-            &["show", "--property=MainPID", "--value", name],
-        ))
-        .ok()
-        .and_then(|o| o.stdout.trim().parse::<u32>().ok())
-        .filter(|pid| *pid > 0);
+    let slot = selected(sys)?;
+    let name = slot.name();
+    let pid = main_pid(sys, slot);
     Ok(match pid {
         Some(pid) => format!("{name}, PID {pid}"),
         None => name.into(),
@@ -491,6 +533,68 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// hgl-ai#1136: a bridge whose binary was replaced starts the standby slot with the
+    /// running slot's own unit (not the standby's stale one) and drop-ins, then retires
+    /// itself as an install does. A process that is not the selected slot's main process
+    /// changes nothing.
+    #[test]
+    fn a_replaced_binary_hands_over_with_the_running_units_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        Selection::Active(Slot::A).write(&sys).unwrap();
+        write_unit(&sys, &spec(), Slot::A, true).unwrap();
+        let current = sys.read_to_string(&Slot::A.path(&sys)).unwrap();
+        sys.write(&Slot::B.path(&sys), b"stale", 0o644).unwrap();
+        let retired = Slot::B.retirement_override(&sys);
+        sys.write(&retired, b"[Service]\nRestart=no\n", 0o644)
+            .unwrap();
+        let toolchain = "[Service]\nEnvironment=\"PATH=/opt/x\"\n";
+        sys.write(
+            &Slot::A.dropins(&sys).join("toolchain.conf"),
+            toolchain.as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        sys.on(|cmd| {
+            Output::success(match cmd.line().as_str() {
+                "systemctl --user is-active hgl-ai-bridge.service" => "active",
+                "systemctl --user is-active hgl-ai-bridge-next.service" => "inactive",
+                "systemctl --user show --property=MainPID --value hgl-ai-bridge.service" => "42",
+                line if line.starts_with("systemctl --user show --property=Restart --value ") => {
+                    "no"
+                }
+                _ => "",
+            })
+        });
+        assert!(hand_over(&sys, 7).is_err());
+        assert!(
+            !sys.runs()
+                .iter()
+                .any(|c| c.contains(" start ") || c.contains("--signal=HUP")),
+            "{:?}",
+            sys.runs()
+        );
+        assert_eq!(sys.read_to_string(&Slot::B.path(&sys)).unwrap(), "stale");
+        assert_eq!(selected(&sys).unwrap().name(), FIRST);
+
+        sys.cmds.borrow_mut().clear();
+        hand_over(&sys, 42).unwrap();
+        let runs = sys.runs();
+        assert!(runs.contains(&format!("systemctl --user start {NEXT}")));
+        assert!(runs.contains(&format!(
+            "systemctl --user kill --kill-whom=main --signal=HUP {FIRST}"
+        )));
+        assert_eq!(sys.read_to_string(&Slot::B.path(&sys)).unwrap(), current);
+        assert_eq!(
+            sys.read_to_string(&Slot::B.dropins(&sys).join("toolchain.conf"))
+                .unwrap(),
+            toolchain
+        );
+        assert!(!sys.exists(&retired));
+        assert!(sys.exists(&Slot::A.retirement_override(&sys)));
+        assert_eq!(selected(&sys).unwrap().name(), NEXT);
     }
 
     /// hgl-ai#713: an operator drop-in (a `toolchain.conf` extending `PATH`) on the

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
+use hgl_ai_bus::upgrade::fired;
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, StepStatus, Summary, verdict_platform,
 };
@@ -302,6 +303,20 @@ pub async fn serve(
     settings: Settings,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
+    let (_never, drain) = watch::channel(false);
+    serve_draining(bus, lanes, settings, shutdown, drain).await
+}
+
+/// [`serve`], and once `drain` turns true take no new job, let the running ones finish
+/// and publish, then stop as on `shutdown` (hgl-ai#1136: a replaced binary restarts the
+/// builder between jobs, never mid-job). A `shutdown` while draining still cancels them.
+pub async fn serve_draining(
+    bus: Arc<Bus>,
+    lanes: Vec<Arc<Lane>>,
+    settings: Settings,
+    shutdown: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
     // One lane that cannot serve ends them all, with its error, so that the service
     // manager restarts the whole builder (no lane left dead beside the others).
     let (stop_all, all_rx) = watch::channel(false);
@@ -318,8 +333,9 @@ pub async fn serve(
     };
     let mut tasks = tokio::task::JoinSet::new();
     for lane in lanes {
-        let (bus, settings, rx) = (bus.clone(), settings.clone(), all_rx.clone());
-        tasks.spawn(async move { lane_loop(bus, lane, settings, rx).await });
+        let (bus, settings, rx, drain) =
+            (bus.clone(), settings.clone(), all_rx.clone(), drain.clone());
+        tasks.spawn(async move { lane_loop(bus, lane, settings, rx, drain).await });
     }
     let mut first_err = None;
     while let Some(t) = tasks.join_next().await {
@@ -360,6 +376,7 @@ async fn lane_loop(
     lane: Arc<Lane>,
     settings: Settings,
     outer: watch::Receiver<bool>,
+    mut drain: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
     // One builder per label, before anything is cleaned, connected or fetched: a `flock`
     // on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
@@ -623,7 +640,7 @@ async fn lane_loop(
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
     while let Some(inbox) = inbox.as_mut() {
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || *drain.borrow() {
             break;
         }
         while jobs.try_join_next().is_some() {}
@@ -637,12 +654,14 @@ async fn lane_loop(
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 _ = idle.notified() => {}
                 _ = shutdown.changed() => {}
+                () = fired(&mut drain) => {}
             }
             continue;
         }
         let got = tokio::select! {
             r = inbox.fetch(1, Duration::from_secs(2)) => r,
             _ = shutdown.changed() => continue,
+            () = fired(&mut drain) => continue,
         };
         let deliveries = match got {
             Ok(d) => d,
@@ -809,6 +828,17 @@ async fn lane_loop(
                 lane.busy.fetch_sub(1, Ordering::SeqCst);
                 idle.notify_one();
             });
+        }
+    }
+    // Draining: the running builds finish and publish first, unless a shutdown (or a
+    // lost lease) comes before they do.
+    if !*shutdown.borrow() && !jobs.is_empty() {
+        tracing::info!(builder = %lane.label, running = jobs.len(), "draining: finishing running builds");
+        loop {
+            tokio::select! {
+                j = jobs.join_next() => if j.is_none() { break },
+                _ = shutdown.changed() => break,
+            }
         }
     }
     // Shutdown: stop running builds; they clean up and return their jobs.

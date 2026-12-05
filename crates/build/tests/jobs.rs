@@ -71,6 +71,8 @@ struct Rig {
     bus: Arc<Bus>,
     heads: [String; 2],
     stop: tokio::sync::watch::Sender<bool>,
+    /// The binary replaced (hgl-ai#1136): finish the running jobs, take no new one.
+    drain: tokio::sync::watch::Sender<bool>,
     svc: Option<tokio::task::JoinHandle<Result<(), service::ServiceError>>>,
     cfg: hgl_ai_config::Config,
     settings: Settings,
@@ -252,8 +254,15 @@ impl Rig {
             }),
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
+        let (drain, drain_rx) = tokio::sync::watch::channel(false);
         let lane = lanes[0].clone();
-        let svc = tokio::spawn(service::serve(svc_bus, lanes, settings.clone(), rx));
+        let svc = tokio::spawn(service::serve_draining(
+            svc_bus,
+            lanes,
+            settings.clone(),
+            rx,
+            drain_rx,
+        ));
         Some(Rig {
             lane,
             cut,
@@ -266,6 +275,7 @@ impl Rig {
             bus,
             heads: [heads[0].clone(), heads[1].clone()],
             stop,
+            drain,
             svc: Some(svc),
         })
     }
@@ -1346,6 +1356,73 @@ async fn one_builder_per_label() {
     assert!(err.contains("lab1"), "{err}");
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
     r.stop().await;
+}
+
+/// hgl-ai#1136, the jobs abandoned on hgl-ai#810 (2026-12-03): a builder whose binary is
+/// replaced mid-job finishes and publishes that job, takes no new one, then stops on its
+/// own; the next builder (the new binary) takes the job that waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_binary_restarts_the_builder_between_jobs() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "check"
+run = 'echo started >> "$HGL_AI_BUILD_DIR/trace"; while [ ! -e "$HGL_AI_BUILD_DIR/release" ]; do sleep 0.05; done; test -f f.txt'
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
+    let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
+    r.send(&running).await;
+    let jobs = r.root.join("work/builder/jobs");
+    let build = || {
+        std::fs::read_dir(&jobs)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("build"))
+            .find(|b| b.join("trace").exists())
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while build().is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the step did not start");
+    // One slot: the second job waits in the inbox while the first runs.
+    r.send(&waiting).await;
+    r.drain.send(true).unwrap();
+    let svc = r.svc.take().unwrap();
+    assert!(!svc.is_finished(), "the builder stopped mid-job");
+    std::fs::write(build().unwrap().join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .expect("the drained builder did not stop")
+        .unwrap()
+        .unwrap();
+    let receipt = r.receipt(&running.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    assert!(
+        store::run_get(&r.bus, &waiting.id).await.unwrap().is_none(),
+        "the draining builder took a new job"
+    );
+    // The waiting job needs no release.
+    let plain = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
+    store::recipe_put(&r.bus, plain, None).await.unwrap();
+    let (tx, next) = r.second();
+    assert_eq!(r.receipt(&waiting.id).await.status, BuildStatus::Pass);
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The first job ran once, under the first builder.
+    let summary = store::run_get(&r.bus, &running.id).await.unwrap().unwrap();
+    assert_eq!(summary.status, BuildStatus::Pass);
 }
 
 /// Finding 5 across hosts: a lease another host holds keeps this one out; one a gone

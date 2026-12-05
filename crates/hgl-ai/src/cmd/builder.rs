@@ -18,7 +18,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this).
+    /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this). When the
+    /// binary is replaced, finish the running jobs and exit 75 for a restart.
     Run {
         #[arg(long, hide = true)]
         require_seatbelt: bool,
@@ -212,7 +213,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 tracing::info!("stopping: cancelling running builds");
                 let _ = tx.send(true);
             });
-            service::serve(bus, lanes, settings, rx).await?;
+            // A replaced binary restarts the builder between jobs (hgl-ai#1136).
+            let replaced = hgl_ai_bus::upgrade::watch_binary();
+            service::serve_draining(bus, lanes, settings, rx.clone(), replaced.clone()).await?;
+            if *replaced.borrow() && !*rx.borrow() {
+                return Ok(hgl_ai_bus::upgrade::EXIT_RESTART);
+            }
         }
         Cmd::List => {
             for b in bus.builders().await? {
