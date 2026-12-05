@@ -215,6 +215,64 @@ pub(crate) mod cases {
         }
     }
 
+    /// Scenario F1 (#926): at [`HEAD`] of `alpha`, `release.toml` is a file holding `x = 1\n`
+    /// with blob [`OTHER`], `gone.toml` is absent, `link` a symlink and `bad` a file whose
+    /// content is not base64.
+    pub(crate) async fn file_at_reads_a_file_or_none(forge: &impl Forge) {
+        let file = forge
+            .file_at("alpha", "release.toml", HEAD)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.blob, OTHER);
+        assert_eq!(file.content, b"x = 1\n");
+        assert_eq!(
+            forge.file_at("alpha", "gone.toml", HEAD).await.unwrap(),
+            None
+        );
+        assert!(forge.file_at("alpha", "link", HEAD).await.is_err());
+        assert!(forge.file_at("alpha", "bad", HEAD).await.is_err());
+    }
+
+    /// Scenario F2: a path or revision that could leave the contents read is refused before
+    /// any request.
+    pub(crate) async fn file_at_refuses_an_unsafe_query(forge: &impl Forge) {
+        for (path, rev) in [
+            ("../x", HEAD),
+            ("recipes/../../x", HEAD),
+            ("/abs", HEAD),
+            ("recipes//a.toml", HEAD),
+            ("release.toml", "main&x=1"),
+        ] {
+            assert!(
+                forge.file_at("alpha", path, rev).await.is_err(),
+                "{path} {rev}"
+            );
+        }
+    }
+
+    /// Scenario M1 (#926): [`MAIN`] has commits [`HEAD`] lacks; [`OTHER`] has none (it is
+    /// behind [`HEAD`]).
+    pub(crate) async fn moved_past_says_whether_main_has_more(forge: &impl Forge) {
+        assert!(forge.moved_past("alpha", HEAD, MAIN).await.unwrap());
+        assert!(!forge.moved_past("alpha", HEAD, OTHER).await.unwrap());
+    }
+
+    /// Scenario I1 (#926): #7 has one conversation: `bot` opened it at line 12 of `lib.rs` in
+    /// [`HEAD`] at `2026-01-01T00:00:00Z`, and `owner` replied.
+    pub(crate) async fn inline_comments_name_the_opening_comment(forge: &impl Forge) {
+        let comments = forge.inline_comments("alpha", 7).await.unwrap();
+        assert_eq!(comments.len(), 2, "{comments:?}");
+        let opening = comments.iter().find(|c| c.author == "bot").unwrap();
+        assert!(!opening.reply);
+        assert_eq!(opening.commit.as_deref(), Some(HEAD));
+        assert_eq!(opening.path.as_deref(), Some("lib.rs"));
+        assert_eq!(opening.line, Some(12));
+        assert_eq!(opening.created_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        let reply = comments.iter().find(|c| c.author == "owner").unwrap();
+        assert!(reply.reply);
+    }
+
     /// Scenario K1: `ok` reports one passing check at [`HEAD`]; `run_elsewhere` a check run
     /// of [`OTHER`]; `status_elsewhere` a status page of [`OTHER`]. Only `ok` answers.
     pub(crate) async fn checks_are_of_the_asked_head(
@@ -874,6 +932,59 @@ async fn github_gitlink() {
     let gh = FakeGh::default();
     cases::gitlink_refuses_an_unsafe_query(&GithubForge::new(&gh, "org-alpha")).await;
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}
+
+#[tokio::test]
+async fn github_file_at_and_moved_past() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let at = |path: &str| format!("repos/org-alpha/alpha/contents/{path}?ref={HEAD}");
+    let gh = FakeGh::default()
+        .on(
+            &at("release.toml"),
+            &json!({"type": "file", "encoding": "base64", "sha": OTHER,
+                "content": STANDARD.encode("x = 1\n")})
+            .to_string(),
+        )
+        .fail(&at("gone.toml"), "gh: Not Found (HTTP 404)")
+        .on(
+            &at("link"),
+            &json!({"type": "symlink", "sha": OTHER, "target": "x"}).to_string(),
+        )
+        .on(
+            &at("bad"),
+            &json!({"type": "file", "encoding": "base64", "sha": OTHER, "content": "%%"})
+                .to_string(),
+        )
+        .on(
+            &format!("compare/{HEAD}...{MAIN}?per_page=1"),
+            r#"{"status":"diverged"}"#,
+        )
+        .on(
+            &format!("compare/{HEAD}...{OTHER}?per_page=1"),
+            r#"{"status":"behind"}"#,
+        );
+    let forge = GithubForge::new(&gh, "org-alpha");
+    cases::file_at_reads_a_file_or_none(&forge).await;
+    cases::moved_past_says_whether_main_has_more(&forge).await;
+    let gh = FakeGh::default();
+    cases::file_at_refuses_an_unsafe_query(&GithubForge::new(&gh, "org-alpha")).await;
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}
+
+#[tokio::test]
+async fn github_inline_comments() {
+    let gh = FakeGh::default().on(
+        "repos/org-alpha/alpha/pulls/7/comments?per_page=100",
+        &json!([
+            {"id": 1, "user": {"login": "bot"}, "created_at": "2026-01-01T00:00:00Z",
+             "original_commit_id": HEAD, "original_line": 12, "path": "lib.rs"},
+            {"id": 2, "user": {"login": "owner"}, "created_at": "2026-01-01T00:01:00Z",
+             "in_reply_to_id": 1, "original_commit_id": HEAD, "original_line": 12,
+             "path": "lib.rs"},
+        ])
+        .to_string(),
+    );
+    cases::inline_comments_name_the_opening_comment(&GithubForge::new(&gh, "org-alpha")).await;
 }
 
 #[tokio::test]

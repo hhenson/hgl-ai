@@ -2268,6 +2268,28 @@ impl Forge for ForgejoForge<'_> {
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.read_gitlink(repo, path, rev).await
     }
+
+    async fn file_at(
+        &self,
+        repo: &str,
+        path: &str,
+        rev: &str,
+    ) -> Result<Option<crate::forge::RepoFile>> {
+        self.read_file(repo, path, rev).await
+    }
+
+    async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
+        // The commits `tip` has that `merge` lacks.
+        Ok(self.commits_behind(repo, merge, tip).await? > 0)
+    }
+
+    async fn inline_comments(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<crate::forge::InlineComment>> {
+        self.read_inline_comments(repo, number).await
+    }
 }
 
 #[cfg(test)]

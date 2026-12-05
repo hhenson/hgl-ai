@@ -208,10 +208,9 @@ struct LandingReview<'a> {
 }
 
 /// The `landed.log` line of a confirmed merge, with its review record. The pull request's
-/// comments and reviews are read through the repository's forge (FORGE-2).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn landed_line<G: Gh, F: Forge>(
-    gh: &G,
+/// comments, reviews and inline review comments are read through the repository's forge
+/// (FORGE-2, #926).
+pub(crate) async fn landed_line<F: Forge>(
     forge: &F,
     s: &Settings,
     bus: &Bus,
@@ -240,7 +239,7 @@ pub(crate) async fn landed_line<G: Gh, F: Forge>(
         at,
         receipts: &receipts,
     };
-    record.precheck = precheck::landed(gh, s, bus, lock, &evidence)
+    record.precheck = precheck::landed(forge, s, bus, lock, &evidence)
         .await?
         .map(|ledger| PrecheckSummary {
             rounds: ledger.rounds,

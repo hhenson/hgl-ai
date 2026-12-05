@@ -115,8 +115,15 @@ impl Repos {
 
     /// A commit on `main`'s base that adds `file`, as pull request `n`'s head.
     fn pull(&self, n: u64, file: &str) -> String {
+        self.pull_with(n, file, &format!("{n}\n"))
+    }
+
+    /// As [`Self::pull`], `file` holding `text` (`file` may be in a directory).
+    fn pull_with(&self, n: u64, file: &str, text: &str) -> String {
         git(&self.work, &["checkout", "-q", "--detach", &self.base]);
-        std::fs::write(self.work.join(file), format!("{n}\n")).unwrap();
+        let at = self.work.join(file);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
         git(&self.work, &["add", "."]);
         git(&self.work, &["commit", "-q", "-m", &format!("change {n}")]);
         let head = git(&self.work, &["rev-parse", "HEAD"]);
@@ -425,6 +432,26 @@ impl Fake {
                 return Self::json(404, json!({"message": "not found"}));
             }
             return Self::json(200, self.commit_json(sha));
+        }
+        if let Some(file) = path.strip_prefix(&format!("{r}/contents/")) {
+            // As Forgejo's contents API: a file's blob id and base64 content.
+            let spec = format!("{}:{file}", q("ref").unwrap());
+            if !git_ok(&self.repos.forge, &["cat-file", "-e", &spec]) {
+                return Self::json(404, json!({"message": "not found"}));
+            }
+            let content = std::process::Command::new("git")
+                .current_dir(&self.repos.forge)
+                .args(["cat-file", "blob", &spec])
+                .output()
+                .unwrap()
+                .stdout;
+            use base64::Engine as _;
+            return Self::json(
+                200,
+                json!({"type": "file", "encoding": "base64",
+                    "sha": git(&self.repos.forge, &["rev-parse", &spec]),
+                    "content": base64::engine::general_purpose::STANDARD.encode(content)}),
+            );
         }
         if path == r {
             let hooks = {
@@ -1345,6 +1372,15 @@ impl Forge for Split<'_> {
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.real.gitlink(repo, path, rev).await
     }
+    async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<forge::RepoFile>> {
+        self.real.file_at(repo, path, rev).await
+    }
+    async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
+        self.real.moved_past(repo, merge, tip).await
+    }
+    async fn inline_comments(&self, repo: &str, number: u64) -> Result<Vec<forge::InlineComment>> {
+        self.real.inline_comments(repo, number).await
+    }
 }
 
 #[cfg(feature = "integration-tests")]
@@ -1392,10 +1428,8 @@ async fn logged(bus: &Bus, n: u64) -> Vec<String> {
 
 /// FORGE-13 and PC-10 on live JetStream: with every GitHub call failing, a change lands
 /// through the Forgejo provider; a landing stopped after `main` moved (the mark refused) is
-/// finished by the next `gh merge-if-clean` and acknowledged in `landed.log` once.
-///
-/// Limit (#926): activating landed repository configuration still reads GitHub, so the
-/// landing ends PARTIAL at that step and only those reads reach GitHub.
+/// finished by the next `gh merge-if-clean` and acknowledged in `landed.log` once. The
+/// change's build recipe is activated from the Forgejo repository (#926).
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landing_finishes_once() {
@@ -1407,6 +1441,9 @@ async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landin
     s.repos = vec!["alpha".into()];
     s.pins.clear();
     let fx = Fx::owned(&s.owner);
+    // The change carries its repository's build recipe.
+    let recipe = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\n";
+    fx.repos.pull_with(7, "recipes/alpha.toml", recipe);
     // Every GitHub call fails.
     let no_github = FakeGh::default().fail("api", "gh: connection refused");
     let base = fx.repos.base.clone();
@@ -1455,23 +1492,24 @@ async fn a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landin
         .unwrap()
         .unwrap();
     assert!(main_record.value.contains(&moved), "{}", main_record.value);
-    // #926: the configuration step is the one left, and only its reads reached GitHub.
+    // #926: the repository configuration step finished from Forgejo; GitHub was never asked.
     assert_eq!(
         second.outcome.kind(),
-        Kind::Partial,
+        Kind::Resumed,
         "{}",
         second.outcome.line
     );
+    let active = bus.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(active.value, recipe.as_bytes());
     assert!(
-        second.outcome.line.contains("repository configuration"),
-        "{}",
-        second.outcome.line
-    );
-    assert!(
-        no_github.calls().iter().all(|c| c.contains("/contents/")),
+        second.after.contains(&format!(
+            "Imported recipe.alpha revision {}.",
+            active.revision
+        )),
         "{:?}",
-        no_github.calls()
+        second.after
     );
+    assert!(no_github.calls().is_empty(), "{:?}", no_github.calls());
     // Once more: still one landing, one line.
     let _ = attempt().await;
     assert_eq!(logged(&bus, 7).await, [moved]);

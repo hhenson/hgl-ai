@@ -240,7 +240,6 @@ async fn trial_mechanical_and_judgement_receipts_count_catches_without_misses() 
             .await
             .unwrap();
         let line = crate::review_record::landed_line(
-            &gh,
             &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
             &f.settings,
             &f.bus,
@@ -604,7 +603,6 @@ async fn mechanical_sendback_carries_a_judgement_fix_until_evaluated() {
         .await
         .unwrap();
     let line = crate::review_record::landed_line(
-        &gh,
         &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
         &f.settings,
         &f.bus,
@@ -1796,7 +1794,6 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
         .await
         .unwrap();
     let line = crate::review_record::landed_line(
-        &gh,
         &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
         &f.settings,
         &f.bus,
@@ -1809,7 +1806,6 @@ async fn precheck_ledger_replays_once_and_counts_only_exact_authenticated_receip
     .unwrap();
     // Stop before appending the landing line, then retry the aggregation.
     let again = crate::review_record::landed_line(
-        &gh,
         &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
         &f.settings,
         &f.bus,
@@ -1924,7 +1920,6 @@ async fn tier_one_controller_adjudication_survives_a_later_head() {
         .await
         .unwrap();
     let line = crate::review_record::landed_line(
-        &gh,
         &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
         &f.settings,
         &f.bus,
@@ -1986,7 +1981,6 @@ async fn landing_recovers_only_the_expected_retained_precheck_delivery() {
             .unwrap();
         let gh = f.gh(FakeGh::default());
         let line = crate::review_record::landed_line(
-            &gh,
             &crate::forge::for_repo(&gh, &f.settings, "alpha").unwrap(),
             &f.settings,
             &f.bus,

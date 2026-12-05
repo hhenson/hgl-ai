@@ -936,6 +936,27 @@ impl Forge for StubForge {
     async fn gitlink(&self, _repo: &str, _path: &str, _rev: &str) -> Result<Option<String>> {
         Err(Error::Unsupported("gitlink".into()))
     }
+
+    async fn file_at(
+        &self,
+        _repo: &str,
+        _path: &str,
+        _rev: &str,
+    ) -> Result<Option<forge::RepoFile>> {
+        Err(Error::Unsupported("file_at".into()))
+    }
+
+    async fn moved_past(&self, _repo: &str, _merge: &str, _tip: &str) -> Result<bool> {
+        Err(Error::Unsupported("moved_past".into()))
+    }
+
+    async fn inline_comments(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Vec<forge::InlineComment>> {
+        Err(Error::Unsupported("inline_comments".into()))
+    }
 }
 
 /// Reusable operation-level conformance cases runnable unchanged against any [`Forge`]

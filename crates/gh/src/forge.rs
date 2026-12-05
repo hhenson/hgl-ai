@@ -245,6 +245,29 @@ pub struct CommitMeta {
     pub parents: Vec<String>,
 }
 
+/// A file's content at one commit, as [`Forge::file_at`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoFile {
+    /// The blob's object id: equal ids are equal content.
+    pub blob: String,
+    pub content: Vec<u8>,
+}
+
+/// One inline review comment on a pull request's code, as the forge gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineComment {
+    pub author: String,
+    /// When it was made, as the forge gives it (RFC 3339).
+    pub created_at: Option<String>,
+    /// A reply in a conversation, not its opening comment.
+    pub reply: bool,
+    /// The commit the comment was made on.
+    pub commit: Option<String>,
+    pub path: Option<String>,
+    /// The line in `commit`'s version of `path`; `None` for a comment on a removed line.
+    pub line: Option<u64>,
+}
+
 /// An open pull request's number and current head commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPrHead {
@@ -1279,6 +1302,33 @@ pub trait Forge: Sync {
         path: &str,
         rev: &str,
     ) -> impl Future<Output = Result<Option<String>>> + Send;
+
+    // #926: the landed repository configuration and the shadow pre-check's reads.
+
+    /// The file at `path` in commit `rev` of `repo`, or `Ok(None)` when `path` is absent
+    /// there. Bounded to a configuration file; another kind of entry is an error.
+    fn file_at(
+        &self,
+        repo: &str,
+        path: &str,
+        rev: &str,
+    ) -> impl Future<Output = Result<Option<RepoFile>>> + Send;
+
+    /// Whether `tip` has a commit `merge` lacks: `main` has moved past a landed merge.
+    /// `false` when `tip` is `merge` or behind it.
+    fn moved_past(
+        &self,
+        repo: &str,
+        merge: &str,
+        tip: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Every inline review comment on pull request `number`, read whole.
+    fn inline_comments(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Vec<InlineComment>>> + Send;
 }
 
 /// The configured forge adapter for a repository (FORGE-2).
@@ -1424,19 +1474,19 @@ pub(crate) fn push_credential<G: Gh>(
         .map(str::to_owned))
 }
 
-/// The URL path a [`Forge::gitlink`] read asks for `path` at `rev`: every segment of `path`
-/// percent-encoded (a configured pin path such as `deps/c++` is any Git path), refusing an
-/// empty, `.` or `..` segment (so nothing leaves the contents read), a control character or an
-/// over-long path; and `rev` a commit id or a branch name of `[A-Za-z0-9._/-]`, so it needs no
-/// escaping in the query.
-pub(crate) fn gitlink_query(path: &str, rev: &str) -> Result<String> {
+/// The URL path a contents read ([`Forge::gitlink`], [`Forge::file_at`]) asks for `path` at
+/// `rev`: every segment of `path` percent-encoded (a configured pin path such as `deps/c++` is
+/// any Git path), refusing an empty, `.` or `..` segment (so nothing leaves the contents read),
+/// a control character or an over-long path; and `rev` a commit id or a branch name of
+/// `[A-Za-z0-9._/-]`, so it needs no escaping in the query.
+pub(crate) fn contents_query(path: &str, rev: &str) -> Result<String> {
     if path.len() > 512 || path.chars().any(char::is_control) {
-        return Err(crate::invalid("invalid submodule path"));
+        return Err(crate::invalid("invalid repository path"));
     }
     let mut encoded = Vec::new();
     for segment in path.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(crate::invalid("invalid submodule path"));
+            return Err(crate::invalid("invalid repository path"));
         }
         let mut out = String::with_capacity(segment.len());
         for b in segment.bytes() {
@@ -1452,7 +1502,7 @@ pub(crate) fn gitlink_query(path: &str, rev: &str) -> Result<String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
     if !plain || hgl_ai_proto::check_branch(rev).is_err() {
-        return Err(crate::invalid("invalid submodule revision"));
+        return Err(crate::invalid("invalid repository revision"));
     }
     Ok(format!("contents/{}?ref={rev}", encoded.join("/")))
 }
@@ -1933,6 +1983,27 @@ impl<G: Gh> Forge for Adapter<'_, G> {
             Self::Forgejo(f) => f.gitlink(repo, path, rev).await,
         }
     }
+
+    async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<RepoFile>> {
+        match self {
+            Self::Github(f) => f.file_at(repo, path, rev).await,
+            Self::Forgejo(f) => f.file_at(repo, path, rev).await,
+        }
+    }
+
+    async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
+        match self {
+            Self::Github(f) => f.moved_past(repo, merge, tip).await,
+            Self::Forgejo(f) => f.moved_past(repo, merge, tip).await,
+        }
+    }
+
+    async fn inline_comments(&self, repo: &str, number: u64) -> Result<Vec<InlineComment>> {
+        match self {
+            Self::Github(f) => f.inline_comments(repo, number).await,
+            Self::Forgejo(f) => f.inline_comments(repo, number).await,
+        }
+    }
 }
 
 /// Wraps any [`Forge`] so that the landing guard checks the lease and hold before every call.
@@ -2244,6 +2315,21 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.guard.check("reading a submodule pin").await?;
         self.forge.gitlink(repo, path, rev).await
+    }
+
+    async fn file_at(&self, repo: &str, path: &str, rev: &str) -> Result<Option<RepoFile>> {
+        self.guard.check("reading a repository file").await?;
+        self.forge.file_at(repo, path, rev).await
+    }
+
+    async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
+        self.guard.check("comparing main").await?;
+        self.forge.moved_past(repo, merge, tip).await
+    }
+
+    async fn inline_comments(&self, repo: &str, number: u64) -> Result<Vec<InlineComment>> {
+        self.guard.check("reading inline review comments").await?;
+        self.forge.inline_comments(repo, number).await
     }
 }
 
