@@ -1320,6 +1320,10 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    Existing status checks and signing stay as they are. Configured required status names are
    recorded but not enforced until the per-repository landing slices enable them. Each step looks
    first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
+   `doctor` compares the running forge against the same inventory, read-only, and names every
+   difference: a repository missing (a `make` one the provision creates, an `adopt` one the
+   import makes), a team or its members, a repository label, a team attachment, and each
+   protection field. Nothing is changed by it; the scheduled fix is the next part.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the
