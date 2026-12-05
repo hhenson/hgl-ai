@@ -1261,13 +1261,15 @@ async fn execute_job(
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            trigger: if job.verdict.is_some() {
+            // A full verdict runs every step; a gate build otherwise chooses by path.
+            trigger: if job.verdict.is_some() && !job.full {
                 driver::Trigger::PullRequest {
                     base: ws.base_sha.clone(),
                 }
             } else {
                 driver::Trigger::Full
             },
+            gate: job.verdict.is_some(),
             env: driver::build_env(&job.id, &ws),
             cargo: lease
                 .as_ref()
