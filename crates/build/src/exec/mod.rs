@@ -274,6 +274,8 @@ pub(crate) trait HostOps: Executor {
     /// checkout or a removal.
     fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
     fn exists(&self, path: &str) -> Result<bool, HostError>;
+    /// `path` is a directory itself, not a link to one.
+    fn is_dir(&self, path: &str) -> Result<bool, HostError>;
     fn mkdirs(&self, path: &str) -> Result<(), HostError>;
     fn remove(&self, path: &str) -> Result<(), HostError>;
 }
@@ -454,7 +456,7 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
     let in_place = if ws.slot {
         h.remove(&ws.build)?;
         h.remove(&ws.tmp)?;
-        let updated = update_in_place(h, &clone, &src, &start)?;
+        let updated = update_in_place(h, &clone, &src, &[&start, &c.head])?;
         if !updated {
             h.remove(&src)?;
         }
@@ -514,22 +516,26 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
     Ok(ws)
 }
 
-/// Move a slot's existing checkout to `start`, discarding what the last build left:
-/// git writes only the files that differ. `false` when there is no usable checkout.
+/// Move a slot's existing checkout to `start` (the first of `next`, the commits the
+/// job checks out), discarding what the last build left: git writes only the files
+/// that differ. `false` when there is no usable checkout.
 ///
 /// The last build's steps could write the checkout, so no git runs in it before its
 /// `.git` is written again from the clone, which steps cannot write (a planted
 /// repository's configuration would run commands outside the step's profile). A
-/// checkout with submodules, whose `.git` files git would trust in the same way, is
-/// made again instead.
+/// checkout that is not a directory of the slot's own (a link elsewhere) is made
+/// again. So is one where the last checkout or a commit of this job has submodules:
+/// git trusts a submodule's `.git` in the same way, and `clean` never removes a
+/// `.git` a step left in a tracked directory, which a later commit can make a
+/// submodule.
 fn update_in_place(
     h: &dyn HostOps,
     clone: &str,
     src: &str,
-    start: &str,
+    next: &[&str],
 ) -> Result<bool, HostError> {
     let dot_git = format!("{src}/.git");
-    if !h.exists(&dot_git)? {
+    if !h.is_dir(src)? || !h.exists(&dot_git)? {
         return Ok(false);
     }
     h.remove(&dot_git)?;
@@ -540,12 +546,16 @@ fn update_in_place(
     }
     let head = h.git(src, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
     let head = head.stdout.trim();
-    if hgl_ai_proto::check_head(head).is_err()
-        || h.git(clone, &["cat-file", "-e", &format!("{head}:.gitmodules")])?
-            .ok
-    {
+    if hgl_ai_proto::check_head(head).is_err() {
         return Ok(false);
     }
+    for commit in std::iter::once(head).chain(next.iter().copied()) {
+        let modules = format!("{commit}:.gitmodules");
+        if h.git(clone, &["cat-file", "-e", &modules])?.ok {
+            return Ok(false);
+        }
+    }
+    let start = next[0];
     for args in [
         &["reset", "--hard", "--quiet"][..],
         &["checkout", "--force", "--detach", "--quiet", start],

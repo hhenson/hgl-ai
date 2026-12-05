@@ -456,6 +456,9 @@ impl HostOps for Local {
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
+    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
+        Ok(std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()))
+    }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
     }

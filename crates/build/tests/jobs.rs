@@ -625,6 +625,170 @@ time = "30s"
     r.stop().await;
 }
 
+/// An origin whose `main` tracks `lib/a.txt`, and a local executor with a build slot.
+struct SlotWorld {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    url: String,
+    seed: PathBuf,
+    ex: hgl_ai_build::exec::local::Local,
+    slot: PathBuf,
+    main: String,
+}
+
+impl SlotWorld {
+    fn new() -> SlotWorld {
+        let tmp = tempfile::Builder::new().prefix("hsl").tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let bare = root.join("origin.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+        git(&root, &["clone", "--quiet", bare.to_str().unwrap(), "seed"]);
+        let seed = root.join("seed");
+        git(&seed, &["checkout", "--quiet", "-b", "main"]);
+        std::fs::create_dir_all(seed.join("lib")).unwrap();
+        std::fs::write(seed.join("lib/a.txt"), "a\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "--quiet", "-m", "main"]);
+        git(&seed, &["push", "--quiet", "origin", "main"]);
+        let main = git(&seed, &["rev-parse", "HEAD"]);
+        let ex = hgl_ai_build::exec::local::Local::new(
+            root.join("builder"),
+            Default::default(),
+            hgl_ai_tree::Git::default(),
+        );
+        let slot = root.join("builder/cargo-cache/linux/cache-test-1");
+        SlotWorld {
+            url: bare.display().to_string(),
+            _tmp: tmp,
+            root,
+            seed,
+            ex,
+            slot,
+            main,
+        }
+    }
+
+    fn prepare(
+        &self,
+        head: &str,
+    ) -> Result<hgl_ai_build::exec::Workspace, hgl_ai_build::exec::Prep> {
+        use hgl_ai_build::exec::Executor;
+        let ws = self.ex.prepare(&hgl_ai_build::exec::Checkout {
+            train_base: Vec::new(),
+            id: hgl_ai_proto::build::new_build_id(),
+            repo: "demo".into(),
+            url: self.url.clone(),
+            head: head.into(),
+            base: Some("main".into()),
+            issue: 1,
+            shell: false,
+            slot: Some(self.slot.display().to_string()),
+        })?;
+        self.ex.cleanup(&ws).unwrap();
+        Ok(ws)
+    }
+
+    /// A repository at `dir` whose configuration would touch the returned marker if
+    /// the builder ran git in it.
+    fn plant(&self, dir: &Path) -> PathBuf {
+        let marker = self.root.join("planted");
+        let hook = self.root.join("fsmonitor.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        marker
+    }
+}
+
+/// r16's P1 on #1153: a `.git` a step leaves in a tracked directory survives `clean`,
+/// and a later head can make that directory a submodule, which git would then run in.
+/// A slot whose next commits have submodules is checked out again.
+#[test]
+fn a_slot_whose_next_head_has_submodules_is_checked_out_again() {
+    let w = SlotWorld::new();
+    w.prepare(&w.main).unwrap();
+    let planted = w.slot.join("src/lib");
+    let marker = w.plant(&planted);
+
+    // The change's next head turns `lib` into a submodule.
+    let sub = w.root.join("sub.git");
+    git(
+        &w.root,
+        &["init", "--quiet", "--bare", "-b", "main", "sub.git"],
+    );
+    git(&w.root, &["clone", "--quiet", sub.to_str().unwrap(), "sub"]);
+    let sub_seed = w.root.join("sub");
+    std::fs::write(sub_seed.join("b.txt"), "b\n").unwrap();
+    git(&sub_seed, &["add", "."]);
+    git(&sub_seed, &["commit", "--quiet", "-m", "sub"]);
+    git(&sub_seed, &["push", "--quiet", "origin", "HEAD:main"]);
+    git(&w.seed, &["checkout", "--quiet", "-b", "change"]);
+    git(&w.seed, &["rm", "-r", "--quiet", "lib"]);
+    git(
+        &w.seed,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            sub.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(&w.seed, &["commit", "--quiet", "-m", "submodule"]);
+    git(&w.seed, &["push", "--quiet", "origin", "change"]);
+    let head = git(&w.seed, &["rev-parse", "HEAD"]);
+    // The submodule's own fetch may be refused (`protocol.file.allow`): what matters
+    // is that the planted repository is gone before any git could run in it.
+    let _ = w.prepare(&head);
+    let config = std::fs::read_to_string(planted.join(".git/config")).unwrap_or_default();
+    assert!(
+        !config.contains("fsmonitor"),
+        "the planted repository stayed"
+    );
+    assert!(
+        !marker.exists(),
+        "ran the planted repository's configuration"
+    );
+}
+
+/// r16's P2 on #1153: a step can replace the slot's checkout with a link to another
+/// work tree. The builder never updates through the link: it checks out again.
+#[test]
+fn a_slot_checkout_replaced_by_a_link_is_checked_out_again() {
+    let w = SlotWorld::new();
+    w.prepare(&w.main).unwrap();
+    let victim = w.root.join("victim");
+    git(&w.root, &["clone", "--quiet", &w.url, "victim"]);
+    std::fs::write(victim.join("keep.txt"), "mine\n").unwrap();
+    std::fs::write(victim.join("lib/a.txt"), "edited\n").unwrap();
+    let src = w.slot.join("src");
+    std::fs::remove_dir_all(&src).unwrap();
+    std::os::unix::fs::symlink(&victim, &src).unwrap();
+
+    w.prepare(&w.main).unwrap();
+    assert!(
+        victim.join(".git").is_dir(),
+        "the victim's repository is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim.join("lib/a.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(victim.join("keep.txt").is_file());
+    assert!(
+        std::fs::symlink_metadata(&src).unwrap().is_dir(),
+        "the slot has its own checkout again"
+    );
+    assert!(src.join("lib/a.txt").is_file());
+}
+
 /// A gate build of `head` merged onto `main` for pull request 7. As the gate dispatches
 /// it since hgl-ai#992, it keeps going after a failed step.
 fn gate_job(r: &Rig, id: &str, head: &str, name: &str) -> BuildJob {

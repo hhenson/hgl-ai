@@ -160,6 +160,19 @@ impl Dialect {
         }
     }
 
+    /// A directory itself, not a link (or junction) to one.
+    pub fn is_dir(self, p: &str) -> String {
+        match self {
+            Dialect::PowerShell => format!(
+                "$i = Get-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue; \
+                 if ($i -and $i.PSIsContainer -and -not ($i.Attributes -band \
+                 [IO.FileAttributes]::ReparsePoint)) {{ exit 0 }} else {{ exit 1 }}",
+                self.quote(p)
+            ),
+            Dialect::Posix => format!("test -d {0} && test ! -L {0}", self.quote(p)),
+        }
+    }
+
     pub fn mkdirs(self, p: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
@@ -1315,6 +1328,9 @@ impl HostOps for Ssh {
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(self.exec(&self.dialect.exists(path), SHORT)?.ok)
     }
+    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
+        Ok(self.exec(&self.dialect.is_dir(path), SHORT)?.ok)
+    }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         let o = self.exec(&self.dialect.mkdirs(path), SHORT)?;
         if o.ok {
@@ -1720,6 +1736,23 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn is_dir_refuses_a_link() {
+        assert_eq!(
+            Dialect::Posix.is_dir("/w/a b/src"),
+            "test -d '/w/a b/src' && test ! -L '/w/a b/src'"
+        );
+        let ps = Dialect::PowerShell.is_dir("C:/w/src");
+        assert!(
+            ps.contains("Get-Item -LiteralPath 'C:/w/src' -Force"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains("PSIsContainer") && ps.contains("ReparsePoint"),
+            "{ps}"
+        );
+    }
 
     #[test]
     fn socket_limit_reserves_openssh_suffix() {
