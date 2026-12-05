@@ -30,7 +30,8 @@ pub use console::{
 };
 pub use fleet::{Fleet, Preference};
 pub use forge::{
-    Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ResolvedProfile, ResolvedRepo,
+    Forge, ForgeLabel, ForgeProfile, ForgeProtection, ForgeProvider, ForgeRepoOverride,
+    ForgeRepository, ForgeTeam, ForgeTeamPermission, ForgeWebhook, ResolvedProfile, ResolvedRepo,
 };
 pub use forge_install::{
     ForgeBackup, ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser,
@@ -123,7 +124,7 @@ pub struct Config {
     pub power: Power,
     #[serde(default, deserialize_with = "deserialize_github")]
     pub github: Github,
-    /// Named forge destinations and per-repository selection. Absent retains legacy `[github]`.
+    /// Named destinations, repository selection and declarative inventory. Absent retains legacy `[github]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge: Option<Forge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2152,6 +2153,21 @@ anchor = "x"
         let cfg: Config = toml::from_str(&text).unwrap();
         cfg.validate().unwrap();
         let mut expected = Github {
+            repos: [
+                "hgl-compiler",
+                "hgl_spec",
+                "hgl_core",
+                "hgl-project",
+                "homebrew-hgraph",
+                "hgraph",
+                "hgraph_spec",
+                "hgl-ai",
+                "hgl-runtime",
+                "hgl_std",
+                "hgl_jetbrains_plugin",
+            ]
+            .map(String::from)
+            .to_vec(),
             spec_repos: vec!["hgl_spec".into(), "hgl_core".into()],
             ..Github::default()
         };

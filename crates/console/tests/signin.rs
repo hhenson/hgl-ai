@@ -237,6 +237,7 @@ async fn session_projects_mixed_resolved_profiles_without_private_settings() {
                 owner: Some("beta-owner".into()),
             },
         )]),
+        ..Default::default()
     });
     let app = Arc::new(App::new(h.cfg.clone()).unwrap());
     let base = serve(app).await;

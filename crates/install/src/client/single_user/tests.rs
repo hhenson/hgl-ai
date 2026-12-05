@@ -238,6 +238,7 @@ async fn install_stages_named_forge_profiles_through_both_config_writers() {
                 },
             )]),
             repos: std::collections::BTreeMap::new(),
+            ..Default::default()
         });
         if explicit_legacy {
             source.github.owner = "acme".into();

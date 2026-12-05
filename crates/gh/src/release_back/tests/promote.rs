@@ -1122,6 +1122,7 @@ fn release_git_and_public_api_use_separate_credentials() {
                 },
             )]),
             repos: BTreeMap::new(),
+            ..Default::default()
         });
         cfg.release = Some(ReleaseConfig {
             profile: Some("public".into()),

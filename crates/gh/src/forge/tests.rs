@@ -4515,6 +4515,7 @@ async fn settings_from_config_wires_shared_resolver_and_empty_web_base() {
         )]
         .into_iter()
         .collect(),
+        ..Default::default()
     });
 
     let s = crate::Settings::from_config(&cfg).unwrap();

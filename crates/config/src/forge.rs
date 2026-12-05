@@ -1,6 +1,6 @@
-//! Named forge profiles and per-repository resolution under `[forge]`.
+//! Named forge profiles, per-repository resolution and declarative inventory under `[forge]`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -139,15 +139,105 @@ pub struct ForgeRepoOverride {
     pub owner: Option<String>,
 }
 
+/// The access a team has on each repository that names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForgeTeamPermission {
+    Read,
+    Write,
+    Admin,
+}
+
+/// A team under `[forge.teams.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeTeam {
+    pub permission: ForgeTeamPermission,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+}
+
+/// A reusable repository label under `[forge.labels.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeLabel {
+    /// Six hexadecimal digits with a leading `#`.
+    pub color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// A webhook under `[forge.webhooks.<name>]`. Delivery is provisioned separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeWebhook {
+    pub url: String,
+    pub events: Vec<String>,
+    /// A mode-0600 file containing the shared secret, never the secret itself.
+    pub secret_file: String,
+}
+
+/// The `main` protection of one repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForgeProtection {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merge_users: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merge_teams: Vec<String>,
+    /// Names from `forge.statuses` that a merge needs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required_statuses: Vec<String>,
+    /// Refuse to merge a branch that is behind `main`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub require_up_to_date: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub required_approvals: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// One repository under `[forge.repositories.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForgeRepository {
+    /// Create a repository that does not exist yet. Mutually exclusive with `adopt`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub make: bool,
+    /// Manage a repository that already exists. Mutually exclusive with `make`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adopt: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub webhooks: Vec<String>,
+    pub protection: ForgeProtection,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Forge {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_profile: Option<String>,
+    /// Status contexts that repository protections may require.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub statuses: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ForgeProfile>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub repos: BTreeMap<String, ForgeRepoOverride>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub repositories: BTreeMap<String, ForgeRepository>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub teams: BTreeMap<String, ForgeTeam>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, ForgeLabel>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub webhooks: BTreeMap<String, ForgeWebhook>,
 }
 
 /// A named destination with its clone URL still in template form.
@@ -196,8 +286,187 @@ pub struct ResolvedRepo {
     pub legacy_github: bool,
 }
 
+fn validate_name(field: &str, value: &str) -> std::result::Result<(), String> {
+    if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return Err(format!(
+            "{field} must be non-empty without surrounding whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_names(field: &str, values: &[String]) -> std::result::Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        validate_name(field, value)?;
+        if !seen.insert(value) {
+            return Err(format!("{field}: duplicate name {value:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_reference(
+    field: &str,
+    name: &str,
+    known: bool,
+    kind: &str,
+) -> std::result::Result<(), String> {
+    if known {
+        Ok(())
+    } else {
+        Err(format!("{field}: unknown {kind} {name:?}"))
+    }
+}
+
+impl ForgeTeam {
+    fn validate(&self, field: &str) -> std::result::Result<(), String> {
+        validate_names(&format!("{field}.members"), &self.members)
+    }
+}
+
+impl ForgeLabel {
+    fn validate(&self, field: &str) -> std::result::Result<(), String> {
+        let valid = self
+            .color
+            .strip_prefix('#')
+            .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+        if valid {
+            Ok(())
+        } else {
+            Err(format!(
+                "{field}.color must be six hexadecimal digits with a leading '#'"
+            ))
+        }
+    }
+}
+
+impl ForgeWebhook {
+    fn validate(&self, field: &str) -> std::result::Result<(), String> {
+        validate_http_base(&format!("{field}.url"), &self.url)?;
+        if self.events.is_empty() {
+            return Err(format!("{field}.events must name at least one event"));
+        }
+        validate_names(&format!("{field}.events"), &self.events)?;
+        validate_name(&format!("{field}.secret_file"), &self.secret_file)
+    }
+}
+
+impl ForgeProtection {
+    fn validate(
+        &self,
+        field: &str,
+        statuses: &[String],
+        teams: &BTreeMap<String, ForgeTeam>,
+    ) -> std::result::Result<(), String> {
+        validate_names(&format!("{field}.merge_users"), &self.merge_users)?;
+        validate_names(&format!("{field}.merge_teams"), &self.merge_teams)?;
+        validate_names(
+            &format!("{field}.required_statuses"),
+            &self.required_statuses,
+        )?;
+        for team in &self.merge_teams {
+            validate_reference(
+                &format!("{field}.merge_teams"),
+                team,
+                teams.contains_key(team),
+                "team",
+            )?;
+        }
+        for status in &self.required_statuses {
+            validate_reference(
+                &format!("{field}.required_statuses"),
+                status,
+                statuses.contains(status),
+                "status",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl ForgeRepository {
+    fn validate(&self, field: &str, forge: &Forge) -> std::result::Result<(), String> {
+        match (self.make, self.adopt) {
+            (true, true) => {
+                return Err(format!(
+                    "{field}.make: make and adopt are mutually exclusive"
+                ));
+            }
+            (false, false) => {
+                return Err(format!(
+                    "{field}.make: exactly one of make or adopt must be true"
+                ));
+            }
+            _ => {}
+        }
+        validate_names(&format!("{field}.teams"), &self.teams)?;
+        validate_names(&format!("{field}.labels"), &self.labels)?;
+        validate_names(&format!("{field}.webhooks"), &self.webhooks)?;
+        for team in &self.teams {
+            validate_reference(
+                &format!("{field}.teams"),
+                team,
+                forge.teams.contains_key(team),
+                "team",
+            )?;
+        }
+        for label in &self.labels {
+            validate_reference(
+                &format!("{field}.labels"),
+                label,
+                forge.labels.contains_key(label),
+                "label",
+            )?;
+        }
+        for webhook in &self.webhooks {
+            validate_reference(
+                &format!("{field}.webhooks"),
+                webhook,
+                forge.webhooks.contains_key(webhook),
+                "webhook",
+            )?;
+        }
+        self.protection.validate(
+            &format!("{field}.protection"),
+            &forge.statuses,
+            &forge.teams,
+        )
+    }
+}
+
 impl Forge {
     pub fn validate(&self) -> std::result::Result<(), String> {
+        validate_names("forge.statuses", &self.statuses)?;
+        for (name, team) in &self.teams {
+            let field = format!("forge.teams.{name}");
+            validate_name(&field, name)?;
+            team.validate(&field)?;
+        }
+        for (name, label) in &self.labels {
+            let field = format!("forge.labels.{name}");
+            validate_name(&field, name)?;
+            label.validate(&field)?;
+        }
+        for (name, webhook) in &self.webhooks {
+            let field = format!("forge.webhooks.{name}");
+            validate_name(&field, name)?;
+            webhook.validate(&field)?;
+        }
+        for (name, repository) in &self.repositories {
+            let field = format!("forge.repositories.{name}");
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+            {
+                return Err(format!(
+                    "{field}: repository names use lowercase ASCII letters, digits, '.', '_' or '-'"
+                ));
+            }
+            repository.validate(&field, self)?;
+        }
         for (id, profile) in &self.profiles {
             if id.trim().is_empty() || id.trim() != id || id.chars().any(char::is_control) {
                 return Err(
@@ -305,6 +574,19 @@ impl Config {
             return Ok(());
         };
         forge.validate().map_err(ConfigError::Invalid)?;
+        for (repo, repository) in &forge.repositories {
+            if self
+                .github
+                .gate
+                .get(repo)
+                .is_some_and(|gate| gate.owner_bar)
+                && repository.protection.required_approvals == 0
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "forge.repositories.{repo}.protection.required_approvals: github.gate.{repo}.owner_bar requires at least one approval"
+                )));
+            }
+        }
         for repo in forge.repos.keys() {
             if !self.github.repos.contains(repo) {
                 return Err(ConfigError::Invalid(format!(
@@ -445,6 +727,148 @@ clone_url = "https://public.example.test/releases/{owner}/{repo}.git"
 profile = "partner"
 owner = "beta-owner"
 "#;
+
+    const LOOPBACK: &str = r##"
+host = "loopback"
+[forge]
+default_profile = "local"
+statuses = ["linux", "gate"]
+[forge.profiles.local]
+provider = "forgejo"
+owner = "acme"
+web_base = "http://127.0.0.1:3000"
+api_base = "http://127.0.0.1:3000/api/v1"
+clone_url = "http://127.0.0.1:3000/{owner}/{repo}.git"
+[forge.teams.maintainers]
+permission = "admin"
+members = ["owner"]
+[forge.labels.ready]
+color = "#0e8a16"
+description = "Ready to take"
+[forge.webhooks.adaptor]
+url = "http://127.0.0.1:8080/events"
+events = ["push", "pull_request"]
+secret_file = "~/.config/hgl-ai/loopback.secret"
+[forge.repositories.demo]
+make = true
+teams = ["maintainers"]
+labels = ["ready"]
+webhooks = ["adaptor"]
+[forge.repositories.demo.protection]
+merge_users = ["lander"]
+merge_teams = ["maintainers"]
+required_statuses = ["linux", "gate"]
+require_up_to_date = true
+required_approvals = 1
+"##;
+
+    #[test]
+    fn declarative_inventory_parses_the_fleet_example_and_a_fresh_loopback() {
+        let fleet: Config = toml::from_str(&format!(
+            "host = \"example\"\n{}",
+            include_str!("../../../examples/hgl-github.toml")
+        ))
+        .unwrap();
+        fleet.validate().unwrap();
+        let forge = fleet.forge.as_ref().unwrap();
+        assert_eq!(forge.repositories.len(), 11);
+        assert!(forge.repositories.values().all(|repo| repo.adopt));
+        assert_eq!(
+            forge.repositories["hgl_spec"].protection.required_approvals,
+            1
+        );
+
+        let loopback: Config = toml::from_str(LOOPBACK).unwrap();
+        loopback.validate().unwrap();
+        let repository = &loopback.forge.as_ref().unwrap().repositories["demo"];
+        assert!(repository.make && !repository.adopt);
+        assert_eq!(repository.protection.required_statuses, ["linux", "gate"]);
+        let saved = loopback.to_toml().unwrap();
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        reloaded.validate().unwrap();
+        assert_eq!(reloaded.forge, loopback.forge);
+    }
+
+    #[test]
+    fn protection_rejects_an_unknown_status_with_the_field_named() {
+        let mut cfg: Config = toml::from_str(LOOPBACK).unwrap();
+        cfg.forge
+            .as_mut()
+            .unwrap()
+            .repositories
+            .get_mut("demo")
+            .unwrap()
+            .protection
+            .required_statuses[0] = "missing".into();
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("forge.repositories.demo.protection.required_statuses"),
+            "{error}"
+        );
+        assert!(error.contains("unknown status \"missing\""), "{error}");
+    }
+
+    #[test]
+    fn repository_origin_and_inventory_references_are_unambiguous() {
+        let mut cfg: Config = toml::from_str(LOOPBACK).unwrap();
+        let repository = cfg
+            .forge
+            .as_mut()
+            .unwrap()
+            .repositories
+            .get_mut("demo")
+            .unwrap();
+        repository.adopt = true;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("forge.repositories.demo.make"), "{error}");
+        assert!(error.contains("mutually exclusive"), "{error}");
+
+        let repository = cfg
+            .forge
+            .as_mut()
+            .unwrap()
+            .repositories
+            .get_mut("demo")
+            .unwrap();
+        repository.make = false;
+        repository.adopt = false;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg: Config = toml::from_str(LOOPBACK).unwrap();
+        cfg.forge
+            .as_mut()
+            .unwrap()
+            .repositories
+            .get_mut("demo")
+            .unwrap()
+            .labels[0] = "missing".into();
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("forge.repositories.demo.labels"), "{error}");
+        assert!(error.contains("unknown label"), "{error}");
+    }
+
+    #[test]
+    fn owner_bar_repository_protection_requires_an_approval() {
+        let mut cfg: Config = toml::from_str(&format!(
+            "host = \"example\"\n{}",
+            include_str!("../../../examples/hgl-github.toml")
+        ))
+        .unwrap();
+        cfg.forge
+            .as_mut()
+            .unwrap()
+            .repositories
+            .get_mut("hgl_spec")
+            .unwrap()
+            .protection
+            .required_approvals = 0;
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("forge.repositories.hgl_spec.protection.required_approvals"),
+            "{error}"
+        );
+        assert!(error.contains("owner_bar"), "{error}");
+    }
 
     #[test]
     fn two_repositories_and_release_destination_resolve_independently() {
@@ -798,6 +1222,7 @@ clone_url = "https://new.example.test/root/{{owner}}/{{repo}}.git"
                     owner: Some("beta-owner".into()),
                 },
             )]),
+            ..Default::default()
         });
         for bot in ["acme", "beta-owner"] {
             cfg.github.note_authors = vec![bot.into()];

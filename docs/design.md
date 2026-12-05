@@ -159,6 +159,44 @@ target_budget_gb = 50                  # decimal GB before a task tree's build d
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge
 # max_file_bytes = 5000000             # a bridge commit refuses a bigger file
 
+# Named destination plus the forge's declarative inventory. `repos` below is the runtime
+# inventory; `repositories` here states what provisioning manages. Each repository sets
+# exactly one of `make` (a fresh forge) or `adopt` (an existing repository).
+[forge]
+default_profile = "main"
+statuses = ["build", "gate"]          # every status a protection may name
+
+[forge.profiles.main]
+provider = "forgejo"                   # or github
+owner = "<owner>"
+web_base = "https://forge.example.com"
+api_base = "https://forge.example.com/api/v1"
+clone_url = "https://forge.example.com/{owner}/{repo}.git"
+
+[forge.teams.owners]
+permission = "admin"                  # read, write or admin
+members = ["<owner-login>"]
+
+[forge.labels.ready]
+color = "#0e8a16"
+description = "Ready to take"
+
+[forge.webhooks.adaptor]               # configuration only until hgl-ai#1010
+url = "https://forge.example.com/events"
+events = ["issues", "issue_comment", "pull_request", "pull_request_review", "push"]
+secret_file = "<mode-0600-secret-file>" # the file holds the secret, not this table
+
+[forge.repositories.demo]
+adopt = true                           # make = true on a fresh loopback instead
+teams = ["owners"]                    # named teams, labels and webhooks must exist
+labels = ["ready"]
+webhooks = ["adaptor"]
+[forge.repositories.demo.protection]
+merge_users = ["<lander-login>"]      # merge_teams = [...] is also available
+required_statuses = ["gate"]          # unknown names are refused with this field named
+require_up_to_date = true              # refuse a branch behind main
+required_approvals = 1                 # at least 1 when github.gate.<repo>.owner_bar = true
+
 [github]
 owner = "hhenson"
 # token_file = "~/.config/hgl-ai/github.token"   # coordinator token, mode 0600

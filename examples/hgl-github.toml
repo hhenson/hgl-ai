@@ -4,6 +4,8 @@
 # with release.profile; private credential files stay in their consuming service's section.
 [forge]
 default_profile = "github"
+# Every status a protection may require: recipe verdict names and the landing gate.
+statuses = ["gate", "linux", "mac", "macos", "windows"]
 
 [forge.profiles.github]
 provider = "github"
@@ -12,10 +14,152 @@ web_base = "https://github.com"
 api_base = "https://api.github.com"
 clone_url = "https://github.com/{owner}/{repo}.git"
 
-# Fleet inventory and gates remain under [github]. The legacy owner, web_url and clone_url
-# keys are intentionally omitted: the resolver takes them from the named profile above.
+[forge.teams.owners]
+permission = "admin"
+members = ["hhenson"]
+
+[forge.labels.ready]
+color = "#0e8a16"
+description = "Ready to take"
+[forge.labels.priority]
+color = "#d93f0b"
+description = "Goes first"
+[forge.labels.claimed]
+color = "#fbca04"
+description = "Assigned to an implementor"
+[forge.labels.blocked]
+color = "#b60205"
+description = "Waiting on a dependency"
+[forge.labels.pr-ready]
+color = "#1d76db"
+description = "Ready for review"
+[forge.labels.needs-owner]
+color = "#5319e7"
+description = "Waiting on an owner decision"
+
+# Configuration only until the adaptor provisions delivery (hgl-ai#1010).
+[forge.webhooks.adaptor]
+url = "http://127.0.0.1:8080/forge/events"
+events = ["issues", "issue_comment", "pull_request", "pull_request_review", "push"]
+secret_file = "~/.config/hgl-ai/forge-webhook.secret"
+
+# Existing repositories are adopted; a fresh loopback uses make = true instead.
+[forge.repositories.hgl-compiler]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl-compiler.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["linux", "mac", "windows", "gate"]
+require_up_to_date = true
+
+[forge.repositories.hgl_spec]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl_spec.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+required_approvals = 1
+
+[forge.repositories.hgl_core]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl_core.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+required_approvals = 1
+
+[forge.repositories.hgl-project]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl-project.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+[forge.repositories.homebrew-hgraph]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.homebrew-hgraph.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+[forge.repositories.hgl-ai]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl-ai.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["linux", "macos", "gate"]
+require_up_to_date = true
+
+[forge.repositories.hgraph]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgraph.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+[forge.repositories.hgraph_spec]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgraph_spec.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+[forge.repositories.hgl-runtime]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl-runtime.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+[forge.repositories.hgl_std]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl_std.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+[forge.repositories.hgl_jetbrains_plugin]
+adopt = true
+teams = ["owners"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+webhooks = ["adaptor"]
+[forge.repositories.hgl_jetbrains_plugin.protection]
+merge_users = ["hgl-lander"]
+required_statuses = ["gate"]
+require_up_to_date = true
+
+# The runtime inventory and current landing gates remain under [github]. The legacy owner,
+# web_url and clone_url keys are intentionally omitted: the resolver uses the profile above.
 [github]
-repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
+repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph", "hgraph", "hgraph_spec", "hgl-ai", "hgl-runtime", "hgl_std", "hgl_jetbrains_plugin"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 spec_repos = ["hgl_spec", "hgl_core"]

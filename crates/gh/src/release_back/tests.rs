@@ -1291,6 +1291,7 @@ fn per_repo_profile_and_credential_isolation() {
                 owner: Some("beta-owner".into()),
             },
         )]),
+        ..Default::default()
     });
     cfg.release = Some(ReleaseConfig {
         profile: Some("public".into()),
@@ -2236,6 +2237,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
             },
         )]),
         repos: BTreeMap::new(),
+        ..Default::default()
     });
     cfg.release = Some(ReleaseConfig {
         profile: None,
@@ -2856,6 +2858,7 @@ async fn api_profile_without_clone_url_preserves_metadata_under_local_and_https_
                 },
             )]),
             repos: BTreeMap::new(),
+            ..Default::default()
         });
         cfg.release = Some(ReleaseConfig {
             profile: None,
