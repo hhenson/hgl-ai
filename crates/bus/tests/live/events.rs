@@ -192,32 +192,106 @@ async fn an_invalid_event_is_refused(layout: Layout) {
         .unwrap();
 }
 
-// The read row is the seat's: `hgl-ai event tail` works with a seat credential on the
-// role-account layout, where publish is refused (the publish rows come with E2).
-live_cases! { seat_on_accounts: Accounts; {
-    a_seat_reads_events_but_cannot_publish_them,
+// The access table's rows bind on the role-account layout (hgl-ai#1006): each role
+// publishes only its kinds, and is refused for every other kind and for the kinds no
+// role may publish yet.
+live_cases! { rows_on_accounts: Accounts; {
+    a_seat_reads_events_and_publishes_only_its_kinds,
+    each_role_publishes_only_its_kinds,
 } }
 
-async fn a_seat_reads_events_but_cannot_publish_them(layout: Layout) {
+async fn a_seat_reads_events_and_publishes_only_its_kinds(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
     };
     let bus = hub.ready().await;
     let admin = hub.as_role(HubRole::Admin).await;
-    admin
-        .publish_hub_event(&event("w5-seat-read", EventKind::Ready))
+    // The seat publishes its kinds, and reads the stream by sequence.
+    let want = event("w5-seat-ready", EventKind::Ready);
+    bus.publish_hub_event(&want).await.unwrap();
+    assert_eq!(bus.event_find("w5-seat-ready").await.unwrap(), Some(want));
+    // The builder's, the console's, the lander's and the coordinator's kinds, and the
+    // kinds no role may publish yet, are refused.
+    for (id, kind) in [
+        ("w5-no-verdict", EventKind::Verdict),
+        ("w5-no-owner", EventKind::DecisionOwner),
+        ("w5-no-gate", EventKind::Gate),
+        ("w5-no-stall", EventKind::Stall),
+        ("w5-no-merged", EventKind::Merged),
+        ("w5-no-tick", EventKind::Tick),
+    ] {
+        let err = bus.publish_hub_event(&event(id, kind)).await.unwrap_err();
+        assert!(err.to_string().contains("may not publish"), "{kind}: {err}");
+        assert_eq!(admin.event_find(id).await.unwrap(), None, "{id}");
+    }
+}
+
+async fn each_role_publishes_only_its_kinds(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+
+    let builder = hub.as_role(HubRole::Builder).await;
+    builder
+        .publish_hub_event(&event("b1", EventKind::Verdict))
         .await
         .unwrap();
-
-    let got = bus.event_find("w5-seat-read").await.unwrap().unwrap();
-    assert_eq!(got.id, "w5-seat-read");
-
-    let err = bus
-        .publish_hub_event(&event("w5-seat-write", EventKind::Ready))
+    builder
+        .publish_hub_event(&event("b2", EventKind::NotRun))
+        .await
+        .unwrap();
+    let err = builder
+        .publish_hub_event(&event("b3", EventKind::Ready))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
-    assert_eq!(admin.event_find("w5-seat-write").await.unwrap(), None);
+
+    let console = hub.as_role(HubRole::Console).await;
+    console
+        .publish_hub_event(&event("c1", EventKind::DecisionOwner))
+        .await
+        .unwrap();
+    let err = console
+        .publish_hub_event(&event("c2", EventKind::Verdict))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("may not publish"), "{err}");
+
+    let lander = hub.as_role(HubRole::Lander).await;
+    lander
+        .publish_hub_event(&event("l1", EventKind::Gate))
+        .await
+        .unwrap();
+    let err = lander
+        .publish_hub_event(&event("l2", EventKind::Verdict))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("may not publish"), "{err}");
+
+    let coord = hub.as_role(HubRole::Coord).await;
+    coord
+        .publish_hub_event(&event("k1", EventKind::Stall))
+        .await
+        .unwrap();
+    coord
+        .publish_hub_event(&event("k2", EventKind::DecisionRouting))
+        .await
+        .unwrap();
+    let err = coord
+        .publish_hub_event(&event("k3", EventKind::Ready))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("may not publish"), "{err}");
+
+    // Each published event reached the stream exactly once.
+    for id in ["b1", "b2", "c1", "l1", "k1", "k2"] {
+        assert!(admin.event_find(id).await.unwrap().is_some(), "{id}");
+    }
+    for id in ["b3", "c2", "l2", "k3"] {
+        assert_eq!(admin.event_find(id).await.unwrap(), None, "{id}");
+    }
 }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {

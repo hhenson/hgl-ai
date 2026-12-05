@@ -1237,6 +1237,11 @@ away. `hgl-ai event tail [--kind K]` reads the newest events.
   travels without its repository, and a code-scoped kind (`ready`, `receipt`,
   `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
   `push`) requires both. No field names a receiver.
-- Who may publish each kind is to be a row per kind per hub role in the access table
-  (E2): only a builder is to publish `verdict`, only the console or the operator an
-  owner's decision. The rows bind once the hub's per-role accounts are cut over.
+- Who may publish each kind is a row per kind per hub role in the access table: a
+  seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
+  `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
+  `verdict` and `not-run`; the coordinator `stall` and `decision-routing`; the
+  controller `decision-controller`; the lander `gate`; only the console or the operator
+  an owner's `decision-owner`. `merged`, `tick` and the forge's own kinds have no
+  publisher yet (the forge adaptor, A1; the scheduler, S1). The rows bind once the
+  hub's per-role accounts are cut over.

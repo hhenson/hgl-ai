@@ -1083,7 +1083,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 10] = [
+const ROLE_USERS: [(Role, &str); 12] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -1093,6 +1093,8 @@ const ROLE_USERS: [(Role, &str); 10] = [
     (Role::ScreenRules, "screen-rules"),
     (Role::PrecheckRules, "precheck-rules"),
     (Role::Precheck, "precheck"),
+    (Role::Lander, "hub-lander"),
+    (Role::Controller, "hub-controller"),
     (Role::ControllerBridge, "controller-bridge"),
 ];
 
@@ -1211,7 +1213,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
         "hgl.usage.seed",
         "hgl.routing.event.alpha.7",
         "hgl.turns.record.seed",
-        "hgl.events.ready",
+        "hgl.events.seed",
     ] {
         for _ in 0..2 {
             js.publish(s, "seed".into()).await.unwrap().await.unwrap();

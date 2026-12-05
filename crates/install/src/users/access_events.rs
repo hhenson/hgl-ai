@@ -1,15 +1,63 @@
-use hgl_ai_proto::STREAM_EVENTS;
+use hgl_ai_proto::{EventKind, STREAM_EVENTS};
 
-use super::{Access, Row, Target, row};
+use super::{Access, Row, Target, row, subj};
 
-/// Who may read `HGL_EVENTS` (hgl-ai#1006). Reading is by sequence only (`hgl-ai event
-/// tail`): no consumer, no ack. The publish rows come with the producers (E2, #1007);
-/// the rows bind once the hub's per-role accounts are cut over (#147).
+/// Reading and publishing `HGL_EVENTS` (hgl-ai#1006, hub.md's events table): one publish
+/// row per kind per hub role. The rows bind once the hub's per-role accounts are cut
+/// over (#147); the producers publish beside their notes with E2 (#1007). `merged`,
+/// `tick` and the forge's own kinds (`issue`, `comment`, `review`, `push`) have no row
+/// yet: their publishers (the forge adaptor, A1; the scheduler, S1) come later, so for
+/// now every role is refused for them.
 pub(super) fn rows() -> Vec<Row> {
-    use Access::{No, R};
+    use Access::{No, R, W};
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
-    vec![row(
-        Target::BySequence(STREAM_EVENTS.into()),
-        [R, R, R, R, No, No, No, No, No],
-    )]
+    // A row for the one role at `index`, on the kind's one subject; `row` keeps the
+    // lander and controller on the seat column (its index 0) and the bridge out.
+    let one = |index: usize, kind: EventKind| {
+        let mut access = [No; 9];
+        access[index] = W;
+        row(subj(kind.subject()), access)
+    };
+    vec![
+        // Reading is by sequence only (`hgl-ai event tail`): no consumer, no ack.
+        row(
+            Target::BySequence(STREAM_EVENTS.into()),
+            [R, R, R, R, No, No, No, No, No],
+        ),
+        // A seat (or a seat's run) publishes: the implementor's ready, the reviewer's
+        // receipt, a blocked or a question, a run that failed, hit a soft limit or spent
+        // its allowance, every run and a host's usage, and triage's escaped defect
+        // (design/components/review.md). The lander and the controller keep the seat
+        // column's rights.
+        one(0, EventKind::Ready),
+        one(0, EventKind::Receipt),
+        one(0, EventKind::Blocked),
+        one(0, EventKind::Question),
+        one(0, EventKind::Failed),
+        one(0, EventKind::SoftLimit),
+        one(0, EventKind::AllowanceSpent),
+        one(0, EventKind::Run),
+        one(0, EventKind::Usage),
+        one(0, EventKind::Escaped),
+        // Only a builder publishes a build's verdict and its not-run (BUILD-15,
+        // design/components/builder.md).
+        one(2, EventKind::Verdict),
+        one(2, EventKind::NotRun),
+        // The watcher's stall and the coordinator's routing decisions
+        // (design/components/coordinator.md).
+        one(1, EventKind::Stall),
+        one(1, EventKind::DecisionRouting),
+        // The lander's one gate answer (design/components/landing.md §4); the
+        // controller's own decisions; the owner's decisions, the console's words only
+        // (OWN-5) — the operator's come through it or the admin.
+        Row {
+            lander: W,
+            ..row(subj(EventKind::Gate.subject()), [No; 9])
+        },
+        Row {
+            controller: W,
+            ..row(subj(EventKind::DecisionController.subject()), [No; 9])
+        },
+        one(3, EventKind::DecisionOwner),
+    ]
 }
