@@ -1706,24 +1706,29 @@ mod tests {
                 assert!(own_socket(&too_long, label, &tag, None).is_ok());
             }
         }
-        // A real directory at the edge, without XDG_RUNTIME_DIR: the owner starts.
+        // A real directory at the edge, without XDG_RUNTIME_DIR: the owner starts. (None
+        // can be made where the temporary directory itself is already too long.)
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
-        let edge = socket_limit() - "/win1.sock".len() - base.as_os_str().len() - 1;
-        let dir = base.join("d".repeat(edge));
-        assert_eq!(dir.join("win1.sock").as_os_str().len(), socket_limit());
-        let conn = Conn::make(
-            "win1",
-            "host",
-            "ssh".into(),
-            &dir,
-            Dialect::Posix,
-            true,
-            None,
-        )
-        .unwrap();
-        assert!(conn.socket().starts_with(&dir) && conn.socket() != dir.join("win1.sock"));
-        assert_eq!(conn.link.as_deref(), Some(dir.join("win1.sock").as_path()));
+        if let Some(edge) = socket_limit()
+            .checked_sub("/win1.sock".len() + base.as_os_str().len() + 1)
+            .filter(|n| *n > 0)
+        {
+            let dir = base.join("d".repeat(edge));
+            assert_eq!(dir.join("win1.sock").as_os_str().len(), socket_limit());
+            let conn = Conn::make(
+                "win1",
+                "host",
+                "ssh".into(),
+                &dir,
+                Dialect::Posix,
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(conn.socket().starts_with(&dir) && conn.socket() != dir.join("win1.sock"));
+            assert_eq!(conn.link.as_deref(), Some(dir.join("win1.sock").as_path()));
+        }
         // Readable where there is room.
         let own = own_socket(Path::new("/s"), "win1", &tag, None).unwrap();
         assert_eq!(own, Path::new("/s").join(format!("win1.{tag}.sock")));
