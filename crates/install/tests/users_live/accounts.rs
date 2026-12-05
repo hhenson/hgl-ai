@@ -922,7 +922,34 @@ async fn a_viewer_doctor_makes_no_event_stream_request() {
     use hgl_ai_install::{BusHub, Hub as _};
     let Some(hub) = Hub::start() else { return };
     seeded(&hub).await;
+    // A refused publish reaches no subscriber and gets no reply; the server's own
+    // log is its only trace. Count the violation lines that name the event stream's
+    // info subject: a control request from the viewer's own credential proves the
+    // counter sees one (so restoring the unconditional lookup would fail here), and
+    // the doctor's run must add none.
+    let log_path = hub.ports_dir.join("nats-server.stderr");
+    let needle = "Publish Violation - Subject \"$JS.API.STREAM.INFO.HGL_EVENTS\"";
+    let count = || {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains(needle))
+            .count()
+    };
+    let viewer = hub.raw("viewer").await;
+    viewer
+        .request("$JS.API.STREAM.INFO.HGL_EVENTS", "".into())
+        .await
+        .unwrap_err();
+    let before = count();
+    assert_eq!(before, 1, "the control denial was not logged");
+
     let cfg = hub.host_cfg("viewer");
     let health = tokio::time::timeout(Duration::from_secs(15), BusHub.health(&cfg)).await;
     assert_eq!(health.unwrap().unwrap(), Vec::<String>::new());
+    assert_eq!(
+        count(),
+        before,
+        "the viewer's doctor requested the event stream"
+    );
 }
