@@ -1737,12 +1737,28 @@ async fn execute_job(
 /// A started build cancelled at the handover deadline (hgl-ai#1122) ends `stopped`, final:
 /// the sender may run it again; never back to the inbox, where the incoming builder would
 /// run its steps again unasked. `None` (back to the inbox) otherwise, or before any step.
+/// An earlier failed step keeps its `fail` verdict (hgl-ai#306): the deadline stopped the
+/// later steps, not the failure.
 fn stopped_at_deadline(lane: &Lane, started: Option<Summary>) -> Option<Summary> {
-    let mut s = started.filter(|_| lane.expired.load(Ordering::SeqCst))?;
-    s.status = BuildStatus::Stopped;
+    let s = started.filter(|_| lane.expired.load(Ordering::SeqCst))?;
+    Some(stop_at_deadline(s))
+}
+
+/// The final summary of a build the handover deadline ended: steps still running
+/// become `stopped`, and the overall verdict follows the steps, so an earlier
+/// failed step keeps its `fail` (hgl-ai#306).
+fn stop_at_deadline(mut s: Summary) -> Summary {
+    for step in &mut s.steps {
+        if step.status == StepStatus::Running {
+            step.status = StepStatus::Stopped;
+        }
+    }
+    s.status = crate::summary::overall(&s.steps);
     s.ended_at.get_or_insert_with(utc_now_stamp);
-    s.reason = Some("stopped at the outgoing builder's handover deadline".into());
-    Some(s)
+    if s.status == BuildStatus::Stopped {
+        s.reason = Some("stopped at the outgoing builder's handover deadline".into());
+    }
+    s
 }
 
 /// A gate build only on a builder of the platform its verdict names: no builder speaks
@@ -2115,4 +2131,51 @@ pub fn ssh_program() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ssh"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "test", "repo": "test", "host": "local",
+            "platform": "linux", "executor": "local", "status": "running",
+            "started_at": "", "log_dir": "", "steps": steps
+        }))
+        .unwrap()
+    }
+
+    fn step(name: &str, status: StepStatus, exit: Option<i32>) -> hgl_ai_proto::build::StepSummary {
+        let mut s = hgl_ai_proto::build::StepSummary::new(name, status);
+        s.exit = exit;
+        s
+    }
+
+    #[test]
+    fn deadline_keeps_an_earlier_failed_step() {
+        let s = stop_at_deadline(summary(vec![
+            step("fail", StepStatus::Fail, Some(1)),
+            step("test", StepStatus::Stopped, Some(143)),
+        ]));
+        // The deadline stopped the later step; it did not cause the failure.
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert!(s.reason.is_none());
+        assert!(s.ended_at.is_some());
+    }
+
+    #[test]
+    fn deadline_stops_a_still_running_step_and_reports_stopped() {
+        let s = stop_at_deadline(summary(vec![
+            step("a", StepStatus::Pass, Some(0)),
+            step("b", StepStatus::Running, None),
+        ]));
+        assert_eq!(s.status, BuildStatus::Stopped);
+        assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert_eq!(
+            s.reason.as_deref(),
+            Some("stopped at the outgoing builder's handover deadline")
+        );
+        assert!(s.ended_at.is_some());
+    }
 }

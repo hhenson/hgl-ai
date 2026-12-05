@@ -31,12 +31,16 @@ struct Scratch(PathBuf);
 #[cfg(feature = "integration-tests")]
 impl Scratch {
     fn new(tag: &str) -> Scratch {
+        // A process-wide counter keeps concurrent tests apart (hgl-ai#306): a
+        // wall-clock stamp and the pid can coincide for two tests in the same tick.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let p = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("bus-cli-{tag}-{}-{stamp}", std::process::id()));
+            .join(format!("bus-cli-{tag}-{}-{stamp}-{n}", std::process::id()));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p)
     }

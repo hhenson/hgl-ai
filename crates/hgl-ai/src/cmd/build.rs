@@ -441,11 +441,12 @@ impl TurnSignal {
         }
         // The child can die before the OS runs our handler. Keep this step active
         // briefly for matching evidence, since a command can also exit 143 on its own.
+        // A recorded reason must not hide the evidence: the macOS seatbelt runner
+        // records a diagnostic for every non-zero exit, including a turn kill.
         if !self.term_wait.is_zero()
             && step.status == StepStatus::Fail
             && step.exit == Some(128 + libc::SIGTERM)
             && step.limit.is_none()
-            && step.reason.is_none()
             && step.errors == 0
             && !failed_tests
             && !self.interrupted.contains(&step.name)
@@ -1127,7 +1128,8 @@ fn read_task_log(
     None
 }
 
-/// The local status, marked stopped when its process is gone before the end.
+/// The local status, marked when its process is gone before the end: the running step
+/// stops, and an earlier failed step keeps its `fail` verdict (hgl-ai#306).
 /// A run of `build run` on this host keeps its process id in `pid`; a builder's runs do
 /// not (the builder service runs them), and their end is read from the hub.
 fn local_run(dir: &Path) -> bool {
@@ -1154,8 +1156,17 @@ fn local_status(dir: &Path) -> Option<Summary> {
         .and_then(|p| p.trim().parse().ok())
         .unwrap_or(0);
     if !s.status.is_final() && !pid_alive(pid) {
-        s.status = BuildStatus::Stopped;
-        s.reason = Some("the build's process is gone".into());
+        // The process ended the steps it could; an earlier failed step keeps its
+        // `fail` verdict (hgl-ai#306): the death did not cause the failure.
+        for step in &mut s.steps {
+            if step.status == StepStatus::Running {
+                step.status = StepStatus::Stopped;
+            }
+        }
+        s.status = summary::overall(&s.steps);
+        if s.status == BuildStatus::Stopped {
+            s.reason = Some("the build's process is gone".into());
+        }
     }
     Some(s)
 }
@@ -1678,6 +1689,25 @@ mod tests {
     }
 
     #[test]
+    fn exit_143_with_a_diagnostic_still_matches_the_turn_signal() {
+        let mut s = signal_summary();
+        let mut state = TurnSignal {
+            term_wait: Duration::from_millis(10),
+            ..TurnSignal::default()
+        };
+        s.steps.push(signal_step("a", StepStatus::Running, None));
+        state.progress(&s);
+        s.steps[0] = signal_step("a", StepStatus::Fail, Some(143));
+        // The macOS seatbelt runner records a diagnostic for every non-zero exit.
+        s.steps[0].reason = Some("Seatbelt builder-step: ended".into());
+        state.pending.store(TERM_SIGNAL, Ordering::SeqCst);
+        assert!(state.progress(&s));
+        mark_turn_interruption(&mut s, &state);
+        assert_eq!(s.steps[0].status, StepStatus::Stopped);
+        assert_eq!(s.status, BuildStatus::Stopped);
+    }
+
+    #[test]
     fn signal_after_passing_step_keeps_build_passed() {
         let mut s = signal_summary();
         let mut state = TurnSignal::default();
@@ -1779,5 +1809,44 @@ mod tests {
         let mut r = b.clone();
         r[1].state = "draining".into();
         assert_eq!(choose(&r, Platform::Linux, None).unwrap().label, "a");
+    }
+
+    /// A stored non-final summary and a pid that is not alive: what `build status`
+    /// reports. Deterministic: pid 0 is never alive, no process or wall clock.
+    fn gone_status(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pid"), "0\n").unwrap();
+        let mut s = signal_summary();
+        s.steps = steps;
+        std::fs::write(
+            dir.path().join(store::STATUS_FILE),
+            serde_json::to_vec_pretty(&s).unwrap(),
+        )
+        .unwrap();
+        local_status(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn gone_build_keeps_an_earlier_failed_step() {
+        let s = gone_status(vec![
+            signal_step("fail", StepStatus::Fail, Some(1)),
+            signal_step("test", StepStatus::Running, None),
+        ]);
+        // The death stopped the running step; it did not cause the failure.
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert_eq!(s.steps[0].status, StepStatus::Fail);
+        assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert!(s.reason.is_none());
+    }
+
+    #[test]
+    fn gone_build_without_a_failure_reports_stopped() {
+        let s = gone_status(vec![
+            signal_step("a", StepStatus::Pass, Some(0)),
+            signal_step("b", StepStatus::Running, None),
+        ]);
+        assert_eq!(s.status, BuildStatus::Stopped);
+        assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
     }
 }
