@@ -20,6 +20,8 @@ clock	crates/cap/tests/cap.rs	4	process tests measure elapsed wall time and poll
 process	crates/cap/tests/cap.rs	6	process tests launch helper children
 clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
 sleep	crates/console/tests/tls.rs	1	the TLS binary polls with a real sleep
+sleep	crates/console/tests/common/mod.rs	1	the shared `until` helper sleeps between polls
+hub	crates/console/tests/common/mod.rs	1	`start_hub_with` starts the test hub (skips without nats-server in the unit tier)
 process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
 process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
 process	crates/gh/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI

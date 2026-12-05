@@ -65,6 +65,7 @@ CFG_ATTR = re.compile(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
 INNER_ATTR = re.compile(r"#\s*!\s*\[")
 MOD_DECL = re.compile(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;")
 PATH_ATTR = re.compile(r"#\s*\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*$")
+TEST_BINARY = re.compile(r"crates/[^/]+/tests/[^/]+\.rs$")
 
 _spec = importlib.util.spec_from_file_location(
     "test_time_literals", Path(__file__).with_name("check-deployment-literals.py")
@@ -265,7 +266,12 @@ def test_graph(texts: dict[str, str]) -> dict[str, list[str]]:
     """The unit-tier test module graph: parent file -> module files it declares."""
     graph = defaultdict(list)
     for path, text in texts.items():
-        base = module_dir(path)
+        # A `crates/*/tests/*.rs` file is a crate root: its `mod x;` declarations
+        # resolve in its own directory, not a sidecar `x/` beside the file.
+        if TEST_BINARY.search(path):
+            base = str(PurePosixPath(path).parent)
+        else:
+            base = module_dir(path)
         for match in MOD_DECL.finditer(text):
             name = match.group(1)
             line_start = text.rfind("\n", 0, match.start()) + 1
@@ -292,7 +298,7 @@ def unit_test_files(root: Path, files: list[str]) -> dict[str, str]:
         path: text
         for path, text in texts.items()
         if (path in production and text.strip())
-        or re.match(r"crates/[^/]+/tests/[^/]+\.rs$", path)
+        or TEST_BINARY.search(path)
     }
     reached = dict(compiled)
     pending = list(compiled)

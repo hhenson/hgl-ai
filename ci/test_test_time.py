@@ -179,6 +179,26 @@ class TestTimeTest(unittest.TestCase):
         self.baseline({})
         self.assertPasses()
 
+    def test_a_tests_binary_resolves_mod_declarations_as_a_crate_root(self):
+        # A `crates/*/tests/*.rs` file is its own crate root: `mod common;` resolves to
+        # `tests/common.rs` / `tests/common/mod.rs`, not a sidecar beside the file.
+        self.write(
+            "crates/console/tests/signin.rs",
+            "\nmod common;\n\n#[test]\nfn uses_common() { common::helper(); }\n",
+        )
+        self.write(
+            "crates/console/tests/common/mod.rs",
+            "\nuse std::time::Duration;\n\npub fn helper() {\n"
+            "    std::thread::sleep(Duration::from_millis(5));\n"
+            "    let _ = hgl_ai_test_hub::HubOptions::flags().try_start();\n}\n",
+        )
+        self.baseline({
+            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
+            ("sleep", "crates/console/tests/common/mod.rs"): (1, "shared helper sleep"),
+            ("hub", "crates/console/tests/common/mod.rs"): (1, "shared helper hub start"),
+        })
+        self.assertPasses()
+
     def test_a_process_and_a_hub_start_count(self):
         self.write(
             "crates/bridge/src/tests.rs",
