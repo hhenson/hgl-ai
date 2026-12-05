@@ -273,7 +273,7 @@ mod tests {
         let done = RefCell::new(Vec::new());
         let unit = Duration::from_secs(10);
         let work = async {
-            for n in 0.. {
+            for n in 0..10 {
                 {
                     let _unit = gate.unit().await;
                     tokio::time::sleep(unit).await;

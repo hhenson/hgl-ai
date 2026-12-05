@@ -968,9 +968,13 @@ async fn run_coordinator(
     // (hgl-ai#1136).
     let mut replaced = hgl_ai_bus::upgrade::watch_binary();
     let stop = hgl_ai_bus::upgrade::fired(&mut replaced);
-    hgl_ai_bus::upgrade::until_stopped(hgl_ai_bus::upgrade::work(), serving, stop)
-        .await
-        .unwrap_or(Ok(hgl_ai_bus::upgrade::EXIT_RESTART))
+    Box::pin(hgl_ai_bus::upgrade::until_stopped(
+        hgl_ai_bus::upgrade::work(),
+        serving,
+        stop,
+    ))
+    .await
+    .unwrap_or(Ok(hgl_ai_bus::upgrade::EXIT_RESTART))
 }
 
 async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {

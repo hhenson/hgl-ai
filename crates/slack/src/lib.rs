@@ -324,7 +324,7 @@ pub async fn run(
             adapter.status_loop()
         )
     };
-    until_stopped(work(), serving, stop).await;
+    Box::pin(until_stopped(work(), serving, stop)).await;
     Ok(())
 }
 
