@@ -80,6 +80,35 @@ impl Bus {
             })
             .await
             .map_err(|e| nats("provisioning stream HGL_EVENTS", e))?;
+        // The responders' durables (hub.md §6): one per responder, made by the admin
+        // only (the access table grants no create), so an event published while a
+        // responder is away waits there and is delivered once when the responder pulls.
+        // Each durable takes every kind for now; a responder's kinds come with the slice
+        // that builds it (S1, S2, S3, A1, U2, A2).
+        let events = self
+            .js
+            .get_stream(hgl_ai_proto::STREAM_EVENTS)
+            .await
+            .map_err(|e| nats("provisioning stream HGL_EVENTS", e))?;
+        for responder in hgl_ai_proto::EVENT_RESPONDERS {
+            events
+                .create_consumer(pull::Config {
+                    durable_name: Some(hgl_ai_proto::responder_consumer(responder)),
+                    description: Some(format!("events for the {responder} responder")),
+                    deliver_policy: DeliverPolicy::All,
+                    ack_policy: AckPolicy::Explicit,
+                    ack_wait: INBOX_ACK_WAIT,
+                    filter_subjects: vec![format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)],
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| {
+                    nats(
+                        &format!("provisioning the consumer HGL_EVENTS/ev-{responder}"),
+                        e,
+                    )
+                })?;
+        }
         self.provision_screen_inbox(screen_controller).await?;
         self.js
             .create_or_update_stream(stream::Config {

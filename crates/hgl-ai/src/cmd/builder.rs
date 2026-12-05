@@ -22,7 +22,9 @@ pub struct Args {
 enum Cmd {
     /// Take `build` jobs until SIGTERM or SIGINT (the user service runs this). With
     /// --systemd-notify, SIGHUP hands the builder over to its replacement: no new job;
-    /// running ones finish.
+    /// running ones finish. When the binary is replaced, the managed builder starts its
+    /// other unit and hands over to it; otherwise it finishes the running jobs and exits
+    /// 75 for a restart.
     Run {
         #[arg(long, hide = true)]
         require_seatbelt: bool,
@@ -335,7 +337,57 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 self_checks(&cfg, &lanes)?;
                 super::bridge::notify_ready(&socket)?;
             }
-            service::serve_with_handover(bus, lanes, settings, rx, hup).await?;
+            // A replaced binary (hgl-ai#1136): the managed builder starts its other unit
+            // and hands over to it (hgl-ai#1122; that unit's installer sends this one
+            // SIGHUP). Otherwise, or when that fails, it finishes its running jobs and
+            // exits 75 for its service manager to restart it.
+            let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+            let (drain_tx, drain) = watch::channel(false);
+            let successor = if systemd_notify {
+                Some(super::server::real_system(ctx)?)
+            } else {
+                None
+            };
+            let upgrade = tokio::spawn(async move {
+                hgl_ai_bus::upgrade::fired(&mut replaced).await;
+                let handed = match successor {
+                    None => false,
+                    Some(sys) => {
+                        let pid = std::process::id();
+                        let start = move || {
+                            hgl_ai_install::service::hand_over_on_upgrade(
+                                &sys,
+                                hgl_ai_install::service::Service::Builder,
+                                pid,
+                            )
+                            .map_err(|e| e.to_string())
+                        };
+                        match tokio::task::spawn_blocking(start).await {
+                            Ok(Ok(())) => true,
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    "starting the replacement builder: {e}; restarting in place"
+                                );
+                                false
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "starting the replacement builder: {e}; restarting in place"
+                                );
+                                false
+                            }
+                        }
+                    }
+                };
+                if !handed {
+                    let _ = drain_tx.send(true);
+                }
+            });
+            service::serve_with(bus, lanes, settings, rx.clone(), hup, drain.clone()).await?;
+            upgrade.abort();
+            if *drain.borrow() && !*rx.borrow() {
+                return Ok(hgl_ai_bus::upgrade::EXIT_RESTART);
+            }
         }
         Cmd::List => {
             for b in bus.builders().await? {

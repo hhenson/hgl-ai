@@ -13,7 +13,7 @@ process	crates/build/src/exec/local.rs	1	an inline test launches a scripted chil
 sleep	crates/build/src/exec/ssh.rs	2	inline ssh tests sleep while a child connects
 clock	crates/build/src/exec/ssh.rs	2	inline ssh tests measure elapsed wall time
 process	crates/build/tests/local.rs	1	local builder tests launch scripted child CLIs
-clock	crates/bus/src/startup.rs	3	startup barrier tests build deadlines from Instant::now
+process	crates/build/tests/recipes.rs	1	the changed-path selection test runs git in a temporary repository (hgl-ai#1104)
 clock	crates/cap/src/lib.rs	1	a signal test measures elapsed wall time
 sleep	crates/cap/tests/cap.rs	2	process tests sleep to hold and to let the stopper act
 clock	crates/cap/tests/cap.rs	4	process tests measure elapsed wall time and poll deadlines

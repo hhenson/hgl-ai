@@ -66,6 +66,35 @@ fn candidate_head(
     Ok(None)
 }
 
+/// What lets a tree's checkout replace its recorded branch.
+enum Adoption {
+    /// An open task PR on the checked-out branch, at this exact head.
+    Pr(String),
+    /// The recorded branch's PR has merged: the checkout's own task branch follows it
+    /// (hgl-ai#1094).
+    Merged,
+}
+
+/// `candidate`'s proof: an open task PR, else the merged PR, and no open one, of the
+/// recorded `registered` branch. A failed lookup is no proof.
+fn adoption_proof(
+    lookup: &dyn IssueTitle,
+    repo: &str,
+    issue: u64,
+    candidate: &str,
+    prs: &[u64],
+    registered: Option<&str>,
+) -> Option<Adoption> {
+    if let Ok(Some(head)) = candidate_head(lookup, repo, issue, candidate, prs) {
+        return Some(Adoption::Pr(head));
+    }
+    let registered = registered.filter(|b| *b != candidate)?;
+    // Done: a merged PR, and none open on the branch since.
+    (matches!(lookup.branch_merged(repo, registered), Ok(true))
+        && matches!(lookup.open_branch_head(repo, registered), Ok(None)))
+    .then_some(Adoption::Merged)
+}
+
 /// Where a turn runs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -256,6 +285,82 @@ mod tests {
             Some(5)
         );
         assert_eq!(newest_handoff(&[n(9, Kind::Question)]), None);
+    }
+
+    /// hgl-ai#1129: a provider's short flag value (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`)
+    /// must not corrupt the session id a turn records; the saved id resumes unchanged.
+    #[test]
+    fn a_short_flag_value_leaves_the_saved_session_id_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = hgl_ai_tree::TaskFile {
+            seat: Seat::new("w32").unwrap(),
+            repo: "hgl-ai".into(),
+            issue: 1129,
+            review: false,
+            head: None,
+            branch: Some("codex/q1129-fix".into()),
+            base: "origin/main".into(),
+            main: None,
+            start: "c".repeat(40),
+            created_at: "20261205T000000Z".into(),
+            conflicts: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            handoff_seq: None,
+            assign_done_seq: None,
+            local_branch: None,
+        };
+        hgl_ai_tree::write_task(dir.path(), &task).unwrap();
+        // The masker a provider launch builds: every secret-shaped value of the provider
+        // goes through `Masker::add`, the flag `0` among them.
+        let mut masker = proc::Masker::default();
+        masker.add(b"0");
+        masker.add(b"fake-token-123456789");
+        let id = "16ce0b0c-0d4f-4a1e-8f0a-9d3e5f7a1bc0";
+        let mut parser = Parser::new(Runtime::Claude);
+        for line in [
+            format!(r#"{{"type":"system","session_id":"{id}"}}"#),
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{id}"}}"#
+            ),
+        ] {
+            parser.line(&masker.line(&line));
+        }
+        let parsed = parser.finish(true, "");
+        assert_eq!(
+            parsed.session_id.as_deref(),
+            Some(id),
+            "the stream reached the parser intact"
+        );
+        save_session(dir.path(), "claude", parsed.session_id.as_deref().unwrap()).unwrap();
+        let saved = hgl_ai_tree::read_task(dir.path()).unwrap().sessions["claude"].clone();
+        assert_eq!(saved, id, "the saved id is the session's id");
+        let resolved = hgl_ai_config::Resolved {
+            runtime: Runtime::Claude,
+            profile: None,
+            family: hgl_ai_proto::Family::Claude,
+            model: "claude-opus-5-5".into(),
+            effort: None,
+        };
+        let writable: Vec<PathBuf> = Vec::new();
+        let input = TurnInput {
+            prompt: "P",
+            resolved: &resolved,
+            resume: Some(&saved),
+            cwd: dir.path(),
+            writable: &writable,
+            capture: false,
+        };
+        let args: Vec<String> = adapter::command(Path::new("claude"), &input)
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[at + 1], id, "--resume carries the saved id unchanged");
     }
 
     /// hgl-ai#55: a kept tree's class follows the newest record, and the handoff that moved
@@ -817,11 +922,19 @@ impl<B: BusApi> Bridge<B> {
                         let candidate = branch.clone();
                         let task_issue = task.issue;
                         let prs = named_prs(&job.notes, &repo);
+                        let registered = file.branch.clone();
                         let proof = tokio::task::spawn_blocking(move || {
-                            candidate_head(lookup.as_ref(), &repo, task_issue, &candidate, &prs)
+                            adoption_proof(
+                                lookup.as_ref(),
+                                &repo,
+                                task_issue,
+                                &candidate,
+                                &prs,
+                                registered.as_deref(),
+                            )
                         })
                         .await;
-                        if let Ok(Ok(Some(head))) = proof {
+                        if let Ok(Some(proof)) = proof {
                             let key = self.trees.record(&dir, &file, 0).key();
                             let size_dir = dir.clone();
                             let size = tokio::task::spawn_blocking(move || {
@@ -842,9 +955,11 @@ impl<B: BusApi> Bridge<B> {
                             let (trees, d, mut f, b) =
                                 (self.trees.clone(), dir.clone(), file.clone(), branch);
                             match tokio::task::spawn_blocking(move || {
-                                trees
-                                    .adopt_branch(&d, &mut f, &b, &head)
-                                    .map(|adopted| (adopted, f))
+                                match proof {
+                                    Adoption::Pr(head) => trees.adopt_branch(&d, &mut f, &b, &head),
+                                    Adoption::Merged => trees.follow_branch(&d, &mut f, &b),
+                                }
+                                .map(|adopted| (adopted, f))
                             })
                             .await
                             {
@@ -1314,11 +1429,19 @@ impl<B: BusApi> Bridge<B> {
             let candidate = branch.clone();
             let task_issue = task.issue;
             let prs = named_prs(&job.notes, &repo);
+            let registered = f.branch.clone();
             let proof = tokio::task::spawn_blocking(move || {
-                candidate_head(lookup.as_ref(), &repo, task_issue, &candidate, &prs)
+                adoption_proof(
+                    lookup.as_ref(),
+                    &repo,
+                    task_issue,
+                    &candidate,
+                    &prs,
+                    registered.as_deref(),
+                )
             })
             .await;
-            if let Ok(Ok(Some(head))) = proof {
+            if let Ok(Some(proof)) = proof {
                 let key = self.trees.record(&dir, f, 0).key();
                 let size_dir = dir.clone();
                 let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
@@ -1328,9 +1451,13 @@ impl<B: BusApi> Bridge<B> {
                 if let Ok(_shared) = FileLock::registry(self.trees.layout().root(), &key).await {
                     let (trees, d, mut updated) = (self.trees.clone(), dir.clone(), f.clone());
                     if let Ok(Ok((true, adopted))) = tokio::task::spawn_blocking(move || {
-                        trees
-                            .adopt_branch(&d, &mut updated, &branch, &head)
-                            .map(|adopted| (adopted, updated))
+                        match proof {
+                            Adoption::Pr(head) => {
+                                trees.adopt_branch(&d, &mut updated, &branch, &head)
+                            }
+                            Adoption::Merged => trees.follow_branch(&d, &mut updated, &branch),
+                        }
+                        .map(|adopted| (adopted, updated))
                     })
                     .await
                     {

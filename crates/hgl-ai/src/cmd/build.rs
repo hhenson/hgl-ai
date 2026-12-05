@@ -752,6 +752,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         } else {
             local_trigger(a.pr_base, status.as_deref() == Some(""))
         },
+        gate: false,
         env: driver::build_env(&id, &ws),
         cargo,
         log_dir: run_dir.clone(),
@@ -884,6 +885,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         verdict: None,
+        full: false,
         reply_to: reply.clone(),
         notify: a.notify.clone(),
         requester: requester(Some(&cfg)),

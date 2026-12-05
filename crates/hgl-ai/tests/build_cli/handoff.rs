@@ -33,6 +33,7 @@ async fn setup(tag: &str) -> (Hub, Bus, BuildJob) {
         recipe_rev: None,
         keep_going: false,
         verdict: None,
+        full: false,
         notify: None,
         requester: "controller".into(),
     };

@@ -196,6 +196,9 @@ enum Fetch {
     Offline,
     Stage(std::path::PathBuf),
     NoSources,
+    /// The fetch stages nothing and the gate preflight finds the builder's Cargo cache
+    /// incomplete, as a macOS profiled builder may (hgl-ai#1073).
+    CacheMiss,
 }
 
 impl Executor for OfflineFetch {
@@ -243,7 +246,7 @@ impl Executor for OfflineFetch {
             .extend(sources.iter().map(|s| s.name.clone()));
         match &self.fetch {
             Fetch::Offline => {}
-            Fetch::NoSources => return Ok(Vec::new()),
+            Fetch::NoSources | Fetch::CacheMiss => return Ok(Vec::new()),
             Fetch::Stage(dir) => {
                 return Ok(sources
                     .iter()
@@ -261,6 +264,14 @@ impl Executor for OfflineFetch {
                 .into(),
         )
     }
+    fn gate_preflight(
+        &self,
+        _: &hgl_ai_build::exec::Workspace,
+        _: &Path,
+        _: &hgl_ai_build::exec::Cancel,
+    ) -> Option<String> {
+        matches!(self.fetch, Fetch::CacheMiss).then(|| hgl_ai_build::store::CARGO_CACHE_MISS.into())
+    }
     fn run_step(
         &self,
         ws: &hgl_ai_build::exec::Workspace,
@@ -269,8 +280,8 @@ impl Executor for OfflineFetch {
         cancel: &hgl_ai_build::exec::Cancel,
     ) -> hgl_ai_build::exec::StepRun {
         assert!(
-            !matches!(self.fetch, Fetch::Offline),
-            "step {} ran after a failed dependency fetch",
+            !matches!(self.fetch, Fetch::Offline | Fetch::CacheMiss),
+            "step {} ran after a failed dependency fetch or gate preflight",
             step.name
         );
         self.inner.run_step(ws, step, log, cancel)
@@ -376,6 +387,62 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         "{reason}"
     );
     assert_eq!(ex.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// hgl-ai#1073 (r16 on #1118): a full gate build chooses no step by path, and still runs
+/// the gate preflight. A builder cache the steps would miss offline is not run, never a
+/// failure, and no step runs.
+#[test]
+fn a_full_gate_build_runs_the_gate_preflight() {
+    use hgl_ai_build::driver::{self, Meta, Options, Trigger};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let ex = OfflineFetch {
+        inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
+        fetched: Default::default(),
+        fetch: Fetch::CacheMiss,
+        asked: Default::default(),
+    };
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        builder_job: true,
+        ..Meta::default()
+    };
+    let opts = Options {
+        trigger: Trigger::Full,
+        gate: true,
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(d.summary.status, BuildStatus::NotRun, "{:?}", d.summary);
+    assert_eq!(
+        d.summary.reason.as_deref(),
+        Some(hgl_ai_build::store::CARGO_CACHE_MISS)
+    );
+    assert!(d.summary.steps.is_empty());
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].

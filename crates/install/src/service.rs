@@ -766,6 +766,27 @@ pub fn handover(sys: &dyn System, s: Service) -> Result<()> {
     ab_units::handover(sys, s)
 }
 
+/// The running `s` (the bridge or the builder) as process `pid` saw its binary replaced
+/// (hgl-ai#1136): on Linux, start its other unit with this one's definition and drop-ins
+/// and hand over to it as an install does (hgl-ai#176, hgl-ai#1122); this process then
+/// gets SIGHUP. An error changes nothing the caller relies on: it drains and exits for its
+/// service manager to restart it.
+pub fn hand_over_on_upgrade(sys: &dyn System, s: Service, pid: u32) -> Result<()> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return Err(other(format!(
+            "no second {} unit on this system",
+            s.short()
+        )));
+    }
+    let _lock = ab_units::lock(sys, s)?;
+    ab_units::hand_over(sys, s, pid)
+}
+
+/// [`hand_over_on_upgrade`] for the bridge.
+pub fn hand_over_bridge(sys: &dyn System, pid: u32) -> Result<()> {
+    hand_over_on_upgrade(sys, Service::Bridge, pid)
+}
+
 /// The selected unit of `s` and its process, for doctor (Linux A/B units).
 pub(crate) fn service_detail(sys: &dyn System, s: Service) -> Option<String> {
     if sys.env().os == Os::Linux && ab_units::paired(s) {

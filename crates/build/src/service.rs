@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
+use hgl_ai_bus::upgrade::fired;
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, StepStatus, Summary, verdict_platform,
 };
@@ -365,7 +366,8 @@ pub async fn serve(
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
     let (_never, handover) = watch::channel(false);
-    serve_with_handover(bus, lanes, settings, shutdown, handover).await
+    let (_never_drain, drain) = watch::channel(false);
+    serve_with(bus, lanes, settings, shutdown, handover, drain).await
 }
 
 /// [`serve`], and hand the lanes over when `handover` turns true (SIGHUP, hgl-ai#1122):
@@ -376,7 +378,36 @@ pub async fn serve_with_handover(
     lanes: Vec<Arc<Lane>>,
     settings: Settings,
     shutdown: watch::Receiver<bool>,
+    handover: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
+    let (_never, drain) = watch::channel(false);
+    serve_with(bus, lanes, settings, shutdown, handover, drain).await
+}
+
+/// [`serve`], and once `drain` turns true take no new job, let the running ones finish
+/// and publish, then stop as on `shutdown` (hgl-ai#1136: a replaced binary restarts the
+/// builder between jobs, never mid-job). A `shutdown` while draining still cancels them.
+pub async fn serve_draining(
+    bus: Arc<Bus>,
+    lanes: Vec<Arc<Lane>>,
+    settings: Settings,
+    shutdown: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
+    let (_never, handover) = watch::channel(false);
+    serve_with(bus, lanes, settings, shutdown, handover, drain).await
+}
+
+/// [`serve_with_handover`] and [`serve_draining`] in one: a handover (SIGHUP) and a drain
+/// (a replaced binary the service manager cannot hand over). A handover requested while
+/// draining keeps the running builds and hands the label over.
+pub async fn serve_with(
+    bus: Arc<Bus>,
+    lanes: Vec<Arc<Lane>>,
+    settings: Settings,
+    shutdown: watch::Receiver<bool>,
     mut handover: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
     let (deadline_tx, deadline) = watch::channel(Handing::No);
     let announce = {
@@ -415,8 +446,8 @@ pub async fn serve_with_handover(
     let mut tasks = tokio::task::JoinSet::new();
     for lane in lanes {
         let (bus, settings, rx) = (bus.clone(), settings.clone(), all_rx.clone());
-        let deadline = deadline.clone();
-        tasks.spawn(async move { lane_loop(bus, lane, settings, rx, deadline).await });
+        let (deadline, drain) = (deadline.clone(), drain.clone());
+        tasks.spawn(async move { lane_loop(bus, lane, settings, rx, deadline, drain).await });
     }
     let mut first_err = None;
     while let Some(t) = tasks.join_next().await {
@@ -495,6 +526,7 @@ async fn lane_loop(
     settings: Settings,
     outer: watch::Receiver<bool>,
     mut handing: watch::Receiver<Handing>,
+    mut drain: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
     // One builder takes a label's jobs, before anything is cleaned, connected or fetched:
     // a `flock` on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
@@ -811,7 +843,7 @@ async fn lane_loop(
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
     while let Some(inbox) = inbox.as_mut() {
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || *drain.borrow() {
             break;
         }
         while jobs.try_join_next().is_some() {}
@@ -827,12 +859,14 @@ async fn lane_loop(
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 _ = idle.notified() => {}
                 _ = shutdown.changed() => {}
+                () = fired(&mut drain) => {}
             }
             continue;
         }
         let got = tokio::select! {
             r = inbox.fetch(1, Duration::from_secs(2)) => r,
             _ = shutdown.changed() => continue,
+            () = fired(&mut drain) => continue,
         };
         let deliveries = match got {
             Ok(d) => d,
@@ -1014,6 +1048,17 @@ async fn lane_loop(
                 lane.busy.fetch_sub(1, Ordering::SeqCst);
                 idle.notify_one();
             });
+        }
+    }
+    // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
+    // shutdown (or a lost lease) comes before they do; a handover keeps them running.
+    if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
+        tracing::info!(builder = %lane.label, running = jobs.len(), "draining: finishing running builds");
+        loop {
+            tokio::select! {
+                j = jobs.join_next() => if j.is_none() { break },
+                _ = shutdown.changed() => break,
+            }
         }
     }
     let handing_over = handover.load(Ordering::SeqCst)
@@ -1580,13 +1625,15 @@ async fn execute_job(
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            trigger: if job.verdict.is_some() {
+            // A full verdict runs every step; a gate build otherwise chooses by path.
+            trigger: if job.verdict.is_some() && !job.full {
                 driver::Trigger::PullRequest {
                     base: ws.base_sha.clone(),
                 }
             } else {
                 driver::Trigger::Full
             },
+            gate: job.verdict.is_some(),
             env: driver::build_env(&job.id, &ws),
             cargo: lease
                 .as_ref()

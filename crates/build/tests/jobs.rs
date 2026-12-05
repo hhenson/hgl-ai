@@ -74,6 +74,8 @@ struct Rig {
     stop: tokio::sync::watch::Sender<bool>,
     /// SIGHUP: hand the lanes over (hgl-ai#1122).
     hup: tokio::sync::watch::Sender<bool>,
+    /// The binary replaced (hgl-ai#1136): finish the running jobs, take no new one.
+    drain: tokio::sync::watch::Sender<bool>,
     svc: Option<tokio::task::JoinHandle<Result<(), service::ServiceError>>>,
     cfg: hgl_ai_config::Config,
     settings: Settings,
@@ -258,13 +260,15 @@ impl Rig {
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
         let (hup, hup_rx) = tokio::sync::watch::channel(false);
+        let (drain, drain_rx) = tokio::sync::watch::channel(false);
         let lane = lanes[0].clone();
-        let svc = tokio::spawn(service::serve_with_handover(
+        let svc = tokio::spawn(service::serve_with(
             svc_bus,
             lanes,
             settings.clone(),
             rx,
             hup_rx,
+            drain_rx,
         ));
         Some(Rig {
             lane,
@@ -280,6 +284,7 @@ impl Rig {
             heads: [heads[0].clone(), heads[1].clone()],
             stop,
             hup,
+            drain,
             svc: Some(svc),
         })
     }
@@ -297,6 +302,7 @@ impl Rig {
             recipe_rev: None,
             keep_going: false,
             verdict: None,
+            full: false,
             reply_to: reply_seat(id).unwrap_or_else(|_| Seat::new("r-x").unwrap()),
             notify: None,
             requester: "w1".into(),
@@ -825,6 +831,71 @@ time = "2m"
     r.stop().await;
 }
 
+/// hgl-ai#1073: a full gate build runs a step whose paths the change does not touch and
+/// writes its pass, marked `scope=full`, in the full key. The gate build of the same pair
+/// leaves that step out by path, and its pass is not full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_verdict_runs_a_step_the_change_does_not_touch() {
+    use hgl_ai_proto::build::{
+        StepSelection, StepStatus, VerdictValue, VerdictWord, full_verdict_key, new_build_id,
+    };
+
+    let Some(r) = Rig::start().await else { return };
+    // The change from heads[0] to heads[1] touches only f.txt.
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "test -f f.txt"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "integration"
+run = "true"
+paths = ["other/**"]
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let rev = recipe_rev(&r).await;
+
+    let by_path = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    send_pr(&r, &by_path).await;
+    let s = r.receipt(&by_path.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Skipped);
+    assert_eq!(it.selection, Some(StepSelection::Unrelated));
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let v = VerdictValue::parse(&v.unwrap()).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass);
+    assert!(!v.full, "a pass chosen by path is never full: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("skipped: integration"));
+
+    let mut full = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    full.full = true;
+    send_pr(&r, &full).await;
+    let s = r.receipt(&full.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Pass);
+    assert_eq!(it.selection, Some(StepSelection::Full));
+    let key = full_verdict_key("demo", 7, mine(), &r.heads[1], &r.heads[0], rev);
+    let text = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let v = VerdictValue::parse(&text).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass, "{text}");
+    assert!(v.full && v.reason.is_none(), "{text}");
+    assert_eq!(v.id.as_ref(), Some(&full.id));
+    assert_eq!(r.bus.state_get(&key).await.unwrap().unwrap().value, text);
+    // The path-chosen verdict stays as it was.
+    let (_, kept) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&kept.unwrap()).unwrap().id.as_ref(),
+        Some(&by_path.id)
+    );
+    r.stop().await;
+}
+
 /// r1 on #56: build ids order nothing. A seat's bogus build, or one stamped in the future,
 /// for another pair writes another key; one for the same pair finds its `pass` final; two
 /// builds asked in the same second each keep their own; `running` is bounded.
@@ -1332,6 +1403,73 @@ async fn one_builder_per_label() {
     assert!(err.contains("lab1"), "{err}");
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
     r.stop().await;
+}
+
+/// hgl-ai#1136, the jobs abandoned on hgl-ai#810 (2026-12-03): a builder whose binary is
+/// replaced mid-job finishes and publishes that job, takes no new one, then stops on its
+/// own; the next builder (the new binary) takes the job that waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_binary_restarts_the_builder_between_jobs() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "check"
+run = 'echo started >> "$HGL_AI_BUILD_DIR/trace"; while [ ! -e "$HGL_AI_BUILD_DIR/release" ]; do sleep 0.05; done; test -f f.txt'
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
+    let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
+    r.send(&running).await;
+    let jobs = r.root.join("work/builder/jobs");
+    let build = || {
+        std::fs::read_dir(&jobs)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("build"))
+            .find(|b| b.join("trace").exists())
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while build().is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the step did not start");
+    // One slot: the second job waits in the inbox while the first runs.
+    r.send(&waiting).await;
+    r.drain.send(true).unwrap();
+    let svc = r.svc.take().unwrap();
+    assert!(!svc.is_finished(), "the builder stopped mid-job");
+    std::fs::write(build().unwrap().join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .expect("the drained builder did not stop")
+        .unwrap()
+        .unwrap();
+    let receipt = r.receipt(&running.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    assert!(
+        store::run_get(&r.bus, &waiting.id).await.unwrap().is_none(),
+        "the draining builder took a new job"
+    );
+    // The waiting job needs no release.
+    let plain = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
+    store::recipe_put(&r.bus, plain, None).await.unwrap();
+    let (tx, next) = r.second();
+    assert_eq!(r.receipt(&waiting.id).await.status, BuildStatus::Pass);
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The first job ran once, under the first builder.
+    let summary = store::run_get(&r.bus, &running.id).await.unwrap().unwrap();
+    assert_eq!(summary.status, BuildStatus::Pass);
 }
 
 /// Finding 5 across hosts: a lease another host holds keeps this one out; one a gone

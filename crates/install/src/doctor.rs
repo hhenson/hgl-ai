@@ -3,7 +3,7 @@
 //! enforce role boundaries lets `hub boundary` write) and never spends a model turn.
 
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::{InboxCheck, InboxCheckResult};
@@ -112,6 +112,7 @@ pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod recipes;
 use recipes::checks as recipe_checks;
+pub use recipes::{ForgeFiles, MainFile};
 mod separation;
 mod single_user;
 mod train;
@@ -153,6 +154,15 @@ async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str)
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
+    run_with(sys, hub, None).await
+}
+
+/// [`run`], with the recipe drift check reading each source through `files`.
+pub async fn run_with(
+    sys: &dyn System,
+    hub: &impl Hub,
+    files: Option<&dyn ForgeFiles>,
+) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
     if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
@@ -1344,43 +1354,19 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
     }
-    let Some(gh) = tool("gh") else {
-        out.push(Check::fail("gh", "not on PATH", "install gh"));
-        return out;
-    };
-    if gh_token.is_none() && (token_file.is_some() || !env.probe_credentials.github()) {
-        out.push(Check::fail(
-            "gh",
-            "no credential for unattended gh (operator commands can use the keyring)",
-            "configure the fleet bot credential",
-        ));
-        return out;
+    let gh = authenticated_gh(
+        sys,
+        tool("gh"),
+        token_file.is_some(),
+        gh_token.as_deref(),
+        env.probe_credentials.github(),
+        &mut out,
+    );
+    // Each recipe source is read through the forge port, wherever it resolves (#839).
+    if let (Some(cfg), Some(files)) = (&cfg, files) {
+        out.extend(recipe_checks(hub, cfg, files).await);
     }
-    let auth = Cmd::unattended(gh.display().to_string())
-        .env("GH_PROMPT_DISABLED", "1")
-        .args(["auth", "status"])
-        .timeout(PROBE);
-    let auth = match &gh_token {
-        Some(t) => auth.env("GH_TOKEN", t.clone()),
-        None => auth,
-    };
-    let check = match sys.query(&auth) {
-        Ok(o) if o.ok() => Check::ok("gh", format!("{} (authenticated)", gh.display())),
-        Ok(o) if o.timed_out => Check::new("gh", Level::Warn, "`gh auth status` timed out", None),
-        _ if token_file.is_some() => Check::fail(
-            "gh",
-            "`gh auth status` failed with the token in [github] token_file",
-            "renew the token",
-        ),
-        _ => Check::fail("gh", "`gh auth status` failed", "`gh auth login`"),
-    };
-    let authenticated = check.level == Level::Ok;
-    out.push(check);
-    if authenticated && let Some(cfg) = &cfg {
-        out.extend(recipe_checks(sys, hub, cfg, &gh, gh_token.as_deref()).await);
-    }
-    if authenticated
-        && let (Some(cfg), Some(token)) = (&cfg, gh_token)
+    if let (Some(gh), Some(cfg), Some(token)) = (&gh, &cfg, gh_token)
         && cfg
             .github
             .repos
@@ -1388,7 +1374,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
     {
         match cfg.resolve_forge_repo("hgl-ai") {
-            Ok(resolved) => out.push(github_tier_labels(sys, &gh, &resolved.owner, token)),
+            Ok(resolved) => out.push(github_tier_labels(sys, gh, &resolved.owner, token)),
             Err(_) => out.push(Check::fail(
                 "github tier labels",
                 "could not resolve the hgl-ai forge owner",
@@ -1397,6 +1383,50 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         }
     }
     out
+}
+
+/// Checks `gh` on PATH and its authentication; the path when it is ready for unattended use.
+fn authenticated_gh(
+    sys: &dyn System,
+    gh: Option<PathBuf>,
+    token_file: bool,
+    gh_token: Option<&str>,
+    keyring_allowed: bool,
+    out: &mut Vec<Check>,
+) -> Option<PathBuf> {
+    let Some(gh) = gh else {
+        out.push(Check::fail("gh", "not on PATH", "install gh"));
+        return None;
+    };
+    if gh_token.is_none() && (token_file || !keyring_allowed) {
+        out.push(Check::fail(
+            "gh",
+            "no credential for unattended gh (operator commands can use the keyring)",
+            "configure the fleet bot credential",
+        ));
+        return None;
+    }
+    let auth = Cmd::unattended(gh.display().to_string())
+        .env("GH_PROMPT_DISABLED", "1")
+        .args(["auth", "status"])
+        .timeout(PROBE);
+    let auth = match gh_token {
+        Some(t) => auth.env("GH_TOKEN", t),
+        None => auth,
+    };
+    let check = match sys.query(&auth) {
+        Ok(o) if o.ok() => Check::ok("gh", format!("{} (authenticated)", gh.display())),
+        Ok(o) if o.timed_out => Check::new("gh", Level::Warn, "`gh auth status` timed out", None),
+        _ if token_file => Check::fail(
+            "gh",
+            "`gh auth status` failed with the token in [github] token_file",
+            "renew the token",
+        ),
+        _ => Check::fail("gh", "`gh auth status` failed", "`gh auth login`"),
+    };
+    let authenticated = check.level == Level::Ok;
+    out.push(check);
+    authenticated.then_some(gh)
 }
 
 // The lander's private config is readable by the installed helper.
@@ -3505,6 +3535,63 @@ base = "https://api.kimi.example.test/coding/v1"
                 assert!(!result.line().contains("github_pat_example"));
             }
         }
+    }
+
+    /// The recipe drift check reads through the forge port it is given, so a host whose
+    /// recipe sources are on a Forgejo profile checks them with no `gh` at all (#839).
+    #[tokio::test]
+    async fn recipe_sources_are_read_through_the_port_without_gh() {
+        struct Files;
+        impl ForgeFiles for Files {
+            fn main_file<'a>(
+                &'a self,
+                _: &'a Config,
+                repo: &'a str,
+                path: &'a str,
+            ) -> MainFile<'a> {
+                let out = (repo, path) == ("hgl-ai", "recipes/hgl-ai.toml");
+                Box::pin(async move { Ok(out.then(|| b"active\n".to_vec())) })
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        f.tools.borrow_mut().remove("gh");
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.github.owner = hgl_ai_config::default_legacy_owner();
+        cfg.github.legacy_presence = Default::default();
+        cfg.github.repos = vec!["hgl-ai".into()];
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("mirror".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "mirror".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "fixture-owner".into(),
+                    web_base: "https://forge.example.test".into(),
+                    api_base: "https://forge.example.test/api/v1".into(),
+                    clone_url: "https://forge.example.test/{owner}/{repo}.git".into(),
+                },
+            )]),
+            repos: std::collections::BTreeMap::new(),
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let hub = FakeHub {
+            active_recipes: vec![crate::hub::ActiveRecipe {
+                repo: "hgl-ai".into(),
+                content: b"active\n".to_vec(),
+                revision: 3,
+            }],
+            ..FakeHub::up()
+        };
+
+        let checks = run_with(&f, &hub, Some(&Files)).await;
+        assert_eq!(check(&checks, "gh").unwrap().level, Level::Fail);
+        let recipe = check(&checks, "recipe hgl-ai").unwrap();
+        assert_eq!(recipe.level, Level::Ok, "{}", recipe.line());
+        assert!(recipe.detail.contains("revision 3 matches hgl-ai main"));
+        // Without a port the check is not made.
+        let checks = run(&f, &hub).await;
+        assert!(check(&checks, "recipe hgl-ai").is_none());
     }
 
     /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).

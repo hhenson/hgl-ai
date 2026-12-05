@@ -209,7 +209,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
     `mode = drain` drains every builder. A shutdown cancels running builds and returns
-    their jobs to the inbox. On restart a builder marks its abandoned running jobs
+    their jobs to the inbox. A replaced binary does not: the builder takes no new job,
+    lets the running ones finish and publish, then exits 75 and the service manager
+    starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
+    the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
     `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
   - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
@@ -250,6 +253,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     reports, a step whose `needs step:` prerequisite failed (or was skipped for that
     reason) is skipped with its reason, and the summary counts passed, failed and skipped
     steps. The failed step still makes the verdict `fail`.
+  - A full verdict (hgl-ai#1073): a gate job with `full` runs every step of the recipe
+    for its platform, none left out by path. It writes its verdict in the full key
+    (`<pair>` over `<head> <main> r<rev> full`) with `scope=full` after `tree`. Only a
+    build in which no step was chosen or left out by path is marked so; a path-chosen
+    pass never counts as full, and a full verdict never fills the gate's key. A job
+    with `full` and no verdict is refused.
   - It writes `HGL_VERDICTS/verdict.<repo>.<pr>.<name>.<pair>` and, until cutover, the same key in
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and

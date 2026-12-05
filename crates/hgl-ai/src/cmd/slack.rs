@@ -12,7 +12,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Sub {
-    /// Run the Slack Q&A system service.
+    /// Run the Slack Q&A system service; when the binary is replaced, acknowledge the
+    /// work in progress and exit 75 for a restart.
     Run,
 }
 
@@ -39,6 +40,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 credential.role() == Some("slack"),
                 "Slack needs its own hub user"
             );
+            // A replaced binary: acknowledge what is in progress, then restart (hgl-ai#1136).
+            let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+            let stop = async move { hgl_ai_bus::upgrade::fired(&mut replaced).await };
             Box::pin(hgl_ai_slack::run(
                 &cfg.hub.url,
                 credential,
@@ -47,9 +51,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 console.origin(),
                 cfg.owner.timezone,
                 &expand("~/.config/hgl-ai")?,
+                stop,
             ))
             .await?;
+            // `run` returns only once stopped.
+            Ok(hgl_ai_bus::upgrade::EXIT_RESTART)
         }
     }
-    Ok(super::EXIT_OK)
 }

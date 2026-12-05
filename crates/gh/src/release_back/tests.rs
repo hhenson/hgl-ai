@@ -4678,11 +4678,15 @@ async fn fence_before_transfer_blocks_empty_and_existing_writes_before_lock_move
 /// A transition claim that expires while its first fork-epoch push is pending MUST NOT retry
 /// against or overwrite a successor claimant's epoch; the winner's record write and public-ref
 /// update MUST both succeed.
+///
+/// The expiry is scripted, not waited out: the test removes the paused claimant's claim with
+/// the recovery snapshot API (`Bus::lock_snapshot` + `LockSnapshot::release_unchanged`), which
+/// stands in for the bucket TTL and leaves exactly the state an expiry does (the key gone, the
+/// holder's next refresh `LeaseLost`, a successor's claim a later generation). The hub keeps its
+/// default `locks_max_age`, so no lease can expire under scheduler load (hgl-ai#945).
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
-    use std::time::Duration;
-
     use super::git::ReleaseWorkspace;
     use super::store::lease_key;
     use crate::Error;
@@ -4711,21 +4715,18 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
         "stale claim must leave winner's fork epoch untouched"
     );
 
-    // 2. Live JetStream with `locks_max_age = 1s`: pause Claimant 1's first fork-epoch push
-    //    past the claim TTL, let Claimant 2 complete takeover on the same fork endpoint, then
-    //    resume Claimant 1. Claimant 1 MUST fail with `Error::LeaseLost` without overwriting
-    //    Claimant 2's fork epoch, and BOTH Claimant 2's record write AND public-ref push succeed!
+    // 2. Live JetStream: pause Claimant 1's first fork-epoch push, expire its transition claim
+    //    deterministically (delete it at its revision, the state a TTL expiry leaves behind),
+    //    let Claimant 2 complete takeover on the same fork endpoint, then resume Claimant 1.
+    //    Claimant 1 MUST fail with `Error::LeaseLost` without overwriting Claimant 2's fork
+    //    epoch, and BOTH Claimant 2's record write AND public-ref push succeed!
     let Some(hub) = crate::live_tests::hub() else {
         return;
     };
     let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
         .await
         .unwrap();
-    bus.provision_with(hgl_ai_bus::ProvisionOptions {
-        locks_max_age: Duration::from_secs(1),
-    })
-    .await
-    .unwrap();
+    bus.provision().await.unwrap();
     let store = BusReleaseStore::new(&bus);
 
     let fork = GitFixture::new("claim-ttl-fork");
@@ -4770,21 +4771,18 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
     });
 
     // Wait until Claimant 1 has acquired the transition claim and is paused right before its
-    // first fork-epoch Git push, then wait for Claimant 1's claim to expire past `locks_max_age = 1s`.
+    // first fork-epoch Git push, then remove the claim the way a TTL expiry would: the key
+    // gone at the revision Claimant 1 last refreshed, so its next refresh fails `LeaseLost`.
     entered_rx.await.unwrap();
-    let expiry_deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while bus
-        .lock_get(&super::store::claim_key("claim-ttl"))
+    let claim_snapshot = bus
+        .lock_snapshot(&super::store::claim_key("claim-ttl"))
         .await
         .unwrap()
-        .is_some()
-    {
-        assert!(
-            std::time::Instant::now() < expiry_deadline,
-            "claimant-1 transition claim did not expire within 10s"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        .expect("claimant-1 holds the transition claim while paused");
+    assert!(
+        claim_snapshot.release_unchanged().await.unwrap(),
+        "the paused transition claim must still be claimant-1's"
+    );
 
     // Claimant 2 acquires the expired transition claim and completes takeover cleanly.
     let l2 = store
@@ -5726,5 +5724,133 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
             .unwrap(),
         succ_hub_epoch,
         "post-snapshot revalidation must prevent overwriting successor's HGL_BUILD epoch"
+    );
+}
+
+/// A short linked page then a full unlinked one: the page-number fallback counts every page
+/// fetched, so it asks for page 3, not page 2 again (#1116 r6). Both Forgejo loops: the
+/// closed pull request scan and the comment read.
+#[tokio::test]
+async fn forgejo_fallback_after_a_linked_short_page_asks_for_the_next_page_number() {
+    use std::sync::Arc;
+
+    let sha = "c".repeat(40);
+    let api = "/forge/api/v1/repos/acme/alpha";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = seen.clone();
+    let pr = |number: u64, merged: bool, sha: Option<&str>| {
+        serde_json::json!({
+            "number": number,
+            "title": format!("PR {number}"),
+            "merged": merged,
+            "merge_commit_sha": sha,
+        })
+    };
+    let comment = |body: &str| serde_json::json!({ "body": body });
+    let unmerged =
+        |from: u64| -> Vec<_> { (from..from + 50).map(|n| pr(n, false, None)).collect() };
+    let pulls =
+        |page: u32| format!("{api}/pulls?state=closed&sort=recentupdate&limit=50&page={page}");
+    let comments = |page: u32| format!("{api}/issues/42/comments?limit=50&page={page}");
+    let routes: Vec<(String, Option<String>, String)> = vec![
+        (
+            pulls(1),
+            Some(pulls(2)),
+            serde_json::json!([pr(7, false, None)]).to_string(),
+        ),
+        (pulls(2), None, serde_json::json!(unmerged(100)).to_string()),
+        (
+            pulls(3),
+            None,
+            serde_json::json!([pr(42, true, Some(&sha))]).to_string(),
+        ),
+        (
+            comments(1),
+            Some(comments(2)),
+            serde_json::json!([comment("first")]).to_string(),
+        ),
+        (
+            comments(2),
+            None,
+            serde_json::json!(
+                (0..50)
+                    .map(|i| comment(&format!("noise {i}")))
+                    .collect::<Vec<_>>()
+            )
+            .to_string(),
+        ),
+        (
+            comments(3),
+            None,
+            serde_json::json!([comment(
+                "[agy] Ready: alpha#42 at 11111111. Seat w17, family gemini."
+            )])
+            .to_string(),
+        ),
+    ];
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+            log.lock().unwrap().push(path.clone());
+            let reply = match routes.iter().find(|(p, _, _)| *p == path) {
+                Some((_, link, body)) => {
+                    let link = link
+                        .as_ref()
+                        .map(|l| format!("Link: <http://{addr}{l}>; rel=\"next\"\r\n"))
+                        .unwrap_or_default();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                None => {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_owned()
+                }
+            };
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let forgejo = ForgejoProvider::new(
+        "acme".into(),
+        format!("http://{addr}/forge/api/v1"),
+        "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
+        Some("test-forge-secret".into()),
+    )
+    .unwrap();
+    // No pull request number in the subject: the closed pull request scan finds it.
+    let hints = vec![MergeCommitHint {
+        sha: sha.clone(),
+        subject: "Release alpha".into(),
+        message: "Release alpha".into(),
+    }];
+    let map = forgejo.merged_pull_requests("alpha", &hints).await.unwrap();
+    let found = map.get(&sha).expect("PR 42 found on page 3");
+    assert_eq!(found.number, Some(42));
+    assert_eq!(found.author_seats, vec!["w17".to_string()]);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            pulls(1),
+            pulls(2),
+            pulls(3),
+            comments(1),
+            comments(2),
+            comments(3)
+        ],
+        "each page is asked for once, in order"
     );
 }

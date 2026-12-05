@@ -388,6 +388,11 @@ impl Auth {
         }
     }
 
+    /// Queue nothing more: the queued writes finish and the writer ends (a stop).
+    pub fn detach(&self) {
+        self.persist.lock().expect("persist").take();
+    }
+
     /// Take the sessions kept on the hub (a restart), then send every change there.
     /// Sessions made before the hub answered are written now.
     pub fn attach(

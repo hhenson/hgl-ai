@@ -89,6 +89,30 @@ impl EventKind {
     }
 }
 
+/// The responders hub.md names ("Events and who listens"), plus the state projector:
+/// the provisioning makes each its own durable [`responder_consumer`], so an event
+/// published while a responder is away waits there and is delivered once when the
+/// responder reads it (hub.md §6). A responder whose service does not exist yet
+/// (the forge adaptor, the usage service, the notifier, the state projector) has its
+/// durable waiting for it.
+pub const EVENT_RESPONDERS: [&str; 10] = [
+    "coordinator",
+    "console",
+    "controller",
+    "notifier",
+    "pin-updater",
+    "recipe-refresher",
+    "watcher",
+    "forge-adaptor",
+    "usage-service",
+    "state-projector",
+];
+
+/// A responder's durable consumer name on `HGL_EVENTS`: `ev-<responder>`.
+pub fn responder_consumer(name: &str) -> String {
+    format!("ev-{name}")
+}
+
 /// The publisher's stamp: a seat, or a service (the forge adaptor, the usage service,
 /// the watcher, the scheduler, a host). 1 to 63 lowercase letters, digits or `._-`,
 /// starting with a letter.
@@ -297,6 +321,28 @@ mod tests {
             }
             .check()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn responders_have_distinct_subject_safe_consumers() {
+        let mut names = Vec::new();
+        for r in EVENT_RESPONDERS {
+            let c = responder_consumer(r);
+            assert!(
+                c.len() > 3
+                    && c.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "{r}"
+            );
+            names.push(c);
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            EVENT_RESPONDERS.len(),
+            "one durable per responder"
         );
     }
 

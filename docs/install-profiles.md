@@ -426,6 +426,33 @@ The console's Status page and telemetry's Status reports tab render report
 Markdown. Slack displays reports in native Markdown blocks and links each
 preview to the full report in the console.
 
+### Upgrading the binary: daemons restart themselves
+
+Every daemon (bridge, coordinator, console, Slack adapter, builder) checks every 30
+seconds whether the path its service starts (`argv[0]`, through symlinks, such as
+Homebrew's `opt/hgl-ai`) names a new file: a new inode, size or modification time,
+seen at two checks in a row. It then finishes or hands off its running work and
+exits 75. systemd (`Restart=on-failure`) and launchd (`KeepAlive`, `SuccessfulExit`
+false) both restart a job that exits non-zero, so the new binary starts with no root
+step and no unit change (hgl-ai#1136).
+
+- Bridge: a Linux user slot starts the other slot with its own unit and drop-ins, as
+  `client install` does, and drains on the SIGHUP that follows; it exits 0. Any other
+  bridge, or a slot whose standby cannot start, drains as on SIGHUP and exits 75.
+  Screen and precheck bridges finish their running work and exit 75.
+- Builder: a Linux user unit starts the other unit with its own unit and drop-ins and
+  hands over on the SIGHUP that follows (Builder handover (Linux)); it exits 0. Any
+  other builder, or a unit whose standby cannot start, takes no new job, lets running
+  jobs finish and publish, and exits 75. SIGTERM still cancels them.
+- Coordinator: the round or check in progress finishes; then it exits.
+- Console: takes no new connection; requests in flight get 30 seconds, then the
+  queued state is written to the hub.
+- Slack adapter: the delivery or owner action in progress is acknowledged. A message
+  taken but not started is redelivered to the next process.
+
+`systemctl stop` or `launchctl bootout` during the drain stops the daemon as before.
+The service manager's restart step is no longer needed after an upgrade.
+
 ### Upgrading an install from before hgl-ai#63
 
 Its units append to `<data_dir>/logs/*.log` in the server user's home, opened by

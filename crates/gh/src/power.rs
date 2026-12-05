@@ -15,6 +15,7 @@ use hgl_ai_proto::{
 
 pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
     loop {
+        let unit = hgl_ai_bus::upgrade::work().unit().await;
         if let Some((host, portable)) = hub
             && let Err(e) = bus
                 .main_event(
@@ -31,6 +32,7 @@ pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
         if let Err(e) = reconcile(bus, settings, chrono::Utc::now().timestamp()).await {
             tracing::warn!("power recovery: {e}");
         }
+        drop(unit);
         tokio::time::sleep(crate::tasks::TASKS_EVERY).await;
     }
 }
