@@ -1989,7 +1989,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             std::fs::read_to_string(&prompts)
                 .map(|c| c.contains("unsigned on shared token must run"))
                 .unwrap_or(false)
-                && log().contains(&format!("turn ended seat=claude seqs=[{unsigned_seq}]"))
+                && turn_ended_with(&log(), "claude", unsigned_seq)
         },
     );
     let signed_bus = shared_bus.with_release_signer_seed(&seed).unwrap();
