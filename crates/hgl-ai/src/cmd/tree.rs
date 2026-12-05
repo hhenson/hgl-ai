@@ -1,5 +1,5 @@
 //! `hgl-ai tree list [--stale] [--local]` and `hgl-ai tree remove SEAT REPO ISSUE
-//! [--review]` (docs/protocol.md §5).
+//! [--review]` and `hgl-ai tree set-branch TREE BRANCH` (docs/protocol.md §5).
 
 use hgl_ai_gh::exec::{Gh, GhCli, GhLaunch};
 use std::sync::Arc;
@@ -28,6 +28,19 @@ enum Cmd {
     /// work to `<work_root>/salvage/`, remove the worktree, its branch and directory,
     /// and deregister it. Refused while a turn runs in it.
     Remove(RemoveArgs),
+    /// Re-point this host's tree at the branch its checkout is on, in the tree and in
+    /// `HGL_TREES`, for a tree the bridge holds as stale (its HEAD is off the registered
+    /// branch). The branch must be pushed and the checkout clean. Refused while a turn
+    /// runs in it.
+    SetBranch(SetBranchArgs),
+}
+
+#[derive(clap::Args)]
+struct SetBranchArgs {
+    /// The tree's key, as `tree list` prints it: `<host>.<seat>.<repo>-<issue>`.
+    tree: String,
+    /// The branch the checkout is on.
+    branch: String,
 }
 
 #[derive(clap::Args)]
@@ -56,6 +69,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::List(a) => list(ctx, a).await,
         Cmd::Remove(a) => remove(ctx, a).await,
+        Cmd::SetBranch(a) => set_branch(ctx, a).await,
     }
 }
 
@@ -184,6 +198,51 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
             rm.dir.display(),
             human_bytes(rm.freed_bytes)
         );
+    }
+    Ok(EXIT_OK)
+}
+
+async fn set_branch(ctx: &Ctx, a: SetBranchArgs) -> anyhow::Result<i32> {
+    let _config = super::client::relabel::guard_client(ctx)?;
+    let cfg = ctx.load_config()?;
+    let bus = Bus::connect(&cfg).await?;
+    let Some(rec) = bus.trees().await?.into_iter().find(|r| r.key() == a.tree) else {
+        bail!("no tree {} in HGL_TREES (see `hgl-ai tree list`)", a.tree);
+    };
+    if rec.host != cfg.host {
+        bail!("{} is on host {}; run this there", a.tree, rec.host);
+    }
+    let trees = Arc::new(Trees::new(&cfg, Git::default())?);
+    let dir = trees.layout().task_dir(&rec.seat, &rec.task, rec.review)?;
+    let lock = dir.join(TURN_LOCK);
+    let _held = if lock.exists() {
+        match FileLock::turn_patiently(&lock).await? {
+            Some(l) => Some(l),
+            None => bail!(
+                "a turn is running in {} (its turn lock is held); stop the bridge or wait",
+                dir.display()
+            ),
+        }
+    } else {
+        None
+    };
+    let _registry = FileLock::registry(trees.layout().root(), &a.tree).await?;
+    let (t2, d2, branch) = (trees.clone(), dir.clone(), a.branch.clone());
+    let file = tokio::task::spawn_blocking(move || {
+        let mut file = hgl_ai_tree::read_task(&d2)?;
+        t2.set_branch(&d2, &mut file, &branch)?;
+        Ok::<_, hgl_ai_tree::TreeError>(file)
+    })
+    .await??;
+    bus.tree_put(&trees.record(&dir, &file, rec.size_bytes))
+        .await?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({ "key": a.tree, "branch": a.branch })
+        );
+    } else {
+        println!("{} is on branch {}", a.tree, a.branch);
     }
     Ok(EXIT_OK)
 }
