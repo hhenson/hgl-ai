@@ -43,6 +43,7 @@ The controller also uses:
 ```
 hgl-ai note wait SEAT [--timeout DUR]   block, print, ack
 hgl-ai note peek SEAT                   print what is not acked yet; takes nothing
+hgl-ai note resend --seat SEAT --seq N  send a dead-lettered note again, once (--since STAMP: every one since)
 hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
 hgl-ai screen rule retire ID            retire a rule and keep its history
 hgl-ai screen rule list                 list active, expired and retired rules
@@ -167,7 +168,7 @@ time with `hgl-ai gh land`, which checks the receipt and rewrites `main`,
 appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
 `hgl_core` or `hgl-compiler` merge. A note starting `[bridge] Dead letter:`
 quotes a note that failed five times and was dropped: fix the cause, then send
-it again.
+it again with `hgl-ai note resend --seat SEAT --seq N`.
 
 Headless runbook: one versioned document in hub state, `controller.runbook`
 (the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md

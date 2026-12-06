@@ -97,6 +97,69 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     stop(tx, j).await;
 }
 
+/// hgl-ai#1084: agy refusing a Claude model for its third-party quota (exit 3) is a spent
+/// allowance, not a failure. The seat moves to its fallback at once and the note runs
+/// there; the refusal reaches usage and the controller; nothing is dead-lettered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agy_third_party_quota_refusal_moves_the_seat_to_its_fallback() {
+    let mut h = harness();
+    h.cfg.seats[0].binding.runtime = Runtime::Agy;
+    h.cfg.seats[0].binding.family = Some(Family::Claude);
+    h.cfg.seats[0].binding.effort = None;
+    h.cfg.seats[0].fallback[0].family = Some(Family::Gemini);
+    // One failure short of a dead letter: a refusal counted as a failure would show.
+    h.opts.max_failures = 1;
+    let agy_home = h.opts.usage_sources.agy_home.as_ref().unwrap();
+    std::fs::create_dir_all(agy_home.join("log")).unwrap();
+    std::fs::write(
+        agy_home.join("log/cli-test.log"),
+        "applyAuthResult: email=example@example.test\n",
+    )
+    .unwrap();
+    h.script(
+        "agy",
+        &format!(
+            "case \"$*\" in *claude-test-frontier*) cat '{quota}'; cat '{err}' >&2; exit 3;; esac\ncat '{ok}'",
+            quota = fixture("agy-third-party-quota.jsonl"),
+            err = fixture("agy-third-party-quota.stderr"),
+            ok = fixture("agy-ok.jsonl"),
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 3, "[claude] Assign: demo#3 Three"),
+    );
+    eventually("ran on the fallback", || h.bus.events(a) == [Ev::Ack]).await;
+    let models: Vec<String> = h
+        .calls("agy")
+        .iter()
+        .map(|c| {
+            let i = c.args.iter().position(|a| a == "--model").unwrap();
+            c.args[i + 1].clone()
+        })
+        .collect();
+    assert_eq!(models, ["claude-test-frontier", "gemini-test-frontier"]);
+    eventually("refusal published", || h.bus.quota_refusals().len() == 1).await;
+    let refusal = &h.bus.quota_refusals()[0];
+    assert_eq!(
+        (refusal.runtime, refusal.family, refusal.seat.as_str()),
+        (Runtime::Agy, Family::Claude, "w1")
+    );
+    let moved = h.bus.sent_containing(
+        "moved from agy claude/claude-test-frontier to agy gemini/gemini-test-frontier",
+    );
+    assert_eq!(moved.len(), 1);
+    assert!(
+        moved[0].body.contains("Third-party quota reached"),
+        "{}",
+        moved[0].body
+    );
+    assert_eq!(moved[0].recipient.as_str(), "claude");
+    assert!(h.bus.sent_containing("Dead letter").is_empty());
+    stop(tx, j).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn usage_runs_periodically_and_only_for_the_finished_turns_runtime() {
     let mut h = harness();

@@ -500,6 +500,8 @@ async fn a_note_that_fails_five_times_is_dead_lettered() {
         d.body
     );
     assert!(d.body.contains("The details that must not be lost."));
+    // `hgl-ai note resend` finds the note again from the notice (hgl-ai#1084).
+    assert_eq!(crate::dead_letter_of(&d.body), Some((seat("w1"), a)));
     settle(Duration::from_millis(300)).await;
     assert_eq!(
         h.calls("codex").len(),
