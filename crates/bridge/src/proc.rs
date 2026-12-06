@@ -1586,6 +1586,7 @@ mod tests {
 
     /// hgl-ai#876 r5: the per-turn endpoint token is a bearer credential; a child that
     /// echoes it to either stream must not put it in the captured output.
+    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn the_turn_note_token_is_masked_on_stdout_and_stderr() {
         let d = tempfile::tempdir().unwrap();

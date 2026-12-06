@@ -1491,6 +1491,7 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
 /// a task turn stamps the sender, repository, issue and head from the task record even
 /// when the caller passes conflicting legacy flags, with one warning. Linux only: the
 /// macOS seat profile grants the agent program and not a second binary inside the turn.
+#[cfg(feature = "integration-tests")]
 #[cfg(target_os = "linux")]
 #[test]
 fn an_in_turn_note_send_is_stamped_by_the_bridge() {
@@ -1563,6 +1564,7 @@ date > "{marker}""#,
 /// hgl-ai#876 r5: a taskless receipt drafted without `--repo`/`--issue` gets its target
 /// from the PROTO-19 body in `redirect` and is routed to the coordinator. The draft must
 /// carry that normalized repository and PR so the coordinator can bind the receipt.
+#[cfg(feature = "integration-tests")]
 #[cfg(target_os = "linux")]
 #[test]
 fn a_taskless_routed_receipt_carries_its_normalized_target() {
@@ -1670,6 +1672,7 @@ fn a_taskless_routed_receipt_carries_its_normalized_target() {
 /// hgl-ai#876 r5 (5981): the skill's documented taskless batch command — `--repo REPO
 /// --issue DRAFT_PR` and the full integration tip as `--head` — sends a batch receipt
 /// the controller's intake binds against the draft PR.
+#[cfg(feature = "integration-tests")]
 #[cfg(target_os = "linux")]
 #[test]
 fn a_taskless_batch_receipt_runs_the_documented_command() {
