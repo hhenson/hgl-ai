@@ -152,6 +152,7 @@ impl<'a> Account<'a> {
             "--require-seatbelt".into(),
         ];
         if self.service == Service::Bridge {
+            args.push("--daemon".into());
             args.push("--record-sign-in".into());
         }
         let spec = Spec {
@@ -821,6 +822,10 @@ mod tests {
             let plist = fs::read_to_string(path).unwrap();
             assert_eq!(
                 plist.contains("<key>SessionCreate</key>\n  <true/>"),
+                s == Service::Bridge
+            );
+            assert_eq!(
+                plist.contains("<string>--daemon</string>"),
                 s == Service::Bridge
             );
             assert_eq!(
