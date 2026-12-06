@@ -3,7 +3,7 @@
 # Import: hgl-ai build recipe import recipes/hgl_core.toml
 #
 # Compiler pin: hgl-compiler main at d92d91d159c84a02343112bb92c667efd7983e41
-# (2026.12.1, HGRAPH_TAG 0.9.34). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
+# (2026.12.1, HGRAPH_TAG 0.9.35). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
 # predates native and compiler support that hgl_core main already relies on
 # (including cmp_outcome_number, OPS-13 duration remainder, and FMT-5 text
 # conversions).
@@ -54,7 +54,7 @@ if [ ! -f "$t/.complete" ]; then
   )
   cp "$HGL_AI_BUILD_DIR/hgl-compiler-target/debug/hgl" "$t/bin/hgl"
   cp "$src/HGRAPH_TAG" "$t/HGRAPH_TAG"
-  cp "$src/crates/hgl_cpp/ci/unsupported_cases.toml" "$t/unsupported_cases.toml"
+  cp "$src/crates/hgl_hgraph/ci/unsupported_cases.toml" "$t/unsupported_cases.toml"
   rm -rf "$src" "$HGL_AI_BUILD_DIR/hgl-compiler-target"
   touch "$t/.complete"
 fi
@@ -138,7 +138,7 @@ sdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' "$env_file" | head -n 1)
 [ -f "$sdk/hgl-sdk.txt" ] || { echo "conformance-cpp: missing SDK at $sdk" >&2; exit 1; }
 export HGL_HGRAPH_SDK="$sdk"
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
-"$hgl" test hgl tests/conformance --target cpp
+"$hgl" test hgl tests/conformance --target hgraph
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "native/**", "tests/conformance/*.hgl", "recipes/**"]
@@ -164,7 +164,7 @@ export HGL_HGRAPH_SDK="$sdk"
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 out="$HGL_AI_BUILD_DIR/core-conformance-cpp.out"
 set +e
-"$hgl" test hgl tests/core_conformance --target cpp >"$out" 2>&1
+"$hgl" test hgl tests/core_conformance --target hgraph >"$out" 2>&1
 rc=$?
 set -e
 cat "$out"
@@ -199,7 +199,7 @@ if re.search(r"(?m)^FAILED\s+", text):
     sys.exit(1)
 
 case_re = re.compile(r"(?m)^not run +executable +([^\n]+)\n    (.+)$")
-gap_re = re.compile(r"^.+\.hgl:\d+:\d+: the cpp target does not write (.+) yet$")
+gap_re = re.compile(r"^.+\.hgl:\d+:\d+: the hgraph target does not write (.+) yet$")
 not_run = re.findall(r"(?m)^not run +", text)
 matched = case_re.findall(text)
 if len(matched) != len(not_run):

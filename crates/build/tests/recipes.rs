@@ -1089,6 +1089,28 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
         "{compiler_run}"
     );
     assert!(
+        compiler_run.contains("crates/hgl_hgraph/ci/unsupported_cases.toml")
+            && !compiler_run.contains("crates/hgl_cpp"),
+        "{compiler_run}"
+    );
+    let conformance_run = step_of(&r, "conformance-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    assert!(
+        conformance_run.contains("--target hgraph") && !conformance_run.contains("--target cpp"),
+        "{conformance_run}"
+    );
+    let core_conformance_run = step_of(&r, "core-conformance-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    assert!(
+        core_conformance_run.contains("--target hgraph")
+            && !core_conformance_run.contains("--target cpp")
+            && core_conformance_run.contains("the hgraph target does not write (.+) yet")
+            && !core_conformance_run.contains("the cpp target"),
+        "{core_conformance_run}"
+    );
+    assert!(
         compiler.needs().contains(&Need::Sdk("hgraph-sdks".into())),
         "compiler needs sdk:hgraph-sdks"
     );
