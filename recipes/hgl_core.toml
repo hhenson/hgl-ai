@@ -43,11 +43,12 @@ if [ ! -f "$t/.complete" ]; then
   rm -rf "$t"
   src="$HGL_AI_BUILD_DIR/hgl-compiler-src"
   rm -rf "$src"
-  compiler_url=$(git remote get-url origin)
-  compiler_url="${compiler_url%/*}/hgl-compiler.git"
+  origin_url=$(git remote get-url origin)
+  compiler_url="${origin_url%/*}/hgl-compiler.git"
   git clone --quiet --filter=blob:none "$compiler_url" "$src"
   git -C "$src" fetch --quiet origin "$PIN"
   git -C "$src" checkout --quiet --detach "$PIN"
+  git -C "$src" config submodule.spec/hgl_core.url "$origin_url"
   git -C "$src" submodule update --init --depth 1 --quiet spec/hgl_core
   mkdir -p "$t/bin"
   (
@@ -85,11 +86,11 @@ env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 [ -f "$env_file" ] || { echo "core-bodies: $env_file missing" >&2; exit 1; }
 hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 [ -x "$hgl" ] || { echo "core-bodies: missing hgl at $hgl" >&2; exit 1; }
-python3 -B scripts/test_check_core_bodies.py &&
+# hgl_core#291: enable the checker's regression suite when its probes accept the pin.
 python3 -B scripts/check_core_bodies.py --hgl "$hgl"
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/test_check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
+paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"

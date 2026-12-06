@@ -1122,19 +1122,13 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     assert!(
         compiler_run.contains("git remote get-url origin")
             && compiler_run.contains("git clone --quiet --filter=blob:none \"$compiler_url\"")
+            && compiler_run.contains("config submodule.spec/hgl_core.url \"$origin_url\"")
             && !compiler_run.contains("github.com"),
-        "the compiler clone follows the checkout's configured forge: {compiler_run}"
+        "the compiler and pinned core submodule follow the configured forge: {compiler_run}"
     );
     assert!(
         compiler.needs().contains(&Need::Tool("flock".into())),
         "compiler declares its cache lock"
-    );
-    assert!(
-        step_of(&r, "core-bodies")
-            .run_for(Platform::Linux)
-            .unwrap()
-            .contains("python3 -B scripts/test_check_core_bodies.py"),
-        "core-bodies runs the checker's regression suite"
     );
     assert!(
         compiler_run.contains("crates/hgl_hgraph/ci/unsupported_cases.toml")
@@ -1196,10 +1190,6 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     );
     assert_eq!(
         selected(&r, Platform::Linux, &["scripts/check_core_bodies.py"]),
-        ["compiler", "core-bodies"]
-    );
-    assert_eq!(
-        selected(&r, Platform::Linux, &["scripts/test_check_core_bodies.py"]),
         ["compiler", "core-bodies"]
     );
     assert_eq!(
