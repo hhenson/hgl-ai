@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildStatus, NotRunCause, StepSelection, StepStatus, StepSummary, Summary, Tests,
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSelection, StepStatus, StepSummary,
+    Summary, Tests,
 };
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
@@ -203,6 +204,45 @@ fn repo_from_url(url: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Explain why a step-selection request was rejected before any step ran: the
+/// underlying error, the exact `build recipe show` command when the build ran against an
+/// imported revision, and the valid steps for `platform` (hgl-ai#691).
+fn step_rejection_reason(
+    recipe: &Recipe,
+    meta_repo: &str,
+    recipe_rev: Option<u64>,
+    platform: Platform,
+    err: &crate::recipe::RecipeError,
+) -> String {
+    let mut msg = match (err, recipe_rev) {
+        (crate::recipe::RecipeError::MissingStep(name), Some(rev)) => {
+            format!("step {name:?} is not in the imported recipe r{rev}")
+        }
+        (_, Some(rev)) => format!("{err} (r{rev})"),
+        (_, None) => err.to_string(),
+    };
+    let repo = [meta_repo, recipe.repo.as_str()]
+        .into_iter()
+        .find(|r| hgl_ai_proto::build::check_repo(r).is_ok());
+    if let (Some(rev), Some(repo)) = (recipe_rev, repo) {
+        msg.push_str(&format!(
+            "; run `hgl-ai build recipe show {repo} --rev {rev}`"
+        ));
+    }
+    let valid: Vec<&str> = recipe
+        .steps
+        .iter()
+        .filter(|step| step.applies(platform))
+        .map(|step| step.name.as_str())
+        .collect();
+    if valid.is_empty() {
+        msg.push_str(&format!("; no steps for {platform}"));
+    } else {
+        msg.push_str(&format!("; valid {platform} steps: {}", valid.join(", ")));
+    }
+    msg
+}
+
 /// Why a checkout of `checkout` must not run a recipe for `recipe_repo` recorded as
 /// `meta_repo`'s build (hgl-ai#887). Both repositories are named, so the operator can
 /// tell which side the wrong one is. `None` when they agree.
@@ -299,12 +339,7 @@ pub fn drive(
             return Driven {
                 summary: not_run(
                     s,
-                    match (&e, meta.recipe_rev) {
-                        (crate::recipe::RecipeError::MissingStep(name), Some(rev)) => {
-                            format!("step {name:?} is not in the imported recipe r{rev}")
-                        }
-                        _ => e.to_string(),
-                    },
+                    step_rejection_reason(recipe, &meta.repo, meta.recipe_rev, platform, &e),
                 ),
                 unreachable: false,
             };
@@ -575,7 +610,9 @@ pub fn drive(
 
 #[cfg(test)]
 mod tests {
-    use super::{repo_from_url, repository_mismatch};
+    use super::{repo_from_url, repository_mismatch, step_rejection_reason};
+    use crate::recipe::Recipe;
+    use hgl_ai_proto::build::Platform;
 
     /// hgl-ai#887: the checkout's repository is read from the last segment of its
     /// origin URL, in each form Git accepts.
@@ -614,5 +651,85 @@ mod tests {
         for repo in ["hgl_core", "hgl-compiler", "hgl-ai"] {
             assert!(why.contains(repo), "{repo}: {why}");
         }
+    }
+
+    /// hgl-ai#691: unknown, platform-mismatched, and syntactically invalid step requests
+    /// report the valid steps for the target platform and the exact inspection command.
+    #[test]
+    fn step_rejection_lists_valid_platform_steps_and_inspection_command() {
+        let recipe = Recipe::parse(
+            r#"
+repo = "hgraph"
+[[step]]
+name = "deps"
+run = "true"
+platforms = ["linux"]
+
+[[step]]
+name = "configure"
+run = "true"
+
+[[step]]
+name = "macos-only"
+run = "true"
+platforms = ["macos"]
+
+[[step]]
+name = "test"
+run = "true"
+platforms = ["linux", "macos"]
+"#,
+        )
+        .unwrap();
+
+        let err = recipe
+            .plan(Platform::Linux, Some(&["list".into()]))
+            .unwrap_err();
+        let why = step_rejection_reason(&recipe, "hgraph", Some(36190), Platform::Linux, &err);
+        assert_eq!(
+            why,
+            "step \"list\" is not in the imported recipe r36190; run `hgl-ai build recipe show hgraph --rev 36190`; valid linux steps: deps, configure, test"
+        );
+
+        let err = recipe
+            .plan(Platform::Linux, Some(&["macos-only".into()]))
+            .unwrap_err();
+        let why = step_rejection_reason(&recipe, "hgraph", Some(36190), Platform::Linux, &err);
+        assert_eq!(
+            why,
+            "recipe: step \"macos-only\" does not run on linux (r36190); run `hgl-ai build recipe show hgraph --rev 36190`; valid linux steps: deps, configure, test"
+        );
+
+        let err = recipe
+            .plan(Platform::Macos, Some(&["Bad\x1b\n".into()]))
+            .unwrap_err();
+        let why = step_rejection_reason(&recipe, "hgraph", Some(36190), Platform::Macos, &err);
+        assert!(!why.contains("Bad") && !why.contains('\x1b'), "{why}");
+        assert_eq!(
+            why,
+            "recipe: invalid requested step name (r36190); run `hgl-ai build recipe show hgraph --rev 36190`; valid macos steps: configure, macos-only, test"
+        );
+
+        let err = recipe
+            .plan(Platform::Windows, Some(&["deps".into()]))
+            .unwrap_err();
+        let why = step_rejection_reason(&recipe, "hgraph", None, Platform::Windows, &err);
+        assert_eq!(
+            why,
+            "recipe: step \"deps\" does not run on windows; valid windows steps: configure"
+        );
+
+        let windows_only = Recipe::parse(
+            "repo = \"demo\"\n[[step]]\nname = \"win\"\nrun = \"true\"\nplatforms = [\"windows\"]\n",
+        )
+        .unwrap();
+        let err = windows_only
+            .plan(Platform::Linux, Some(&["help".into()]))
+            .unwrap_err();
+        let why = step_rejection_reason(&windows_only, "demo", Some(5), Platform::Linux, &err);
+        assert_eq!(
+            why,
+            "step \"help\" is not in the imported recipe r5; run `hgl-ai build recipe show demo --rev 5`; no steps for linux"
+        );
     }
 }

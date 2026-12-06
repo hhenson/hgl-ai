@@ -186,6 +186,87 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
     assert_eq!(blocked.steps[0].status, StepStatus::NotRun);
 }
 
+/// hgl-ai#691: rejecting an unknown or wrong-platform step request names the valid
+/// steps for that platform and the exact `hgl-ai build recipe show` command for the
+/// rejected build's repository and revision.
+#[test]
+fn rejected_step_request_lists_valid_steps_and_inspection_command() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_build::summary;
+    use hgl_ai_proto::build::{BuildStatus, NotRunCause, Platform};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let platform = ex.platform();
+    let other_platform = match platform {
+        Platform::Linux => Platform::Macos,
+        Platform::Macos | Platform::Windows => Platform::Linux,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(&format!(
+        "repo = \"hgraph\"\n\
+         [[step]]\nname = \"configure\"\nrun = \"true\"\nplatforms = [\"{platform}\"]\n\
+         [[step]]\nname = \"other-only\"\nrun = \"true\"\nplatforms = [\"{other_platform}\"]\n\
+         [[step]]\nname = \"test\"\nrun = \"true\"\n"
+    ))
+    .unwrap();
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = Meta {
+        repo: "hgraph".into(),
+        recipe_rev: Some(36190),
+        ..Meta::default()
+    };
+    let drive = |only: &[&str]| {
+        let opts = Options {
+            only: Some(only.iter().map(|s| s.to_string()).collect()),
+            log_dir: tmp.path().join("logs"),
+            ..Options::default()
+        };
+        driver::drive(
+            &ex,
+            &ws,
+            &recipe,
+            &meta,
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .summary
+    };
+
+    for requested in ["help", "other-only"] {
+        let rejected = drive(&[requested]);
+        assert_eq!(rejected.status, BuildStatus::NotRun);
+        assert_eq!(rejected.not_run_cause, Some(NotRunCause::InvalidRequest));
+        assert!(rejected.steps.is_empty());
+        let reason = rejected.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains(requested), "{reason}");
+        assert!(
+            reason.contains("hgl-ai build recipe show hgraph --rev 36190"),
+            "{reason}"
+        );
+        let (_, valid_part) = reason
+            .split_once(&format!("valid {platform} steps: "))
+            .unwrap_or_else(|| panic!("missing valid steps in: {reason}"));
+        assert_eq!(valid_part, "configure, test");
+        let text = summary::render(&rejected);
+        assert!(
+            text.contains("hgl-ai build recipe show hgraph --rev 36190"),
+            "{text}"
+        );
+        assert!(text.contains("configure, test"), "{text}");
+    }
+}
+
 /// `Local`, but its dependency fetch fails as a builder without network does, or
 /// (hgl-ai#636) stages the sources asked for under a directory, or stages none.
 struct OfflineFetch {

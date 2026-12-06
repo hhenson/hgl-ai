@@ -1095,12 +1095,13 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let unavailable = r.receipt(&job.id).await;
     assert_eq!(unavailable.status, BuildStatus::NotRun);
     assert_eq!(unavailable.not_run_cause, Some(NotRunCause::InvalidRequest));
+    let reason = unavailable.reason.unwrap();
+    assert!(reason.contains("not in the imported recipe"), "{reason}");
     assert!(
-        unavailable
-            .reason
-            .unwrap()
-            .contains("not in the imported recipe")
+        reason.contains(&format!("hgl-ai build recipe show demo --rev {active}")),
+        "{reason}"
     );
+    assert!(reason.contains("required"), "{reason}");
 
     let mut pinned = r.job(&hgl_ai_proto::build::new_build_id(), &head);
     pinned.issue = 7;
