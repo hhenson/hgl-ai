@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::{ReviewRecord, list};
 use crate::exec::Gh;
+use crate::land::queue as land_queue;
 use crate::table::{hold_active, parse_time};
 use crate::{Error, Result, Settings, bot, invalid, state};
 
@@ -197,6 +198,26 @@ pub async fn post_status<G: Gh>(
             .await
             .map_err(status_error);
     }
+    let now = Utc::now();
+    let asks = land_queue::history(bus, s).await?;
+    let held = bus
+        .state_get(state::KEY_HOLD)
+        .await?
+        .is_some_and(|hold| hold_active(&hold.value, now));
+    let asks = if asks.is_empty() || held {
+        asks
+    } else {
+        let gh =
+            github().ok_or_else(|| invalid("could not configure the forge for open Land asks"))?;
+        land_queue::reconcile(bus, asks, |repo| {
+            crate::forge::for_repo(&gh, s, repo).map_err(Box::new)
+        })
+        .await?
+    };
+    let mut body = body.trim_end().to_string();
+    if let Some(warning) = land_queue::status_warning(&land_queue::at(asks, now)) {
+        body.push_str(&warning);
+    }
     let subject = owner::event::status_subject();
     for _ in 0..8 {
         let last = bus.owner_event_last(&subject).await?;
@@ -205,7 +226,7 @@ pub async fn post_status<G: Gh>(
             .as_ref()
             .and_then(|event| Status::checkpoint(&event.payload))
             .filter(|checkpoint| checkpoint.controller == *sender);
-        let mut report = body.trim_end().to_string();
+        let mut report = body.clone();
         let log = bus.state_get(state::KEY_LANDED).await?;
         let mut seen = BTreeSet::new();
         let landings: Vec<_> = log

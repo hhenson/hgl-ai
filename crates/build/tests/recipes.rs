@@ -1080,8 +1080,8 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
 
 /// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
 /// --rejections-only suites, and both C++ suites on Linux with a pinned
-/// hgl-compiler checkout, and uses path filters so doc-only changes run only
-/// what they need.
+/// hgl-compiler checkout, also built on macOS, and uses path filters so
+/// doc-only changes run only what they need.
 #[test]
 fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     use hgl_ai_build::recipe::{Need, ParserKind};
@@ -1089,7 +1089,14 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
     assert_eq!(r.repo, "hgl_core");
-    assert!(r.plan(Platform::Macos, None).unwrap().is_empty());
+    assert_eq!(
+        r.plan(Platform::Macos, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["compiler"]
+    );
     assert!(r.plan(Platform::Windows, None).unwrap().is_empty());
 
     let linux = r.plan(Platform::Linux, None).unwrap();
@@ -1112,6 +1119,17 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     assert!(
         compiler_run.contains("PIN=\"d92d91d159c84a02343112bb92c667efd7983e41\""),
         "{compiler_run}"
+    );
+    assert!(
+        compiler_run.contains("git remote get-url origin")
+            && compiler_run.contains("git clone --quiet --filter=blob:none \"$compiler_url\"")
+            && compiler_run.contains("config submodule.spec/hgl_core.url \"$origin_url\"")
+            && !compiler_run.contains("github.com"),
+        "the compiler and pinned core submodule follow the configured forge: {compiler_run}"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Tool("flock".into())),
+        "compiler declares its cache lock"
     );
     assert!(
         compiler_run.contains("crates/hgl_hgraph/ci/unsupported_cases.toml")

@@ -1,5 +1,5 @@
 # hgl_core (draft): rule-head check, core body audit, conformance rejections,
-# and C++ conformance/core_conformance runs on Linux.
+# and C++ conformance/core_conformance runs on Linux; the compiler also builds on macOS.
 # Import: hgl-ai build recipe import recipes/hgl_core.toml
 #
 # Compiler pin: hgl-compiler main at d92d91d159c84a02343112bb92c667efd7983e41
@@ -68,9 +68,12 @@ if [ ! -f "$t/.complete" ]; then
   rm -rf "$t"
   src="$HGL_AI_BUILD_DIR/hgl-compiler-src"
   rm -rf "$src"
-  git clone --quiet --filter=blob:none https://github.com/hhenson/hgl-compiler.git "$src"
+  origin_url=$(git remote get-url origin)
+  compiler_url="${origin_url%/*}/hgl-compiler.git"
+  git clone --quiet --filter=blob:none "$compiler_url" "$src"
   git -C "$src" fetch --quiet origin "$PIN"
   git -C "$src" checkout --quiet --detach "$PIN"
+  git -C "$src" config submodule.spec/hgl_core.url "$origin_url"
   git -C "$src" submodule update --init --depth 1 --quiet spec/hgl_core
   mkdir -p "$t/bin"
   (
@@ -92,13 +95,13 @@ sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
   printf 'HGL_UNSUPPORTED_CASES=%s\n' "$t/unsupported_cases.toml"
 } > "$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 '''
-platforms = ["linux"]
+platforms = ["linux", "macos"]
 paths = ["hgl/**", "native/**", "tests/**/*.hgl", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
 memcap_gb = 64
 time = "30m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^cargo: error: .+$'], warning = ['^warning: .+$'] }
-needs = ["tool:cargo", "tool:git", "sdk:hgraph-sdks", "sdk:hgraph-deps"]
+needs = ["tool:cargo", "tool:git", "tool:flock", "sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
 [[step]]
 name = "core-bodies"
@@ -108,6 +111,7 @@ env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
 [ -f "$env_file" ] || { echo "core-bodies: $env_file missing" >&2; exit 1; }
 hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 [ -x "$hgl" ] || { echo "core-bodies: missing hgl at $hgl" >&2; exit 1; }
+# hgl_core#291: enable the checker's regression suite when its probes accept the pin.
 python3 -B scripts/check_core_bodies.py --hgl "$hgl"
 '''
 platforms = ["linux"]

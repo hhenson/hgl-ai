@@ -3163,6 +3163,11 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         kind,
         repo: Some("hgl-ai".into()),
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        task: None,
+        note: None,
+        ending: None,
+        progress: None,
+        retry: None,
     };
     bus.publish_hub_event(&event("one", hgl_ai_proto::EventKind::Ready))
         .await
@@ -3406,4 +3411,161 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     assert!(rec.seat.is_some(), "expected free seat after end: {rec:?}");
     assert!(rec.held_by.is_empty());
     ok(&send_assign("w2"));
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn land_pending_reconciles_the_durable_asks_and_status_flags_their_age() {
+    use hgl_ai_proto::{Kind, Note};
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    const E: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const F: &str = "ffffffffffffffffffffffffffffffffffffffff";
+
+    let Some(hub) = Hub::start("land-pending") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "operator".into();
+    cfg.github.repos = vec!["alpha".into()];
+    cfg.save(&hub.config).unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    let controller = Seat::new("controller").unwrap();
+    let operator = Seat::new("operator").unwrap();
+    let mut seqs = Vec::new();
+    for (pr, head, receipt) in [
+        (7, A, "first receipt"),
+        (7, A, "replacement receipt"),
+        (8, B, "withdrawn receipt"),
+        (9, C, "merged receipt"),
+        (10, D, "moved-head receipt"),
+        (11, E, "current receipt"),
+        (13, F, "missing PR receipt"),
+    ] {
+        let mut note = Note::new(
+            controller.clone(),
+            operator.clone(),
+            Kind::Note,
+            format!("Land: alpha#{pr} head {head}, {receipt}\n"),
+        );
+        note.created_at = "20261206T000000Z".into();
+        note.repo = Some("alpha".into());
+        note.issue = pr;
+        note.head = Some(head.into());
+        seqs.push(bus.send(&note).await.unwrap().seq);
+    }
+    let mut foreign = Note::new(
+        Seat::new("w1").unwrap(),
+        operator.clone(),
+        Kind::Note,
+        format!("Land: alpha#12 head {F}, foreign receipt"),
+    );
+    foreign.repo = Some("alpha".into());
+    foreign.issue = 12;
+    bus.send(&foreign).await.unwrap();
+
+    let mut withdrawal = Note::new(
+        controller.clone(),
+        operator.clone(),
+        Kind::Note,
+        format!("Land update: alpha#8 head {B}. Land ask is withdrawn.\n"),
+    );
+    withdrawal.repo = Some("alpha".into());
+    withdrawal.issue = 8;
+    bus.send(&withdrawal).await.unwrap();
+    let mut landed = Note::new(
+        controller.clone(),
+        Seat::broadcast(),
+        Kind::Landed,
+        "Landed: alpha#9\n",
+    );
+    landed.repo = Some("alpha".into());
+    landed.issue = 9;
+    landed.pr = Some(9);
+    landed.head = Some(C.into());
+    landed.base = Some(F.into());
+    bus.send(&landed).await.unwrap();
+
+    let dir = &hub.dir.0;
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../gh/tests/fixtures/pr-open.json")).unwrap();
+    for (pr, head) in [(7, A), (10, F), (11, E)] {
+        let mut pull = fixture.clone();
+        pull["number"] = pr.into();
+        pull["head"]["sha"] = head.into();
+        std::fs::write(dir.join(format!("pull-{pr}")), pull.to_string()).unwrap();
+    }
+    hub.install_configured_gh(
+        r#"#!/bin/sh
+case "$*" in
+    *repos/operator/alpha/pulls/7) exec /bin/cat "$GH_CONFIG_DIR/pull-7" ;;
+    *repos/operator/alpha/pulls/10) exec /bin/cat "$GH_CONFIG_DIR/pull-10" ;;
+    *repos/operator/alpha/pulls/11) exec /bin/cat "$GH_CONFIG_DIR/pull-11" ;;
+    *repos/operator/alpha/pulls/13) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let pending = || {
+        hub.cmd(&["--json", "land", "pending"])
+            .env("PATH", dir)
+            .env("GH_CONFIG_DIR", dir)
+            .output()
+            .unwrap()
+    };
+    let output = pending();
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&ok(&output)).unwrap();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0]["pr"], 7);
+    assert_eq!(entries[0]["seq"], seqs[0]);
+    assert!(
+        entries[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("replacement receipt")
+    );
+    assert_eq!(entries[1]["pr"], 11);
+    assert!(entries.iter().all(|entry| entry["overdue"] == true));
+
+    let output = hub
+        .cmd(&[
+            "status",
+            "post",
+            "--from",
+            "controller",
+            "--body",
+            "Fleet status",
+        ])
+        .env("PATH", dir)
+        .env("GH_CONFIG_DIR", dir)
+        .output()
+        .unwrap();
+    ok(&output);
+    let statuses = hgl_ai_owner::statuses(&bus, chrono::DateTime::UNIX_EPOCH, 1)
+        .await
+        .unwrap();
+    let report = &statuses[0].1.body;
+    assert!(report.contains("Land asks waiting over 30 min"), "{report}");
+    assert!(report.contains("alpha#7"), "{report}");
+    assert!(report.contains("alpha#11"), "{report}");
+
+    let mut withdrawal = Note::new(
+        controller.clone(),
+        operator,
+        Kind::Note,
+        "Land update: alpha#11. Land ask is withdrawn.\n",
+    );
+    withdrawal.repo = Some("alpha".into());
+    withdrawal.issue = 11;
+    bus.send(&withdrawal).await.unwrap();
+    landed.issue = 7;
+    landed.pr = Some(7);
+    landed.head = Some(A.into());
+    landed.body = "Landed: alpha#7\n".into();
+    bus.send(&landed).await.unwrap();
+    assert_eq!(ok(&pending()).trim(), "[]");
 }

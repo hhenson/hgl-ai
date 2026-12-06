@@ -2,6 +2,7 @@ Controller runbook (OWN-7; skill/controller-runbook.md):
 - Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.
 - ready reaching you (no routing decision in `hgl-ai route list`, one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator): you still owe the review; choose a reviewer as below; send `review` with `--issue <PR>` and the full head.
 - receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds; for an owner-authored PR, prepare the owner's exact force-merge command instead. Shadow or calibration receipts never gate.
+- failed (the failed runs since your last batch): answer each task: run it again with a new `assign`, move it to another seat on its pushed branch, or block it. An event whose `retry` says a written rule retries it needs no answer unless it fails again finally; skip an event id you already answered.
 - blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
 - answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.
 - tick: run the tick checklist.
@@ -26,6 +27,7 @@ Tick checklist:
 6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.
 7. Post the periodic status (`hgl-ai status post`) for the interval each tick line below names: its first line is `Periodic status for <interval>`, and it is due only when `hgl-ai status list --periodic <interval>` prints `absent:` (it reads every report since the interval began). On `found:`, an error or a non-zero exit, do not post; the next tick asks again. The bridge computes the interval from the tick's time and this revision's cadence (the tick's UTC time rounded down to a multiple of the cadence since the epoch; every tick without one). Reports after a notable event carry no such line and never count as periodic. Reports are Markdown sections, leading with what each landing lets the owner do.
 8. Each tracked programme in the policy, up to its last tracked phase: read the parent issue's phase plan, check the current phase's issues and PRs, and when it is done (or the plan allows overlap) get the next phase moving: have triage slice it, or assign its ready issues under step 5. Report the current phase in the status.
+9. Run the landing sweep: read `hgl-ai land pending`, then compare every open forge PR with a clean receipt or sign-off at its current head against those asks. Where an ask is missing, check every landing prerequisite and send the ask when eligible; otherwise record the specific blocker and next action. Where an ask is stale, withdraw or replace it at the exact current head. Apply the owner-authored PR procedure where required.
 
 Note rules:
 - A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`.

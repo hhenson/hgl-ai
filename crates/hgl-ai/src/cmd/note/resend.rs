@@ -1,5 +1,7 @@
-//! `hgl-ai note resend`: send again notes the bridge dead-lettered (hgl-ai#1084), such as
-//! those of a seat refused for quota before the refusal was known as one.
+//! `hgl-ai note resend`: send again notes the bridge dead-lettered (hgl-ai#1084): those
+//! of a seat refused for quota before the refusal was known as one. Since hgl-ai#1023 a
+//! failed run publishes a `failed` event, so `--since` reads only notices written before
+//! that change; `--seat`/`--seq` still sends any named note again.
 
 use std::collections::BTreeSet;
 
@@ -21,7 +23,7 @@ pub(super) struct ResendArgs {
     /// Stream sequence of a note to send again (repeatable), as its dead letter names it.
     #[arg(long, value_name = "N", requires = "seat")]
     seq: Vec<u64>,
-    /// Every note whose dead letter was sent at or after this time (`YYYYMMDDTHHMMSSZ`).
+    /// Every note whose dead-letter notice was sent at or after this time (`YYYYMMDDTHHMMSSZ`), before hgl-ai#1023.
     #[arg(long, value_name = "STAMP", value_parser = stamp)]
     since: Option<String>,
     /// With `--since`: only dead letters sent at or before this time.
