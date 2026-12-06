@@ -78,14 +78,20 @@ async fn check_repo(
         .into_iter()
         .filter(|head| !cache.heads.contains_key(*head))
         .collect();
+    // A repository another forge serves is read with its own profile token, never the
+    // GitHub token and never through `gh` (hgl-ai#1220).
+    let header = if settings.github_serves(repo) {
+        None
+    } else {
+        Some(forge::git_read_header(settings, repo)?)
+    };
+    let auth = match &header {
+        Some(header) => history::GitRead::Header(header),
+        None => history::GitRead::Github(gh.git_read_token()),
+    };
     let conflicts = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        history::conflicting_heads(
-            &settings.clone_url_for(repo),
-            main,
-            &missing,
-            gh.git_read_token(),
-        ),
+        history::conflicting_heads(&settings.clone_url_for(repo), main, &missing, auth),
     )
     .await
     .map_err(|_| invalid("checking PR conflicts timed out"))??;

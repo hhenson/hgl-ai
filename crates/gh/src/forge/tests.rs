@@ -4556,6 +4556,7 @@ async fn settings_from_config_wires_shared_resolver_and_empty_web_base() {
         ..Default::default()
     });
 
+    crate::testutil::name_forgejo_tokens(&mut cfg);
     let s = crate::Settings::from_config(&cfg).unwrap();
     let ent = s.resolved_repo("alpha");
     assert_eq!(ent.profile_id, "ent");

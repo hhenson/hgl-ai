@@ -585,6 +585,12 @@ pub struct Github {
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_token_file: Option<String>,
+    /// The read token file of each forge profile, keyed by `[forge.profiles.<id>]` id,
+    /// mode 0600 (`[github.profile_tokens]`, hgl-ai#1220). Kept out of `[forge]`, which
+    /// stays free of credentials. A GitHub profile without an entry uses `token_file`; a
+    /// Forgejo profile serving a repository needs one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_tokens: BTreeMap<String, String>,
     /// Delegate agent-initiated landings to the fixed, separately installed sudo helper.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landing_via_sudo: bool,
@@ -742,6 +748,7 @@ impl Default for Github {
             web_url: String::new(),
             token_file: None,
             merge_token_file: None,
+            profile_tokens: BTreeMap::new(),
             landing_via_sudo: false,
             legacy_presence: LegacyGithubPresence::default(),
         }

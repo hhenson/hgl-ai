@@ -132,6 +132,23 @@ enum Cmd {
     Signoff(SignoffArgs),
 }
 
+impl Cmd {
+    /// The repository a repository command acts on.
+    fn repo(&self) -> Option<&str> {
+        match self {
+            Cmd::Labels {
+                cmd: LabelsCmd::Show { repo, .. } | LabelsCmd::Migrate { repo, .. },
+            }
+            | Cmd::PickWorker { repo, .. } => Some(repo),
+            Cmd::Tier(a) => Some(&a.repo),
+            Cmd::Precheck(a) => Some(&a.repo),
+            Cmd::Approve(v) | Cmd::Sendback(v) => Some(&v.repo),
+            Cmd::Signoff(v) => Some(&v.repo),
+            _ => None,
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 enum LabelsCmd {
     /// Show the work label names to write in this repository.
@@ -1131,7 +1148,11 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Train { .. } | Cmd::Batch { .. } | Cmd::Pins { .. } => {
             configured_gh(&cfg, GhLaunch::Operator)?
         }
-        _ => gh_client(&cfg, GhLaunch::Operator).await?,
+        // The GitHub sign-in is checked only where GitHub is asked (hgl-ai#1220).
+        cmd => match cmd.repo() {
+            Some(repo) if !s.github_serves(repo) => configured_gh(&cfg, GhLaunch::Operator)?,
+            _ => gh_client(&cfg, GhLaunch::Operator).await?,
+        },
     };
     match *args.cmd {
         Cmd::Labels {

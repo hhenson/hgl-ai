@@ -12,10 +12,28 @@ pub enum Prediction {
     Conflict(Vec<String>),
 }
 
+/// How a Git read authenticates to its remote (hgl-ai#1220).
+#[derive(Clone, Copy)]
+pub(crate) enum GitRead<'a> {
+    /// A GitHub remote: `gh`'s credential helper, with this token if any.
+    Github(Option<&'a str>),
+    /// Another forge: this `Authorization` header value for the remote's origin, carried in
+    /// the environment and never through `gh`.
+    Header(&'a str),
+}
+
 pub(crate) async fn fetch_commits(
     url: &str,
     shas: &[&str],
     token: Option<&str>,
+) -> Result<tempfile::TempDir> {
+    fetch_commits_as(url, shas, GitRead::Github(token)).await
+}
+
+pub(crate) async fn fetch_commits_as(
+    url: &str,
+    shas: &[&str],
+    auth: GitRead<'_>,
 ) -> Result<tempfile::TempDir> {
     for sha in shas {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
@@ -43,7 +61,13 @@ pub(crate) async fn fetch_commits(
         url,
     ];
     args.extend_from_slice(shas);
-    success_authenticated(dir.path(), &args, None, token).await?;
+    if !run_as(dir.path(), None, &args, None, auth)
+        .await?
+        .status
+        .success()
+    {
+        return Err(Error::Invalid("git fetch failed".into()));
+    }
     Ok(dir)
 }
 
@@ -99,7 +123,7 @@ pub(crate) async fn conflicting_heads(
     url: &str,
     main: &str,
     heads: &[&str],
-    token: Option<&str>,
+    auth: GitRead<'_>,
 ) -> Result<std::collections::BTreeSet<String>> {
     if heads.is_empty() {
         return Ok(Default::default());
@@ -108,7 +132,7 @@ pub(crate) async fn conflicting_heads(
     shas.extend_from_slice(heads);
     shas.sort_unstable();
     shas.dedup();
-    let dir = fetch_commits(url, &shas, token).await?;
+    let dir = fetch_commits_as(url, &shas, auth).await?;
     let mut conflicts = std::collections::BTreeSet::new();
     for head in heads {
         let output = run(
@@ -1193,6 +1217,45 @@ async fn run_authenticated_for(
     source: Option<&str>,
     token: Option<&str>,
 ) -> Result<Output> {
+    run_as(path, remote_url, args, source, GitRead::Github(token)).await
+}
+
+/// The configuration of a forge Git read (hgl-ai#1220): `Authorization: <header>` for the
+/// HTTP remote's origin, as `GIT_CONFIG_*` environment (never in the arguments).
+fn header_config(remote_url: Option<&str>, header: &str) -> Result<[(&'static str, String); 3]> {
+    let origin = remote_url
+        .and_then(crate::exec::origin_of)
+        .ok_or_else(|| Error::Invalid("a forge Git read needs an HTTP remote".into()))?;
+    Ok([
+        ("GIT_CONFIG_COUNT", "1".into()),
+        ("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader")),
+        ("GIT_CONFIG_VALUE_0", format!("Authorization: {header}")),
+    ])
+}
+
+/// [`header_config`], with no credential helper asked and no GitHub token in reach.
+fn configure_header_auth(
+    cmd: &mut tokio::process::Command,
+    remote_url: Option<&str>,
+    header: &str,
+) -> Result<()> {
+    let config = header_config(remote_url, header)?;
+    cmd.env_remove("GH_TOKEN")
+        .env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN")
+        .args(["-c", "credential.helper="])
+        .envs(config);
+    Ok(())
+}
+
+async fn run_as(
+    path: &Path,
+    remote_url: Option<&str>,
+    args: &[&str],
+    source: Option<&str>,
+    auth: GitRead<'_>,
+) -> Result<Output> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(path)
         .arg("--git-dir=.")
@@ -1214,7 +1277,10 @@ async fn run_authenticated_for(
     });
     let github_remote = matches!(args.first().copied(), Some("fetch" | "ls-remote"))
         && args.iter().any(|arg| is_github_https(arg));
-    configure_git_auth(&mut cmd, inferred_url, github_remote, token);
+    match auth {
+        GitRead::Github(token) => configure_git_auth(&mut cmd, inferred_url, github_remote, token),
+        GitRead::Header(header) => configure_header_auth(&mut cmd, inferred_url, header)?,
+    }
     if args[0] != "fetch" && args[0] != "ls-remote" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
             .env_remove("GIT_CONFIG_PARAMETERS")
@@ -1297,7 +1363,24 @@ pub(crate) mod push_probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::process::Command;
+
+    #[test]
+    fn a_forge_git_read_carries_its_header_in_the_environment() {
+        let url = "http://127.0.0.1:3000/acme/alpha.git";
+        let config = header_config(Some(url), "Basic forge-secret").unwrap();
+        assert_eq!(
+            config.map(|(k, v)| format!("{k}={v}")),
+            [
+                "GIT_CONFIG_COUNT=1",
+                "GIT_CONFIG_KEY_0=http.http://127.0.0.1:3000/.extraHeader",
+                "GIT_CONFIG_VALUE_0=Authorization: Basic forge-secret",
+            ]
+        );
+        assert!(header_config(Some("git@forge:acme/alpha.git"), "x").is_err());
+        assert!(header_config(None, "x").is_err());
+    }
 
     struct Repo(tempfile::TempDir);
     impl Repo {
@@ -1369,9 +1452,14 @@ mod tests {
             Prediction::Conflict(vec!["\"shared\"".into()])
         );
         assert_eq!(
-            conflicting_heads(url, &conflict, &[&base, &car, &clean, &conflict], None)
-                .await
-                .unwrap(),
+            conflicting_heads(
+                url,
+                &conflict,
+                &[&base, &car, &clean, &conflict],
+                GitRead::Github(None),
+            )
+            .await
+            .unwrap(),
             [car].into()
         );
     }

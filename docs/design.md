@@ -205,6 +205,9 @@ required_approvals = 1                 # at least 1 when github.gate.<repo>.owne
 [github]
 owner = "hhenson"
 # token_file = "~/.config/hgl-ai/github.token"   # coordinator token, mode 0600
+# A forge profile's own read token, mode 0600, goes in `[github.profile_tokens]`:
+# `main = "<mode-0600-token-file>"`. A Forgejo profile serving a repository
+# needs one; a GitHub profile without one uses token_file (hgl-ai#1220).
 repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
