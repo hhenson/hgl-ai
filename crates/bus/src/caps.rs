@@ -27,22 +27,34 @@ impl Bus {
 
     /// One capability cell, live.
     pub async fn caps_get(&self, key: &str) -> Result<Option<CapsEntry>> {
+        Ok(self.caps_last(key).await?.0)
+    }
+
+    /// `key`'s live cell, if any, and the revision of its newest message, a purge
+    /// marker included (0: no message at all): the compare-and-set revision for
+    /// [`Bus::caps_update`] and [`Bus::caps_purge`], which a purged key keeps too
+    /// (a cell re-set after an unset replaces the purge marker).
+    pub async fn caps_last(&self, key: &str) -> Result<(Option<CapsEntry>, u64)> {
         let Some((seat, role)) = cap_key_parts(key) else {
             return Err(nats(key, "not a capability key"));
         };
         let kv = self.caps_kv().await?;
-        match kv.get(key).await?.filter(is_put) {
-            None => Ok(None),
+        match kv.get(key).await? {
+            None => Ok((None, 0)),
+            Some(m) if !is_put(&m) => Ok((None, m.sequence)),
             Some(m) => {
                 let cell: Capability = decode(key, &m)?;
                 cell.check()?;
                 if cell.seat != seat || cell.role != role {
                     return Err(nats(key, "cell differs from its key"));
                 }
-                Ok(Some(CapsEntry {
-                    cell,
-                    revision: m.sequence,
-                }))
+                Ok((
+                    Some(CapsEntry {
+                        cell,
+                        revision: m.sequence,
+                    }),
+                    m.sequence,
+                ))
             }
         }
     }

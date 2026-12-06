@@ -2018,9 +2018,71 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
         let lines: Vec<_> = lines.lines().collect();
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(
-            lines[2].contains("capability unset w1 architect: no architect seat"),
+            lines[2].contains("capability unset w1 architect (revision 6): no architect seat"),
             "{}",
             lines[2]
+        );
+
+        // A cell unset, set again and unset again records each change: the markers
+        // carry the revisions, so the second unset with the same reason is its own
+        // decision, and a re-set after an unset replaces the purge marker (a stale
+        // create would conflict).
+        let unset_r13 = [
+            "fleet",
+            "capability",
+            "unset",
+            "r13",
+            "reviewer",
+            "--reason",
+            "reviews",
+        ];
+        assert_eq!(
+            ok(&hub
+                .cmd(&unset_r13)
+                .env("HGL_AI_HUB_CREDENTIAL", &controller_cred)
+                .output()
+                .unwrap()),
+            "unset\n"
+        );
+        assert_eq!(
+            ok(&hub
+                .cmd(&r13)
+                .env("HGL_AI_HUB_CREDENTIAL", &controller_cred)
+                .output()
+                .unwrap()),
+            "revision 8\n"
+        );
+        assert_eq!(
+            ok(&hub
+                .cmd(&unset_r13)
+                .env("HGL_AI_HUB_CREDENTIAL", &controller_cred)
+                .output()
+                .unwrap()),
+            "unset\n"
+        );
+        let lines = ok(&hub.run(&["decision", "tail"]));
+        let lines: Vec<_> = lines.lines().collect();
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        let unset_r13_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("capability unset r13 reviewer"))
+            .collect();
+        assert_eq!(unset_r13_lines.len(), 2, "{lines:?}");
+        assert!(
+            unset_r13_lines[0].contains("(revision 7)"),
+            "{}",
+            unset_r13_lines[0]
+        );
+        assert!(
+            unset_r13_lines[1].contains("(revision 9)"),
+            "{}",
+            unset_r13_lines[1]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("capability set r13 reviewer (revision 8): reviews")),
+            "{lines:?}"
         );
 
         // The cell stream keeps the revisions: the newest message holds the last set.

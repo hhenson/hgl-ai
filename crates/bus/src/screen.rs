@@ -460,12 +460,12 @@ impl ScopedKv<'_> {
                 let mut subjects = stream
                     .info_with_subjects(format!("{prefix}>"))
                     .await
-                    .map_err(|e| nats("listing screen records", e))?;
+                    .map_err(|e| nats(&format!("listing {} records", self.bucket), e))?;
                 let mut keys = Vec::new();
                 while let Some((subject, _)) = subjects
                     .try_next()
                     .await
-                    .map_err(|e| nats("listing screen records", e))?
+                    .map_err(|e| nats(&format!("listing {} records", self.bucket), e))?
                 {
                     if let Some(key) = subject.strip_prefix(&prefix) {
                         keys.push(key.to_owned());

@@ -128,8 +128,9 @@ fn describe(cell: &Capability) -> String {
 }
 
 /// The marker of one change in `decisions.log`: a recorded line is exactly
-/// `<stamp> {marker}`. A set names the revision it produced, so a later change of the
-/// same cell still records its own decision.
+/// `<stamp> {marker}`. A set names the revision it produced; an unset names its
+/// delete's revision when the cell ever existed. A later change of the same cell
+/// is its own revision, so it still records its own decision.
 fn marker(verb: &str, seat: &Seat, role: Role, revision: Option<u64>, reason: &str) -> String {
     match revision {
         Some(r) => format!("capability {verb} {seat} {role} (revision {r}): {reason}"),
@@ -163,7 +164,9 @@ async fn record_decision(bus: &Bus, marker: &str) -> anyhow::Result<()> {
 
 async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
     let key = cap_key(&want.seat, want.role);
-    let current = bus.caps_get(&key).await?;
+    // `caps_last` keeps a purged cell's revision, so a cell re-set after an unset
+    // replaces the purge marker instead of colliding with it.
+    let (current, revision) = bus.caps_last(&key).await?;
     if let Some(entry) = &current
         && entry.cell == *want
     {
@@ -177,7 +180,6 @@ async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
         println!("unchanged: revision {}", entry.revision);
         return Ok(());
     }
-    let revision = current.map_or(0, |e| e.revision);
     let revision = bus
         .caps_update(want, revision)
         .await
@@ -193,19 +195,30 @@ async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
 
 async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Result<()> {
     let key = cap_key(seat, role);
-    let marker = marker("unset", seat, role, None, reason);
-    match bus.caps_get(&key).await? {
+    let (current, revision) = bus.caps_last(&key).await?;
+    match current {
         None => {
             // The cell is gone: the change stands; a retry after a lost decision write
-            // only finishes the record.
+            // only finishes the record. The marker names the delete's revision when the
+            // cell ever existed, so a later distinct unset of the same cell is its own
+            // decision, and the retry finds the same marker to converge on.
+            let marker = marker(
+                "unset",
+                seat,
+                role,
+                (revision > 0).then_some(revision),
+                reason,
+            );
             record_decision(bus, &marker).await?;
             println!("unset");
             Ok(())
         }
-        Some(entry) => {
-            bus.caps_purge(&key, entry.revision)
+        Some(_) => {
+            let revision = bus
+                .caps_purge(&key, revision)
                 .await
                 .map_err(|e| conflict_is_not_ready(&key, e))?;
+            let marker = marker("unset", seat, role, Some(revision), reason);
             record_decision(bus, &marker).await?;
             println!("unset");
             Ok(())
@@ -281,6 +294,11 @@ mod tests {
             marker("set", &seat, Role::Implementor, Some(3), "scarcity"),
             "capability set w5 implementor (revision 3): scarcity"
         );
+        assert_eq!(
+            marker("unset", &seat, Role::Architect, Some(6), "pool change"),
+            "capability unset w5 architect (revision 6): pool change"
+        );
+        // A cell that never existed has no revision to name.
         assert_eq!(
             marker("unset", &seat, Role::Architect, None, "pool change"),
             "capability unset w5 architect: pool change"
