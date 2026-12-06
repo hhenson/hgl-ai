@@ -30,6 +30,31 @@ parser = "lines"
 needs = ["tool:python3"]
 
 [[step]]
+name = "conformance-map"
+# Validate conformance case metadata, pack/real-time placement, and the
+# generated rule-to-case map against Core and the pinned language spec
+# (real-time execution remains opt-in; an uninitialized language-spec
+# submodule fails explicitly in check_conformance.py).
+run = """
+python3 -B scripts/test_check_conformance.py &&
+python3 -B scripts/check_conformance.py --check
+"""
+platforms = ["linux"]
+paths = [
+  "spec/**",
+  "tests/conformance/**",
+  "tests/core_conformance/**",
+  "scripts/check_conformance.py",
+  "scripts/test_check_conformance.py",
+  ".gitmodules",
+  "recipes/**",
+]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "compiler"
 run = '''
 set -eu

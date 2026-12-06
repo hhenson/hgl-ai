@@ -1097,6 +1097,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
         linux.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
         [
             "rule-heads",
+            "conformance-map",
             "compiler",
             "core-bodies",
             "conformance-rejections",
@@ -1159,15 +1160,17 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
 
     assert_eq!(
         selected(&r, Platform::Linux, &["spec/formatting.md"]),
-        ["rule-heads"]
+        ["rule-heads", "conformance-map"]
     );
     assert!(selected(&r, Platform::Linux, &["README.md"]).is_empty());
-    assert!(
-        selected(&r, Platform::Linux, &["tests/conformance/README.md"]).is_empty(),
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/conformance/README.md"]),
+        ["conformance-map"],
         "conformance README edits run no compiler steps"
     );
-    assert!(
-        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]).is_empty(),
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]),
+        ["conformance-map"],
         "core_conformance README edits run no compiler steps"
     );
     assert_eq!(
@@ -1180,15 +1183,16 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             Platform::Linux,
             &["tests/conformance/rejections/formatting.hgl"]
         ),
-        ["compiler", "conformance-rejections"]
+        ["conformance-map", "compiler", "conformance-rejections"]
     );
     assert_eq!(
         selected(&r, Platform::Linux, &["tests/conformance/cache.hgl"]),
-        ["compiler", "conformance-cpp"]
+        ["conformance-map", "compiler", "conformance-cpp"]
     );
     assert_eq!(
         selected(&r, Platform::Linux, &["tests/core_conformance/lists.hgl"]),
         [
+            "conformance-map",
             "compiler",
             "core-conformance-rejections",
             "core-conformance-cpp",
@@ -1205,6 +1209,84 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             "core-conformance-cpp",
         ]
     );
+}
+
+/// hgl-ai#1289: hgl_core runs the conformance-map regression suite and map check
+/// on Linux without a file guard or compiler prerequisite, selects on Core/pinned
+/// spec, both conformance trees, both checker scripts, .gitmodules, and the recipe,
+/// and keeps real-time test execution opt-in.
+#[test]
+fn hgl_core_conformance_map_step_and_selection() {
+    use hgl_ai_build::recipe::{Need, ParserKind};
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    let step = step_of(&r, "conformance-map");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.memcap_gb, Some(4));
+    assert_eq!(step.parser, ParserKind::Lines);
+    assert_eq!(
+        step.needs(),
+        vec![Need::Tool("python3".into()), Need::Tool("git".into())]
+    );
+
+    let run = step.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("python3 -B scripts/test_check_conformance.py")
+            && run.contains("python3 -B scripts/check_conformance.py --check"),
+        "{run}"
+    );
+    assert!(
+        !run.contains("-f scripts/check_conformance.py"),
+        "conformance-map must not guard against a missing script: {run}"
+    );
+    assert!(
+        !run.contains("--target") && !run.contains("integration_test"),
+        "conformance-map must not execute real-time or compiler suites: {run}"
+    );
+
+    assert_eq!(
+        selected(&r, Platform::Linux, &["spec/pinned-spec"]),
+        ["rule-heads", "conformance-map"]
+    );
+    for path in [
+        ".gitmodules",
+        "scripts/check_conformance.py",
+        "scripts/test_check_conformance.py",
+        "tests/conformance/rule-map.json",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["conformance-map"],
+            "{path} selects only conformance-map"
+        );
+    }
+    for path in [
+        "tests/conformance/language/accepted/case.hgl",
+        "tests/conformance/language/rejected/case.hgl",
+        "tests/conformance/runtime/case.hgl",
+        "tests/conformance/runtime/realtime/case.hgl",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["conformance-map", "compiler"],
+            "{path} selects conformance-map without real-time execution (pack execution selectors are tracked in #1291)"
+        );
+    }
+    assert_eq!(
+        selected(&r, Platform::Linux, &["recipes/hgl_core.toml"]),
+        [
+            "conformance-map",
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+        ]
+    );
+    assert!(selected(&r, Platform::Linux, &["explanations/overview.md"]).is_empty());
 }
 
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
