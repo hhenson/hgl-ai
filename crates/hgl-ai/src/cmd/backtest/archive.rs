@@ -94,10 +94,11 @@ pub(super) struct Counts {
 }
 
 /// Add what `hub` holds beyond the archive in `dir` (created if missing). One run at a
-/// time per directory; a crash leaves each file whole, and a rerun adds what is missing.
+/// time per directory (a second waits for the first); a crash leaves each file whole, and
+/// a rerun adds what is missing.
 pub(super) async fn update(hub: &impl History, dir: &Path) -> anyhow::Result<Counts> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let _lock = files::lock(&dir.join(LOCK))?;
+    let _lock = files::lock(&dir.join(LOCK), files::Wait::Yes)?;
     let mut counts = Counts::default();
 
     let notes = load(&dir.join(NOTES), |n: &ArchivedNote| n.seq)?;

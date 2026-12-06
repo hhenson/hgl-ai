@@ -54,8 +54,17 @@ pub(super) fn write_lines<T: Serialize>(path: &Path, values: &[T]) -> anyhow::Re
     Ok(())
 }
 
-/// Hold `path`'s exclusive lock for the life of the returned file, or refuse at once.
-pub(super) fn lock(path: &Path) -> anyhow::Result<File> {
+/// Whether [`lock`] waits for a holder or refuses at once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wait {
+    Yes,
+    No,
+}
+
+/// Hold `path`'s exclusive lock for the life of the returned file. The lock is `flock`'s:
+/// a process started while it is held keeps a copy until its exec, so a short holder can
+/// briefly outlive the file's drop. Wait where the holder is short (an archive run).
+pub(super) fn lock(path: &Path, wait: Wait) -> anyhow::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -63,8 +72,15 @@ pub(super) fn lock(path: &Path) -> anyhow::Result<File> {
         .write(true)
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
-    if file.try_lock().is_err() {
-        bail!("{} is in use by another back-test command", path.display());
+    match wait {
+        Wait::Yes => file
+            .lock()
+            .with_context(|| format!("locking {}", path.display()))?,
+        Wait::No => {
+            if file.try_lock().is_err() {
+                bail!("{} is in use by another back-test command", path.display());
+            }
+        }
     }
     Ok(file)
 }
@@ -78,9 +94,10 @@ pub(super) struct AnswerLog {
 }
 
 impl AnswerLog {
-    /// Open for appending, under the file's own exclusive lock: one writer at a time.
+    /// Open for appending, under the file's own exclusive lock: one writer at a time, and a
+    /// second is refused rather than kept waiting for a run that can last hours.
     pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
-        let mut file = lock(path)?;
+        let mut file = lock(path, Wait::No)?;
         let mut text = Vec::new();
         file.read_to_end(&mut text)
             .with_context(|| format!("reading {}", path.display()))?;
