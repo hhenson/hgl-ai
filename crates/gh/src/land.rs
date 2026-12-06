@@ -10,13 +10,15 @@
 //! the pull request merged finishes the steps an earlier attempt left, rather than report
 //! success with them undone.
 
+pub mod queue;
+
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, utc_now_stamp};
 
 use crate::bot::{Comment, by_note_authors, ready_signers};
-use crate::exec::Gh;
+use crate::exec::{self, Gh};
 use crate::forge::{self, Forge};
 use crate::gate::{self, Kind, LandedMerge, Opts, Outcome};
 use crate::guard::{Checked, Guard};
@@ -25,7 +27,9 @@ use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
 use crate::table::{self, TableWord, hold_active};
-use crate::{Error, Result, Settings, pins, repo_config, review_record, short, state, store};
+use crate::{
+    Error, Result, Settings, pins, precheck, repo_config, review_record, short, state, store,
+};
 
 #[derive(Debug, Clone)]
 pub struct LandOpts {
