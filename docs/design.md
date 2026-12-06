@@ -659,11 +659,12 @@ A native Claude seat whose daemon cannot use the login keychain uses
 ```toml
 [profile.claude-daemon]
 runtime = "claude"
-oauth_token_file = "~/.config/hgl-ai/logins/claude-daemon.token"
+oauth_token_file = "<bridge-config-dir>/logins/claude-daemon.token"
 ```
 
-Run `claude setup-token` as the bridge user and write only the resulting token
-to that file, with an optional trailing newline. The file must be a regular
+Replace `<bridge-config-dir>` with the absolute path of the directory containing
+the bridge user's `config.toml`. Run `claude setup-token` as the bridge user and
+write only the resulting token to that file, with an optional trailing newline. The file must be a regular
 file owned by the bridge user, mode `0600`, outside the writable task and clone
 grants. The bridge reads it per turn, removes inherited Claude credentials, and
 passes `CLAUDE_CODE_OAUTH_TOKEN` only to that seat. Output masking covers the
