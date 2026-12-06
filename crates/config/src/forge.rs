@@ -637,6 +637,7 @@ impl Config {
     }
 
     pub(crate) fn validate_forge(&self) -> Result<()> {
+        self.validate_profile_tokens()?;
         let Some(forge) = &self.forge else {
             legacy_profile(&self.github).map_err(ConfigError::Invalid)?;
             return Ok(());
@@ -664,6 +665,40 @@ impl Config {
         }
         self.validate_legacy_forge_migration()?;
         self.resolve_forge_repos().map(|_| ())
+    }
+
+    /// `[github.profile_tokens]`: each key names a forge profile, each value a file path.
+    fn validate_profile_tokens(&self) -> Result<()> {
+        for (id, file) in &self.github.profile_tokens {
+            if !self
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.profiles.contains_key(id))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "github.profile_tokens.{id} references unknown forge profile {id:?}"
+                )));
+            }
+            if file.trim().is_empty() || file.chars().any(char::is_control) {
+                return Err(ConfigError::Invalid(format!(
+                    "github.profile_tokens.{id}: token file path must be non-empty without control characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The token file of the profile serving `resolved`: its `[github.profile_tokens]`
+    /// entry, else `[github] token_file` for a GitHub profile. A Forgejo profile is never
+    /// given the GitHub token (hgl-ai#1220).
+    pub fn profile_token_file(&self, resolved: &ResolvedRepo) -> Option<&str> {
+        if let Some(file) = self.github.profile_tokens.get(&resolved.profile_id) {
+            return Some(file);
+        }
+        match resolved.provider {
+            ForgeProvider::Github => self.github.token_file.as_deref(),
+            ForgeProvider::Forgejo => None,
+        }
     }
 
     fn validate_legacy_forge_migration(&self) -> Result<()> {
@@ -1159,6 +1194,50 @@ wrapper = "w"
         );
         assert_eq!(resolved.api_base, "https://api.github.com");
         assert!(!resolved.legacy_github);
+    }
+
+    #[test]
+    fn profile_tokens_name_known_profiles_and_never_give_forgejo_the_github_token() {
+        let mut cfg: Config = toml::from_str(&format!(
+            "{LOOPBACK}\n[github]\nrepos = [\"demo\"]\nbranch_prefix = \"codex/\"\n\
+             wrapper = \"demo\"\ntoken_file = \"/private/github.token\"\n\
+             [github.profile_tokens]\nlocal = \"/private/local.token\"\n"
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+        let demo = cfg.resolve_forge_repo("demo").unwrap();
+        assert_eq!(cfg.profile_token_file(&demo), Some("/private/local.token"));
+        // The credential stays out of `[forge]` when saved.
+        let saved = cfg.to_toml().unwrap();
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.github.profile_tokens, cfg.github.profile_tokens);
+        assert!(!toml::to_string(&cfg.forge).unwrap().contains("local.token"));
+
+        cfg.github.profile_tokens.clear();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.profile_token_file(&demo),
+            None,
+            "never the GitHub token"
+        );
+        let mut github = demo.clone();
+        github.provider = ForgeProvider::Github;
+        assert_eq!(
+            cfg.profile_token_file(&github),
+            Some("/private/github.token")
+        );
+
+        cfg.github
+            .profile_tokens
+            .insert("missing".into(), "/private/x.token".into());
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("github.profile_tokens.missing"), "{error}");
+        cfg.github.profile_tokens = [("local".to_owned(), " ".to_owned())].into();
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("github.profile_tokens.local"), "{error}");
+        cfg.forge = None;
+        cfg.github.profile_tokens = [("local".to_owned(), "/x".to_owned())].into();
+        assert!(cfg.validate().is_err(), "a profile token needs [forge]");
     }
 
     #[test]

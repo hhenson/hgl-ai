@@ -271,6 +271,47 @@ fn regexes(what: &str, v: &[String]) -> Result<Vec<Regex>> {
         .collect()
 }
 
+/// Each repository's credential from its forge profile (hgl-ai#1220): a profile's
+/// `[github.profile_tokens]` entry, else, for GitHub, `[github] token_file` (the default
+/// credential, which is what a repository without an entry here gets). A Forgejo profile
+/// serving a repository without its own token file is refused here, at start, naming the
+/// key to add; the GitHub token never goes to it.
+fn repo_credentials(
+    cfg: &Config,
+    forge_repos: &BTreeMap<String, hgl_ai_config::ResolvedRepo>,
+    controller: &Seat,
+) -> Result<BTreeMap<String, forge::RoleCredential>> {
+    let mut out = BTreeMap::new();
+    for (repo, resolved) in forge_repos {
+        let own = cfg.github.profile_tokens.contains_key(&resolved.profile_id);
+        if resolved.provider.is_github() && !own {
+            continue;
+        }
+        let Some(file) = cfg.profile_token_file(resolved) else {
+            return Err(invalid(format!(
+                "forge profile {id:?} serves {repo} on {provider} and names no token file: add \
+                 [github.profile_tokens] {id} = \"<file of mode 0600>\"",
+                id = resolved.profile_id,
+                provider = resolved.provider.display_name(),
+            )));
+        };
+        out.insert(
+            hgl_ai_proto::repo_key(repo),
+            forge::RoleCredential {
+                role: Some(controller.as_str().to_owned()),
+                token_file: Some(PathBuf::from(file)),
+                // The merge token is GitHub's; landing on another provider is not here yet.
+                landing_token_file: if resolved.provider.is_github() {
+                    cfg.github.merge_token_file.as_deref().map(PathBuf::from)
+                } else {
+                    None
+                },
+            },
+        );
+    }
+    Ok(out)
+}
+
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
@@ -345,6 +386,7 @@ impl Settings {
                 )
             })
             .collect();
+        let repo_credentials = repo_credentials(cfg, &forge_repos, &controller)?;
         let receipt_carry_url = resolved_repos
             .get(&hgl_ai_proto::repo_key(gate::RECEIPT_CARRY_REPO))
             .map(|r| r.clone_url.clone())
@@ -380,7 +422,7 @@ impl Settings {
                 token_file: g.token_file.as_deref().map(PathBuf::from),
                 landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
             },
-            repo_credentials: BTreeMap::new(),
+            repo_credentials,
             landing_mirrors,
             receipt_carry_url,
             clone_url: g.clone_url.clone(),
@@ -505,6 +547,11 @@ impl Settings {
         forge::ResolvedRepo::from_legacy_github(&self.owner, repo, &clone_url)
     }
 
+    /// Whether GitHub serves `repo`, so a command on it asks GitHub (hgl-ai#1220).
+    pub fn github_serves(&self, repo: &str) -> bool {
+        self.resolved_repo(repo).provider.is_github()
+    }
+
     /// The resolved repository owner for `repo`.
     pub fn owner_for(&self, repo: &str) -> &str {
         let key = self.repo_name(repo);
@@ -562,6 +609,12 @@ impl Settings {
             .unwrap_or_else(|| self.role_credential.clone())
     }
 
+    /// Whether `repo` has a credential of its own profile (`[github.profile_tokens]`),
+    /// rather than the fleet's default (hgl-ai#1220).
+    pub(crate) fn has_own_credential(&self, repo: &str) -> bool {
+        self.repo_credentials.contains_key(&self.repo_name(repo))
+    }
+
     /// The repository argument as a key for records, locks, pins and gate rules.
     pub fn repo_name(&self, repo: &str) -> String {
         hgl_ai_proto::repo_key(repo)
@@ -584,6 +637,22 @@ pub(crate) mod testutil {
         // The fleet account of the fixtures.
         s.note_authors.push("octo".into());
         s
+    }
+
+    /// A token file named for each Forgejo profile of `cfg`, as a fleet with one sets
+    /// (hgl-ai#1220); the files are not read.
+    pub fn name_forgejo_tokens(cfg: &mut Config) {
+        let ids: Vec<String> = cfg
+            .forge
+            .iter()
+            .flat_map(|f| &f.profiles)
+            .filter(|(_, p)| !p.provider.is_github())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            let file = format!("/nonexistent/{id}.token");
+            cfg.github.profile_tokens.insert(id, file);
+        }
     }
 
     pub fn tiered_pr(s: &Settings, head: &str, main: &str, labels: &[&str]) -> serde_json::Value {
@@ -643,6 +712,11 @@ pub(crate) mod testutil {
                 landing_token_file: None,
             },
         );
+    }
+
+    /// `repo` on the default GitHub profile with a token of its own profile.
+    pub fn with_own_github_token(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        profile_credential(s, repo, dir);
     }
 
     /// `repo` resolved to a second GitHub profile (another origin, API and credential).
@@ -779,6 +853,95 @@ mod tests {
         );
         assert_eq!(s.pin_sources(), ["hgl-compiler"]);
         assert_eq!(short("0123456789abcdef"), "01234567");
+    }
+
+    /// A fleet of `alpha` on a Forgejo profile and `beta` on GitHub (hgl-ai#1220).
+    fn mixed_fleet(profile_token: Option<&str>) -> Config {
+        let mut cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "github"
+[forge.profiles.github]
+provider = "github"
+owner = "acme"
+web_base = "https://github.com"
+api_base = "https://api.github.com"
+clone_url = "https://github.com/{owner}/{repo}.git"
+[forge.profiles.local]
+provider = "forgejo"
+owner = "acme"
+web_base = "https://forge.example.test"
+api_base = "https://forge.example.test/api/v1"
+clone_url = "https://forge.example.test/{owner}/{repo}.git"
+[forge.repos.alpha]
+profile = "local"
+[github]
+repos = ["alpha", "beta"]
+branch_prefix = "codex/"
+wrapper = "beta"
+token_file = "/private/github.token"
+merge_token_file = "/private/merge.token"
+"#,
+        )
+        .unwrap();
+        cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        if let Some(file) = profile_token {
+            cfg.github
+                .profile_tokens
+                .insert("local".into(), file.into());
+        }
+        cfg
+    }
+
+    #[test]
+    fn each_repository_gets_its_profile_credential() {
+        let cfg = mixed_fleet(Some("/private/local.token"));
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        let alpha = s.role_credential_for("alpha");
+        assert_eq!(
+            alpha.token_file.as_deref(),
+            Some(std::path::Path::new("/private/local.token"))
+        );
+        assert_eq!(
+            alpha.landing_token_file, None,
+            "the merge token is GitHub's"
+        );
+        let beta = s.role_credential_for("beta");
+        assert_eq!(
+            beta.token_file.as_deref(),
+            Some(std::path::Path::new("/private/github.token"))
+        );
+        assert_eq!(
+            beta.landing_token_file.as_deref(),
+            Some(std::path::Path::new("/private/merge.token"))
+        );
+        assert!(!s.github_serves("alpha") && s.github_serves("beta"));
+    }
+
+    #[test]
+    fn a_forgejo_profile_without_a_token_file_is_refused_at_start_naming_the_key() {
+        let cfg = mixed_fleet(None);
+        cfg.validate().unwrap();
+        let error = Settings::from_config(&cfg).unwrap_err().to_string();
+        assert!(
+            error.contains("[github.profile_tokens] local = "),
+            "{error}"
+        );
+        assert!(!error.contains("/private/"), "{error}");
+    }
+
+    #[test]
+    fn without_a_forge_table_every_repository_keeps_the_github_credential() {
+        let mut cfg = Config::new("test");
+        cfg.github.token_file = Some("/private/github.token".into());
+        let s = Settings::from_config(&cfg).unwrap();
+        assert!(s.repo_credentials.is_empty());
+        for repo in &s.repos {
+            assert!(s.github_serves(repo));
+            assert_eq!(s.role_credential_for(repo), s.role_credential);
+        }
     }
 
     #[test]

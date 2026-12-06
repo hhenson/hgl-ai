@@ -132,6 +132,23 @@ enum Cmd {
     Signoff(SignoffArgs),
 }
 
+impl Cmd {
+    /// The repository a repository command acts on.
+    fn repo(&self) -> Option<&str> {
+        match self {
+            Cmd::Labels {
+                cmd: LabelsCmd::Show { repo, .. } | LabelsCmd::Migrate { repo, .. },
+            }
+            | Cmd::PickWorker { repo, .. } => Some(repo),
+            Cmd::Tier(a) => Some(&a.repo),
+            Cmd::Precheck(a) => Some(&a.repo),
+            Cmd::Approve(v) | Cmd::Sendback(v) => Some(&v.repo),
+            Cmd::Signoff(v) => Some(&v.repo),
+            _ => None,
+        }
+    }
+}
+
 #[derive(clap::Subcommand)]
 enum LabelsCmd {
     /// Show the work label names to write in this repository.
@@ -610,6 +627,52 @@ pub(super) fn configured_gh(
     })
 }
 
+/// The `gh` executor of a command on `repo` (hgl-ai#1220). A GitHub-served repository's
+/// carries that repository's credential (its profile token, else `[github] token_file`),
+/// bound to the host of its profile's API. A repository another forge serves asks GitHub
+/// nothing: its executor opens no GitHub credential file and refuses every `gh` run,
+/// before any ambient credential is looked for.
+fn repo_gh(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    repo: &str,
+    launch: GhLaunch,
+) -> anyhow::Result<GhCli> {
+    if !s.github_serves(repo) {
+        return Ok(GhCli {
+            launch: GhLaunch::NoGithub,
+            ..GhCli::default()
+        });
+    }
+    let host = github_host(s, repo)?;
+    let gh = GhCli {
+        launch,
+        merge_token_file: cfg.github.merge_token_file.clone(),
+        ..GhCli::default()
+    };
+    Ok(match s.role_credential_for(repo).token_file {
+        Some(p) => {
+            let p = p
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("token file path is not UTF-8"))?;
+            let gh = gh
+                .with_token_file(&hgl_ai_config::expand(p)?)
+                .map_err(lift)?;
+            let token = gh.token.clone().unwrap_or_default();
+            gh.with_host_token(host, token)
+        }
+        None => gh,
+    })
+}
+
+/// The `gh` host of a GitHub-served repository: its profile's API host (the public host for
+/// the public API).
+fn github_host(s: &Settings, repo: &str) -> anyhow::Result<String> {
+    Ok(hgl_ai_gh::exec::host_for_resolved(&s.resolved_repo(repo))
+        .map_err(lift)?
+        .to_owned())
+}
+
 /// The gate builds a landing asks for (BUILD-15), sent as this seat (the controller), else
 /// this host.
 pub(crate) fn gate_builds(
@@ -995,7 +1058,11 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
     } else {
         GhLaunch::Operator
     };
-    let gh = configured_gh(&cfg, launch)?;
+    let gh = match &cmd {
+        Cmd::MergeIfClean(g) => repo_gh(&cfg, &s, &g.repo, launch)?,
+        Cmd::Land(a) => repo_gh(&cfg, &s, &a.gate.repo, launch)?,
+        _ => configured_gh(&cfg, launch)?,
+    };
     let audit = audit_gh(&cmd);
     let result = match cmd {
         Cmd::MergeIfClean(a) => {
@@ -1131,7 +1198,21 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Train { .. } | Cmd::Batch { .. } | Cmd::Pins { .. } => {
             configured_gh(&cfg, GhLaunch::Operator)?
         }
-        _ => gh_client(&cfg, GhLaunch::Operator).await?,
+        // The repository's own credential; the GitHub sign-in is checked only where GitHub
+        // is asked (hgl-ai#1220).
+        cmd => match cmd.repo() {
+            Some(repo) => {
+                let gh = repo_gh(&cfg, &s, repo, GhLaunch::Operator)?;
+                if s.github_serves(repo) {
+                    let host = github_host(&s, repo)?;
+                    hgl_ai_gh::exec::check_auth_on(&gh, &host)
+                        .await
+                        .map_err(lift)?;
+                }
+                gh
+            }
+            None => gh_client(&cfg, GhLaunch::Operator).await?,
+        },
     };
     match *args.cmd {
         Cmd::Labels {
@@ -1793,6 +1874,118 @@ fn tap_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fleet of `alpha` on Forgejo and `beta` on GitHub (hgl-ai#1220).
+    fn mixed_fleet(
+        github_token: &Path,
+        github_profile_token: Option<&Path>,
+    ) -> hgl_ai_config::Config {
+        let mut cfg: hgl_ai_config::Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "github"
+[forge.profiles.github]
+provider = "github"
+owner = "acme"
+web_base = "https://github.com"
+api_base = "https://api.github.com"
+clone_url = "https://github.com/{owner}/{repo}.git"
+[forge.profiles.local]
+provider = "forgejo"
+owner = "acme"
+web_base = "https://forge.example.test"
+api_base = "https://forge.example.test/api/v1"
+clone_url = "https://forge.example.test/{owner}/{repo}.git"
+[forge.repos.alpha]
+profile = "local"
+[github]
+repos = ["alpha", "beta"]
+branch_prefix = "codex/"
+wrapper = "beta"
+[github.profile_tokens]
+local = "/nonexistent/local.token"
+"#,
+        )
+        .unwrap();
+        cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        cfg.github.token_file = Some(github_token.display().to_string());
+        if let Some(file) = github_profile_token {
+            cfg.github
+                .profile_tokens
+                .insert("github".into(), file.display().to_string());
+        }
+        cfg
+    }
+
+    fn secret(dir: &Path, name: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_repository_command_carries_only_its_own_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        // A Forgejo repository opens no GitHub file: a missing one does not stop it, and its
+        // executor refuses every `gh` run.
+        let missing = dir.path().join("missing.token");
+        let cfg = mixed_fleet(&missing, None);
+        let s = Settings::from_config(&cfg).unwrap();
+        let alpha = repo_gh(&cfg, &s, "alpha", GhLaunch::Operator).unwrap();
+        assert!(alpha.token.is_none() && alpha.merge_token_file.is_none());
+        assert!(matches!(alpha.launch, GhLaunch::NoGithub));
+        assert!(repo_gh(&cfg, &s, "beta", GhLaunch::Operator).is_err());
+
+        // A GitHub repository: its profile token, else `[github] token_file`.
+        let fleet = secret(dir.path(), "fleet.token", "fleet-gh");
+        let cfg = mixed_fleet(&fleet, None);
+        let s = Settings::from_config(&cfg).unwrap();
+        let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
+        assert_eq!(beta.token.as_deref(), Some("fleet-gh"));
+        let own = secret(dir.path(), "own.token", "profile-gh");
+        let cfg = mixed_fleet(&fleet, Some(&own));
+        let s = Settings::from_config(&cfg).unwrap();
+        let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
+        assert_eq!(beta.token.as_deref(), Some("profile-gh"));
+        assert_eq!(beta.token_host.as_deref(), Some("github.com"));
+        assert!(matches!(beta.launch, GhLaunch::Operator));
+    }
+
+    #[test]
+    fn a_second_github_host_binds_the_profile_token_and_its_sign_in_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = secret(dir.path(), "ghe.token", "ghe-token");
+        let mut cfg: hgl_ai_config::Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "ghe"
+[forge.profiles.ghe]
+provider = "github"
+owner = "acme"
+web_base = "https://ghe.example"
+api_base = "https://ghe.example/api/v3"
+clone_url = "https://ghe.example/{owner}/{repo}.git"
+[github]
+repos = ["beta"]
+branch_prefix = "codex/"
+wrapper = "beta"
+"#,
+        )
+        .unwrap();
+        cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        cfg.github
+            .profile_tokens
+            .insert("ghe".into(), own.display().to_string());
+        let s = Settings::from_config(&cfg).unwrap();
+        assert_eq!(github_host(&s, "beta").unwrap(), "ghe.example");
+        let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
+        assert_eq!(beta.token.as_deref(), Some("ghe-token"));
+        assert_eq!(beta.token_host.as_deref(), Some("ghe.example"));
+    }
 
     #[test]
     fn coordinator_train_holder_identifies_client_with_delegated_landing() {

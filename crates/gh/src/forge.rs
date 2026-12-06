@@ -1475,6 +1475,24 @@ pub fn for_resolved_http(
     for_resolved::<crate::exec::GhCli>(None, resolved, credential)
 }
 
+/// The read token of `repo`'s credential, as its API reads use it (hgl-ai#1220).
+pub(crate) fn read_token(settings: &Settings, repo: &str) -> Result<String> {
+    let file = settings
+        .role_credential_for(repo)
+        .token_file
+        .ok_or_else(|| Error::Auth("no read credential for this repository".into()))?;
+    github::read_role_token(&file)
+}
+
+/// The HTTP `Authorization` value of a Git read of `repo` on a forge other than GitHub:
+/// its profile's own token (hgl-ai#1220), never the GitHub token and never through `gh`.
+pub(crate) fn git_read_header(settings: &Settings, repo: &str) -> Result<String> {
+    use base64::Engine as _;
+    let token = read_token(settings, repo)?;
+    let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+    Ok(format!("Basic {basic}"))
+}
+
 /// Resolve `repo` from [`Settings`] and construct its configured forge adapter.
 pub fn for_repo<'a, G: Gh>(
     gh: &'a G,

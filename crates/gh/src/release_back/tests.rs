@@ -1317,6 +1317,7 @@ fn per_repo_profile_and_credential_isolation() {
             },
         )]),
     });
+    crate::testutil::name_forgejo_tokens(&mut cfg);
     cfg.validate().unwrap();
     let settings = Settings::from_config(&cfg).unwrap();
     // Verify `#847` landed resolver integration directly: working repos come from
@@ -2256,6 +2257,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
             },
         )]),
     });
+    crate::testutil::name_forgejo_tokens(&mut cfg);
     cfg.validate().unwrap();
     let settings = Settings::from_config(&cfg).unwrap();
     let providers = providers_from_settings(&settings, None, None);
@@ -2877,6 +2879,7 @@ async fn api_profile_without_clone_url_preserves_metadata_under_local_and_https_
                 },
             )]),
         });
+        crate::testutil::name_forgejo_tokens(&mut cfg);
         cfg.validate().unwrap();
         let settings = Settings::from_config(&cfg).unwrap();
         let providers = providers_from_settings(&settings, None, None);
