@@ -36,6 +36,7 @@ mod access_caps;
 mod access_events;
 mod access_notes;
 mod access_owner;
+mod access_scheduler;
 mod access_screen;
 mod access_slack;
 mod access_state;
@@ -140,7 +141,7 @@ fn conf_list(items: &[String]) -> String {
 /// inherits the seat column except for its dedicated configuration writes, and the
 /// controller the seat column except for review recipe imports; the controller bridge
 /// owns only `HGL_STATE/inbox.release.>`.
-pub const ACCOUNT_ROLES: [Role; 12] = [
+pub const ACCOUNT_ROLES: [Role; 13] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -153,6 +154,7 @@ pub const ACCOUNT_ROLES: [Role; 12] = [
     Role::Lander,
     Role::Controller,
     Role::ControllerBridge,
+    Role::Scheduler,
 ];
 
 /// What a role may do with a [`Target`].
@@ -185,6 +187,9 @@ pub enum Target {
     /// by subject), and, for all keys, the stream's state, by sequence and through pull
     /// consumers. Write: put, create, update, delete.
     Keys { bucket: String, keys: String },
+    /// Direct key access without pull consumers: `STREAM.INFO` (when `keys == ">"`),
+    /// `DIRECT.GET` for reads, and `$KV.<bucket>.<keys>` for writes.
+    DirectKeys { bucket: String, keys: String },
     /// A stream read through any pull consumer, with acknowledgement, and by sequence.
     Stream(String),
     /// A stream read through the one durable consumer `consumer` only.
@@ -204,10 +209,11 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 3],
+    pub access: [Access; ACCOUNT_ROLES.len() - 4],
     lander: Access,
     controller: Access,
     controller_bridge: Access,
+    scheduler: Access,
 }
 
 impl Row {
@@ -220,6 +226,9 @@ impl Row {
         }
         if role == Role::ControllerBridge {
             return self.controller_bridge;
+        }
+        if role == Role::Scheduler {
+            return self.scheduler;
         }
         ACCOUNT_ROLES
             .iter()
@@ -256,12 +265,13 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 3]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 4]) -> Row {
     Row {
         target,
         lander: access[0],
         controller: access[0],
         controller_bridge: Access::No,
+        scheduler: Access::No,
         access,
     }
 }
@@ -273,6 +283,7 @@ pub fn access_table() -> Vec<Row> {
         access_notes::rows(),
         access_owner::rows(),
         access_events::rows(),
+        access_scheduler::rows(),
         access_turns::rows(),
         access_state::rows(),
         access_usage::rows(),
@@ -787,6 +798,7 @@ mod tests {
             ("precheck-rules", Role::PrecheckRules),
             ("precheck", Role::Precheck),
             ("controller-bridge", Role::ControllerBridge),
+            ("scheduler", Role::Scheduler),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();
@@ -1055,6 +1067,8 @@ mod tests {
             .unwrap()
             + 1;
         controller.insert(at, "$KV.HGL_STATE.forge.findings.>".into());
+        // And manages dynamic schedules and manual triggers (hgl-ai#1018).
+        controller.insert(at + 1, "$KV.HGL_STATE.schedule.>".into());
         // And the capability table it writes with the owner (hgl-ai#1069).
         let at = controller
             .iter()
@@ -1106,12 +1120,21 @@ mod tests {
                 "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_STATE.decisions.log",
+                "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_THREADS.>",
                 "hgl.events.decision-owner",
                 "hgl.notes.*",
                 "hgl.notes.owner.*",
                 "hgl.owner.digest.*.*",
                 "hgl.owner.thread.*",
+            ]
+        );
+        assert_eq!(
+            writes(Role::Scheduler),
+            [
+                "$KV.HGL_LOCKS.timer.generator",
+                "$KV.HGL_TIMERS.>",
+                "hgl.events.tick",
             ]
         );
         assert_eq!(
@@ -1262,6 +1285,7 @@ mod tests {
                     | Role::PrecheckRules
                     | Role::Precheck
                     | Role::ControllerBridge
+                    | Role::Scheduler
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -1752,6 +1776,7 @@ mod tests {
                 (EventKind::Gate, Role::Lander),
                 (EventKind::DecisionController, Role::Controller),
                 (EventKind::DecisionOwner, Role::Console),
+                (EventKind::Tick, Role::Scheduler),
             ])
             .collect();
         for (kind, publisher) in &publishers {
@@ -1769,7 +1794,6 @@ mod tests {
         // Kinds whose publisher's service does not exist yet are refused for every role.
         for kind in [
             EventKind::Merged,
-            EventKind::Tick,
             EventKind::Issue,
             EventKind::Comment,
             EventKind::Review,
@@ -1809,6 +1833,62 @@ mod tests {
                 .contains(&EventKind::DecisionOwner.subject())
         );
         assert!(!console.publish_allow.contains(&EventKind::Ready.subject()));
+        let sched = permissions(Role::Scheduler).unwrap();
+        assert!(sched.publish_allow.contains(&EventKind::Tick.subject()));
+        assert!(!sched.publish_allow.contains(&EventKind::Ready.subject()));
+        assert!(!sched.publish_allow.contains(&EventKind::Stall.subject()));
+        assert!(
+            sched
+                .publish_allow
+                .contains(&"$KV.HGL_TIMERS.>".to_string())
+        );
+        assert!(
+            sched
+                .publish_allow
+                .contains(&"$KV.HGL_LOCKS.timer.generator".to_string())
+        );
+        assert!(
+            !sched
+                .publish_allow
+                .iter()
+                .any(|s| s.starts_with("$KV.HGL_STATE."))
+        );
+        assert!(
+            !sched
+                .publish_allow
+                .iter()
+                .any(|s| s.contains("CONSUMER.CREATE"))
+        );
+        // Only controller and console write HGL_STATE/schedule.>.
+        for r in [Role::Seat, Role::Coord, Role::Builder, Role::Lander] {
+            let p = permissions(r).unwrap();
+            assert!(
+                p.publish_deny
+                    .contains(&"$KV.HGL_STATE.schedule.>".to_string()),
+                "{r} single-account must deny HGL_STATE/schedule.> writes"
+            );
+            assert!(
+                publish_deny(r).contains(&"JS.HUB.API.$KV.HGL_STATE.schedule.>".to_string()),
+                "{r} role-account must deny HGL_STATE/schedule.> writes"
+            );
+        }
+        for r in [Role::Controller, Role::Console] {
+            assert!(
+                !publish_deny(r).contains(&"JS.HUB.API.$KV.HGL_STATE.schedule.>".to_string()),
+                "{r} role-account may write HGL_STATE/schedule.>"
+            );
+        }
+        assert!(
+            !permissions(Role::Controller)
+                .unwrap()
+                .publish_deny
+                .contains(&"$KV.HGL_STATE.schedule.>".to_string())
+        );
+        assert!(
+            console
+                .publish_allow
+                .contains(&"$KV.HGL_STATE.schedule.>".to_string())
+        );
         // And each role pulls from its own event durables there too.
         for (r, responders) in [
             (Role::Coord, ["coordinator", "watcher"].as_slice()),

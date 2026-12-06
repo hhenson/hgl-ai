@@ -1,49 +1,45 @@
-//! The timer service's wire records, names, limits and signing domains
-//! (docs/design.md §10.3, §10.6; TIMER-4, TIMER-7, TIMER-16). Pure: no I/O and no
-//! clock; a time is passed in.
-//!
-//! The three signing domains each cover the fields the design lists:
-//! - a **request** is the note header of docs/protocol.md §1 over the request: the
-//!   domain, the signing time, the request id as the message id and the exact JSON
-//!   payload (TIMER-4);
-//! - a **fire** is the same encoding with TIMER-7's fire message id;
-//! - a **timer note** signs the domain, the timer's id, `gen`, `seq`, the recipient
-//!   and the registrant, each followed by NUL, then the time, message id and payload
-//!   as in docs/protocol.md §1 (§10.6).
+//! The scheduler's wire records, names and limits (design/components/scheduler.md,
+//! hgl-ai#1018). Pure: no I/O and no clock; a time is passed in.
 
 use std::fmt;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use nkeys::KeyPair;
+use chrono::{DateTime, TimeZone, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use super::fire::{Created, Gen, REQUEST_VALID};
-use super::schedule::Secs;
-use crate::ProtoError;
+use super::schedule::{Schedule, Secs};
+use crate::{ProtoError, SCHEDULE_DEF_PREFIX, SCHEDULE_TRIGGER_PREFIX, check_stamp, utc_stamp};
 
-// ---- Limits (TIMER-16) --------------------------------------------------------------
+// ---- Limits & defaults --------------------------------------------------------------
 
-/// Live timers per seat (TIMER-16).
-pub const SEAT_TIMER_LIMIT: usize = 16;
-/// The shortest period a seat's timer may have: 5 min.
-pub const MIN_SEAT_PERIOD: Secs = 300;
-/// The shortest period a service's timer may have: 10 s.
-pub const MIN_SERVICE_PERIOD: Secs = 10;
-/// The most a note body may hold: 4 KiB.
-pub const BODY_MAX: usize = 4096;
-/// The most a `call`'s `data` may hold: 1 KiB.
-pub const DATA_MAX: usize = 1024;
-/// The generator's heartbeat period (§10.3).
+/// Shortest period a schedule may have: 10 s.
+pub const MIN_PERIOD: Secs = 10;
+/// Default catch-up grace window: 5 min.
+pub const DEFAULT_GRACE: Secs = 300;
+/// Default tick freshness window (`not_after = fired_at + not_after_secs`): 5 min.
+pub const DEFAULT_NOT_AFTER: Secs = 300;
+/// Scheduler heartbeat cadence: every 30 s.
 pub const HB_EVERY: Secs = 30;
+/// Heartbeat age past which `doctor` marks the scheduler stale: 2 min.
+pub const HB_STALE: Secs = 120;
+/// Key of the scheduler's heartbeat in `HGL_TIMERS`.
+pub const HB_KEY: &str = "hb";
+/// Prefix of per-schedule runtime state keys in `HGL_TIMERS`: `st.<name>`.
+pub const STATE_PREFIX: &str = "st.";
 
-// ---- Names (§10.3) ------------------------------------------------------------------
+/// A bucket's identity: its stream's creation time in Unix nanoseconds, as the bus
+/// reads it for leases (`Bus::locks_identity`). Two creations in one second differ.
+pub type Created = i128;
+
+// ---- Names --------------------------------------------------------------------------
 
 static TIMER_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9_=-]{0,63}$").unwrap());
 
-/// A timer's name within its owner: one token, at most 64 characters (§10.3).
+/// A schedule's name: one token, at most 64 characters.
 /// `train-<repo>` comes from [`super::train_timer_name`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -89,232 +85,206 @@ impl fmt::Display for TimerName {
     }
 }
 
-/// A timer's id in a note's record and signature: `timer.<owner>.<name>`.
-pub fn timer_id(owner: &str, name: &str) -> String {
-    format!("timer.{owner}.{name}")
+/// Key of a schedule's runtime state in `HGL_TIMERS`: `st.<name>`.
+pub fn schedule_state_key(name: &TimerName) -> String {
+    format!("{STATE_PREFIX}{name}")
 }
 
-// ---- Records the slice adds (§10.3) --------------------------------------------------
-
-/// `HGL_TIMERS/act.<user>` (TIMER-16): the actions a service accepts in a `call`
-/// registered for it, e.g. the train runner's `step <repo>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
-pub struct Act {
-    pub actions: Vec<String>,
+/// Key of a dynamic schedule definition in `HGL_STATE`: `schedule.def.<name>`.
+pub fn schedule_def_key(name: &TimerName) -> String {
+    format!("{SCHEDULE_DEF_PREFIX}{name}")
 }
 
-/// `HGL_TIMERS/hb` (§10.3): the generator's heartbeat, every 30 s.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
-pub struct Hb {
-    /// The generator's instance: host and process id.
-    pub instance: String,
-    /// The token of `HGL_LOCKS/timer.generator` it holds.
-    pub lease: u64,
-    /// TIMER-20: the stream and its consumers are provisioned.
-    pub ready: bool,
-    /// The stream's creation time, the first half of every generation.
-    pub created: Created,
-    /// Counts of timers, armed and overdue (TIMER-14).
-    pub timers: u64,
-    pub armed: u64,
-    pub overdue: u64,
+/// Key of a manual trigger request in `HGL_STATE`: `schedule.trigger.<name>`.
+pub fn schedule_trigger_key(name: &TimerName) -> String {
+    format!("{SCHEDULE_TRIGGER_PREFIX}{name}")
 }
 
-// ---- Signing domains (§10.6, TIMER-4) -------------------------------------------------
-
-/// The request domain: the signature of the note header (docs/protocol.md §1) over
-/// the request, the request id as its message id.
-pub const REQUEST_DOMAIN: &[u8] = b"hgl-ai timer request v1\0";
-/// The fire domain: the same encoding with TIMER-7's fire message id.
-pub const FIRE_DOMAIN: &[u8] = b"hgl-ai timer fire v1\0";
-/// The timer note domain (§10.6).
-pub const NOTE_DOMAIN: &[u8] = b"hgl-ai timer note v1\0";
-
-/// The §1 tail of a domain: the signing time (i64 big-endian), the message id's byte
-/// length (u64 big-endian) and that id, then the exact JSON payload.
-fn signed_tail(issued: Secs, id: &str, payload: &[u8]) -> Vec<u8> {
-    [
-        &issued.to_be_bytes(),
-        &(id.len() as u64).to_be_bytes(),
-        id.as_bytes(),
-        payload,
-    ]
-    .concat()
+/// Format Unix seconds as the protocol's compact UTC stamp (`YYYYMMDDTHHMMSSZ`).
+pub fn secs_to_stamp(t: Secs) -> String {
+    let dt = Utc
+        .timestamp_opt(t, 0)
+        .single()
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    utc_stamp(dt)
 }
 
-/// The bytes a request signature covers (TIMER-4).
-pub fn request_signed_bytes(id: &str, issued: Secs, payload: &[u8]) -> Vec<u8> {
-    [REQUEST_DOMAIN, &signed_tail(issued, id, payload)].concat()
-}
-
-/// The bytes a fire signature covers.
-pub fn fire_signed_bytes(id: &str, issued: Secs, payload: &[u8]) -> Vec<u8> {
-    [FIRE_DOMAIN, &signed_tail(issued, id, payload)].concat()
-}
-
-/// The fields a timer note signature covers besides the §1 tail (§10.6): the timer's
-/// id, `gen`, `seq`, the recipient and the registrant, each followed by NUL.
-#[derive(Debug, Clone, Copy)]
-pub struct NoteDomain<'a> {
-    pub id: &'a str,
-    pub r#gen: &'a Gen,
-    pub seq: u64,
-    pub recipient: &'a str,
-    pub registrant: &'a str,
-}
-
-/// The bytes a timer note signature covers (§10.6): the domain and [`NoteDomain`]'s
-/// fields, then the time, the note's message id and the payload.
-pub fn note_signed_bytes(
-    f: &NoteDomain<'_>,
-    issued: Secs,
-    msg_id: &str,
-    payload: &[u8],
-) -> Vec<u8> {
-    let g = f.r#gen.to_string();
-    let seq = f.seq.to_string();
-    let fields = [
-        NOTE_DOMAIN,
-        f.id.as_bytes(),
-        b"\0",
-        g.as_bytes(),
-        b"\0",
-        seq.as_bytes(),
-        b"\0",
-        f.recipient.as_bytes(),
-        b"\0",
-        f.registrant.as_bytes(),
-        b"\0",
-    ]
-    .concat();
-    [fields.as_slice(), &signed_tail(issued, msg_id, payload)].concat()
-}
-
-/// Signs the bytes a domain covers, as the §1 header: the signing time, a dot, the hex
-/// Ed25519 signature.
-fn sign(key: &KeyPair, bytes: &[u8], issued: Secs) -> Result<String, String> {
-    key.sign(bytes)
-        .map(|sig| format!("{issued}.{}", hex::encode(sig)))
-        .map_err(|e| format!("cannot sign: {e}"))
-}
-
-/// Verifies a §1 header over the bytes the closure rebuilds from its issued time.
-fn verify(key: &KeyPair, header: &str, bytes: impl FnOnce(Secs) -> Vec<u8>) -> bool {
-    let Some((stamp, sig)) = header.split_once('.') else {
-        return false;
+/// Deterministic, collision-free `Event.id` for a tick (`[A-Za-z0-9_-]`, <= 160 bytes).
+/// Used as `Nats-Msg-Id` on `HGL_EVENTS` so a retry or post-restart republication is
+/// deduplicated by JetStream.
+pub fn tick_event_id(name: &TimerName, created: Created, seq: u64) -> String {
+    let raw = name.as_str();
+    let escaped = if raw.contains(['=', '_']) {
+        let mut s = String::with_capacity(raw.len() + 8);
+        for ch in raw.chars() {
+            match ch {
+                '_' => s.push_str("__"),
+                '=' => s.push_str("_e_"),
+                c => s.push(c),
+            }
+        }
+        if s.len() <= 80 {
+            s
+        } else {
+            let prefix: String = raw
+                .chars()
+                .take(40)
+                .map(|c| if c == '=' { '_' } else { c })
+                .collect();
+            let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+            format!("{prefix}_h_{}", &digest[..16])
+        }
+    } else {
+        raw.to_string()
     };
-    let Ok(issued) = stamp.parse::<Secs>() else {
-        return false;
+    let created_tok = if created < 0 {
+        format!("n{}", created.unsigned_abs())
+    } else {
+        created.to_string()
     };
-    if sig.len() != 128 {
-        return false;
+    format!("tick-{escaped}-{created_tok}-{seq}")
+}
+
+// ---- Wire records -------------------------------------------------------------------
+
+/// Where a schedule was registered from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleSource {
+    Config,
+    Dynamic,
+}
+
+impl fmt::Display for ScheduleSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ScheduleSource::Config => f.write_str("config"),
+            ScheduleSource::Dynamic => f.write_str("dynamic"),
+        }
     }
-    let Ok(sig) = hex::decode(sig) else {
-        return false;
-    };
-    key.verify(&bytes(issued), &sig).is_ok()
 }
 
-/// Signs a request: `id` is the request id, the payload the exact request JSON.
-pub fn request_sign(
-    key: &KeyPair,
-    id: &str,
-    issued: Secs,
-    payload: &[u8],
-) -> Result<String, String> {
-    sign(key, &request_signed_bytes(id, issued, payload), issued)
+/// A schedule's timing specification (ticks only: no delivery, no claims, no outcomes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct ScheduleSpec {
+    pub schedule: Schedule,
+    /// How long a published tick remains fresh (`not_after = fired_at + not_after`).
+    pub not_after: Secs,
+    /// Maximum lateness for a catch-up tick; slots older than this are skipped and counted.
+    pub grace: Secs,
 }
 
-/// Verifies a request signature; the header carries the issued time.
-pub fn request_verify(key: &KeyPair, id: &str, payload: &[u8], header: &str) -> bool {
-    verify(key, header, |issued| {
-        request_signed_bytes(id, issued, payload)
-    })
-}
-
-/// Signs a fire: `id` is TIMER-7's fire message id, the payload the fire JSON.
-pub fn fire_sign(key: &KeyPair, id: &str, issued: Secs, payload: &[u8]) -> Result<String, String> {
-    sign(key, &fire_signed_bytes(id, issued, payload), issued)
-}
-
-/// Verifies a fire signature; the header carries the issued time.
-pub fn fire_verify(key: &KeyPair, id: &str, payload: &[u8], header: &str) -> bool {
-    verify(key, header, |issued| fire_signed_bytes(id, issued, payload))
-}
-
-/// Signs a timer note for one recipient (§10.6). `f.registrant` is the timer's owner,
-/// `msg_id` the note's per-recipient message id (TIMER-7).
-pub fn note_sign(
-    key: &KeyPair,
-    f: &NoteDomain<'_>,
-    issued: Secs,
-    msg_id: &str,
-    payload: &[u8],
-) -> Result<String, String> {
-    sign(key, &note_signed_bytes(f, issued, msg_id, payload), issued)
-}
-
-/// Verifies a timer note signature; the header carries the issued time.
-pub fn note_verify(
-    key: &KeyPair,
-    f: &NoteDomain<'_>,
-    msg_id: &str,
-    payload: &[u8],
-    header: &str,
-) -> bool {
-    verify(key, header, |issued| {
-        note_signed_bytes(f, issued, msg_id, payload)
-    })
-}
-
-/// TIMER-4: a signed request is valid 30 min from its signing time.
-pub fn request_expired(issued: Secs, now: Secs) -> bool {
-    now - issued > REQUEST_VALID
-}
-
-impl super::fire::FireMsg {
-    /// The wire checks a receiver applies to a fire (§10.3): the name is a timer name
-    /// and the data is at most 1 KiB.
+impl ScheduleSpec {
     pub fn check(&self) -> Result<(), String> {
-        TimerName::new(&self.name).map_err(|e| e.to_string())?;
-        if self.data.len() > DATA_MAX {
-            return Err(format!(
-                "call data is {} bytes; at most {DATA_MAX}",
-                self.data.len()
-            ));
+        if self.not_after <= 0 {
+            return Err("not_after must be positive".into());
+        }
+        if self.grace < 0 {
+            return Err("grace must not be negative".into());
+        }
+        match &self.schedule {
+            Schedule::Every { period, .. } => {
+                if *period < MIN_PERIOD {
+                    return Err(format!("period must be at least {MIN_PERIOD}s"));
+                }
+            }
+            Schedule::After { .. } => {
+                return Err(
+                    "fixed-delay `after` schedules are not supported by the ticks-only scheduler"
+                        .into(),
+                );
+            }
+            Schedule::Cron(_) | Schedule::At { .. } | Schedule::Window(_) => {}
         }
         Ok(())
     }
 }
 
+/// Dynamic schedule definition stored in `HGL_STATE/schedule.def.<name>` by the owner
+/// (console) or controller (`hgl-ai schedule add`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleDef {
+    pub name: TimerName,
+    pub spec: ScheduleSpec,
+    /// Who added or updated this schedule.
+    pub by: String,
+    /// UTC stamp (`YYYYMMDDTHHMMSSZ`) when added or updated.
+    pub at: String,
+}
+
+impl ScheduleDef {
+    pub fn check(&self) -> Result<(), String> {
+        self.spec.check()?;
+        if self.by.is_empty() || self.by.len() > 64 {
+            return Err("schedule author must be 1 to 64 bytes".into());
+        }
+        check_stamp(&self.at).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Manual trigger request stored in `HGL_STATE/schedule.trigger.<name>` by the owner
+/// (console) or controller (`hgl-ai schedule trigger`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerRequest {
+    /// Unique request id; the scheduler records the last processed id per schedule so
+    /// restarts never double-fire a trigger.
+    pub id: String,
+    /// Who requested the trigger.
+    pub by: String,
+    /// UTC stamp (`YYYYMMDDTHHMMSSZ`) when requested.
+    pub at: String,
+}
+
+impl TriggerRequest {
+    pub fn check(&self) -> Result<(), String> {
+        let id_ok = !self.id.is_empty()
+            && self.id.len() <= 128
+            && self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !id_ok {
+            return Err(format!("invalid trigger id {:?}", self.id));
+        }
+        if self.by.is_empty() || self.by.len() > 64 {
+            return Err("trigger author must be 1 to 64 bytes".into());
+        }
+        check_stamp(&self.at).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// `HGL_TIMERS/hb`: the scheduler's heartbeat, written every 30 s while holding the lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub struct Hb {
+    /// The scheduler's instance: `<host>:<pid>`.
+    pub instance: String,
+    /// The token (generation) of `HGL_LOCKS/timer.generator` it holds.
+    pub lease: u64,
+    /// Unix seconds when this heartbeat was written.
+    pub at: Secs,
+    /// The `KV_HGL_TIMERS` stream creation time (nanos).
+    pub created: Created,
+    /// Counts of registered, armed (future `next`) and overdue (`next <= at`) schedules.
+    pub schedules: u64,
+    pub armed: u64,
+    pub overdue: u64,
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::fire::*;
-    use super::super::schedule::{Level, Schedule};
     use super::*;
-
-    fn a_gen() -> Gen {
-        Gen { created: 7, rev: 3 }
-    }
-
-    fn note<'a>(g: &'a Gen, id: &'a str, seq: u64, recipient: &'a str) -> NoteDomain<'a> {
-        NoteDomain {
-            id,
-            r#gen: g,
-            seq,
-            recipient,
-            registrant: "train",
-        }
-    }
+    use crate::Event;
 
     #[test]
     fn timer_names_validate() {
         for name in [
             "a".to_string(),
+            "watch".to_string(),
             "train-hgl-ai".to_string(),
             "train-hgl=2ecore".to_string(),
             "check_blocked_seat_=_or-".to_string(),
-            "under_score".to_string(),
             "x".repeat(64),
         ] {
             let n = TimerName::new(name.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -335,363 +305,113 @@ mod tests {
     }
 
     #[test]
-    fn limits_hold() {
-        assert_eq!(SEAT_TIMER_LIMIT, 16);
-        assert_eq!(MIN_SEAT_PERIOD, 300);
-        assert_eq!(MIN_SERVICE_PERIOD, 10);
-        assert_eq!(BODY_MAX, 4096);
-        assert_eq!(DATA_MAX, 1024);
-        assert_eq!(HB_EVERY, 30);
-        assert_eq!(REQUEST_VALID, 1800);
+    fn tick_event_ids_are_valid_event_ids_and_collision_free() {
+        let a = TimerName::new("foo_bar").unwrap();
+        let b = TimerName::new("foo=bar").unwrap();
+        let long_eq = TimerName::new(format!("a{}", "=".repeat(63))).unwrap();
+        let id_a = tick_event_id(&a, 1_700_000_000_000_000_000, 1);
+        let id_b = tick_event_id(&b, 1_700_000_000_000_000_000, 1);
+        let id_long = tick_event_id(&long_eq, 1_700_000_000_000_000_000, 42);
+        assert_ne!(id_a, id_b);
+        for id in [&id_a, &id_b, &id_long] {
+            let e = Event {
+                v: crate::EVENT_VERSION,
+                id: id.clone(),
+                at: "20261206T120000Z".into(),
+                by: "scheduler".into(),
+                kind: crate::EventKind::Tick,
+                repo: None,
+                commit: None,
+                tick: Some(crate::TickEvent {
+                    schedule: "watch".into(),
+                    seq: 1,
+                    due: "20261206T120000Z".into(),
+                    not_after: "20261206T120500Z".into(),
+                    manual: false,
+                }),
+            };
+            e.check().unwrap_or_else(|err| panic!("{id}: {err}"));
+        }
     }
 
     #[test]
-    fn every_wire_record_round_trips_as_json() {
-        let request = Request {
-            key: ReqKey {
-                requester: "controller-timer".into(),
-                id: "r1".into(),
+    fn schedule_spec_validates_period_grace_and_not_after() {
+        let ok = ScheduleSpec {
+            schedule: Schedule::Every {
+                period: MIN_PERIOD,
+                offset: 0,
             },
-            owner: "train".into(),
-            signer: "controller-timer".into(),
-            signed_at: 1_000_000,
-            command: Command::Put {
-                r#gen: Some(a_gen()),
-                spec: Spec {
-                    schedule: Schedule::After {
-                        period: 180,
-                        first: 30,
-                    },
-                    delivery: Delivery::Call {
-                        data: "step hgl-ai".into(),
-                    },
-                    max_run: 100,
-                    not_after: 40,
-                    misfire: Misfire::Once,
-                    grace: 600,
-                },
+            not_after: 60,
+            grace: 0,
+        };
+        assert!(ok.check().is_ok());
+
+        let too_fast = ScheduleSpec {
+            schedule: Schedule::Every {
+                period: MIN_PERIOD - 1,
+                offset: 0,
             },
+            ..ok.clone()
         };
-        let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("\"owner\":\"train\""), "{json}");
-        assert_eq!(serde_json::from_str::<Request>(&json).unwrap(), request);
+        assert!(too_fast.check().is_err());
 
-        let fire = FireMsg {
-            owner: "train".into(),
-            name: "train-hgl-ai".into(),
-            r#gen: a_gen(),
-            seq: 1,
-            due: 1_000_030,
-            not_after: 1_000_070,
-            data: "step hgl-ai".into(),
-        };
-        let json = serde_json::to_string(&fire).unwrap();
-        assert_eq!(serde_json::from_str::<FireMsg>(&json).unwrap(), fire);
-
-        let result = ReqResult {
-            answer: Answer::Admitted {
-                r#gen: a_gen(),
-                seq: 1,
-                n: 1,
-                start_within: 30,
+        let after_disallowed = ScheduleSpec {
+            schedule: Schedule::After {
+                period: 60,
+                first: 10,
             },
-            at: 1_000_031,
+            ..ok.clone()
         };
-        let json = serde_json::to_string(&result).unwrap();
-        assert_eq!(serde_json::from_str::<ReqResult>(&json).unwrap(), result);
+        assert!(after_disallowed.check().is_err());
 
-        let def = Def {
-            r#gen: a_gen(),
-            spec: Spec {
+        let bad_not_after = ScheduleSpec {
+            not_after: 0,
+            ..ok.clone()
+        };
+        assert!(bad_not_after.check().is_err());
+
+        let bad_grace = ScheduleSpec { grace: -1, ..ok };
+        assert!(bad_grace.check().is_err());
+    }
+
+    #[test]
+    fn wire_records_round_trip_as_json() {
+        let def = ScheduleDef {
+            name: TimerName::new("watch").unwrap(),
+            spec: ScheduleSpec {
                 schedule: Schedule::Every {
                     period: 300,
                     offset: 0,
                 },
-                delivery: Delivery::Note {
-                    to: NoteTarget::Seat("w27".into()),
-                    body: "check the blocked seat".into(),
-                },
-                max_run: 60,
-                not_after: 30,
-                misfire: Misfire::Skip,
-                grace: 0,
+                not_after: 300,
+                grace: 300,
             },
-            at: 1_000_000,
-            last_request: Some(Marker {
-                key: ReqKey {
-                    requester: "controller-timer".into(),
-                    id: "r1".into(),
-                },
-                answer: Answer::Accepted { r#gen: a_gen() },
-                at: 1_000_000,
-            }),
-            signer: "controller-timer".into(),
+            by: "controller".into(),
+            at: "20261206T120000Z".into(),
         };
+        def.check().unwrap();
         let json = serde_json::to_string(&def).unwrap();
-        assert!(json.contains("\"signer\":\"controller-timer\""), "{json}");
-        assert_eq!(serde_json::from_str::<Def>(&json).unwrap(), def);
+        assert_eq!(serde_json::from_str::<ScheduleDef>(&json).unwrap(), def);
 
-        let win = Win {
-            r#gen: a_gen(),
-            level: Level {
-                active: true,
-                since: Some(0),
-                until: Some(3600),
-            },
+        let trig = TriggerRequest {
+            id: "trig-20261206T120000Z-1".into(),
+            by: "owner".into(),
+            at: "20261206T120000Z".into(),
         };
-        let json = serde_json::to_string(&win).unwrap();
-        assert_eq!(serde_json::from_str::<Win>(&json).unwrap(), win);
-
-        let act = Act {
-            actions: vec!["step <repo>".into(), "probe".into()],
-        };
-        let json = serde_json::to_string(&act).unwrap();
-        assert_eq!(serde_json::from_str::<Act>(&json).unwrap(), act);
+        trig.check().unwrap();
+        let json = serde_json::to_string(&trig).unwrap();
+        assert_eq!(serde_json::from_str::<TriggerRequest>(&json).unwrap(), trig);
 
         let hb = Hb {
-            instance: "linux192:42".into(),
-            lease: 1,
-            ready: true,
-            created: 7,
-            timers: 12,
-            armed: 11,
+            instance: "hub-1:42".into(),
+            lease: 7,
+            at: 1_700_000_000,
+            created: 99,
+            schedules: 3,
+            armed: 2,
             overdue: 1,
         };
         let json = serde_json::to_string(&hb).unwrap();
         assert_eq!(serde_json::from_str::<Hb>(&json).unwrap(), hb);
-
-        // `st` is slice 1's; a full sample round trips too.
-        let st = St {
-            r#gen: a_gen(),
-            owner: "train".into(),
-            schedule: "after 3m".into(),
-            life: Life::Live,
-            phase: Phase::Running,
-            next: Some(1_000_180),
-            seq: 1,
-            fire: Some(InFlight {
-                seq: 1,
-                due: 1_000_030,
-                fired_at: 1_000_031,
-                deadline: 1_000_131,
-                not_after: 1_000_071,
-                report_by: None,
-                claimed_at: Some(1_000_032),
-                admits: 1,
-                scheduled: false,
-                recipients: vec![],
-            }),
-            prev: None,
-            queued: None,
-            request: None,
-            recent: vec![Entry {
-                r#gen: a_gen(),
-                seq: 1,
-                due: 1_000_030,
-                fired_at: 1_000_031,
-                status: Status::Ok,
-                timed_out: false,
-                report: Some(Report {
-                    outcome: Outcome::Ok,
-                    exit: Some(0),
-                    ms: 5,
-                    detail: "landed".into(),
-                }),
-                done_at: Some(1_000_140),
-                late: false,
-                stream_seqs: vec![],
-            }],
-            fails: 0,
-            fails_since: None,
-            misses: 0,
-            paused_until: None,
-            stale_reports: 0,
-        };
-        let json = serde_json::to_string(&st).unwrap();
-        assert!(json.contains("\"gen\":"), "{json}");
-        assert_eq!(serde_json::from_str::<St>(&json).unwrap(), st);
-    }
-
-    #[test]
-    fn fire_and_note_message_ids_name_the_timer_and_the_recipient() {
-        let fire = FireMsg {
-            owner: "train".into(),
-            name: "train-hgl-ai".into(),
-            r#gen: a_gen(),
-            seq: 1,
-            due: 1_000_030,
-            not_after: 1_000_070,
-            data: String::new(),
-        };
-        assert_eq!(fire.msg_id(), "timer.train.train-hgl-ai.g7-3.1");
-        let note = Publish::Note {
-            recipient: "w27".into(),
-            fire: fire.clone(),
-        };
-        assert_eq!(note.msg_id(), "timer.train.train-hgl-ai.g7-3.1.w27");
-        assert_eq!(
-            Publish::Fire(fire).msg_id(),
-            "timer.train.train-hgl-ai.g7-3.1"
-        );
-    }
-
-    #[test]
-    fn a_signature_of_one_domain_is_refused_in_another() {
-        let key = KeyPair::new_user();
-        let payload = br#"{"put":true}"#;
-        let id = "timer.train.train-hgl-ai.g7-3.1";
-        let req = request_sign(&key, "r1", 1_000_000, payload).unwrap();
-        let fire = fire_sign(&key, id, 1_000_000, payload).unwrap();
-        let g = a_gen();
-        let tid = timer_id("train", "train-hgl-ai");
-        let f = note(&g, &tid, 1, "w27");
-        let msg = format!("{id}.w27");
-        let note = note_sign(&key, &f, 1_000_000, &msg, payload).unwrap();
-        // Each verifies in its own domain ...
-        assert!(request_verify(&key, "r1", payload, &req));
-        assert!(fire_verify(&key, id, payload, &fire));
-        assert!(note_verify(&key, &f, &msg, payload, &note));
-        // ... and is refused in the other two.
-        assert!(!fire_verify(&key, "r1", payload, &req));
-        assert!(!note_verify(&key, &f, "r1", payload, &req));
-        assert!(!request_verify(&key, "r1", payload, &fire));
-        assert!(!note_verify(&key, &f, id, payload, &fire));
-        assert!(!request_verify(&key, "r1", payload, &note));
-        assert!(!fire_verify(&key, id, payload, &note));
-        // Another key and a changed payload are refused.
-        let other = KeyPair::new_user();
-        assert!(!request_verify(&other, "r1", payload, &req));
-        assert!(!request_verify(&key, "r1", br#"{"put":false}"#, &req));
-        // A signature without a time or a signature part is refused.
-        assert!(!request_verify(&key, "r1", payload, "abc"));
-        assert!(!request_verify(&key, "r1", payload, "abc.zz"));
-    }
-
-    #[test]
-    fn a_note_signature_binds_recipient_registrant_gen_and_seq() {
-        let key = KeyPair::new_user();
-        let payload = br#"{"note":1}"#;
-        let g = a_gen();
-        let id = timer_id("train", "train-hgl-ai");
-        let f = note(&g, &id, 1, "w27");
-        let msg = "timer.train.train-hgl-ai.g7-3.1.w27";
-        let header = note_sign(&key, &f, 1_000_000, msg, payload).unwrap();
-        assert!(note_verify(&key, &f, msg, payload, &header));
-        // Each field is covered: moving one refuses the signature.
-        assert!(!note_verify(
-            &key,
-            &note(&g, &id, 1, "w28"),
-            msg,
-            payload,
-            &header
-        ));
-        assert!(!note_verify(
-            &key,
-            &note(&g, &id, 2, "w27"),
-            msg,
-            payload,
-            &header
-        ));
-        assert!(!note_verify(
-            &key,
-            &note(&g, &timer_id("train", "other"), 1, "w27"),
-            msg,
-            payload,
-            &header
-        ));
-        let other_gen = Gen { created: 7, rev: 4 };
-        assert!(!note_verify(
-            &key,
-            &note(&other_gen, &id, 1, "w27"),
-            msg,
-            payload,
-            &header
-        ));
-        assert!(!note_verify(
-            &key,
-            &NoteDomain {
-                registrant: "screen",
-                ..f
-            },
-            msg,
-            payload,
-            &header
-        ));
-    }
-
-    #[test]
-    fn a_request_is_valid_for_30_minutes() {
-        let key = KeyPair::new_user();
-        let payload = br#"{"cmd":"pause"}"#;
-        let header = request_sign(&key, "r1", 1_000_000, payload).unwrap();
-        assert_eq!(header.split('.').next(), Some("1000000"));
-        assert!(request_verify(&key, "r1", payload, &header));
-        // The header's time is covered: changing it refuses the signature.
-        let reissued = request_sign(&key, "r1", 1_000_001, payload).unwrap();
-        assert!(request_verify(&key, "r1", payload, &reissued));
-        assert!(!request_verify(
-            &key,
-            "r1",
-            payload,
-            &format!("1000002.{}", &header[8..])
-        ));
-        // Valid 30 min from its signing time, refused after (TIMER-4).
-        assert!(!request_expired(1_000_000, 1_000_000 + REQUEST_VALID));
-        assert!(request_expired(1_000_000, 1_000_000 + REQUEST_VALID + 1));
-    }
-
-    #[test]
-    fn an_over_long_data_or_body_is_refused() {
-        let base = Spec {
-            schedule: Schedule::After {
-                period: 180,
-                first: 30,
-            },
-            delivery: Delivery::Call {
-                data: "x".repeat(DATA_MAX),
-            },
-            max_run: 100,
-            not_after: 40,
-            misfire: Misfire::Once,
-            grace: 600,
-        };
-        assert!(base.check().is_ok(), "1 KiB of data is the bound");
-        let mut over = base.clone();
-        over.delivery = Delivery::Call {
-            data: "x".repeat(DATA_MAX + 1),
-        };
-        assert!(over.check().is_err(), "over-long data refused");
-        let note = Spec {
-            delivery: Delivery::Note {
-                to: NoteTarget::Seat("w27".into()),
-                body: "y".repeat(BODY_MAX),
-            },
-            ..base.clone()
-        };
-        assert!(note.check().is_ok(), "4 KiB of body is the bound");
-        let mut over = note;
-        over.delivery = Delivery::Note {
-            to: NoteTarget::Seat("w27".into()),
-            body: "y".repeat(BODY_MAX + 1),
-        };
-        assert!(over.check().is_err(), "over-long body refused");
-
-        // The fire a receiver checks: the name and the data bound.
-        let fire = FireMsg {
-            owner: "train".into(),
-            name: "train-hgl-ai".into(),
-            r#gen: a_gen(),
-            seq: 1,
-            due: 1_000_030,
-            not_after: 1_000_070,
-            data: "x".repeat(DATA_MAX + 1),
-        };
-        assert!(fire.check().is_err());
-        let bad_name = FireMsg {
-            name: "Train-Hgl".into(),
-            data: String::new(),
-            ..fire
-        };
-        assert!(bad_name.check().is_err());
     }
 }

@@ -25,7 +25,6 @@ struct Hub {
     inner: TestHub,
     _dir: tempfile::TempDir,
     url: String,
-    layout: Layout,
     credentials: BTreeMap<HubRole, String>,
 }
 
@@ -52,9 +51,11 @@ impl Hub {
             (HubRole::Seat, "agent"),
             (HubRole::Coord, "coord"),
             (HubRole::Lander, "lander"),
+            (HubRole::Controller, "controller"),
             (HubRole::Builder, "builder"),
             (HubRole::Console, "console"),
             (HubRole::Slack, "slack"),
+            (HubRole::Scheduler, "scheduler"),
         ]
         .into_iter()
         .map(|(role, user)| {
@@ -92,7 +93,6 @@ impl Hub {
             inner,
             _dir: dir,
             url,
-            layout,
             credentials,
         })
     }
@@ -124,16 +124,6 @@ impl Hub {
     fn restart_graceful(&mut self) {
         self.inner.restart_graceful();
         self.url = self.inner.url().to_string();
-    }
-
-    /// The hub users of a `call` role on this layout (`docs/design.md` §10.3): what
-    /// `hgl-ai init` and the hub-start provisioning pass to `Bus::provision_timer`. A
-    /// token hub has no users.
-    fn timer_call_users(&self) -> Vec<String> {
-        match self.layout {
-            Layout::Token => Vec::new(),
-            _ => vec!["coord".into(), "lander".into()],
-        }
     }
 
     async fn bus(&self) -> Bus {

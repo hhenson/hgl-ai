@@ -308,6 +308,7 @@ impl Bus {
                 created(bucket);
             }
         }
+        self.provision_timer(&mut created).await?;
         self.provision_canary().await?;
         Ok(())
     }

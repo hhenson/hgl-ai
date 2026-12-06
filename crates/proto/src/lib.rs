@@ -19,7 +19,7 @@ pub mod timer;
 pub mod usage;
 pub use events::{
     EVENT_ID_MAX, EVENT_RESPONDERS, EVENT_VERSION, EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE,
-    EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, check_publisher, responder_consumer,
+    EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, TickEvent, check_publisher, responder_consumer,
 };
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,

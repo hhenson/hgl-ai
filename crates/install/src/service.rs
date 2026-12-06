@@ -20,16 +20,18 @@ pub enum Service {
     Console,
     Slack,
     Builder,
+    Scheduler,
 }
 
 impl Service {
-    pub const ALL: [Service; 6] = [
+    pub const ALL: [Service; 7] = [
         Service::Hub,
         Service::Bridge,
         Service::Coord,
         Service::Console,
         Service::Slack,
         Service::Builder,
+        Service::Scheduler,
     ];
 
     pub fn short(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Service {
             Service::Console => "console",
             Service::Slack => "slack",
             Service::Builder => "builder",
+            Service::Scheduler => "scheduler",
         }
     }
     /// `hgl-ai-<short>.service`
@@ -58,6 +61,7 @@ impl Service {
             Service::Console => "hgl-ai owner console",
             Service::Slack => "hgl-ai Slack Q&A adapter",
             Service::Builder => "hgl-ai builder",
+            Service::Scheduler => "hgl-ai scheduler",
         }
     }
 }
@@ -109,6 +113,7 @@ impl Spec {
             Service::Console => vec!["console", "run"],
             Service::Slack => vec!["slack", "run"],
             Service::Builder => vec!["builder", "run"],
+            Service::Scheduler => vec!["scheduler", "run"],
             _ => vec!["bridge", "run"],
         };
         Spec {

@@ -615,7 +615,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_TIMER HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_CAPS HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
+        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_CAPS HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(
@@ -3163,6 +3163,7 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         kind,
         repo: Some("hgl-ai".into()),
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        tick: None,
     };
     bus.publish_hub_event(&event("one", hgl_ai_proto::EventKind::Ready))
         .await
@@ -3406,4 +3407,72 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
     assert!(rec.seat.is_some(), "expected free seat after end: {rec:?}");
     assert!(rec.held_by.is_empty());
     ok(&send_assign("w2"));
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn schedule_cli_add_list_trigger_and_remove() {
+    let Some(hub) = Hub::start("schedule") else {
+        return;
+    };
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.provision().await.unwrap();
+
+    // Add a dynamic schedule via the CLI.
+    let added: serde_json::Value = serde_json::from_str(&ok(&hub.run(&[
+        "--json",
+        "schedule",
+        "add",
+        "watch",
+        "--every",
+        "5m",
+        "--grace",
+        "1m",
+        "--not-after",
+        "2m",
+    ])))
+    .unwrap();
+    assert_eq!(added["schedule"], "watch");
+    assert_eq!(added["spec"], "every 5m");
+
+    // Step the scheduler engine at t=100 to reconcile `watch` into HGL_TIMERS.
+    let store = hgl_ai_bus::timers::TimerStore::try_acquire(&bus, "hub-1:1")
+        .await
+        .unwrap();
+    let mut backend = hgl_ai_bus::scheduler::BusSchedulerBackend::new(&bus, store);
+    let mut engine = hgl_ai_bus::scheduler::SchedulerEngine::new("hub-1:1", Vec::new());
+    engine.step(&mut backend, 100).await.unwrap();
+
+    // `schedule list` shows it with its next instant.
+    let listed: Vec<serde_json::Value> =
+        serde_json::from_str(&ok(&hub.run(&["--json", "schedule", "list"]))).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["name"], "watch");
+    assert_eq!(listed[0]["source"], "dynamic");
+    assert_eq!(listed[0]["last_ran"], serde_json::Value::Null);
+    assert_eq!(listed[0]["next"], hgl_ai_proto::timer::secs_to_stamp(300));
+
+    // `schedule trigger watch` writes the manual trigger request; stepping emits a manual tick.
+    let trig: serde_json::Value =
+        serde_json::from_str(&ok(&hub.run(&["--json", "schedule", "trigger", "watch"]))).unwrap();
+    assert_eq!(trig["schedule"], "watch");
+    let step = engine.step(&mut backend, 150).await.unwrap();
+    assert_eq!(step.manual_ticks_published, 1);
+
+    // `event tail --kind tick` shows the manual tick event.
+    let ticks: Vec<hgl_ai_proto::Event> =
+        serde_json::from_str(&ok(&hub.run(&["--json", "event", "tail", "--kind", "tick"])))
+            .unwrap();
+    assert_eq!(ticks.len(), 1);
+    let payload = ticks[0].tick.as_ref().unwrap();
+    assert_eq!(payload.schedule, "watch");
+    assert!(payload.manual);
+
+    // `schedule remove watch` deletes the dynamic schedule; next step removes its state.
+    ok(&hub.run(&["schedule", "remove", "watch"]));
+    engine.step(&mut backend, 160).await.unwrap();
+    let after: Vec<serde_json::Value> =
+        serde_json::from_str(&ok(&hub.run(&["--json", "schedule", "list"]))).unwrap();
+    assert!(after.is_empty());
+    assert!(backend.into_store().release().await.unwrap());
 }

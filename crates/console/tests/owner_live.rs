@@ -768,3 +768,119 @@ async fn a_turn_record_is_read_by_the_console_only() {
         "the viewer publishes no turn records"
     );
 }
+
+#[tokio::test]
+async fn schedules_tab_lists_adds_triggers_and_removes_schedules() {
+    use hgl_ai_bus::scheduler::{BusSchedulerBackend, SchedulerEngine};
+    use hgl_ai_bus::timers::TimerStore;
+    use hgl_ai_proto::timer::{DesiredSchedule, Schedule, ScheduleSource, ScheduleSpec, TimerName};
+
+    let Some(hub) = start_hub() else { return };
+    let admin = Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let console_bus = Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+        .await
+        .unwrap();
+    let sched_bus = Bus::connect_with(&hub.url, Some(hub.creds["scheduler"].clone()))
+        .await
+        .unwrap();
+
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let mut h = Harness::new(&providers, &pem);
+    h.cfg.hub.url = hub.url.clone();
+    let app = Arc::new(App::new(h.cfg.clone()).unwrap());
+    app.set_hub(Arc::new(console_bus));
+    let base = serve(app.clone()).await;
+    let (mut b, _key) = signed_in(&base).await;
+    let token = b.csrf().await;
+
+    // `/schedules` SPA route serves HTML when signed in.
+    assert_eq!(b.get("/schedules").await.status(), 200);
+
+    // Seed one configured schedule via scheduler role.
+    let cfg_schedules = vec![DesiredSchedule {
+        name: TimerName::new("watch").unwrap(),
+        source: ScheduleSource::Config,
+        spec: ScheduleSpec {
+            schedule: Schedule::Every {
+                period: 300,
+                offset: 0,
+            },
+            not_after: 120,
+            grace: 60,
+        },
+    }];
+    let store = TimerStore::try_acquire(&sched_bus, "hub-1:1")
+        .await
+        .unwrap();
+    let mut backend = BusSchedulerBackend::new(&sched_bus, store);
+    let mut engine = SchedulerEngine::new("hub-1:1", cfg_schedules);
+    engine.step(&mut backend, 100).await.unwrap();
+
+    // GET /api/schedules lists `watch` and heartbeat.
+    let list: Value = b.get("/api/schedules").await.json().await.unwrap();
+    assert_eq!(list["heartbeat"]["instance"], "hub-1:1");
+    assert_eq!(list["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(list["schedules"][0]["name"], "watch");
+    assert_eq!(list["schedules"][0]["source"], "config");
+
+    // CSRF mismatch is refused.
+    assert_eq!(
+        b.post_json(
+            "/api/schedules",
+            &json!({"csrf": "wrong", "name": "dyn", "kind": "every", "value": "1m"})
+        )
+        .await
+        .status(),
+        403
+    );
+
+    // Owner adds dynamic schedule `dyn`, and cannot overwrite config schedule `watch`.
+    assert_eq!(
+        b.post_json(
+            "/api/schedules",
+            &json!({"csrf": token, "name": "watch", "kind": "every", "value": "1m"})
+        )
+        .await
+        .status(),
+        409
+    );
+    let r = b
+        .post_json(
+            "/api/schedules",
+            &json!({"csrf": token, "name": "dyn", "kind": "every", "value": "1m"}),
+        )
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    engine.step(&mut backend, 110).await.unwrap();
+
+    // Owner triggers `watch` manually; scheduler emits a manual tick on HGL_EVENTS.
+    let r = b
+        .post_json("/api/schedules/watch/trigger", &json!({"csrf": token}))
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let step = engine.step(&mut backend, 150).await.unwrap();
+    assert_eq!(step.manual_ticks_published, 1);
+
+    // Owner cannot remove config schedule `watch`, CAN remove dynamic schedule `dyn`.
+    assert_eq!(
+        b.post_json("/api/schedules/watch/remove", &json!({"csrf": token}))
+            .await
+            .status(),
+        409
+    );
+    let r = b
+        .post_json("/api/schedules/dyn/remove", &json!({"csrf": token}))
+        .await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    engine.step(&mut backend, 160).await.unwrap();
+
+    let after: Value = b.get("/api/schedules").await.json().await.unwrap();
+    assert_eq!(after["schedules"].as_array().unwrap().len(), 1);
+    assert_eq!(after["schedules"][0]["name"], "watch");
+    assert_eq!(after["schedules"][0]["seq"], 1);
+    assert!(backend.into_store().release().await.unwrap());
+}

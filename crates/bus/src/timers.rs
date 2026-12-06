@@ -26,15 +26,18 @@
 
 use std::time::{Duration, Instant};
 
-use async_nats::jetstream::consumer::{AckPolicy, pull};
 use async_nats::jetstream::{kv, stream};
-use hgl_ai_proto::{LockRecord, STREAM_TIMER, TIMER_PREFIX};
+use hgl_ai_proto::timer::{
+    HB_KEY, Hb, STATE_PREFIX, ScheduleDef, ScheduleState, TimerName, TriggerRequest,
+    schedule_def_key, schedule_state_key, schedule_trigger_key,
+};
+use hgl_ai_proto::{LockRecord, SCHEDULE_DEF_PREFIX, SCHEDULE_TRIGGER_PREFIX};
 
 use crate::fence::{FenceEpoch, KvWrite, StreamFenceCheckError, format_nats_ttl, stream_msg_id};
 use crate::leases::{stream_identity, stream_state};
 use crate::{
     Bus, BusError, Lease, MAX_VALUE_BYTES, Result, check_kv_key, check_value_size, kv_read,
-    live_entry_at, missing, nats,
+    live_entry_at, nats,
 };
 
 /// The timer generator's KV bucket (`docs/design.md` §10.3).
@@ -78,36 +81,6 @@ pub fn bucket_config() -> stream::Config {
         discard: stream::DiscardPolicy::New,
         allow_message_ttl: true,
         subject_delete_marker_ttl: None,
-        ..Default::default()
-    }
-}
-
-/// How long `HGL_TIMER` keeps a request or fire (`docs/design.md` §10.3): 1 h.
-pub const TIMER_STREAM_MAX_AGE: Duration = Duration::from_secs(3600);
-
-/// The generator's intake consumer on `HGL_TIMER` (a name no `timer-<user>` can take).
-pub const TIMER_INTAKE: &str = "req-intake";
-
-/// `ack_wait` of a registrant's `timer-<user>` consumer (`docs/design.md` §10.3).
-pub const TIMER_ACK_WAIT: Duration = Duration::from_secs(60);
-
-/// The `timer-<user>` consumer of a `call` registrant (`docs/design.md` §10.3).
-pub fn timer_consumer(user: &str) -> String {
-    format!("timer-{user}")
-}
-
-/// Stream configuration of `HGL_TIMER` matching `docs/design.md` §10.3: memory storage,
-/// `max_age` 1 h, no rollup headers and no purge (`deny_purge`), so no publisher can
-/// remove another's messages; a wake-up only, nothing decides by it (TIMER-10, TIMER-20).
-pub fn fire_stream_config() -> stream::Config {
-    stream::Config {
-        name: STREAM_TIMER.to_string(),
-        description: Some("hgl-ai timer requests and fires".to_string()),
-        subjects: vec![format!("{TIMER_PREFIX}.>")],
-        storage: stream::StorageType::Memory,
-        max_age: TIMER_STREAM_MAX_AGE,
-        allow_rollup: false,
-        deny_purge: true,
         ..Default::default()
     }
 }
@@ -252,61 +225,11 @@ impl Bus {
             .await
     }
 
-    /// TIMER-20 (`docs/design.md` §10.3): make `HGL_TIMER`, `req-intake`, one
-    /// `timer-<user>` consumer per `call` user, and `KV_HGL_TIMERS`, or bring each back
-    /// to its §10.3 settings. Idempotent: an unchanged stream, consumer or bucket keeps
-    /// its creation time and content, and a same-store hub restart recreates the memory
-    /// stream and its consumers with a new creation time while the file-backed bucket
-    /// keeps its keys. The admin provisions; no client creates a stream or a consumer
-    /// (TIMER-19's grants refuse it). `created` is called once when the bucket is newly
-    /// made, for `hgl-ai init`'s grant warning.
-    pub async fn provision_timer(
-        &self,
-        call_users: &[String],
-        mut created: impl FnMut(&'static str),
-    ) -> Result<()> {
-        self.js
-            .create_or_update_stream(fire_stream_config())
-            .await
-            .map_err(|e| nats(&format!("provisioning stream {STREAM_TIMER}"), e))?;
-        let stream = self
-            .js
-            .get_stream(STREAM_TIMER)
-            .await
-            .map_err(|e| missing(&format!("stream {STREAM_TIMER}"), e))?;
-        stream
-            .create_consumer(pull::Config {
-                durable_name: Some(TIMER_INTAKE.to_string()),
-                description: Some("the timer generator's intake".to_string()),
-                ack_policy: AckPolicy::Explicit,
-                filter_subjects: vec![format!("{TIMER_PREFIX}.req.>")],
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| {
-                nats(
-                    &format!("provisioning the consumer {STREAM_TIMER}/{TIMER_INTAKE}"),
-                    e,
-                )
-            })?;
-        for user in call_users {
-            stream
-                .create_consumer(pull::Config {
-                    durable_name: Some(timer_consumer(user)),
-                    description: Some(format!("call fires for hub user {user}")),
-                    ack_policy: AckPolicy::Explicit,
-                    ack_wait: TIMER_ACK_WAIT,
-                    filter_subjects: vec![format!("{TIMER_PREFIX}.fire.{user}")],
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| {
-                    nats(
-                        &format!("provisioning the consumer {STREAM_TIMER}/{user}"),
-                        e,
-                    )
-                })?;
-        }
+    /// Provision `KV_HGL_TIMERS` idempotently (file-backed, history 5, per-message TTL
+    /// enabled). `created` is called once when the bucket is newly made, for `hgl-ai init`'s
+    /// grant warning. The former memory stream `HGL_TIMER` and per-registrant consumers
+    /// were removed in hgl-ai#1018 (ticks-only scheduler).
+    pub async fn provision_timer(&self, mut created: impl FnMut(&'static str)) -> Result<()> {
         // The bucket as its stream config: `allow_message_ttl` and a null
         // `subject_delete_marker_ttl` are stream settings a KV update would turn back
         // (as for the canary, which is also set by its stream).
@@ -320,6 +243,178 @@ impl Bus {
             created(KV_TIMERS);
         }
         Ok(())
+    }
+
+    /// Read one schedule's runtime state from `HGL_TIMERS/st.<name>` without creating a
+    /// consumer.
+    pub async fn schedule_get(&self, name: &TimerName) -> Result<Option<ScheduleState>> {
+        let key = schedule_state_key(name);
+        let Some(entry) = self.timers_get(&key).await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&entry.value)
+            .map(Some)
+            .map_err(|e| BusError::Nats(format!("decoding {KV_TIMERS}/{key}: {e}")))
+    }
+
+    /// List all schedules recorded in `HGL_TIMERS/st.*`, sorted by name, without creating
+    /// any consumer.
+    pub async fn schedule_list(&self) -> Result<Vec<ScheduleState>> {
+        let keys = self.timers_keys(STATE_PREFIX).await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.timers_get(&key).await? {
+                match serde_json::from_slice::<ScheduleState>(&entry.value) {
+                    Ok(st) => out.push(st),
+                    Err(e) => {
+                        tracing::warn!("skipping malformed {KV_TIMERS}/{key}: {e}");
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Read the scheduler's heartbeat from `HGL_TIMERS/hb`, if present.
+    pub async fn scheduler_hb(&self) -> Result<Option<Hb>> {
+        let Some(entry) = self.timers_get(HB_KEY).await? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&entry.value)
+            .map(Some)
+            .map_err(|e| BusError::Nats(format!("decoding {KV_TIMERS}/{HB_KEY}: {e}")))
+    }
+
+    /// Read one dynamic schedule definition from `HGL_STATE/schedule.def.<name>` by direct
+    /// get (no consumer).
+    pub async fn schedule_def_get(&self, name: &TimerName) -> Result<Option<ScheduleDef>> {
+        let key = schedule_def_key(name);
+        let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
+        let Some(entry) = live_entry_at(store, &self.url, &key).await? else {
+            return Ok(None);
+        };
+        check_value_size(&key, entry.value.len())?;
+        serde_json::from_slice(&entry.value)
+            .map(Some)
+            .map_err(|e| BusError::Nats(format!("decoding HGL_STATE/{key}: {e}")))
+    }
+
+    /// List all dynamic schedule definitions from `HGL_STATE/schedule.def.*` via
+    /// `STREAM.INFO` + direct get (no consumer, works for `Role::Scheduler`).
+    pub async fn schedule_defs(&self) -> Result<Vec<ScheduleDef>> {
+        let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
+        let keys = kv_read::keys_by_subject(store, &format!("{SCHEDULE_DEF_PREFIX}>"), |k| {
+            k.starts_with(SCHEDULE_DEF_PREFIX)
+        })
+        .await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = live_entry_at(store, &self.url, &key).await? {
+                check_value_size(&key, entry.value.len())?;
+                match serde_json::from_slice::<ScheduleDef>(&entry.value) {
+                    Ok(def) if def.check().is_ok() => out.push(def),
+                    Ok(_) => tracing::warn!("skipping invalid schedule definition HGL_STATE/{key}"),
+                    Err(e) => {
+                        tracing::warn!(
+                            "skipping malformed schedule definition HGL_STATE/{key}: {e}"
+                        )
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Write a dynamic schedule definition to `HGL_STATE/schedule.def.<name>` (controller,
+    /// console/owner, or admin only).
+    pub async fn schedule_def_put(&self, def: &ScheduleDef) -> Result<u64> {
+        def.check()
+            .map_err(|e| BusError::Nats(format!("invalid schedule definition: {e}")))?;
+        let key = schedule_def_key(&def.name);
+        check_kv_key(&key)?;
+        let value = serde_json::to_vec(def)
+            .map_err(|e| BusError::Nats(format!("encoding schedule definition: {e}")))?;
+        check_value_size(&key, value.len())?;
+        let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
+        self.guarded(&self.kv_subject(hgl_ai_proto::KV_STATE, &key), async {
+            store
+                .put(&key, value.into())
+                .await
+                .map_err(|e| nats(&format!("writing state {key}"), e))
+        })
+        .await
+    }
+
+    /// Remove a dynamic schedule definition from `HGL_STATE/schedule.def.<name>` (controller,
+    /// console/owner, or admin only).
+    pub async fn schedule_def_del(&self, name: &TimerName) -> Result<()> {
+        let key = schedule_def_key(name);
+        check_kv_key(&key)?;
+        let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
+        self.guarded(&self.kv_subject(hgl_ai_proto::KV_STATE, &key), async {
+            store
+                .delete(&key)
+                .await
+                .map_err(|e| nats(&format!("deleting state {key}"), e))
+        })
+        .await
+    }
+
+    /// List all manual trigger requests from `HGL_STATE/schedule.trigger.*` via
+    /// `STREAM.INFO` + direct get (no consumer, works for `Role::Scheduler`).
+    pub async fn schedule_triggers(&self) -> Result<Vec<(TimerName, TriggerRequest)>> {
+        let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
+        let keys = kv_read::keys_by_subject(store, &format!("{SCHEDULE_TRIGGER_PREFIX}>"), |k| {
+            k.starts_with(SCHEDULE_TRIGGER_PREFIX)
+        })
+        .await?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(raw_name) = key.strip_prefix(SCHEDULE_TRIGGER_PREFIX) else {
+                continue;
+            };
+            let Ok(name) = TimerName::new(raw_name) else {
+                continue;
+            };
+            if let Some(entry) = live_entry_at(store, &self.url, &key).await? {
+                check_value_size(&key, entry.value.len())?;
+                match serde_json::from_slice::<TriggerRequest>(&entry.value) {
+                    Ok(req) if req.check().is_ok() => out.push((name, req)),
+                    Ok(_) => tracing::warn!("skipping invalid trigger request HGL_STATE/{key}"),
+                    Err(e) => {
+                        tracing::warn!("skipping malformed trigger request HGL_STATE/{key}: {e}")
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Write a manual trigger request to `HGL_STATE/schedule.trigger.<name>` (controller,
+    /// console/owner, or admin only).
+    pub async fn schedule_trigger_put(
+        &self,
+        name: &TimerName,
+        req: &TriggerRequest,
+    ) -> Result<u64> {
+        req.check()
+            .map_err(|e| BusError::Nats(format!("invalid trigger request: {e}")))?;
+        let key = schedule_trigger_key(name);
+        check_kv_key(&key)?;
+        let value = serde_json::to_vec(req)
+            .map_err(|e| BusError::Nats(format!("encoding trigger request: {e}")))?;
+        check_value_size(&key, value.len())?;
+        let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
+        self.guarded(&self.kv_subject(hgl_ai_proto::KV_STATE, &key), async {
+            store
+                .put(&key, value.into())
+                .await
+                .map_err(|e| nats(&format!("writing state {key}"), e))
+        })
+        .await
     }
 }
 
@@ -657,27 +752,6 @@ impl TimerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fire_stream_config_matches_section_10_3() {
-        let cfg = fire_stream_config();
-        assert_eq!(cfg.name, "HGL_TIMER");
-        assert_eq!(cfg.subjects, vec!["hgl.timer.>"]);
-        assert_eq!(cfg.storage, stream::StorageType::Memory);
-        assert_eq!(cfg.max_age, Duration::from_secs(3600));
-        assert!(!cfg.allow_rollup, "no rollup headers");
-        assert!(cfg.deny_purge, "no purge");
-        assert_eq!(cfg.retention, stream::RetentionPolicy::Limits);
-    }
-
-    #[test]
-    fn timer_consumer_names() {
-        assert_eq!(timer_consumer("coord"), "timer-coord");
-        assert_eq!(timer_consumer("lander"), "timer-lander");
-        assert_ne!(timer_consumer("coord"), TIMER_INTAKE);
-        assert_eq!(TIMER_INTAKE, "req-intake");
-        assert_eq!(TIMER_ACK_WAIT, Duration::from_secs(60));
-    }
 
     #[test]
     fn bucket_config_matches_section_10_3() {
