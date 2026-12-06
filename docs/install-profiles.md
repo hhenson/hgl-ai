@@ -1060,6 +1060,13 @@ bridge PID for each seat and how many turns the outgoing bridge is waiting for.
 Doctor also reports the selected service unit. If an install is attempted during
 handover, retry it after the outgoing bridge exits.
 
+`hgl-ai client start` starts the selected unit of the bridge and the builder; restore
+scripts use it, not unit names. When the unselected unit is the one running (a script
+started it by hand) and the selected one is idle, `doctor` warns instead of failing and
+names `client start`, and `client start` and `client install` (also `--builder-only`)
+select the running unit; the install then hands over from it as usual. Neither starts a
+second unit beside a running one. The same holds for the builder.
+
 Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
 are copied from the running unit to the incoming one at each handover, replacing
 those of the same name; `90-hgl-ai-retirement.conf` is not copied. Drop-ins only the

@@ -260,6 +260,31 @@ pub async fn configure(
     Ok(ClientOutcome { hub_error: None })
 }
 
+/// `hgl-ai client start`: start the bridge and the builder this user has installed, each
+/// as its selected unit only. A unit the selection does not name that already runs is
+/// adopted, so a restore script never names a unit file nor starts a second one
+/// (hgl-ai#1195).
+pub fn start(sys: &dyn System) -> Result<()> {
+    let mut started = false;
+    for s in [Service::Bridge, Service::Builder] {
+        if service::state(sys, s) == service::State::NotInstalled
+            && service::slot_mismatch(sys, s).is_none()
+        {
+            continue;
+        }
+        service::start(sys, s)?;
+        sys.say(&format!("{}: started", s.short()));
+        started = true;
+    }
+    if started {
+        Ok(())
+    } else {
+        Err(other(
+            "no bridge or builder service installed; run `hgl-ai client install`",
+        ))
+    }
+}
+
 /// Install the builder's service; on Linux its two units hand over to each other
 /// (hgl-ai#1122). An interrupted handover is finished or undone first; while an outgoing
 /// builder still drains, say so and leave it be. Called under the builder's install lock.
@@ -619,6 +644,68 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f.read_to_string(&slot).unwrap(), "b\n");
+    }
+
+    /// hgl-ai#1195: a restore script started the unselected bridge unit. The install
+    /// adopts it and hands over to the other unit: one bridge, on the new slot. `start`
+    /// adopts it and starts nothing.
+    #[tokio::test]
+    async fn install_and_start_from_a_mismatched_slot_leave_exactly_one_bridge() {
+        for builder in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let f = fake(d.path());
+            let hub = FakeHub::up();
+            let s = if builder {
+                Service::Builder
+            } else {
+                Service::Bridge
+            };
+            let o = ClientOpts { builder, ..opts() };
+            let short = s.short();
+            install(&f, &hub, &o).await.unwrap();
+            let slot = service::unit_path(&f.env, s).with_file_name(format!("hgl-ai-{short}.slot"));
+            // Slot a runs, though the selection names b.
+            f.write(&slot, b"b\n", 0o600).unwrap();
+            let (first, next) = (
+                format!("hgl-ai-{short}.service"),
+                format!("hgl-ai-{short}-next.service"),
+            );
+            let running = first.clone();
+            f.on(move |cmd| {
+                let line = cmd.line();
+                Output::success(if line == format!("systemctl --user is-active {running}") {
+                    "active"
+                } else if line.contains("is-active") {
+                    "inactive"
+                } else if line.starts_with("systemctl --user show --property=Restart") {
+                    "no"
+                } else {
+                    ""
+                })
+            });
+            let start_cmds = |f: &Fake| -> Vec<String> {
+                f.runs()
+                    .into_iter()
+                    .filter(|c| c.starts_with("systemctl --user start "))
+                    .filter(|c| c.contains(&format!("hgl-ai-{short}")))
+                    .collect()
+            };
+
+            f.cmds.borrow_mut().clear();
+            start(&f).unwrap();
+            assert_eq!(f.read_to_string(&slot).unwrap(), "a\n");
+            assert_eq!(start_cmds(&f), [format!("systemctl --user start {first}")]);
+
+            f.write(&slot, b"b\n", 0o600).unwrap();
+            f.cmds.borrow_mut().clear();
+            install(&f, &hub, &o).await.unwrap();
+            assert!(!f.output().contains("handover is in progress"));
+            assert_eq!(f.read_to_string(&slot).unwrap(), "b\n");
+            assert_eq!(start_cmds(&f), [format!("systemctl --user start {next}")]);
+            assert!(f.runs().contains(&format!(
+                "systemctl --user kill --kill-whom=main --signal=HUP {first}"
+            )));
+        }
     }
 
     #[tokio::test]
