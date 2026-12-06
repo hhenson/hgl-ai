@@ -5,6 +5,7 @@ Controller runbook (OWN-7; skill/controller-runbook.md):
 - blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
 - answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.
 - tick: run the tick checklist.
+- fleet capability set|unset: pass `--if-revision N` with the revision you read; exit 3 names the current revision, so read the cell again. The owner's console may write without it.
 
 GitHub access:
 - Read hub state first: `hgl-ai state get prs`, `train.<repo>`, `train.timers`, `landed.log`, `hgl-ai route list`, `hgl-ai decision tail`.

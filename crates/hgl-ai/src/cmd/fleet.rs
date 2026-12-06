@@ -11,6 +11,12 @@
 //! step — finish any marked message on the cell, write with the mark, log, clear —
 //! so a later writer (the console's) cannot skip a step. A request that changes
 //! nothing writes nothing.
+//!
+//! A change may carry `--if-revision N` (hgl-ai#1191), as `state put` does: it is
+//! written only when the cell's newest revision is N (0: never written). A stale
+//! command whose wanted state already holds (a retry of one that succeeded) reports
+//! `unchanged`; any other stale command changes nothing and exits 3 naming the
+//! revision that holds the cell now.
 
 use anyhow::ensure;
 use hgl_ai_bus::{Bus, BusError, Credential, read_credential};
@@ -51,6 +57,10 @@ enum CapCmd {
         /// A further rule: the model family the capability binds.
         #[arg(long, value_name = "F")]
         family: Option<Family>,
+        /// Write only if the cell's newest revision is N (0: never written);
+        /// exit status 3 when another writer got there first.
+        #[arg(long, value_name = "N")]
+        if_revision: Option<u64>,
         /// Why, one line: recorded in `decisions.log`.
         #[arg(long)]
         reason: String,
@@ -59,6 +69,10 @@ enum CapCmd {
     Unset {
         seat: Seat,
         role: Role,
+        /// Write only if the cell's newest revision is N (0: never written);
+        /// exit status 3 when another writer got there first.
+        #[arg(long, value_name = "N")]
+        if_revision: Option<u64>,
         /// Why, one line: recorded in `decisions.log`.
         #[arg(long)]
         reason: String,
@@ -101,6 +115,16 @@ fn conflict_is_not_ready(key: &str, e: BusError) -> anyhow::Error {
     }
 }
 
+/// A stale `--if-revision` is the same gate (exit status 3), naming the revision
+/// that holds the cell now (hgl-ai#1191).
+fn stale_is_not_ready(key: &str, expected: u64, current: u64) -> anyhow::Error {
+    NotReady(format!(
+        "{key} is at revision {current}, not the {expected} read: another writer changed it; \
+         read it and try again"
+    ))
+    .into()
+}
+
 fn cell(
     seat: Seat,
     role: Role,
@@ -134,12 +158,18 @@ fn describe(cell: &Capability) -> String {
 
 /// One `set` on the hub, recorded with its reason (hgl-ai#1069): the bus function
 /// finishes any marked message on the cell, writes the change with its mark, logs
-/// the line and clears the mark. A lost compare-and-set is not ready (exit 3).
-async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
+/// the line and clears the mark. A lost compare-and-set or a stale `--if-revision`
+/// is not ready (exit 3).
+async fn set(
+    bus: &Bus,
+    want: &Capability,
+    reason: &str,
+    if_revision: Option<u64>,
+) -> anyhow::Result<()> {
     let reason = reason.trim();
     let key = cap_key(&want.seat, want.role);
     match bus
-        .caps_set(want, reason)
+        .caps_set(want, reason, if_revision)
         .await
         .map_err(|e| conflict_is_not_ready(&key, e))?
     {
@@ -147,21 +177,34 @@ async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
         hgl_ai_bus::CapsWrite::Unchanged(revision) => {
             println!("unchanged: revision {revision}")
         }
+        hgl_ai_bus::CapsWrite::Stale { expected, current } => {
+            return Err(stale_is_not_ready(&key, expected, current));
+        }
     }
     Ok(())
 }
 
 /// One `unset` on the hub, recorded with its reason.
-async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Result<()> {
+async fn unset(
+    bus: &Bus,
+    seat: &Seat,
+    role: Role,
+    reason: &str,
+    if_revision: Option<u64>,
+) -> anyhow::Result<()> {
     let reason = reason.trim();
     let key = cap_key(seat, role);
     match bus
-        .caps_unset(seat, role, reason)
+        .caps_unset(seat, role, reason, if_revision)
         .await
         .map_err(|e| conflict_is_not_ready(&key, e))?
     {
-        hgl_ai_bus::CapsWrite::Changed(_) | hgl_ai_bus::CapsWrite::Unchanged(_) => {
-            println!("unset")
+        hgl_ai_bus::CapsWrite::Changed(_) => println!("unset"),
+        hgl_ai_bus::CapsWrite::Unchanged(revision) => {
+            println!("unchanged: revision {revision}")
+        }
+        hgl_ai_bus::CapsWrite::Stale { expected, current } => {
+            return Err(stale_is_not_ready(&key, expected, current));
         }
     }
     Ok(())
@@ -204,21 +247,28 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     complexity,
                     risk,
                     family,
+                    if_revision,
                     reason,
                 },
         } => {
             check_reason_arg(&reason)?;
             let want = cell(seat, role, complexity, risk, family)?;
             let bus = writer_bus(ctx).await?;
-            set(&bus, &want, &reason).await?;
+            set(&bus, &want, &reason, if_revision).await?;
             Ok(EXIT_OK)
         }
         Cmd::Capability {
-            cmd: CapCmd::Unset { seat, role, reason },
+            cmd:
+                CapCmd::Unset {
+                    seat,
+                    role,
+                    if_revision,
+                    reason,
+                },
         } => {
             check_reason_arg(&reason)?;
             let bus = writer_bus(ctx).await?;
-            unset(&bus, &seat, role, &reason).await?;
+            unset(&bus, &seat, role, &reason, if_revision).await?;
             Ok(EXIT_OK)
         }
     }

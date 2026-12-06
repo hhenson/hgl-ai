@@ -2011,6 +2011,8 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
             .caps_purge_fixture("cap.w9.architect", w9_rev, Some(&marked))
             .await
             .unwrap();
+        // The cell is already gone: the command finishes the marked delete and
+        // reports that the wanted state holds.
         assert_eq!(
             ok(&run_as(
                 &hub,
@@ -2025,7 +2027,7 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
                     "gone"
                 ],
             )),
-            "unset\n"
+            "unchanged: revision 12\n"
         );
         assert_eq!(
             lines_of(&hub)
@@ -2344,7 +2346,7 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
         };
         assert_eq!(
             controller_bus
-                .caps_set(&w3, "trim me\u{00a0}")
+                .caps_set(&w3, "trim me\u{00a0}", None)
                 .await
                 .unwrap(),
             hgl_ai_bus::CapsWrite::Changed(31)
@@ -2421,6 +2423,256 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
             serde_json::from_slice::<Capability>(&latest.payload).unwrap(),
             changed
         );
+    }
+}
+
+/// `fleet capability set|unset --if-revision` (hgl-ai#1191): a writer acting on an
+/// older read changes nothing and exits 3 naming the revision that holds the cell
+/// now; a retry of a command that succeeded reports `unchanged` and writes nothing.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn fleet_capability_if_revision_refuses_a_stale_writer_and_converges_on_retry() {
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let controller = registry
+            .issue("test-controller", HubRole::Controller, false)
+            .unwrap();
+        let console = registry
+            .issue("test-console", HubRole::Console, false)
+            .unwrap();
+        let seat = registry.issue("test-seat", HubRole::Seat, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(hub) = Hub::start_conf("caps-revision", &seat, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        let write = |name: &str, credential: &str| {
+            let file = hub.dir.0.join(name);
+            std::fs::write(&file, credential).unwrap();
+            file
+        };
+        let admin_cred = write("admin.cred", &admin);
+        ok(&hub
+            .cmd(&["init"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap());
+        let controller_cred = write("controller.cred", &controller);
+        let console_cred = write("console.cred", &console);
+        let run_as = |hub: &Hub, cred: &std::path::Path, args: &[&str]| {
+            hub.cmd(args)
+                .env("HGL_AI_HUB_CREDENTIAL", cred)
+                .output()
+                .unwrap()
+        };
+        let lines_of = |hub: &Hub| {
+            ok(&hub.run(&["decision", "tail"]))
+                .lines()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let bus = Bus::connect_with(&hub.url, parse_credential(&controller).unwrap())
+            .await
+            .unwrap();
+        let key = "cap.w5.implementor";
+
+        // The controller sets the cell and reads it at revision 2, as the grid shows it.
+        let controller_view = [
+            "fleet",
+            "capability",
+            "set",
+            "w5",
+            "implementor",
+            "--complexity",
+            "standard",
+            "--risk",
+            "ordinary",
+            "--family",
+            "claude",
+            "--reason",
+            "controller view",
+        ];
+        assert_eq!(
+            ok(&run_as(&hub, &controller_cred, &controller_view)),
+            "revision 1\n"
+        );
+        let read = bus.caps_last(key).await.unwrap();
+        assert_eq!(read.revision, 2);
+        assert_eq!(read.cell.as_ref().unwrap().family, Some(Family::Claude));
+        let read_revision = read.revision.to_string();
+        let lines_before = lines_of(&hub).len();
+        assert_eq!(lines_before, 1);
+
+        // The console changes the same cell from its own view before the controller acts.
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &console_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w5",
+                    "implementor",
+                    "--complexity",
+                    "complex",
+                    "--risk",
+                    "any",
+                    "--family",
+                    "kimi",
+                    "--reason",
+                    "owner view",
+                ],
+            )),
+            "revision 3\n"
+        );
+        let changed = bus.caps_last(key).await.unwrap();
+        assert_eq!(changed.revision, 4);
+        let current = changed.revision.to_string();
+        assert_eq!(changed.cell.as_ref().unwrap().family, Some(Family::Kimi));
+        assert_eq!(lines_of(&hub).len(), lines_before + 1);
+
+        // Both writes from the older read are refused, name the revision that holds the
+        // cell now, and change nothing.
+        let mut stale_set: Vec<&str> = controller_view.to_vec();
+        stale_set.extend(["--if-revision", &read_revision]);
+        let stale_unset = [
+            "fleet",
+            "capability",
+            "unset",
+            "w5",
+            "implementor",
+            "--reason",
+            "controller view",
+            "--if-revision",
+            &read_revision,
+        ];
+        for (what, args) in [("set", stale_set), ("unset", stale_unset.to_vec())] {
+            let refused = run_as(&hub, &controller_cred, &args);
+            assert_eq!(refused.status.code(), Some(3), "{what}: {}", err(&refused));
+            assert!(
+                err(&refused).contains(&format!("revision {current}")),
+                "{what}: {}",
+                err(&refused)
+            );
+            let still = bus.caps_last(key).await.unwrap();
+            assert_eq!(still.revision, changed.revision, "{what}");
+            assert_eq!(still.cell, changed.cell, "{what}");
+            assert_eq!(lines_of(&hub).len(), lines_before + 1, "{what}");
+        }
+
+        // A write from the revision just read succeeds; the exact same command again
+        // reports `unchanged` and writes nothing (the retry of a command that succeeded).
+        let retry_set = [
+            "fleet",
+            "capability",
+            "set",
+            "w5",
+            "implementor",
+            "--complexity",
+            "simple",
+            "--risk",
+            "low",
+            "--reason",
+            "controller change",
+            "--if-revision",
+            &current,
+        ];
+        assert_eq!(
+            ok(&run_as(&hub, &controller_cred, &retry_set)),
+            "revision 5\n"
+        );
+        let written = bus.caps_last(key).await.unwrap();
+        assert_eq!(written.revision, 6);
+        assert_eq!(
+            written.cell.as_ref().unwrap().complexity,
+            Some(Complexity::Simple)
+        );
+        let lines_written = lines_of(&hub).len();
+        assert_eq!(lines_written, lines_before + 2);
+        assert_eq!(
+            ok(&run_as(&hub, &controller_cred, &retry_set)),
+            "unchanged: revision 6\n"
+        );
+        let unchanged = bus.caps_last(key).await.unwrap();
+        assert_eq!(unchanged.revision, written.revision);
+        assert_eq!(unchanged.cell, written.cell);
+        assert_eq!(unchanged.decision, None);
+        assert_eq!(lines_of(&hub).len(), lines_written);
+
+        // The same for unset: written at 7 with its mark cleared at 8; the repeat converges.
+        let written_revision = written.revision.to_string();
+        let retry_unset = [
+            "fleet",
+            "capability",
+            "unset",
+            "w5",
+            "implementor",
+            "--reason",
+            "controller change",
+            "--if-revision",
+            &written_revision,
+        ];
+        assert_eq!(ok(&run_as(&hub, &controller_cred, &retry_unset)), "unset\n");
+        let gone = bus.caps_last(key).await.unwrap();
+        assert_eq!(gone.revision, 8);
+        assert_eq!(gone.cell, None);
+        let lines_unset = lines_of(&hub).len();
+        assert_eq!(lines_unset, lines_before + 3);
+        assert_eq!(
+            ok(&run_as(&hub, &controller_cred, &retry_unset)),
+            "unchanged: revision 8\n"
+        );
+        let still_gone = bus.caps_last(key).await.unwrap();
+        assert_eq!(still_gone.revision, gone.revision);
+        assert_eq!(still_gone.cell, None);
+        assert_eq!(lines_of(&hub).len(), lines_unset);
+
+        // Revision 0 means never written: it creates a missing cell but does not replace
+        // an existing one.
+        let create_w6 = [
+            "fleet",
+            "capability",
+            "set",
+            "w6",
+            "architect",
+            "--reason",
+            "new row",
+            "--if-revision",
+            "0",
+        ];
+        assert_eq!(
+            ok(&run_as(&hub, &controller_cred, &create_w6)),
+            "revision 9\n"
+        );
+        let replace = [
+            "fleet",
+            "capability",
+            "set",
+            "w6",
+            "architect",
+            "--family",
+            "gpt",
+            "--reason",
+            "other view",
+            "--if-revision",
+            "0",
+        ];
+        let refused = run_as(&hub, &controller_cred, &replace);
+        assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+        assert!(err(&refused).contains("revision 10"), "{}", err(&refused));
+        let w6 = bus.caps_last("cap.w6.architect").await.unwrap();
+        assert_eq!(w6.revision, 10);
+        assert_eq!(w6.cell.as_ref().unwrap().family, None);
+        assert_eq!(lines_of(&hub).len(), lines_unset + 1);
     }
 }
 

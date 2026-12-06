@@ -4,7 +4,8 @@
 //! or removes a cell carries the decision's stamp and reason as headers, marked until
 //! its `decisions.log` line is written. [`Bus::caps_set`] and [`Bus::caps_unset`] hold
 //! the whole step — finish any marked message, write with the mark, log, clear — so
-//! a later writer (the console's) cannot skip a step.
+//! a later writer (the console's) cannot skip a step. Either may carry the revision its
+//! caller read: a command from an older view then changes nothing (hgl-ai#1191).
 
 use async_nats::jetstream::{context::Publish, message::StreamMessage};
 use hgl_ai_proto::{
@@ -46,6 +47,10 @@ pub enum CapsWrite {
     /// The cell already held the wanted state: nothing was written (hgl-ai#1069
     /// guarantee 6), a finished mark apart.
     Unchanged(u64),
+    /// The caller's `--if-revision` named another revision than the cell's newest and
+    /// the cell did not already hold the wanted state: nothing was written
+    /// (hgl-ai#1191).
+    Stale { expected: u64, current: u64 },
 }
 
 impl Bus {
@@ -210,10 +215,19 @@ impl Bus {
 
     /// One `set`: finish any marked message on the cell, then write the cell with
     /// its own mark, log the line and clear the mark. A cell that already holds the
-    /// wanted value is not written (guarantee 6). The compare-and-set runs on the
-    /// snapshot [`Bus::caps_finish_marks`] observed, so a message another writer
-    /// marks meanwhile conflicts instead of being replaced. Returns the outcome.
-    pub async fn caps_set(&self, cell: &Capability, reason: &str) -> Result<CapsWrite> {
+    /// wanted value is not written (guarantee 6). With `if_revision`, a cell whose
+    /// newest revision differs is not written either: the outcome is
+    /// [`CapsWrite::Unchanged`] when it holds the wanted value (a retry of a command
+    /// that succeeded) and [`CapsWrite::Stale`] naming both revisions otherwise
+    /// (hgl-ai#1191). The compare-and-set runs on the snapshot
+    /// [`Bus::caps_finish_marks`] observed, so a message another writer marks
+    /// meanwhile conflicts instead of being replaced. Returns the outcome.
+    pub async fn caps_set(
+        &self,
+        cell: &Capability,
+        reason: &str,
+        if_revision: Option<u64>,
+    ) -> Result<CapsWrite> {
         cell.check()?;
         let reason = reason.trim();
         check_reason(reason)?;
@@ -221,6 +235,14 @@ impl Bus {
         let msg = self.caps_finish_marks(&key).await?;
         if msg.cell.as_ref() == Some(cell) {
             return Ok(CapsWrite::Unchanged(msg.revision));
+        }
+        if let Some(expected) = if_revision
+            && msg.revision != expected
+        {
+            return Ok(CapsWrite::Stale {
+                expected,
+                current: msg.revision,
+            });
         }
         let decision = CapsDecision {
             stamp: utc_now_stamp(),
@@ -235,15 +257,33 @@ impl Bus {
 
     /// One `unset`: finish any marked message on the cell, then delete the cell
     /// with its own mark, log the line and clear the mark. A cell that is already
-    /// gone is not written (guarantee 6). The compare-and-set runs on the snapshot
+    /// gone is not written (guarantee 6). With `if_revision`, a cell whose newest
+    /// revision differs is not written either: the outcome is
+    /// [`CapsWrite::Unchanged`] when it is already gone (a retry of a command that
+    /// succeeded) and [`CapsWrite::Stale`] naming both revisions otherwise
+    /// (hgl-ai#1191). The compare-and-set runs on the snapshot
     /// [`Bus::caps_finish_marks`] observed. Returns the outcome.
-    pub async fn caps_unset(&self, seat: &Seat, role: Role, reason: &str) -> Result<CapsWrite> {
+    pub async fn caps_unset(
+        &self,
+        seat: &Seat,
+        role: Role,
+        reason: &str,
+        if_revision: Option<u64>,
+    ) -> Result<CapsWrite> {
         let reason = reason.trim();
         check_reason(reason)?;
         let key = cap_key(seat, role);
         let msg = self.caps_finish_marks(&key).await?;
         if msg.cell.is_none() {
             return Ok(CapsWrite::Unchanged(msg.revision));
+        }
+        if let Some(expected) = if_revision
+            && msg.revision != expected
+        {
+            return Ok(CapsWrite::Stale {
+                expected,
+                current: msg.revision,
+            });
         }
         let decision = CapsDecision {
             stamp: utc_now_stamp(),
