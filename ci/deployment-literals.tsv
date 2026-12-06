@@ -158,7 +158,6 @@ crates/gh/src/table.rs	claude-sonnet-5-5	1	deployment	Working/public forge URL, 
 crates/gh/src/table.rs	gpt-6.1-terra	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tier.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-crates/gh/src/train/history.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/hgl-ai/src/cmd/build/cargo_home.rs	~/.cargo	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)

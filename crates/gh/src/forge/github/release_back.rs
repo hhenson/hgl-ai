@@ -9,18 +9,17 @@ use hgl_ai_config::ResolvedRepo;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::super::git::{GitAuth, GitEndpoint};
 use super::super::http::{
     Flow, Http, Method, Pages, Reply, Request, Transport, check_same_api_base, next_link_checked,
 };
 use super::super::release_back::{
-    AuthStyle, BoxFuture, ItemState, MAX_API_BYTES, MergeCommitHint, MergedPullRequest, PAGE,
-    PAGE_LIMIT, PublicComment, PublicHttp, ReleaseForgePort, ReleasePublicPort, basic_git_auth,
-    build_merged_pr, extract_pr_number, json_body, non_empty_owner, paging, parse_comment,
-    request_failed, str_field,
+    AuthStyle, BoxFuture, ItemState, JobResult, MAX_API_BYTES, MergeCommitHint, MergedPullRequest,
+    PAGE, PAGE_LIMIT, PublicComment, PublicHttp, ReleaseForgePort, ReleasePublicPort, WorkflowRun,
+    basic_git_auth, build_merged_pr, extract_pr_number, json_body, non_empty_owner, paging,
+    parse_comment, request_failed, str_field,
 };
 use crate::exec::Gh;
-use crate::release_back::checks::{JobResult, WorkflowRun};
-use crate::release_back::git::{GitAuth, GitEndpoint};
 use crate::{Error, Result, invalid, redacted_gh_error, short};
 
 /// Transport behind [`GithubProvider`]: either direct HTTP (`reqwest`) or a `Gh` executor

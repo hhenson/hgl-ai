@@ -7,11 +7,10 @@
 use serde_json::Value;
 
 use super::{GithubForge, parse_pr};
-use crate::bot::Comment;
 use crate::exec::{self, Gh};
 use crate::forge::{
-    BranchPull, BranchPulls, CommentRecord, InlineComment, IssueSummary, MergedPull, OpenPull,
-    PullIdentity, RepoFile,
+    BranchPull, BranchPulls, Comment, CommentRecord, InlineComment, IssueSummary, MergedPull,
+    OpenPull, PullIdentity, RepoFile,
 };
 use crate::{Error, Result, invalid};
 
@@ -377,6 +376,24 @@ pub(super) async fn moved_past<G: Gh>(
     }
 }
 
+/// Pagination captures only bounded stdout. Discard external diagnostics and JSON errors
+/// here so no title, branch, body, or API response is copied into a landing or status error.
+pub(crate) async fn review_list<G: Gh>(gh: &G, path: &str, what: &str) -> Result<Vec<Value>> {
+    let fail = || invalid(format!("could not read {what} for the review record"));
+    let raw = gh.read_bounded(path, true, LIST_MAX).await.map_err(|e| {
+        if crate::guard::not_github(&e) {
+            e
+        } else {
+            fail()
+        }
+    })?;
+    let pages = exec::parse_stream(what, &raw).map_err(|_| fail())?;
+    if pages.is_empty() || pages.iter().any(|page| !page.is_array()) {
+        return Err(fail());
+    }
+    Ok(exec::flatten(pages))
+}
+
 /// The pull request's review comments, read as the review record read them before the port.
 pub(super) async fn inline_comments<G: Gh>(
     forge: &GithubForge<'_, G>,
@@ -387,7 +404,7 @@ pub(super) async fn inline_comments<G: Gh>(
         "repos/{}/pulls/{number}/comments?per_page=100",
         forge.full(repo)
     );
-    let list = crate::review_record::list(forge.gh, &path, "bot inline findings").await?;
+    let list = review_list(forge.gh, &path, "bot inline findings").await?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     Ok(list
         .iter()

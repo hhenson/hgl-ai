@@ -498,7 +498,7 @@ impl Gh for GhCli {
         main: &str,
         guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
-        crate::bump::push_owner_tag(self, resolved, tag, commit, main, guard).await
+        crate::forge::github::git::push_owner_tag(self, resolved, tag, commit, main, guard).await
     }
 
     async fn update_branch_if(
@@ -510,7 +510,7 @@ impl Gh for GhCli {
             .token
             .or(self.token.as_deref())
             .ok_or_else(|| crate::invalid("a branch update requires a fixed credential"))?;
-        crate::bump::update_branch_if(update, token, guards).await
+        crate::forge::github::git::update_branch_if(update, token, guards).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -1922,7 +1922,7 @@ async fn graphql_page<G: Gh>(
                 .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
             && let Some(limit) = numeric_header(headers, "x-ratelimit-limit")
         {
-            return Err(Error::GraphqlReserve(crate::table::RateLimit {
+            return Err(Error::GraphqlReserve(crate::forge::RateLimit {
                 limit,
                 cost: 0,
                 remaining: 0,

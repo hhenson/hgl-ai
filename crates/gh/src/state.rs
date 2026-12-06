@@ -14,7 +14,7 @@ use crate::{Result, invalid, short};
 pub const KEY_MAIN: &str = "main";
 pub const KEY_LANDED: &str = "landed.log";
 pub const KEY_PRS: &str = "prs";
-pub const KEY_HOLD: &str = "hold";
+pub use crate::guard::KEY_HOLD;
 /// The claimable queue and open issues by label (`backlog::Backlog`).
 pub const KEY_BACKLOG: &str = "backlog";
 /// The last note of each task with a worktree (`tasks`).

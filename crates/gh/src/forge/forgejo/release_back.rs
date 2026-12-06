@@ -8,18 +8,17 @@ use hgl_ai_config::ResolvedRepo;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::super::git::{GitAuth, GitEndpoint};
 use super::super::http::{
     self, Flow, Http, Method, Pages, Reply, Request, Transport, check_same_api_base,
     next_link_checked,
 };
 use super::super::release_back::{
     AuthStyle, BoxFuture, ItemState, MAX_API_BYTES, MergeCommitHint, MergedPullRequest, PAGE,
-    PAGE_LIMIT, PublicComment, PublicHttp, ReleaseForgePort, ReleasePublicPort, basic_git_auth,
-    build_merged_pr, extract_pr_number, json_body, non_empty_owner, paging, parse_comment,
-    request_failed, str_field,
+    PAGE_LIMIT, PublicComment, PublicHttp, ReleaseForgePort, ReleasePublicPort, WorkflowRun,
+    basic_git_auth, build_merged_pr, extract_pr_number, json_body, non_empty_owner, paging,
+    parse_comment, request_failed, str_field,
 };
-use crate::release_back::checks::WorkflowRun;
-use crate::release_back::git::{GitAuth, GitEndpoint};
 use crate::{Error, Result, invalid, short};
 
 /// Forgejo provider (primary working forge, #820).

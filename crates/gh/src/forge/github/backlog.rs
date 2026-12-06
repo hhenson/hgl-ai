@@ -10,9 +10,9 @@ use hgl_ai_proto::{MetricsSample, utc_stamp};
 use serde_json::Value;
 
 use super::round::{nodes, parse_rate};
-use crate::backlog::{Backlog, Candidate, Reading, clean_title, order, prioritise};
 use crate::exec::{self, Gh};
-use crate::table;
+use crate::forge::backlog::{Backlog, Candidate, Reading, clean_title, order, prioritise};
+use crate::forge::parse_time;
 use crate::{Error, Result, Settings};
 
 /// The backlog query: one request for every repository (aliases `r0`, `r1`, ...), with the
@@ -123,7 +123,7 @@ fn candidate(n: &Value, work: &WorkLabels) -> Option<(u64, bool, DateTime<Utc>, 
         .iter()
         .filter_map(|l| l["name"].as_str());
     let priority = work.queue_class(labels)? == WorkLabel::Priority;
-    let created = table::parse_time(n.get("createdAt")?.as_str()?)?;
+    let created = parse_time(n.get("createdAt")?.as_str()?)?;
     let title = n.get("title").and_then(Value::as_str).unwrap_or("");
     Some((number, priority, created, clean_title(title)))
 }
@@ -302,7 +302,7 @@ fn add_pages(r: &mut Reading, s: &Settings, pages: &[(String, String, Vec<Value>
                 index(&q.repo)?,
                 q.number,
                 q.priority,
-                table::parse_time(&q.created).or_else(|| hgl_ai_proto::parse_stamp(&q.created))?,
+                parse_time(&q.created).or_else(|| hgl_ai_proto::parse_stamp(&q.created))?,
                 q.title.clone(),
             ))
         })
@@ -415,7 +415,7 @@ mod tests {
     }
 
     fn now() -> DateTime<Utc> {
-        table::parse_time("2026-01-05T12:00:00Z").unwrap()
+        parse_time("2026-01-05T12:00:00Z").unwrap()
     }
 
     fn with_repos(repos: Vec<String>) -> Settings {

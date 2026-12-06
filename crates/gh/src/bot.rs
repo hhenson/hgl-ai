@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+pub use crate::forge::{Comment, Review};
+
 const STATE_MARKER: &str = "codex-review-state:v1";
 const CLEAN_PHRASE: &str = "find any major issues";
 const LIMIT_PHRASE: &str = "reached your Codex usage limits";
@@ -22,77 +24,11 @@ pub const REQUEST: &str = "@codex review";
 static REVIEWED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Reviewed commit:\*\*\s*`([0-9a-f]{7,40})`").unwrap());
 
-/// One comment, from REST or GraphQL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Comment {
-    pub author: String,
-    pub body: String,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-/// One pull request review.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Review {
-    pub author: String,
-    pub commit: Option<String>,
-    pub state: String,
-    pub url: Option<String>,
-}
-
-fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
-    let mut v = v;
-    for p in path {
-        v = v.get(p)?;
+pub(crate) fn clean_receipt_head(comment: &Comment) -> Option<&str> {
+    if !comment.body.contains(CLEAN_PHRASE) {
+        return None;
     }
-    v.as_str()
-}
-
-impl Comment {
-    pub(crate) fn clean_receipt_head(&self) -> Option<&str> {
-        if !self.body.contains(CLEAN_PHRASE) {
-            return None;
-        }
-        REVIEWED.captures(&self.body)?.get(1).map(|m| m.as_str())
-    }
-
-    /// From a REST issue comment (`user.login`, `created_at`).
-    pub fn from_rest(v: &Value) -> Comment {
-        Comment {
-            author: str_at(v, &["user", "login"]).unwrap_or("").to_string(),
-            body: str_at(v, &["body"]).unwrap_or("").to_string(),
-            created_at: str_at(v, &["created_at"]).unwrap_or("").to_string(),
-            updated_at: str_at(v, &["updated_at"]).unwrap_or("").to_string(),
-        }
-    }
-    /// From a GraphQL `IssueComment` (`author.login`, `createdAt`).
-    pub fn from_graphql(v: &Value) -> Comment {
-        Comment {
-            author: str_at(v, &["author", "login"]).unwrap_or("").to_string(),
-            body: str_at(v, &["body"]).unwrap_or("").to_string(),
-            created_at: str_at(v, &["createdAt"]).unwrap_or("").to_string(),
-            updated_at: str_at(v, &["updatedAt"]).unwrap_or("").to_string(),
-        }
-    }
-}
-
-impl Review {
-    pub fn from_rest(v: &Value) -> Review {
-        Review {
-            author: str_at(v, &["user", "login"]).unwrap_or("").to_string(),
-            commit: str_at(v, &["commit_id"]).map(String::from),
-            state: str_at(v, &["state"]).unwrap_or("").to_string(),
-            url: str_at(v, &["html_url"]).map(String::from),
-        }
-    }
-    pub fn from_graphql(v: &Value) -> Review {
-        Review {
-            author: str_at(v, &["author", "login"]).unwrap_or("").to_string(),
-            commit: str_at(v, &["commit", "oid"]).map(String::from),
-            state: str_at(v, &["state"]).unwrap_or("").to_string(),
-            url: str_at(v, &["url"]).map(String::from),
-        }
-    }
+    REVIEWED.captures(&comment.body)?.get(1).map(|m| m.as_str())
 }
 
 /// Whether `login` is the configured bot; REST adds `[bot]`, GraphQL does not.

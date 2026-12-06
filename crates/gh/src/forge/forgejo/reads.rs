@@ -4,15 +4,12 @@
 use serde_json::Value;
 
 use super::{ForgejoForge, MAX_JSON, check_sha, parse_pr, resp, sha_at, str_at};
-use crate::bot::Comment;
-use crate::bot::Review;
 use crate::forge::github;
 use crate::forge::{
-    BranchPull, BranchPulls, CheckRun, CheckSummary, CommentRecord, Conversation, Forge,
-    HeadCommit, InlineComment, IssueSummary, MergedPull, OpenPull, OpenPullEvidence, PullIdentity,
-    RepoFile,
+    BranchPull, BranchPulls, CheckRun, CheckSummary, Checks, Comment, CommentRecord, Conversation,
+    Forge, HeadCommit, InlineComment, IssueSummary, MergedPull, OpenPull, OpenPullEvidence,
+    PullIdentity, RepoFile, Review,
 };
-use crate::table::Checks;
 use crate::{Result, invalid};
 
 /// Largest single issue or pull request read.
