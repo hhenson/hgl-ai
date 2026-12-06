@@ -22,10 +22,21 @@ use crate::disk::DiskProbe;
 const MAX_DELIVER: u64 = u64::MAX;
 
 /// Take one from a counter, `false` when it is already zero.
+///
+/// A compare-exchange loop rather than `fetch_update`: the latter is deprecated under
+/// Rust 1.100, while `try_update` is not available on every toolchain the fleet builds
+/// with.
 fn take_one(counter: &AtomicU64) -> bool {
-    counter
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-        .is_ok()
+    let mut n = counter.load(Ordering::SeqCst);
+    loop {
+        if n == 0 {
+            return false;
+        }
+        match counter.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
 }
 
 /// A watchdog record the bridge wrote, and every sequence acked by then.
