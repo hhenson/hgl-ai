@@ -780,6 +780,45 @@ pub fn recover_handover(sys: &dyn System, s: Service) -> Result<bool> {
     ab_units::recover(sys, s)
 }
 
+/// Under the install lock of `s` (held by the caller): finish or undo an interrupted
+/// handover, then either wait for a draining outgoing unit up to `wait`'s deadline
+/// (hgl-ai#1194) or refuse, naming the flag. The wait reports the outgoing unit's PID
+/// and, for the bridge, the host's open turns under `work_root`; the builder's jobs are
+/// on the hub, so it reports the PID only.
+pub async fn settle_handover(
+    sys: &dyn System,
+    s: Service,
+    wait: Option<tokio::time::Instant>,
+    work_root: Option<&Path>,
+) -> Result<()> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return Ok(());
+    }
+    if !ab_units::recover(sys, s)? {
+        return Ok(());
+    }
+    if sys.dry_run() {
+        // A dry run waits for nothing and changes nothing: refuse at once, the same
+        // as without --wait (hgl-ai#1194).
+        return Err(other(format!(
+            "a {short} handover is in progress and a dry run cannot wait for it; \
+             rerun without --dry-run — with `--wait[=DURATION]` to wait for the \
+             outgoing {short}, or once it exits ({})",
+            ab_units::status_hint(s),
+            short = s.short(),
+        )));
+    }
+    match wait {
+        Some(deadline) => ab_units::wait_drained(sys, s, deadline, work_root).await,
+        None => Err(other(format!(
+            "{short} handover is in progress; rerun the install once the outgoing {short} \
+             exits ({}), or rerun it with `--wait[=DURATION]` to wait for it",
+            ab_units::status_hint(s),
+            short = s.short(),
+        ))),
+    }
+}
+
 /// Start the other unit of `s` with the selected unit's file and drop-ins and hand over
 /// to it: a configuration change with no new unit (Linux; hgl-ai#1122).
 pub fn handover(sys: &dyn System, s: Service) -> Result<()> {
