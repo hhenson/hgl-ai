@@ -54,7 +54,7 @@ use crate::{Error, Result, invalid};
 
 use super::http::{self, Reply, Request, Transport};
 use super::{
-    ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, IssueRef, LabelAction,
+    ChangedPath, CheckRun, CommitMeta, DiffFileStat, FilePatch, Forge, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
     MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
     ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
@@ -109,6 +109,60 @@ fn read_status(what: &str, reply: &Reply) -> Result<bool> {
 
 fn incomplete(msg: &str) -> Error {
     Error::IncompleteComparison(msg.into())
+}
+
+/// A pull request's diff split by file: each `diff --git a/<old> b/<new>` section matched to
+/// one listed file, its hunks (from the first `@@` line) its patch, its counts the patch's
+/// added and removed lines. A section or a listed file without its match, or text before
+/// the first section, is an incomplete comparison.
+fn split_patches(diff: &str, files: Vec<DiffFileStat>) -> Result<Vec<FilePatch>> {
+    let mut sections: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut current: Option<&str> = None;
+    for line in diff.split('\n') {
+        if line.starts_with("diff --git ") {
+            if sections.insert(line, Vec::new()).is_some() {
+                return Err(incomplete("a file repeats in the diff"));
+            }
+            current = Some(line);
+        } else if let Some(header) = current {
+            sections.get_mut(header).expect("section").push(line);
+        } else if !line.is_empty() {
+            return Err(incomplete("text before the first file of the diff"));
+        }
+    }
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let old = f.previous_path.as_deref().unwrap_or(&f.path);
+        let header = format!("diff --git a/{old} b/{}", f.path);
+        let lines = sections
+            .remove(header.as_str())
+            .ok_or_else(|| incomplete("a changed file has no section in the diff"))?;
+        let hunks = match lines.iter().position(|l| l.starts_with("@@ ")) {
+            Some(first) => {
+                let mut hunks = &lines[first..];
+                while let [rest @ .., ""] = hunks {
+                    hunks = rest;
+                }
+                Some(hunks)
+            }
+            None => None,
+        };
+        let count =
+            |c: char| hunks.map_or(0, |h| h.iter().filter(|l| l.starts_with(c)).count() as u64);
+        out.push(FilePatch {
+            additions: count('+'),
+            deletions: count('-'),
+            patch: hunks.map(|h| h.join("\n")),
+            path: f.path,
+            previous_path: f.previous_path,
+        });
+    }
+    if !sections.is_empty() {
+        return Err(incomplete(
+            "the diff has a file the pull request does not list",
+        ));
+    }
+    Ok(out)
 }
 
 fn sha_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -1716,6 +1770,39 @@ impl Forge for ForgejoForge<'_> {
         let totals = totals.ok_or_else(|| resp("comparison", "no line count totals"))?;
         self.default_counts(&api, &merge_base, head, files, totals)
             .await
+    }
+
+    /// Forgejo has patches only in a pull request's own diff: answered from pull request
+    /// `number` at exactly `head` when `base` and `head` have its merge base (the same
+    /// comparison), each file's section matched to its listed file; otherwise the
+    /// comparison is incomplete.
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<FilePatch>> {
+        let what = "pull request patches";
+        check_sha(what, base)?;
+        check_sha(what, head)?;
+        let api = self.repo_api(repo)?;
+        let ([at, _, from], files, _) = self.pr_file_list(repo, number, false).await?;
+        if !at.eq_ignore_ascii_case(head) {
+            return Err(resp(what, "the pull request is not at the requested head"));
+        }
+        if self.merge_base(&api, base, head).await? != from {
+            return Err(incomplete(
+                "Forgejo has patches only for the pull request's own comparison",
+            ));
+        }
+        let diff = self.pr_diff(repo, number).await?;
+        let after = self.pr_value(repo, number, MAX_JSON).await?;
+        let [now, _, merge_base] = Self::pr_commits(what, &after)?;
+        if now != at || merge_base != from {
+            return Err(resp(what, "the pull request moved while its diff was read"));
+        }
+        split_patches(&diff, files)
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {

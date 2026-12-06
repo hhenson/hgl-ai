@@ -222,6 +222,18 @@ pub struct ChangedPath {
     pub status: String,
 }
 
+/// One changed file's unified patch with its line counts, as evidence a reader quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePatch {
+    pub path: String,
+    pub previous_path: Option<String>,
+    /// Its hunks, from the first `@@` line; `None` when the forge shows none (a binary
+    /// file, or a rename or mode change alone).
+    pub patch: Option<String>,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 /// One changed file with line counts for review-tier classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffFileStat {
@@ -1075,6 +1087,17 @@ pub trait Forge: Sync {
         head: &str,
     ) -> impl Future<Output = Result<Vec<DiffFileStat>>> + Send;
 
+    /// Every changed file of pull request `number` at exactly `head` against `base` (their
+    /// three-dot comparison) with its patch, for evidence a reader quotes (the judgement
+    /// pre-check). Complete, or [`Error::IncompleteComparison`].
+    fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<Vec<FilePatch>>> + Send;
+
     /// Changed files of pull request `number`.
     fn pr_files(&self, repo: &str, number: u64)
     -> impl Future<Output = Result<Vec<PrFile>>> + Send;
@@ -1765,6 +1788,19 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<FilePatch>> {
+        match self {
+            Self::Github(f) => f.pull_patches(repo, number, base, head).await,
+            Self::Forgejo(f) => f.pull_patches(repo, number, base, head).await,
+        }
+    }
+
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
         match self {
             Self::Github(f) => f.pr_files(repo, number).await,
@@ -2179,6 +2215,17 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     ) -> Result<Vec<DiffFileStat>> {
         self.guard.check("comparing diff stats").await?;
         self.forge.pull_diff_stats(repo, number, base, head).await
+    }
+
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<FilePatch>> {
+        self.guard.check("reading pull request patches").await?;
+        self.forge.pull_patches(repo, number, base, head).await
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {

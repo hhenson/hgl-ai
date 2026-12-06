@@ -108,3 +108,73 @@ fn file_statuses_use_the_port_vocabulary() {
         assert_eq!(file_status(forgejo), port);
     }
 }
+
+fn listed(path: &str, from: Option<&str>) -> DiffFileStat {
+    DiffFileStat {
+        path: path.into(),
+        previous_path: from.map(String::from),
+        status: if from.is_some() {
+            "renamed"
+        } else {
+            "modified"
+        }
+        .into(),
+        additions: 0,
+        deletions: 0,
+    }
+}
+
+/// A pull request diff is split by file into each listed file's hunks and counts; a rename
+/// and a binary file match by their header; anything unmatched is incomplete (#838).
+#[test]
+fn a_pull_request_diff_splits_into_each_listed_files_patch() {
+    let diff = "diff --git a/src/a.rs b/src/a.rs\n\
+        index 1..2 100644\n\
+        --- a/src/a.rs\n\
+        +++ b/src/a.rs\n\
+        @@ -1,2 +1,2 @@\n \
+        fn a() {}\n\
+        -fn b() {}\n\
+        ++++ added\n\
+        diff --git a/old name.rs b/new name.rs\n\
+        similarity index 100%\n\
+        rename from old name.rs\n\
+        rename to new name.rs\n\
+        diff --git a/logo.png b/logo.png\n\
+        Binary files a/logo.png and b/logo.png differ\n";
+    let files = || {
+        vec![
+            listed("src/a.rs", None),
+            listed("new name.rs", Some("old name.rs")),
+            listed("logo.png", None),
+        ]
+    };
+    let patches = split_patches(diff, files()).unwrap();
+    assert_eq!(
+        patches[0].patch.as_deref(),
+        Some("@@ -1,2 +1,2 @@\n fn a() {}\n-fn b() {}\n++++ added")
+    );
+    assert_eq!((patches[0].additions, patches[0].deletions), (1, 1));
+    assert_eq!(patches[1].previous_path.as_deref(), Some("old name.rs"));
+    assert_eq!(
+        (patches[1].patch.as_deref(), patches[1].additions),
+        (None, 0)
+    );
+    assert_eq!(patches[2].patch, None);
+
+    let incomplete = |r: Result<Vec<FilePatch>>| {
+        assert!(matches!(r, Err(Error::IncompleteComparison(_))), "{r:?}");
+    };
+    // A listed file the diff does not show.
+    let mut more = files();
+    more.push(listed("src/b.rs", None));
+    incomplete(split_patches(diff, more));
+    // A file the diff shows and the list does not.
+    incomplete(split_patches(diff, files()[..2].to_vec()));
+    // A section repeated, or text before the first one.
+    incomplete(split_patches(
+        &format!("{diff}diff --git a/logo.png b/logo.png\n"),
+        files(),
+    ));
+    incomplete(split_patches(&format!("warning: x\n{diff}"), files()));
+}
