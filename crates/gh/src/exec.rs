@@ -378,7 +378,12 @@ impl GhLaunch {
                 hgl_ai_usage::unattended::command(program)
                     .map_err(|_| crate::invalid("cannot prepare GitHub CLI"))
             }
-            Self::Unattended => Err(Error::Auth("not signed in".into())),
+            Self::Unattended => Err(Error::Auth(
+                "no GitHub credential for unattended gh (GH_TOKEN, `[github] token_file` or an \
+                 oauth_token in gh's hosts.yml); a repository the forge serves needs a `[forge]` \
+                 profile instead"
+                    .into(),
+            )),
         }
     }
 }
@@ -2213,7 +2218,11 @@ mod tests {
             "github.com:\n  user: operator\n  users:\n    operator: {}\n",
         )
         .unwrap();
-        assert!(matches!(launch(), Err(Error::Auth(_))));
+        // The refusal names the real requirement, and the forge route around it (hgl-ai#1262).
+        assert!(matches!(
+            launch(),
+            Err(Error::Auth(m)) if m.contains("GitHub credential") && m.contains("[forge]")
+        ));
         std::fs::write(&path, "github.com:\n  oauth_token: fixture\n").unwrap();
         assert!(launch().is_ok());
     }

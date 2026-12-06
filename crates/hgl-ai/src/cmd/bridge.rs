@@ -437,8 +437,19 @@ impl GhTitle {
         repo: &str,
         f: impl AsyncFnOnce(&forge::Adapter<'_, GhCli>, &str) -> std::result::Result<T, String>,
     ) -> std::result::Result<T, String> {
-        let gh = self.gh.as_ref().map_err(Clone::clone)?;
         let settings = self.settings.as_ref().map_err(Clone::clone)?;
+        // A repository another forge serves is read through that forge's port with its own
+        // credential: GitHub's token file and sign-in play no part, and `gh` is never run
+        // for it (hgl-ai#1262, #1220).
+        let no_github = GhCli {
+            launch: GhLaunch::NoGithub,
+            ..GhCli::default()
+        };
+        let gh = if settings.github_serves(repo) {
+            self.gh.as_ref().map_err(Clone::clone)?
+        } else {
+            &no_github
+        };
         let forge = forge::for_repo(gh, settings, repo).map_err(|e| e.to_string())?;
         self.rt.block_on(f(&forge, settings.owner_for(repo)))
     }
@@ -1255,5 +1266,94 @@ mod tests {
             .await
             .unwrap();
         assert!(got.unwrap_err().contains("missing.token"));
+    }
+
+    /// hgl-ai#1262: a repository another forge serves is read through that forge's port
+    /// with its own token. An unreadable GitHub token file, which fails every GitHub-served
+    /// lookup, plays no part, and no `gh` is run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forge_served_lookup_needs_no_github_credential() {
+        use hgl_ai_gh::forge::{ForgeProvider, ResolvedRepo, RoleCredential};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).into_owned();
+                    log.lock()
+                        .unwrap()
+                        .push(head.split(' ').nth(1).unwrap_or_default().to_owned());
+                    let body = r#"{"number":7,"state":"open","title":"Forge title"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let token = d.path().join("forge.token");
+        std::fs::write(&token, "loopback-token\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut cfg = Config::new("h");
+        cfg.github.owner = "o".into();
+        let mut settings = Settings::from_config(&cfg).unwrap();
+        settings.resolved_repos.insert(
+            settings.repo_name("alpha"),
+            ResolvedRepo::new(
+                "alpha",
+                ForgeProvider::Forgejo,
+                "o",
+                base.clone(),
+                format!("{base}/api/v1"),
+                format!("{base}/o/alpha.git"),
+            ),
+        );
+        settings.repo_credentials.insert(
+            settings.repo_name("alpha"),
+            RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(token),
+                landing_token_file: None,
+            },
+        );
+        let t = GhTitle {
+            gh: Err("token file unreadable".into()),
+            settings: Ok(settings),
+            rt: tokio::runtime::Handle::current(),
+        };
+        let t = Arc::new(t);
+        let (forge_side, github_side) = (t.clone(), t);
+        let got = tokio::task::spawn_blocking(move || forge_side.issue_title("alpha", 7))
+            .await
+            .unwrap();
+        assert_eq!(got.as_deref(), Ok("Forge title"));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["/api/v1/repos/o/alpha/issues/7"]
+        );
+        // A GitHub-served repository still reports its credential failure.
+        let got = tokio::task::spawn_blocking(move || github_side.issue_title("beta", 7))
+            .await
+            .unwrap();
+        assert_eq!(got.unwrap_err(), "token file unreadable");
     }
 }

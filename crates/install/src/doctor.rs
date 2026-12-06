@@ -1440,14 +1440,20 @@ pub async fn run_with(
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
     }
-    let gh = authenticated_gh(
-        sys,
-        tool("gh"),
-        token_file.is_some(),
-        gh_token.as_deref(),
-        env.probe_credentials.github(),
-        &mut out,
-    );
+    // A fleet whose every repository another forge serves asks GitHub nothing, so `gh`
+    // needs no credential (hgl-ai#1262).
+    let gh = if github_served(cfg.as_ref()) {
+        authenticated_gh(
+            sys,
+            tool("gh"),
+            token_file.is_some(),
+            gh_token.as_deref(),
+            env.probe_credentials.github(),
+            &mut out,
+        )
+    } else {
+        None
+    };
     // Each recipe source is read through the forge port, wherever it resolves (#839).
     if let (Some(cfg), Some(files)) = (&cfg, files) {
         out.extend(recipe_checks(hub, cfg, files).await);
@@ -1471,6 +1477,17 @@ pub async fn run_with(
     out
 }
 
+/// Whether GitHub serves a repository of this configuration, or it names none to say.
+fn github_served(cfg: Option<&hgl_ai_config::Config>) -> bool {
+    cfg.is_none_or(|c| {
+        c.github.repos.is_empty()
+            || c.github.repos.iter().any(|r| {
+                c.resolve_forge_repo(r)
+                    .is_ok_and(|r| r.provider.is_github())
+            })
+    })
+}
+
 /// Checks `gh` on PATH and its authentication; the path when it is ready for unattended use.
 fn authenticated_gh(
     sys: &dyn System,
@@ -1487,8 +1504,8 @@ fn authenticated_gh(
     if gh_token.is_none() && (token_file || !keyring_allowed) {
         out.push(Check::fail(
             "gh",
-            "no credential for unattended gh (operator commands can use the keyring)",
-            "configure the fleet bot credential",
+            "no GitHub credential for unattended gh (GH_TOKEN, `[github] token_file` or gh's own sign-in; operator commands can use the keyring)",
+            "give each forge-served repository a `[forge]` profile; else configure the fleet bot's GitHub credential",
         ));
         return None;
     }
@@ -2997,6 +3014,9 @@ Max locked memory         8388608              8388608              bytes
         let gh = check(&checks, "gh").unwrap();
         assert_eq!(gh.level, Level::Fail);
         assert!(gh.detail.contains("unattended") && gh.detail.contains("keyring"));
+        // hgl-ai#1262: it names the credential it needs and the forge route around it.
+        assert!(gh.detail.contains("GitHub credential"), "{}", gh.detail);
+        assert!(gh.fix.as_deref().unwrap().contains("[forge]"), "{gh:?}");
         assert!(check(&checks, "cli agy").is_none());
         assert!(!f.cmds.borrow().iter().any(|(_, c)| matches!(
             c.program.as_str(),
@@ -3999,13 +4019,53 @@ base = "https://api.kimi.example.test/coding/v1"
         };
 
         let checks = run_with(&f, &hub, Some(&Files)).await;
-        assert_eq!(check(&checks, "gh").unwrap().level, Level::Fail);
+        // Every repository is forge-served: GitHub is asked nothing, so `gh` is not
+        // required, absent from PATH or without a credential (hgl-ai#1262).
+        assert!(check(&checks, "gh").is_none(), "{checks:?}");
         let recipe = check(&checks, "recipe hgl-ai").unwrap();
         assert_eq!(recipe.level, Level::Ok, "{}", recipe.line());
         assert!(recipe.detail.contains("revision 3 matches hgl-ai main"));
         // Without a port the check is not made.
         let checks = run(&f, &hub).await;
         assert!(check(&checks, "recipe hgl-ai").is_none());
+    }
+
+    /// hgl-ai#1262: `gh` needs a GitHub credential only where GitHub serves a repository.
+    #[test]
+    fn github_is_served_only_where_a_repository_says_so() {
+        use hgl_ai_config::{ForgeProfile, ForgeProvider, ForgeRepoOverride};
+        let profile = |provider, host: &str| ForgeProfile {
+            provider,
+            owner: "o".into(),
+            web_base: format!("https://{host}"),
+            api_base: format!("https://{host}/api"),
+            clone_url: format!("https://{host}/{{owner}}/{{repo}}.git"),
+        };
+        let mut cfg = Config::new("h");
+        assert!(github_served(None), "no configuration says nothing");
+        assert!(github_served(Some(&cfg)), "no repository says nothing");
+        cfg.github.repos = vec!["hgl-ai".into(), "tap".into()];
+        assert!(github_served(Some(&cfg)), "no `[forge]` table is GitHub");
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("forge".into()),
+            profiles: std::collections::BTreeMap::from([
+                (
+                    "forge".into(),
+                    profile(ForgeProvider::Forgejo, "forge.test"),
+                ),
+                ("gh".into(), profile(ForgeProvider::Github, "github.com")),
+            ]),
+            ..Default::default()
+        });
+        assert!(!github_served(Some(&cfg)), "every repository on the forge");
+        cfg.forge.as_mut().unwrap().repos.insert(
+            "tap".into(),
+            ForgeRepoOverride {
+                profile: Some("gh".into()),
+                owner: None,
+            },
+        );
+        assert!(github_served(Some(&cfg)), "one repository on GitHub");
     }
 
     /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).
