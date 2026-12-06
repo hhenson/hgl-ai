@@ -807,9 +807,38 @@ impl Gh for NoGithub {
     }
 }
 
-/// Forgejo's answer for `full`'s pull request 7 at [`HEAD`] on [`MAIN_SHA`]: its status,
-/// body and `X-Total-Count`.
-fn forgejo_answer(full: &str, target: &str) -> (u16, String, Option<usize>) {
+/// Where pull request 7's head forks from `main`, as the loopback Forgejo shows it.
+#[derive(Clone, Copy)]
+struct Fork {
+    /// The head's parent, where it left `main`.
+    parent: &'static str,
+    /// The merge base Forgejo recorded for the pull request.
+    merge_base: &'static str,
+}
+
+/// The head forks from `main` as it is now.
+const ON_MAIN: Fork = Fork {
+    parent: MAIN_SHA,
+    merge_base: MAIN_SHA,
+};
+/// A commit `main` has moved on from.
+const OLDER: &str = "4444444444444444444444444444444444444444";
+/// The pull request is behind `main`: its head forks from an older `main`, and Forgejo
+/// recorded that merge base (its `base.sha` is `main` now). Every open pull request on a
+/// busy forge is in this state.
+const BEHIND_MAIN: Fork = Fork {
+    parent: OLDER,
+    merge_base: OLDER,
+};
+/// Forgejo recorded a merge base other than that of `main` and the head.
+const OTHER_MERGE_BASE: Fork = Fork {
+    parent: OLDER,
+    merge_base: "5555555555555555555555555555555555555555",
+};
+
+/// Forgejo's answer for `full`'s pull request 7 at [`HEAD`], `main` at [`MAIN_SHA`], two
+/// files changed: its status, body and `X-Total-Count`.
+fn forgejo_answer(full: &str, fork: Fork, target: &str) -> (u16, String, Option<usize>) {
     let rel = target
         .strip_prefix(&format!("/api/v1/repos/{full}"))
         .unwrap_or_default();
@@ -826,7 +855,8 @@ fn forgejo_answer(full: &str, target: &str) -> (u16, String, Option<usize>) {
                 "mergeable": true, "merge_commit_sha": null, "title": "A change",
                 "head": {"ref": "codex/q7-fix", "sha": HEAD, "repo": {"full_name": full}},
                 "base": {"ref": "main", "sha": MAIN_SHA, "repo": {"full_name": full}},
-                "merge_base": MAIN_SHA, "changed_files": 1, "additions": 1, "deletions": 0,
+                "merge_base": fork.merge_base, "changed_files": 2,
+                "additions": 2, "deletions": 1,
             })
             .to_string(),
             None,
@@ -837,15 +867,20 @@ fn forgejo_answer(full: &str, target: &str) -> (u16, String, Option<usize>) {
             None,
         ),
         "/issues/7/comments" => list(serde_json::from_str(&comments(None)).unwrap()),
-        "/pulls/7/files" => list(json!([{"filename": "crates/main.rs", "status": "added",
-            "additions": 1, "deletions": 0}])),
+        "/pulls/7/files" => list(json!([
+            {"filename": "crates/main.rs", "status": "added", "additions": 1, "deletions": 0},
+            {"filename": "docs/notes.md", "status": "modified", "additions": 1, "deletions": 1},
+        ])),
+        // The head's one commit `main` lacks, and where it forks.
         "/commits" if query.contains(&format!("sha={HEAD}&not={MAIN_SHA}")) => {
-            list(json!([{"sha": HEAD, "parents": [{"sha": MAIN_SHA}]}]))
+            list(json!([{"sha": HEAD, "parents": [{"sha": fork.parent}]}]))
         }
         "/pulls/7.diff" => (
             200,
             "diff --git a/crates/main.rs b/crates/main.rs\nnew file mode 100644\n\
-             --- /dev/null\n+++ b/crates/main.rs\n@@ -0,0 +1 @@\n+write state\n"
+             --- /dev/null\n+++ b/crates/main.rs\n@@ -0,0 +1 @@\n+write state\n\
+             diff --git a/docs/notes.md b/docs/notes.md\n\
+             --- a/docs/notes.md\n+++ b/docs/notes.md\n@@ -1 +1 @@\n-old note\n+new note\n"
                 .into(),
             None,
         ),
@@ -854,7 +889,7 @@ fn forgejo_answer(full: &str, target: &str) -> (u16, String, Option<usize>) {
 }
 
 /// [`forgejo_answer`] on a loopback port: its base URL and every request target it saw.
-async fn loopback_forgejo(full: String) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn loopback_forgejo(full: String, fork: Fork) -> (String, Arc<Mutex<Vec<String>>>) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -875,7 +910,7 @@ async fn loopback_forgejo(full: String) -> (String, Arc<Mutex<Vec<String>>>) {
                 let head = String::from_utf8_lossy(&buf).into_owned();
                 let target = head.split(' ').nth(1).unwrap_or_default().to_owned();
                 log.lock().unwrap().push(target.clone());
-                let (status, body, total) = forgejo_answer(&full, &target);
+                let (status, body, total) = forgejo_answer(&full, fork, &target);
                 let kind = if target.contains(".diff") {
                     "text/plain"
                 } else {
@@ -898,18 +933,18 @@ async fn loopback_forgejo(full: String) -> (String, Arc<Mutex<Vec<String>>>) {
     (base, seen)
 }
 
-/// The judgement pre-check of a Forgejo pull request reads its pull request, `main`, its
-/// Ready and its patches from the forge, never GitHub, and records a grounded finding.
-#[tokio::test]
-async fn judgement_on_a_forgejo_pull_request_reads_the_forge_with_github_failing() {
+/// One judgement of pull request 7 on a loopback Forgejo forking as `fork` from `main`,
+/// with every GitHub call failing: its result, the model turns taken and the request
+/// targets the forge saw (each checked to be the repository's).
+async fn judgement_on_forgejo(fork: Fork) -> Option<(Result<Report>, usize, Vec<String>)> {
     use hgl_ai_gh::forge::{ForgeProvider, ResolvedRepo, RoleCredential};
-    let Some(h) = hub() else { return };
+    let h = hub()?;
     let b = bus(&h).await;
     let version = seed(&b).await;
     let mut s = settings();
     let owner = s.owner_for("alpha").to_owned();
     let full = format!("{owner}/alpha");
-    let (base, seen) = loopback_forgejo(full.clone()).await;
+    let (base, seen) = loopback_forgejo(full.clone(), fork).await;
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("forgejo.token");
     std::fs::write(&token, "loopback-token\n").unwrap();
@@ -938,7 +973,7 @@ async fn judgement_on_a_forgejo_pull_request_reads_the_forge_with_github_failing
     );
     let gh = NoGithub::default();
     let runner = FakeRunner::new();
-    let report = evaluate_at(
+    let result = evaluate_at(
         &gh,
         &b,
         &s,
@@ -947,21 +982,65 @@ async fn judgement_on_a_forgejo_pull_request_reads_the_forge_with_github_failing
         &runner,
         Some((&check_request(version), false)),
     )
-    .await
-    .unwrap();
+    .await;
     assert_eq!(gh.0.load(SeqCst), 0, "GitHub was asked");
-    assert_eq!(runner.calls.load(SeqCst), 1);
-    assert_eq!(report.checked_rules, ["PC-10"]);
-    let runs = serde_json::to_value(&report).unwrap();
-    assert_eq!(runs["runs"][0]["status"], "complete", "{runs}");
-    assert_eq!(runs["runs"][0]["verdict"], "findings");
-    assert_eq!(runs["runs"][0]["ready_comment"], 1);
-    assert_eq!(runs["runs"][0]["main"], MAIN_SHA);
     let seen = seen.lock().unwrap().clone();
     let prefix = format!("/api/v1/repos/{full}/");
     assert!(seen.iter().all(|t| t.starts_with(&prefix)), "{seen:?}");
+    Some((result, runner.calls.load(SeqCst), seen))
+}
+
+/// The run's grounded finding on `crates/main.rs`, its own section of a two-file diff.
+fn assert_grounded(report: &Report) {
+    assert_eq!(report.checked_rules, ["PC-10"]);
+    let runs = serde_json::to_value(report).unwrap();
+    assert_eq!(runs["runs"][0]["status"], "complete", "{runs}");
+    assert_eq!(runs["runs"][0]["verdict"], "findings");
+    assert_eq!(runs["runs"][0]["findings"][0]["file"], "crates/main.rs");
+    assert_eq!(runs["runs"][0]["ready_comment"], 1);
+    assert_eq!(runs["runs"][0]["main"], MAIN_SHA);
+}
+
+/// The judgement pre-check of a Forgejo pull request reads its pull request, `main`, its
+/// Ready and its patches from the forge, never GitHub, and records a grounded finding.
+#[tokio::test]
+async fn judgement_on_a_forgejo_pull_request_reads_the_forge_with_github_failing() {
+    let Some((result, turns, seen)) = judgement_on_forgejo(ON_MAIN).await else {
+        return;
+    };
+    assert_grounded(&result.unwrap());
+    assert_eq!(turns, 1);
     assert!(
         seen.iter().any(|t| t.ends_with("/pulls/7.diff")),
         "{seen:?}"
     );
+}
+
+/// A pull request behind `main` (its head forks from an older `main`, the merge base
+/// Forgejo recorded) is judged from its own diff, each section matched to its file.
+#[tokio::test]
+async fn judgement_on_a_forgejo_pull_request_behind_main_uses_its_own_diff() {
+    let Some((result, turns, seen)) = judgement_on_forgejo(BEHIND_MAIN).await else {
+        return;
+    };
+    assert_grounded(&result.unwrap());
+    assert_eq!(turns, 1);
+    assert!(
+        seen.iter().any(|t| t.ends_with("/pulls/7.diff")),
+        "{seen:?}"
+    );
+}
+
+/// Forgejo's diff is the pull request's own comparison: with a recorded merge base other
+/// than that of `main` and the head, the comparison is incomplete, the evidence unusable,
+/// and no diff is read and no model is asked.
+#[tokio::test]
+async fn judgement_on_a_forgejo_pull_request_with_another_merge_base_is_unusable() {
+    let Some((result, turns, seen)) = judgement_on_forgejo(OTHER_MERGE_BASE).await else {
+        return;
+    };
+    let error = result.err().expect("an incomplete comparison is refused");
+    assert!(error.is::<UnusableEvidence>(), "{error}");
+    assert_eq!(turns, 0);
+    assert!(!seen.iter().any(|t| t.contains(".diff")), "{seen:?}");
 }
