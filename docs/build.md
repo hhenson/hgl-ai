@@ -1,6 +1,7 @@
 # Builds
 
-Status: proposed. §1, §2, §2a and BUILD-15 are implemented (`crates/build`, `crates/gh`);
+Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
+(`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller lands with `hgl-ai gh land`
 (`docs/protocol.md` §8). The
 current rules are in `docs/protocol.md`, `docs/roles.md` and `docs/design.md`.
@@ -332,11 +333,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     For a follower with a different proposed base, let the cars ahead land first. Run
     the command when the PR is evaluated against current `main`, then rerun the train.
   - Only a `builder` hub user writes verdicts; seat, coordinator and console users are
-    refused. `builder run` connects with `[builder] credential` and asks the hub whether
-    its user may write verdicts (a probe write), so a bare NKey seed works. A builder
-    whose user may not reports gate builds not run. `client install --token-file`
-    refuses a builder credential, as it does the console's: it would let every seat of
-    the host write verdicts.
+    refused. `builder run` connects with `[builder] credential` (else `hub.token`) and
+    asks the hub whether its user may write verdicts (a probe write), so a bare NKey
+    seed works. A builder whose user may not starts no lane and says why (BUILD-16);
+    `hgl-ai doctor` fails it as `builder role`. `client install --token-file` refuses a
+    builder credential, as it does the console's: it would let every seat of the host
+    write verdicts.
   - Limitation: the hub knows a user, not a process. While a builder's OS user is also
     the agents' (they share a host account today), an agent can read the builder's
     credential and write a verdict. Keep that file readable only by an OS user no agent
@@ -378,7 +380,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
 ## 2b. Builder ownership (hgl-ai#766)
 
-Status: proposed, not implemented. Rules BUILD-16 to BUILD-20.
+Status: proposed. Rules BUILD-16 to BUILD-20. Implemented: BUILD-16's `builder` role
+prerequisite (slice 2, hgl-ai#775).
 
 **What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
 serving process (BUILD-6). A job moved to another builder is fenced by its delivery
@@ -400,9 +403,8 @@ label, which holds the same label and the same delivery sequence:
 - **BUILD-16 — Storage epoch.** A builder owns its storage from the write of an epoch,
   not from the lease.
   - **Prerequisite: the `builder` hub role.** A lane serves only with a hub user that
-    may write `HGL_VERDICTS` (the probe of BUILD-15). Today a lane with a seat's
-    credential serves ordinary jobs and refuses gate builds; under this rule it does
-    not start, and `hgl-ai doctor` fails it first. Without that one credential a
+    may write `HGL_VERDICTS` (the probe of BUILD-15). A lane with a seat's credential
+    does not start and says why, and `hgl-ai doctor` fails it (`builder role`). Without that one credential a
     run-only successor could not fence a former holder's verdicts, and would have no
     store a seat cannot write for BUILD-17's owed receipts. A hub with one shared token
     passes the probe and is unchanged.
