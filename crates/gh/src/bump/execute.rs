@@ -465,7 +465,7 @@ async fn run<G: Gh>(
             ));
         }
         publish::validate_targets(gh, target, s, release, &r, &r.base).await?;
-        publish::preflight(gh, &api, release).await?;
+        publish::preflight(gh, &api, release, &r.base).await?;
         guard.check("saving release intent").await?;
         journal.save(&r).await?;
         (r, false)
@@ -739,7 +739,7 @@ impl<G: Gh> Operation<'_, G> {
                 }
                 check_config(bus, repo, r.revision).await?;
                 publish::validate_targets(gh, target, s, release, r, &merged).await?;
-                publish::preflight(gh, api, release).await?;
+                publish::preflight(gh, api, release, &merged).await?;
                 owner(gh, target).await?;
                 if target.main_head(gh).await? != tip {
                     return Err(invalid("main advanced during tag preflight; tag refused"));

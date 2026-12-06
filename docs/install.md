@@ -139,10 +139,26 @@ SHA-256 against its sidecar, and verifies the tap PR against the formula
 template from that commit. The status digest includes the commit, assets
 and tap PR. Use `--merge tap` on the initial invocation to merge that target
 after its CI passes, or `--merge-tap` when there is one tap target. The tap job mints its
-token from an App installed on the tap alone: set the repository variable `TAP_APP_ID` and
-the Actions secret `TAP_APP_PRIVATE_KEY`. `TAP_TOKEN` is not read. GitHub then names the
+token from an App installed on the tap alone; follow the [tap App checklist](#tap-app-checklist)
+first. `TAP_TOKEN` is not read. GitHub then names the
 App's bot as the tap PR's author; set its login, for example `[github.tap] pr_author =
 "<app-slug>[bot]"`, or verification refuses the PR (unset, the tap's owner is expected).
+The release preflight in `hgl-ai gh bump`, and in `doctor` on the release host,
+refuses to tag while a variable or secret the tag workflows read is missing,
+naming each missing one and the owner step that provides it.
+
+### Tap App checklist
+
+Once, before the first release:
+
+1. Create the tap GitHub App with repository permissions on the tap only:
+   Contents write and Pull requests write.
+2. Install the App on the tap repository.
+3. On the released repository, under Settings > Secrets and variables >
+   Actions, set the repository variable `TAP_APP_ID` to the App's numeric id.
+4. Set the repository secret `TAP_APP_PRIVATE_KEY` to the App's private key.
+5. Set `[github.tap] pr_author` to the App's bot login, for example
+   `[github.tap] pr_author = "<app-slug>[bot]"`.
 
 Re-run the same command after an interruption. If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.

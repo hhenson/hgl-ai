@@ -59,17 +59,17 @@ impl Check {
             fix,
         }
     }
-    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    pub(crate) fn warn(
+    pub fn warn(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
     ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    pub(crate) fn fail(
+    pub fn fail(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
