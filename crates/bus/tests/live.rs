@@ -231,6 +231,7 @@ fn usage(host: &str, observed_at: &str) -> hgl_ai_proto::UsageRecord {
         }],
         limit_reached: None,
         unparsed: vec![],
+        replaced_by: None,
     }
 }
 

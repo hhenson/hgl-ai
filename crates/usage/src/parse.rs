@@ -303,13 +303,27 @@ fn agy_scope(s: &str) -> String {
     }
 }
 
-/// The signed-in account of an agy log: the last `applyAuthResult: email=<id>,` line.
+/// The signed-in account of an agy log: the last `applyAuthResult: email=<id>,` line whose
+/// id is a whole address. Concurrent writers can interleave two log lines, cutting the
+/// address short where the other line begins; such a fragment is no account (hgl-ai#1219).
 pub fn agy_account(log: &str) -> Option<String> {
     log.lines()
         .filter_map(|l| l.split_once("applyAuthResult: email=").map(|(_, r)| r))
-        .filter_map(|r| r.split([',', ' ']).next())
-        .rfind(|id| !id.trim().is_empty())
-        .map(|id| id.trim().to_string())
+        .filter_map(|r| r.split_once(',').map(|(id, _)| id.trim()))
+        .rfind(|id| is_address(id))
+        .map(str::to_string)
+}
+
+/// `local@domain.tld`: no space or control character, one `@`, a dot inside the domain.
+fn is_address(id: &str) -> bool {
+    let Some((local, domain)) = id.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.contains('@')
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(|label| !label.is_empty())
+        && id.chars().all(|c| !c.is_whitespace() && !c.is_control())
 }
 
 // ---- codex --------------------------------------------------------------------------
@@ -568,9 +582,28 @@ mod tests {
             agy_account(&fixture("agy-cli.log")).as_deref(),
             Some("someone@example.com")
         );
-        let two = "x applyAuthResult: email=a@b, authMethod=consumer\ny applyAuthResult: email=c@d, authMethod=consumer\n";
-        assert_eq!(agy_account(two).as_deref(), Some("c@d"));
+        let two = "x applyAuthResult: email=a@b.example, authMethod=consumer\ny applyAuthResult: email=c@d.example, authMethod=consumer\n";
+        assert_eq!(agy_account(two).as_deref(), Some("c@d.example"));
         assert_eq!(agy_account("no sign-in here\n"), None);
+    }
+
+    /// hgl-ai#1219: two writers interleaved their lines, cutting an address short; the
+    /// fragment named two accounts that never existed.
+    #[test]
+    fn agy_account_ignores_interleaved_fragments() {
+        let whole = "I1127 server_oauth.go:221] applyAuthResult: email=a@b.example, authMethod=consumer, quotaProject=\n";
+        let cut_at_domain = "I1204 01:30:11 server_oauth.go:221] applyAuthResult: email=a@b.I1204 01:30:12 http_helpers.go:816] URL: https://x.example/v1:fetch Trace: 0x8f\n";
+        let cut_in_name = "I1205 01:11:01 server_oauth.go:221] applyAuthResult: email=aI1205 01:11:02 http_helpers.go:816] URL: https://x.example Trace: 0xbc\n";
+        let no_dot = "x applyAuthResult: email=a@b, authMethod=consumer\n";
+        for fragment in [cut_at_domain, cut_in_name, no_dot] {
+            // Newest line: a fragment never hides the whole address before it.
+            assert_eq!(
+                agy_account(&format!("{whole}{fragment}")).as_deref(),
+                Some("a@b.example"),
+                "{fragment}"
+            );
+            assert_eq!(agy_account(fragment), None, "{fragment}");
+        }
     }
 
     #[test]

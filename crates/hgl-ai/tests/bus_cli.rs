@@ -1302,13 +1302,20 @@ fn usage_collect_show_label() {
     assert_eq!(v["outcome"], "stale", "{again}");
     assert_eq!(v["host"], "test-host");
 
-    let table = ok(&hub.run(&["usage", "show"]));
+    // The Codex fixture's last turn is older than its week: not seen, so left out of
+    // `show` and listed, so named, by `show --all` (hgl-ai#1219).
+    let current = ok(&hub.run(&["usage", "show"]));
+    assert!(!current.contains("codex"), "{current}");
+    let table = ok(&hub.run(&["usage", "show", "--all"]));
     let rows: Vec<&str> = table.lines().collect();
     assert!(rows[0].starts_with("RUNTIME  ACCOUNT"), "{table}");
+    assert!(rows[0].ends_with("STATE"), "{table}");
     assert_eq!(rows.len(), 1 + 2 + 1 + 4, "{table}");
     assert!(
-        rows.iter()
-            .any(|r| r.starts_with("codex") && r.contains("promax") && r.contains(" 7% ")),
+        rows.iter().any(|r| r.starts_with("codex")
+            && r.contains("promax")
+            && r.contains(" 7% ")
+            && r.ends_with("not seen")),
         "{table}"
     );
     for secret in ["someone@example.com", "acct-fixture", "FIXTURE-NOT-A-TOKEN"] {
@@ -1321,7 +1328,7 @@ fn usage_collect_show_label() {
         ok(&hub.run(&["usage", "label", account, "team-gpt"])),
         format!("{account} labelled team-gpt\n")
     );
-    let json = ok(&hub.run(&["--json", "usage", "show"]));
+    let json = ok(&hub.run(&["--json", "usage", "show", "--all"]));
     let codex_rec: serde_json::Value = json
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -1330,8 +1337,46 @@ fn usage_collect_show_label() {
     assert_eq!(codex_rec["label"], "team-gpt");
     assert!(codex_rec["buckets"][0]["hours_to_reset"].is_number());
     assert!(!json.contains("someone@example.com"));
+    assert_eq!(codex_rec["state"], "not seen");
     ok(&hub.run(&["usage", "label", account, ""]));
-    assert!(!ok(&hub.run(&["usage", "show"])).contains("team-gpt"));
+    assert!(!ok(&hub.run(&["usage", "show", "--all"])).contains("team-gpt"));
+    // Forget deletes the account's records; a second time finds none.
+    assert_eq!(
+        ok(&hub.run(&["usage", "forget", account])),
+        format!("{account} forgotten: {codex_key}\n")
+    );
+    assert!(!ok(&hub.run(&["usage", "show", "--all"])).contains("codex"));
+    let none = hub.run(&["usage", "forget", account]);
+    assert_eq!(none.status.code(), Some(1), "{}", err(&none));
+    assert_eq!(
+        String::from_utf8(none.stdout).unwrap(),
+        format!("no usage record of {account}\n")
+    );
+    // The host signs in to another Claude account: collecting it marks the first login
+    // replaced, which `show` then leaves out and `show --all` names (hgl-ai#1219).
+    let first_claude = lines[0].split(':').next().unwrap().to_string();
+    let second_auth = root.join("claude-auth-second.json");
+    std::fs::write(
+        &second_auth,
+        std::fs::read_to_string(fx.join("claude-auth.json"))
+            .unwrap()
+            .replace("someone@example.com", "second@example.com"),
+    )
+    .unwrap();
+    cli("claude", second_auth.to_str().unwrap(), "claude-usage.txt");
+    let swapped = ok(&run(&["usage", "collect", "--runtime", "claude"]));
+    assert!(
+        swapped.contains(&format!("written; replaced {first_claude}")),
+        "{swapped}"
+    );
+    let shown = ok(&hub.run(&["usage", "show"]));
+    assert!(!shown.contains(&first_claude[7..]), "{shown}");
+    assert!(!shown.contains("STATE"), "{shown}");
+    let all = ok(&hub.run(&["usage", "show", "--all"]));
+    assert!(
+        all.contains(&first_claude[7..]) && all.contains("replaced"),
+        "{all}"
+    );
     // A previous turn left a sign-in log. The current credential has expired.
     let marker = root.join("browser-opened");
     std::fs::write(&agy, format!(r#"#!/bin/sh

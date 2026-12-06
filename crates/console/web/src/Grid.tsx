@@ -198,7 +198,7 @@ export function Grid({ def, store, timezone }: { def: TableDef; store: Store; ti
         suppressDragLeaveHidesColumns
         cellFlashDuration={1200}
         cellFadeDuration={1500}
-        rowClassRules={def.detail ? { picked: (p) => p.data?.id === picked } : undefined}
+        rowClassRules={{ picked: (p) => def.detail != null && p.data?.id === picked, stale: (p) => p.data?.state != null }}
         onRowClicked={def.detail ? (e) => setPicked(e.data?.id ?? null) : undefined}
         overlayNoRowsTemplate={`<span class="empty">${escapeHtml(def.empty)}</span>`}
         onGridReady={(e) => {

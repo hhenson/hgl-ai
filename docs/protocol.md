@@ -1082,7 +1082,7 @@ selected runtime of the host's agent user without a model turn:
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last whole `applyAuthResult: email=<address>,` line of its newest logs; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
@@ -1090,12 +1090,21 @@ selected runtime of the host's agent user without a model turn:
   or token is published.
   A record: `runtime`, `account`, `label`, `host` (the reporter), `plan`,
   `observed_at` (when the numbers were true: the probe, or Codex's last turn),
-  `collected_at`, `source_age_s`, `buckets` `[{scope, window, used_pct, resets_at}]`
+  `collected_at`, `source_age_s`, `replaced_by`, `buckets` `[{scope, window, used_pct, resets_at}]`
   (`scope` `all`, a model, `gemini`, `claude+gpt`, `code`; `window` `5h`, `week`, `month` or
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
   `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `replaced_by` is the account fingerprint the record's host reported later as its
+  current login of the runtime (a record with a `profile` is one of several the host holds
+  and replaces nothing); `usage collect` and the bridge mark the host's other records
+  when they write the current one, and a newer observation of a marked login clears it.
+  A record is *replaced* so, or *not seen* when observed longer ago than its shortest
+  window; `usage show` and the console's meters leave both out and the console's table
+  greys them (`usage show --all` lists them with their state). `usage forget ACCOUNT`
+  deletes the account's records (not its label or history); a host still signed in writes
+  the record again.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key

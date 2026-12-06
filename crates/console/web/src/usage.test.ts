@@ -112,3 +112,29 @@ it("shows unknown windows when no duration is known and classifies before roundi
   expect(html).not.toContain("Limit reached: limit reached");
   expect(s.rows("usage").map((r) => r.limit_status)).toEqual([null, "Near limit", "Limit reached"]);
 });
+
+it("greys and leaves out a replaced login and one unseen for longer than its shortest window", () => {
+  const now = Date.UTC(2026, 11, 6, 12);
+  const s = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => now, 1);
+  const put = (account: string, extra: Record<string, unknown>, observed_at: string, windows = ["5h", "week"]) =>
+    s.put("HGL_USAGE", `agy.${account}`, JSON.stringify({
+      runtime: "agy", account, host: "hub", observed_at, ...extra,
+      buckets: windows.map((window) => ({ scope: "gemini", window, used_pct: 10 })),
+    }));
+  put("aaaaaaaaaaaa", {}, "20261206T110000Z");
+  // Replaced by the host's current login, however fresh.
+  put("bbbbbbbbbbbb", { replaced_by: "aaaaaaaaaaaa" }, "20261206T115000Z");
+  // Older than its 5h window though inside the week.
+  put("cccccccccccc", {}, "20261206T060000Z");
+  // No window of a known length: nothing to judge by.
+  put("dddddddddddd", {}, "20250101T000000Z", ["odd"]);
+  s.flush();
+  const byAccount = (account: string) => s.rows("usage").filter((r) => String(r.id).startsWith(`agy.${account}`)).map((r) => r.state);
+  expect(byAccount("aaaaaaaaaaaa")).toEqual([null, null]);
+  expect(byAccount("bbbbbbbbbbbb")).toEqual(["replaced", "replaced"]);
+  expect(byAccount("cccccccccccc")).toEqual(["not seen", "not seen"]);
+  expect(byAccount("dddddddddddd")).toEqual([null]);
+  const html = renderToStaticMarkup(createElement(UsageMeters, { store: s }));
+  // One meter per live login pool: the current and the unjudgeable one.
+  expect(html.match(/class="meter /g)).toHaveLength(2);
+});
