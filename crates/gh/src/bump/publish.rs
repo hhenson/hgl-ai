@@ -160,50 +160,14 @@ pub(super) async fn validate_targets<G: Gh>(
 }
 
 pub(super) async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
-    #[derive(Deserialize)]
-    struct Page {
-        workflows: Vec<Workflow>,
-    }
-    #[derive(Deserialize)]
-    struct Workflow {
-        id: u64,
-        name: String,
-        state: String,
-    }
-    let data = gh
-        .read_bounded(
-            &format!("{api}/actions/workflows?per_page=100"),
-            true,
-            2 << 20,
-        )
-        .await
-        .map_err(crate::redacted_gh_error("could not read release workflows"))?;
-    let mut workflows = Vec::new();
-    for page in serde_json::Deserializer::from_str(&data).into_iter::<Page>() {
-        workflows.extend(
-            page.map_err(|_| invalid("invalid GitHub workflows page"))?
-                .workflows,
-        );
-    }
-    let mut ids = Vec::new();
-    for name in &r.trigger.workflows {
-        let mut matches = workflows
-            .iter()
-            .filter(|w| w.name == *name && w.state == "active");
-        let id = matches
-            .next()
-            .filter(|w| w.id > 0)
-            .ok_or_else(|| invalid("configured release workflow is missing or disabled"))?
-            .id;
-        if matches.next().is_some() {
-            return Err(invalid("ambiguous release workflow name"));
-        }
-        ids.push(id);
-    }
-    Ok(ids)
+    Ok(super::preflight::workflows(gh, api, r)
+        .await?
+        .into_iter()
+        .map(|workflow| workflow.id)
+        .collect())
 }
 
-pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<()> {
+pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release, ref_sha: &str) -> Result<()> {
     let blockers: Vec<Value> = get(
         gh,
         &format!("{api}/issues?state=open&labels=release-blocker&per_page=1"),
@@ -215,11 +179,14 @@ pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<(
             "open release-blocker issue or PR; land or resolve it before release",
         ));
     }
-    for id in workflow_ids(gh, api, r).await? {
+    for workflow in super::preflight::workflows(gh, api, r).await? {
         for status in ["queued", "in_progress", "waiting", "requested", "pending"] {
             let page: Value = get(
                 gh,
-                &format!("{api}/actions/workflows/{id}/runs?status={status}&per_page=1"),
+                &format!(
+                    "{api}/actions/workflows/{}/runs?status={status}&per_page=1",
+                    workflow.id
+                ),
                 1 << 20,
             )
             .await?;
@@ -234,7 +201,7 @@ pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<(
             }
         }
     }
-    Ok(())
+    super::preflight::check_workflow_variables(gh, api, r, ref_sha).await
 }
 
 pub(super) async fn watch<G: Gh>(

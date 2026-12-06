@@ -10,11 +10,14 @@ use super::{Ctx, EXIT_FAIL, EXIT_OK};
 
 pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
     let sys = real_system(ctx)?;
-    let checks = if podman {
+    let mut checks = if podman {
         doctor::podman_checks(&sys)
     } else {
         doctor::run_with(&sys, &BusHub, Some(&PortFiles)).await
     };
+    if !podman {
+        checks.extend(release_preflight(ctx).await);
+    }
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&checks)?);
     } else {
@@ -27,6 +30,74 @@ pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
     } else {
         EXIT_OK
     })
+}
+
+/// Release preflight (hgl-ai#1198): for every configured GitHub repository whose
+/// release configuration is on the hub, every variable and secret the tag
+/// workflows read at main, naming each missing one and its owner step. Runs
+/// wherever doctor does; the release host sees it with the release configuration.
+async fn release_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
+    use hgl_ai_bus::Bus;
+    use hgl_ai_gh::{Error, Settings, bump, release};
+
+    let mut checks = Vec::new();
+    let Ok(cfg) = ctx.load_config() else {
+        return checks;
+    };
+    let Ok(settings) = Settings::from_config(&cfg) else {
+        return checks;
+    };
+    let Ok(bus) = Bus::connect(&cfg).await else {
+        return checks;
+    };
+    let Ok(gh) = super::gh::configured_gh(&cfg, GhLaunch::Unattended) else {
+        return checks;
+    };
+    for repo in &cfg.github.repos {
+        let Some(entry) = bus
+            .build_get(&release::config_key(repo))
+            .await
+            .ok()
+            .flatten()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&entry.value);
+        let config = match release::Config::parse(repo, &text) {
+            Ok(config) => config,
+            Err(_) => {
+                checks.push(doctor::Check::fail(
+                    format!("release preflight {repo}"),
+                    "the release.toml on the hub does not parse",
+                    "re-import a valid release.toml",
+                ));
+                continue;
+            }
+        };
+        for entry in config.entries() {
+            let release::Entry::Sources(release) = entry else {
+                continue;
+            };
+            if !matches!(release.trigger.kind, bump::TriggerKind::Tag) {
+                continue;
+            }
+            let name = format!("release preflight {repo}");
+            match bump::release_variables_at_main(&gh, &settings, repo, release).await {
+                Ok(()) => checks.push(doctor::Check::ok(
+                    name,
+                    "the tag workflows' variables and secrets are set",
+                )),
+                // A repository another forge profile resolves has no GitHub tag workflows.
+                Err(Error::Unsupported(_)) => {}
+                Err(e) => checks.push(doctor::Check::fail(
+                    name,
+                    e.to_string(),
+                    "follow the owner checklist in docs/install.md#tap-app-checklist",
+                )),
+            }
+        }
+    }
+    checks
 }
 
 /// Recipe sources read through the forge port (#839): each repository on the forge its
