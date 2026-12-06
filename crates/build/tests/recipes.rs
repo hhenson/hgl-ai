@@ -1085,7 +1085,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
     let compiler = step_of(&r, "compiler");
     let compiler_run = compiler.run_for(Platform::Linux).unwrap();
     assert!(
-        compiler_run.contains("PIN=\"3b7dcc9c64417d731ae67d1c4683b4b0fe1baf22\""),
+        compiler_run.contains("PIN=\"d92d91d159c84a02343112bb92c667efd7983e41\""),
         "{compiler_run}"
     );
     assert!(

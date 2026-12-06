@@ -2,7 +2,7 @@
 # and C++ conformance/core_conformance runs on Linux.
 # Import: hgl-ai build recipe import recipes/hgl_core.toml
 #
-# Compiler pin: hgl-compiler main at 3b7dcc9c64417d731ae67d1c4683b4b0fe1baf22
+# Compiler pin: hgl-compiler main at d92d91d159c84a02343112bb92c667efd7983e41
 # (2026.12.1, HGRAPH_TAG 0.9.34). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
 # predates native and compiler support that hgl_core main already relies on
 # (including cmp_outcome_number, OPS-13 duration remainder, and FMT-5 text
@@ -33,7 +33,7 @@ needs = ["tool:python3"]
 name = "compiler"
 run = '''
 set -eu
-PIN="3b7dcc9c64417d731ae67d1c4683b4b0fe1baf22"
+PIN="d92d91d159c84a02343112bb92c667efd7983e41"
 cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
 t="$cache/compiler-$PIN"
 mkdir -p "$cache"
