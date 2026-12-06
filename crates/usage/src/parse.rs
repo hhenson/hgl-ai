@@ -303,13 +303,13 @@ fn agy_scope(s: &str) -> String {
     }
 }
 
-/// The signed-in account of an agy log: the last `applyAuthResult: email=<id>,` line whose
-/// id is a whole address. Concurrent writers can interleave two log lines, cutting the
+/// The signed-in account of an agy log: the last `applyAuthResult: email=<id>` line whose
+/// id (up to a comma) is a whole address. Concurrent writers can interleave two log lines, cutting the
 /// address short where the other line begins; such a fragment is no account (hgl-ai#1219).
 pub fn agy_account(log: &str) -> Option<String> {
     log.lines()
         .filter_map(|l| l.split_once("applyAuthResult: email=").map(|(_, r)| r))
-        .filter_map(|r| r.split_once(',').map(|(id, _)| id.trim()))
+        .filter_map(|r| r.split(',').next().map(str::trim))
         .rfind(|id| is_address(id))
         .map(str::to_string)
 }
