@@ -756,7 +756,7 @@ pub(crate) async fn unfinished<G: Gh>(
 ) -> Result<Unfinished> {
     // Every read after the hold and, with the lock, the lease check (r5's finding 10 on
     // #257): a lost lease stops the scan, its reads included.
-    let gh = &Checked::new(gh, Guard::new(Some(bus), lock));
+    let gh = &Checked::new(gh, Guard::new(Some(bus), lock.map(|l| l as _)));
     let prefix = progress::key(&s.wrapper, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut out = Unfinished::default();

@@ -11,12 +11,11 @@ use hgl_ai_proto::{MetricsSample, utc_stamp};
 use serde_json::Value;
 
 use super::{ForgejoForge, MAX_JSON, resp, str_at};
-use crate::backlog::{
+use crate::forge::backlog::{
     Backlog, Candidate, Reading as BacklogReading, clean_title, order, prioritise,
 };
-use crate::forge::{FleetReads, RepoRound, Round};
-use crate::intake::{Event, Item, ItemKind, Node, Reading as IntakeReading};
-use crate::table::RateLimit;
+use crate::forge::intake::{Event, Item, ItemKind, Node, Reading as IntakeReading};
+use crate::forge::{FleetReads, RateLimit, RepoRound, Round};
 use crate::{Result, Settings};
 
 /// The Forgejo-served repositories of a fleet, each with its own provider.

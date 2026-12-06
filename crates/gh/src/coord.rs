@@ -432,7 +432,7 @@ where
     };
     if let Err(auth) = access {
         if let (Error::Unsupported(why), Some(b)) = (&auth, bus) {
-            forge::alert_fleet_unsupported_once(s, b, why).await;
+            alert_fleet_unsupported_once(s, b, why).await;
         }
         if let Err(e) = retry_alerts(bus, s).await {
             tracing::warn!("retrying coordinator alerts: {e}");
@@ -726,6 +726,45 @@ where
         }
         drop(unit);
         tokio::time::sleep(o.interval).await;
+    }
+}
+
+/// Emit one deduplicated controller alert when the fleet's reads cannot be satisfied
+/// (FORGE-2): `why` names the provider, the entry and its repositories. Best-effort: bus
+/// errors are logged and never mask the refusal.
+async fn alert_fleet_unsupported_once(s: &Settings, bus: &Bus, why: &str) {
+    let why_clean = hgl_ai_proto::redact::single_line(why.trim(), 200);
+    let why_id: String = why_clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let id = format!("forge-unsupported/fleet/{why_id}");
+    match bus.retained_note(Some(&s.controller), 1, &id).await {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking retained fleet unsupported alert: {e}");
+            return;
+        }
+    }
+    let note = hgl_ai_proto::Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{}] Alert: forge cannot satisfy the fleet's reads: {why_clean}; coordinator stopped.",
+            s.controller_runtime,
+        ),
+    );
+    if let Err(e) = bus.send_with_id(&note, &id).await {
+        tracing::warn!("sending fleet unsupported alert: {e}");
     }
 }
 

@@ -61,7 +61,6 @@ link-header	crates/gh/src/forge/http.rs	1	#276's one Link parser and forge::http
 provider-branch	crates/gh/src/bot_request.rs	1	tests the provider instead of asking the port; #956
 provider-branch	crates/gh/src/bump.rs	1	bump's provider branch; #925 or a task after it (§13.4)
 provider-branch	crates/gh/src/bump/execute.rs	1	bump's provider branch; #925 or a task after it (§13.4)
-provider-branch	crates/gh/src/bump/git.rs	1	bump's provider branch; #925 or a task after it (§13.4)
 provider-branch	crates/gh/src/forge.rs	9	the port picks the provider from config and builds its URLs; moves with the port (#950)
 provider-branch	crates/gh/src/forge/release_back.rs	5	release-back's routing port, moved under the forge code (hgl-ai#948); replaces the provider-branch entries of crates/gh/src/release_back/port.rs and crates/gh/src/release_back/public.rs
 provider-branch	crates/hgl-ai/src/cmd/gh/bump.rs	2	bump command's provider branch; #925 or a task after it (§13.4)
@@ -73,7 +72,7 @@ gh-bound	crates/gh/src/builds.rs	1	gate group's runner use; reads move to the po
 gh-bound	crates/gh/src/buildwatch.rs	6	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/bump.rs	7	release group's runner use; onto the port before step 6 (#952)
 gh-bound	crates/gh/src/bump/execute.rs	10	release group's runner use; onto the port before step 6 (#952)
-gh-bound	crates/gh/src/bump/files.rs	5	release group's runner use; onto the port before step 6 (#952)
+gh-bound	crates/gh/src/bump/files.rs	2	release group's runner use; onto the port before step 6 (#952)
 gh-bound	crates/gh/src/bump/publish.rs	10	release group's runner use; onto the port before step 6 (#952)
 gh-bound	crates/gh/src/bump/version_port.rs	3	release group's runner use; onto the port before step 6 (#952)
 gh-bound	crates/gh/src/coord.rs	9	coordinator's runner use; reads move to the port (slice 2b, #871)
@@ -87,7 +86,6 @@ gh-bound	crates/gh/src/merge.rs	1	gate group's runner use; reads move to the por
 gh-bound	crates/gh/src/pins.rs	10	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/precheck.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/release.rs	2	release group's runner use; onto the port before step 6 (#952)
-gh-bound	crates/gh/src/review_record.rs	1	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/review_record/report.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing.rs	15	coordinator's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing/checks.rs	7	coordinator's runner use; reads move to the port (slice 2b, #871)
@@ -104,20 +102,16 @@ gh-bound	crates/hgl-ai/src/cmd/gh.rs	1	command layer holds the runner it hands t
 gh-bound	crates/hgl-ai/src/cmd/note.rs	1	command layer holds the runner it hands to hgl-ai-gh
 gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/coordinator.rs	4	command layer holds the runner it hands to hgl-ai-gh
 gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/evaluate.rs	3	command layer holds the runner it hands to hgl-ai-gh
-edge	coord>forge	9	a flow on the port; allowed down the crate map (CRATE-4)
+edge	coord>forge	12	a flow on the port; allowed down the crate map (CRATE-4)
 edge	coord>gate	14	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	coord>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
-edge	forge>coord	4	forge group's edges into the flows; step 3 (#949) cuts them
-edge	forge>gate	7	forge group's edges into the flows; step 3 (#949) cuts them
-edge	forge>release	3	forge group's edges into the flows; step 3 (#949) cuts them
-edge	gate>coord	20	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
-edge	gate>forge	27	a flow on the port; allowed down the crate map (CRATE-4)
+edge	gate>coord	18	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
+edge	gate>forge	29	a flow on the port; allowed down the crate map (CRATE-4)
 edge	gate>release	2	a flow on release; allowed down the crate map (CRATE-4)
 edge	gate>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	release>coord	1	release group's edges into the flows; step 6 (#952) cuts them
-edge	release>forge	6	release group's edges into the flows; step 6 (#952) cuts them (hgl-ai#948 moved release-back's providers out, dropping the port file's edge to exec)
+edge	release>forge	7	release group's edges into the flows; step 6 (#952) cuts them (hgl-ai#948 moved release-back's providers out; hgl-ai#949 moved version_only and git helpers under forge)
 edge	release>gate	6	release group's edges into the flows; step 6 (#952) cuts them
-edge	release>train	1	release group's edges into the flows; step 6 (#952) cuts them
 edge	train>coord	8	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>forge	6	a flow on the port; allowed down the crate map (CRATE-4)
 edge	train>gate	20	coord, gate and train stay one crate; the count shows their direction (CRATE-4)

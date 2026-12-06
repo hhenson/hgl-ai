@@ -20,10 +20,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hgl_ai_config::{ForgeProvider, ResolvedRepo};
 use hgl_ai_proto::repo_key;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::exec::GhCli;
 use crate::forge::forgejo::release_back::{ForgejoProvider, ForgejoPublicProvider};
+use crate::forge::git::{GitAuth, GitEndpoint};
 use crate::forge::github::release_back::{
     GithubProvider, GithubPublicProvider, require_github_api_base,
 };
@@ -31,9 +33,31 @@ use crate::forge::http::{
     Flow, Http, Links, Method, Pages, Paging, Reply, Request, Transport, check_same_api_base,
     next_link_checked,
 };
-use crate::release_back::checks::WorkflowRun;
-use crate::release_back::git::{GitAuth, GitEndpoint};
 use crate::{Error, Result, Settings, invalid};
+
+/// One job of a hosted workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobResult {
+    pub name: String,
+    /// `queued`, `in_progress`, `completed`, ...
+    pub status: String,
+    /// Set once `status` is `completed`: `success`, `failure`, `skipped`, `cancelled`, ...
+    pub conclusion: Option<String>,
+}
+
+/// One hosted workflow run seen at the candidate's commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRun {
+    pub id: u64,
+    /// Path of the workflow file, for example `.github/workflows/ci.yml`.
+    pub workflow_path: String,
+    /// The event that started the run (`push`, `workflow_dispatch`, ...).
+    pub event: String,
+    /// The branch the run was started for.
+    pub head_branch: String,
+    pub head_sha: String,
+    pub jobs: Vec<JobResult>,
+}
 
 /// Largest reply body read for one page or object.
 pub(crate) const MAX_API_BYTES: usize = 1 << 20;

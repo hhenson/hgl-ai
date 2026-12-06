@@ -2,18 +2,16 @@
 
 use std::collections::HashSet;
 
+use crate::bot::{self, Comment, NoteState};
+use crate::forge::github::review_list as list;
+use crate::forge::{Forge, ReviewEvent};
+use crate::landing::LandedMerge;
+use crate::table::parse_time;
+use crate::{Result, Settings, routing, state};
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{ReviewReceipt, check_head, utc_stamp};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-use crate::bot::{self, Comment, NoteState};
-use crate::exec::{self, Gh};
-use crate::forge::{Forge, ReviewEvent};
-use crate::landing::LandedMerge;
-use crate::table::parse_time;
-use crate::{Result, Settings, invalid, routing, state};
 
 pub(crate) mod precheck;
 mod report;
@@ -46,36 +44,6 @@ impl ReviewRecord {
         let record = serde_json::to_string(self).expect("review counts encode");
         format!("{line}\t{record}")
     }
-}
-
-pub(crate) fn label_tier(pr: &Value) -> Option<u8> {
-    pr.get("labels")?
-        .as_array()?
-        .iter()
-        .filter_map(|label| {
-            let name = label.get("name")?.as_str()?;
-            (1..=3).find(|tier| name.eq_ignore_ascii_case(&format!("tier-{tier}")))
-        })
-        .max()
-}
-
-// Pagination captures only bounded stdout. Discard external diagnostics and JSON errors
-// here so no title, branch, body, or API response is copied into a landing or status error.
-pub(crate) async fn list<G: Gh>(gh: &G, path: &str, what: &str) -> Result<Vec<Value>> {
-    const MAX_BYTES: usize = 16 << 20;
-    let fail = || invalid(format!("could not read {what} for the review record"));
-    let raw = gh.read_bounded(path, true, MAX_BYTES).await.map_err(|e| {
-        if crate::guard::not_github(&e) {
-            e
-        } else {
-            fail()
-        }
-    })?;
-    let pages = exec::parse_stream(what, &raw).map_err(|_| fail())?;
-    if pages.is_empty() || pages.iter().any(|page| !page.is_array()) {
-        return Err(fail());
-    }
-    Ok(exec::flatten(pages))
 }
 
 fn before(value: &str, cutoff: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -130,7 +98,7 @@ fn comment_metrics(
         if !bot::is_bot(&comment.author, &s.review_bot) {
             continue;
         }
-        if let Some(head) = comment.clean_receipt_head() {
+        if let Some(head) = bot::clean_receipt_head(comment) {
             reviewed.insert(head.to_owned());
             record.bot_rounds += 1;
         }
@@ -251,7 +219,8 @@ pub(crate) async fn landed_line<F: Forge>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::forge::label_tier;
+    use serde_json::{Value, json};
 
     #[test]
     fn review_metrics_ignore_foreign_and_post_merge_text() {

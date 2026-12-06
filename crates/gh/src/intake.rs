@@ -12,7 +12,8 @@ use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Seat, TaskKey, TreeRecord, parse_st
 use serde::{Deserialize, Serialize};
 
 use crate::backlog::{BACKLOG_EVERY, clean_title};
-use crate::table::RateLimit;
+#[allow(unused_imports)]
+pub(crate) use crate::forge::intake::{Event, Item, ItemKind, Node, Reading};
 use crate::{Result, Settings};
 
 pub(crate) const KEY: &str = "coord.intake";
@@ -68,17 +69,17 @@ impl Round {
     ) -> Result<()> {
         let from = self.from().expect("a scan was started");
         items.retain(|item| {
-            let event = item.event();
+            let event = item_event(item);
             event.at >= from && event.at < self.until && !self.cursor.seen.contains_key(&event.id)
         });
-        let (trees, assigned) = match (bus, items.iter().map(|i| i.event().at).min()) {
+        let (trees, assigned) = match (bus, items.iter().map(|i| item_event(i).at).min()) {
             (Some(bus), Some(since)) => (bus.trees().await?, assignments(bus, since).await?),
             _ => Default::default(),
         };
         let mut body = String::from("[coord] Intake (ROLE-3)\n");
         let mut count = 0;
         for item in items {
-            let event = item.event();
+            let event = item_event(&item);
             if self
                 .cursor
                 .seen
@@ -87,12 +88,14 @@ impl Round {
             {
                 continue;
             }
-            if item.handled(s, &trees)
-                || assigned.get(&item.task()).is_some_and(|at| *at >= event.at)
+            if item_handled(&item, s, &trees)
+                || assigned
+                    .get(&item_task(&item))
+                    .is_some_and(|at| *at >= event.at)
             {
                 continue;
             }
-            item.write_line(s, &trees, &mut body);
+            write_item_line(&item, s, &trees, &mut body);
             count += 1;
         }
         if count > 0 {
@@ -196,118 +199,73 @@ async fn already_published(bus: &Bus, note: &Note) -> Result<bool> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ItemKind {
-    Issue,
-    Pr,
-}
-
-/// An opening of an item: its creation, or a reopening.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Event {
-    /// The forge's stable id of the opening, unique across items.
-    pub(crate) id: String,
-    pub(crate) at: DateTime<Utc>,
-}
-
-/// An open issue or pull request as intake reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Node {
-    pub(crate) created: Event,
-    /// The latest reopening, if any.
-    pub(crate) reopened: Option<Event>,
-    pub(crate) number: u64,
-    pub(crate) title: String,
-    pub(crate) updated_at: DateTime<Utc>,
-    pub(crate) labels: Vec<String>,
-    pub(crate) assigned: bool,
-    pub(crate) review_requested: bool,
-    pub(crate) author: Option<String>,
-    pub(crate) cross_repository: bool,
-    pub(crate) head_branch: Option<String>,
-}
-
-pub(crate) struct Item {
-    pub(crate) repo: String,
-    pub(crate) kind: ItemKind,
-    pub(crate) node: Node,
-}
-
-impl Item {
-    fn task(&self) -> TaskKey {
-        TaskKey {
-            repo: self.repo.clone(),
-            issue: self.node.number,
-        }
-    }
-
-    fn event(&self) -> &Event {
-        self.node.reopened.as_ref().unwrap_or(&self.node.created)
-    }
-
-    fn handled(&self, s: &Settings, trees: &[TreeRecord]) -> bool {
-        self.node.assigned
-            || self.node.review_requested
-            || self.node.labels.iter().any(|name| {
-                s.work_labels(&self.repo).kind(name).is_some()
-                    || name.eq_ignore_ascii_case("needs-owner")
-            })
-            || trees.iter().any(|tree| {
-                tree.task.repo == self.repo
-                    && tree.task.issue == self.node.number
-                    && (!tree.review || matches!(self.kind, ItemKind::Pr))
-            })
-    }
-
-    fn external_pr(&self, trees: &[TreeRecord]) -> bool {
-        matches!(self.kind, ItemKind::Pr)
-            && (self.node.cross_repository
-                || !trees.iter().any(|tree| {
-                    tree.task.repo == self.repo
-                        && !tree.review
-                        && tree.branch.is_some()
-                        && tree.branch == self.node.head_branch
-                }))
-    }
-
-    fn write_line(&self, s: &Settings, trees: &[TreeRecord], body: &mut String) {
-        let event = if self.node.reopened.is_none() {
-            "new"
-        } else {
-            "reopened"
-        };
-        let kind = match self.kind {
-            ItemKind::Issue => "issue",
-            ItemKind::Pr => "PR",
-        };
-        let author = self.node.author.as_deref().unwrap_or("unknown");
-        let spec = if self.node.labels.iter().any(|l| l == "spec-refine") {
-            " [spec-refine]"
-        } else {
-            ""
-        };
-        let route = if self.external_pr(trees) {
-            format!(
-                " [external, {} routes review to another model family]",
-                s.controller
-            )
-        } else {
-            String::new()
-        };
-        let _ = writeln!(
-            body,
-            "- {}#{} [{event} {kind}] by {author}{spec}{route} — {}",
-            self.repo,
-            self.node.number,
-            clean_title(&self.node.title)
-        );
+fn item_task(item: &Item) -> TaskKey {
+    TaskKey {
+        repo: item.repo.clone(),
+        issue: item.node.number,
     }
 }
 
-pub(crate) struct Reading {
-    pub(crate) rate: RateLimit,
-    /// No complete scan when the allowance ran low mid-pagination.
-    pub(crate) items: Option<Vec<Item>>,
+fn item_event(item: &Item) -> &Event {
+    item.node.reopened.as_ref().unwrap_or(&item.node.created)
+}
+
+fn item_handled(item: &Item, s: &Settings, trees: &[TreeRecord]) -> bool {
+    item.node.assigned
+        || item.node.review_requested
+        || item.node.labels.iter().any(|name| {
+            s.work_labels(&item.repo).kind(name).is_some()
+                || name.eq_ignore_ascii_case("needs-owner")
+        })
+        || trees.iter().any(|tree| {
+            tree.task.repo == item.repo
+                && tree.task.issue == item.node.number
+                && (!tree.review || matches!(item.kind, ItemKind::Pr))
+        })
+}
+
+fn item_external_pr(item: &Item, trees: &[TreeRecord]) -> bool {
+    matches!(item.kind, ItemKind::Pr)
+        && (item.node.cross_repository
+            || !trees.iter().any(|tree| {
+                tree.task.repo == item.repo
+                    && !tree.review
+                    && tree.branch.is_some()
+                    && tree.branch == item.node.head_branch
+            }))
+}
+
+fn write_item_line(item: &Item, s: &Settings, trees: &[TreeRecord], body: &mut String) {
+    let event = if item.node.reopened.is_none() {
+        "new"
+    } else {
+        "reopened"
+    };
+    let kind = match item.kind {
+        ItemKind::Issue => "issue",
+        ItemKind::Pr => "PR",
+    };
+    let author = item.node.author.as_deref().unwrap_or("unknown");
+    let spec = if item.node.labels.iter().any(|l| l == "spec-refine") {
+        " [spec-refine]"
+    } else {
+        ""
+    };
+    let route = if item_external_pr(item, trees) {
+        format!(
+            " [external, {} routes review to another model family]",
+            s.controller
+        )
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        body,
+        "- {}#{} [{event} {kind}] by {author}{spec}{route} — {}",
+        item.repo,
+        item.node.number,
+        clean_title(&item.node.title)
+    );
 }
 
 #[cfg(test)]

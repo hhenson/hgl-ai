@@ -8,13 +8,23 @@
 //! transport, pagination, headers, and URL construction. No GitHub-only notions (node IDs,
 //! GraphQL cursors, transport flags) cross this boundary.
 
+pub mod backlog;
 pub mod forgejo;
+pub mod git;
 pub mod github;
 pub mod http;
+pub(crate) mod intake;
 pub mod release_back;
 pub mod tree_state;
+pub mod types;
+pub mod version_only;
 pub(crate) mod write;
 
+pub use types::{
+    Asked, Checks, Comment, FileList, Merge, RateLimit, Review, Stop, Submission, hold_active,
+    parse_time,
+};
+pub(crate) use types::{FAILED, label_tier, landing_read_error};
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
     GitlinkCommit, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch,
@@ -29,10 +39,8 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 
-use crate::bot::Comment;
 use crate::exec::Gh;
 use crate::guard::Guard;
-use crate::merge::{Merge, Submission};
 use crate::{Error, Result, Settings};
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
@@ -546,7 +554,7 @@ pub struct ConversationGap {
 /// The checks at a pull request's head, summarised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckSummary {
-    pub state: crate::table::Checks,
+    pub state: Checks,
     /// Checks passed and in all, when the forge counts them.
     pub counts: Option<(u64, u64)>,
 }
@@ -566,7 +574,7 @@ pub struct OpenPullEvidence {
     pub labels_complete: bool,
     pub unresolved_threads: u64,
     pub conversation: Conversation,
-    pub reviews: Vec<crate::bot::Review>,
+    pub reviews: Vec<Review>,
     /// The head commit, when the forge returned the commit at `head`.
     pub head_commit: Option<HeadCommit>,
     /// `None` when the head has no checks at all.
@@ -600,8 +608,8 @@ pub struct Round {
     /// Configured repositories the forge gave no answer for.
     pub missing: Vec<String>,
     /// The read allowance the provider reports after the round; a provider without one
-    /// reports [`crate::table::RateLimit::unmetered`].
-    pub allowance: crate::table::RateLimit,
+    /// reports [`RateLimit::unmetered`].
+    pub allowance: RateLimit,
 }
 
 impl Round {
@@ -703,16 +711,13 @@ pub(crate) trait FleetReads: Sync {
     fn open_pull_requests(&self) -> impl Future<Output = Result<Round>> + Send;
 
     /// The issues of every configured repository by work label, at `now`.
-    fn backlog(
-        &self,
-        now: DateTime<Utc>,
-    ) -> impl Future<Output = Result<crate::backlog::Reading>> + Send;
+    fn backlog(&self, now: DateTime<Utc>) -> impl Future<Output = Result<backlog::Reading>> + Send;
 
     /// The issues and pull requests changed since `from`.
     fn changed_since(
         &self,
         from: DateTime<Utc>,
-    ) -> impl Future<Output = Result<crate::intake::Reading>> + Send;
+    ) -> impl Future<Output = Result<intake::Reading>> + Send;
 
     /// The fleet's credential can read the forge; `Error::Auth` with the fix otherwise.
     fn check_access(&self) -> impl Future<Output = Result<()>> + Send;
@@ -823,10 +828,8 @@ impl<G> Fleet<'_, G> {
 /// The allowance of a fleet reading from its providers' (FORGE-2): the first metered one
 /// (only GitHub meters reads today), else unmetered. The one rule for the round, the
 /// backlog and intake.
-pub(crate) fn fleet_allowance<'r>(
-    rates: impl IntoIterator<Item = &'r crate::table::RateLimit>,
-) -> crate::table::RateLimit {
-    let unmetered = crate::table::RateLimit::unmetered();
+pub(crate) fn fleet_allowance<'r>(rates: impl IntoIterator<Item = &'r RateLimit>) -> RateLimit {
+    let unmetered = RateLimit::unmetered();
     rates
         .into_iter()
         .find(|r| **r != unmetered)
@@ -863,9 +866,9 @@ pub(crate) fn merge_backlogs(
     order: &[String],
     queue_priority: &[String],
     now: DateTime<Utc>,
-    parts: Vec<crate::backlog::Reading>,
-) -> Result<crate::backlog::Reading> {
-    use crate::backlog::{Backlog, Candidate, Reading};
+    parts: Vec<backlog::Reading>,
+) -> Result<backlog::Reading> {
+    use backlog::{Backlog, Candidate, Reading};
     let index = |repo: &str| order.iter().position(|r| r == repo);
     let last = |repo: &str| index(repo).unwrap_or(order.len());
     let rate = fleet_allowance(parts.iter().map(|p| &p.rate));
@@ -898,8 +901,8 @@ pub(crate) fn merge_backlogs(
             msg: "no repository answered".into(),
         });
     }
-    b.queue = crate::backlog::order(queue, order);
-    crate::backlog::prioritise(&mut b, queue_priority);
+    b.queue = backlog::order(queue, order);
+    backlog::prioritise(&mut b, queue_priority);
     samples.sort_by_key(|s| last(&s.repo));
     missing.sort_by_key(|r| last(r));
     Ok(Reading {
@@ -922,7 +925,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
         Ok(merge_rounds(&self.order, parts))
     }
 
-    async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
+    async fn backlog(&self, now: DateTime<Utc>) -> Result<backlog::Reading> {
         let mut parts = Vec::new();
         if let Some(github) = &self.github {
             parts.push(github.backlog(now).await?);
@@ -939,7 +942,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
     /// Every provider's changes as one: an error if any provider's read fails, and no
     /// complete scan (`items: None`) if any provider's scan paused, never one provider's
     /// half (the coordinator advances its watermark only on a complete scan).
-    async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
+    async fn changed_since(&self, from: DateTime<Utc>) -> Result<intake::Reading> {
         let parts = [
             match &self.github {
                 Some(github) => Some(github.changed_since(from).await?),
@@ -963,7 +966,7 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
         if let Some(items) = items.as_mut() {
             items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
         }
-        Ok(crate::intake::Reading { rate, items })
+        Ok(intake::Reading { rate, items })
     }
 
     /// Every provider's credential must read its forge; the first refusal is returned.
@@ -1631,39 +1634,6 @@ pub(crate) fn contents_query(path: &str, rev: &str) -> Result<String> {
     Ok(format!("contents/{}?ref={rev}", encoded.join("/")))
 }
 
-/// Emit one deduplicated controller alert when a provider cannot satisfy a required
-/// operation (FORGE-2). Best-effort: bus errors are logged and never mask the refusal.
-pub(crate) async fn alert_unsupported_once(
-    s: &Settings,
-    bus: &Bus,
-    repo: &str,
-    number: u64,
-    head: &str,
-    op: &str,
-) {
-    let op_clean = hgl_ai_proto::redact::single_line(op.trim(), 120);
-    let op_id: String = op_clean
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    let repo_key = s.repo_name(repo);
-    let head_key = head.to_ascii_lowercase();
-    let id = format!("forge-unsupported/{repo_key}/{number}/{head_key}/{op_id}");
-    let text = format!(
-        "[{}] Alert: forge cannot satisfy {op_clean} for {repo_key}#{number} at {}; landing stopped.",
-        s.controller_runtime,
-        crate::short(head),
-    );
-    send_alert_once(bus, &s.controller, &id, text, &repo_key, number, head).await;
-}
-
 /// Send `text` to the alert recipient as a note retained under `id`, unless `id` was sent before.
 /// Best-effort: bus errors are logged and never mask the refusal.
 async fn send_alert_once(
@@ -1757,45 +1727,6 @@ pub(crate) async fn alert_second_host_once(
 ) {
     let (id, text) = route.second_host(number, head, step, moved);
     send_alert_once(bus, &route.controller, &id, text, &route.repo, number, head).await;
-}
-
-/// Emit one deduplicated controller alert when the fleet's reads cannot be satisfied
-/// (FORGE-2): `why` names the provider, the entry and its repositories. Best-effort: bus
-/// errors are logged and never mask the refusal.
-pub(crate) async fn alert_fleet_unsupported_once(s: &Settings, bus: &Bus, why: &str) {
-    let why_clean = hgl_ai_proto::redact::single_line(why.trim(), 200);
-    let why_id: String = why_clean
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(96)
-        .collect();
-    let id = format!("forge-unsupported/fleet/{why_id}");
-    match bus.retained_note(Some(&s.controller), 1, &id).await {
-        Ok(Some(_)) => return,
-        Ok(None) => {}
-        Err(e) => {
-            tracing::warn!("checking retained fleet unsupported alert: {e}");
-            return;
-        }
-    }
-    let note = hgl_ai_proto::Note::new(
-        s.controller.clone(),
-        s.controller.clone(),
-        hgl_ai_proto::Kind::Note,
-        format!(
-            "[{}] Alert: forge cannot satisfy the fleet's reads: {why_clean}; coordinator stopped.",
-            s.controller_runtime,
-        ),
-    );
-    if let Err(e) = bus.send_with_id(&note, &id).await {
-        tracing::warn!("sending fleet unsupported alert: {e}");
-    }
 }
 
 impl<G: Gh> Forge for Adapter<'_, G> {
