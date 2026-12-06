@@ -7,8 +7,8 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::Note;
 use hgl_ai_proto::turns::{TURNS_PREFIX, TurnRecord};
+use hgl_ai_proto::{Note, SUBJECT_PREFIX};
 use serde::{Deserialize, Serialize};
 
 use super::files;
@@ -30,9 +30,16 @@ pub(super) struct ArchivedTurn {
     pub record: TurnRecord,
 }
 
+/// The subjects the archive reads: every note subject, seat notes (`hgl.notes.<seat>`)
+/// and the owner's and the screen's (`hgl.notes.owner.<seat>`, `hgl.notes.screen.<seat>`,
+/// PROTO-20). A single-token filter would miss the last two.
+pub(super) fn note_subjects() -> Vec<String> {
+    vec![format!("{SUBJECT_PREFIX}.>")]
+}
+
 /// What the hub still holds.
 pub(super) trait History {
-    /// Every unicast note after stream sequence `after`, in order.
+    /// Every note on [`note_subjects`] after stream sequence `after`, in order.
     fn notes_after(&self, after: u64) -> impl Future<Output = anyhow::Result<Vec<ArchivedNote>>>;
     /// Every turn record after stream sequence `after`, in order.
     fn turns_after(&self, after: u64) -> impl Future<Output = anyhow::Result<Vec<ArchivedTurn>>>;
@@ -43,7 +50,9 @@ impl History for Bus {
         let mut out = Vec::new();
         let mut from = after.saturating_add(1);
         loop {
-            let (page, last) = self.read_note_history_page(from, PAGE).await?;
+            let (page, last) = self
+                .read_subjects_page(note_subjects(), from, PAGE, None)
+                .await?;
             out.extend(page.into_iter().map(|n| ArchivedNote {
                 seq: n.seq,
                 note: n.note,

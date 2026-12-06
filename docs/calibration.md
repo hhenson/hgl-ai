@@ -162,15 +162,16 @@ hgl-ai backtest run CORPUS ANSWERS --model B [--limit N] [--dry-run]
 hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json for the data
 ```
 
-- `archive` only reads the hub and `corpus` only reads the forge. Each output file is replaced
+- `archive` keeps every note subject (seat, owner and screen notes) and every turn record.
+  `archive` only reads the hub and `corpus` only reads the forge. Each output file is replaced
   whole, and a rerun adds only what is new. Reading `HGL_TURNS` needs the controller's or the
   console's credential. With a seat credential, `notes.jsonl` is written and the command then
   fails on turns.
 - `run` uses the pre-check model runner: a fresh empty directory, no tools and no shell. `B` is
   a seat or a `[precheck.bindings]` name. A binding that no local seat runs goes through the
   pre-check mailbox of the host that configures it. Kimi is refused because its print mode
-  enables tools. The prompt is the live triage turn's, with the commands replaced by one JSON
-  answer.
+  enables tools. The prompt is the live triage turn's, followed by a replay section that
+  asks for one JSON answer instead of commands.
 - Answers are appended one line at a time under a lock, so a rerun resumes. They are keyed by
   binding, so another seat can be scored later without a change.
 - Agree means the answer's class equals the class on the first `assign`. Final is the highest

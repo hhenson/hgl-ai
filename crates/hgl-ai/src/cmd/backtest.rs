@@ -18,6 +18,8 @@ use crate::cmd::{Ctx, EXIT_OK};
 mod archive;
 mod corpus;
 mod files;
+#[cfg(all(test, feature = "integration-tests"))]
+mod live_tests;
 mod replay;
 mod score;
 #[cfg(test)]

@@ -1,5 +1,6 @@
-//! Replay: the live prompt for an item, with its commands replaced by a JSON answer, run
-//! through the pre-check model runner (no tools, a fresh empty directory).
+//! Replay: the live prompt for an item, with a replay section appended that asks for a JSON
+//! answer instead of commands, run through the pre-check model runner (no tools, a fresh
+//! empty directory).
 
 use std::collections::HashSet;
 use std::future::Future;
