@@ -1053,3 +1053,110 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
     }
     assert_eq!(seen, 12, "the six Linux and six macOS SDK steps");
 }
+
+/// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
+/// --rejections-only suites, and both C++ suites on Linux with a pinned
+/// hgl-compiler checkout, and uses path filters so doc-only changes run only
+/// what they need.
+#[test]
+fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
+    use hgl_ai_build::recipe::{Need, ParserKind};
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(r.repo, "hgl_core");
+    assert!(r.plan(Platform::Macos, None).unwrap().is_empty());
+    assert!(r.plan(Platform::Windows, None).unwrap().is_empty());
+
+    let linux = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        linux.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "rule-heads",
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+        ]
+    );
+
+    let compiler = step_of(&r, "compiler");
+    let compiler_run = compiler.run_for(Platform::Linux).unwrap();
+    assert!(
+        compiler_run.contains("PIN=\"3b7dcc9c64417d731ae67d1c4683b4b0fe1baf22\""),
+        "{compiler_run}"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Sdk("hgraph-sdks".into())),
+        "compiler needs sdk:hgraph-sdks"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Sdk("hgraph-deps".into())),
+        "compiler needs sdk:hgraph-deps"
+    );
+
+    for name in [
+        "conformance-rejections",
+        "core-conformance-rejections",
+        "conformance-cpp",
+        "core-conformance-cpp",
+    ] {
+        let s = step_of(&r, name);
+        assert_eq!(s.parser, ParserKind::HglTest, "{name}");
+        assert!(
+            s.needs().contains(&Need::Step("compiler".into())),
+            "{name} needs step:compiler"
+        );
+    }
+
+    assert_eq!(
+        selected(&r, Platform::Linux, &["spec/formatting.md"]),
+        ["rule-heads"]
+    );
+    assert!(selected(&r, Platform::Linux, &["README.md"]).is_empty());
+    assert!(
+        selected(&r, Platform::Linux, &["tests/conformance/README.md"]).is_empty(),
+        "conformance README edits run no compiler steps"
+    );
+    assert!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]).is_empty(),
+        "core_conformance README edits run no compiler steps"
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["scripts/check_core_bodies.py"]),
+        ["compiler", "core-bodies"]
+    );
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/rejections/formatting.hgl"]
+        ),
+        ["compiler", "conformance-rejections"]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/conformance/cache.hgl"]),
+        ["compiler", "conformance-cpp"]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/lists.hgl"]),
+        [
+            "compiler",
+            "core-conformance-rejections",
+            "core-conformance-cpp",
+        ]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["hgl/core/core.hgl"]),
+        [
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+        ]
+    );
+}
