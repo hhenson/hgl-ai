@@ -2028,6 +2028,28 @@ fn removing_a_detached_tree_salvages_its_branch() {
     assert!(bundle_heads(&e, &patch).contains(&private));
 }
 
+/// A shared clone whose `core.bare` holds a path rather than a boolean (hgl-ai#1078) is
+/// refused before any tree is made from it.
+#[test]
+fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
+    let e = env();
+    e.trees
+        .create(&seat("w1"), &task(1078), &implement("First"))
+        .unwrap();
+    let clone = e.root.join("work/clones/demo");
+    let worktree = e.root.join("work/some/worktree");
+    e.git
+        .run(&clone, ["config", "core.bare", worktree.to_str().unwrap()])
+        .unwrap();
+    match e
+        .trees
+        .create(&seat("w2"), &task(1079), &implement("Second"))
+    {
+        Err(TreeError::Invalid(m)) => assert!(m.contains("not a bare repository"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 fn fresh_clone(e: &Env) -> PathBuf {
     let fresh = e.root.join("fresh");
     let origin = e.root.join("demo.git");
