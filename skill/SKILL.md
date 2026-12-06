@@ -57,8 +57,8 @@ hgl-ai hold clear ID ... | --host H --seat S ... | --all   deliver what it kept
 hgl-ai hold list                        the holds and each held seat's queued notes
 hgl-ai state put KEY VALUE|- [--if-revision N]
 hgl-ai state append KEY LINE|-
-hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] --reason TEXT
-hgl-ai fleet capability unset SEAT ROLE --reason TEXT
+hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] [--if-revision N] --reason TEXT
+hgl-ai fleet capability unset SEAT ROLE [--if-revision N] --reason TEXT
 hgl-ai fleet capability list          the capability rows, one cell per line
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
                                         (sendback --class C --to SEAT: moves the task up a
@@ -80,7 +80,9 @@ Run `screen` commands with the owner's `screen-rules` NKey through
 Run `fleet capability set|unset` with the controller's (`controller`) or the
 owner's (`console`) hub credential through `HGL_AI_HUB_CREDENTIAL`; each change
 is revisioned and recorded in `decisions.log` with its reason. `list` reads with
-any role's credential.
+any role's credential. Pass `--if-revision N` with the revision read: a cell
+another writer changed is refused (exit 3, naming its revision) unless it
+already holds the wanted state, which reports `unchanged`.
 
 Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same

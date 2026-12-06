@@ -84,8 +84,8 @@ hgl-ai note resend (--seat SEAT --seq N ... | --since STAMP [--until STAMP] [--s
                                           send dead-lettered notes again, each once
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
-hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] --reason TEXT
-hgl-ai fleet capability unset SEAT ROLE --reason TEXT   capability rows on the hub (HGL_CAPS);
+hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] [--if-revision N] --reason TEXT
+hgl-ai fleet capability unset SEAT ROLE [--if-revision N] --reason TEXT   capability rows on the hub (HGL_CAPS);
 hgl-ai fleet capability list          only the controller's and the owner's hub credentials write
 hgl-ai precheck rules get
 hgl-ai precheck rules put FILE --if-revision N --reason TEXT
