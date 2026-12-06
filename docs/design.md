@@ -81,7 +81,7 @@ hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] (--bo
 hgl-ai note wait SEAT [--timeout DUR]     block, print, ack; holds the seat lock and lease
 hgl-ai note peek SEAT                     print what the inbox has not acked; spends no delivery
 hgl-ai note resend (--seat SEAT --seq N ... | --since STAMP [--until STAMP] [--seat SEAT]) [--dry-run]
-                                          send dead-lettered notes again, each once
+                                          send notes again, each once (--since reads pre-1023 notices)
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
 hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] [--if-revision N] --reason TEXT
@@ -164,6 +164,10 @@ target_budget_gb = 50                  # decimal GB before a task tree's build d
 # [bridge]
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge
 # max_file_bytes = 5000000             # a bridge commit refuses a bigger file
+# [[bridge.retry]]                     # the only failed-run causes the bridge retries (PROTO-8)
+# cause = "network"                    # network, rate-limit or spawn
+# count = 2                            # 1 to 10 retries after the first attempt
+# wait = "30s"                         # above zero, at most 1h
 
 # Named destination plus the forge's declarative inventory. `repos` below is the runtime
 # inventory; `repositories` here states what provisioning manages. Each repository sets
@@ -452,7 +456,8 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
   (`--dangerously-skip-permissions`) run with the user's own permissions. Kimi
   print mode auto-approves tools and uses the Linux seat account or macOS
   Seatbelt profile, with a grant for the seat's Kimi state. A turn
-  that exceeds `turn_timeout` is stopped and counted as a failure (PROTO-8).
+  that exceeds `turn_timeout` is stopped, published as a `failed` event and settled
+  (PROTO-8).
 - The adapter recognises quota from the runtime's error protocol. Kimi 2.8.1
   uses a terminal `provider.rate_limit` diagnostic on stderr. A retry event
   alone does not trigger fallback. `agy` refuses with a failed result ("Third-party
@@ -755,8 +760,8 @@ The four failures of 2026-12-02 and what answers each:
   - `call` (*proposed*): a fire event on the non-persisted stream, to the registrant's
     own subject. For services: the train runner, the coordinator.
   - `note` (*agreed*, thread `q-c60e1e75`: "As an ordinary note with an expiry, through the seat's inbox; service fires stay non-persisted"): the generator publishes an ordinary note for the seat on
-    `hgl.notes.timer.<seat>`; the seat's bridge delivers it (PROTO-5), with PROTO-8
-    retries and the controller's deferral unchanged. The expiry, the newest-fire rule
+    `hgl.notes.timer.<seat>`; the seat's bridge delivers it (PROTO-5), with PROTO-8's
+    held notes and written retries, and the controller's deferral unchanged. The expiry, the newest-fire rule
     and the banner (TIMER-13) are in `bus`, shared by the bridge, `note wait` and
     `note peek`, since `note wait` does not pass through the bridge. Target: a seat,
     `all`, or `role:<role>`. A role's recipients are resolved from `HGL_HOSTS` once,

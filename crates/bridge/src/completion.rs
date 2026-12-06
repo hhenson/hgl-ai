@@ -1,5 +1,6 @@
 use super::*;
 use crate::inbox_record::PendingRelease;
+use crate::turn::{Ending, Failure};
 
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
@@ -278,7 +279,19 @@ impl<B: BusApi> Bridge<B> {
                 if self.hold_returned(seat, st, &ds, &why).await {
                     return;
                 }
-                return self.failed(seat, st, &ds, &why).await;
+                let failure = Failure {
+                    why,
+                    ending: Ending::Crashed { exit: None },
+                    cause: None,
+                    progress: "the turn task ended without its own record".into(),
+                    note: ds
+                        .iter()
+                        .min_by_key(|d| d.seq())
+                        .map(|d| (d.seq(), d.note().kind, d.note().sender.clone())),
+                    task: r.target.task().cloned(),
+                    turn_id: String::new(),
+                };
+                return self.failed(seat, st, &ds, failure).await;
             }
         };
         let seqs: Vec<u64> = ds.iter().map(|d| d.seq()).collect();
@@ -307,7 +320,6 @@ impl<B: BusApi> Bridge<B> {
             let mut moot = Vec::new();
             for d in ds {
                 if d.seq() < e {
-                    lock(&seat.failures).clear(d.seq());
                     moot.push(PendingRelease::ack(d));
                 } else {
                     keep.push(d);
@@ -352,8 +364,6 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
                 self.release(seat, st, done).await;
-                let mut f = lock(&seat.failures);
-                seqs.iter().for_each(|s| f.clear(*s));
             }
             Outcome::Stopped => {
                 // Its task ended (`landed`, `closed`): the notes sent before the end are moot;
@@ -361,7 +371,6 @@ impl<B: BusApi> Bridge<B> {
                 let mut moot = Vec::new();
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
-                        lock(&seat.failures).clear(d.seq());
                         moot.push(PendingRelease::ack(d));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
@@ -432,9 +441,9 @@ impl<B: BusApi> Bridge<B> {
             }
             // A turn killed or failing under the dispatch hold spends no delivery: its
             // notes wait for the clear (hgl-ai#1154).
-            Outcome::Failed(msg) => {
-                if !self.hold_returned(seat, st, &ds, &msg).await {
-                    self.failed(seat, st, &ds, &msg).await;
+            Outcome::Failed(failure) => {
+                if !self.hold_returned(seat, st, &ds, &failure.why).await {
+                    self.failed(seat, st, &ds, *failure).await;
                 }
             }
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
@@ -486,40 +495,116 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// A real failure of a turn (PROTO-8): count it for each of its notes; nak a note below
-    /// [`Options::max_failures`], dead-letter one that reached it.
+    /// A failed run (hgl-ai#1023): publish its `failed` event at once, then either retry
+    /// it by the written rule for its passing cause or release its notes. Nothing outside
+    /// the rule table is retried.
     async fn failed(
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
         ds: &[Arc<B::Delivery>],
-        why: &str,
+        failure: Failure,
     ) {
-        let mut done: Vec<u64> = Vec::new();
-        let mut dead = Vec::new();
-        for d in newest(ds.to_vec()) {
-            let n = lock(&seat.failures).record(d.seq(), why);
-            if n < self.opts.max_failures {
+        let note_seq = failure
+            .note
+            .as_ref()
+            .map(|(seq, _, _)| *seq)
+            .or_else(|| ds.iter().map(|d| d.seq()).min())
+            .unwrap_or_default();
+        // The rule's count bounds the retries through the hub's own delivery count: a
+        // delivery that used its last attempt is not retried, across a restart too.
+        let rule = failure
+            .cause
+            .and_then(|cause| self.opts.retry.iter().find(|r| r.cause == cause));
+        let attempt = u32::try_from(ds.iter().map(|d| d.delivered()).max().unwrap_or(1))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let retry = rule
+            .filter(|rule| attempt <= rule.count)
+            .map(|rule| (rule, attempt));
+        let event = crate::failure::failed_event(seat.name(), &failure, note_seq, retry);
+        match retry {
+            Some((rule, _)) => {
+                // A retried attempt publishes its event best-effort: the note is not
+                // settled, and the next attempt reports again if this one is lost.
+                if let Err(e) = self.bus.publish_event(&event).await {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(), seq = note_seq, "publishing the retry's failed event: {e}"
+                    );
+                }
+                for d in newest(ds.to_vec()) {
+                    if let Err(e) = d.nak(rule.wait()).await {
+                        tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq = d.seq(), "holding the note for its retry: {e}");
+                    }
+                }
+            }
+            None => {
+                // The controller answers a failed run with a new note. Publish first:
+                // the notes stay unacknowledged until the hub confirms the event, so a
+                // transient hub error cannot settle them without the notification
+                // (hgl-ai#1023, r14 P1). A restart redelivers them and the rerun
+                // republishes the same final event id, deduplicated by the hub.
+                match self.bus.publish_event(&event).await {
+                    Ok(()) => {
+                        let releases = newest(ds.to_vec()).into_iter().map(PendingRelease::ack);
+                        self.release(seat, st, releases).await;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            target: "hgl_ai_bridge",
+                            seat = %seat.name(), seq = note_seq,
+                            "publishing the failed event: {e}; its notes stay held until the hub confirms it"
+                        );
+                        st.failed_reports.push(FailedReport {
+                            event,
+                            deliveries: newest(ds.to_vec()),
+                            retry_at: Instant::now() + self.opts.hub_retry,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retry the failed events whose hub publish did not confirm. On confirmation, the
+    /// holdings' notes are released; on failure the publish is tried again after
+    /// `hub_retry`. The same event id is reused, so a duplicate is dropped by the hub.
+    pub(super) async fn flush_failed_reports(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) {
+        if st.failed_reports.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut keep = Vec::new();
+        let mut releases = Vec::new();
+        for mut report in std::mem::take(&mut st.failed_reports) {
+            if report.retry_at > now {
+                keep.push(report);
                 continue;
             }
-            done.push(d.seq());
-            dead.push((d, n));
-        }
-        // Persist the dead-letter decision and notice, terminate, then deliver the notice
-        // with its stable message ID until send confirmation.
-        self.release(
-            seat,
-            st,
-            dead.into_iter().map(|(d, failures)| {
-                let notice = self.dead_letter_notice(seat, &d, failures, why);
-                PendingRelease::dead_letter(d, notice)
-            }),
-        )
-        .await;
-        for d in ds {
-            if !done.contains(&d.seq()) {
-                let _ = d.nak(self.opts.nak_delay).await;
+            match self.bus.publish_event(&report.event).await {
+                Ok(()) => {
+                    releases.extend(report.deliveries.into_iter().map(PendingRelease::ack));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(), event = %report.event.id,
+                        "the failed event is still unpublished: {e}; trying again in {:?}",
+                        self.opts.hub_retry
+                    );
+                    report.retry_at = now + self.opts.hub_retry;
+                    keep.push(report);
+                }
             }
+        }
+        st.failed_reports = keep;
+        if !releases.is_empty() {
+            self.release(seat, st, releases).await;
         }
     }
 

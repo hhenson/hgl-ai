@@ -133,14 +133,27 @@ in numeric order.
     `HGL_ENDED` that cannot be read or written (every 15 s), the gates
     (ROLE-18, ROLE-19), a turn lock another process holds, the dispatch hold
     (`dispatch.hold`, §8; a turn that fails or is killed under it is held too).
-  - *Real failure* (a crash, a memory or time limit, a turn that could not be
-    started this time): counted per note in `<data_dir>/bridge/failures/<seat>.json`
-    and naked with a 15 s delay. At the fifth the bridge sends `term` and a
-    *dead letter* to the controller: a `note` whose body starts
-    `[bridge] Dead letter:`, gives the reason and quotes the note.
-    `hgl-ai note resend` sends such notes again, unchanged, with `Nats-Msg-Id`
-    `resend/<seat>/<seq>`, so each goes once; it skips ticks, dead letters,
-    broadcasts, notes from build addresses and notes of a task ended since.
+  - *Failed run* (a crash, a stop at the memory or time limit, or a start that
+    failed this time): the bridge publishes one `failed` event at once
+    (hgl-ai#1023, `design/components/seats.md` 6): the seat, its task, the note,
+    how it ended (`crashed` with the exit status, or the `limit` that stopped
+    it) and the progress so far. The event is published *before* the run's notes
+    are settled; while the hub does not confirm the publish they stay held
+    unacknowledged, and the publish is retried with the same event id (a
+    restart redelivers the notes, and the rerun's report carries the same final
+    id, which the hub drops). Once confirmed, the notes are settled, not
+    retried. The controller reads the event in its batch and answers for the
+    task: run it again, move it to another seat, or block it. The batch carries
+    the oldest events first; when it is full the rest follow in the next batch.
+  - *Written retry*: a failed run is retried only for a passing cause the
+    configuration writes in a `[[bridge.retry]]` row (`network`, `rate-limit` or
+    `spawn`), at most the rule's `count` times after the first attempt and after
+    its `wait`. The batch's greatest hub delivery count bounds the retries,
+    across a restart too; any redelivery spends that budget, including a
+    shutdown hand-back, a restart or a held preparation, not only a classified
+    failure. Every attempt publishes its `failed` event; only the last one has
+    no `retry` field. A crash, a limit or any cause no row names is never
+    retried.
   - A turn that can never start (the CLI is missing, or the command line is over
     the system's limit) is not retried: the bridge sends `term` and tells the
     controller which notes it dropped.
@@ -473,7 +486,11 @@ standing Ready while it is retained.
      <reason>` per refusal, then the totals; paths are relative to `work_root`.
 - **PROTO-28 — The bridge commits and pushes the task branch (hgl-ai#497, #498).**
   `[bridge] work`: `agent` (the default: the agent commits and pushes, as before),
-  `assist` or `bridge`. In `assist` and `bridge`, for an implementor tree:
+  `assist` or `bridge`. `[[bridge.retry]]` rows name the only failed-run causes the
+  bridge retries (PROTO-8): `cause` is `network`, `rate-limit` or `spawn`, one row per
+  cause; `count` is 1 to 10 retries after the first attempt; `wait` is above zero and at
+  most `1h`. With no row, a failed run is published and settled at once.
+  In `assist` and `bridge`, for an implementor tree:
   1. At turn start the bridge writes the turn's seat, family and model to `work.json`.
      A prompt opens with what the last step held, if anything.
   2. `hgl-ai work checkpoint --message-file F`, run in the turn, commits every change in
@@ -1271,6 +1288,28 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
   travels without its repository, and a code-scoped kind (`ready`, `receipt`,
   `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
   `push`) requires both. No field names a receiver.
+- A `failed` event says how the run ended and carries its role's task and progress
+  (hgl-ai#1023, `design/components/roles.md` 8):
+  `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with
+  its `exit`, or `limit` = `time`|`memory`; `start-failed` with its `why`), `progress`
+  (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
+  `attempt`, `count`, `wait_secs`). An `allowance-spent` event carries
+  `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
+  A `failed` or `allowance-spent` event without its ending is refused. A note's final
+  report has the stable id `<seat>-<seq>-failed`, so republishing it after a lost
+  reply is dropped; a retried attempt's report adds `-r<attempt>`.
+
+  ```json
+  {
+    "v": 1, "id": "w5-41-failed-r1",
+    "at": "20261206T120000Z", "by": "w5", "kind": "failed", "repo": "demo",
+    "task": {"repo": "demo", "issue": 40},
+    "note": {"seq": 41, "kind": "assign", "from": "controller"},
+    "ending": {"kind": "crashed", "exit": 2},
+    "progress": "summary: ...; branch demo-40 at 4f2a9c1; last stderr: ...",
+    "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
+  }
+  ```
 - Who may publish each kind is a row per kind per hub role in the access table: a
   seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
   `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
