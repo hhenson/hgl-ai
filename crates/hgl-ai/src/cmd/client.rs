@@ -6,7 +6,6 @@ use hgl_ai_install::{
     train,
 };
 
-use super::note::duration;
 use super::server::{lift, real_system};
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
 
@@ -141,13 +140,20 @@ struct InstallArgs {
         value_name = "DURATION",
         num_args = 0..=1,
         require_equals = true,
-        value_parser = duration,
+        value_parser = wait_duration,
         conflicts_with_all = ["single_user", "client_user", "builder_runtime", "print_root_steps"]
     )]
     wait: Option<Option<std::time::Duration>>,
     /// Print what would change; change nothing.
     #[arg(long)]
     dry_run: bool,
+}
+
+/// `--wait=DURATION`: positive, and small enough to add to the clock (hgl-ai#1194).
+fn wait_duration(s: &str) -> Result<std::time::Duration, String> {
+    hgl_ai_config::parse_duration(s)
+        .filter(|d| !d.is_zero() && std::time::Instant::now().checked_add(*d).is_some())
+        .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
@@ -310,4 +316,20 @@ pub(super) fn require_legacy_mode(cfg: &hgl_ai_config::Config) -> anyhow::Result
         "this operation requires the single-user Seatbelt launcher"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_duration_is_positive_and_adds_to_the_clock() {
+        assert_eq!(
+            wait_duration("90s").unwrap(),
+            std::time::Duration::from_secs(90)
+        );
+        for bad in ["0s", "0", "-1s", "x", "18446744073709551615s"] {
+            assert!(wait_duration(bad).is_err(), "{bad:?}");
+        }
+    }
 }

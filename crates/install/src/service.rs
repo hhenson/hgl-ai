@@ -797,6 +797,17 @@ pub async fn settle_handover(
     if !ab_units::recover(sys, s)? {
         return Ok(());
     }
+    if sys.dry_run() {
+        // A dry run waits for nothing and changes nothing: refuse at once, the same
+        // as without --wait (hgl-ai#1194).
+        return Err(other(format!(
+            "a {short} handover is in progress and a dry run cannot wait for it; \
+             rerun without --dry-run — with `--wait[=DURATION]` to wait for the \
+             outgoing {short}, or once it exits ({})",
+            ab_units::status_hint(s),
+            short = s.short(),
+        )));
+    }
     match wait {
         Some(deadline) => ab_units::wait_drained(sys, s, deadline, work_root).await,
         None => Err(other(format!(

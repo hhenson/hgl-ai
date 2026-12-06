@@ -187,7 +187,13 @@ fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
 
 /// Whether the standby unit of `s` is still running: an outgoing process draining.
 pub(super) fn in_progress(sys: &dyn System, s: Service) -> Result<bool> {
-    Ok(match Selection::read(sys, s)? {
+    in_progress_of(sys, s, Selection::read(sys, s)?)
+}
+
+/// [`in_progress`] for a known selection: a dry run's recovery resolves the journal
+/// only in memory, so its state stands in for the disk's.
+fn in_progress_of(sys: &dyn System, s: Service, selection: Selection) -> Result<bool> {
+    Ok(match selection {
         Selection::Starting(_) | Selection::Switching(_) => true,
         selected => matches!(
             selected.slot().other().status(sys, s)?.as_str(),
@@ -198,17 +204,27 @@ pub(super) fn in_progress(sys: &dyn System, s: Service) -> Result<bool> {
 
 /// Under the install lock: finish or undo a handover an interrupted install journaled
 /// (as [`prepare`] does, without refusing), then whether an outgoing unit still drains.
+/// The resolution is the selection the journaled handover reaches: the incumbent when a
+/// failed replacement is abandoned, else the replacement (a dry run records it only,
+/// and the caller judges the drain from the resolved state, not the journaled one).
 pub(super) fn recover(sys: &dyn System, s: Service) -> Result<bool> {
-    if let Selection::Starting(slot) | Selection::Switching(slot) = Selection::read(sys, s)? {
-        let retirement = slot.other().retirement_override(sys, s);
-        if !sys.exists(&retirement) && !slot.ready(sys, s)? {
-            abandon_start(sys, s, slot)?;
-        } else if !sys.dry_run() {
-            Selection::Switching(slot).write(sys, s)?;
-            complete_switch(sys, s, slot)?;
+    let selection = match Selection::read(sys, s)? {
+        Selection::Starting(slot) | Selection::Switching(slot) => {
+            let retirement = slot.other().retirement_override(sys, s);
+            if !sys.exists(&retirement) && !slot.ready(sys, s)? {
+                abandon_start(sys, s, slot)?;
+                Selection::Active(slot.other())
+            } else {
+                if !sys.dry_run() {
+                    Selection::Switching(slot).write(sys, s)?;
+                    complete_switch(sys, s, slot)?;
+                }
+                Selection::Active(slot)
+            }
         }
-    }
-    in_progress(sys, s)
+        selected => selected,
+    };
+    in_progress_of(sys, s, selection)
 }
 
 /// How often a wait looks again at the outgoing unit.
@@ -245,13 +261,15 @@ pub(super) async fn wait_drained(
             };
             sys.say(&format!("waiting for {who} to exit{open} (--wait)"));
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(other(format!(
                 "timed out waiting for {who} to exit; nothing was installed \
                  (rerun with a longer `--wait=DURATION`)",
             )));
         }
-        tokio::time::sleep(WAIT_POLL).await;
+        // The last look ends at the deadline, never past it.
+        tokio::time::sleep(WAIT_POLL.min(deadline.saturating_duration_since(now))).await;
     }
 }
 
@@ -272,16 +290,18 @@ fn open_turns(work_root: &Path) -> usize {
 }
 
 /// The `turn.lock` paths under `<work_root>/<seat>/<task>`; nothing is created, and a
-/// missing directory has none.
+/// missing directory has none. Only directories are walked: a file or a link at a
+/// seat's or task's place is skipped.
 #[cfg(unix)]
 fn turn_locks(work_root: &Path) -> Vec<PathBuf> {
+    let dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
     let mut locks = Vec::new();
     if let Ok(seats) = std::fs::read_dir(work_root) {
-        for seat in seats.flatten() {
+        for seat in seats.flatten().filter(dir) {
             let Ok(tasks) = std::fs::read_dir(seat.path()) else {
                 continue;
             };
-            for task in tasks.flatten() {
+            for task in tasks.flatten().filter(dir) {
                 locks.push(task.path().join("turn.lock"));
             }
         }

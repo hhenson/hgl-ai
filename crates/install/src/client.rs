@@ -61,7 +61,8 @@ fn absolute(p: PathBuf) -> PathBuf {
 }
 
 /// The `--wait` deadline (hgl-ai#1194): the flag's duration, or for a bare `--wait` the
-/// configured turn timeout — the same grace a draining bridge gets.
+/// configured turn timeout — the same grace a draining bridge gets. A duration past the
+/// clock's range becomes an immediate deadline, never a panic.
 fn wait_deadline(o: &ClientOpts, existing: Option<&Config>) -> Option<tokio::time::Instant> {
     o.wait.map(|d| {
         let d = d.unwrap_or_else(|| {
@@ -70,7 +71,8 @@ fn wait_deadline(o: &ClientOpts, existing: Option<&Config>) -> Option<tokio::tim
                 |c| c.turn_timeout(),
             )
         });
-        tokio::time::Instant::now() + d
+        let now = tokio::time::Instant::now();
+        now.checked_add(d).unwrap_or(now)
     })
 }
 
@@ -988,5 +990,149 @@ mod tests {
             !f.env.config_path.exists(),
             "the configuration was not written"
         );
+    }
+
+    /// hgl-ai#1194 review: a dry run with --wait refuses a drain at once instead of
+    /// blocking up to the deadline — nothing waits, and the refusal says why.
+    #[tokio::test(start_paused = true)]
+    async fn a_dry_run_with_wait_refuses_a_drain_without_waiting() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        f.write(&slot, b"b\n", 0o600).unwrap();
+        f.on(|cmd| match cmd.line().as_str() {
+            "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
+            "systemctl --user is-active hgl-ai-bridge-next.service" => Output::success("active"),
+            "systemctl --user show --property=MainPID --value hgl-ai-bridge.service" => {
+                Output::success("42")
+            }
+            _ => default_answer(cmd),
+        });
+        let o = ClientOpts {
+            wait: Some(None),
+            builder: false,
+            ..opts()
+        };
+        let start = tokio::time::Instant::now();
+        let e = install(&DryRun::new(&f), &FakeHub::up(), &o)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "the dry run never waited"
+        );
+        assert!(e.contains("dry run cannot wait"), "{e}");
+        assert!(e.contains("--wait"), "{e}");
+        assert!(!f.output().contains("waiting for"), "no progress, no spin");
+        assert!(!f.env.config_path.exists());
+    }
+
+    /// hgl-ai#1194 review: an interrupted handover a dry run resolves is judged from the
+    /// resolved state: where the real run abandons a failed replacement and goes on,
+    /// the dry run goes on too, instead of falsely refusing (or, with --wait, spinning).
+    #[tokio::test]
+    async fn a_dry_run_proceeds_after_an_abandoned_builder_start() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let slot =
+            service::unit_path(&f.env, Service::Builder).with_file_name("hgl-ai-builder.slot");
+        f.write(&slot, b"start b\n", 0o600).unwrap();
+        f.write(
+            &service::unit_path(&f.env, Service::Builder),
+            b"unit",
+            0o644,
+        )
+        .unwrap();
+        f.write(
+            &service::unit_path(&f.env, Service::Builder)
+                .with_file_name("hgl-ai-builder-next.service"),
+            b"unit",
+            0o644,
+        )
+        .unwrap();
+        f.on(|cmd| match cmd.line().as_str() {
+            "systemctl --user is-active hgl-ai-builder.service" => Output::success("active"),
+            "systemctl --user is-active hgl-ai-builder-next.service" => Output::success("inactive"),
+            _ => default_answer(cmd),
+        });
+        install(&DryRun::new(&f), &FakeHub::up(), &opts())
+            .await
+            .unwrap();
+        let said = f.output();
+        assert!(
+            said.contains("would run: systemctl --user disable --now hgl-ai-builder-next.service"),
+            "the dry run reported the abandonment: {said}"
+        );
+        assert!(
+            said.contains("would write"),
+            "the plan was reported: {said}"
+        );
+    }
+
+    /// hgl-ai#1194 review: an interrupted handover whose replacement was ready resolves
+    /// to the replacement; a dry run with --wait then refuses at once, never reporting
+    /// the incoming slot or spinning to the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_dry_run_with_wait_refuses_an_interrupted_handover_without_spinning() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        f.write(&slot, b"start b\n", 0o600).unwrap();
+        f.on(|cmd| match cmd.line().as_str() {
+            "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
+            "systemctl --user is-active hgl-ai-bridge-next.service" => Output::success("active"),
+            _ => default_answer(cmd),
+        });
+        let o = ClientOpts {
+            wait: Some(None),
+            builder: false,
+            ..opts()
+        };
+        let start = tokio::time::Instant::now();
+        let e = install(&DryRun::new(&f), &FakeHub::up(), &o)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "no spinning to the deadline"
+        );
+        assert!(e.contains("dry run cannot wait"), "{e}");
+        assert!(!f.output().contains("waiting for"), "{:?}", f.output());
+    }
+
+    /// hgl-ai#1194 review: a --wait past the clock's range becomes an immediate timeout
+    /// instead of a panic (the CLI parser refuses it; this is the library's own guard).
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_beyond_the_clock_times_out_instead_of_panicking() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        f.write(&slot, b"b\n", 0o600).unwrap();
+        f.on(|cmd| match cmd.line().as_str() {
+            "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
+            "systemctl --user is-active hgl-ai-bridge-next.service" => Output::success("active"),
+            "systemctl --user show --property=MainPID --value hgl-ai-bridge.service" => {
+                Output::success("42")
+            }
+            _ => default_answer(cmd),
+        });
+        let o = ClientOpts {
+            wait: Some(Some(Duration::MAX)),
+            builder: false,
+            ..opts()
+        };
+        let e = install(&f, &FakeHub::up(), &o)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("timed out waiting for hgl-ai-bridge.service (PID 42)"),
+            "{e}"
+        );
+        assert!(!f.env.config_path.exists());
     }
 }
