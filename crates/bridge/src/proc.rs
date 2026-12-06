@@ -1626,22 +1626,21 @@ mod tests {
     async fn time_limit_and_leftovers_die_before_run_returns() {
         for m in methods() {
             let d = tempfile::tempdir().unwrap();
-            let f = d.path().join("pids");
-            // A helper in its own session, one that ignores TERM, and the command itself.
-            let script = format!(
-                "setsid sleep 60 </dev/null & echo $! >> {p}; (trap '' TERM; exec sleep 60) & echo $! >> {p}; echo $$ >> {p}; sleep 60",
-                p = f.display()
-            );
             let lock = FileLock::turn(&d.path().join("turn.lock"))
                 .unwrap()
                 .unwrap();
+
+            // 1. Time limit: a stuck command ends as `TimedOut` within the existing bounds.
+            //    Does not require the child to finish spawning helpers before the 400 ms cap
+            //    fires (a loaded builder can start a systemd scope slower than 400 ms;
+            //    hgl-ai#928).
             let t = std::time::Instant::now();
             let r = run(
-                &sh(&script, d.path()),
+                &sh("trap '' TERM; exec sleep 60", d.path()),
                 limits(400, m),
                 no_stop(),
                 Some(&lock),
-                &marker(&format!("t3-{m:?}")),
+                &marker(&format!("t3-timeout-{m:?}")),
                 None,
                 |_| {},
                 None,
@@ -1650,9 +1649,70 @@ mod tests {
             .await;
             assert_eq!(r.ended, Ended::TimedOut, "{m:?}");
             assert!(r.reaped, "{m:?}");
-            assert!(t.elapsed() < Duration::from_secs(8));
+            assert!(t.elapsed() < Duration::from_secs(8), "{m:?}");
+
+            // 2. Leftovers: a helper in its own session, one that ignores TERM, and the
+            //    command itself all record their PIDs and signal `ready` before the run is
+            //    stopped, so termination never races startup or `trap '' TERM` setup.
+            let f = d.path().join("pids");
+            let script = "\
+set -e
+mkfifo r1 r2
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh -c 'echo $$ > p1; echo ok > r1; exec sleep 60' </dev/null >/dev/null 2>&1 &
+else
+  sh -c 'echo $$ > p1; echo ok > r1; exec sleep 60' </dev/null >/dev/null 2>&1 &
+fi
+sh -c 'trap \"\" TERM; echo $$ > p2; echo ok > r2; exec sleep 60' </dev/null >/dev/null 2>&1 &
+read _ < r1
+read _ < r2
+cat p1 p2 > pids
+echo $$ >> pids
+echo ready
+exec sleep 60
+";
+            let (tx, rx) = watch::channel(Stop::None);
+            let mut stopped_at = None;
+            let mut ready_pids = Vec::new();
+            let r = run(
+                &sh(script, d.path()),
+                limits(60_000, m),
+                rx,
+                Some(&lock),
+                &marker(&format!("t3-reap-{m:?}")),
+                None,
+                |line| {
+                    if line == "ready" {
+                        ready_pids = pids(&f);
+                        let distinct: std::collections::BTreeSet<i32> =
+                            ready_pids.iter().copied().collect();
+                        assert_eq!(
+                            (ready_pids.len(), distinct.len()),
+                            (3, 3),
+                            "{m:?}: expected 3 distinct ready pids, got {ready_pids:?}"
+                        );
+                        for &p in &ready_pids {
+                            assert!(alive(p), "{m:?}: {p} was not alive at ready");
+                        }
+                        stopped_at = Some(std::time::Instant::now());
+                        let _ = tx.send(Stop::Now);
+                    }
+                },
+                None,
+                None,
+            )
+            .await;
+            let stopped_at = stopped_at.unwrap_or_else(|| {
+                panic!(
+                    "{m:?}: command never reported ready (ended: {:?}, stderr: {})",
+                    r.ended, r.stderr_tail
+                )
+            });
+            assert_eq!(r.ended, Ended::Stopped, "{m:?}");
+            assert!(r.reaped, "{m:?}");
+            assert!(stopped_at.elapsed() < Duration::from_secs(8), "{m:?}");
             let ps = pids(&f);
-            assert_eq!(ps.len(), 3);
+            assert_eq!(ps, ready_pids, "{m:?}");
             for p in ps {
                 assert!(!alive(p), "{m:?}: {p} outlived the turn");
             }
