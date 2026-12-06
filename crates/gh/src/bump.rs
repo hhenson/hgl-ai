@@ -127,7 +127,7 @@ impl BumpRepo {
 
 pub(crate) use config::check_repo;
 pub use config::{Release, TriggerKind};
-pub use preflight::release_variables_at_main;
+pub use publish::release_variables_at_main;
 pub use version::Part;
 
 use config::{Scheme, Source, Target, Trigger, component};

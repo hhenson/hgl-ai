@@ -13,7 +13,12 @@ use super::{
     execute::{Record, check_pull, sha, wait, write},
     file_contents, get,
 };
-use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
+use crate::{
+    Result, Settings, exec,
+    exec::{Gh, GhCli},
+    guard::Guard,
+    invalid, redacted_gh_error,
+};
 
 // Every tap template consumes the complete set of GitHub release assets.
 fn assets_first(targets: &[Target]) -> impl Iterator<Item = &Target> {
@@ -160,7 +165,7 @@ pub(super) async fn validate_targets<G: Gh>(
 }
 
 pub(super) async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
-    Ok(super::preflight::workflows(gh, api, r)
+    Ok(exec::actions::workflows(gh, api, &r.trigger.workflows)
         .await?
         .into_iter()
         .map(|workflow| workflow.id)
@@ -179,7 +184,8 @@ pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release, ref_sha: &s
             "open release-blocker issue or PR; land or resolve it before release",
         ));
     }
-    for workflow in super::preflight::workflows(gh, api, r).await? {
+    let workflows = exec::actions::workflows(gh, api, &r.trigger.workflows).await?;
+    for workflow in &workflows {
         for status in ["queued", "in_progress", "waiting", "requested", "pending"] {
             let page: Value = get(
                 gh,
@@ -201,7 +207,56 @@ pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release, ref_sha: &s
             }
         }
     }
-    super::preflight::check_workflow_variables(gh, api, r, ref_sha).await
+    // hgl-ai#1198: every variable and secret the tag workflows read at the release
+    // commit must exist; the refusal names each missing one and its owner step.
+    let mut required = Vec::new();
+    for workflow in &workflows {
+        let text = file_contents(gh, api, ref_sha, &workflow.path).await?;
+        for requirement in super::preflight::requirements(&text) {
+            if !required.contains(&requirement) {
+                required.push(requirement);
+            }
+        }
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+    let variables = exec::actions::names(gh, api, "variables").await?;
+    let secrets = exec::actions::names(gh, api, "secrets").await?;
+    super::preflight::missing(&required, &variables, &secrets)
+}
+
+/// Doctor on the release host (hgl-ai#1198): the tag workflows' variables and
+/// secrets at current main of a configured GitHub repository. Concrete over the
+/// runner: the release group gains no new [`Gh`] bound.
+pub async fn release_variables_at_main(
+    gh: &GhCli,
+    settings: &Settings,
+    repo: &str,
+    release: &Release,
+) -> Result<()> {
+    let target = BumpRepo::resolve(settings, repo)?;
+    let api = target.api();
+    let main = target
+        .main_head(gh)
+        .await
+        .map_err(redacted_gh_error("could not read current main commit"))?;
+    let workflows = exec::actions::workflows(gh, &api, &release.trigger.workflows).await?;
+    let mut required = Vec::new();
+    for workflow in &workflows {
+        let text = file_contents(gh, &api, &main, &workflow.path).await?;
+        for requirement in super::preflight::requirements(&text) {
+            if !required.contains(&requirement) {
+                required.push(requirement);
+            }
+        }
+    }
+    if required.is_empty() {
+        return Ok(());
+    }
+    let variables = exec::actions::names(gh, &api, "variables").await?;
+    let secrets = exec::actions::names(gh, &api, "secrets").await?;
+    super::preflight::missing(&required, &variables, &secrets)
 }
 
 pub(super) async fn watch<G: Gh>(
@@ -640,9 +695,80 @@ async fn green<G: Gh>(gh: &G, api: &str, head: &str) -> Result<bool> {
 mod tests {
     use super::*;
     use crate::{
+        exec::fake::FakeGh,
         forge::{ForgeProvider, ResolvedRepo},
         testutil::settings,
     };
+
+    const MAIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const WORKFLOW: &str = include_str!("../../../../.github/workflows/release.yml");
+    const CONFIG: &str = include_str!("../../../../release.toml");
+
+    fn file(body: &str) -> String {
+        json!({
+            "type": "file",
+            "encoding": "base64",
+            "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body),
+        })
+        .to_string()
+    }
+
+    /// The preflight's GitHub answers, with the tap App's variable and secret
+    /// present unless `missing` (hgl-ai#1198).
+    fn scripted(missing: bool) -> FakeGh {
+        let variables = if missing {
+            json!({"total_count":0,"variables":[]})
+        } else {
+            json!({"total_count":1,"variables":[{"name":"TAP_APP_ID"}]})
+        };
+        let secrets = if missing {
+            json!({"total_count":1,"secrets":[{"name":"TAP_TOKEN"}]})
+        } else {
+            json!({"total_count":1,"secrets":[{"name":"TAP_APP_PRIVATE_KEY"}]})
+        };
+        FakeGh::default()
+            .on(
+                "issues?state=open&labels=release-blocker",
+                &json!([]).to_string(),
+            )
+            .on(
+                "actions/workflows?",
+                &json!({"workflows":[{"id":4,"name":"Release","state":"active","path":".github/workflows/release.yml"}]})
+                    .to_string(),
+            )
+            .on("/runs?status=", &json!({"workflow_runs":[]}).to_string())
+            .on("contents/.github/workflows/release.yml", &file(WORKFLOW))
+            .on("actions/variables?", &variables.to_string())
+            .on("actions/secrets?", &secrets.to_string())
+    }
+
+    /// hgl-ai#1198's acceptance: a missing variable or secret refuses before any
+    /// tag push, naming it; with both present, the preflight passes.
+    #[tokio::test]
+    async fn the_preflight_refuses_missing_variables_and_secrets_naming_each() {
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let error = preflight(&scripted(true), "repos/hhenson/hgl-ai", release, MAIN)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("variable TAP_APP_ID"), "{error}");
+        assert!(error.contains("secret TAP_APP_PRIVATE_KEY"), "{error}");
+        assert!(error.contains("tap App"), "{error}");
+        assert!(error.contains("tap-app-checklist"), "{error}");
+        preflight(&scripted(false), "repos/hhenson/hgl-ai", release, MAIN)
+            .await
+            .unwrap();
+        assert!(
+            scripted(true)
+                .calls()
+                .iter()
+                .all(|call| call.starts_with("api --method GET")),
+            "the preflight only reads"
+        );
+    }
 
     /// F1 of review r16 (#837): the release workflow opens the tap pull request with the tap
     /// App's token, so its author is the App's bot. It verifies when `[github.tap] pr_author`
