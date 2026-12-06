@@ -52,6 +52,7 @@ fn direct_streams() -> Vec<String> {
         KV_SLACK,
         KV_VERDICTS,
         KV_PRECHECK,
+        KV_CAPS,
     ];
     [
         STREAM_NOTES,
@@ -196,6 +197,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             if role == Role::Controller {
                 allow.push(format!("$KV.{KV_BUILD}.review-recipe.>"));
+                // The capability table the controller writes with the owner (hgl-ai#1069).
+                allow.push(format!("$KV.{KV_CAPS}.>"));
             }
             if role == Role::Builder {
                 allow.push(format!("$KV.{KV_VERDICTS}.>"));
@@ -283,6 +286,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(KV_CONSOLE)));
             allow.push(format!("$KV.{KV_STATE}.decisions.log"));
             allow.push(format!("$KV.{KV_CONSOLE}.>"));
+            // The capability table the owner (the console) writes with the controller
+            // (hgl-ai#1069).
+            allow.push(format!("$KV.{KV_CAPS}.>"));
         }
         Role::Viewer
         | Role::Slack

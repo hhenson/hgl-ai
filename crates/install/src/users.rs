@@ -16,9 +16,9 @@ use hgl_ai_proto::build::KV_BUILD;
 /// The local build verdict bucket, exported independently of `HGL_STATE`.
 pub use hgl_ai_proto::build::KV_VERDICTS;
 use hgl_ai_proto::{
-    CONSOLE_PREFIX, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
-    KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
-    KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED,
+    CONSOLE_PREFIX, KV_CANARY, KV_CAPS, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
+    KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS,
+    KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED,
     SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE,
     SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
@@ -32,6 +32,7 @@ use crate::{Result, io_at, other, token};
 
 mod access_build;
 mod access_canary;
+mod access_caps;
 mod access_events;
 mod access_notes;
 mod access_owner;
@@ -278,6 +279,7 @@ pub fn access_table() -> Vec<Row> {
         access_build::rows(),
         access_slack::rows(),
         access_screen::rows(),
+        access_caps::rows(),
         access_canary::rows(),
     ]
     .into_iter()
@@ -439,6 +441,46 @@ mod tests {
         }
         let lander = permissions(Role::Lander).unwrap();
         assert!(!lander.publish_deny.iter().any(|d| d.contains("runbook")));
+        // The capability table (hgl-ai#1069): only the controller's and the owner's (the
+        // console's) credentials write it; the host roles, the lander and the screen read.
+        let caps_row = access_table()
+            .into_iter()
+            .find(|r| matches!(&r.target, Target::Keys { bucket, keys } if bucket == hgl_ai_proto::KV_CAPS && keys == ">"))
+            .expect("no row for the capability table");
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+            assert_eq!(
+                caps_row.of(role).writes(),
+                matches!(role, Role::Controller | Role::Console),
+                "{role:?} on the capability table"
+            );
+        }
+        for role in [
+            Role::Seat,
+            Role::Coord,
+            Role::Builder,
+            Role::Console,
+            Role::Lander,
+            Role::Controller,
+            Role::Screen,
+        ] {
+            assert!(
+                caps_row.of(role).reads(),
+                "{role:?} reads the capability table"
+            );
+        }
+        for role in [
+            Role::Slack,
+            Role::ScreenRules,
+            Role::PrecheckRules,
+            Role::Precheck,
+            Role::ControllerBridge,
+            Role::Viewer,
+        ] {
+            assert!(
+                !caps_row.of(role).reads(),
+                "{role:?} reads the capability table"
+            );
+        }
         // Only the controller bridge writes durable release decisions (hgl-ai#764).
         let release_key = format!("$KV.HGL_STATE.{}", hgl_ai_proto::INBOX_RELEASE_KEYS);
         for role in [Role::Seat, Role::Lander, Role::Coord, Role::Builder] {
@@ -1013,6 +1055,13 @@ mod tests {
             .unwrap()
             + 1;
         controller.insert(at, "$KV.HGL_STATE.forge.findings.>".into());
+        // And the capability table it writes with the owner (hgl-ai#1069).
+        let at = controller
+            .iter()
+            .position(|s| s == "$KV.HGL_BUILD.run.>")
+            .unwrap()
+            + 1;
+        controller.insert(at, "$KV.HGL_CAPS.>".into());
         // And publishes its own decisions.
         let at = controller
             .iter()
@@ -1054,6 +1103,7 @@ mod tests {
         assert_eq!(
             writes(Role::Console),
             [
+                "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_THREADS.>",

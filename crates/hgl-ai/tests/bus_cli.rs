@@ -20,7 +20,8 @@ use hgl_ai_install::{
 };
 #[cfg(feature = "integration-tests")]
 use hgl_ai_proto::{
-    Family, HostRecord, KEY_DECISIONS, KV_SCREEN, KV_STATE, Role, Runtime, Seat, SeatRecord,
+    CAP_VERSION, Capability, Complexity, Family, HostRecord, KEY_DECISIONS, KV_CAPS, KV_SCREEN,
+    KV_STATE, Risk, Role, Runtime, Seat, SeatRecord,
     screen::{ScreenAction, ScreenLog, ScreenMode, ScreenRule},
 };
 
@@ -614,7 +615,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_TIMER HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
+        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_TIMER HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_CAPS HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(
@@ -1673,6 +1674,753 @@ async fn screen_commands_audit_and_read_on_both_hub_layouts() {
             "[]"
         );
         assert!(screen.screen_log(0).await.is_err());
+    }
+}
+
+/// The capability table (hgl-ai#1069): only the controller's and the owner's (the
+/// console's) credentials write. A change and its reason are one write — the
+/// message that sets or removes a cell carries the reason and the decision's
+/// stamp, marked until its line is in `decisions.log` — and the five tests of the
+/// architect's convergence ruling (PR comment 36993): the marked message finished
+/// by the same or another command, the denied credential, the reason round-trip,
+/// and two unsets with one reason recorded distinctly.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn fleet_capability_commands_write_by_credential_and_record_each_change() {
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let controller = registry
+            .issue("test-controller", HubRole::Controller, false)
+            .unwrap();
+        let console = registry
+            .issue("test-console", HubRole::Console, false)
+            .unwrap();
+        let seat = registry.issue("test-seat", HubRole::Seat, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(hub) = Hub::start_conf("caps", &seat, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        let write = |name: &str, credential: &str| {
+            let file = hub.dir.0.join(name);
+            std::fs::write(&file, credential).unwrap();
+            file
+        };
+        let admin_cred = write("admin.cred", &admin);
+        ok(&hub
+            .cmd(&["init"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap());
+        let controller_cred = write("controller.cred", &controller);
+        let console_cred = write("console.cred", &console);
+        let run_as = |hub: &Hub, cred: &std::path::Path, args: &[&str]| {
+            hub.cmd(args)
+                .env("HGL_AI_HUB_CREDENTIAL", cred)
+                .output()
+                .unwrap()
+        };
+        let lines_of = |hub: &Hub| {
+            ok(&hub.run(&["decision", "tail"]))
+                .lines()
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let decision = |reason: &str| hgl_ai_proto::CapsDecision {
+            stamp: hgl_ai_proto::utc_now_stamp(),
+            reason: reason.into(),
+        };
+
+        // Reading is every role's: an empty table lists as empty.
+        assert_eq!(
+            ok(&hub.run(&["--json", "fleet", "capability", "list"])).trim(),
+            "[]"
+        );
+
+        // Writing needs the controller's or the owner's credential: a seat's role label,
+        // a bare seed and a forged role label on a seat's seed are all refused.
+        let Some(Credential::Nkey { seed, .. }) = parse_credential(&seat).unwrap() else {
+            panic!("expected an NKey");
+        };
+        let forged = Credential::render_nkey("seat", "controller", &seed);
+        for (name, credential) in [
+            ("seat", seat.as_str()),
+            ("bare", seed.as_str()),
+            ("forged", forged.as_str()),
+        ] {
+            let cred_file = hub.dir.0.join(name);
+            std::fs::write(&cred_file, credential).unwrap();
+            let refused = run_as(
+                &hub,
+                &cred_file,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w5",
+                    "implementor",
+                    "--complexity",
+                    "complex",
+                    "--risk",
+                    "any",
+                    "--reason",
+                    "scarcity",
+                ],
+            );
+            assert_eq!(refused.status.code(), Some(1), "{name}");
+            let text = err(&refused);
+            assert!(
+                text.contains(
+                    "fleet capability writes need the controller's or the owner's hub credential"
+                ) || text.contains("may not publish"),
+                "{name}: {text}"
+            );
+        }
+        let forged_cred = hub.dir.0.join("forged");
+        assert_eq!(
+            ok(&hub.run(&["--json", "fleet", "capability", "list"])).trim(),
+            "[]"
+        );
+
+        // A graded cell needs a complexity and a risk; a plain role takes neither.
+        let bad = run_as(
+            &hub,
+            &controller_cred,
+            &[
+                "fleet",
+                "capability",
+                "set",
+                "w5",
+                "implementor",
+                "--reason",
+                "scarcity",
+            ],
+        );
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(
+            err(&bad).contains("names a complexity and a risk"),
+            "{}",
+            err(&bad)
+        );
+        let bad = run_as(
+            &hub,
+            &controller_cred,
+            &[
+                "fleet",
+                "capability",
+                "set",
+                "w1",
+                "architect",
+                "--complexity",
+                "any",
+                "--reason",
+                "trial",
+            ],
+        );
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(
+            err(&bad).contains("only an implementor or reviewer"),
+            "{}",
+            err(&bad)
+        );
+        assert_eq!(
+            ok(&hub.run(&["--json", "fleet", "capability", "list"])).trim(),
+            "[]"
+        );
+
+        // The controller sets one cell; the owner sets another. Each change writes
+        // once and clears its mark once.
+        let w5 = [
+            "fleet",
+            "capability",
+            "set",
+            "w5",
+            "implementor",
+            "--complexity",
+            "complex",
+            "--risk",
+            "any",
+            "--family",
+            "claude",
+            "--reason",
+            "scarcity",
+        ];
+        assert_eq!(ok(&run_as(&hub, &controller_cred, &w5)), "revision 1\n");
+        let w1 = [
+            "fleet",
+            "capability",
+            "set",
+            "w1",
+            "architect",
+            "--reason",
+            "design work",
+        ];
+        assert_eq!(ok(&run_as(&hub, &console_cred, &w1)), "revision 3\n");
+        // A request that changes nothing writes nothing (guarantee 6): no cell
+        // write, no log line.
+        assert_eq!(
+            ok(&run_as(&hub, &controller_cred, &w5)),
+            "unchanged: revision 2\n"
+        );
+        let lines = lines_of(&hub);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("capability set w5 implementor (revision 1): scarcity"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("capability set w1 architect (revision 3): design work"),
+            "{}",
+            lines[1]
+        );
+
+        // The controller's client sees both cells with their revisions.
+        let controller_bus = Bus::connect_with(&hub.url, parse_credential(&controller).unwrap())
+            .await
+            .unwrap();
+        let listed = ok(&hub.run(&["--json", "fleet", "capability", "list"]));
+        let listed: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["seat"], "w1");
+        assert_eq!(listed[0]["role"], "architect");
+        assert_eq!(listed[1]["seat"], "w5");
+        assert_eq!(listed[1]["complexity"], "complex");
+        assert_eq!(listed[1]["risk"], "any");
+        assert_eq!(listed[1]["family"], "claude");
+        assert_eq!(listed[1]["revision"], 2);
+        let plain = ok(&hub.run(&["fleet", "capability", "list"]));
+        assert!(
+            plain.contains("w5") && plain.contains("[complex; any] family claude (revision 2)"),
+            "{plain}"
+        );
+
+        // A stale compare-and-set is refused: one writer's change wins, the other's
+        // second write of the same revision sees the conflict (PC-11).
+        let mut changed = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w5").unwrap(),
+            role: Role::Implementor,
+            complexity: Some(Complexity::Standard),
+            risk: Some(Risk::Ordinary),
+            family: None,
+        };
+        let revision = controller_bus
+            .caps_update_fixture(&changed, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(revision, 5);
+        assert!(matches!(
+            controller_bus.caps_update_fixture(&changed, 2, None).await,
+            Err(hgl_ai_bus::BusError::Conflict { .. })
+        ));
+        changed.family = Some(Family::Kimi);
+        assert_eq!(
+            controller_bus
+                .caps_update_fixture(&changed, revision, None)
+                .await
+                .unwrap(),
+            6
+        );
+
+        // Test 1: a stop after the cell write and before the log append leaves the
+        // message marked with the reason. The same command again writes exactly
+        // one line and clears the mark, for set and for unset.
+        let w2 = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w2").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        let marked = decision("held back");
+        controller_bus
+            .caps_update_fixture(&w2, 0, Some(&marked))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w2",
+                    "architect",
+                    "--reason",
+                    "held back"
+                ],
+            )),
+            "unchanged: revision 8\n"
+        );
+        // The line is built only from the marked message, identical whoever
+        // writes it.
+        // The tail displays the stamp in the owner's timezone; the marker is the
+        // message's, identical whoever writes it.
+        let want = hgl_ai_proto::decision_line("set", &w2.seat, w2.role, 7, &marked);
+        let marker = want.split_once(' ').map_or(want.as_str(), |(_, m)| m);
+        assert_eq!(
+            lines_of(&hub)
+                .iter()
+                .filter(|l| l.ends_with(&format!(" {marker}")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w2.architect")
+                .await
+                .unwrap()
+                .decision,
+            None
+        );
+        // The unset side: a cell, then a marked delete before the log append.
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w9",
+                    "architect",
+                    "--reason",
+                    "to remove"
+                ],
+            )),
+            "revision 9\n"
+        );
+        let marked = decision("gone");
+        let w9_rev = controller_bus
+            .caps_last("cap.w9.architect")
+            .await
+            .unwrap()
+            .revision;
+        controller_bus
+            .caps_purge_fixture("cap.w9.architect", w9_rev, Some(&marked))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "unset",
+                    "w9",
+                    "architect",
+                    "--reason",
+                    "gone"
+                ],
+            )),
+            "unset\n"
+        );
+        assert_eq!(
+            lines_of(&hub)
+                .iter()
+                .filter(|l| l.contains(": gone"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w9.architect")
+                .await
+                .unwrap()
+                .decision,
+            None
+        );
+
+        // Test 2: the same stop, then the other writer changes the cell. Its
+        // command writes the stranded line first, then its own, in order.
+        let w8 = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w8").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        let stranded = decision("stranded");
+        controller_bus
+            .caps_update_fixture(&w8, 0, Some(&stranded))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &console_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w8",
+                    "architect",
+                    "--family",
+                    "claude",
+                    "--reason",
+                    "console choice",
+                ],
+            )),
+            "revision 15\n"
+        );
+        let lines = lines_of(&hub);
+        let stranded_at = lines
+            .iter()
+            .position(|l| l.contains("capability set w8 architect (revision 13): stranded"))
+            .expect("the stranded line is recorded");
+        let own_at = lines
+            .iter()
+            .position(|l| l.contains("capability set w8 architect (revision 15): console choice"))
+            .expect("the console's own line is recorded");
+        assert!(stranded_at < own_at, "{lines:?}");
+
+        // Test 3: a seat's credential with a forged role label changes no cell,
+        // and requests on a cell with no mark leave decisions.log unchanged.
+        let before = lines_of(&hub).len();
+        let refused = run_as(
+            &hub,
+            &forged_cred,
+            &[
+                "fleet",
+                "capability",
+                "set",
+                "w8",
+                "architect",
+                "--reason",
+                "forged change",
+            ],
+        );
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(
+            err(&refused).contains("may not publish"),
+            "{}",
+            err(&refused)
+        );
+        assert_eq!(lines_of(&hub).len(), before);
+        let got = controller_bus
+            .caps_get("cap.w8.architect")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.revision, 16);
+        assert_eq!(got.cell.family, Some(Family::Claude));
+        // A no-op request writes nothing at all, for a forged credential too.
+        let noop = run_as(
+            &hub,
+            &forged_cred,
+            &[
+                "fleet",
+                "capability",
+                "set",
+                "w8",
+                "architect",
+                "--family",
+                "claude",
+                "--reason",
+                "forged no-op",
+            ],
+        );
+        assert_eq!(noop.status.code(), Some(0));
+        assert_eq!(ok(&noop), "unchanged: revision 16\n");
+        assert_eq!(lines_of(&hub).len(), before);
+        assert_eq!(
+            controller_bus
+                .caps_get("cap.w8.architect")
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            16
+        );
+
+        // Test 4: a reason at the length limit and one with non-ASCII text come
+        // back unchanged in the line.
+        let long = "r".repeat(hgl_ai_proto::CAP_REASON_MAX);
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w7",
+                    "architect",
+                    "--reason",
+                    &long
+                ],
+            )),
+            "revision 17\n"
+        );
+        let fancy = "pööl chànge 日本語 ✓";
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w6",
+                    "architect",
+                    "--reason",
+                    fancy
+                ],
+            )),
+            "revision 19\n"
+        );
+        let lines = lines_of(&hub);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(&format!(": {long}")) && l.contains("(revision 17)")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.ends_with(&format!(": {fancy}")) && l.contains("(revision 19)")),
+            "{lines:?}"
+        );
+
+        // Test 5: set, unset, set, unset with one reason still gives two unset
+        // lines, the purge revisions telling them apart.
+        let r13 = [
+            "fleet",
+            "capability",
+            "set",
+            "r13",
+            "reviewer",
+            "--complexity",
+            "standard",
+            "--risk",
+            "ordinary",
+            "--reason",
+            "reviews",
+        ];
+        let unset_r13 = [
+            "fleet",
+            "capability",
+            "unset",
+            "r13",
+            "reviewer",
+            "--reason",
+            "reviews",
+        ];
+        assert_eq!(ok(&run_as(&hub, &controller_cred, &r13)), "revision 21\n");
+        assert_eq!(ok(&run_as(&hub, &controller_cred, &unset_r13)), "unset\n");
+        assert_eq!(ok(&run_as(&hub, &controller_cred, &r13)), "revision 25\n");
+        assert_eq!(ok(&run_as(&hub, &controller_cred, &unset_r13)), "unset\n");
+        let lines = lines_of(&hub);
+        let unset_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("capability unset r13 reviewer"))
+            .collect();
+        assert_eq!(unset_lines.len(), 2, "{lines:?}");
+        assert!(
+            unset_lines[0].contains("(revision 23)"),
+            "{}",
+            unset_lines[0]
+        );
+        assert!(
+            unset_lines[1].contains("(revision 27)"),
+            "{}",
+            unset_lines[1]
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("capability set r13 reviewer (revision 21): reviews")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("capability set r13 reviewer (revision 25): reviews")),
+            "{lines:?}"
+        );
+
+        // A write based on the finishing snapshot conflicts with a message another
+        // writer marked after the snapshot, instead of replacing it (the mark and
+        // its decision survive), and the next command logs exactly one line.
+        let w4 = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w4").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        let snapshot = controller_bus
+            .caps_finish_marks("cap.w4.architect")
+            .await
+            .unwrap();
+        let sneak = decision("sneak");
+        controller_bus
+            .caps_update_fixture(&w4, snapshot.revision, Some(&sneak))
+            .await
+            .unwrap();
+        let after = controller_bus.caps_last("cap.w4.architect").await.unwrap();
+        assert!(after.decision.is_some());
+        assert!(matches!(
+            controller_bus
+                .caps_update_fixture(&w4, snapshot.revision, Some(&decision("stale")))
+                .await,
+            Err(hgl_ai_bus::BusError::Conflict { .. })
+        ));
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w4.architect")
+                .await
+                .unwrap()
+                .decision
+                .as_ref(),
+            Some(&sneak)
+        );
+        let sneak_at = controller_bus
+            .caps_last("cap.w4.architect")
+            .await
+            .unwrap()
+            .revision;
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w4",
+                    "architect",
+                    "--reason",
+                    "sneak"
+                ],
+            )),
+            format!("unchanged: revision {}\n", sneak_at + 1)
+        );
+        let marker = hgl_ai_proto::decision_line("set", &w4.seat, w4.role, sneak_at, &sneak)
+            .split_once(' ')
+            .map_or("", |(_, m)| m)
+            .to_string();
+        assert_eq!(
+            lines_of(&hub)
+                .iter()
+                .filter(|l| l.ends_with(&format!(" {marker}")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w4.architect")
+                .await
+                .unwrap()
+                .decision,
+            None
+        );
+
+        // The library entry points trim the reason before building the message, so
+        // a recovery after an already-successful append dedupes to one line even
+        // for a reason ending in a non-breaking space.
+        let w3 = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w3").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        assert_eq!(
+            controller_bus
+                .caps_set(&w3, "trim me\u{00a0}")
+                .await
+                .unwrap(),
+            hgl_ai_bus::CapsWrite::Changed(31)
+        );
+        let trimmed = lines_of(&hub)
+            .iter()
+            .find(|l| l.ends_with(": trim me"))
+            .expect("the reason is trimmed in the line")
+            .clone();
+        assert!(trimmed.contains("(revision 31)"), "{trimmed}");
+        // The stop after a successful append and before the mark-clearing: the
+        // same command again writes no second line.
+        let held = decision("held2");
+        let w3b = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w3b").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        controller_bus
+            .caps_update_fixture(&w3b, 0, Some(&held))
+            .await
+            .unwrap();
+        let held_rev = controller_bus
+            .caps_last("cap.w3b.architect")
+            .await
+            .unwrap()
+            .revision;
+        let held_line = hgl_ai_proto::decision_line("set", &w3b.seat, w3b.role, held_rev, &held);
+        controller_bus.decision_once(&held_line).await.unwrap();
+        let held_marker = held_line.split_once(' ').map_or("", |(_, m)| m).to_string();
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w3b",
+                    "architect",
+                    "--reason",
+                    "held2"
+                ],
+            )),
+            format!("unchanged: revision {}\n", held_rev + 1)
+        );
+        assert_eq!(
+            lines_of(&hub)
+                .iter()
+                .filter(|l| l.ends_with(&format!(" {held_marker}")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w3b.architect")
+                .await
+                .unwrap()
+                .decision,
+            None
+        );
+
+        // The cell stream keeps the revisions: the newest message holds the last set.
+        let admin_client = nats_for(&hub, &admin).await;
+        let caps_stream = admin_client.get_key_value(KV_CAPS).await.unwrap().stream;
+        let latest = caps_stream
+            .get_last_raw_message_by_subject("$KV.HGL_CAPS.cap.w5.implementor")
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Capability>(&latest.payload).unwrap(),
+            changed
+        );
     }
 }
 

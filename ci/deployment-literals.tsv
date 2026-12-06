@@ -181,6 +181,7 @@ crates/hgl-ai/src/cmd/slack.rs	.config/hgl-ai	1	deployment	Install/service/netwo
 crates/hgl-ai/src/cmd/slack.rs	~/.config/hgl-ai	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/hgl-ai/src/cmd/state.rs	.config/hgl-ai	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/hgl-ai/src/cmd/state.rs	~/.config/hgl-ai/hub-users/	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
+crates/hgl-ai/src/cmd/fleet.rs	controller	2	protocol	controller is the hub role label of the controller's credential (a protocol identity, with the console's for the owner), not a deployment seat
 crates/hgl-ai/src/main.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
@@ -574,7 +575,7 @@ release.toml	homebrew-hgraph	1	deployment	Release destination, package target or
 skill/SKILL.md	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 skill/SKILL.md	GitHub	7	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-skill/SKILL.md	controller	1	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
+skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

@@ -25,12 +25,22 @@ pub use model::{
     parse_issue,
 };
 
+pub use hgl_ai_bus::{DECISION_LINE_MAX, DECISIONS_KEEP};
 pub use hgl_ai_proto::KEY_DECISIONS;
-/// Lines of `decisions.log` kept; the owning issues hold the full text.
-pub const DECISIONS_KEEP: usize = 2000;
-/// A `decisions.log` line at most (bytes): `decision add` refuses a longer one, and an
-/// answer's line is shortened, marked; the thread and the issue hold the whole ruling.
-pub const DECISION_LINE_MAX: usize = 16 << 10;
+
+/// Append one line to `decisions.log`, keeping its newest [`DECISIONS_KEEP`] lines in
+/// the same compare-and-set (OWN-8; like `landed.log`), so the value never outgrows
+/// the bucket. Newlines in `line` become spaces.
+pub async fn decision_append(bus: &Bus, line: &str) -> Result<()> {
+    Ok(bus.decision_append(line).await?)
+}
+
+/// [`decision_append`], unless the log already holds `line` (a fold done again).
+/// The check runs inside the compare-and-set loop, so concurrent writers of one
+/// identical line converge on one record.
+pub async fn decision_once(bus: &Bus, line: &str) -> Result<()> {
+    Ok(bus.decision_once(line).await?)
+}
 /// The console's durable feed over `HGL_OWNER`.
 pub const FEED: &str = "console";
 
@@ -660,68 +670,6 @@ pub async fn wait_folded(bus: &Bus, id: &str, seq: u64, wait: Duration) -> Resul
     }
 }
 
-/// Append one line to `decisions.log`, keeping its newest [`DECISIONS_KEEP`] lines in
-/// the same compare-and-set (OWN-8; like `landed.log`), so the value never outgrows the
-/// bucket. Newlines in `line` become spaces.
-pub async fn decision_append(bus: &Bus, line: &str) -> Result<()> {
-    if line.len() > DECISION_LINE_MAX {
-        return Err(invalid(format!(
-            "a decision line is at most {DECISION_LINE_MAX} bytes; this one is {}",
-            line.len()
-        )));
-    }
-    append_decision(bus, line, false).await
-}
-
-/// [`decision_append`], unless the log already holds `line` (a fold done again).
-pub async fn decision_once(bus: &Bus, line: &str) -> Result<()> {
-    append_decision(bus, line, true).await
-}
-
-/// The log's bytes kept at most: well inside the bucket's value limit.
-pub const DECISIONS_MAX_BYTES: usize = 768 << 10;
-
-/// `text` with `line` appended, then its newest lines only: at most [`DECISIONS_KEEP`]
-/// of them and [`DECISIONS_MAX_BYTES`] in all.
-fn appended(text: &str, line: &str) -> String {
-    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines.push(line);
-    let mut skip = lines.len().saturating_sub(DECISIONS_KEEP);
-    let mut size: usize = lines[skip..].iter().map(|l| l.len() + 1).sum();
-    while size > DECISIONS_MAX_BYTES && skip + 1 < lines.len() {
-        size -= lines[skip].len() + 1;
-        skip += 1;
-    }
-    let mut value = lines[skip..].join("\n");
-    value.push('\n');
-    value
-}
-
-async fn append_decision(bus: &Bus, line: &str, once: bool) -> Result<()> {
-    let line = line.replace(['\n', '\r'], " ");
-    let line = line.trim();
-    for _ in 0..64 {
-        let cur = bus.decision_get().await?;
-        let (text, rev) = cur.map_or((String::new(), 0), |e| (e.value, e.revision));
-        if once && text.lines().any(|l| l == line) {
-            return Ok(());
-        }
-        let value = appended(&text, line);
-        match bus.decision_update(&value, rev).await {
-            Err(BusError::Conflict { .. }) => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            other => {
-                other?;
-                return Ok(());
-            }
-        }
-    }
-    Err(invalid(format!(
-        "{KEY_DECISIONS}: other writers keep changing it"
-    )))
-}
-
 /// The newest `n` lines of `decisions.log`, oldest first.
 pub async fn decisions_tail(bus: &Bus, n: usize) -> Result<Vec<String>> {
     let Some(e) = bus.decision_get().await? else {
@@ -740,22 +688,6 @@ pub async fn decisions_tail(bus: &Bus, n: usize) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_log_stays_bounded() {
-        let mut text = String::new();
-        for i in 0..2100 {
-            text = appended(&text, &format!("{i} short"));
-        }
-        assert_eq!(text.lines().count(), DECISIONS_KEEP);
-        assert!(text.starts_with("100 short\n") && text.ends_with("2099 short\n"));
-        let long = "x".repeat(4000);
-        for _ in 0..400 {
-            text = appended(&text, &long);
-        }
-        assert!(text.len() <= DECISIONS_MAX_BYTES, "{}", text.len());
-        assert!(text.ends_with(&format!("{long}\n")));
-    }
 
     #[test]
     fn urgency_order() {
