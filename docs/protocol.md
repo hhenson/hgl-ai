@@ -205,6 +205,16 @@ in numeric order.
 | `build` | any → `builder-<label>` | Build `repo` at `head` (optionally merged onto `base`); the body is the job JSON (`docs/build.md`). The builder answers with a `receipt`. |
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
 
+A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
+its body carries the receipts and other evidence. `hgl-ai land pending` folds these retained
+notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
+ask time, a different head replaces the prior ask, and a controller `Land update:` naming the
+same pull request and `withdrawn` clears it. A `landed` note at the asked head also clears it;
+the command reads each remaining pull request through its configured forge and drops one that
+is merged, closed or no longer at that head. `--json` includes the ask sequence, exact head,
+age, redacted body and 30-minute overdue flag. The controller's status report names every
+overdue ask.
+
 The coordinator records routing decisions in `HGL_ROUTING`, on
 `hgl.routing.event.<repo>.<number>`, before their effects. The repository token
 is lowercased, with each dot encoded as `=2e`. Events are retained for 30 days,

@@ -1,0 +1,552 @@
+//! Open operator Land asks, folded from the retained notes and reconciled with the forge.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::StreamNote;
+use hgl_ai_proto::build::check_repo;
+use hgl_ai_proto::{Kind, Note, Seat, check_head, parse_stamp, repo_key, utc_stamp};
+use serde::Serialize;
+
+use super::forge::Forge;
+use super::{Bus, Error, Guard, Result, Settings, forge, hold_active, precheck, state};
+
+const PAGE: usize = 256;
+pub const OVERDUE_AFTER: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandAsk {
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub seq: u64,
+    pub asked_at: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingLandAsk {
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub seq: u64,
+    pub asked_at: String,
+    pub age_seconds: u64,
+    pub overdue: bool,
+    pub body: String,
+}
+
+impl PendingLandAsk {
+    pub fn line(&self) -> String {
+        format!(
+            "{}#{} at {} age {} (ask seq {}): {}",
+            self.repo,
+            self.pr,
+            self.head,
+            format_age(self.age_seconds),
+            self.seq,
+            super::status_line(&self.body)
+        )
+    }
+}
+
+fn key(repo: &str, pr: u64) -> (String, u64) {
+    (repo_key(repo), pr)
+}
+
+fn first_line<'a>(note: &'a Note, prefix: &str) -> Option<&'a str> {
+    note.body
+        .lines()
+        .next()?
+        .trim_end()
+        .strip_prefix(prefix)
+        .map(str::trim_start)
+}
+
+fn pull_ref(text: &str) -> Option<(String, u64, &str)> {
+    let (reference, rest) = text.split_once(char::is_whitespace)?;
+    let (repo, pr) = reference.rsplit_once('#')?;
+    let pr = pr
+        .trim_end_matches([',', ';', '.'])
+        .parse()
+        .ok()
+        .filter(|pr| *pr > 0)?;
+    let repo = repo_key(repo);
+    check_repo(&repo).ok()?;
+    Some((repo, pr, rest))
+}
+
+fn withdrawal_head(text: &str) -> Option<&str> {
+    let mut words = text.split_whitespace();
+    if !matches!(words.next(), Some("head" | "at")) {
+        return None;
+    }
+    let head = words
+        .next()?
+        .trim_matches([',', ';', '.', '(', ')', '[', ']']);
+    check_head(head).ok().map(|()| head)
+}
+
+fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<LandAsk> {
+    if note.kind != Kind::Note
+        || note.sender != *controller
+        || note.recipient != *operator
+        || note.issue == 0
+    {
+        return None;
+    }
+    let (repo, pr, rest) = pull_ref(first_line(note, "Land:")?)?;
+    let head = rest
+        .strip_prefix("head ")?
+        .split_whitespace()
+        .next()?
+        .trim_matches([',', ';', '.', '(', ')', '[', ']']);
+    check_head(head).ok()?;
+    if note.repo.as_deref().map(repo_key).as_deref() != Some(repo.as_str())
+        || note.issue != pr
+        || note
+            .head
+            .as_deref()
+            .is_some_and(|envelope| !envelope.eq_ignore_ascii_case(head))
+    {
+        return None;
+    }
+    Some(LandAsk {
+        repo,
+        pr,
+        head: head.to_ascii_lowercase(),
+        seq: 0,
+        asked_at: note.created_at.clone(),
+        body: note.body.clone(),
+    })
+}
+
+fn withdrawal<'a>(
+    note: &'a Note,
+    controller: &Seat,
+    operator: &Seat,
+) -> Option<(String, u64, Option<&'a str>)> {
+    if note.kind != Kind::Note
+        || note.sender != *controller
+        || note.recipient != *operator
+        || note.issue == 0
+        || !note.body.to_ascii_lowercase().contains("withdrawn")
+    {
+        return None;
+    }
+    let (repo, pr, rest) = pull_ref(first_line(note, "Land update:")?)?;
+    if note.repo.as_deref().map(repo_key).as_deref() != Some(repo.as_str()) || note.issue != pr {
+        return None;
+    }
+    let head = note.head.as_deref().or_else(|| withdrawal_head(rest));
+    Some((repo, pr, head))
+}
+
+fn landed<'a>(note: &'a Note, controller: &Seat) -> Option<(String, u64, &'a str)> {
+    if note.kind != Kind::Landed || note.sender != *controller {
+        return None;
+    }
+    Some((
+        repo_key(note.repo.as_deref()?),
+        note.pr.or(Some(note.issue)).filter(|pr| *pr > 0)?,
+        note.head.as_deref()?,
+    ))
+}
+
+/// Fold controller-authenticated asks, withdrawals and landings in stream order.
+pub fn fold(
+    notes: impl IntoIterator<Item = StreamNote>,
+    controller: &Seat,
+    operator: &Seat,
+) -> Vec<LandAsk> {
+    let mut open: BTreeMap<(String, u64), LandAsk> = BTreeMap::new();
+    for StreamNote { seq, note } in notes {
+        if let Some((repo, pr, head)) = landed(&note, controller) {
+            if open
+                .get(&(repo.clone(), pr))
+                .is_some_and(|ask| ask.head.eq_ignore_ascii_case(head))
+            {
+                open.remove(&(repo, pr));
+            }
+            continue;
+        }
+        if let Some((repo, pr, head)) = withdrawal(&note, controller, operator) {
+            if open
+                .get(&(repo.clone(), pr))
+                .is_some_and(|ask| head.is_none_or(|head| ask.head.eq_ignore_ascii_case(head)))
+            {
+                open.remove(&(repo, pr));
+            }
+            continue;
+        }
+        let Some(mut new) = ask(&note, controller, operator) else {
+            continue;
+        };
+        new.seq = seq;
+        match open.get_mut(&key(&new.repo, new.pr)) {
+            Some(current) if current.head == new.head => {
+                current.body = new.body;
+            }
+            _ => {
+                open.insert(key(&new.repo, new.pr), new);
+            }
+        }
+    }
+    let mut asks: Vec<_> = open.into_values().collect();
+    asks.sort_by(|a, b| {
+        (&a.asked_at, &a.repo, a.pr, a.seq).cmp(&(&b.asked_at, &b.repo, b.pr, b.seq))
+    });
+    asks
+}
+
+/// Read the retained operator and broadcast notes without spending an inbox delivery.
+pub async fn history(bus: &Bus, settings: &Settings) -> Result<Vec<LandAsk>> {
+    let operator = Seat::new("operator").expect("valid operator seat");
+    let subjects = vec![operator.subject(), Seat::broadcast().subject()];
+    let mut notes = Vec::new();
+    let mut from = 1;
+    loop {
+        let (page, last) = bus
+            .read_subjects_page(subjects.clone(), from, PAGE, None)
+            .await?;
+        notes.extend(page);
+        match last {
+            Some(last) if last >= from => from = last.saturating_add(1),
+            _ => break,
+        }
+    }
+    Ok(fold(notes, &settings.controller, &operator))
+}
+
+fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {
+    pr.state == "open" && pr.head.eq_ignore_ascii_case(&ask.head)
+}
+
+fn missing(error: &Error) -> bool {
+    matches!(error, Error::BoundedReadNotFound)
+        || matches!(error, Error::Response { msg, .. } if msg.contains("HTTP 404"))
+}
+
+fn read_error(ask: &LandAsk, error: Error) -> Error {
+    let context = format!("reading {}#{} for the open Land asks", ask.repo, ask.pr);
+    match crate::redacted_gh_error("reading a pull request for the open Land asks")(error) {
+        Error::Invalid(_) => Error::Invalid(context),
+        Error::Auth(_) => Error::Auth(context),
+        Error::RateLimited(_) => Error::RateLimited(context),
+        other => other,
+    }
+}
+
+/// Drop asks whose pull request is no longer open at the exact requested head.
+pub async fn reconcile<F: Forge>(
+    bus: &Bus,
+    asks: Vec<LandAsk>,
+    mut forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
+) -> Result<Vec<LandAsk>> {
+    let mut open = Vec::new();
+    for ask in asks {
+        let forge = forge_for(&ask.repo).map_err(|e| *e)?;
+        let forge = forge::Guarded::new(&forge, Guard::new(Some(bus), None));
+        match forge.pull_source(&ask.repo, ask.pr).await {
+            Ok(pr) if current(&ask, &pr) => open.push(ask),
+            Ok(_) => {}
+            Err(e) if missing(&e) => {}
+            Err(e) => return Err(read_error(&ask, e)),
+        }
+    }
+    Ok(open)
+}
+
+/// Reconcile one history snapshot at `now`; an active forge hold refuses the PR reads.
+pub async fn reconcile_pending<F: Forge>(
+    bus: &Bus,
+    asks: Vec<LandAsk>,
+    now: DateTime<Utc>,
+    forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
+) -> Result<Vec<PendingLandAsk>> {
+    if asks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Some(hold) = bus.state_get(state::KEY_HOLD).await?
+        && hold_active(&hold.value, now)
+    {
+        return Err(Error::Held {
+            until: hold.value,
+            before: "reading the open Land asks' pull requests".into(),
+        });
+    }
+    Ok(at(reconcile(bus, asks, forge_for).await?, now))
+}
+
+pub fn at(asks: Vec<LandAsk>, now: DateTime<Utc>) -> Vec<PendingLandAsk> {
+    asks.into_iter()
+        .map(|ask| {
+            let asked_at = parse_stamp(&ask.asked_at).unwrap_or(DateTime::UNIX_EPOCH);
+            let age_seconds = (now - asked_at).num_seconds().max(0) as u64;
+            PendingLandAsk {
+                repo: ask.repo,
+                pr: ask.pr,
+                head: ask.head,
+                seq: ask.seq,
+                asked_at: utc_stamp(asked_at),
+                age_seconds,
+                overdue: age_seconds > OVERDUE_AFTER.as_secs(),
+                body: precheck::redact(&ask.body),
+            }
+        })
+        .collect()
+}
+
+pub fn status_warning(asks: &[PendingLandAsk]) -> Option<String> {
+    let overdue: Vec<String> = asks
+        .iter()
+        .filter(|ask| ask.overdue)
+        .map(|ask| {
+            format!(
+                "{}#{} at {} ({}, ask seq {})",
+                ask.repo,
+                ask.pr,
+                super::short(&ask.head),
+                format_age(ask.age_seconds),
+                ask.seq
+            )
+        })
+        .collect();
+    (!overdue.is_empty()).then(|| {
+        format!(
+            "\n\n**Land asks waiting over 30 min:** {}",
+            overdue.join(", ")
+        )
+    })
+}
+
+fn format_age(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forge::PullSource;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    fn controller() -> Seat {
+        Seat::new("controller").unwrap()
+    }
+
+    fn operator() -> Seat {
+        Seat::new("operator").unwrap()
+    }
+
+    fn note(seq: u64, kind: Kind, body: &str) -> StreamNote {
+        let mut note = Note::new(controller(), operator(), kind, body);
+        note.created_at = format!("20261206T0000{seq:02}Z");
+        note.repo = Some("Alpha".into());
+        note.issue = 7;
+        StreamNote { seq, note }
+    }
+
+    fn ask_note(seq: u64, head: &str) -> StreamNote {
+        note(
+            seq,
+            Kind::Note,
+            &format!("Land: alpha#7 head {head}, clean receipt from r1\n"),
+        )
+    }
+
+    #[test]
+    fn duplicate_asks_keep_their_age_and_new_heads_replace_old_ones() {
+        let mut duplicate = ask_note(2, A);
+        duplicate.note.body =
+            "Land: alpha#7 head aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, replacement receipt\n"
+                .into();
+        let asks = fold(
+            vec![ask_note(1, A), duplicate, ask_note(3, B), ask_note(4, B)],
+            &controller(),
+            &operator(),
+        );
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].head, B);
+        assert_eq!(asks[0].seq, 3);
+        assert_eq!(asks[0].asked_at, "20261206T000003Z");
+
+        let asks = fold(
+            vec![ask_note(1, A), ask_note(2, A)],
+            &controller(),
+            &operator(),
+        );
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].seq, 1);
+        assert_eq!(asks[0].asked_at, "20261206T000001Z");
+    }
+
+    #[test]
+    fn withdrawals_and_merges_clear_only_the_matching_head() {
+        let mut old_withdrawal = note(
+            2,
+            Kind::Note,
+            &format!("Land update: alpha#7 head {A}. Land ask 1 is withdrawn.\n"),
+        );
+        old_withdrawal.note.created_at = "20261206T000102Z".into();
+        let asks = fold(
+            vec![ask_note(1, B), old_withdrawal],
+            &controller(),
+            &operator(),
+        );
+        assert_eq!(asks.len(), 1, "an old head cannot withdraw its replacement");
+
+        let mut withdrawal = note(
+            3,
+            Kind::Note,
+            &format!("Land update: alpha#7 head {B}. Land ask 1 is withdrawn.\n"),
+        );
+        withdrawal.note.created_at = "20261206T000103Z".into();
+        assert!(
+            fold(
+                vec![ask_note(1, B), withdrawal.clone()],
+                &controller(),
+                &operator(),
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            fold(vec![withdrawal, ask_note(4, B)], &controller(), &operator()).len(),
+            1,
+            "a later ask reopens a withdrawn request"
+        );
+
+        let mut merged = note(5, Kind::Landed, "Landed: alpha#7\n");
+        merged.note.recipient = Seat::broadcast();
+        merged.note.head = Some(B.into());
+        merged.note.pr = Some(7);
+        merged.note.base = Some(C.into());
+        assert!(
+            fold(
+                vec![ask_note(1, B), merged.clone()],
+                &controller(),
+                &operator()
+            )
+            .is_empty()
+        );
+        merged.note.head = Some(A.into());
+        assert_eq!(
+            fold(vec![ask_note(1, B), merged], &controller(), &operator()).len(),
+            1
+        );
+
+        let unrelated_sha = note(
+            6,
+            Kind::Note,
+            &format!("Land update: alpha#7. Build {C} was superseded; Land ask is withdrawn.\n"),
+        );
+        assert!(
+            fold(
+                vec![ask_note(1, B), unrelated_sha],
+                &controller(),
+                &operator()
+            )
+            .is_empty(),
+            "an unrelated SHA is not the withdrawal's head"
+        );
+    }
+
+    #[test]
+    fn forgejo_missing_prs_clear_and_errors_name_the_safe_pull_ref() {
+        let not_found = Error::Response {
+            what: "pull request".into(),
+            msg: "HTTP 404 not found".into(),
+        };
+        assert!(missing(&not_found));
+        let ask = fold(vec![ask_note(1, A)], &controller(), &operator()).remove(0);
+        let error = read_error(
+            &ask,
+            Error::Response {
+                what: "pull request".into(),
+                msg: "HTTP 502 with sensitive response text".into(),
+            },
+        );
+        assert_eq!(error.to_string(), "reading alpha#7 for the open Land asks");
+    }
+
+    #[test]
+    fn foreign_or_malformed_notes_cannot_change_the_queue() {
+        let mut foreign = ask_note(2, B);
+        foreign.note.sender = Seat::new("w1").unwrap();
+        let mut mismatch = ask_note(3, B);
+        mismatch.note.issue = 8;
+        let mut foreign_withdrawal = note(4, Kind::Note, "Land update: alpha#7 withdrawn\n");
+        foreign_withdrawal.note.sender = Seat::new("w1").unwrap();
+        let asks = fold(
+            vec![ask_note(1, A), foreign, mismatch, foreign_withdrawal],
+            &controller(),
+            &operator(),
+        );
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].head, A);
+    }
+
+    #[test]
+    fn current_pr_must_be_open_at_the_asked_head() {
+        let ask = ask_note(1, A);
+        let ask = fold(vec![ask], &controller(), &operator()).remove(0);
+        let mut pr = PullSource {
+            number: 7,
+            state: "open".into(),
+            branch: "topic".into(),
+            head: A.into(),
+            head_repo: None,
+        };
+        assert!(current(&ask, &pr));
+        pr.head = B.into();
+        assert!(!current(&ask, &pr));
+        pr.head = A.into();
+        pr.state = "closed".into();
+        assert!(!current(&ask, &pr));
+    }
+
+    #[test]
+    fn status_flags_only_asks_strictly_older_than_thirty_minutes() {
+        let now = parse_stamp("20261206T010000Z").unwrap();
+        let mut asks = Vec::new();
+        for (seq, asked_at) in [(1, "20261206T003000Z"), (2, "20261206T002959Z")] {
+            let mut ask = ask_note(seq, A);
+            ask.note.created_at = asked_at.into();
+            asks.extend(fold(vec![ask], &controller(), &operator()));
+        }
+        let pending = at(asks, now);
+        assert!(!pending[0].overdue);
+        assert!(pending[1].overdue);
+        let warning = status_warning(&pending).unwrap();
+        assert!(warning.contains("alpha#7"));
+        assert!(warning.contains("ask seq 2"));
+        assert!(!warning.contains("ask seq 1"));
+        assert!(pending[1].line().contains("age 30m"));
+    }
+
+    #[test]
+    fn output_redacts_note_bodies() {
+        let mut ask = ask_note(1, A);
+        ask.note
+            .body
+            .push_str("token ghp_abcdefghijklmnopqrstuvwxyz1234567890\n");
+        let pending = at(
+            fold(vec![ask], &controller(), &operator()),
+            parse_stamp("20261206T010000Z").unwrap(),
+        );
+        assert!(!pending[0].body.contains("ghp_"));
+        assert!(!pending[0].line().contains("ghp_"));
+    }
+}
