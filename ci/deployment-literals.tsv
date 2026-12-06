@@ -230,6 +230,7 @@ crates/install/src/skill.rs	.claude/skills	1	deployment	Per-runtime skill/config
 crates/install/src/skill.rs	.codex/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/skill.rs	.gemini/config/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/skill.rs	.kimi-code/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
+crates/install/src/skill.rs	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/sys.rs	/Library/LaunchDaemons	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	.config/hgl-ai	7	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/system.rs	.local/share/hgl-ai	2	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)

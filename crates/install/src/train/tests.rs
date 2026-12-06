@@ -170,7 +170,7 @@ fn installs_a_timer_per_train_repository() {
 }
 
 #[test]
-fn gh_directory_joins_the_path() {
+fn the_unit_keeps_the_install_path_that_holds_gh() {
     let d = tempfile::tempdir().unwrap();
     let mut f = fixture(d.path(), |_| {});
     f.env.path_var = "/opt/gh/bin:/usr/bin".into();

@@ -67,13 +67,14 @@ pub fn remove(sys: &dyn System, rt: Runtime) -> Result<bool> {
 
 /// Where this user's agent CLIs may be, in search order (hgl-ai#1201): the `PATH` the
 /// installed bridge service records (what turns run with), the CLIs' native install
-/// directories, the user's local `bin`, then the caller's own `PATH`. A plain `sudo -u NAME`
+/// directories (Claude's local install, Kimi's `bin`), the user's local `bin`, then the caller's own `PATH`. A plain `sudo -u NAME`
 /// resets `PATH`, and a native install is often on none, so `PATH` alone misses them.
 /// `client install` and `doctor` both look here.
 pub fn search_path(sys: &dyn System) -> String {
     let env = sys.env();
     let recorded = service::recorded_path(sys, Service::Bridge).unwrap_or_default();
     let native = [
+        env.home.join(".claude/local"),
         env.home.join(hgl_ai_config::KIMI_BIN_DIR),
         env.home.join(".local/bin"),
     ]

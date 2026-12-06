@@ -383,14 +383,15 @@ mod tests {
         }
     }
 
-    /// hgl-ai#1201: a runtime that is only in `~/.local/bin` or a native directory, not
-    /// on `PATH`, still gets the skill; each one found or skipped is said.
+    /// hgl-ai#1201: a runtime that is only in a native directory or the local `bin`, not
+    /// on `PATH`, still gets the skill; each skill written, kept or skipped is said.
     #[tokio::test]
-    async fn skills_follow_runtimes_off_path_and_each_skip_is_reported() {
+    async fn skills_follow_runtimes_off_path_and_each_outcome_is_reported() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::Linux);
         let home = f.env.home.clone();
-        let local = f.tool_at("claude", &home.join(".local/bin"));
+        let claude = f.tool_at("claude", &home.join(".claude/local"));
+        let codex = f.tool_at("codex", &home.join(".local/bin"));
         let kimi = f.tool_at("kimi", &home.join(".kimi-code/bin"));
         f.on(
             |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
@@ -401,28 +402,31 @@ mod tests {
         );
         std::fs::write(home.join("hub.token"), "c0ffee\n").unwrap();
         assert!(!f.env.path_var.contains(".local/bin"));
+        // Codex's skill is already current and Kimi's is out of date.
+        skill::install(&f, Runtime::Codex).unwrap();
+        skill::install(&f, Runtime::Kimi).unwrap();
+        std::fs::write(skill::skill_path(&f.env, Runtime::Kimi), "old").unwrap();
+
         install(&f, &FakeHub::up(), &opts()).await.unwrap();
-        for rt in [Runtime::Claude, Runtime::Kimi] {
+
+        for rt in [Runtime::Claude, Runtime::Codex, Runtime::Kimi] {
             assert_eq!(skill::status(&f, rt), Status::Current, "{rt}");
         }
-        for rt in [Runtime::Codex, Runtime::Agy] {
-            assert_eq!(skill::status(&f, rt), Status::Missing, "{rt}");
-        }
+        assert_eq!(skill::status(&f, Runtime::Agy), Status::Missing);
         let out = f.output();
         let line = |prefix: &str| out.lines().find(|l| l.starts_with(prefix)).unwrap_or("");
-        let claude = line("skill: ~/.claude/");
-        assert!(
-            claude.contains("(installed;") && claude.contains(&local.display().to_string()),
-            "{out}"
-        );
-        assert!(
-            line("skill: ~/.kimi-code/").contains(&kimi.display().to_string()),
-            "{out}"
-        );
-        for rt in ["codex", "agy"] {
-            let skipped = line(&format!("skill: {rt} skipped"));
-            assert!(skipped.contains(&format!("skipped (no `{rt}` in")), "{out}");
+        for (prefix, what, bin) in [
+            ("skill: ~/.claude/", "installed", &claude),
+            ("skill: ~/.codex/", "current", &codex),
+            ("skill: ~/.kimi-code/", "updated", &kimi),
+        ] {
+            let l = line(prefix);
+            assert!(
+                l.contains(&format!("({what};")) && l.contains(&bin.display().to_string()),
+                "{out}"
+            );
         }
+        assert!(!line("skill: agy skipped (no `agy` in").is_empty(), "{out}");
         assert!(!out.contains("agent CLIs: none"), "{out}");
     }
 
