@@ -585,18 +585,32 @@ fn a_fake_remote_command_and_its_sleep_children_are_reaped() {
     let root = tmp.path().to_path_buf();
     let go = root.join("go");
     // The shape of the deadline test's remote step: a shell that names the root and
-    // sleeps until a file appears.
-    let script = format!("while [ ! -e {} ]; do sleep 0.1; done", go.display());
-    let mut child = Command::new("sh").args(["-c", &script]).spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while live(&root).len() < 2 {
-        assert!(
-            Instant::now() < deadline,
-            "the remote shell and its sleep did not start"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    drop(Leftovers { root: root.clone() });
+    // waits on a `sleep` child. The child is started before the shell says so, and lives
+    // until killed, so reading the line is the whole start-up wait: there is no poll of
+    // the process table for a short-lived `sleep` to be caught in (hgl-ai#1244).
+    let script = format!(
+        "sleep 600 & echo started; while [ ! -e {} ]; do wait; done",
+        go.display()
+    );
+    let mut child = Command::new("sh")
+        .args(["-c", &script])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Dropped on a failed assertion too, so a panic does not leave the shell and its sleep.
+    let guard = Leftovers { root: root.clone() };
+    let mut started = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut started,
+    )
+    .unwrap();
+    assert_eq!(started.trim(), "started", "the remote shell did not start");
+    assert!(
+        live(&root).len() >= 2,
+        "the guard sees the remote shell and its sleep"
+    );
+    drop(guard);
     assert!(
         live(&root).is_empty(),
         "the guard left a process of the test behind"
