@@ -193,6 +193,8 @@ struct OfflineFetch {
     fetched: std::sync::atomic::AtomicUsize,
     fetch: Fetch,
     asked: std::sync::Mutex<Vec<String>>,
+    /// The URL its checkout's `origin` answers, or `None` as a plain directory does.
+    origin_url: Option<String>,
 }
 
 enum Fetch {
@@ -225,6 +227,21 @@ impl Executor for OfflineFetch {
         cwd: &str,
         args: &[&str],
     ) -> Result<hgl_ai_build::exec::Out, hgl_ai_build::exec::HostError> {
+        if args == ["remote", "get-url", "origin"] {
+            return Ok(match &self.origin_url {
+                Some(url) => hgl_ai_build::exec::Out {
+                    ok: true,
+                    code: Some(0),
+                    stdout: format!("{url}\n"),
+                    stderr: String::new(),
+                },
+                None => hgl_ai_build::exec::Out {
+                    code: Some(128),
+                    stderr: "fatal: No such remote 'origin'".into(),
+                    ..Default::default()
+                },
+            });
+        }
         self.inner.git(cwd, args)
     }
     fn prepare(
@@ -354,6 +371,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         fetched: Default::default(),
         fetch: Fetch::Offline,
         asked: Default::default(),
+        origin_url: None,
     };
     let ws = Workspace {
         src: src.display().to_string(),
@@ -409,6 +427,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         fetched: Default::default(),
         fetch: Fetch::CacheMiss,
         asked: Default::default(),
+        origin_url: None,
     };
     let ws = Workspace {
         src: src.display().to_string(),
@@ -448,6 +467,69 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         Some(hgl_ai_build::store::CARGO_CACHE_MISS)
     );
     assert!(d.summary.steps.is_empty());
+}
+
+/// hgl-ai#887: a local run selects a recipe by repository, but its checkout is the
+/// caller's. Another repository's checkout is not run: a compiler recipe in a core
+/// checkout would fail on core's missing manifest and be recorded as a compiler test
+/// failure. The verdict is `not-run` and names both repositories.
+#[test]
+fn a_recipe_is_not_run_in_another_repositorys_checkout() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let ex = OfflineFetch {
+        inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
+        fetched: Default::default(),
+        // If the diagnosis is missing, the fetch passes and the step runs (and fails).
+        fetch: Fetch::NoSources,
+        asked: Default::default(),
+        origin_url: Some("https://forge.example.test/owner/hgl_core.git".into()),
+    };
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"hgl-compiler\"\n[[step]]\nname = \"fmt\"\nrun = \"test -f Cargo.toml\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "hgl-compiler".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let s = d.summary;
+    assert_eq!(
+        s.status,
+        BuildStatus::NotRun,
+        "{}",
+        s.reason.as_deref().unwrap_or_default()
+    );
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-compiler"), "{reason}");
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].
@@ -515,6 +597,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            origin_url: None,
         };
         let ws = Workspace {
             src: src.display().to_string(),

@@ -165,6 +165,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   may omit it. A builder job's summary has `slot`: `warm` when it built in a slot
   its change kept on that builder, `cold` otherwise; the text says which (hgl-ai#1065).
   Shared summaries omit host-local log paths; local status files retain them.
+  A local run compares the checkout's `origin` repository with the repository the
+  build is for and the one its recipe names. A checkout of another repository is
+  `not-run` before any step, naming both, so a missing manifest is not recorded as
+  the recipe repository's failure (hgl-ai#887).
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
   To review a proposed step before changing the gate, an admin, the lander or the controller inspects
   its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
