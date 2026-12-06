@@ -79,6 +79,53 @@ fn concurrent_checkouts_share_a_clone() {
     assert_eq!(wt.lines().count(), 1, "{wt}");
 }
 
+/// hgl-ai#1078: a shared clone whose `core.bare` holds a path rather than a boolean is
+/// refused before any checkout is made from it.
+#[test]
+fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
+    use hgl_ai_build::exec::Prep;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("origin.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    git(root, &["clone", "--quiet", bare.to_str().unwrap(), "seed"]);
+    let seed = root.join("seed");
+    git(&seed, &["checkout", "--quiet", "-b", "main"]);
+    std::fs::write(seed.join("f.txt"), "x\n").unwrap();
+    git(&seed, &["add", "f.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "c"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+    let checkout = |id: &str| Checkout {
+        train_base: Vec::new(),
+        id: id.into(),
+        repo: "demo".into(),
+        url: bare.display().to_string(),
+        head: head.clone(),
+        base: Some("main".into()),
+        issue: 0,
+        shell: false,
+        slot: None,
+    };
+    let ws = ex.prepare(&checkout("20261206-120000-000001")).unwrap();
+    ex.cleanup(&ws).unwrap();
+    let clone = root.join("builder/clones/demo");
+    git(
+        &clone,
+        &[
+            "config",
+            "core.bare",
+            root.join("a/worktree").to_str().unwrap(),
+        ],
+    );
+    match ex.prepare(&checkout("20261206-120000-000002")) {
+        Err(Prep::NotRun(m)) => assert!(m.contains("not a bare repository"), "{m}"),
+        other => panic!("{:?}", other.map(|w| w.src)),
+    }
+}
+
 /// Carbon's second review of #12, finding 8: a step sees every SDK the builder has, not
 /// only the ones it needs (an optional prefix, as `recipes/hgraph.toml` reads).
 #[test]

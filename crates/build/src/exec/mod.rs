@@ -368,6 +368,15 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             return Err(Prep::NotRun(format!("git init: {}", first_line(&o.stderr))));
         }
     }
+    // A shared clone whose `core.bare` is not a boolean (hgl-ai#1078) is refused before
+    // any use: git would read its working tree from the wrong place.
+    let bare = h.git(&clone, &["config", "--type=bool", "--get", "core.bare"])?;
+    if !bare.ok || bare.stdout.trim() != "true" {
+        return Err(Prep::NotRun(format!(
+            "clone of {} is not a bare repository: core.bare is not the boolean true",
+            c.repo
+        )));
+    }
     let origin = h.git(&clone, &["remote", "get-url", "origin"])?;
     let set = if origin.ok && origin.stdout.trim() == c.url {
         Out {
