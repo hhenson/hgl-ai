@@ -124,6 +124,15 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         max: usize,
     ) -> impl Future<Output = Result<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>>
     + Send;
+    /// The first event of `filter` after stream sequence `after`, with its publish time:
+    /// the oldest such event, so a batch pages forward without holding the history.
+    fn event_after(
+        &self,
+        filter: &str,
+        after: u64,
+    ) -> impl Future<
+        Output = Result<Option<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>,
+    > + Send;
     fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     fn main_event(
@@ -360,6 +369,25 @@ impl BusApi for hgl_ai_bus::Bus {
                     .map(|event| (m.seq, m.time, event))
             })
             .collect())
+    }
+    async fn event_after(
+        &self,
+        filter: &str,
+        after: u64,
+    ) -> Result<Option<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
+        // A malformed retained row is skipped, as `event tail` skips one, so it cannot
+        // hide the valid events after it.
+        let mut after = after;
+        loop {
+            let Some(message) = self.event_next(filter, after).await? else {
+                return Ok(None);
+            };
+            after = message.seq;
+            match serde_json::from_slice::<hgl_ai_proto::Event>(&message.payload) {
+                Ok(event) => return Ok(Some((message.seq, message.time, event))),
+                Err(e) => tracing::warn!(seq = message.seq, "skipping a malformed event: {e}"),
+            }
+        }
     }
     async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
         hgl_ai_bus::Bus::precheck_rules_get(self).await

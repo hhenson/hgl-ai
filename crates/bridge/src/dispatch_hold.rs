@@ -159,10 +159,16 @@ impl<B: BusApi> Bridge<B> {
     }
 }
 
-/// The notes a seat loop keeps without a turn: pending, deferred and the tick batch.
+/// The notes a seat loop keeps without a turn: pending, deferred, the tick batch and
+/// reports waiting for their failed event to be published.
 fn queued<D: DeliveryApi>(st: &SeatState<D>) -> u64 {
     let mut seqs: BTreeSet<u64> = st.pending.iter().map(|d| d.seq()).collect();
     seqs.extend(st.deferred.iter().map(|(d, _)| d.seq()));
     seqs.extend(st.tick_batch.keys().copied());
+    seqs.extend(
+        st.failed_reports
+            .iter()
+            .flat_map(|r| r.deliveries.iter().map(|d| d.seq())),
+    );
     seqs.len() as u64
 }

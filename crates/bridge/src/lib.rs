@@ -89,6 +89,9 @@ pub struct Options {
     /// The passing causes a failed run is retried for (hgl-ai#1023): nothing else is
     /// retried. An empty table fails a run at once with its `failed` event.
     pub retry: Vec<hgl_ai_config::RetryRule>,
+    /// Most failed events one controller batch carries. The next batch takes the rest
+    /// oldest first, so a spike is paged rather than dropped (hgl-ai#1023).
+    pub controller_failed_max: usize,
     /// First retry of a tree that could not be prepared; it doubles, to 16 times this.
     pub prep_retry: Duration,
     /// Retry of a seat refused for quota with no binding left to move to.
@@ -142,6 +145,7 @@ impl Options {
             fetch_wait: Duration::from_secs(30),
             nak_delay: Duration::from_secs(15),
             retry: cfg.bridge.retry.clone(),
+            controller_failed_max: failure::CONTROLLER_BATCH_MAX,
             prep_retry: Duration::from_secs(60),
             quota_retry: Duration::from_secs(600),
             hub_retry: Duration::from_secs(15),
@@ -461,6 +465,9 @@ struct SeatState<D> {
     release: inbox_record::ReleaseRecord,
     /// Deliveries done with, waiting for their release decision and watchdog record update.
     releasing: Vec<inbox_record::PendingRelease<D>>,
+    /// Failed runs whose `failed` event the hub has not confirmed yet: their notes are
+    /// held, not settled, until the event is published (hgl-ai#1023, r14 P1).
+    failed_reports: Vec<FailedReport<D>>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -483,6 +490,7 @@ impl<D> SeatState<D> {
             watch: Default::default(),
             release: Default::default(),
             releasing: Vec::new(),
+            failed_reports: Vec::new(),
             running: None,
             busy: HashMap::new(),
             deferred: Vec::new(),
@@ -491,6 +499,17 @@ impl<D> SeatState<D> {
             hold_deferred: Default::default(),
         }
     }
+}
+
+/// A failed run's event and the notes it will settle. The notes stay unacknowledged
+/// until the hub confirms the publish, so a transient hub error cannot lose the
+/// controller's notification (hgl-ai#1023, r14 P1). Across a restart the notes redeliver
+/// and the run republishes the same final event id, which the hub deduplicates.
+struct FailedReport<D> {
+    event: hgl_ai_proto::Event,
+    deliveries: Vec<Arc<D>>,
+    /// When to try the publish again.
+    retry_at: Instant,
 }
 
 /// A turn in flight in a seat loop.
@@ -990,6 +1009,7 @@ impl<B: BusApi> Bridge<B> {
                 None
             };
             let due = st.deferred.iter().map(|(_, t)| *t).min();
+            let report_due = st.failed_reports.iter().map(|r| r.retry_at).min();
             let release_due = if seat.cfg.headless && !forced && !stopping {
                 st.release.retry_at
             } else {
@@ -1048,6 +1068,9 @@ impl<B: BusApi> Bridge<B> {
                 _ = tokio::time::sleep_until(release_due.unwrap_or_else(Instant::now)), if release_due.is_some() => {
                     self.tick_release_retry(seat, &mut st).await;
                 }
+                _ = tokio::time::sleep_until(report_due.unwrap_or_else(Instant::now)), if report_due.is_some() && !stopping => {
+                    self.flush_failed_reports(seat, &mut st).await;
+                }
                 // A note newer than the end retires the removal (hgl-ai#872); one still
                 // in the stream or the channel cannot be seen before the inbox hands it
                 // over, so a pass asks for the drain first and removes nothing before it
@@ -1077,7 +1100,12 @@ impl<B: BusApi> Bridge<B> {
             .drain(..)
             .chain(st.deferred.drain(..).map(|(d, _)| d))
             .chain(st.tick_batch.into_values())
-            .chain(st.releasing.drain(..).map(|r| r.delivery));
+            .chain(st.releasing.drain(..).map(|r| r.delivery))
+            .chain(
+                st.failed_reports
+                    .drain(..)
+                    .flat_map(|r| r.deliveries.into_iter()),
+            );
         let nak_delay = if matches!(*control.borrow(), RunState::Handover(_)) {
             Duration::ZERO
         } else {

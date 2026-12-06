@@ -650,6 +650,152 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
     stop_paused(tx, j).await;
 }
 
+/// hgl-ai#1023 r14 7038 P1: the final `failed` event is published before the notes are
+/// settled. A transient publish failure leaves them unacknowledged; the event is retried
+/// with the same id, and only its confirmation settles the run (which is not rerun).
+#[tokio::test(start_paused = true)]
+async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(50);
+    h.script("codex", "echo boom >&2; exit 2");
+    h.bus.fail_event_publishes(1);
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
+    );
+    paused_until("the turn failed without a published event", || {
+        h.calls("codex").len() == 1 && h.bus.failed_events().is_empty()
+    })
+    .await;
+    settle(Duration::from_millis(20)).await;
+    assert!(
+        h.bus.events(a).is_empty(),
+        "the note is not settled before its failed event is confirmed"
+    );
+    paused_until("the event published and the note settled", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(
+        h.calls("codex").len(),
+        1,
+        "the run is not repeated to publish"
+    );
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023 r14 7038 P1: when the publish commits but its reply is lost, the bridge
+/// holds the note; after a restart the note redelivers, the rerun publishes the same
+/// final event id (the hub drops it), and then settles.
+#[tokio::test(start_paused = true)]
+async fn a_lost_failed_event_publish_reply_is_deduped_across_a_restart() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_secs(3600);
+    h.opts.nak_delay = Duration::from_millis(10);
+    h.script("codex", "echo boom >&2; exit 2");
+    h.bus.lose_event_publish_replies(1);
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 9, "[claude] Assign: demo#9 Nine"),
+    );
+    paused_until("the event committed and its reply was lost", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a).is_empty()
+    })
+    .await;
+    stop_paused(tx, j).await;
+
+    // The held note is handed back; the rerun's publish is the same id and is dropped.
+    h.opts.hub_retry = Duration::from_millis(50);
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("the rerun settled after the deduplicated publish", || {
+        h.calls("codex").len() == 2 && h.bus.events(a).last() == Some(&Ev::Ack)
+    })
+    .await;
+    assert_eq!(
+        h.bus.failed_events().len(),
+        1,
+        "one report stands by its stable id"
+    );
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023 r14 7038 P3: a controller batch carries the oldest failed events first,
+/// pages the rest into the next batch, and says when more follow.
+#[tokio::test(start_paused = true)]
+async fn a_controller_batch_pages_failed_events_oldest_first() {
+    let mut h = harness();
+    let mut controller = h.cfg.seats[0].clone();
+    controller.name = seat("claude");
+    controller.role = Role::Controller;
+    controller.headless = true;
+    h.cfg.seats.push(controller);
+    h.cfg.validate().unwrap();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.opts.controller_failed_max = 2;
+    h.bus.set_state(
+        "failed.seen.claude",
+        "{\"seq\":0,\"at\":\"2026-01-01T00:00:00Z\"}",
+    );
+    for (id, issue) in [
+        ("w5-failed-a", 40),
+        ("w5-failed-b", 41),
+        ("w5-failed-c", 42),
+    ] {
+        h.bus.push_event(hgl_ai_proto::Event {
+            v: hgl_ai_proto::EVENT_VERSION,
+            id: id.into(),
+            at: "20261206T120000Z".into(),
+            by: "w5".into(),
+            kind: hgl_ai_proto::EventKind::Failed,
+            repo: Some("demo".into()),
+            commit: None,
+            task: Some(hgl_ai_proto::EventTask {
+                repo: "demo".into(),
+                issue,
+            }),
+            note: None,
+            ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+            progress: Some("two files edited".into()),
+            retry: None,
+        });
+    }
+    let (tx, j) = h.start(&["claude"]);
+    let q1 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: first"),
+    );
+    paused_until("the first controller turn acked", || {
+        h.bus.events(q1) == [Ev::Ack]
+    })
+    .await;
+    let first = &h.calls("codex")[0].stdin;
+    for part in ["`w5-failed-a`", "`w5-failed-b`"] {
+        assert!(first.contains(part), "{part}: {first}");
+    }
+    assert!(!first.contains("w5-failed-c"), "the third waits: {first}");
+    assert!(
+        first.contains("more failed events follow in the next batch"),
+        "{first}"
+    );
+    let cursor = h.bus.state("failed.seen.claude").unwrap();
+    assert!(cursor.contains("\"seq\":2"), "{cursor}");
+
+    let q2 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 7, "[claude] Question: second"),
+    );
+    paused_until("the second controller turn acked", || {
+        h.bus.events(q2) == [Ev::Ack]
+    })
+    .await;
+    let second = &h.calls("codex")[1].stdin;
+    assert!(second.contains("`w5-failed-c`"), "{second}");
+    assert!(!second.contains("w5-failed-a"), "{second}");
+    stop_paused(tx, j).await;
+}
+
 /// hgl-ai#15: a `build` note at an agent seat starts no turn; it is terminated and its
 /// sender told.
 #[tokio::test(start_paused = true)]

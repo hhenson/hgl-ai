@@ -459,6 +459,42 @@ async fn a_failed_run_event_carries_its_task_note_and_progress(layout: Layout) {
     assert_eq!(admin.event_find("w5-failed-bare").await.unwrap(), None);
 }
 
+/// A reader pages events forward by sequence (`event_next`, hgl-ai#1023): the first
+/// event of a subject after a sequence, in order, with no event skipped or re-read.
+async fn an_event_is_read_forward_by_sequence(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let subject = EventKind::Failed.subject();
+    let mut seqs = Vec::new();
+    for id in ["w5-page-1", "w5-page-2", "w5-page-3"] {
+        seqs.push(
+            admin
+                .publish_hub_event(&event(id, EventKind::Failed))
+                .await
+                .unwrap()
+                .seq,
+        );
+    }
+    let mut from = 0;
+    let mut read = Vec::new();
+    while let Some(row) = admin.event_next(&subject, from).await.unwrap() {
+        from = row.seq;
+        read.push(row.seq);
+        assert!(
+            serde_json::from_slice::<Event>(&row.payload).is_ok(),
+            "a read row is an event"
+        );
+    }
+    assert_eq!(read, seqs, "oldest first, once each");
+    assert!(
+        admin.event_next(&subject, seqs[2]).await.unwrap().is_none(),
+        "nothing after the last event"
+    );
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     provision_makes_the_events_stream,
     provision_makes_the_responders_durables,
@@ -469,4 +505,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     an_event_waits_for_an_away_responder_and_is_delivered_once,
     an_away_event_survives_a_hub_restart,
     a_failed_run_event_carries_its_task_note_and_progress,
+    an_event_is_read_forward_by_sequence,
 } }

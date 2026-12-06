@@ -1331,6 +1331,7 @@ impl<B: BusApi> Bridge<B> {
                 controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
                 failed_events: &failed_events,
+                controller_failed_max: self.opts.controller_failed_max,
             },
             &items,
         );

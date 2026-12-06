@@ -244,6 +244,7 @@ fn triage_prompt(t: &TriageItem, model: &Model, coord: &Seat) -> String {
         controller_runbook: None,
         status_post_secs: None,
         failed_events: &[],
+        controller_failed_max: 0,
         work: None,
     };
     let mut s = prompt::build(&ctx, &[(0, 1, &note)]);

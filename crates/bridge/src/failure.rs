@@ -32,22 +32,17 @@ pub(crate) fn cursor_key(seat: &Seat) -> String {
     format!("{CURSOR_PREFIX}.{seat}")
 }
 
-/// The cursor to read from: the stored one, or a bounded bootstrap window.
-pub(crate) fn cursor_start(stored: Option<&str>, now: DateTime<Utc>) -> (u64, DateTime<Utc>) {
-    stored
-        .and_then(|v| serde_json::from_str::<Cursor>(v).ok())
-        .map_or((0, now - BOOTSTRAP), |c| (c.seq, c.at))
-}
-
 /// The state value that records `seq`/`at` as read.
 pub(crate) fn cursor_json(seq: u64, at: DateTime<Utc>) -> String {
     serde_json::to_string(&Cursor { seq, at }).expect("the cursor encodes")
 }
 
 impl<B: BusApi> Bridge<B> {
-    /// The failed events a controller's turn carries (hgl-ai#1023): those published after
-    /// the cursor its last clean turn left. A failed turn leaves the cursor, so the same
-    /// events wait for the next batch; the event id lets the controller skip a duplicate.
+    /// The failed events a controller's turn carries (hgl-ai#1023): the oldest ones after
+    /// the cursor its last clean turn left, up to the batch bound. A failed turn leaves
+    /// the cursor, so the same events wait for the next batch; the event id lets the
+    /// controller skip a duplicate. With no cursor, the oldest of a bounded bootstrap
+    /// window is carried, so nothing inside that window is skipped.
     pub(super) async fn controller_failed_events(
         &self,
         seat: &Seat,
@@ -56,30 +51,70 @@ impl<B: BusApi> Bridge<B> {
         let stored = match self.bus.state_get(&key).await {
             Ok(value) => value,
             Err(e) => {
-                tracing::warn!(%seat, "reading the controller's failed-event cursor: {e}; replaying the bootstrap window");
+                tracing::warn!(%seat, "reading the controller's failed-event cursor: {e}; reading the bootstrap window from its start");
                 None
             }
         };
-        let (after, since) = cursor_start(stored.as_deref(), Utc::now());
-        match self
-            .bus
-            .history_events(&EventKind::Failed.subject(), since, CONTROLLER_BATCH_MAX)
-            .await
-        {
-            Ok(rows) => rows
-                .into_iter()
-                .filter(|(seq, _, _)| *seq > after)
-                .collect(),
-            Err(e) => {
-                tracing::warn!(%seat, "reading failed events for the controller: {e}");
-                Vec::new()
+        let cursor = stored
+            .as_deref()
+            .and_then(|v| serde_json::from_str::<Cursor>(v).ok());
+        match cursor {
+            Some(cursor) => self.failed_events_after(cursor.seq).await,
+            None => {
+                // The oldest of the window, not the newest: a batch is paged forward by
+                // its cursor, so every event in the window is carried exactly once.
+                let since = Utc::now() - BOOTSTRAP;
+                match self
+                    .bus
+                    .history_events(&EventKind::Failed.subject(), since, usize::MAX)
+                    .await
+                {
+                    Ok(mut rows) => {
+                        rows.truncate(self.opts.controller_failed_max);
+                        rows
+                    }
+                    Err(e) => {
+                        tracing::warn!(%seat, "reading failed events for the controller: {e}");
+                        Vec::new()
+                    }
+                }
             }
         }
     }
+
+    /// The oldest failed events after `after`, up to the batch bound, read by sequence so
+    /// a long absence pages forward instead of dropping the older events. A read error
+    /// keeps what was already read; the next batch asks again from the last sequence.
+    async fn failed_events_after(&self, after: u64) -> Vec<(u64, DateTime<Utc>, Event)> {
+        let mut out = Vec::new();
+        let mut from = after;
+        while out.len() < self.opts.controller_failed_max {
+            match self
+                .bus
+                .event_after(&EventKind::Failed.subject(), from)
+                .await
+            {
+                Ok(Some(row)) => {
+                    from = row.0;
+                    out.push(row);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!(
+                        after = from,
+                        "reading failed events for the controller: {e}"
+                    );
+                    break;
+                }
+            }
+        }
+        out
+    }
 }
 
-/// The prompt section of a controller's failed events, empty when there are none.
-pub(crate) fn batch_lines(events: &[(u64, DateTime<Utc>, Event)]) -> String {
+/// The prompt section of a controller's failed events, empty when there are none. When
+/// the batch is full, it says the rest follow in the next batch.
+pub(crate) fn batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize) -> String {
     use std::fmt::Write as _;
     if events.is_empty() {
         return String::new();
@@ -89,6 +124,12 @@ pub(crate) fn batch_lines(events: &[(u64, DateTime<Utc>, Event)]) -> String {
          move it to another seat, or block it. An event marked `retrying` needs no answer \
          unless it later fails finally; skip an event id you have already answered.\n",
     );
+    if events.len() >= max {
+        let _ = writeln!(
+            s,
+            "This batch carries the oldest {max}; more failed events follow in the next batch."
+        );
+    }
     for (seq, at, event) in events {
         let _ = write!(s, "- `{}` at {}", event.id, at.to_rfc3339());
         let _ = write!(s, ", seat `{}`", event.by);
@@ -152,7 +193,10 @@ pub(crate) fn failed_event(
 ) -> Event {
     Event {
         v: hgl_ai_proto::EVENT_VERSION,
-        id: event_id(&failure.turn_id, seat, note_seq),
+        id: match retry {
+            Some((_, attempt)) => retry_event_id(seat, note_seq, attempt),
+            None => final_event_id(&failure.turn_id, seat, note_seq),
+        },
         at: hgl_ai_proto::utc_now_stamp(),
         by: seat.to_string(),
         kind: failure.ending.event().kind(),
@@ -178,28 +222,42 @@ pub(crate) fn failed_event(
     }
 }
 
-/// A stable event id for the run: the turn's own id and the note it handled. The turn id
-/// names one turn across a retried publish; a later attempt is a new turn and a new id.
-/// The id stays inside [`EVENT_ID_MAX`] for any valid host and seat name.
-pub(crate) fn event_id(turn_id: &str, seat: &Seat, note_seq: u64) -> String {
-    let base = if turn_id.is_empty() {
-        // A turn task that panicked before it named itself: the seat, the note and now.
-        format!(
-            "{}-{}-failed-{note_seq}",
-            hgl_ai_proto::utc_now_stamp(),
-            seat
-        )
+/// The id of the final failure report of the note at `note_seq`: stable across a rerun or
+/// a restart, so a republication after a lost reply is dropped by the hub (r14 P1). The
+/// note's stream sequence names one handled note; a restart of the task carries a new
+/// note and a new sequence. A turn without a note adds its turn id.
+pub(crate) fn final_event_id(turn_id: &str, seat: &Seat, note_seq: u64) -> String {
+    let base = if note_seq == 0 {
+        format!("{seat}-{turn_id}-failed")
     } else {
-        format!("{turn_id}-failed-{note_seq}")
+        format!("{seat}-{note_seq}-failed")
     };
+    bounded_event_id(base)
+}
+
+/// The id of a retried attempt's report: the note, the rule application and the attempt.
+/// Distinct from the final report's id, and stable for the same attempt.
+pub(crate) fn retry_event_id(seat: &Seat, note_seq: u64, attempt: u32) -> String {
+    bounded_event_id(format!("{seat}-{note_seq}-failed-r{attempt}"))
+}
+
+/// Keep an id inside [`EVENT_ID_MAX`]. Valid seat names bound these ids far below it; a
+/// longer turn id still keeps its stamp and its unique tail.
+fn bounded_event_id(base: String) -> String {
     if base.len() <= EVENT_ID_MAX {
         return base;
     }
-    // Valid host and seat names bound a turn id below the limit; a test or a future
-    // caller can still pass a longer one. Keep the stamp and the unique tail.
     let keep = EVENT_ID_MAX - 17;
-    let tail = &base[base.len() - keep..];
-    format!("{}-{tail}", &base[..16])
+    let tail: String = base
+        .chars()
+        .rev()
+        .take(keep)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let stamp: String = base.chars().take(16).collect();
+    format!("{stamp}-{tail}")
 }
 
 /// The cause's name as the rule table writes it (`network`, `rate-limit`, `spawn`).
@@ -216,24 +274,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_ids_are_bounded_and_distinct_per_turn() {
+    fn final_event_ids_are_stable_across_a_rerun_and_retries_are_distinct() {
         let seat = Seat::new("w21").unwrap();
-        let a = event_id("20261206T120000Z-build-1-w21-4242-7", &seat, 41);
-        assert!(a.len() <= EVENT_ID_MAX);
-        assert!(a.ends_with("-failed-41"));
-        assert_ne!(
-            a,
-            event_id("20261206T120000Z-build-1-w21-4242-8", &seat, 41)
-        );
+        // The final report of a note has one id whatever turn republishes it: a lost
+        // reply or a restart must not create a second report.
+        let a = final_event_id("20261206T120000Z-build-1-w21-4242-7", &seat, 41);
+        let b = final_event_id("20261206T120100Z-build-1-w21-4242-8", &seat, 41);
+        assert_eq!(a, b);
+        assert_eq!(a, "w21-41-failed");
+        // Attempt reports name their attempt, and differ from the final report.
+        let r1 = retry_event_id(&seat, 41, 1);
+        let r2 = retry_event_id(&seat, 41, 2);
+        assert_ne!(r1, r2);
+        assert_ne!(r1, a);
+        assert_eq!(r2, "w21-41-failed-r2");
+        // A turn without a note keeps the turn id, bounded.
         let long = format!(
             "{}-{}-{}-9",
             "20261206T120000Z",
             "h".repeat(32),
             "s".repeat(32)
         );
-        let id = event_id(&long, &seat, u64::MAX);
+        let id = final_event_id(&long, &seat, 0);
         assert!(id.len() <= EVENT_ID_MAX, "{id}");
-        assert!(id.starts_with("20261206T120000Z-"));
+        assert!(id.starts_with("w21-"));
         assert_eq!(
             cause_name(hgl_ai_config::RetryCause::RateLimit),
             "rate-limit"

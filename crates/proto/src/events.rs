@@ -306,8 +306,8 @@ impl Event {
                 if ending.kind() != self.kind {
                     return Err(ProtoError::Note(format!(
                         "a `{}` ending is published as `{}`",
-                        self.kind,
-                        ending.kind()
+                        ending.kind(),
+                        self.kind
                     )));
                 }
                 if let EventEnding::StartFailed { why } = ending
@@ -546,10 +546,15 @@ mod tests {
             failed
         );
 
-        // The ending kind decides the event kind, and both must be present.
+        // The ending kind decides the event kind, and both must be present. The
+        // diagnostic names the ending's kind first, then the event's.
         let mut e = event(EventKind::Failed);
         e.ending = Some(EventEnding::AllowanceSpent);
-        assert!(e.check().unwrap_err().to_string().contains("published as"));
+        let err = e.check().unwrap_err().to_string();
+        assert!(
+            err.contains("a `allowance-spent` ending is published as `failed`"),
+            "{err}"
+        );
         e.ending = None;
         assert!(
             e.check()

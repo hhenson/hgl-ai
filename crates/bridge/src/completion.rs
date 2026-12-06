@@ -523,14 +523,16 @@ impl<B: BusApi> Bridge<B> {
             .filter(|rule| attempt <= rule.count)
             .map(|rule| (rule, attempt));
         let event = crate::failure::failed_event(seat.name(), &failure, note_seq, retry);
-        if let Err(e) = self.bus.publish_event(&event).await {
-            tracing::error!(
-                target: "hgl_ai_bridge",
-                seat = %seat.name(), seq = note_seq, "publishing the failed event: {e}; the run is still settled"
-            );
-        }
         match retry {
             Some((rule, _)) => {
+                // A retried attempt publishes its event best-effort: the note is not
+                // settled, and the next attempt reports again if this one is lost.
+                if let Err(e) = self.bus.publish_event(&event).await {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(), seq = note_seq, "publishing the retry's failed event: {e}"
+                    );
+                }
                 for d in newest(ds.to_vec()) {
                     if let Err(e) = d.nak(rule.wait()).await {
                         tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq = d.seq(), "holding the note for its retry: {e}");
@@ -538,11 +540,71 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             None => {
-                // The controller answers a failed run with a new note; the one that ran
-                // is settled, so a lost settlement cannot run it a second time.
-                let releases = newest(ds.to_vec()).into_iter().map(PendingRelease::ack);
-                self.release(seat, st, releases).await;
+                // The controller answers a failed run with a new note. Publish first:
+                // the notes stay unacknowledged until the hub confirms the event, so a
+                // transient hub error cannot settle them without the notification
+                // (hgl-ai#1023, r14 P1). A restart redelivers them and the rerun
+                // republishes the same final event id, deduplicated by the hub.
+                match self.bus.publish_event(&event).await {
+                    Ok(()) => {
+                        let releases = newest(ds.to_vec()).into_iter().map(PendingRelease::ack);
+                        self.release(seat, st, releases).await;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            target: "hgl_ai_bridge",
+                            seat = %seat.name(), seq = note_seq,
+                            "publishing the failed event: {e}; its notes stay held until the hub confirms it"
+                        );
+                        st.failed_reports.push(FailedReport {
+                            event,
+                            deliveries: newest(ds.to_vec()),
+                            retry_at: Instant::now() + self.opts.hub_retry,
+                        });
+                    }
+                }
             }
+        }
+    }
+
+    /// Retry the failed events whose hub publish did not confirm. On confirmation, the
+    /// holdings' notes are released; on failure the publish is tried again after
+    /// `hub_retry`. The same event id is reused, so a duplicate is dropped by the hub.
+    pub(super) async fn flush_failed_reports(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) {
+        if st.failed_reports.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut keep = Vec::new();
+        let mut releases = Vec::new();
+        for mut report in std::mem::take(&mut st.failed_reports) {
+            if report.retry_at > now {
+                keep.push(report);
+                continue;
+            }
+            match self.bus.publish_event(&report.event).await {
+                Ok(()) => {
+                    releases.extend(report.deliveries.into_iter().map(PendingRelease::ack));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(), event = %report.event.id,
+                        "the failed event is still unpublished: {e}; trying again in {:?}",
+                        self.opts.hub_retry
+                    );
+                    report.retry_at = now + self.opts.hub_retry;
+                    keep.push(report);
+                }
+            }
+        }
+        st.failed_reports = keep;
+        if !releases.is_empty() {
+            self.release(seat, st, releases).await;
         }
     }
 

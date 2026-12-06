@@ -137,15 +137,23 @@ in numeric order.
     failed this time): the bridge publishes one `failed` event at once
     (hgl-ai#1023, `design/components/seats.md` 6): the seat, its task, the note,
     how it ended (`crashed` with the exit status, or the `limit` that stopped
-    it) and the progress so far. The run's notes are then settled, not retried.
-    The controller reads the event in its batch and answers for the task: run it
-    again, move it to another seat, or block it.
+    it) and the progress so far. The event is published *before* the run's notes
+    are settled; while the hub does not confirm the publish they stay held
+    unacknowledged, and the publish is retried with the same event id (a
+    restart redelivers the notes, and the rerun's report carries the same final
+    id, which the hub drops). Once confirmed, the notes are settled, not
+    retried. The controller reads the event in its batch and answers for the
+    task: run it again, move it to another seat, or block it. The batch carries
+    the oldest events first; when it is full the rest follow in the next batch.
   - *Written retry*: a failed run is retried only for a passing cause the
     configuration writes in a `[[bridge.retry]]` row (`network`, `rate-limit` or
     `spawn`), at most the rule's `count` times after the first attempt and after
-    its `wait` (the hub's delivery count bounds the retries, across a restart
-    too). Every attempt publishes its `failed` event; only the last one has no
-    `retry` field. A crash, a limit or any cause no row names is never retried.
+    its `wait`. The batch's greatest hub delivery count bounds the retries,
+    across a restart too; any redelivery spends that budget, including a
+    shutdown hand-back, a restart or a held preparation, not only a classified
+    failure. Every attempt publishes its `failed` event; only the last one has
+    no `retry` field. A crash, a limit or any cause no row names is never
+    retried.
   - A turn that can never start (the CLI is missing, or the command line is over
     the system's limit) is not retried: the bridge sends `term` and tells the
     controller which notes it dropped.
@@ -1287,11 +1295,13 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
   (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
   `attempt`, `count`, `wait_secs`). An `allowance-spent` event carries
   `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
-  A `failed` or `allowance-spent` event without its ending is refused.
+  A `failed` or `allowance-spent` event without its ending is refused. A note's final
+  report has the stable id `<seat>-<seq>-failed`, so republishing it after a lost
+  reply is dropped; a retried attempt's report adds `-r<attempt>`.
 
   ```json
   {
-    "v": 1, "id": "20261206T120000Z-build-1-w5-4242-7-failed-41",
+    "v": 1, "id": "w5-41-failed-r1",
     "at": "20261206T120000Z", "by": "w5", "kind": "failed", "repo": "demo",
     "task": {"repo": "demo", "issue": 40},
     "note": {"seq": 41, "kind": "assign", "from": "controller"},
