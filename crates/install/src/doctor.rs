@@ -1195,7 +1195,23 @@ pub async fn run_with(
             } else {
                 format!("`{}`", service::start_hint(sys, s))
             };
+            // hgl-ai#1195: the other unit of the pair serves; the fix adopts it, never
+            // starts the selected one beside it.
+            let mismatch = (!use_system && st == State::Stopped)
+                .then(|| service::slot_mismatch(sys, s))
+                .flatten();
             out.push(match st {
+                State::Stopped if mismatch.is_some() => {
+                    let m = mismatch.as_ref().expect("checked");
+                    Check::warn(
+                        name,
+                        format!(
+                            "running ({}); the selection names {}, which is not running",
+                            m.running, m.selected
+                        ),
+                        "`hgl-ai client start` selects the running unit and starts no second one",
+                    )
+                }
                 State::Running => Check::ok(
                     name,
                     if use_system {
@@ -1255,8 +1271,12 @@ pub async fn run_with(
                     crate::system::LOG_UPGRADE,
                 ));
             }
-            if st == State::Running && matches!(s, Service::Bridge | Service::Builder) {
-                let pid = if use_system {
+            if (st == State::Running || mismatch.is_some())
+                && matches!(s, Service::Bridge | Service::Builder)
+            {
+                let pid = if let Some(m) = &mismatch {
+                    m.running_pid
+                } else if use_system {
                     systemd_main_pid(sys, &s.unit())
                 } else {
                     service::running_pid(sys, s)
@@ -3522,6 +3542,93 @@ base = "https://api.kimi.example.test/coding/v1"
             Level::Fail
         );
         assert!(cs.iter().any(|c| c.name == "console credential"));
+    }
+
+    /// hgl-ai#1195: with the unselected unit serving and the selected one idle, doctor
+    /// warns and its fix adopts the running unit; it never suggests starting a second one
+    /// while one runs. Selected x running, for the bridge's pair.
+    #[tokio::test]
+    async fn doctor_never_fixes_a_slot_mismatch_by_starting_a_second_unit() {
+        let (first, next) = ("hgl-ai-bridge.service", "hgl-ai-bridge-next.service");
+        for selected in ["a", "b"] {
+            // A unit stopping is not a unit to start beside the serving one.
+            for (a_state, b_state) in [
+                ("inactive", "inactive"),
+                ("active", "inactive"),
+                ("inactive", "active"),
+                ("active", "active"),
+                ("deactivating", "active"),
+                ("active", "deactivating"),
+                ("deactivating", "inactive"),
+                ("deactivating", "deactivating"),
+            ] {
+                let (a_up, b_up) = (a_state == "active", b_state == "active");
+                let d = tempfile::tempdir().unwrap();
+                let f = healthy(d.path());
+                let unit = service::unit_path(&f.env, Service::Bridge);
+                f.write(&unit.with_file_name(next), b"", 0o644).unwrap();
+                f.write(
+                    &unit.with_file_name("hgl-ai-bridge.slot"),
+                    format!("{selected}\n").as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+                f.on(move |c| {
+                    let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                    match (c.program.as_str(), a.as_slice()) {
+                        (_, ["auth", "status", "--json"]) => {
+                            Output::success(r#"{"loggedIn": true}"#)
+                        }
+                        (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                        ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
+                        ("id", _) => Output::success("1000\n"),
+                        ("loginctl", _) => Output::success("yes\n"),
+                        ("systemctl", [_, "is-active", u]) => {
+                            let state = if *u == first { a_state } else { b_state };
+                            // systemctl prints the state, and exits 3 when not active.
+                            Output {
+                                code: Some(if state == "active" { 0 } else { 3 }),
+                                stdout: format!("{state}\n"),
+                                ..Output::default()
+                            }
+                        }
+                        ("df", _) => Output::success(DF),
+                        _ => Output::success(""),
+                    }
+                });
+                let cs = run(&f, &FakeHub::up()).await;
+                let c = cs
+                    .iter()
+                    .find(|c| c.name == "service bridge")
+                    .unwrap_or_else(|| panic!("no service bridge: {cs:?}"));
+                let (sel_unit, sel_up, other_unit, other_up) = if selected == "a" {
+                    (first, a_up, next, b_up)
+                } else {
+                    (next, b_up, first, a_up)
+                };
+                let fix = c.fix.clone().unwrap_or_default();
+                match (sel_up, other_up) {
+                    (true, _) => assert_eq!(c.level, Level::Ok, "{c:?}"),
+                    (false, true) => {
+                        assert_eq!(c.level, Level::Warn, "{c:?}");
+                        assert!(
+                            c.detail.contains(&format!("running ({other_unit}")),
+                            "{c:?}"
+                        );
+                        assert!(c.detail.contains(sel_unit), "{c:?}");
+                        assert_eq!(
+                            fix,
+                            "`hgl-ai client start` selects the running unit and starts no second one"
+                        );
+                        assert!(!fix.contains("systemctl") && !fix.contains(".service"));
+                    }
+                    (false, false) => {
+                        assert_eq!(c.level, Level::Fail, "{c:?}");
+                        assert_eq!(fix, format!("`systemctl --user start {sel_unit}`"));
+                    }
+                }
+            }
+        }
     }
 
     /// The client user of a hub host: its configuration (`client install`) names no
