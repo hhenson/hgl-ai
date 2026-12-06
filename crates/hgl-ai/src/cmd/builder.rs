@@ -61,6 +61,12 @@ enum Cmd {
     Resume { label: String },
 }
 
+fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
+    cfg.resolve_forge_repo(repo)
+        .map(|resolved| resolved.clone_url)
+        .unwrap_or_else(|_| cfg.github.clone_url_for(repo))
+}
+
 /// GitHub's word on whether a pull request is merged or closed, which alone lets a builder
 /// purge its verdict keys (BUILD-15). `None` (keys go by age only) where `gh` cannot read
 /// GitHub here. Not asked while `HGL_STATE/hold` holds: it can wait.
@@ -378,7 +384,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             for conn in lanes.iter().filter_map(|l| l.conn.as_ref()) {
                 conn.route_via(router.clone());
             }
-            let github = cfg.github.clone();
+            let config = cfg.clone();
             let bus = Arc::new(bus);
             let pr_ended = if cfg.builder.image_digest.is_none() {
                 pr_ended(&cfg, bus.clone()).await
@@ -386,7 +392,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 None
             };
             let settings = Settings {
-                clone_url: Arc::new(move |r: &str| github.clone_url_for(r)),
+                clone_url: Arc::new(move |r: &str| configured_clone_url(&config, r)),
                 toolchains: cfg.builder.toolchains.clone(),
                 heartbeat: service::HEARTBEAT,
                 verdict_write_denial,
@@ -595,6 +601,29 @@ mod tests {
         );
         let e = sdk_check(&sdk).unwrap_err().to_string();
         assert!(e.contains("[builder.sdk] missing"), "{e}");
+    }
+
+    #[test]
+    fn checkout_urls_come_from_the_resolved_forge_profile() {
+        let mut cfg: hgl_ai_config::Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "main"
+[forge.profiles.main]
+provider = "forgejo"
+owner = "acme"
+web_base = "https://forge.example.test/root"
+api_base = "https://forge.example.test/root/api/v1"
+clone_url = "https://forge.example.test/root/{owner}/{repo}.git"
+"#,
+        )
+        .unwrap();
+        cfg.github.repos.push("demo".into());
+        assert_eq!(
+            configured_clone_url(&cfg, "demo"),
+            "https://forge.example.test/root/acme/demo.git"
+        );
     }
 
     /// hgl-ai#559 review (r5 4): with no local builder and every remote refused, the
