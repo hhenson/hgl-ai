@@ -1625,7 +1625,7 @@ fn github_defaults_check(text: &str, cfg: &Config) -> Check {
         .as_ref()
         .is_some_and(|forge| forge.default_profile.is_some() || !cfg.github.repos.is_empty())
         && cfg.resolve_forge_repos().is_ok();
-    let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
+    let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate"]
         .into_iter()
         .filter(|key| {
             github.and_then(|g| g.get(key)).is_none() && (*key != "owner" || !forge_supplies_owner)
@@ -1878,7 +1878,7 @@ mod tests {
         let cfg: Config = toml::from_str(minimal).unwrap();
         let check = github_defaults_check(minimal, &cfg);
         assert_eq!(check.level, Level::Warn);
-        assert!(check.detail.contains("owner") && check.detail.contains("pins"));
+        assert!(check.detail.contains("owner") && !check.detail.contains("pins"));
 
         let example = format!(
             "{minimal}{}",
