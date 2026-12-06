@@ -210,16 +210,19 @@ impl Dialect {
     /// symlink) at any depth is removed as the link it is: `Remove-Item -Recurse` would
     /// delete through a nested one (hgl-ai#1160, hgl-ai#1181).
     ///
-    /// PowerShell ends with its last statement's status: a `Get-Item` that found nothing
-    /// leaves it failed though silenced, so the script exits 0 itself, and a failure
-    /// writes its message to stderr as plain text (hgl-ai#1250).
+    /// In PowerShell only a path or drive that is not there counts as removed: any other
+    /// error reading it (access denied) fails. PowerShell ends with its last statement's
+    /// status, so the script exits itself, and a failure writes its message to stderr as
+    /// plain text (hgl-ai#1250).
     pub fn remove(self, p: &str) -> String {
         match self {
             Dialect::PowerShell => {
                 let p = self.quote(p);
                 format!(
-                    "{PS_REMOVE_TREE}$root = Get-Item -LiteralPath {p} -Force -ErrorAction SilentlyContinue
-if ($root) {{ try {{ Remove-HglTree $root }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }} }}
+                    "{PS_REMOVE_TREE}try {{ $root = Get-Item -LiteralPath {p} -Force -ErrorAction Stop }}
+catch [System.Management.Automation.ItemNotFoundException], [System.Management.Automation.DriveNotFoundException] {{ exit 0 }}
+catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
+try {{ Remove-HglTree $root }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
 exit 0"
                 )
             }
@@ -1420,16 +1423,14 @@ impl HostOps for Ssh {
     }
 }
 
-/// A failed remote command's last line of stderr and its exit code (hgl-ai#1250).
+/// A failed remote command's last line of stderr and its exit code (hgl-ai#1250). A
+/// container command's stderr already ends with its exit code: not repeated.
 fn failure(o: &Out) -> String {
     let code = o
         .code
         .map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
-    match String::from_utf8_lossy(o.stderr.as_bytes())
-        .lines()
-        .map(str::trim)
-        .rfind(|l| !l.is_empty())
-    {
+    match o.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(line) if line.ends_with(&format!("({code})")) => line.to_string(),
         Some(line) => format!("{line} ({code})"),
         None => format!("{code}, nothing on stderr"),
     }
@@ -1880,15 +1881,30 @@ mod tests {
 
     /// hgl-ai#1250: a silenced `Get-Item` of an absent path left PowerShell's status
     /// failed, and the script, with no statement after it, exited 1 with nothing on
-    /// stderr: every removal of an absent job directory or cache slot failed. The script
-    /// ends with its own `exit 0`, after the only branch that can fail.
+    /// stderr: every removal of an absent job directory or cache slot failed. Silenced,
+    /// it also took an unreadable path for an absent one (r16 on #1253). Only a missing
+    /// item or drive exits 0 before the removal; any other error exits 1 with its message
+    /// on stderr as plain text.
     #[test]
     fn remove_of_an_absent_path_exits_0_in_powershell() {
         let ps = Dialect::PowerShell.remove("C:/w/jobs");
-        let last: Vec<&str> = ps.lines().rev().take(2).collect();
-        assert_eq!(last[0], "exit 0", "{ps}");
-        assert!(last[1].starts_with("if ($root) "), "{ps}");
-        assert_eq!(ps.matches("exit 1").count(), 1, "one failing branch: {ps}");
+        let tail: Vec<&str> = ps.lines().rev().take(5).collect();
+        let fail = "[Console]::Error.WriteLine($_.Exception.Message); exit 1";
+        assert_eq!(
+            tail,
+            [
+                "exit 0".to_string(),
+                format!("try {{ Remove-HglTree $root }} catch {{ {fail} }}"),
+                format!("catch {{ {fail} }}"),
+                "catch [System.Management.Automation.ItemNotFoundException], \
+                 [System.Management.Automation.DriveNotFoundException] { exit 0 }"
+                    .to_string(),
+                "try { $root = Get-Item -LiteralPath 'C:/w/jobs' -Force -ErrorAction Stop }"
+                    .to_string(),
+            ],
+            "{ps}"
+        );
+        assert!(!ps.contains("SilentlyContinue"), "{ps}");
         assert!(!ps.contains("Write-Error"), "plain text on stderr: {ps}");
     }
 
@@ -1910,6 +1926,11 @@ mod tests {
         assert_eq!(
             failure(&out(None, " \n")),
             "no exit code, nothing on stderr"
+        );
+        // A container command's stderr names its exit code already.
+        assert_eq!(
+            failure(&out(Some(1), "container command diagnostic (exit 1)")),
+            "container command diagnostic (exit 1)"
         );
     }
 
