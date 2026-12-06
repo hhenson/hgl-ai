@@ -466,7 +466,8 @@ pub struct BuilderRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// The last advertised `active`, `comparison` (explicit label only), `draining` or
-    /// `retired` state. `Bus::builders` projects the current `HGL_STATE` gate over it.
+    /// `retired` state. `Bus::builders` projects the current `HGL_STATE` gate or its deletion
+    /// over it; a builder key that never existed leaves this advertised state unchanged.
     pub state: String,
     pub slots: u32,
     pub busy: u32,

@@ -237,15 +237,19 @@ impl Bus {
         }
         let mode = self.state_get("mode").await?;
         for record in &mut records {
-            let own = self.state_get(&format!("builder.{}", record.label)).await?;
+            let (own, revision) = self
+                .state_last(&format!("builder.{}", record.label))
+                .await?;
             record.state = match own.as_ref().map(|e| e.value.trim()) {
-                Some("retire") => "retired",
-                Some("drain") => "draining",
-                _ if mode.as_ref().is_some_and(|m| m.value.trim() == "drain") => "draining",
-                _ if record.image_digest.is_some() => "comparison",
-                _ => "active",
-            }
-            .to_string();
+                Some("retire") => "retired".to_string(),
+                Some("drain") => "draining".to_string(),
+                _ if mode.as_ref().is_some_and(|m| m.value.trim() == "drain") => {
+                    "draining".to_string()
+                }
+                None if revision == 0 => record.state.clone(),
+                _ if record.image_digest.is_some() => "comparison".to_string(),
+                _ => "active".to_string(),
+            };
         }
         records.sort_by(|a, b| a.label.cmp(&b.label));
         Ok(records)

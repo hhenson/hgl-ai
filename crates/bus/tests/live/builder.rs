@@ -75,6 +75,10 @@ async fn a_resume_survives_a_stale_reregistration(layout: Layout) {
     }))
     .unwrap();
 
+    bus.builder_put(&record).await.unwrap();
+    assert_eq!(bus.builders().await.unwrap()[0].state, "draining");
+    bus.builder_del("resume").await.unwrap();
+
     admin.state_put("builder.resume", "drain").await.unwrap();
     bus.builder_put(&record).await.unwrap();
     assert_eq!(bus.builders().await.unwrap()[0].state, "draining");
