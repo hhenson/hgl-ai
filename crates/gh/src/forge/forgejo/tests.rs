@@ -264,6 +264,19 @@ fn a_truncated_patch_is_incomplete() {
     };
     assert!(split_patches(&context(" y\n"), files()).is_ok());
     assert_incomplete(split_patches(&context(""), files()));
+    // Cut inside its last added line (r6 on #1232): the fragment would count as the line.
+    let long = "diff --git a/c.rs b/c.rs\n@@ -0,0 +1 @@\n+long_final_line\n";
+    let one = || vec![listed("c.rs", None, (1, 0))];
+    let patches = split_patches(long, one()).unwrap();
+    assert_eq!(
+        patches[0].patch.as_deref(),
+        Some("@@ -0,0 +1 @@\n+long_final_line")
+    );
+    assert_incomplete(split_patches(
+        &long[..long.len() - "_final_line\n".len()],
+        one(),
+    ));
+    assert_incomplete(split_patches(&long[..long.len() - 1], one()));
     // A missing-newline marker is not a line of the file.
     let marked = format!(
         "{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2,2 @@\n+c\n+d\n\\ No newline at end of file\n"

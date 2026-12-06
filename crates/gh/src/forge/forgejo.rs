@@ -220,9 +220,15 @@ fn hunk_lines(hunks: &[&str]) -> Option<(u64, u64)> {
 /// added and removed lines must be the counts the files endpoint gave for it, which come
 /// from the same (histogram) diff as the patch; the pull request's totals are Git's default
 /// diff and need not agree with them (see `numstat`). A section without hunks that marks a
-/// binary file has no counts to compare. A section or a listed file without its match, or
-/// text before the first section, is an incomplete comparison.
+/// binary file has no counts to compare. A diff that does not end with a line feed, a
+/// section or a listed file without its match, or text before the first section, is an
+/// incomplete comparison.
 fn split_patches(diff: &str, files: Vec<DiffFileStat>) -> Result<Vec<FilePatch>> {
+    // Git ends every line of a patch with LF (a source without a final newline gets a
+    // marker line of its own): a diff ending otherwise was cut inside its last line.
+    if !diff.is_empty() && !diff.ends_with('\n') {
+        return Err(incomplete("the diff ends inside a line"));
+    }
     let mut sections: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut current: Option<&str> = None;
     for line in diff.split('\n') {
