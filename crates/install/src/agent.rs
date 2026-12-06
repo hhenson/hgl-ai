@@ -77,6 +77,9 @@ pub fn plan(sys: &dyn System, cfg: &Config, seat: &str, cwd: Option<PathBuf>) ->
     if let Some((k, v)) = hgl_ai_config::model_env(&r) {
         cmd = cmd.arg("-e").arg(format!("{k}={v}"));
     }
+    if r.runtime == hgl_ai_proto::Runtime::Agy && env.os == crate::Os::MacOs {
+        cmd = cmd.arg("-e").arg("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1");
+    }
     let cmd = cmd.arg(bin.display().to_string()).args(runtime_args(&r));
     Ok(Launch {
         session,
@@ -231,6 +234,41 @@ effort = "high"
                 .unwrap_err()
                 .to_string()
                 .contains("no seat w9")
+        );
+
+        let mut mac_cfg = cfg;
+        mac_cfg.models.insert(
+            Family::Gemini,
+            hgl_ai_config::TierModels {
+                frontier: "gemini-test-frontier".into(),
+                balanced: "gemini-test-balanced".into(),
+                fast: "gemini-test-fast".into(),
+            },
+        );
+        mac_cfg.seats[0].binding.runtime = Runtime::Agy;
+        mac_cfg.seats[0].binding.family = Some(Family::Gemini);
+        let mac = Fake::new(d.path(), Os::MacOs);
+        mac.tool("agy");
+        mac.tool("tmux");
+        let l = plan(&mac, &mac_cfg, "claude", None).unwrap();
+        assert!(
+            l.cmd
+                .args
+                .iter()
+                .any(|a| a == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"),
+            "{:?}",
+            l.cmd.args
+        );
+        f.tool("agy");
+        let linux_agy = plan(&f, &mac_cfg, "claude", None).unwrap();
+        assert!(
+            !linux_agy
+                .cmd
+                .args
+                .iter()
+                .any(|a| a.starts_with("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=")),
+            "{:?}",
+            linux_agy.cmd.args
         );
     }
 

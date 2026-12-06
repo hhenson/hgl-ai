@@ -420,7 +420,7 @@ Never run `gh release create` by hand. If a run fails, see
 | Mac client reinstall fails at `launchctl bootstrap` | Reported in #372 (open) | Preview with `--print-root-steps`; see the issue. |
 | Command exits 10 | Hub unreachable | Check the network and hub service (`hgl-ai server status`). Retry. |
 | New seat does nothing | Bridge not restarted | Restart the bridge, see [Seats](#4-seats). |
-| `FAIL cli ...` | CLI missing or not signed in | `claude auth login`, `codex login`, or run `agy` once, as the seat user. |
+| `FAIL cli ...` | CLI missing or not signed in | `claude auth login`, `codex login`, or run `agy` once (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` on macOS), as the seat user. |
 | A Mac CLI shows "not signed in" but works for you | Sign-in is only in a keychain | Give that account a file or environment sign-in, or do not use that runtime there. |
 | `warn skill ... outdated` | Program upgraded | Rerun `hgl-ai client install`. |
 | `FAIL codex profile` or `codex config` | Codex CLI cannot apply the turn's permissions | Update the CLI or fix its `config.toml`. |

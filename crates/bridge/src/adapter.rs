@@ -152,6 +152,9 @@ fn command_with_env(
     if t.resolved.runtime == Runtime::Kimi {
         env.push(("NO_COLOR".into(), "1".into()));
     }
+    if t.resolved.runtime == Runtime::Agy && (seatbelt || cfg!(target_os = "macos")) {
+        env.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()));
+    }
     CmdSpec {
         isolated: false,
         program: program.to_path_buf(),
@@ -1012,5 +1015,21 @@ mod tests {
         assert_eq!(a[4..6], ["--model", "claude-opus-5-5-high"]);
         assert!(!a.iter().any(|x| x.contains("PROMPT")), "never an argument");
         assert!(!a.contains(&"--effort".to_string()));
+        let mac = command_with_policy(Path::new("agy"), &t, true);
+        assert!(
+            mac.env
+                .contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())),
+            "{:?}",
+            mac.env
+        );
+        let non_mac = command_with_policy(Path::new("agy"), &t, false);
+        assert_eq!(
+            non_mac
+                .env
+                .contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())),
+            cfg!(target_os = "macos"),
+            "{:?}",
+            non_mac.env
+        );
     }
 }
