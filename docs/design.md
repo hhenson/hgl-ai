@@ -216,6 +216,8 @@ owner = "hhenson"
 repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"
+# Submodule pin automation is empty by default. This wrapper tracks main in projects.toml,
+# so it has no [[github.pins]] entries and gets no pin-bump pull requests.
 clone_url = "https://github.com/{owner}/{repo}.git"   # default
 web_url = "https://github.com"         # legacy forge web root: resolved into per-repo console links
 controller = "controller"              # default; the seat that gets the bridge's and coordinator's notes

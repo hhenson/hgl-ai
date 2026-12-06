@@ -69,7 +69,7 @@ hgl-ai gh land REPO PR HEAD             the gate until it decides; then landed.l
                                         the landed notes, the comment and the pins
 hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 green tier 2 PRs
 hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
-hgl-ai gh pins sync                     raise the wrapper's pins
+hgl-ai gh pins sync                     raise configured submodule pins; no-op without them
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
 hgl-ai gh tap release VERSION           the Homebrew bottle flow
 ```
@@ -162,7 +162,7 @@ Use the JSON body below for `receipt`.
 
 ## Roles
 
-**Controller.** Only you approve, merge and update wrapper pins. Interactive
+**Controller.** Only you approve, merge and update configured submodule pins. Interactive
 (the default, `hgl-ai agent start`): wait with `hgl-ai note wait $HGL_AI_SEAT`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
@@ -174,12 +174,12 @@ blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
 author's; with no other family available nothing lands. Land one change at a
 time with `hgl-ai gh land`, which checks the receipt and rewrites `main`,
-appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
-`hgl_core` or `hgl-compiler` merge. A `failed` event in the batch names a run's
-task, note, ending and progress: answer it (run the task again, move it to
-another seat, or block it). Only a passing cause written in `[[bridge.retry]]`
-is retried; nothing else is. A note dropped because its turn can never start is
-named in the controller's notice.
+appends to `landed.log`, sends `landed` and raises any configured pins after an
+`hgl_spec`, `hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
+names a run's task, note, ending and progress: answer it (run the task again,
+move it to another seat, or block it). Only a passing cause written in
+`[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn
+can never start is named in the controller's notice.
 
 Headless runbook: one versioned document in hub state, `controller.runbook`
 (the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md

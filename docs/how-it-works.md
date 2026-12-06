@@ -97,7 +97,7 @@ two hosts serving it. Details: [worktrees](protocol.md#5-worktrees),
 | Role | Does | Does not |
 | --- | --- | --- |
 | Owner (you) | Priorities, specification questions, release tags, budget. | |
-| Controller | Judges, approves, merges, updates pins, reports to you. | Review in place of an independent family. |
+| Controller | Judges, approves, merges, updates configured submodule pins, reports to you. | Review in place of an independent family. |
 | Triage | Labels and slices issues, sets the task class, orders the queue. | Write code. |
 | Architect | Designs with you; splits an agreed design into tasks. | Approve or merge. |
 | Implementor | One issue at a time: code, checks, pull request. | Merge. |

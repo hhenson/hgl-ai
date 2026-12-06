@@ -591,6 +591,8 @@ pub struct Github {
     pub hygiene_lines: Vec<String>,
     #[serde(default = "github::gates")]
     pub gate: BTreeMap<String, RepoGate>,
+    /// Submodule pins to automate. Empty by default, so an omitted configuration opens no
+    /// pin pull requests.
     #[serde(default = "github::pins")]
     pub pins: Vec<Pin>,
     /// Title and branch (after `branch_prefix`) of a pin pull request; `{sha8}` is replaced.
@@ -2536,7 +2538,14 @@ model = "gpt-6.2-sol"
             |g| {
                 g.gate.entry("Alpha".into()).or_default();
             },
-            |g| g.pins[0].repo = Some("Alpha".into()),
+            |g| {
+                g.pins.push(Pin {
+                    path: "a".into(),
+                    repo: Some("Alpha".into()),
+                    from: None,
+                    submodule: None,
+                });
+            },
             |g| g.release.repo = "Alpha".into(),
             |g| g.tap.repo = "Alpha".into(),
             |g| g.tap.source_repo = "Alpha".into(),
@@ -2579,6 +2588,7 @@ model = "gpt-6.2-sol"
         assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
         assert_eq!(c.github.review_bot, "chatgpt-codex-connector");
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
+        assert!(c.github.pins.is_empty());
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(
             !text.contains("review_bot") && text.contains("pins"),
@@ -2675,7 +2685,9 @@ anchor = "x"
         let reloaded: Config = toml::from_str(&saved).unwrap();
         assert_eq!(reloaded.github, cfg.github);
         assert!(
-            saved.contains("pin_branch") && saved.contains("pins") && saved.contains("tier3_paths")
+            saved.contains("pin_branch")
+                && saved.contains("pins = []")
+                && saved.contains("tier3_paths")
         );
     }
 
