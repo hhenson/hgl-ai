@@ -1600,7 +1600,7 @@ pub(crate) async fn alert_unsupported_once(
     send_alert_once(bus, &s.controller, &id, text, &repo_key, number, head).await;
 }
 
-/// Send `text` to `controller` as a note retained under `id`, unless `id` was sent before.
+/// Send `text` to the alert recipient as a note retained under `id`, unless `id` was sent before.
 /// Best-effort: bus errors are logged and never mask the refusal.
 async fn send_alert_once(
     bus: &Bus,
