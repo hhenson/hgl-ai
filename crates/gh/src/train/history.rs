@@ -1221,15 +1221,18 @@ async fn run_authenticated_for(
 }
 
 /// The configuration of a forge Git read (hgl-ai#1220): `Authorization: <header>` for the
-/// HTTP remote's origin, as `GIT_CONFIG_*` environment (never in the arguments).
-fn header_config(remote_url: Option<&str>, header: &str) -> Result<[(&'static str, String); 3]> {
+/// HTTP remote's origin, as `GIT_CONFIG_*` environment (never in the arguments). Redirects
+/// are not followed: Git would send the header on to any redirect target.
+fn header_config(remote_url: Option<&str>, header: &str) -> Result<[(&'static str, String); 5]> {
     let origin = remote_url
         .and_then(crate::exec::origin_of)
         .ok_or_else(|| Error::Invalid("a forge Git read needs an HTTP remote".into()))?;
     Ok([
-        ("GIT_CONFIG_COUNT", "1".into()),
+        ("GIT_CONFIG_COUNT", "2".into()),
         ("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader")),
         ("GIT_CONFIG_VALUE_0", format!("Authorization: {header}")),
+        ("GIT_CONFIG_KEY_1", "http.followRedirects".into()),
+        ("GIT_CONFIG_VALUE_1", "false".into()),
     ])
 }
 
@@ -1367,15 +1370,17 @@ mod tests {
     use std::process::Command;
 
     #[test]
-    fn a_forge_git_read_carries_its_header_in_the_environment() {
+    fn a_forge_git_read_carries_its_header_in_the_environment_and_follows_no_redirect() {
         let url = "http://127.0.0.1:3000/acme/alpha.git";
         let config = header_config(Some(url), "Basic forge-secret").unwrap();
         assert_eq!(
             config.map(|(k, v)| format!("{k}={v}")),
             [
-                "GIT_CONFIG_COUNT=1",
+                "GIT_CONFIG_COUNT=2",
                 "GIT_CONFIG_KEY_0=http.http://127.0.0.1:3000/.extraHeader",
                 "GIT_CONFIG_VALUE_0=Authorization: Basic forge-secret",
+                "GIT_CONFIG_KEY_1=http.followRedirects",
+                "GIT_CONFIG_VALUE_1=false",
             ]
         );
         assert!(header_config(Some("git@forge:acme/alpha.git"), "x").is_err());

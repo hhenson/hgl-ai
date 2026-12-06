@@ -79,11 +79,15 @@ async fn check_repo(
         .filter(|head| !cache.heads.contains_key(*head))
         .collect();
     // A repository another forge serves is read with its own profile token, never the
-    // GitHub token and never through `gh` (hgl-ai#1220).
+    // GitHub token and never through `gh` (hgl-ai#1220). A token that cannot be read skips
+    // this repository only: it is not the GitHub sign-in the survey stops for.
     let header = if settings.github_serves(repo) {
         None
     } else {
-        Some(forge::git_read_header(settings, repo)?)
+        Some(
+            forge::git_read_header(settings, repo)
+                .map_err(|_| invalid("the forge profile's token cannot be read"))?,
+        )
     };
     let auth = match &header {
         Some(header) => history::GitRead::Header(header),
@@ -118,4 +122,43 @@ fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, reading: &RepoRo
         prs.insert(pr.number, pr.head.clone());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+
+    fn read(repo: &str) -> RepoRound {
+        RepoRound {
+            repo: repo.into(),
+            main: Some("1".repeat(40)),
+            pulls: Some(Vec::new()),
+            listed: 0,
+            complete: true,
+            more: false,
+            total: Some(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_forge_token_skips_its_repository_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = testutil::settings();
+        s.repos = vec!["alpha".into(), "beta".into()];
+        testutil::on_forgejo(&mut s, "alpha", dir.path());
+        let file = s.role_credential_for("alpha").token_file.unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let round = Round {
+            repos: vec![read("alpha"), read("beta")],
+            missing: Vec::new(),
+            allowance: crate::table::RateLimit::unmetered(),
+        };
+        let gh = exec::fake::FakeGh::default();
+        let counts = survey(&gh, &s, &round, &mut Cache::default())
+            .await
+            .unwrap();
+        assert_eq!(counts, Some((0, 0)), "beta is still counted");
+    }
 }
