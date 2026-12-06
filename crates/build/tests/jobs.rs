@@ -304,6 +304,7 @@ impl Rig {
             steps: None,
             recipe_rev: None,
             keep_going: false,
+            cold: false,
             verdict: None,
             full: false,
             reply_to: reply_seat(id).unwrap_or_else(|_| Seat::new("r-x").unwrap()),
@@ -801,6 +802,24 @@ time = "30s"
         "ran the planted repository's configuration"
     );
 
+    // hgl-ai#1066: an explicit cold build of this same change starts from scratch even
+    // though its warm slot is idle, and leaves that slot and its checkout untouched.
+    let mut cold = r.job(&hgl_ai_proto::build::new_build_id(), &second);
+    cold.base = Some("main".into());
+    cold.issue = 1;
+    cold.cold = true;
+    cold.v = hgl_ai_proto::build::COLD_BUILD_VERSION;
+    send_pr(&r, &cold).await;
+    let receipt = r.receipt(&cold.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    assert_eq!(receipt.slot, Some(SlotUse::Cold), "{receipt:?}");
+    let log = std::fs::read_to_string(logs.join(&cold.id).join("compile.log")).unwrap();
+    for compiled in ["Compiling cache-dep", "Compiling other"] {
+        assert!(log.contains(compiled), "{compiled}: {log}");
+    }
+    assert_eq!(checkouts(), std::slice::from_ref(src));
+    assert_eq!(mtime(src), untouched, "the warm slot was not touched");
+
     // Another change starts from nothing of the first's.
     let log = build(&other, 2, SlotUse::Cold).await;
     assert!(
@@ -832,8 +851,8 @@ time = "30s"
     watchdog.await.expect("the builder record lists both slots");
     let jobs = r.root.join("work/builder/jobs");
     assert!(
-        std::fs::read_dir(jobs).is_err(),
-        "a slot's job checks out in the slot"
+        std::fs::read_dir(jobs).is_ok_and(|mut entries| entries.next().is_none()),
+        "slot-backed jobs never used jobs/, and the explicit cold job was cleaned up"
     );
     r.stop().await;
 }
@@ -1045,6 +1064,51 @@ async fn verdict(r: &Rig, head: &str, main: &str) -> (String, Option<String>) {
     let key = hgl_ai_proto::build::verdict_key("demo", 7, mine(), head, main, rev);
     let v = r.bus.state_get(&key).await.unwrap().map(|e| e.value);
     (key, v)
+}
+
+/// hgl-ai#1066: with a warm slot already present, an explicit cold gate build starts
+/// from scratch and its verdict sits beside, never in place of, the warm verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
+    let Some(r) = Rig::start().await else { return };
+    let (head, main) = (&r.heads[1], &r.heads[0]);
+    let mut prepare = r.job(&hgl_ai_proto::build::new_build_id(), head);
+    prepare.base = Some(main.clone());
+    prepare.issue = 7;
+    send_pr(&r, &prepare).await;
+    assert_eq!(r.receipt(&prepare.id).await.status, BuildStatus::Pass);
+
+    let warm_job = gate_job(&r, &hgl_ai_proto::build::new_build_id(), head, mine());
+    send_pr(&r, &warm_job).await;
+    let warm = r.receipt(&warm_job.id).await;
+    assert_eq!(warm.status, BuildStatus::Pass, "{warm:?}");
+    assert_eq!(warm.slot, Some(SlotUse::Warm), "{warm:?}");
+
+    let mut cold_job = gate_job(&r, &hgl_ai_proto::build::new_build_id(), head, mine());
+    cold_job.cold = true;
+    cold_job.v = hgl_ai_proto::build::COLD_BUILD_VERSION;
+    send_pr(&r, &cold_job).await;
+    let cold = r.receipt(&cold_job.id).await;
+    assert_eq!(cold.status, BuildStatus::Pass, "{cold:?}");
+    assert_eq!(cold.slot, Some(SlotUse::Cold), "{cold:?}");
+
+    let rev = recipe_rev(&r).await;
+    let warm_key = hgl_ai_proto::build::verdict_key("demo", 7, mine(), head, main, rev);
+    let cold_key = hgl_ai_proto::build::cold_verdict_key("demo", 7, mine(), head, main, rev);
+    assert_ne!(warm_key, cold_key);
+    for (key, id) in [(warm_key, &warm_job.id), (cold_key, &cold_job.id)] {
+        let value = r.bus.verdict_get(&key).await.unwrap().unwrap();
+        let verdict = hgl_ai_proto::build::VerdictValue::parse(&value.value).unwrap();
+        assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Pass);
+        assert_eq!(verdict.id.as_deref(), Some(id.as_str()));
+    }
+    let held = r.bus.builders().await.unwrap();
+    assert!(
+        held[0]
+            .change_slots
+            .contains(&hgl_ai_proto::build::ChangeSlot::of("demo", 7, head)),
+        "the cold build preserved the warm slot"
+    );
 }
 
 /// A proposed recipe removes the required check and claims success. Only an exact

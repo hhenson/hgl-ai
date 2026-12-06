@@ -190,6 +190,7 @@ impl GateBuilds {
             // A gate build keeps going (hgl-ai#992): a failure still fails the verdict,
             // and the independent steps after it still report why they passed or broke.
             keep_going: true,
+            cold: false,
             verdict: Some(w.name.to_string()),
             full: false,
             reply_to: reply_seat(id)?,

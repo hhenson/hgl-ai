@@ -1567,7 +1567,7 @@ async fn execute_job(
             c.id = format!("{}-r1", job.id);
         }
         let ex = lane.exec.clone();
-        let cache = lane.cargo_cache.clone().filter(|_| !retried);
+        let cache = lane.cargo_cache.clone().filter(|_| !retried && !job.cold);
         let (live, run) = (lane.runs.clone(), run.clone());
         let change = hgl_ai_proto::build::change_key(job.issue, &job.head);
         let (prepared, lease) = blocking(move || {

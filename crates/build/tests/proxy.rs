@@ -582,6 +582,7 @@ fn job(id: &str, head: &str) -> (Note, Seat) {
         steps: None,
         recipe_rev: None,
         keep_going: false,
+        cold: false,
         verdict: None,
         full: false,
         reply_to: reply.clone(),

@@ -18,8 +18,8 @@ use hgl_ai_config::Config;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildJob, BuildStatus, Platform, StepStatus, Summary, check_build_id,
-    new_build_id, reply_seat,
+    BUILD_VERSION, BuildJob, BuildStatus, COLD_BUILD_VERSION, Platform, StepStatus, Summary,
+    VerdictValue, VerdictWord, check_build_id, new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
 use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
@@ -89,6 +89,9 @@ enum Cmd {
     Shell(ShellArgs),
     /// Show, edit, import or export a repository's recipe on the hub.
     Recipe(RecipeArgs),
+    /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
+    /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
+    Compare(CompareArgs),
     /// The local build verdicts a pull request needs for its head on the present main,
     /// asking builders for those not judged (BUILD-15), as `gh land` does. Exit 0 all
     /// pass, 1 one failed or did not run, 3 still building or missing.
@@ -139,6 +142,9 @@ struct RunArgs {
         requires = "steps"
     )]
     recipe_rev: Option<u64>,
+    /// With --platform: check out and build from scratch, preserving the warm slot.
+    #[arg(long, requires = "platform")]
+    cold: bool,
     /// Run every step, not stopping at the first failure.
     #[arg(long)]
     keep_going: bool,
@@ -166,6 +172,28 @@ struct RunArgs {
     /// The id of a detached run (set by --detach).
     #[arg(long, hide = true)]
     id: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct CompareArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    repo: String,
+    /// The pull request both verdicts belong to.
+    pr: u64,
+    /// The verdict name and platform (linux, macos, mac or windows).
+    name: String,
+    /// The exact head both builds judge.
+    #[arg(long, value_name = "SHA")]
+    head: String,
+    /// The exact main commit both builds merge onto.
+    #[arg(long, value_name = "SHA")]
+    base: String,
+    /// Send missing builds to this builder instead of choosing one.
+    #[arg(long, value_name = "LABEL")]
+    builder: Option<String>,
+    /// Give up waiting after this long (the builds go on).
+    #[arg(long, value_name = "DUR", value_parser = duration, default_value = "2h")]
+    timeout: Duration,
 }
 
 #[derive(clap::Args)]
@@ -274,6 +302,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => log(ctx, &id, step, bytes, log_dir).await,
         Cmd::Shell(a) => shell(ctx, a).await,
         Cmd::Recipe(a) => recipe(ctx, a).await,
+        Cmd::Compare(a) => compare(ctx, a).await,
         Cmd::Gate {
             repo,
             pr,
@@ -861,10 +890,16 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         (0, Some(t)) if t.repo == repo => t.issue,
         (n, _) => n,
     };
-    // The builder that holds the change's slot builds it warm (hgl-ai#1065).
+    // The builder that holds the change's slot builds it warm (hgl-ai#1065). A cold
+    // request does not prefer that holder: whichever builder takes it starts afresh.
     let slot = hgl_ai_proto::build::ChangeSlot::of(&repo, issue, &head);
     let builders = bus.builders().await?;
-    let Some(b) = choose(&builders, platform, a.builder.as_deref(), Some(&slot)) else {
+    let Some(b) = choose(
+        &builders,
+        platform,
+        a.builder.as_deref(),
+        (!a.cold).then_some(&slot),
+    ) else {
         return Err(NotReady(match &a.builder {
             Some(l) => format!("no {platform} builder {l} is registered"),
             None => format!("no {platform} builder is registered on the hub"),
@@ -882,7 +917,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let reply = reply_seat(&id)?;
     let job = BuildJob {
         train_base: Vec::new(),
-        v: BUILD_VERSION,
+        v: if a.cold {
+            COLD_BUILD_VERSION
+        } else {
+            BUILD_VERSION
+        },
         id: id.clone(),
         repo: repo.clone(),
         head: head.clone(),
@@ -891,6 +930,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         steps: a.steps.clone(),
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
+        cold: a.cold,
         verdict: None,
         full: false,
         reply_to: reply.clone(),
@@ -995,6 +1035,180 @@ async fn wait_remote(
             }
         }
     }
+}
+
+async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
+    if a.pr == 0 {
+        return Err(NotReady("a verdict comparison needs a pull request".into()).into());
+    }
+    hgl_ai_proto::check_head(&a.head)?;
+    hgl_ai_proto::check_head(&a.base)?;
+    let Some(platform) = hgl_ai_proto::build::verdict_platform(&a.name) else {
+        return Err(NotReady(format!(
+            "verdict {}: not a platform's name (linux, macos or mac, windows)",
+            a.name
+        ))
+        .into());
+    };
+    let (cfg, bus) = connect(ctx).await?;
+    let Some(stored) = store::recipe_get(&bus, &a.repo, None).await? else {
+        return Err(NotReady(store::missing_recipe(&a.repo, None)).into());
+    };
+    let builders = bus.builders().await?;
+    let sender = sender(&cfg)?;
+    let requester = requester(Some(&cfg));
+    let slot = hgl_ai_proto::build::ChangeSlot::of(&a.repo, a.pr, &a.head);
+    let deadline = Instant::now() + a.timeout;
+    let mut pending = Vec::new();
+    for cold in [false, true] {
+        let key = if cold {
+            hgl_ai_proto::build::cold_verdict_key(
+                &a.repo,
+                a.pr,
+                &a.name,
+                &a.head,
+                &a.base,
+                stored.revision,
+            )
+        } else {
+            hgl_ai_proto::build::verdict_key(
+                &a.repo,
+                a.pr,
+                &a.name,
+                &a.head,
+                &a.base,
+                stored.revision,
+            )
+        };
+        let current = store::recorded_verdict(&bus, &key, &a.head, &a.base).await?;
+        if current.as_ref().is_some_and(VerdictValue::judged) {
+            continue;
+        }
+        let follow = current.as_ref().and_then(|v| {
+            (v.word == VerdictWord::Running)
+                .then(|| v.id.as_deref().zip(v.builder.as_deref()))
+                .flatten()
+                .filter(|(id, _)| check_build_id(id).is_ok())
+                .map(|(id, builder)| (id.to_string(), builder.to_string()))
+        });
+        let (id, builder) = match follow {
+            Some(follow) => follow,
+            None => {
+                let Some(b) = choose(
+                    &builders,
+                    platform,
+                    a.builder.as_deref(),
+                    (!cold).then_some(&slot),
+                ) else {
+                    return Err(NotReady(match &a.builder {
+                        Some(l) => format!("no {platform} builder {l} is registered"),
+                        None => format!("no {platform} builder is registered on the hub"),
+                    })
+                    .into());
+                };
+                let id = new_build_id();
+                let job = BuildJob {
+                    train_base: Vec::new(),
+                    v: if cold {
+                        COLD_BUILD_VERSION
+                    } else {
+                        BUILD_VERSION
+                    },
+                    id: id.clone(),
+                    repo: a.repo.clone(),
+                    head: a.head.clone(),
+                    base: Some(a.base.clone()),
+                    issue: a.pr,
+                    steps: None,
+                    recipe_rev: None,
+                    keep_going: true,
+                    cold,
+                    verdict: Some(a.name.clone()),
+                    full: false,
+                    reply_to: reply_seat(&id)?,
+                    notify: None,
+                    requester: requester.clone(),
+                };
+                hgl_ai_build::request::send(&bus, sender.clone(), &b, &job).await?;
+                (id, b.label)
+            }
+        };
+        pending.push((id, builder));
+    }
+    for (id, builder) in pending {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if wait_remote(&bus, &id, Some(&builder), Some(left))
+            .await?
+            .is_none()
+        {
+            return Err(NotReady(format!(
+                "build {id} has not ended; `hgl-ai build wait {id}`"
+            ))
+            .into());
+        }
+    }
+    let mut verdicts = Vec::new();
+    for cold in [false, true] {
+        let key = if cold {
+            hgl_ai_proto::build::cold_verdict_key(
+                &a.repo,
+                a.pr,
+                &a.name,
+                &a.head,
+                &a.base,
+                stored.revision,
+            )
+        } else {
+            hgl_ai_proto::build::verdict_key(
+                &a.repo,
+                a.pr,
+                &a.name,
+                &a.head,
+                &a.base,
+                stored.revision,
+            )
+        };
+        let Some(v) = store::recorded_verdict(&bus, &key, &a.head, &a.base)
+            .await?
+            .filter(VerdictValue::judged)
+        else {
+            return Err(NotReady(format!(
+                "{} verdict is not judged; comparison did not run",
+                if cold { "cold" } else { "warm" }
+            ))
+            .into());
+        };
+        verdicts.push(v);
+    }
+    let [warm, cold] = verdicts.try_into().expect("two verdicts");
+    let different = warm.word != cold.word;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "repo": a.repo,
+                "pr": a.pr,
+                "name": a.name,
+                "head": a.head,
+                "main": a.base,
+                "recipe": stored.revision,
+                "warm": warm.render(),
+                "cold": cold.render(),
+                "different": different,
+            })
+        );
+    } else {
+        println!(
+            "{} #{} {}: {}",
+            a.repo,
+            a.pr,
+            a.name,
+            if different { "DIFFERENT" } else { "MATCH" }
+        );
+        println!("  warm: {}", warm.render());
+        println!("  cold: {}", cold.render());
+    }
+    Ok(if different { EXIT_FAIL } else { EXIT_OK })
 }
 
 async fn gate(

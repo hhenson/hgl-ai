@@ -291,6 +291,28 @@ pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictVa
     Ok(Some(v))
 }
 
+/// The current value in a verdict key for exactly `head` on `main`, considering the
+/// current bucket and its legacy mirror. A judged value outranks a pending or refused one.
+pub async fn recorded_verdict(
+    bus: &Bus,
+    key: &str,
+    head: &str,
+    main: &str,
+) -> Result<Option<VerdictValue>, StoreError> {
+    let current = bus.verdict_get(key).await?;
+    let legacy = bus.state_get(key).await?;
+    let mut values = Vec::new();
+    for entry in [current, legacy].into_iter().flatten() {
+        if let Some(v) = effective_verdict(bus, &entry.value).await?
+            && v.is_for(head, main)
+        {
+            values.push((v.judged(), entry.created_nanos, v));
+        }
+    }
+    values.sort_by_key(|(judged, created, _)| (*judged, *created));
+    Ok(values.pop().map(|(_, _, v)| v))
+}
+
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
 pub(crate) async fn verdict_exists(
     bus: &Bus,

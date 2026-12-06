@@ -164,7 +164,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `checkout_sha` after any merge and before the steps run. For dirty local builds,
   it identifies the committed tree. Older summaries and runs without a checkout
   may omit it. A builder job's summary has `slot`: `warm` when it built in a slot
-  its change kept on that builder, `cold` otherwise; the text says which (hgl-ai#1065).
+  its change kept on that builder, `cold` when it started from scratch; the text says
+  which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
   A local run compares the checkout's `origin` repository with the repository the
   build is for and the one its recipe names. A checkout of another repository is
@@ -196,7 +197,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     one, the one holding the change's build slot first, then the least busy
     (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
     one holds the job until it is back. A job no ready builder holds the slot of builds
-    cold, and its summary says so.
+    cold, and its summary says so. `--cold` explicitly requests a fresh checkout and outputs,
+  preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
+  jobs carry job format version 2, which an older builder rejects rather than silently
+  building warm (hgl-ai#1066).
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
     to merge onto). The builder checks it out in the change's build slot (below), or under
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
@@ -332,6 +336,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     each verdict for the head on the present `main` and asks for the missing or lost ones.
     `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
     1 one failed or did not run, 3 still building or missing.
+  - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
+    DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
+    asks for either the warm or cold gate build that is missing, follows one already
+    running, and compares the two judged verdicts. The cold key is separate from the warm
+    (and either full) key, so neither overwrites the other. It prints both verdicts and
+    `MATCH` or `DIFFERENT`; exit 0 means they agree, 1 that they differ, and 3 that a
+    judged pair is unavailable. Schedule it after the warm gate build of the change.
     After fixing a builder fault that produced `not-run`, start a fresh
     `hgl-ai build gate REPO PR --wait`. Verify exit 0 and a `pass` for each required
     platform with the PR head, current `main` SHA and current `r<rev>` in its verdict.
