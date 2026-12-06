@@ -185,6 +185,7 @@ fn record(
         buckets: parsed.buckets,
         limit_reached,
         unparsed: parsed.unparsed,
+        replaced_by: None,
     }
 }
 
@@ -547,17 +548,75 @@ fn age(secs: i64) -> String {
     }
 }
 
-/// The `usage show` table: one row per bucket, then the records' notes.
+/// Why a record no longer describes a login in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stale {
+    /// The record's host reported another login of the runtime later (`replaced_by`).
+    Replaced(String),
+    /// Nobody has observed it for longer than its shortest window: the numbers say
+    /// nothing of the window now running.
+    NotSeen,
+}
+
+impl Stale {
+    /// The word shown for it: `replaced` or `not seen`.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Stale::Replaced(_) => "replaced",
+            Stale::NotSeen => "not seen",
+        }
+    }
+}
+
+/// A window's length in minutes: `5h`, `week`, `month`, or `<n>m`, `<n>h`, `<n>d`.
+pub fn window_minutes(window: &str) -> Option<i64> {
+    match window {
+        "week" => Some(7 * 1440),
+        "month" => Some(30 * 1440),
+        w => {
+            let n: i64 = w.get(..w.len().checked_sub(1)?)?.parse().ok()?;
+            match w.as_bytes().last()? {
+                b'm' => Some(n),
+                b'h' => n.checked_mul(60),
+                b'd' => n.checked_mul(1440),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Whether `r` is stale at `now` (shared by `usage show` and the console, which applies
+/// the same rule). A record with no window of a known length cannot be judged old.
+pub fn stale(r: &UsageRecord, now: DateTime<Utc>) -> Option<Stale> {
+    if let Some(by) = &r.replaced_by {
+        return Some(Stale::Replaced(by.clone()));
+    }
+    let shortest = r
+        .buckets
+        .iter()
+        .filter_map(|b| window_minutes(&b.window))
+        .min()?;
+    let seen = parse_stamp(&r.observed_at)?;
+    ((now - seen).num_seconds() > shortest.saturating_mul(60)).then_some(Stale::NotSeen)
+}
+
+/// The `usage show` table: one row per bucket, then the records' notes; a STATE column
+/// names each stale record's state (`usage show --all`).
 pub fn table(records: &[UsageRecord], now: DateTime<Utc>) -> String {
-    let head = [
+    let mut head = vec![
         "RUNTIME", "ACCOUNT", "LABEL", "HOST", "PLAN", "SCOPE", "WINDOW", "USED", "RESET", "AGE",
     ];
+    let states: Vec<Option<Stale>> = records.iter().map(|r| stale(r, now)).collect();
+    let show_state = states.iter().any(Option::is_some);
+    if show_state {
+        head.push("STATE");
+    }
     let mut rows: Vec<Vec<String>> = vec![head.iter().map(|s| s.to_string()).collect()];
     let mut notes = Vec::new();
-    for r in records {
+    for (r, state) in records.iter().zip(&states) {
         let age = parse_stamp(&r.observed_at).map_or("?".into(), |t| age((now - t).num_seconds()));
         let base = |scope: String, window: String, used: String, reset: String| {
-            vec![
+            let mut row = vec![
                 r.runtime.to_string(),
                 r.account.clone(),
                 r.label.clone().unwrap_or_else(|| "-".into()),
@@ -568,7 +627,11 @@ pub fn table(records: &[UsageRecord], now: DateTime<Utc>) -> String {
                 used,
                 reset,
                 age.clone(),
-            ]
+            ];
+            if show_state {
+                row.push(state.as_ref().map_or("-", Stale::word).to_string());
+            }
+            row
         };
         if r.buckets.is_empty() {
             rows.push(base("-".into(), "-".into(), "-".into(), "-".into()));

@@ -111,6 +111,11 @@ pub struct UsageRecord {
     /// Source lines that did not parse, kept as they were (at most [`MAX_UNPARSED`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unparsed: Vec<String>,
+    /// The account this record's host reported later as its current login of the runtime:
+    /// this login is no longer the host's. A newer observation of it replaces the record
+    /// and clears the mark (PROTO-24).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
 }
 
 impl UsageRecord {
@@ -126,6 +131,9 @@ impl UsageRecord {
         check_account(&self.account)?;
         if let Some(l) = &self.label {
             check_label(l)?;
+        }
+        if let Some(a) = &self.replaced_by {
+            check_account(a)?;
         }
         crate::check_stamp(&self.observed_at)?;
         crate::check_stamp(&self.collected_at)?;
@@ -252,6 +260,7 @@ mod tests {
             }],
             limit_reached: None,
             unparsed: vec![],
+            replaced_by: None,
         };
         r.validate().unwrap();
         let j = serde_json::to_string(&r).unwrap();

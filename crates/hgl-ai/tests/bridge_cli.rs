@@ -803,7 +803,9 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         20,
         &bridge_log,
         || {
-            let o = hgl(&p, &["--json", "usage", "show"]).output().unwrap();
+            let o = hgl(&p, &["--json", "usage", "show", "--all"])
+                .output()
+                .unwrap();
             serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&o.stdout).is_ok_and(|rec| {
                 rec.runtime == Runtime::Codex && rec.host == "test-host" && !rec.buckets.is_empty()
             })

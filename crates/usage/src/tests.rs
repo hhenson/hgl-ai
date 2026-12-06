@@ -208,6 +208,7 @@ fn show_table() {
         ],
         limit_reached: Some("primary".into()),
         unparsed: vec!["odd line".into()],
+        replaced_by: None,
     };
     let mut empty = r.clone();
     empty.runtime = Runtime::Agy;
@@ -337,4 +338,101 @@ fn a_reset_just_passed() {
     assert_eq!(reset_cell(None, now), "-");
     let h = hours_to(Some("20261127T175900Z"), now).unwrap();
     assert!(h.is_sign_negative() && h < 0.0, "{h}");
+}
+
+fn record_with(windows: &[&str], observed_at: &str) -> UsageRecord {
+    UsageRecord {
+        profile: None,
+        runtime: Runtime::Claude,
+        account: "0123456789ab".into(),
+        label: None,
+        host: "build-1".into(),
+        plan: None,
+        observed_at: observed_at.into(),
+        collected_at: observed_at.into(),
+        source_age_s: 0,
+        buckets: windows
+            .iter()
+            .map(|w| UsageBucket {
+                scope: "all".into(),
+                window: (*w).into(),
+                used_pct: 10.0,
+                resets_at: None,
+            })
+            .collect(),
+        limit_reached: None,
+        unparsed: Vec::new(),
+        replaced_by: None,
+    }
+}
+
+#[test]
+fn window_lengths() {
+    for (w, m) in [
+        ("5h", Some(300)),
+        ("week", Some(10_080)),
+        ("month", Some(43_200)),
+        ("90m", Some(90)),
+        ("2d", Some(2_880)),
+        ("", None),
+        ("m", None),
+        ("fast", None),
+        ("5x", None),
+    ] {
+        assert_eq!(window_minutes(w), m, "{w:?}");
+    }
+}
+
+/// hgl-ai#1219: a login its host replaced, or one unseen for longer than its shortest
+/// window, is stale; the rest, and one with no window to judge by, are not.
+#[test]
+fn stale_records() {
+    let now = parse_stamp("20261206T120000Z").unwrap();
+    let fresh = record_with(&["5h", "week"], "20261206T100000Z");
+    assert_eq!(stale(&fresh, now), None);
+    // Older than the 5h window, still inside the week.
+    let old = record_with(&["5h", "week"], "20261206T060000Z");
+    assert_eq!(stale(&old, now), Some(Stale::NotSeen));
+    // Exactly the window old is not yet older than it.
+    assert_eq!(stale(&record_with(&["5h"], "20261206T070000Z"), now), None);
+    // Only a week: judged by that.
+    assert_eq!(
+        stale(&record_with(&["week"], "20261201T000000Z"), now),
+        None
+    );
+    assert_eq!(
+        stale(&record_with(&["week"], "20261120T000000Z"), now),
+        Some(Stale::NotSeen)
+    );
+    // No bucket, or none of a known length: nothing to judge by.
+    assert_eq!(stale(&record_with(&[], "20250101T000000Z"), now), None);
+    assert_eq!(stale(&record_with(&["odd"], "20250101T000000Z"), now), None);
+    // A replaced record is stale however fresh.
+    let mut replaced = fresh;
+    replaced.replaced_by = Some("ba9876543210".into());
+    assert_eq!(
+        stale(&replaced, now),
+        Some(Stale::Replaced("ba9876543210".into()))
+    );
+    assert_eq!(Stale::Replaced(String::new()).word(), "replaced");
+    assert_eq!(Stale::NotSeen.word(), "not seen");
+}
+
+#[test]
+fn show_table_names_stale_states_only_when_there_are_any() {
+    let now = parse_stamp("20261206T120000Z").unwrap();
+    let fresh = record_with(&["5h"], "20261206T115000Z");
+    assert!(!table(std::slice::from_ref(&fresh), now).contains("STATE"));
+    let mut replaced = record_with(&["5h"], "20261206T115000Z");
+    replaced.account = "ba9876543210".into();
+    replaced.replaced_by = Some("0123456789ab".into());
+    let unseen = record_with(&["5h"], "20261201T000000Z");
+    let out = table(&[fresh, replaced, unseen], now);
+    let states: Vec<&str> = out
+        .lines()
+        .take(4)
+        .map(|l| l.split_whitespace().last().unwrap())
+        .collect();
+    assert_eq!(states, ["STATE", "-", "replaced", "seen"], "{out}");
+    assert!(out.contains("not seen"), "{out}");
 }
