@@ -1105,6 +1105,17 @@ impl<B: BusApi> Bridge<B> {
 /// The first line of a dead letter's body.
 const DEAD_LETTER: &str = "[bridge] Dead letter:";
 
+/// The seat and stream sequence of the note a dead letter dropped, read from its body
+/// (`[bridge] Dead letter: <host>/<seat>: note seq <N> (…`); `None` for any other note.
+/// `hgl-ai note resend` finds the notes to send again with it (hgl-ai#1084).
+pub fn dead_letter_of(body: &str) -> Option<(Seat, u64)> {
+    let rest = body.strip_prefix(DEAD_LETTER)?.trim_start();
+    let (place, rest) = rest.split_once(": note seq ")?;
+    let (_, seat) = place.rsplit_once('/')?;
+    let seq = rest.split(' ').next()?.parse().ok()?;
+    Some((Seat::new(seat).ok()?, seq))
+}
+
 /// One handle per note, the newest of a redelivered one, in order.
 fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
     let mut out: Vec<Arc<D>> = Vec::with_capacity(ds.len());

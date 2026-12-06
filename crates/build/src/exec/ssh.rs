@@ -46,6 +46,28 @@ const PID_MARK: &[u8] = b"hgl-ai-pid ";
 /// entries where `rustup` installs Cargo.
 const PS_REFRESH_PATH: &str = "& { $p = New-Object System.Collections.Generic.List[string]; $c = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cargo\\bin' }; foreach ($v in @($env:PATH) + @(foreach ($t in 'Machine','User') { try { [Environment]::GetEnvironmentVariable('Path', $t) } catch {} }) + @(if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c })) { foreach ($e in ($v -split ';')) { if ($e -and $p -notcontains $e) { $p.Add($e) } } }; $env:PATH = $p -join ';' }";
 
+/// Removes a file or a directory tree without following a reparse point at any depth
+/// (hgl-ai#1181): `Remove-Item -Recurse` deletes through a junction or a symlink nested
+/// inside the tree (PowerShell/PowerShell#26913), so a directory is enumerated one level
+/// at a time, which lists a link without entering it, and any link is deleted as the
+/// link (`[IO.Directory]::Delete(..., $false)` or `[IO.File]::Delete`). Read-only files
+/// and directories have the attribute cleared, as `Remove-Item -Force` did.
+const PS_REMOVE_TREE: &str = r#"function Remove-HglTree($i) {
+if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }
+return
+}
+if ($i.PSIsContainer) {
+foreach ($c in @(Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop)) { Remove-HglTree $c }
+if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }
+[IO.Directory]::Delete($i.FullName, $false)
+} else {
+if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }
+[IO.File]::Delete($i.FullName)
+}
+}
+"#;
+
 /// The remote's shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -184,12 +206,18 @@ impl Dialect {
         }
     }
 
+    /// Removes `p`. A reparse point (a junction or a symlink) at any depth is removed as
+    /// the link it is: `Remove-Item -Recurse` would delete through a nested one
+    /// (hgl-ai#1160, hgl-ai#1181).
     pub fn remove(self, p: &str) -> String {
         match self {
-            Dialect::PowerShell => format!(
-                "if (Test-Path -LiteralPath {0}) {{ Remove-Item -LiteralPath {0} -Recurse -Force -ErrorAction Stop }}",
-                self.quote(p)
-            ),
+            Dialect::PowerShell => {
+                let p = self.quote(p);
+                format!(
+                    "{PS_REMOVE_TREE}$root = Get-Item -LiteralPath {p} -Force -ErrorAction SilentlyContinue
+if ($root) {{ try {{ Remove-HglTree $root }} catch {{ Write-Error $_; exit 1 }} }}"
+                )
+            }
             Dialect::Posix => format!("rm -rf {}", self.quote(p)),
         }
     }
@@ -1783,6 +1811,47 @@ mod tests {
         assert!(
             ps.contains("PSIsContainer") && ps.contains("ReparsePoint"),
             "{ps}"
+        );
+    }
+
+    /// hgl-ai#1160, hgl-ai#1181: a reparse point (a junction or a symlink) anywhere in
+    /// the tree is removed as the link itself. PowerShell 5.1's `Remove-Item -Recurse`
+    /// deletes through a nested one, so the script does its own recursion over an
+    /// enumeration that never descends.
+    #[test]
+    fn remove_deletes_a_reparse_point_as_the_link_at_any_depth() {
+        let p = "C:/w/jobs/1/build";
+        let ps = Dialect::PowerShell.remove(p);
+        assert!(
+            ps.contains("$root = Get-Item -LiteralPath 'C:/w/jobs/1/build' -Force"),
+            "{ps}"
+        );
+        // The same check guards the path itself and every entry found below it.
+        assert!(
+            ps.contains("if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains(
+                "if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }"
+            ),
+            "{ps}"
+        );
+        // One level at a time: `Get-ChildItem` without `-Recurse` lists a junction or
+        // symlink without entering it, and each entry goes through the check above.
+        assert!(
+            ps.contains(
+                "foreach ($c in @(Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop)) { Remove-HglTree $c }"
+            ),
+            "{ps}"
+        );
+        assert!(!ps.contains("-Recurse"), "{ps}");
+        assert!(!ps.contains("Remove-Item"), "{ps}");
+        assert!(ps.contains("catch { Write-Error $_; exit 1 }"), "{ps}");
+        assert_eq!(
+            Dialect::Posix.remove(p),
+            "rm -rf 'C:/w/jobs/1/build'",
+            "POSIX removes the link itself"
         );
     }
 

@@ -80,6 +80,8 @@ hgl-ai bridge run [--seat NAME ...]       the daemon (the user service runs this
 hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] (--body TEXT | --body-file F)
 hgl-ai note wait SEAT [--timeout DUR]     block, print, ack; holds the seat lock and lease
 hgl-ai note peek SEAT                     print what the inbox has not acked; spends no delivery
+hgl-ai note resend (--seat SEAT --seq N ... | --since STAMP [--until STAMP] [--seat SEAT]) [--dry-run]
+                                          send dead-lettered notes again, each once
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
 hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] --reason TEXT
@@ -447,7 +449,9 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
   that exceeds `turn_timeout` is stopped and counted as a failure (PROTO-8).
 - The adapter recognises quota from the runtime's error protocol. Kimi 2.8.1
   uses a terminal `provider.rate_limit` diagnostic on stderr. A retry event
-  alone does not trigger fallback.
+  alone does not trigger fallback. `agy` refuses with a failed result ("Third-party
+  quota reached", exit 3) and a typed `AGY_ERROR:` line on stderr; status
+  `RESOURCE_EXHAUSTED` or HTTP 429 there is a refusal (hgl-ai#1084).
 
 ## 5. Worktree layout
 

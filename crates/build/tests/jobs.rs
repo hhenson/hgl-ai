@@ -1,7 +1,8 @@
 //! What a builder does with a `build` job it must not run as asked, against a live
 //! `nats-server -js` and a local lane: a malformed id, a reply or notify address that may
 //! not get receipts, and an id already used for another request. Each is terminated before
-//! it touches a path or the hub, and the lane goes on. Integration tier only
+//! it touches a path or the hub, and the lane goes on. A rig's fake remote commands are
+//! killed and checked gone on every exit path (hgl-ai#1156). Integration tier only
 //! (hgl-ai#305, hgl-ai#940): a missing `nats-server` fails the test.
 
 #![cfg(feature = "integration-tests")]
@@ -420,6 +421,187 @@ impl Rig {
     async fn stop(mut self) {
         self.halt().await;
     }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // A test that returns or panics before it stops the service still ends its lane:
+        // no more ssh masters are started.
+        let _ = self.stop.send(true);
+        drop(Leftovers {
+            root: self.root.clone(),
+        });
+    }
+}
+
+/// What a rig's fake remote leaves running, and the check that nothing is (hgl-ai#1156).
+///
+/// Remote commands run on this host through `tests/support/fake-ssh`. A dropped
+/// connection lets the command go on, as on a real remote, so a test that ends while the
+/// command waits would leave its `sh -c` and `sleep` in the transient systemd scope of
+/// the build step, keeping the scope loaded and the work directory open. Every process of
+/// a rig names the rig's root in its arguments (the fake remote's state, work directory,
+/// marks and files), which no other test's do; descendants that name nothing (a `sleep`)
+/// are killed with their parent.
+struct Leftovers {
+    root: PathBuf,
+}
+
+impl Leftovers {
+    /// The live processes of the rig and their descendants, with their arguments.
+    fn live(&self) -> Vec<(u32, String)> {
+        live(&self.root)
+    }
+}
+
+/// The live processes naming `root` and their descendants, with their arguments.
+fn live(root: &Path) -> Vec<(u32, String)> {
+    use hgl_ai_cap::procs;
+    let me = std::process::id();
+    let table = procs::list();
+    let root = root.to_string_lossy();
+    let mut named: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut args: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    for p in &table {
+        if p.pid == me || p.zombie {
+            continue;
+        }
+        let Ok(proc) = procs::Process::open(p.pid) else {
+            continue;
+        };
+        let Ok(id) = proc.identity() else {
+            continue;
+        };
+        if id
+            .args
+            .iter()
+            .any(|a| a.to_string_lossy().contains(root.as_ref()))
+        {
+            named.insert(p.pid);
+            let text: Vec<String> = id.args.iter().map(|a| a.to_string_lossy().into()).collect();
+            args.insert(p.pid, text.join(" "));
+        }
+    }
+    let mut found = named;
+    loop {
+        let more: Vec<u32> = table
+            .iter()
+            .filter(|p| !p.zombie && found.contains(&p.ppid) && !found.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        found.extend(more);
+    }
+    found.remove(&me);
+    let mut out: Vec<(u32, String)> = found
+        .into_iter()
+        .map(|pid| {
+            let args = args.get(&pid).cloned().unwrap_or_else(|| {
+                procs::Process::open(pid)
+                    .and_then(|p| p.identity())
+                    .map(|id| {
+                        id.args
+                            .iter()
+                            .map(|a| a.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            });
+            (pid, args)
+        })
+        .collect();
+    out.sort_unstable_by_key(|(pid, _)| *pid);
+    out
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        // Generous watchdog (AGENTS.md): a killed tree is gone in milliseconds, and the
+        // scope leaves with it. A test that panicked is already failing: only report.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut empty = 0;
+        loop {
+            let left = self.live();
+            if left.is_empty() {
+                // A service that is still stopping may start one more master; see it gone
+                // too before the rig lets go of the runtime.
+                empty += 1;
+                if empty >= 3 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            empty = 0;
+            for (pid, _) in &left {
+                if let Ok(proc) = hgl_ai_cap::procs::Process::open(*pid) {
+                    let _ = proc.signal(libc::SIGKILL);
+                }
+            }
+            if Instant::now() >= deadline {
+                let left = left
+                    .iter()
+                    .map(|(pid, args)| format!("{pid}{}: {args}", transient_scope(*pid)))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let why = format!(
+                    "the test left processes behind (on Linux a transient systemd scope stays loaded with them): {left}"
+                );
+                if std::thread::panicking() {
+                    eprintln!("hgl-ai: {why}");
+                } else {
+                    panic!("{why}");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// ` in run-….scope`, when the process is in a transient systemd scope (Linux).
+fn transient_scope(pid: u32) -> String {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return String::new();
+    };
+    let Some(cg) = text.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return String::new();
+    };
+    match cg.rsplit('/').next() {
+        Some(scope) if scope.ends_with(".scope") => format!(" in {scope}"),
+        _ => String::new(),
+    }
+}
+
+/// hgl-ai#1156: the guard finds a remote command by the rig root in its arguments, kills
+/// it and its `sleep` children, and leaves none behind. Without the kill the shell and its
+/// children would stay in the test step's transient systemd scope.
+#[test]
+fn a_fake_remote_command_and_its_sleep_children_are_reaped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let go = root.join("go");
+    // The shape of the deadline test's remote step: a shell that names the root and
+    // sleeps until a file appears.
+    let script = format!("while [ ! -e {} ]; do sleep 0.1; done", go.display());
+    let mut child = Command::new("sh").args(["-c", &script]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(&root).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the remote shell and its sleep did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(Leftovers { root: root.clone() });
+    assert!(
+        live(&root).is_empty(),
+        "the guard left a process of the test behind"
+    );
+    assert!(child.try_wait().unwrap().is_some(), "the shell is reaped");
 }
 
 /// The build slots of hgl-ai#1064: a change's checkout is updated in place across its
@@ -913,12 +1095,13 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let unavailable = r.receipt(&job.id).await;
     assert_eq!(unavailable.status, BuildStatus::NotRun);
     assert_eq!(unavailable.not_run_cause, Some(NotRunCause::InvalidRequest));
+    let reason = unavailable.reason.unwrap();
+    assert!(reason.contains("not in the imported recipe"), "{reason}");
     assert!(
-        unavailable
-            .reason
-            .unwrap()
-            .contains("not in the imported recipe")
+        reason.contains(&format!("hgl-ai build recipe show demo --rev {active}")),
+        "{reason}"
     );
+    assert!(reason.contains("required"), "{reason}");
 
     let mut pinned = r.job(&hgl_ai_proto::build::new_build_id(), &head);
     pinned.issue = 7;
@@ -1514,11 +1697,11 @@ async fn the_sweep_ages_keys_by_the_hub_not_the_build_id() {
     r.stop().await;
 }
 
-/// hgl-ai#6: a builder whose hub user is a seat's does not run gate builds: they end not
-/// run, saying so, and no verdict passes.
+/// BUILD-16 (hgl-ai#775): a builder whose hub user may not write verdicts starts no lane.
+/// The service ends with the probe's reason before it takes the label's lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_builder_without_a_builder_user_runs_no_gate_build() {
-    let Some(r) = Rig::start_with(Opts {
+async fn a_builder_without_a_builder_user_starts_no_lane() {
+    let Some(mut r) = Rig::start_with(Opts {
         verdict_write_denial: Some("probe denied $KV.HGL_VERDICTS.>".into()),
         ..Opts::default()
     })
@@ -1526,14 +1709,17 @@ async fn a_builder_without_a_builder_user_runs_no_gate_build() {
     else {
         return;
     };
-    let j = gate_job(&r, "20261127-120000-cccccc", &r.heads[1], mine());
-    send_pr(&r, &j).await;
-    let s = r.receipt(&j.id).await;
-    assert_eq!(s.status, BuildStatus::NotRun);
-    assert_eq!(s.reason.as_deref(), Some("probe denied $KV.HGL_VERDICTS.>"));
-    assert!(s.steps.is_empty(), "nothing built");
-    // It does not try to write a verdict its hub user may not write.
-    assert!(r.bus.state_keys("verdict.").await.unwrap().is_empty());
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .expect("the service ends")
+        .unwrap();
+    match ended {
+        Err(service::ServiceError::NoBuilderRole(reason)) => {
+            assert_eq!(reason, "probe denied $KV.HGL_VERDICTS.>");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(r.bus.lock_get("builder.lab1").await.unwrap().is_none());
     r.stop().await;
 }
 

@@ -87,8 +87,21 @@ struct Hub {
     config: PathBuf,
 }
 
+/// The built binary, its Git discovery bounded to the scratch tree.
+fn hgl_ai() -> Command {
+    in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")))
+}
+
+/// Bounds `c`'s Git discovery to the scratch tree (hgl-ai#1196): a plain fixture
+/// directory under a target dir inside a checkout (GitHub CI's layout) does not find
+/// that checkout.
+fn in_scratch(mut c: Command) -> Command {
+    c.env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"));
+    c
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let o = Command::new("git")
+    let o = in_scratch(Command::new("git"))
         .args([
             "-c",
             "user.name=t",
@@ -141,7 +154,7 @@ impl Hub {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        let mut c = hgl_ai();
         c.arg("--config")
             .arg(&self.config)
             .args(args)
@@ -489,7 +502,7 @@ fn builder_runs_a_remote_build_through_the_hub() {
             &serde_json::to_vec(&remote_summary).unwrap(),
         ))
         .unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let o = hgl_ai()
         .arg("--config")
         .arg(&requester_config)
         .args(["build", "log", &id, "compile", "--bytes", &range])
@@ -827,7 +840,7 @@ fn detach_inside_a_turn_is_refused() {
     )
     .unwrap();
     let logs = dir.0.join("logs");
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let o = hgl_ai()
         .args(["build", "run", "demo", "--recipe"])
         .arg(&recipe)
         .arg("--dir")
@@ -924,7 +937,7 @@ fn turn_term_build(
     )
     .unwrap();
     let logs = dir.0.join("logs");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    let mut command = hgl_ai();
     command
         .args(["--json", "build", "run", "demo", "--keep-going", "--recipe"])
         .arg(&recipe)
@@ -1047,7 +1060,7 @@ fn local_build_from_subdirectory_discovers_dirty_checkout() {
         "repo = \"demo\"\n[[step]]\nname = \"root\"\nrun = \"test -f root-marker\"\n",
     )
     .unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let o = hgl_ai()
         .args(["--json", "build", "run", "demo", "--recipe"])
         .arg(&recipe)
         .arg("--build-dir")
@@ -1241,7 +1254,7 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
         std::fs::write(changed, "change").unwrap();
         git(&src, &["add", path]);
         git(&src, &["commit", "-qm", "change"]);
-        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        let out = hgl_ai()
             .args([
                 "--json",
                 "build",
@@ -1325,7 +1338,7 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
     )
     .unwrap();
     let run = |event: &str, git_ref: &str, base: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        let mut cmd = hgl_ai();
         cmd.args(["--json", "build", "run", "demo", "--recipe"])
             .arg(&recipe)
             .arg("--build-dir")
@@ -1428,7 +1441,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     .unwrap();
     let logs = dir.0.join("logs");
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        hgl_ai()
             .args(args)
             .arg("--log-dir")
             .arg(&logs)
@@ -1439,7 +1452,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
             .output()
             .unwrap()
     };
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let o = hgl_ai()
         .args(["--json", "build", "run", "demo", "--recipe"])
         .arg(&recipe)
         .arg("--dir")
@@ -1519,7 +1532,7 @@ fn a_shell_checkout_survives_a_builder_starting() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let child = Proc(
-        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        hgl_ai()
             .arg("--config")
             .arg(&config)
             .args(["build", "shell", "--platform", platform(), "demo", "--dir"])
@@ -1566,7 +1579,7 @@ fn missing_detached_status_reports_dead_process() {
     let run = dir.0.join(id);
     std::fs::create_dir_all(&run).unwrap();
     std::fs::write(run.join("pid"), "0\n").unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+    let o = hgl_ai()
         .args(["build", "status", id, "--log-dir"])
         .arg(&dir.0)
         .env_remove("HGL_AI_TASK_DIR")
@@ -1643,7 +1656,7 @@ run = 'printf new > "$CARGO_HOME/registry/cache/demo/$HGL_AI_BUILD_ID.crate"'
     )
     .unwrap();
     let run = || {
-        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        hgl_ai()
             .args(["--json", "build", "run", "demo", "--recipe"])
             .arg(&recipe)
             .env("HGL_AI_TASK_DIR", &task)
@@ -1769,7 +1782,7 @@ test "$CARGO_BUILD_BUILD_DIR" = "${{CARGO_TARGET_DIR%/target}}/intermediates"
         )
         .unwrap();
         let task = dir.0.join(name);
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        let mut cmd = hgl_ai();
         cmd.args(["build", "run", "demo", "--recipe"])
             .arg(&recipe)
             .arg("--dir")
@@ -1835,7 +1848,7 @@ parser = "cargo"
     )
     .unwrap();
     let run = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        let out = hgl_ai()
             .args(["--json", "build", "run", "demo", "--recipe"])
             .arg(&recipe)
             .arg("--dir")
@@ -1921,7 +1934,7 @@ parser = "cargo"
         git(&src, &["init", "-q"]);
         git(&src, &["add", "."]);
         git(&src, &["commit", "-qm", name]);
-        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        let out = hgl_ai()
             .args(["--json", "build", "run", "demo", "--recipe"])
             .arg(&recipe)
             .arg("--dir")
@@ -1971,12 +1984,12 @@ printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
 "#,
     )
     .unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+    let mut cmd = hgl_ai();
     #[cfg(target_os = "macos")]
     if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
         // Reproduce the seat's denial before starting the real foreground CLI.
         // A second multi-user launcher would fail its console identity check.
-        cmd = Command::new(hgl_ai_seatbelt::EXEC);
+        cmd = in_scratch(Command::new(hgl_ai_seatbelt::EXEC));
         cmd.args([
             "-p",
             r#"(version 1)(allow default)(deny file-read-metadata (literal "/dev/console"))"#,

@@ -211,25 +211,15 @@ impl Hub {
     }
 
     /// What `doctor` asks the hub (`hub inboxes`): may `who`'s credential, as a host's
-    /// `hub.token`, subscribe to `_INBOX.>`?
+    /// `hub.token`, subscribe to `_INBOX.>`? The credential is supplied explicitly so a
+    /// caller's `HGL_AI_HUB_CREDENTIAL` cannot select another (hgl-ai#739).
     async fn shared_inbox(&self, who: &str, bare: bool) -> Option<bool> {
         use hgl_ai_install::Hub as _;
-        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
-            unreachable!()
-        };
-        let text = if bare {
-            seed
-        } else {
-            Credential::render_nkey(&user.unwrap(), &role.unwrap(), &seed)
-        };
-        let dir = self.conf.with_file_name(format!("probe-{who}-{bare}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("hub.token");
-        std::fs::write(&f, text).unwrap();
         let mut cfg = hgl_ai_config::Config::new("t");
         cfg.hub.url = self.url.clone();
-        cfg.hub.token_file = f.display().to_string();
-        hgl_ai_install::BusHub.shared_inbox(&cfg).await
+        hgl_ai_install::BusHub
+            .shared_inbox_credential(&cfg, self.cred(who, bare))
+            .await
     }
 
     /// The viewer as the page connects: its own inbox prefix.
@@ -1300,6 +1290,24 @@ impl Hub {
         cfg.hub.token_file = f.display().to_string();
         cfg
     }
+
+    /// `who`'s fixture credential, supplied to a check explicitly: a caller's
+    /// `HGL_AI_HUB_CREDENTIAL` cannot select another (hgl-ai#739). `bare` drops the
+    /// user and role lines, as [`Hub::host_cfg_as`] does.
+    fn cred(&self, who: &str, bare: bool) -> Credential {
+        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
+            unreachable!()
+        };
+        if bare {
+            Credential::Nkey {
+                seed,
+                user: None,
+                role: None,
+            }
+        } else {
+            Credential::Nkey { seed, user, role }
+        }
+    }
 }
 
 /// A hub whose configuration admits anonymous clients admits every key, the probe's
@@ -1349,6 +1357,8 @@ fn a_silent_listener_cannot_hold_the_probe_past_its_deadline() {
 
 #[path = "users_live/accounts.rs"]
 mod accounts;
+#[path = "users_live/builder_role.rs"]
+mod builder_role;
 #[path = "users_live/inboxes.rs"]
 mod inboxes;
 #[path = "users_live/roles.rs"]

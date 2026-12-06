@@ -790,13 +790,20 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             .collect();
         assert_eq!(doctors.len(), 7);
         for who in doctors.iter().copied() {
+            // The fixture's credential, supplied explicitly: a caller's
+            // `HGL_AI_HUB_CREDENTIAL` must not select another (hgl-ai#739).
+            let cred = hub.cred(who, false);
             let cfg = hub.host_cfg(who);
             assert_eq!(
-                BusHub.health(&cfg).await.unwrap(),
+                BusHub.health_credential(&cfg, cred.clone()).await.unwrap(),
                 Vec::<String>::new(),
                 "{who}, accounts {accounts}"
             );
-            let b = BusHub.boundary(&cfg).await.unwrap().unwrap();
+            let b = BusHub
+                .boundary_credential(&cfg, cred)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(b.accounts, accounts, "{who}");
             let want: &[&str] = if accounts {
                 &[]
@@ -813,28 +820,46 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         }
         // The screen roles have no canary grant: their probe cannot run, never a pass.
         for who in ["screen", "screen-rules"] {
-            let r = BusHub.boundary(&hub.host_cfg(who)).await;
+            let r = BusHub
+                .boundary_credential(&hub.host_cfg(who), hub.cred(who, false))
+                .await;
             assert!(r.is_err(), "{who}, accounts {accounts}: {r:?}");
         }
-        assert_eq!(BusHub.boundary(&hub.host_cfg("hub-admin")).await, Ok(None));
+        assert_eq!(
+            BusHub
+                .boundary_credential(&hub.host_cfg("hub-admin"), hub.cred("hub-admin", false))
+                .await,
+            Ok(None)
+        );
         // A bare seed names no role: `hub` checks what every role may look up. In a role
         // account it is no admin and is tried; in one account (or a bare admin seed, in
         // `HUB`) it may be the admin's and is not (r6 on #192).
         let bare = hub.host_cfg_as("build-1", true);
-        assert_eq!(BusHub.health(&bare).await.unwrap(), Vec::<String>::new());
-        match BusHub.boundary(&bare).await {
+        let bare_cred = hub.cred("build-1", true);
+        assert_eq!(
+            BusHub
+                .health_credential(&bare, bare_cred.clone())
+                .await
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        match BusHub.boundary_credential(&bare, bare_cred).await {
             Ok(Some(b)) if accounts => assert!(b.wrote.is_empty(), "{b:?}"),
             Err(e) if !accounts => assert!(e.contains("names no role"), "{e}"),
             other => panic!("accounts {accounts}: {other:?}"),
         }
         let bare_admin = hub.host_cfg_as("hub-admin", true);
-        let r = BusHub.boundary(&bare_admin).await;
+        let r = BusHub
+            .boundary_credential(&bare_admin, hub.cred("hub-admin", true))
+            .await;
         assert!(matches!(&r, Err(e) if e.contains("names no role")), "{r:?}");
         assert_eq!(count().await, after, "no untried credential wrote");
         // The viewer, on one account (its account is hgl-ai#148): it reads the canary back,
         // so the reply route it can still take is seen.
         if !accounts {
-            let b = BusHub.boundary(&hub.host_cfg("viewer")).await;
+            let b = BusHub
+                .boundary_credential(&hub.host_cfg("viewer"), hub.cred("viewer", false))
+                .await;
             assert_eq!(
                 b.map(|b| b.map(|b| b.wrote)),
                 Ok(Some(vec!["by the reply route"])),
@@ -859,7 +884,7 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
         seat.host_put(&rec("build-1", true)).await.unwrap();
         seat.host_put(&rec("old-1", false)).await.unwrap();
         let mut hosts: Vec<(String, bool)> = BusHub
-            .hosts(&hub.host_cfg("hub-coord"))
+            .hosts_credential(&hub.host_cfg("hub-coord"), hub.cred("hub-coord", false))
             .await
             .unwrap()
             .into_iter()
@@ -879,8 +904,17 @@ async fn a_responders_doctor_reports_its_own_deleted_durable() {
     use hgl_ai_install::{BusHub, Hub as _};
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    // The fixture's credential, supplied explicitly: a caller's
+    // `HGL_AI_HUB_CREDENTIAL` must not select another (hgl-ai#739).
+    let cred = hub.cred("console", false);
     let cfg = hub.host_cfg("console");
-    assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+    assert!(
+        BusHub
+            .health_credential(&cfg, cred.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let stream = admin.get_stream(hgl_ai_proto::STREAM_EVENTS).await.unwrap();
     stream
@@ -888,7 +922,7 @@ async fn a_responders_doctor_reports_its_own_deleted_durable() {
         .await
         .unwrap();
     assert_eq!(
-        BusHub.health(&cfg).await.unwrap(),
+        BusHub.health_credential(&cfg, cred.clone()).await.unwrap(),
         vec![format!("{}/ev-console", hgl_ai_proto::STREAM_EVENTS)]
     );
     // Another responder's durable is not this role's to look up: it is not reported
@@ -898,15 +932,21 @@ async fn a_responders_doctor_reports_its_own_deleted_durable() {
         .await
         .unwrap();
     assert_eq!(
-        BusHub.health(&cfg).await.unwrap(),
+        BusHub.health_credential(&cfg, cred.clone()).await.unwrap(),
         vec![format!("{}/ev-console", hgl_ai_proto::STREAM_EVENTS)]
     );
     // The provisioning puts every responder's durable back.
     hub.bus("hub-admin").await.provision().await.unwrap();
-    assert!(BusHub.health(&cfg).await.unwrap().is_empty());
     assert!(
         BusHub
-            .health(&hub.host_cfg("hub-coord"))
+            .health_credential(&cfg, cred)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        BusHub
+            .health_credential(&hub.host_cfg("hub-coord"), hub.cred("hub-coord", false))
             .await
             .unwrap()
             .is_empty()
@@ -945,7 +985,12 @@ async fn a_viewer_doctor_makes_no_event_stream_request() {
     assert_eq!(before, 1, "the control denial was not logged");
 
     let cfg = hub.host_cfg("viewer");
-    let health = tokio::time::timeout(Duration::from_secs(15), BusHub.health(&cfg)).await;
+    let cred = hub.cred("viewer", false);
+    let health = tokio::time::timeout(
+        Duration::from_secs(15),
+        BusHub.health_credential(&cfg, cred),
+    )
+    .await;
     assert_eq!(health.unwrap().unwrap(), Vec::<String>::new());
     assert_eq!(
         count(),
