@@ -646,6 +646,19 @@ pub struct OpenPull {
     pub draft: bool,
 }
 
+/// Where a pull request's branch lives: what a task lookup needs, without the merge
+/// fields a gate decides on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullSource {
+    pub number: u64,
+    /// `open` or `closed`.
+    pub state: String,
+    pub branch: String,
+    pub head: String,
+    /// `owner/repo` of the head branch; `None` when the forge does not report it.
+    pub head_repo: Option<String>,
+}
+
 /// A pull request with who opened it and where it merges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullIdentity {
@@ -979,6 +992,25 @@ pub trait Forge: Sync {
     /// Read a pull request and verify it matches `number`.
     fn fetch_pr(&self, repo: &str, number: u64)
     -> impl Future<Output = Result<PullRequest>> + Send;
+
+    /// Pull request `number`'s state, branch, head and source repository. A provider whose
+    /// `pulls/N` lacks the merge fields [`Self::fetch_pr`] requires reads only these.
+    fn pull_source(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<PullSource>> + Send {
+        async move {
+            let pr = self.fetch_pr(repo, number).await?;
+            Ok(PullSource {
+                number: pr.number,
+                state: pr.state,
+                branch: pr.branch,
+                head: pr.head,
+                head_repo: pr.head_repo,
+            })
+        }
+    }
 
     /// Current commit SHA of `main`.
     fn main_head(&self, repo: &str) -> impl Future<Output = Result<String>> + Send;
@@ -1652,6 +1684,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
+        match self {
+            Self::Github(f) => f.pull_source(repo, number).await,
+            Self::Forgejo(f) => f.pull_source(repo, number).await,
+        }
+    }
+
     async fn main_head(&self, repo: &str) -> Result<String> {
         match self {
             Self::Github(f) => f.main_head(repo).await,
@@ -2079,6 +2118,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         self.guard.check("reading pull request").await?;
         self.forge.fetch_pr(repo, number).await
+    }
+
+    async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
+        self.guard.check("reading pull request").await?;
+        self.forge.pull_source(repo, number).await
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {

@@ -487,6 +487,9 @@ impl IssueTitle for GhTitle {
     }
 }
 
+/// Head branch and commit of the open same-repository PR that `issue` names, `None` when it
+/// is no PR, not open, or from another repository. An error names the step that failed and
+/// why, for the prep-failed note (hgl-ai#1215).
 async fn task_pr(
     forge: &impl Forge,
     owner: &str,
@@ -496,26 +499,29 @@ async fn task_pr(
     let record = forge
         .issue(repo, issue)
         .await
-        .ok()
-        .flatten()
-        .ok_or("issue lookup failed")?;
+        .map_err(|e| format!("issue lookup: {e}"))?
+        .ok_or("issue lookup: no such issue")?;
     if !record.is_pull_request {
         return Ok(None);
     }
     let pr = forge
-        .fetch_pr(repo, issue)
+        .pull_source(repo, issue)
         .await
-        .map_err(|_| "PR lookup failed".to_string())?;
+        .map_err(|e| format!("PR lookup: {e}"))?;
     if pr.state != "open" {
         return Ok(None);
     }
     // Absence only for a verified other source; an unreadable source is an error.
-    let source = pr.head_repo.as_deref().ok_or("invalid PR response")?;
+    let source = pr
+        .head_repo
+        .as_deref()
+        .ok_or("PR source: the forge does not report the head repository")?;
     if !source.eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
         return Ok(None);
     }
-    hgl_ai_proto::check_branch(&pr.branch).map_err(|_| "invalid PR response")?;
-    hgl_ai_proto::check_head(&pr.head).map_err(|_| "invalid PR response")?;
+    hgl_ai_proto::check_branch(&pr.branch)
+        .map_err(|e| format!("PR source: invalid head branch: {e}"))?;
+    hgl_ai_proto::check_head(&pr.head).map_err(|e| format!("PR source: invalid head: {e}"))?;
     Ok(Some((pr.branch, pr.head)))
 }
 
@@ -943,6 +949,115 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// `gh api` answers by path, in process.
+    struct Paths(Vec<(&'static str, hgl_ai_gh::exec::Output)>);
+
+    impl hgl_ai_gh::exec::Gh for Paths {
+        async fn exec(
+            &self,
+            args: Vec<String>,
+            _: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            let path = args.last().expect("a path");
+            Ok(self
+                .0
+                .iter()
+                .find(|(p, _)| path.ends_with(p))
+                .map(|(_, out)| out.clone())
+                .unwrap_or_else(|| panic!("unexpected read of {path}")))
+        }
+    }
+
+    fn reply(stdout: &str) -> hgl_ai_gh::exec::Output {
+        hgl_ai_gh::exec::Output {
+            ok: true,
+            stdout: stdout.into(),
+            ..Default::default()
+        }
+    }
+
+    fn refusal(stderr: &str) -> hgl_ai_gh::exec::Output {
+        hgl_ai_gh::exec::Output {
+            ok: false,
+            stderr: stderr.into(),
+            ..Default::default()
+        }
+    }
+
+    fn pr_issue() -> hgl_ai_gh::exec::Output {
+        reply(r#"{"number":41,"state":"open","pull_request":{}}"#)
+    }
+
+    fn pr_reply(head: &str) -> hgl_ai_gh::exec::Output {
+        reply(&format!(r#"{{"number":41,"state":"open","head":{head}}}"#))
+    }
+
+    async fn task_pr_over(gh: Paths) -> std::result::Result<Option<(String, String)>, String> {
+        let forge = forge::for_resolved(
+            Some(&gh),
+            forge::ResolvedRepo::new(
+                "r",
+                forge::ForgeProvider::Github,
+                "o",
+                "https://github.com",
+                "https://api.github.com",
+                "https://github.com/o/r.git",
+            ),
+            forge::RoleCredential::default(),
+        )
+        .unwrap();
+        task_pr(&forge, "o", "r", 41).await
+    }
+
+    /// hgl-ai#1215: the forge behind the fleet's `gh` stand-in answers `pulls/N` without
+    /// `mergeable_state`, which a gate requires and a task lookup does not.
+    #[tokio::test]
+    async fn task_pr_reads_a_pr_the_forge_sends_without_merge_fields() {
+        let sha = "a".repeat(40);
+        let head = format!(r#"{{"ref":"codex/q1-x","sha":"{sha}","repo":{{"full_name":"o/r"}}}}"#);
+        let found = task_pr_over(Paths(vec![
+            ("/issues/41", pr_issue()),
+            ("/pulls/41", pr_reply(&head)),
+        ]))
+        .await;
+        assert_eq!(found, Ok(Some(("codex/q1-x".into(), sha))));
+    }
+
+    /// hgl-ai#1215: each failed step reaches the prep-failed note by name, with its error.
+    #[tokio::test]
+    async fn task_pr_errors_name_the_step_and_the_error() {
+        let sha = "a".repeat(40);
+        let err = async |issue: hgl_ai_gh::exec::Output, pull: hgl_ai_gh::exec::Output| {
+            task_pr_over(Paths(vec![("/issues/41", issue), ("/pulls/41", pull)]))
+                .await
+                .unwrap_err()
+        };
+        let gone = err(refusal("gh: Not Found (HTTP 404)"), pr_reply("{}")).await;
+        assert_eq!(gone, "issue lookup: no such issue");
+        let down = err(refusal("gh: HTTP 500"), pr_reply("{}")).await;
+        assert!(down.starts_with("issue lookup: "), "{down}");
+        assert!(down.contains("could not read"), "{down}");
+        let unreadable = err(pr_issue(), refusal("gh: HTTP 500")).await;
+        assert!(unreadable.starts_with("PR lookup: "), "{unreadable}");
+        let malformed = err(pr_issue(), pr_reply(r#"{"ref":"b","sha":"short"}"#)).await;
+        assert!(malformed.starts_with("PR lookup: "), "{malformed}");
+        assert!(malformed.contains("head.sha"), "{malformed}");
+        let sourceless = err(
+            pr_issue(),
+            pr_reply(&format!(r#"{{"ref":"b","sha":"{sha}"}}"#)),
+        )
+        .await;
+        assert!(sourceless.starts_with("PR source: "), "{sourceless}");
+        let bad_branch = err(
+            pr_issue(),
+            pr_reply(&format!(
+                r#"{{"ref":"-b","sha":"{sha}","repo":{{"full_name":"o/r"}}}}"#
+            )),
+        )
+        .await;
+        assert!(bad_branch.starts_with("PR source: "), "{bad_branch}");
     }
 
     /// A task PR from a verified other repository is absent; one whose source the forge does
