@@ -889,7 +889,10 @@ creates each role's configured work directory as that user, and prepares each
 job's log file (owned by its role, mode 0600) in a root-owned directory.
 It then loads root-owned plists with explicit `UserName` and private `HOME`.
 For existing accounts, the installer uses the registered home directory.
-New role homes are `/Library/NAME`, mode 0700. A reinstall can reuse the
+New role homes are `/Library/NAME`, mode 0700. A new account takes the first
+free UID in 450-499 (`sysadminctl -roleAccount` requires one), and the script
+registers its `/Library/NAME` home itself: `-roleAccount` would leave the
+account at `/var/empty`. A reinstall can reuse the
 builder's installed credential. For a seats-only host use `--no-builder` in
 place of both builder flags. This also retires an installed builder daemon.
 

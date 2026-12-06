@@ -1,26 +1,86 @@
 # Shell doubles for the account database and service manager. Files in the
-# fixture directory represent users, loaded jobs and bootstrap failures.
+# fixture directory represent users, their UIDs and homes, loaded jobs and
+# bootstrap failures.
 id() {
     case "$1:${2:-}" in
         -un:) echo owner ;;
         -u:|-u:owner) echo 501 ;;
-        -u:server.role) echo 520 ;;
-        -u:_bot) [ -f "$fixture/user._bot" ] && echo 520 ;;
-        -u:_build) [ -f "$fixture/user._build" ] && echo 521 ;;
+        -u:server.role)
+            # An alias of the bridge account: the same UID under another name.
+            if [ -f "$fixture/uid._bot" ]; then cat "$fixture/uid._bot"
+            else echo 520
+            fi ;;
+        -u:_bot) [ -f "$fixture/user._bot" ] && {
+            if [ -f "$fixture/uid._bot" ]; then cat "$fixture/uid._bot"; else echo 520; fi
+        } ;;
+        -u:_build) [ -f "$fixture/user._build" ] && {
+            if [ -f "$fixture/uid._build" ]; then cat "$fixture/uid._build"; else echo 521; fi
+        } ;;
         -Gn:*) if [ -e "$fixture/admin" ]; then echo "staff admin"; else echo staff; fi ;;
         *) return 1 ;;
     esac
 }
 sysadminctl() {
-    [ "$1" = -addUser ] && [ "$3" = -roleAccount ]
-    [ ! -e "$fixture/user.$2" ] || return 1
-    touch "$fixture/user.$2"
-    echo "$2" >> "$fixture/created"
+    [ "$1" = -addUser ] && [ "$3" = -roleAccount ] || return 1
+    name=$2
+    shift 3
+    uid= home=
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -UID) uid=$2; shift ;;
+            -home) home=$2; shift ;;
+            -shell) shift ;;
+            *) return 1 ;;
+        esac
+        shift
+    done
+    [ ! -e "$fixture/user.$name" ] || return 1
+    # Real sysadminctl: a role account needs a free UID in 450-499; it writes
+    # the refusal and still exits zero, and it ignores -home and -shell, so
+    # the account's registered home becomes /var/empty.
+    case "$uid" in
+        ''|*[!0-9]*) echo "Role account requires specified UID in 450-499 range." >&2; return 0 ;;
+    esac
+    if [ "$uid" -lt 450 ] || [ "$uid" -gt 499 ]; then
+        echo "Role account requires specified UID in 450-499 range." >&2
+        return 0
+    fi
+    if dscl . -list /Users UniqueID | awk -v uid="$uid" '$2 == uid { hit = 1 } END { exit !hit }'; then
+        echo "UID $uid is already in use." >&2
+        return 0
+    fi
+    touch "$fixture/user.$name"
+    echo "$uid" > "$fixture/uid.$name"
+    echo /var/empty > "$fixture/home.$name"
+    echo "$name" >> "$fixture/created"
 }
 dscl() {
-    if [ "$3" = "/Users/$(id -un)" ]; then echo "NFSHomeDirectory: $owner_home"
-    else echo "NFSHomeDirectory: $fixture/Library/${3##*/}"
-    fi
+    case "$2" in
+        -list)
+            [ "$3" = /Users ] && [ "$4" = UniqueID ] || return 2
+            echo "root 0"
+            echo "owner 501"
+            for record in "$fixture"/uid.*; do
+                [ -f "$record" ] || continue
+                echo "${record##*/uid.} $(cat "$record")"
+            done ;;
+        -read)
+            name=${3##*/}
+            if [ "$3" = "/Users/$(id -un)" ]; then echo "NFSHomeDirectory: $owner_home"
+            elif [ -f "$fixture/home.$name" ]; then echo "NFSHomeDirectory: $(cat "$fixture/home.$name")"
+            elif [ -f "$fixture/user.$name" ]; then echo "NFSHomeDirectory: $fixture/Library/$name"
+            else return 2
+            fi ;;
+        -create)
+            name=${3##*/}
+            [ -f "$fixture/user.$name" ] || return 2
+            case "$4" in
+                NFSHomeDirectory) echo "$5" > "$fixture/home.$name" ;;
+                IsHidden) echo "$5" > "$fixture/hidden.$name" ;;
+                *) return 2 ;;
+            esac ;;
+        *) return 1 ;;
+    esac
 }
 stat() {
     if [ "$2" = %l ]; then perl -e 'print((lstat($ARGV[0]))[3])' "$3"

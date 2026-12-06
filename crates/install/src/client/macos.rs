@@ -651,6 +651,26 @@ mod tests {
             redirect(&script, &fixture)
         };
         let run = |script: &str| Command::new("sh").args(["-c", script]).output().unwrap();
+        // hgl-ai#1252: sysadminctl refuses a role account unless its UID is free
+        // in 450-499. A full range fails before anything is created, naming it.
+        let mut occupied = Vec::new();
+        for uid in 450..=499 {
+            let user = format!("_full{uid}");
+            fs::write(fixture.join(format!("user.{user}")), "").unwrap();
+            fs::write(fixture.join(format!("uid.{user}")), format!("{uid}\n")).unwrap();
+            occupied.push(user);
+        }
+        let crowded = run(&printed(&opts, Some("~/builder.cred")));
+        assert!(!crowded.status.success());
+        assert!(
+            String::from_utf8_lossy(&crowded.stderr).contains("no free UID in 450-499"),
+            "{crowded:?}"
+        );
+        assert!(!fixture.join("created").exists());
+        for user in &occupied {
+            fs::remove_file(fixture.join(format!("user.{user}"))).unwrap();
+            fs::remove_file(fixture.join(format!("uid.{user}"))).unwrap();
+        }
         let script = printed(&opts, Some("~/builder.cred"));
         assert_eq!(fs::read_dir(&agents).unwrap().count(), 2);
         let lock = fs::File::open(fixture.join("Library/LaunchDaemons")).unwrap();
@@ -702,11 +722,16 @@ mod tests {
         fs::remove_file(fixture.join("admin")).unwrap();
         let builder_home = fixture.join("Library/_build");
         fs::write(&builder_home, "unexpected file").unwrap();
-        assert!(!run(&script).status.success());
+        let unexpected_home = run(&script);
+        assert!(!unexpected_home.status.success());
         assert_agents_intact();
-        assert!(!fixture.join("created").exists());
+        assert!(!fixture.join("created").exists(), "{unexpected_home:?}");
         fs::remove_file(builder_home).unwrap();
         fs::remove_file(fixture.join("user._build")).unwrap();
+        // As on the reporting host, one role UID is already taken: the bridge
+        // takes 451 and the builder 452.
+        fs::write(fixture.join("user._taken"), "").unwrap();
+        fs::write(fixture.join("uid._taken"), "450\n").unwrap();
         for server in [
             Service::Hub,
             Service::Coord,
@@ -772,6 +797,22 @@ mod tests {
             fs::read_to_string(fixture.join("created")).unwrap(),
             "_bot\n_build\n"
         );
+        // hgl-ai#1252: the first free role UIDs, and the homes `-roleAccount`
+        // ignored at creation, registered by the script and hidden from login.
+        for (user, uid) in [("_bot", "451"), ("_build", "452")] {
+            assert_eq!(
+                fs::read_to_string(fixture.join(format!("uid.{user}"))).unwrap(),
+                format!("{uid}\n")
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.join(format!("home.{user}"))).unwrap(),
+                format!("{}/Library/{user}\n", fixture.display())
+            );
+            assert_eq!(
+                fs::read_to_string(fixture.join(format!("hidden.{user}"))).unwrap(),
+                "1\n"
+            );
+        }
         for (s, user, credential) in [
             (Service::Bridge, "_bot", "private seat fixture"),
             (Service::Builder, "_build", "private builder fixture"),

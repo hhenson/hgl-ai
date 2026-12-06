@@ -67,12 +67,33 @@ separate_accounts() {
     fi
 }
 
+# `sysadminctl -roleAccount` refuses a role account without a UID in 450-499
+# (hgl-ai#1252). Given the account list, print the first free UID, or nothing.
+free_role_uid() {
+    printf '%s\n' "$1" | awk '
+        $2 >= 450 && $2 <= 499 { used[$2] = 1 }
+        END {
+            for (uid = 450; uid <= 499; uid++)
+                if (!used[uid]) { print uid; exit }
+            exit 1
+        }'
+}
+
 create_account() {
     name=$1 home=$2
     if ! id -u "$name" >/dev/null 2>&1; then
-        sudo sysadminctl -addUser "$name" -roleAccount -home "$home" -shell /usr/bin/false
+        users=$(dscl . -list /Users UniqueID) || fail "cannot read the account UIDs"
+        uid=$(free_role_uid "$users") ||
+            fail "no free UID in 450-499 for role account $name"
+        # `-roleAccount` takes the UID but ignores `-home` and `-shell`: it
+        # registers the home as /var/empty. Set the home the daemons use, hidden
+        # from the login window. Another account can take the UID after the
+        # list above; creation then fails below and nothing is left behind.
+        sudo sysadminctl -addUser "$name" -roleAccount -UID "$uid" -home "$home" -shell /usr/bin/false
         # sysadminctl may report errors with exit status zero.
         id -u "$name" >/dev/null || fail "could not create $name"
+        sudo dscl . -create "/Users/$name" NFSHomeDirectory "$home"
+        sudo dscl . -create "/Users/$name" IsHidden 1
         check_account "$name" "$home"
     fi
 }
