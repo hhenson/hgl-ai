@@ -335,7 +335,8 @@ SEAT` (ROLE-15); no `assign` follows.
 Triage and the controller use `hgl-ai gh labels show REPO` for the repository’s work
 labels and `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
-exclusions and optional `prefer_balanced`. A free seat has one live implementor
+exclusions and optional `prefer_balanced`. Excluded seats are neither recommended nor
+idle-alerted by the coordinator. A free seat has one live implementor
 heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
 Each distinct task with a current implementor tree counts once. A task with a
 standing Ready at the head of its open PR doesn't count unless `count_in_review`

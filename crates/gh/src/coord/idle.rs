@@ -34,6 +34,7 @@ impl Snapshot {
         max_gap: Duration,
         hosts: &[HostRecord],
         trees: &[TreeRecord],
+        excluded: &[Seat],
     ) {
         if !parse_stamp(&self.checked_at)
             .is_some_and(|previous| (now - previous).to_std().is_ok_and(|age| age <= max_gap))
@@ -62,6 +63,7 @@ impl Snapshot {
             .flat_map(|host| &host.seats)
             .filter(|seat| {
                 seat.role == Role::Implementor
+                    && !excluded.contains(&seat.seat)
                     && seat.turn.is_none()
                     && counts[&seat.seat] == 1
                     && !busy.contains(&seat.seat)
@@ -118,7 +120,13 @@ async fn check(
         return Ok(());
     }
     let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
-    snapshot.observe(now, interval.saturating_mul(2), &hosts, &trees);
+    snapshot.observe(
+        now,
+        interval.saturating_mul(2),
+        &hosts,
+        &trees,
+        &settings.implementor_pool.exclude,
+    );
     // Persist the start time before sending. Retries and concurrent rounds use the
     // same message ID for each recipient throughout a continuous idle period.
     let mut revision = snapshot.save(bus, revision).await?;
@@ -283,6 +291,7 @@ mod tests {
             max_gap,
             &[host.clone()],
             &[tree("w1", 1), tree("w2", 2)],
+            &[],
         );
         let w1 = host.seats[0].seat.clone();
         assert_eq!(snapshot.seats.keys().collect::<Vec<_>>(), [&w1]);
@@ -298,6 +307,7 @@ mod tests {
             max_gap,
             &[host.clone()],
             &[tree("w2", 2)],
+            &[],
         );
         assert!(snapshot.seats.is_empty());
         host.seats[0].turn = None;
@@ -306,6 +316,7 @@ mod tests {
             max_gap,
             &[host.clone()],
             &[tree("w2", 2)],
+            &[],
         );
         assert_eq!(snapshot.seats[&w1].since, "20260401T081000Z");
         let asleep = start + TimeDelta::minutes(15);
@@ -313,13 +324,35 @@ mod tests {
             since: asleep.timestamp(),
             grace_until: (asleep + TimeDelta::hours(1)).timestamp(),
         };
-        snapshot.observe(asleep, max_gap, &[host.clone()], &[]);
+        snapshot.observe(asleep, max_gap, &[host.clone()], &[], &[]);
         assert!(snapshot.seats.is_empty());
         host.power = Power::Awake;
-        snapshot.observe(start + TimeDelta::minutes(20), max_gap, &[host], &[]);
+        snapshot.observe(start + TimeDelta::minutes(20), max_gap, &[host], &[], &[]);
         assert_eq!(snapshot.seats[&w1].since, "20260401T082000Z");
-        snapshot.observe(start + TimeDelta::minutes(25), max_gap, &[], &[]);
+        snapshot.observe(start + TimeDelta::minutes(25), max_gap, &[], &[], &[]);
         assert!(snapshot.seats.is_empty());
+    }
+
+    #[test]
+    fn a_configured_excluded_seat_is_never_idle() {
+        let start = parse_stamp("20260401T080000Z").unwrap();
+        let max_gap = Duration::from_secs(600);
+        let mut host = host(start);
+        let w7 = Seat::new("w7").unwrap();
+        host.seats.push(seat("w7", Role::Implementor));
+        let mut snapshot = Snapshot::default();
+        snapshot.observe(start, max_gap, &[host.clone()], &[], &[]);
+        assert!(snapshot.seats.contains_key(&w7));
+        // Excluding a seat that was already observed idle drops it at once.
+        snapshot.observe(
+            start + TimeDelta::minutes(5),
+            max_gap,
+            &[host],
+            &[],
+            std::slice::from_ref(&w7),
+        );
+        assert!(!snapshot.seats.contains_key(&w7));
+        assert!(snapshot.seats.contains_key(&Seat::new("w1").unwrap()));
     }
 
     #[cfg(feature = "integration-tests")]
@@ -329,8 +362,13 @@ mod tests {
         let bus = bus(&hub).await;
         let mut settings = settings();
         settings.repos = vec!["alpha".into()];
+        // w7 is a pool seat the controller excludes: it raises no idle alert.
+        let excluded = Seat::new("w7").unwrap();
+        settings.implementor_pool.exclude = vec![excluded];
         let start = parse_stamp("20260401T080000Z").unwrap();
-        bus.host_put(&host(start)).await.unwrap();
+        let mut host = host(start);
+        host.seats.push(seat("w7", Role::Implementor));
+        bus.host_put(&host).await.unwrap();
         bus.tree_put(&tree("w2", 1)).await.unwrap();
         let controller_notes = async || {
             bus.history(
@@ -361,8 +399,10 @@ mod tests {
         }
         let note: Note = serde_json::from_slice(&controller_notes().await[0].payload).unwrap();
         assert!(note.body.contains("w1") && note.body.contains("alpha#12"));
+        assert!(!note.body.contains("w7"));
         let report = &reports().await[0].1;
         assert!(report.body.contains("w1") && report.body.contains("alpha#12"));
+        assert!(!report.body.contains("w7"));
 
         // Model a crash after both publishes and before their delivery flags were saved.
         let (saved, revision) = bus.state_last(DISPATCH_IDLE_STATE_KEY).await.unwrap();
