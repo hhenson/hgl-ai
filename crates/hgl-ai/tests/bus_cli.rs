@@ -3439,6 +3439,7 @@ async fn land_pending_reconciles_the_durable_asks_and_status_flags_their_age() {
         (9, C, "merged receipt"),
         (10, D, "moved-head receipt"),
         (11, E, "current receipt"),
+        (13, F, "missing PR receipt"),
     ] {
         let mut note = Note::new(
             controller.clone(),
@@ -3499,6 +3500,7 @@ case "$*" in
     *repos/operator/alpha/pulls/7) exec /bin/cat "$GH_CONFIG_DIR/pull-7" ;;
     *repos/operator/alpha/pulls/10) exec /bin/cat "$GH_CONFIG_DIR/pull-10" ;;
     *repos/operator/alpha/pulls/11) exec /bin/cat "$GH_CONFIG_DIR/pull-11" ;;
+    *repos/operator/alpha/pulls/13) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
     *) exit 1 ;;
 esac
 "#,

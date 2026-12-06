@@ -226,6 +226,7 @@ fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {
 fn missing(error: &Error) -> bool {
     matches!(error, Error::BoundedReadNotFound)
         || matches!(error, Error::Response { msg, .. } if msg.contains("HTTP 404"))
+        || super::exec::is_not_found(error)
 }
 
 fn read_error(ask: &LandAsk, error: Error) -> Error {
@@ -470,6 +471,14 @@ mod tests {
             msg: "HTTP 404 not found".into(),
         };
         assert!(missing(&not_found));
+        assert!(missing(&Error::Command {
+            args: "api repos/operator/alpha/pulls/13".into(),
+            msg: "gh: Not Found (HTTP 404)".into(),
+        }));
+        assert!(!missing(&Error::Command {
+            args: "api repos/operator/alpha/pulls/13".into(),
+            msg: "gh: Server Error (HTTP 502)".into(),
+        }));
         let ask = fold(vec![ask_note(1, A)], &controller(), &operator()).remove(0);
         let error = read_error(
             &ask,

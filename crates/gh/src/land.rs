@@ -18,7 +18,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, utc_now_stamp};
 
 use crate::bot::{Comment, by_note_authors, ready_signers};
-use crate::exec::Gh;
+use crate::exec::{self, Gh};
 use crate::forge::{self, Forge};
 use crate::gate::{self, Kind, LandedMerge, Opts, Outcome};
 use crate::guard::{Checked, Guard};
