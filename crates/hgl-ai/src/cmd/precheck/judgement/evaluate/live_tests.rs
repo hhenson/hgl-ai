@@ -1039,7 +1039,7 @@ async fn judgement_on_a_forgejo_pull_request_with_another_merge_base_is_unusable
     let Some((result, turns, seen)) = judgement_on_forgejo(OTHER_MERGE_BASE).await else {
         return;
     };
-    let error = result.err().expect("an incomplete comparison is refused");
+    let error = result.expect_err("an incomplete comparison is refused");
     assert!(error.is::<UnusableEvidence>(), "{error}");
     assert_eq!(turns, 0);
     assert!(!seen.iter().any(|t| t.contains(".diff")), "{seen:?}");
