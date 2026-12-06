@@ -381,7 +381,7 @@ async fn run_records_each_answer_with_its_status_and_turn_time() {
     let m = model();
     let todo: Vec<_> = items.iter().collect();
     let mut got = Vec::new();
-    let summary = replay::run(&todo, &m, &script, |a| {
+    let summary = replay::run(&todo, &m, &seat("coordinator"), &script, |a| {
         got.push(a.clone());
         Ok(())
     })
@@ -433,7 +433,7 @@ async fn a_record_error_stops_the_run() {
         RefCell::default(),
     );
     let todo: Vec<_> = items.iter().collect();
-    let err = replay::run(&todo, &model(), &script, |_| {
+    let err = replay::run(&todo, &model(), &seat("coordinator"), &script, |_| {
         Err(anyhow::anyhow!("disk full"))
     })
     .await;
@@ -468,10 +468,14 @@ fn pending_skips_answered_items_and_duplicates_and_honours_the_limit() {
 fn the_prompt_keeps_the_live_shape_and_asks_for_json_only() {
     assert!(replay::skill_triage().starts_with("**Triage.**"));
     assert!(replay::class_rules().contains("**complex**"));
-    let p = replay::prompt(&item(5, TaskClass::Simple, TaskClass::Simple), &model());
+    let p = replay::prompt(
+        &item(5, TaskClass::Simple, TaskClass::Simple),
+        &model(),
+        &seat("coordinator"),
+    );
     assert!(p.starts_with("You are seat `triage` (triage) on host `replay`, running claude with glm model `glm-5.3-flash`."), "{p}");
-    assert!(p.contains("--- Note 1 of 1: note from coord to triage, hgl-ai#5"));
-    assert!(p.contains("[coord] Intake (ROLE-3)\n- hgl-ai#5: Issue 5"));
+    assert!(p.contains("--- Note 1 of 1: note from coordinator to triage, hgl-ai#5"));
+    assert!(p.contains("[coordinator] Intake (ROLE-3)\n- hgl-ai#5: Issue 5"));
     assert!(p.contains(replay::skill_triage()));
     assert!(p.contains(replay::class_rules()));
     assert!(p.contains("You cannot run commands or tools"));

@@ -121,9 +121,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 seat: model,
                 binding,
             };
+            let coord = Seat::new(cfg.github.coord_seat.as_str())
+                .context("invalid `[github] coord_seat`")?;
             if dry_run {
                 for item in replay::pending(&items, &[], &model.seat, limit) {
-                    println!("--- {} ---\n{}", item.id(), replay::prompt(item, &model));
+                    println!(
+                        "--- {} ---\n{}",
+                        item.id(),
+                        replay::prompt(item, &model, &coord)
+                    );
                 }
                 return Ok(EXIT_OK);
             }
@@ -135,7 +141,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 model: &model,
             };
             let todo = replay::pending(&items, log.answers(), &model.seat, limit);
-            let summary = replay::run(&todo, &model, &ask, |a| log.append(a)).await?;
+            let summary = replay::run(&todo, &model, &coord, &ask, |a| log.append(a)).await?;
             print(ctx, &summary, || {
                 format!(
                     "{} replayed: {} complete, {} invalid, {} failed, {} timed out",

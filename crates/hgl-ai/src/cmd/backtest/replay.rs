@@ -96,12 +96,13 @@ pub(super) struct Summary {
 pub(super) async fn run(
     items: &[&Item],
     model: &Model,
+    coord: &Seat,
     ask: &impl Ask,
     mut record: impl FnMut(&Answer) -> anyhow::Result<()>,
 ) -> anyhow::Result<Summary> {
     let mut summary = Summary::default();
     for item in items {
-        let text = prompt(item, model);
+        let text = prompt(item, model, coord);
         let id = run_id(item, model, &text);
         let started = tokio::time::Instant::now();
         let reply = ask.ask(&id, &text).await.unwrap_or_else(|_| Reply {
@@ -200,20 +201,22 @@ fn run_id(item: &Item, model: &Model, prompt: &str) -> RunId {
 
 /// The live turn's prompt for `item` under `model`'s binding, then the replay section:
 /// the skill's text for the role, the item's input as data and the answer's shape.
-pub(super) fn prompt(item: &Item, model: &Model) -> String {
+/// The coordinator seat named in `[github] coord_seat` sends the intake note.
+pub(super) fn prompt(item: &Item, model: &Model, coord: &Seat) -> String {
     match item {
-        Item::Triage(t) => triage_prompt(t, model),
+        Item::Triage(t) => triage_prompt(t, model, coord),
     }
 }
 
-fn triage_prompt(t: &TriageItem, model: &Model) -> String {
-    let triage = Seat::new("triage").expect("valid seat");
+/// The turn of the seat that made the recorded decision, in the triage role.
+fn triage_prompt(t: &TriageItem, model: &Model, coord: &Seat) -> String {
+    let seat = &t.reference.by;
     let mut note = Note::new(
-        Seat::new("coord").expect("valid seat"),
-        triage.clone(),
+        coord.clone(),
+        seat.clone(),
         Kind::Note,
         format!(
-            "[coord] Intake (ROLE-3)\n- {}#{}: {}\n",
+            "[{coord}] Intake (ROLE-3)\n- {}#{}: {}\n",
             t.input.repo,
             t.input.issue,
             cut(&t.input.title.replace(['\n', '\r'], " "), 200)
@@ -225,7 +228,7 @@ fn triage_prompt(t: &TriageItem, model: &Model) -> String {
     let ctx = prompt::Context {
         deferred: &[],
         host: "replay",
-        seat: &triage,
+        seat,
         controller: None,
         role: Role::Triage,
         runtime: model.binding.runtime,
