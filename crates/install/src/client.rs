@@ -222,7 +222,7 @@ pub async fn configure(
     for &rt in Runtime::ALL {
         let Some(bin) = skill::discover(sys, rt) else {
             sys.say(&format!(
-                "skill: {rt} skipped (no `{rt}` in the bridge service PATH, its native directories, ~/.local/bin or PATH; install it and rerun)"
+                "skill: {rt} skipped (no `{rt}` in the bridge service PATH, its native directories, the local bin directory or PATH; install it and rerun)"
             ));
             continue;
         };

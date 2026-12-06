@@ -1611,8 +1611,7 @@ server user and its home from the hub's system unit (`User=`, `HOME`). With
 login session (`/run/user/<uid>`) and the CLIs.
 
 `client install` and `doctor` find each agent CLI the same way: the bridge unit's
-recorded `PATH`, the CLIs' native directories (`~/.claude/local`, `~/.kimi-code/bin`),
-`~/.local/bin`, then the caller's `PATH`. `install` prints a `skill:` line for every
+recorded `PATH`, the CLIs' native directories, `~/.local/bin`, then the caller's `PATH`. `install` prints a `skill:` line for every
 runtime, written or skipped with the reason.
 
 ## Agents
