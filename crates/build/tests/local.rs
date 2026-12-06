@@ -481,6 +481,8 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
+    // A checkout is its repository's top level (hgl-ai#1196); the fake names its origin.
+    git(&src, &["init", "--quiet"]);
     let ex = OfflineFetch {
         inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
         fetched: Default::default(),
@@ -530,6 +532,68 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     let reason = s.reason.unwrap_or_default();
     assert!(reason.contains("hgl_core"), "{reason}");
     assert!(reason.contains("hgl-compiler"), "{reason}");
+}
+
+/// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
+/// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
+/// The enclosing repository's origin names another repository, and the recipe still runs.
+#[test]
+fn a_plain_directory_inside_another_repository_runs_its_recipe() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let outer = tmp.path().join("outer");
+    let src = outer.join("target/tmp/src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&outer, &["init", "--quiet"]);
+    git(
+        &outer,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl_core.git",
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "demo".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(
+        d.summary.status,
+        BuildStatus::Pass,
+        "{:?}",
+        d.summary.reason
+    );
+    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].
