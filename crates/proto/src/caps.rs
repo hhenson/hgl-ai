@@ -49,9 +49,9 @@ pub fn cap_key_parts(key: &str) -> Option<(Seat, Role)> {
 pub const PENDING_PREFIX: &str = "pending.";
 
 /// `pending.<seat>.<role>.<token>`: the durable record of one interrupted decision
-/// on the cell, its exact `decisions.log` line. The token keeps one writer's pending
-/// from colliding with another's, so an intervening writer never erases the evidence
-/// a retry needs.
+/// on the cell, its exact `decisions.log` line. The token is the decision's stable
+/// operation identity ([`pending_identity`]), so a retry of the same command finds
+/// the same record, and an intervening writer's own decision never collides with it.
 pub fn pending_key(seat: &Seat, role: Role, token: &str) -> String {
     format!("{PENDING_PREFIX}{seat}.{role}.{token}")
 }
@@ -71,6 +71,69 @@ pub fn pending_key_parts(key: &str) -> Option<(Seat, Role)> {
         return None;
     }
     Some((seat.parse().ok()?, role.parse().ok()?))
+}
+
+/// The stable operation identity of one capability decision: the verb, the seat,
+/// the role, the reason and, for a set, the wanted cell. Every retry of the same
+/// command hashes to the same identity; a different decision does not.
+pub fn pending_identity(verb: &str, seat: &Seat, role: Role, reason: &str, want: &str) -> String {
+    // FNV-1a, fixed and deterministic, never a seeded hasher: every process
+    // retrying the same command must hash to the same identity.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [verb, seat.as_str(), role.as_str(), reason, want] {
+        for b in part.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // The separator byte is no UTF-8 byte, so parts cannot run together.
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+/// Current pending-intent version.
+pub const PENDING_VERSION: u32 = 1;
+
+/// The durable record of one interrupted capability decision: its exact
+/// `decisions.log` line and the cell revision the intent read (the mutation's
+/// compare-and-set base). Written before the mutation, so a crash at any point
+/// leaves the record a retry needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingIntent {
+    pub v: u32,
+    pub line: String,
+    pub base: u64,
+}
+
+impl PendingIntent {
+    pub fn check(&self) -> Result<(), ProtoError> {
+        if self.v != PENDING_VERSION {
+            return Err(ProtoError::Note(format!(
+                "pending intent: unsupported version {}",
+                self.v
+            )));
+        }
+        if self.line.trim() != self.line
+            || self.line.is_empty()
+            || self.line.chars().any(char::is_control)
+        {
+            return Err(ProtoError::Note(
+                "pending intent: the line is not one line".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn parse(s: &str) -> Result<Self, ProtoError> {
+        let intent: Self = serde_json::from_str(s).map_err(|e| ProtoError::Note(e.to_string()))?;
+        intent.check()?;
+        Ok(intent)
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).expect("a pending intent serializes")
+    }
 }
 
 /// Validate the reason of one capability change.
@@ -215,6 +278,57 @@ mod tests {
 
         let old = graded.to_json().replace("\"v\":1", "\"v\":2");
         assert!(Capability::parse(&old).is_err());
+    }
+
+    #[test]
+    fn identities_are_stable_per_operation_and_intents_round_trip() {
+        let seat = Seat::new("w5").unwrap();
+        let one = pending_identity("set", &seat, Role::Implementor, "scarcity", r#"{"v":1}"#);
+        // The same command hashes to the same identity, however many retries.
+        assert_eq!(
+            one,
+            pending_identity("set", &seat, Role::Implementor, "scarcity", r#"{"v":1}"#)
+        );
+        // A different wanted cell, reason, verb, seat or role is a different operation.
+        assert_ne!(
+            one,
+            pending_identity("set", &seat, Role::Implementor, "scarcity", r#"{"v":2}"#)
+        );
+        assert_ne!(
+            one,
+            pending_identity("set", &seat, Role::Implementor, "other", r#"{"v":1}"#)
+        );
+        assert_ne!(
+            one,
+            pending_identity("unset", &seat, Role::Implementor, "scarcity", "")
+        );
+        assert_ne!(
+            one,
+            pending_identity(
+                "set",
+                &Seat::new("r13").unwrap(),
+                Role::Implementor,
+                "scarcity",
+                r#"{"v":1}"#
+            )
+        );
+        // The token fits a pending key.
+        assert_eq!(
+            pending_key_parts(&pending_key(&seat, Role::Reviewer, &one)),
+            Some((seat.clone(), Role::Reviewer))
+        );
+
+        let intent = PendingIntent {
+            v: PENDING_VERSION,
+            line: "20261206T041100Z capability set w5 implementor (revision 0): scarcity".into(),
+            base: 0,
+        };
+        intent.check().unwrap();
+        assert_eq!(PendingIntent::parse(&intent.to_json()).unwrap(), intent);
+        let mut bad = intent.clone();
+        bad.line = "two\nlines".into();
+        assert!(bad.check().is_err());
+        assert!(PendingIntent::parse("not json").is_err());
     }
 
     #[test]

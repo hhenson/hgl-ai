@@ -5,9 +5,12 @@
 //! with its reason. Only the controller's and the owner's (the console's) hub
 //! credentials write; every role reads.
 //!
-//! Every decision record goes through a pending record in `HGL_CAPS` first — the
-//! broker-authorised write that backs the `decisions.log` line — and a retry after a
-//! lost append finishes the original pending line instead of re-applying its
+//! Every command first persists an intent record in `HGL_CAPS` — its exact
+//! `decisions.log` line and the mutation's base revision, under a key hashed from
+//! the operation (verb, seat, role, reason, wanted cell), stable across retries.
+//! The intent write is the broker-authorised proof behind every audit line, made
+//! before the mutation, so a crash at any point leaves the record a retry needs.
+//! A retry finds its own intent and finishes it instead of re-applying the
 //! mutation, so an intervening writer's newer change is never overwritten.
 
 use anyhow::{Context as _, ensure};
@@ -143,37 +146,6 @@ fn marker(verb: &str, seat: &Seat, role: Role, revision: Option<u64>, reason: &s
     }
 }
 
-/// `capability <verb> <seat> <role> [ (revision N) ]: <reason>` as its parts, the
-/// revision dropped: one decision's markers match however the cell's revisions
-/// moved between the attempts.
-fn marker_parts(marker: &str) -> Option<(&str, &str, &str, &str)> {
-    let body = marker.strip_prefix("capability ")?;
-    let (verb, rest) = body.split_once(' ')?;
-    if !matches!(verb, "set" | "unset") {
-        return None;
-    }
-    let (seat, rest) = rest.split_once(' ')?;
-    // The role runs to the next space or the colon: a marker without a revision
-    // has none between the role and its reason.
-    let end = rest.find([' ', ':'])?;
-    let (role, rest) = rest.split_at(end);
-    let rest = rest.strip_prefix(' ').or_else(|| rest.strip_prefix(": "))?;
-    let reason = match rest.strip_prefix("(revision ") {
-        Some(t) => t.split_once("): ")?.1,
-        None => rest,
-    };
-    Some((verb, seat, role, reason))
-}
-
-/// Whether two decision markers name one decision, revisions aside.
-fn same_decision(a: &str, b: &str) -> bool {
-    a == b
-        || matches!(
-            (marker_parts(a), marker_parts(b)),
-            (Some(x), Some(y)) if x == y
-        )
-}
-
 /// The marker of a stamped decision line: everything after its stamp.
 fn line_marker(line: &str) -> &str {
     line.split_once(' ').map_or(line, |(_, m)| m)
@@ -193,181 +165,270 @@ async fn record(bus: &Bus, line: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One unique token for a pending-decision key: the time, the process and a
-/// counter, hashed.
-fn pending_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(t);
-    h.write_u32(std::process::id());
-    h.write_u64(n);
-    format!("{:016x}", h.finish())
+/// The line one intent records: a mutation names the revision it changes at; an
+/// unchanged decision names none, so a later mutation from the same revision
+/// still records its own line.
+fn intent_line(
+    verb: &str,
+    seat: &Seat,
+    role: Role,
+    reason: &str,
+    unchanged: bool,
+    base: u64,
+) -> String {
+    format!(
+        "{} {}",
+        utc_now_stamp(),
+        marker(verb, seat, role, (!unchanged).then_some(base), reason)
+    )
 }
 
-/// Persist one pending decision and return its key: the create is the
-/// broker-authorised `HGL_CAPS` write that backs every `decisions.log` record.
-async fn put_pending(bus: &Bus, seat: &Seat, role: Role, line: &str) -> anyhow::Result<String> {
+/// The intent record's key: `pending.<seat>.<role>.<identity>`, the identity stable
+/// across retries of the same command, so a retry finds the record the earlier
+/// attempt left, and another decision on the cell never collides with it.
+fn intent_key(verb: &str, seat: &Seat, role: Role, reason: &str, want: &str) -> String {
+    pending_key(
+        seat,
+        role,
+        &hgl_ai_proto::pending_identity(verb, seat, role, reason, want),
+    )
+}
+
+/// What [`intent_first`] found.
+enum IntentOutcome {
+    /// This command's intent now stands (or replaced a cleared one): proceed.
+    Stored,
+    /// The same operation's earlier intent still stands: finish that one.
+    Earlier,
+}
+
+/// Persist this command's intent before anything else writes: the broker-authorised
+/// `HGL_CAPS` proof behind every audit line — a denied caller stops here, having
+/// published nothing. A live record of the same operation reports [`IntentOutcome::Earlier`].
+async fn intent_first(
+    bus: &Bus,
+    key: &str,
+    intent: &hgl_ai_proto::PendingIntent,
+) -> anyhow::Result<IntentOutcome> {
     for _ in 0..8 {
-        let key = pending_key(seat, role, &pending_token());
-        match bus.caps_pending_put(&key, line).await {
-            Ok(_) => return Ok(key),
-            Err(BusError::Conflict { .. }) => continue,
+        match bus.caps_pending_put(key, &intent.to_json()).await {
+            Ok(_) => return Ok(IntentOutcome::Stored),
+            Err(BusError::Conflict { .. }) => {
+                if bus.caps_pending_get(key).await?.is_some() {
+                    return Ok(IntentOutcome::Earlier);
+                }
+                // Cleared between the put and the read: try again afresh.
+            }
             Err(e) => return Err(e.into()),
         }
     }
-    anyhow::bail!("the pending-decision key kept colliding")
+    anyhow::bail!("the pending record {key} kept changing")
 }
 
-/// Persist the pending decision, append it to `decisions.log` and clear the record.
-async fn decide(bus: &Bus, seat: &Seat, role: Role, line: &str) -> anyhow::Result<()> {
-    let key = put_pending(bus, seat, role, line).await?;
-    record(bus, line)
-        .await
-        .context("recording the decision in decisions.log; retry this command")?;
-    bus.caps_pending_del(&key)
-        .await
-        .context("clearing the decision record; retry this command")
+/// Record other writers' unfinished decisions on this cell (their reasons are never
+/// lost) and leave their records for their own retry. Runs only after this
+/// command's own broker-authorised write.
+async fn record_foreign(bus: &Bus, seat: &Seat, role: Role, skip: &str) -> anyhow::Result<()> {
+    for (key, value) in bus.caps_pendings(seat, role).await? {
+        if key == skip {
+            continue;
+        }
+        let intent = hgl_ai_proto::PendingIntent::parse(&value)
+            .with_context(|| format!("the pending record {key} is malformed"))?;
+        record(bus, &intent.line)
+            .await
+            .context("recording a pending decision in decisions.log; retry this command")?;
+    }
+    Ok(())
 }
 
-/// Record every pending decision on this cell, removing the ones this command made
-/// and leaving the others for their own retry. Returns whether one of this
-/// command's pendings was recovered: the retry then finishes the original append
-/// and never re-applies a mutation another writer superseded.
-async fn recover(bus: &Bus, seat: &Seat, role: Role, match_marker: &str) -> anyhow::Result<bool> {
-    let pendings = bus.caps_pendings(seat, role).await?;
-    let mut recovered = false;
-    for (key, line) in pendings {
-        record(bus, &line)
+/// Finish this operation's earlier intent: rewrite the record (the broker-authorised
+/// gate a recovery makes before it publishes anything), record its line and clear
+/// it. Returns the recovered intent; `None` when the record was cleared meanwhile
+/// (run the command afresh).
+async fn finish_intent(
+    bus: &Bus,
+    seat: &Seat,
+    role: Role,
+    key: &str,
+) -> anyhow::Result<Option<hgl_ai_proto::PendingIntent>> {
+    for _ in 0..8 {
+        let Some((value, revision)) = bus.caps_pending_get(key).await? else {
+            return Ok(None);
+        };
+        let intent = hgl_ai_proto::PendingIntent::parse(&value)
+            .with_context(|| format!("the pending record {key} is malformed"))?;
+        match bus.caps_pending_update(key, &value, revision).await {
+            Err(BusError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        record_foreign(bus, seat, role, key).await?;
+        record(bus, &intent.line)
             .await
             .context("recording the pending decision in decisions.log; retry this command")?;
-        if same_decision(line_marker(&line), match_marker) {
-            bus.caps_pending_del(&key)
-                .await
-                .context("clearing the pending decision; retry this command")?;
-            recovered = true;
-        }
+        bus.caps_pending_del(key)
+            .await
+            .context("clearing the pending decision; retry this command")?;
+        return Ok(Some(intent));
     }
-    Ok(recovered)
+    anyhow::bail!("the pending record {key} kept changing")
 }
 
 async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
     let reason = reason.trim();
     let key = cap_key(&want.seat, want.role);
-    let match_marker = marker("set", &want.seat, want.role, Some(0), reason);
-    if recover(bus, &want.seat, want.role, &match_marker).await? {
-        // The earlier attempt's decision is now recorded; never overwrite a change
-        // another writer made since.
-        let (current, _) = bus.caps_last(&key).await?;
-        if let Some(entry) = &current
-            && entry.cell == *want
-        {
-            println!("unchanged: revision {}", entry.revision);
-            return Ok(());
-        }
-        return Err(NotReady(
-            "an earlier attempt's decision was unfinished and is now recorded; \
-             the cell changed since — read it and set again"
-                .to_string(),
-        )
-        .into());
-    }
-    // `caps_last` keeps a purged cell's revision, so a cell re-set after an unset
-    // replaces the purge marker instead of colliding with it.
-    let (current, revision) = bus.caps_last(&key).await?;
-    if let Some(entry) = &current
-        && entry.cell == *want
-    {
-        // The cell already holds this: an unchanged set still records the decision
-        // (once), and a retry after a lost decision write finishes it.
-        let line = format!(
-            "{} {}",
-            utc_now_stamp(),
-            marker("set", &want.seat, want.role, Some(entry.revision), reason)
-        );
-        decide(bus, &want.seat, want.role, &line).await?;
-        println!("unchanged: revision {}", entry.revision);
-        return Ok(());
-    }
-    let revision = bus
-        .caps_update(want, revision)
-        .await
-        .map_err(|e| conflict_is_not_ready(&key, e))?;
-    let line = format!(
-        "{} {}",
-        utc_now_stamp(),
-        marker("set", &want.seat, want.role, Some(revision), reason)
-    );
-    decide(bus, &want.seat, want.role, &line).await?;
-    println!("revision {revision}");
-    Ok(())
-}
-
-async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Result<()> {
-    let reason = reason.trim();
-    let key = cap_key(seat, role);
-    let match_marker = marker("unset", seat, role, Some(0), reason);
-    if recover(bus, seat, role, &match_marker).await? {
-        // The earlier attempt's decision is now recorded; never purge a cell another
-        // writer set again since.
-        let (current, _) = bus.caps_last(&key).await?;
-        match current {
-            None => {
-                println!("unset");
+    let (current, base) = bus.caps_last(&key).await?;
+    let unchanged = current.as_ref().is_some_and(|e| e.cell == *want);
+    let intent = hgl_ai_proto::PendingIntent {
+        v: hgl_ai_proto::PENDING_VERSION,
+        line: intent_line("set", &want.seat, want.role, reason, unchanged, base),
+        base,
+    };
+    let pkey = intent_key("set", &want.seat, want.role, reason, &want.to_json());
+    for _ in 0..8 {
+        match intent_first(bus, &pkey, &intent).await? {
+            IntentOutcome::Stored => {
+                record_foreign(bus, &want.seat, want.role, &pkey).await?;
+                if let Some(entry) = &current
+                    && entry.cell == *want
+                {
+                    record(bus, &intent.line)
+                        .await
+                        .context("recording the decision in decisions.log; retry this command")?;
+                    bus.caps_pending_del(&pkey)
+                        .await
+                        .context("clearing the decision record; retry this command")?;
+                    println!("unchanged: revision {}", entry.revision);
+                    return Ok(());
+                }
+                // `caps_last` keeps a purged cell's revision, so a cell re-set after
+                // an unset replaces the purge marker instead of colliding with it.
+                let revision = bus
+                    .caps_update(want, base)
+                    .await
+                    .map_err(|e| conflict_is_not_ready(&key, e))?;
+                record(bus, &intent.line)
+                    .await
+                    .context("recording the decision in decisions.log; retry this command")?;
+                bus.caps_pending_del(&pkey)
+                    .await
+                    .context("clearing the decision record; retry this command")?;
+                println!("revision {revision}");
                 return Ok(());
             }
-            Some(_) => {
+            IntentOutcome::Earlier => {
+                // This command's earlier intent stands: finish it and decide from the
+                // cell, never re-applying the mutation over a newer change.
+                let Some(prev) = finish_intent(bus, &want.seat, want.role, &pkey).await? else {
+                    continue;
+                };
+                let (now, revision) = bus.caps_last(&key).await?;
+                if let Some(entry) = &now
+                    && entry.cell == *want
+                {
+                    println!("unchanged: revision {}", entry.revision);
+                    return Ok(());
+                }
+                if revision == prev.base {
+                    // The earlier attempt's mutation never happened (the crash was
+                    // before it): make it now.
+                    let revision = bus
+                        .caps_update(want, revision)
+                        .await
+                        .map_err(|e| conflict_is_not_ready(&key, e))?;
+                    println!("revision {revision}");
+                    return Ok(());
+                }
                 return Err(NotReady(
                     "an earlier attempt's decision was unfinished and is now recorded; \
-                     the cell was set again since — read it and unset again"
+                     the cell changed since — read it and set again"
                         .to_string(),
                 )
                 .into());
             }
         }
     }
-    let (current, revision) = bus.caps_last(&key).await?;
-    match current {
-        None => {
-            // The cell is gone: the change stands; a retry after a lost decision write
-            // only finishes the record. The marker names the delete's revision when the
-            // cell ever existed, so a later distinct unset of the same cell is its own
-            // decision.
-            let line = format!(
-                "{} {}",
-                utc_now_stamp(),
-                marker(
-                    "unset",
-                    seat,
-                    role,
-                    (revision > 0).then_some(revision),
-                    reason
-                )
-            );
-            decide(bus, seat, role, &line).await?;
-            println!("unset");
-            Ok(())
-        }
-        Some(_) => {
-            let revision = bus
-                .caps_purge(&key, revision)
-                .await
-                .map_err(|e| conflict_is_not_ready(&key, e))?;
-            let line = format!(
-                "{} {}",
-                utc_now_stamp(),
-                marker("unset", seat, role, Some(revision), reason)
-            );
-            decide(bus, seat, role, &line).await?;
-            println!("unset");
-            Ok(())
+    anyhow::bail!("the pending record {pkey} kept changing")
+}
+
+async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Result<()> {
+    let reason = reason.trim();
+    let key = cap_key(seat, role);
+    let (current, base) = bus.caps_last(&key).await?;
+    let unchanged = current.is_none();
+    let intent = hgl_ai_proto::PendingIntent {
+        v: hgl_ai_proto::PENDING_VERSION,
+        line: intent_line("unset", seat, role, reason, unchanged, base),
+        base,
+    };
+    let pkey = intent_key("unset", seat, role, reason, "");
+    for _ in 0..8 {
+        match intent_first(bus, &pkey, &intent).await? {
+            IntentOutcome::Stored => {
+                record_foreign(bus, seat, role, &pkey).await?;
+                match &current {
+                    None => {
+                        // The cell is gone: the change stands; a retry after a lost
+                        // decision write only finishes the record.
+                        record(bus, &intent.line).await.context(
+                            "recording the decision in decisions.log; retry this command",
+                        )?;
+                        bus.caps_pending_del(&pkey)
+                            .await
+                            .context("clearing the decision record; retry this command")?;
+                        println!("unset");
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        bus.caps_purge(&key, base)
+                            .await
+                            .map_err(|e| conflict_is_not_ready(&key, e))?;
+                        record(bus, &intent.line).await.context(
+                            "recording the decision in decisions.log; retry this command",
+                        )?;
+                        bus.caps_pending_del(&pkey)
+                            .await
+                            .context("clearing the decision record; retry this command")?;
+                        println!("unset");
+                        return Ok(());
+                    }
+                }
+            }
+            IntentOutcome::Earlier => {
+                // This command's earlier intent stands: finish it and decide from the
+                // cell, never purging a cell another writer set again since.
+                let Some(prev) = finish_intent(bus, seat, role, &pkey).await? else {
+                    continue;
+                };
+                let (now, revision) = bus.caps_last(&key).await?;
+                match now {
+                    None => {
+                        println!("unset");
+                        return Ok(());
+                    }
+                    Some(_) if revision == prev.base => {
+                        // The earlier attempt's purge never happened (the crash was
+                        // before it): make it now.
+                        bus.caps_purge(&key, revision)
+                            .await
+                            .map_err(|e| conflict_is_not_ready(&key, e))?;
+                        println!("unset");
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        return Err(NotReady(
+                            "an earlier attempt's decision was unfinished and is now recorded; \
+                             the cell was set again since — read it and unset again"
+                                .to_string(),
+                        )
+                        .into());
+                    }
+                }
+            }
         }
     }
+    anyhow::bail!("the pending record {pkey} kept changing")
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
@@ -450,38 +511,74 @@ mod tests {
     }
 
     #[test]
-    fn one_decision_matches_however_its_revisions_moved() {
+    fn intent_keys_are_stable_per_operation() {
         let seat = Seat::new("w5").unwrap();
-        let set5 = marker("set", &seat, Role::Implementor, Some(5), "scarcity");
-        let set6 = marker("set", &seat, Role::Implementor, Some(6), "scarcity");
-        assert_ne!(set5, set6);
-        assert!(same_decision(&set5, &set6), "the retry matches its pending");
-        assert!(!same_decision(&set5, &set6.replace("scarcity", "other")));
-        assert!(!same_decision(
-            &set5,
-            &marker("unset", &seat, Role::Implementor, Some(5), "scarcity")
-        ));
-        assert!(!same_decision(
-            &set5,
-            &marker(
-                "set",
-                &Seat::new("r13").unwrap(),
-                Role::Reviewer,
-                Some(5),
-                "scarcity"
-            )
-        ));
-        // The marker without a revision matches the same decision with one.
-        let bare = marker("unset", &seat, Role::Implementor, None, "scarcity");
-        assert!(same_decision(
-            &bare,
-            &marker("unset", &seat, Role::Implementor, Some(6), "scarcity")
-        ));
+        let want = r#"{"v":1}"#;
+        let one = intent_key("set", &seat, Role::Implementor, "scarcity", want);
+        // Every retry of the same command finds the same record.
         assert_eq!(
-            marker_parts(&set5),
-            Some(("set", "w5", "implementor", "scarcity"))
+            one,
+            intent_key("set", &seat, Role::Implementor, "scarcity", want)
         );
-        assert_eq!(marker_parts("not a marker"), None);
+        // A different wanted cell or reason is a different operation.
+        assert_ne!(
+            one,
+            intent_key("set", &seat, Role::Implementor, "scarcity", r#"{"v":2}"#)
+        );
+        assert_ne!(
+            one,
+            intent_key("set", &seat, Role::Implementor, "other", want)
+        );
+        assert_ne!(
+            one,
+            intent_key("unset", &seat, Role::Implementor, "scarcity", "")
+        );
+        assert!(hgl_ai_proto::pending_key_parts(&one).is_some());
+    }
+
+    #[test]
+    fn intent_lines_keep_mutations_and_no_ops_apart() {
+        let seat = Seat::new("w5").unwrap();
+        // A mutation names the revision it changes at; the first is 0.
+        assert_eq!(
+            line_marker(&intent_line(
+                "set",
+                &seat,
+                Role::Implementor,
+                "scarcity",
+                false,
+                0
+            )),
+            marker("set", &seat, Role::Implementor, Some(0), "scarcity")
+        );
+        assert_eq!(
+            line_marker(&intent_line(
+                "set",
+                &seat,
+                Role::Implementor,
+                "scarcity",
+                false,
+                10
+            )),
+            marker("set", &seat, Role::Implementor, Some(10), "scarcity")
+        );
+        // An unchanged decision names no revision, so it never collides with a
+        // mutation from the same revision.
+        assert_eq!(
+            line_marker(&intent_line(
+                "set",
+                &seat,
+                Role::Implementor,
+                "scarcity",
+                true,
+                10
+            )),
+            marker("set", &seat, Role::Implementor, None, "scarcity")
+        );
+        assert_ne!(
+            intent_line("set", &seat, Role::Implementor, "scarcity", false, 10),
+            intent_line("set", &seat, Role::Implementor, "scarcity", true, 10)
+        );
     }
 
     #[test]
