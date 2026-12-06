@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Row } from "./diff";
 import { age, relative, stampMs, utcStamp, when } from "./parse";
 import type { Store } from "./store";
-import type { Column, TableDef } from "./tables";
+import { staleRow, type Column, type TableDef } from "./tables";
 import { useTheme } from "./theme";
 
 import {
@@ -198,7 +198,7 @@ export function Grid({ def, store, timezone }: { def: TableDef; store: Store; ti
         suppressDragLeaveHidesColumns
         cellFlashDuration={1200}
         cellFadeDuration={1500}
-        rowClassRules={{ picked: (p) => def.detail != null && p.data?.id === picked, stale: (p) => p.data?.state != null }}
+        rowClassRules={{ picked: (p) => def.detail != null && p.data?.id === picked, stale: (p) => staleRow(def.id, p.data) }}
         onRowClicked={def.detail ? (e) => setPicked(e.data?.id ?? null) : undefined}
         overlayNoRowsTemplate={`<span class="empty">${escapeHtml(def.empty)}</span>`}
         onGridReady={(e) => {

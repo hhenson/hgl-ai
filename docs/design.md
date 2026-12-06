@@ -93,8 +93,9 @@ hgl-ai precheck judgement REPO PR HEAD [--dry-run]
 hgl-ai precheck report [--since YYYY-MM-DD] [--json]
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
-hgl-ai usage show                         every login's limits, with hours to reset
+hgl-ai usage show [--all]                 every login's limits, with hours to reset; --all adds replaced and not-seen records
 hgl-ai usage label ACCOUNT LABEL          an owner's label for a fingerprint; empty removes it
+hgl-ai usage forget ACCOUNT               delete an account's records (not its label or history)
 
 hgl-ai tree list [--stale] [--local] [--json]   HGL_TREES, or this host's work_root
 hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`, by hand

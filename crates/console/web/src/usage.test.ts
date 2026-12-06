@@ -4,6 +4,7 @@ import { expect, it } from "vitest";
 import { UsageMeters } from "./Charts";
 import { OwnerTimeZone } from "./OwnerTime";
 import { Store } from "./store";
+import { staleRow } from "./tables";
 
 it("shows overall windows for distinct labels and one shared account", () => {
   const s = new Store({ staleAfterMs: 1000, hostsTtlMs: 1000 }, () => Date.UTC(2026, 10, 30), 1);
@@ -137,4 +138,12 @@ it("greys and leaves out a replaced login and one unseen for longer than its sho
   const html = renderToStaticMarkup(createElement(UsageMeters, { store: s }));
   // One meter per live login pool: the current and the unjudgeable one.
   expect(html.match(/class="meter /g)).toHaveLength(2);
+});
+
+it("greys only usage rows: another table's state field is not staleness", () => {
+  expect(staleRow("usage", { state: "replaced" })).toBe(true);
+  expect(staleRow("usage", { state: null })).toBe(false);
+  // Pull requests, train cars and landings carry a state of their own.
+  for (const table of ["prs", "train", "scheduled", "admission", "landings"]) expect(staleRow(table, { state: "open" })).toBe(false);
+  expect(staleRow("usage", undefined)).toBe(false);
 });

@@ -304,6 +304,14 @@ export function usageState(u: Json, now: number): "replaced" | "not seen" | null
   return now - seen > Math.min(...minutes) * 60_000 ? "not seen" : null;
 }
 
+/**
+ * Whether a table row is greyed as stale. Only the Usage table has such rows: `state` is an
+ * ordinary field of the pull request, train and landing tables (hgl-ai#1230).
+ */
+export function staleRow(tableId: string, row: object | undefined): boolean {
+  return tableId === USAGE.id && (row as { state?: unknown } | undefined)?.state != null;
+}
+
 export interface Risk {
   /** `ok`, `watch` (on pace for 80 % or more by the reset), `out` (runs out before it),
    *  `unknown` (no forecast), `reset` (the window has reset since the reading). */
