@@ -277,7 +277,7 @@ async fn a_slow_probe_cannot_hold_turns_or_refusals_and_a_claude_refusal_reuses_
     }));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
     let mut h = harness();
     h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
@@ -291,45 +291,42 @@ async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
             fixture("claude-quota.synthetic.jsonl"),
         ),
     );
-    let (tx, mut j) = h.start(&["r1", "w1"]);
+    let (tx, j) = h.start(&["r1", "w1"]);
     let first = h.bus.push("r1", note(Kind::Note, "r1", 1, "start a probe"));
-    eventually("first turn settled and its probe is blocked", || {
+    paused_until("first turn settled and its probe is blocked", || {
         h.bus.events(first) == [Ev::Ack] && h.claude_usage_calls(["-p", "/usage"]) == 1
     })
     .await;
     let hold_auth = h.root.join("hold-auth");
     std::fs::write(&hold_auth, "").unwrap();
     h.bus.push("r1", note(Kind::Note, "r1", 1, "first refusal"));
-    eventually(
+    paused_until(
         "the refusal worker is waiting on auth during the probe",
         || h.claude_usage_calls(["auth", "status"]) == 2,
     )
     .await;
     h.bus
         .push("w1", note(Kind::Note, "w1", 1, "second refusal"));
-    eventually("both seats handled their quota outcomes", || {
+    paused_until("both seats handled their quota outcomes", || {
         h.bus.sent_containing("has no fallback left").len() == 2
     })
     .await;
 
     tx.send(RunState::Shutdown).unwrap();
-    eventually("the bridge shut down its seats", || {
+    paused_until("the bridge shut down its seats", || {
         !h.bus.deleted_hosts().is_empty()
     })
     .await;
+    // The drain is blocked on the real auth probe (its child loops on the hold file), so
+    // the bridge cannot finish however far the virtual clock runs.
+    settle(Duration::from_millis(2200)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(2200), &mut j)
-            .await
-            .is_err(),
+        !j.is_finished(),
         "the started and queued refusals still need draining"
     );
     assert!(h.bus.quota_refusals().is_empty());
     std::fs::remove_file(hold_auth).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), j)
-        .await
-        .expect("draining refusals finishes while the probe is blocked")
-        .unwrap()
-        .unwrap();
+    join_paused("draining refusals finishes while the probe is blocked", j).await;
     let refused: Vec<Seat> = h.bus.quota_refusals().into_iter().map(|r| r.seat).collect();
     assert_eq!(refused, [seat("r1"), seat("w1")]);
     assert_eq!(h.claude_usage_calls(["-p", "/usage"]), 1);
