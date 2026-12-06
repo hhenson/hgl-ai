@@ -9,7 +9,8 @@ use crate::bot::Review;
 use crate::forge::github;
 use crate::forge::{
     BranchPull, BranchPulls, CheckRun, CheckSummary, CommentRecord, Conversation, Forge,
-    HeadCommit, InlineComment, IssueSummary, OpenPull, OpenPullEvidence, PullIdentity, RepoFile,
+    HeadCommit, InlineComment, IssueSummary, MergedPull, OpenPull, OpenPullEvidence, PullIdentity,
+    RepoFile,
 };
 use crate::table::Checks;
 use crate::{Result, invalid};
@@ -143,6 +144,41 @@ impl ForgejoForge<'_> {
                 head_repo: Some(head_repo.to_owned()),
                 base: pull["base"]["ref"].as_str().map(String::from),
                 body: pull["body"].as_str().unwrap_or("").to_owned(),
+            });
+        }
+        Ok(found)
+    }
+
+    /// Forgejo associates no pull request with a commit it holds: the merged ones whose
+    /// final head is `sha`, from every closed pull request.
+    pub(super) async fn read_merged_pulls_holding(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> Result<Vec<MergedPull>> {
+        hgl_ai_proto::check_head(sha).map_err(|_| invalid("invalid commit id"))?;
+        let api = self.repo_api(repo)?;
+        let list = self
+            .list("closed pull requests", &format!("{api}/pulls?state=closed"))
+            .await?;
+        let bad = || invalid("a closed pull request row without its identity");
+        let mut found = Vec::new();
+        for pull in &list {
+            match pull.get("merged") {
+                Some(Value::Bool(true)) => {}
+                Some(Value::Bool(false)) => continue,
+                _ => return Err(bad()),
+            }
+            let head = sha_at(pull, "/head/sha").ok_or_else(bad)?;
+            if !head.eq_ignore_ascii_case(sha) {
+                continue;
+            }
+            found.push(MergedPull {
+                number: pull["number"]
+                    .as_u64()
+                    .filter(|n| *n != 0)
+                    .ok_or_else(bad)?,
+                head: head.to_owned(),
             });
         }
         Ok(found)

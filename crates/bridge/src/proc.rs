@@ -429,7 +429,9 @@ impl AgentEnv {
                     | "ANTHROPIC_AUTH_TOKEN"
             ),
             Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
-            Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
+            Self::Seat(Runtime::Agy) => {
+                matches!(key, "GEMINI_API_KEY" | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            }
             Self::Seat(Runtime::Kimi) => {
                 // On macOS the Seatbelt profile supplies its own tool paths.
                 matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG")
@@ -1348,6 +1350,10 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
                 *rt == Runtime::Kimi
             );
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".as_ref()),
+                *rt == Runtime::Agy
+            );
         }
         let kimi = AgentEnv::Seat(Runtime::Kimi);
         assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
@@ -1402,6 +1408,33 @@ mod tests {
         assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
         assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
         assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
+
+        let mut agy_spec = sh("", std::path::Path::new("."));
+        agy_spec.env = vec![("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())];
+        let mut agy_cmd = unattended::command(&agy_spec.program).unwrap();
+        configure_child_env(
+            &mut agy_cmd,
+            AgentEnv::Seat(Runtime::Agy),
+            &agy_spec,
+            Some(
+                ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "HGL_AI_HUB_CREDENTIAL"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+        );
+        let agy_edits: std::collections::BTreeMap<_, _> = agy_cmd.get_envs().collect();
+        assert_eq!(
+            agy_edits
+                .get(std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))
+                .copied(),
+            Some(Some("1".as_ref()))
+        );
+        assert_eq!(
+            agy_edits
+                .get(std::ffi::OsStr::new("HGL_AI_HUB_CREDENTIAL"))
+                .copied(),
+            Some(None)
+        );
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_turn_id`
