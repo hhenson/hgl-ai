@@ -1696,11 +1696,11 @@ async fn the_sweep_ages_keys_by_the_hub_not_the_build_id() {
     r.stop().await;
 }
 
-/// hgl-ai#6: a builder whose hub user is a seat's does not run gate builds: they end not
-/// run, saying so, and no verdict passes.
+/// BUILD-16 (hgl-ai#775): a builder whose hub user may not write verdicts starts no lane.
+/// The service ends with the probe's reason before it takes the label's lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_builder_without_a_builder_user_runs_no_gate_build() {
-    let Some(r) = Rig::start_with(Opts {
+async fn a_builder_without_a_builder_user_starts_no_lane() {
+    let Some(mut r) = Rig::start_with(Opts {
         verdict_write_denial: Some("probe denied $KV.HGL_VERDICTS.>".into()),
         ..Opts::default()
     })
@@ -1708,14 +1708,17 @@ async fn a_builder_without_a_builder_user_runs_no_gate_build() {
     else {
         return;
     };
-    let j = gate_job(&r, "20261127-120000-cccccc", &r.heads[1], mine());
-    send_pr(&r, &j).await;
-    let s = r.receipt(&j.id).await;
-    assert_eq!(s.status, BuildStatus::NotRun);
-    assert_eq!(s.reason.as_deref(), Some("probe denied $KV.HGL_VERDICTS.>"));
-    assert!(s.steps.is_empty(), "nothing built");
-    // It does not try to write a verdict its hub user may not write.
-    assert!(r.bus.state_keys("verdict.").await.unwrap().is_empty());
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .expect("the service ends")
+        .unwrap();
+    match ended {
+        Err(service::ServiceError::NoBuilderRole(reason)) => {
+            assert_eq!(reason, "probe denied $KV.HGL_VERDICTS.>");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(r.bus.lock_get("builder.lab1").await.unwrap().is_none());
     r.stop().await;
 }
 

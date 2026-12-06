@@ -1349,6 +1349,8 @@ fn a_silent_listener_cannot_hold_the_probe_past_its_deadline() {
 
 #[path = "users_live/accounts.rs"]
 mod accounts;
+#[path = "users_live/builder_role.rs"]
+mod builder_role;
 #[path = "users_live/inboxes.rs"]
 mod inboxes;
 #[path = "users_live/roles.rs"]

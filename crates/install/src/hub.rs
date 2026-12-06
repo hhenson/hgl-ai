@@ -92,6 +92,13 @@ pub trait Hub {
         &self,
         cfg: &Config,
     ) -> impl Future<Output = Result<Vec<ActiveRecipe>, String>>;
+    /// Doctor (`builder role`, BUILD-16): why `credential`'s hub user may not write
+    /// `HGL_VERDICTS` ([`Bus::verdict_write_denial`]); `None` when it may.
+    fn builder_role(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<Option<String>, String>>;
     /// Doctor (`hub version`): the version the hub's server reports.
     fn server_version(&self, cfg: &Config) -> impl Future<Output = Result<String, String>>;
     /// Doctor (`train runner`): who holds `repo`'s landing lock now.
@@ -565,6 +572,19 @@ impl Hub for BusHub {
         Bus::connect(cfg).await.map(drop)
     }
 
+    async fn builder_role(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> Result<Option<String>, String> {
+        let bus = Bus::connect_configured(cfg, Some(credential))
+            .await
+            .map_err(|e| e.to_string())?;
+        bus.verdict_write_denial(&cfg.host)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     async fn server_version(&self, cfg: &Config) -> Result<String, String> {
         Bus::connect(cfg)
             .await
@@ -794,6 +814,8 @@ pub(crate) mod fake {
         pub train_holder: Option<String>,
         /// The call users each [`Hub::provision_timer`] was asked for, in order.
         pub timer_users: RefCell<Vec<String>>,
+        /// What [`Hub::builder_role`] answers when reachable: the probe's denial.
+        pub builder_denial: Option<String>,
     }
 
     impl FakeHub {
@@ -816,6 +838,7 @@ pub(crate) mod fake {
                 version: "2.15.3".into(),
                 train_holder: None,
                 timer_users: RefCell::new(Vec::new()),
+                builder_denial: None,
             }
         }
         pub fn down() -> Self {
@@ -856,6 +879,15 @@ pub(crate) mod fake {
             } else {
                 Err(format!("unreachable at {}", cfg.hub.url))
             }
+        }
+        async fn builder_role(
+            &self,
+            cfg: &Config,
+            _: hgl_ai_bus::Credential,
+        ) -> Result<Option<String>, String> {
+            self.answer("builder_role", cfg)
+                .map(|()| self.builder_denial.clone())
+                .map_err(|e| e.to_string())
         }
         /// Not in `calls`: the other checks' order is what those record.
         async fn server_version(&self, cfg: &Config) -> Result<String, String> {

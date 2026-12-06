@@ -479,7 +479,7 @@ hgl-ai server user ...`).
 | `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
 | `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
-| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
+| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15); a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
@@ -689,6 +689,24 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
 
 ## Multi-host and builders: clients
+
+### Builder credential
+
+A builder starts only with a hub user that may write `HGL_VERDICTS`: a `builder`
+user, or any client of a hub with one shared token (`docs/build.md` BUILD-16). With a
+seat's credential it exits at start and logs why; earlier versions served ordinary
+jobs and reported gate builds not run. `hgl-ai doctor`, as the builder's OS user,
+probes the credential `builder run` uses (`[builder] credential`, else `hub.token`)
+and fails `builder role` when the hub refuses it. Before upgrading a builder:
+
+```sh
+hgl-ai server user add <label>-builder --role builder   # on the hub
+```
+
+Copy the credential to the builder's OS user (mode 0600), set `[builder] credential`
+to it, restart the builder and check that `builder role` is `ok`. `client install
+--token-file` refuses a builder credential: it would let every seat of the host
+write verdicts. A host that builds nothing installs with `--no-builder`.
 
 ### Renaming a host
 
@@ -1026,7 +1044,7 @@ hgl-ai doctor
 4. Installs and starts the bridge user service, with the `PATH` of the install, and
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
    this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
-   `[builder.sdk]`.
+   `[builder.sdk]`. The builder needs its own `builder` hub user (below).
 
 On Linux, the first install over a bridge without handover support restarts it
 normally. Later installs alternate between `hgl-ai-bridge.service` and

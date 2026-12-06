@@ -348,7 +348,8 @@ pub struct Settings {
     pub clone_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
     pub toolchains: Vec<String>,
     pub heartbeat: Duration,
-    /// Why the startup probe was denied. Gate builds stop before the recipe (BUILD-15).
+    /// Why the startup probe was denied (BUILD-15). With a denial no lane starts
+    /// ([`require_builder_role`], BUILD-16).
     pub verdict_write_denial: Option<String>,
     /// Asks GitHub whether a pull request is merged or closed, so its verdict keys may go;
     /// `None`: they go only by age.
@@ -414,6 +415,8 @@ pub async fn serve_with(
     mut handover: watch::Receiver<bool>,
     drain: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
+    // Before any lease, executor or write (BUILD-16).
+    require_builder_role(settings.verdict_write_denial.as_deref())?;
     let (deadline_tx, deadline) = watch::channel(Handing::No);
     let announce = {
         let (bus, timeout) = (bus.clone(), settings.handover_timeout);
@@ -515,8 +518,20 @@ pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platf
 pub enum ServiceError {
     #[error(transparent)]
     Bus(#[from] hgl_ai_bus::BusError),
+    /// The hub user may not write `HGL_VERDICTS` (docs/build.md BUILD-16).
+    #[error("no lane starts without the `builder` hub role: {0}")]
+    NoBuilderRole(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// BUILD-16: a lane serves only with a hub user that may write `HGL_VERDICTS`, the probe
+/// of BUILD-15 (`denial`, `None` when it passed). A hub with one shared token passes.
+pub fn require_builder_role(denial: Option<&str>) -> Result<(), ServiceError> {
+    match denial {
+        Some(reason) => Err(ServiceError::NoBuilderRole(reason.to_string())),
+        None => Ok(()),
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -779,9 +794,7 @@ async fn lane_loop(
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                     }
                 }
-                if settings.verdict_write_denial.is_none()
-                    && beat.is_multiple_of(VERDICT_SWEEP_EVERY)
-                {
+                if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
                     let now = chrono::Utc::now().timestamp();
                     let age = VERDICT_KEEP_DAYS * 86_400;
                     match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
@@ -886,7 +899,6 @@ async fn lane_loop(
                 // `landed` or `closed`: a hint, never proof (notes are not authenticated,
                 // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
                 if d.note.kind.ends_task()
-                    && settings.verdict_write_denial.is_none()
                     && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
                     && d.note.issue > 0
                 {
@@ -1017,18 +1029,7 @@ async fn lane_loop(
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
                 let published = match &out {
-                    JobOutcome::Publish(s) => {
-                        finish(
-                            &bus,
-                            &lane,
-                            &job,
-                            s,
-                            &cancel,
-                            d.seq,
-                            settings.verdict_write_denial.is_none(),
-                        )
-                        .await
-                    }
+                    JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
                     JobOutcome::Done => true,
                     JobOutcome::Retry => false,
                 };
@@ -1475,11 +1476,6 @@ async fn execute_job(
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
     let expected_recipe = s0.recipe_rev.take();
-    if job.verdict.is_some()
-        && let Some(reason) = &settings.verdict_write_denial
-    {
-        return Some(driver::not_run(s0, reason));
-    }
     let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -1865,7 +1861,6 @@ async fn finish(
     s: &Summary,
     cancel: &Cancel,
     seq: u64,
-    verdicts: bool,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
     if let Err(e) = store::write_builder_final(&dir, s, seq) {
@@ -1878,8 +1873,7 @@ async fn finish(
             s.reason.as_deref(),
             Some(store::CANCELLED | store::ABANDONED)
         );
-    // A hub user that may not write verdicts does not try (the run says why).
-    let mut verdict_kept = job.verdict.is_none() || !verdicts;
+    let mut verdict_kept = job.verdict.is_none();
     let mut to = vec![job.reply_to.clone()];
     to.extend(job.notify.clone());
     let mut pause = Duration::from_secs(1);

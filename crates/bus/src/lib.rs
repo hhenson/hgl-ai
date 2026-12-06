@@ -92,6 +92,7 @@ use kv_read::keys;
 mod build;
 pub use build::BUILD_HISTORY;
 mod builder;
+mod builder_role;
 pub use builder::{
     BuilderBucket, BuilderDecision, BuilderEntry, BuilderEpoch, BuilderOwner, BuilderPrev,
     BuilderSnapshot, BuilderStore,

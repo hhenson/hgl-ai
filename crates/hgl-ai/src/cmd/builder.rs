@@ -335,9 +335,11 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             launchd_slot: _,
             ready_file,
         } => {
-            // A `builder` hub user writes verdicts; so does any client of a hub with one
-            // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
-            // the file, says which: a bare NKey seed names no role.
+            // A lane serves only as a `builder` hub user, or as any client of a hub with
+            // one shared token; with a seat's user none starts (docs/build.md BUILD-16).
+            // The hub, not the file, says which: a bare NKey seed names no role. This
+            // comes before the lanes and the readiness a handover waits for, so the
+            // outgoing builder keeps its labels.
             let token = match &builder_cred {
                 Some(c) => c.is_token(),
                 None => {
@@ -349,9 +351,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             } else {
                 hgl_ai_build::store::verdict_write_denial(&bus, &cfg.host).await?
             };
-            if let Some(reason) = &verdict_write_denial {
-                tracing::warn!("gate builds will be reported not run: {reason}");
-            }
+            service::require_builder_role(verdict_write_denial.as_deref())?;
             // A refused entry is skipped, not fatal: the others serve (hgl-ai#555).
             let lanes = lanes_after_alerts(
                 &cfg,
@@ -380,7 +380,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             }
             let github = cfg.github.clone();
             let bus = Arc::new(bus);
-            let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {
+            let pr_ended = if cfg.builder.image_digest.is_none() {
                 pr_ended(&cfg, bus.clone()).await
             } else {
                 None
