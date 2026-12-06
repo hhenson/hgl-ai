@@ -557,7 +557,9 @@ needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 
 [[step]]
 name = "test-hub-integration"
-run = "cargo test -p hgl-ai-test-hub --locked --features integration-tests --lib -- tests::invalid_conf_reports_status_and_stderr"
+# Live nats-server: every fixture case of the shared test hub, including startup
+# diagnostics and a restart onto a taken port (hgl-ai#196). Fails without nats-server.
+run = "cargo test -p hgl-ai-test-hub --locked --features integration-tests --lib"
 platforms = ["linux", "macos"]
 paths = ["crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32

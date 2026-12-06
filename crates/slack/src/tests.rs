@@ -233,8 +233,10 @@ impl Hub {
         })
     }
 
-    fn restart_same_port(&mut self) {
-        self.inner.restart_graceful_same_port();
+    /// Gracefully restart the hub on the same store and a fresh port (hgl-ai#196):
+    /// [`Hub::bus`] reads the new endpoint.
+    fn restart(&mut self) {
+        self.inner.restart_graceful();
     }
 
     async fn bus(&self, id: &str) -> Bus {
@@ -607,7 +609,7 @@ async fn question_and_replies_survive_slack_and_jetstream_restart() {
             .await;
     }
 
-    hub.restart_same_port();
+    hub.restart();
     let slack = hub.bus("slack").await;
     let adapter = fake.adapter(&slack).await;
     let mut feed = adapter.open_feed().await.unwrap();
@@ -1775,7 +1777,7 @@ async fn status_feed_recovers_a_post_without_blocking_qa() {
         assert_eq!(fake.items().len(), 2);
     }
 
-    hub.restart_same_port();
+    hub.restart();
     let slack = hub.bus("slack").await;
     let adapter = fake.adapter(&slack).await;
     let mut status = adapter.open_status_feed("CSTATUS").await.unwrap();

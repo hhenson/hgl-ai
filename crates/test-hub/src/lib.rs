@@ -313,12 +313,28 @@ impl TestHub {
     }
 
     /// Restart `nats-server` on a new ephemeral port, keeping the same directory and store.
+    ///
+    /// Prefer this (or [`TestHub::restart_graceful`]) to the same-port variants: the
+    /// server binds its own port, so no parallel test can take it (hgl-ai#196). Read
+    /// the new endpoint from [`TestHub::url`].
     pub fn restart(&mut self) {
         self.stop();
         self.launch(None, None);
     }
 
+    /// Gracefully stop `nats-server` (flushing JetStream) and restart it on a new
+    /// ephemeral port with the same directory and store.
+    pub fn restart_graceful(&mut self) {
+        self.stop_graceful();
+        self.launch(None, None);
+    }
+
     /// Start (or restart) `nats-server` bound to the previously assigned port(s) and store.
+    ///
+    /// Only for a test whose connected client must reconnect to the same address. The
+    /// port is free between the stop and this bind, so a parallel ephemeral bind can
+    /// take it; the start then fails with the child's status and stderr. Use
+    /// [`TestHub::restart`] when the test opens new connections after the restart.
     pub fn start_same_port(&mut self) {
         assert_ne!(self.port, 0, "cannot bind same port before initial start");
         self.stop();
@@ -328,13 +344,6 @@ impl TestHub {
     /// Alias for [`TestHub::start_same_port`].
     pub fn restart_same_port(&mut self) {
         self.start_same_port();
-    }
-
-    /// Gracefully stop `nats-server` (flushing JetStream) and restart it on the same port.
-    pub fn restart_graceful_same_port(&mut self) {
-        assert_ne!(self.port, 0, "cannot bind same port before initial start");
-        self.stop_graceful();
-        self.launch(Some(self.port), self.ws_port);
     }
 
     fn launch(&mut self, pinned_port: Option<u16>, pinned_ws_port: Option<u16>) {
@@ -560,6 +569,33 @@ mod tests {
             rewrite_ports(tmpl, Some(4222), Some(8443)),
             "host: \"127.0.0.1\"\nport: 4222\nwebsocket {\n  port: 8443\n}\n"
         );
+    }
+
+    /// hgl-ai#196: a parallel test takes the freed port between stop and start; the
+    /// restart still comes up on a port it bound itself, with the same store.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn graceful_restart_survives_a_taken_port() {
+        let mut hub = TestHub::start();
+        let (pid, old) = (hub.pid(), hub.port());
+        let store = hub.dir().join("store");
+        hub.stop_graceful();
+        let _thief = std::net::TcpListener::bind(("127.0.0.1", old)).expect("take the old port");
+        // The old same-port restart fails here, as the Slack fixture could.
+        let pinned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            hub.start_same_port();
+        }));
+        let msg = pinned.expect_err("a pinned start on a taken port fails");
+        let msg = msg
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(msg.contains("nats-server startup failed"), "{msg}");
+        hub.restart_graceful();
+        assert_ne!(hub.pid(), pid);
+        assert_ne!(hub.port(), old);
+        assert_eq!(hub.url(), format!("nats://127.0.0.1:{}", hub.port()));
+        assert!(store.join("jetstream").is_dir(), "the store is kept");
     }
 
     #[cfg(feature = "integration-tests")]
