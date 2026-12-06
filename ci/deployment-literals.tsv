@@ -561,7 +561,7 @@ recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source o
 recipes/hgl_core.toml	github.com	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_core.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_core.toml	hgl_core	7	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-recipes/hgl_core.toml	hgraph	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_core.toml	hgraph	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_core.toml	hhenson	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 recipes/hgraph.toml	HowardHinnant	1	provenance	Upstream owner of the date v3.0.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#636, #1101)
 recipes/hgraph.toml	astral-sh	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
