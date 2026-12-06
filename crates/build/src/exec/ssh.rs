@@ -206,16 +206,24 @@ impl Dialect {
         }
     }
 
-    /// Removes `p`. A reparse point (a junction or a symlink) at any depth is removed as
-    /// the link it is: `Remove-Item -Recurse` would delete through a nested one
-    /// (hgl-ai#1160, hgl-ai#1181).
+    /// Removes `p`; an absent `p` counts as removed. A reparse point (a junction or a
+    /// symlink) at any depth is removed as the link it is: `Remove-Item -Recurse` would
+    /// delete through a nested one (hgl-ai#1160, hgl-ai#1181).
+    ///
+    /// In PowerShell only a path or drive that is not there counts as removed: any other
+    /// error reading it (access denied) fails. PowerShell ends with its last statement's
+    /// status, so the script exits itself, and a failure writes its message to stderr as
+    /// plain text (hgl-ai#1250).
     pub fn remove(self, p: &str) -> String {
         match self {
             Dialect::PowerShell => {
                 let p = self.quote(p);
                 format!(
-                    "{PS_REMOVE_TREE}$root = Get-Item -LiteralPath {p} -Force -ErrorAction SilentlyContinue
-if ($root) {{ try {{ Remove-HglTree $root }} catch {{ Write-Error $_; exit 1 }} }}"
+                    "{PS_REMOVE_TREE}try {{ $root = Get-Item -LiteralPath {p} -Force -ErrorAction Stop }}
+catch [System.Management.Automation.ItemNotFoundException], [System.Management.Automation.DriveNotFoundException] {{ exit 0 }}
+catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
+try {{ Remove-HglTree $root }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}
+exit 0"
                 )
             }
             Dialect::Posix => format!("rm -rf {}", self.quote(p)),
@@ -1409,9 +1417,22 @@ impl HostOps for Ssh {
         } else {
             Err(HostError::Failed(format!(
                 "removing {path}: {}",
-                last_line(o.stderr.as_bytes())
+                failure(&o)
             )))
         }
+    }
+}
+
+/// A failed remote command's last line of stderr and its exit code (hgl-ai#1250). A
+/// container command's stderr already ends with its exit code: not repeated.
+fn failure(o: &Out) -> String {
+    let code = o
+        .code
+        .map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
+    match o.stderr.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(line) if line.ends_with(&format!("({code})")) => line.to_string(),
+        Some(line) => format!("{line} ({code})"),
+        None => format!("{code}, nothing on stderr"),
     }
 }
 
@@ -1847,11 +1868,69 @@ mod tests {
         );
         assert!(!ps.contains("-Recurse"), "{ps}");
         assert!(!ps.contains("Remove-Item"), "{ps}");
-        assert!(ps.contains("catch { Write-Error $_; exit 1 }"), "{ps}");
+        assert!(
+            ps.contains("catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }"),
+            "{ps}"
+        );
         assert_eq!(
             Dialect::Posix.remove(p),
             "rm -rf 'C:/w/jobs/1/build'",
             "POSIX removes the link itself"
+        );
+    }
+
+    /// hgl-ai#1250: a silenced `Get-Item` of an absent path left PowerShell's status
+    /// failed, and the script, with no statement after it, exited 1 with nothing on
+    /// stderr: every removal of an absent job directory or cache slot failed. Silenced,
+    /// it also took an unreadable path for an absent one (r16 on #1253). Only a missing
+    /// item or drive exits 0 before the removal; any other error exits 1 with its message
+    /// on stderr as plain text.
+    #[test]
+    fn remove_of_an_absent_path_exits_0_in_powershell() {
+        let ps = Dialect::PowerShell.remove("C:/w/jobs");
+        let tail: Vec<&str> = ps.lines().rev().take(5).collect();
+        let fail = "[Console]::Error.WriteLine($_.Exception.Message); exit 1";
+        assert_eq!(
+            tail,
+            [
+                "exit 0".to_string(),
+                format!("try {{ Remove-HglTree $root }} catch {{ {fail} }}"),
+                format!("catch {{ {fail} }}"),
+                "catch [System.Management.Automation.ItemNotFoundException], \
+                 [System.Management.Automation.DriveNotFoundException] { exit 0 }"
+                    .to_string(),
+                "try { $root = Get-Item -LiteralPath 'C:/w/jobs' -Force -ErrorAction Stop }"
+                    .to_string(),
+            ],
+            "{ps}"
+        );
+        assert!(!ps.contains("SilentlyContinue"), "{ps}");
+        assert!(!ps.contains("Write-Error"), "plain text on stderr: {ps}");
+    }
+
+    /// hgl-ai#1250: a failed removal names the remote's message and exit code; with
+    /// nothing on stderr, it says so rather than `no message`.
+    #[test]
+    fn a_failed_command_names_its_message_and_exit_code() {
+        let out = |code, stderr: &str| Out {
+            ok: false,
+            code,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        };
+        assert_eq!(
+            failure(&out(Some(1), "first\nAccess to the path is denied.\n\n")),
+            "Access to the path is denied. (exit 1)"
+        );
+        assert_eq!(failure(&out(Some(1), "")), "exit 1, nothing on stderr");
+        assert_eq!(
+            failure(&out(None, " \n")),
+            "no exit code, nothing on stderr"
+        );
+        // A container command's stderr names its exit code already.
+        assert_eq!(
+            failure(&out(Some(1), "container command diagnostic (exit 1)")),
+            "container command diagnostic (exit 1)"
         );
     }
 
