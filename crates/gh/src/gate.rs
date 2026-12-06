@@ -40,11 +40,13 @@ use serde_json::Value;
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::Gh;
-use crate::forge::{self, Forge, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
+use crate::forge::{self, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
 pub use crate::forge::{
-    CheckRun, PrFile, PullRequest as Pr,
+    ChangedPath, CheckRun, PrFile, PullRequest as Pr,
     github::{commit_statuses, compare_files, latest_checks, pr_files},
 };
+/// The provider that serves a repository, for the gate group's own reads (the pre-check).
+pub(crate) use crate::forge::{Forge, for_repo as provider};
 
 /// Files of a comparison for gate overlap checks; `whole == false` when the provider
 /// reported the comparison incomplete.

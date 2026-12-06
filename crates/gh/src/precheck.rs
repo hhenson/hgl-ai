@@ -2,7 +2,8 @@
 
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
-use crate::{Result, Settings, exec, gate, invalid};
+use crate::gate::{ChangedPath, Forge as _};
+use crate::{Result, Settings, gate, invalid};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::precheck::{Kind, Rule, RuleList, Status, StoredRules};
 use serde::Serialize;
@@ -41,7 +42,7 @@ fn finding(rule: &'static str, why: &'static str) -> Finding {
     }
 }
 
-/// Read the rule snapshot and GitHub evidence without making any writes.
+/// Read the rule snapshot and the forge's evidence without making any writes.
 pub async fn evaluate<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -74,6 +75,8 @@ pub(crate) async fn evaluate_rules<G: Gh>(
 ) -> Result<Assessment> {
     let full = s.full(repo);
     let enabled = |id| rules.enabled(id, repo, &full);
+    // Every read goes to the provider that serves the repository (hgl-ai#838).
+    let forge = gate::provider(gh, s, repo)?;
     for rule in &rules.rules {
         if enabled(&rule.id)
             && !["PC-1", "PC-2", "PC-3", "PC-4", "PC-5", "PC-7", "PC-8"].contains(&rule.id.as_str())
@@ -99,22 +102,19 @@ pub(crate) async fn evaluate_rules<G: Gh>(
         .iter()
         .any(|id| enabled(id))
     {
-        let values = exec::get_list(
-            gh,
-            &format!("repos/{full}/issues/{pr}/comments?per_page=100"),
-        )
-        .await
-        .map_err(crate::redacted_gh_error(
-            "could not read pull request comments",
-        ))?;
-        if values.iter().any(|v| {
-            v.pointer("/user/login").and_then(|x| x.as_str()).is_none()
-                || v.get("body").and_then(|x| x.as_str()).is_none()
-                || v.get("created_at").and_then(|x| x.as_str()).is_none()
-        }) {
+        let records = forge
+            .comment_records(repo, pr)
+            .await
+            .map_err(crate::redacted_gh_error(
+                "could not read pull request comments",
+            ))?;
+        if records
+            .iter()
+            .any(|r| r.comment.author.is_empty() || r.comment.created_at.is_empty())
+        {
             return Err(invalid("incomplete pull request comments"));
         }
-        values.iter().map(Comment::from_rest).collect::<Vec<_>>()
+        records.into_iter().map(|r| r.comment).collect::<Vec<_>>()
     } else {
         Vec::new()
     };
@@ -157,19 +157,20 @@ pub(crate) async fn evaluate_rules<G: Gh>(
         } else if pull.mergeable.is_none() {
             return Err(invalid("GitHub is still computing mergeability; retry"));
         } else {
-            let comparison = exec::get(gh, &format!("repos/{full}/compare/{}...{main}", pull.head))
+            let behind = forge
+                .commits_behind(repo, &pull.head, &main)
                 .await
                 .map_err(crate::redacted_gh_error("could not compare head and main"))?;
-            let behind = comparison
-                .get("ahead_by")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| invalid("incomplete head and main comparison"))?;
             if behind > 0 {
-                let feature =
-                    exec::get(gh, &format!("repos/{full}/compare/{main}...{}", pull.head))
-                        .await
-                        .map_err(crate::redacted_gh_error("could not compare main and head"))?;
-                if overlapping_crates(&comparison, &feature, &s.gate_rules(repo).global_paths)? {
+                let on_main = forge
+                    .compare_changes(repo, &pull.head, &main)
+                    .await
+                    .map_err(crate::redacted_gh_error("could not compare head and main"))?;
+                let feature = forge
+                    .compare_changes(repo, &main, &pull.head)
+                    .await
+                    .map_err(crate::redacted_gh_error("could not compare main and head"))?;
+                if overlapping_crates(&on_main, &feature, &s.gate_rules(repo).global_paths) {
                     let names = s.gate_rules(repo).verdicts;
                     let mut passed = !names.is_empty();
                     let trees = crate::builds::LandingTrees::new(
@@ -198,33 +199,25 @@ pub(crate) async fn evaluate_rules<G: Gh>(
         }
     }
     if enabled("PC-4") || enabled("PC-8") {
-        let diff = exec::get_raw(
-            gh,
-            &format!("repos/{full}/pulls/{pr}"),
-            "application/vnd.github.v3.diff",
-        )
-        .await
-        .map_err(crate::redacted_gh_error("could not read pull request diff"))?;
+        let diff = forge
+            .pr_diff(repo, pr)
+            .await
+            .map_err(crate::redacted_gh_error("could not read pull request diff"))?;
         if diff.len() > 16 * 1024 * 1024 {
             return Err(invalid("pull request diff exceeds pre-check limit"));
         }
         if enabled("PC-4") {
-            let raw = exec::get(gh, &format!("repos/{full}/pulls/{pr}"))
+            let raw = forge
+                .pull_identity(repo, pr)
                 .await
                 .map_err(crate::redacted_gh_error("could not read pull request text"))?;
-            if raw
-                .pointer("/head/sha")
-                .and_then(|v| v.as_str())
-                .is_none_or(|sha| !sha.eq_ignore_ascii_case(&pull.head))
-            {
+            if !raw.pr.head.eq_ignore_ascii_case(&pull.head) {
                 return Err(invalid("pull request head changed"));
             }
             let text = [
-                raw.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                raw.get("body").and_then(|v| v.as_str()).unwrap_or(""),
-                raw.pointer("/head/ref")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(""),
+                raw.pr.title.as_str(),
+                raw.body.as_str(),
+                raw.pr.branch.as_str(),
                 latest_ready.map_or("", |c| c.body.as_str()),
             ];
             if text.iter().any(|t| sensitive(t))
@@ -282,31 +275,16 @@ pub(crate) async fn evaluate_rules<G: Gh>(
 }
 
 fn overlapping_crates(
-    main: &serde_json::Value,
-    feature: &serde_json::Value,
+    main: &[ChangedPath],
+    feature: &[ChangedPath],
     global_paths: &[String],
-) -> Result<bool> {
-    fn paths(value: &serde_json::Value) -> Result<Vec<&str>> {
-        let files = value
-            .get("files")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| invalid("incomplete comparison files"))?;
-        // GitHub's compare API limits the file list to 300; equality might be truncated.
-        if files.len() >= 300 {
-            return Err(invalid("comparison file limit reached"));
-        }
-        let mut paths = Vec::new();
-        for file in files {
-            paths.push(
-                file.get("filename")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| invalid("incomplete comparison files"))?,
-            );
-            if let Some(old) = file.get("previous_filename").and_then(|v| v.as_str()) {
-                paths.push(old);
-            }
-        }
-        Ok(paths)
+) -> bool {
+    /// Each changed path, and the path a rename came from.
+    fn paths(changes: &[ChangedPath]) -> Vec<&str> {
+        changes
+            .iter()
+            .flat_map(|c| std::iter::once(c.path.as_str()).chain(c.previous_path.as_deref()))
+            .collect()
     }
     fn project(path: &str) -> &str {
         if let Some(rest) = path.strip_prefix("crates/") {
@@ -314,8 +292,8 @@ fn overlapping_crates(
         }
         path.split('/').next().unwrap_or(path)
     }
-    let a = paths(main)?;
-    let b = paths(feature)?;
+    let a = paths(main);
+    let b = paths(feature);
     // Workspace-wide files may affect every crate.
     let global = |path: &str| {
         matches!(path, "Cargo.toml" | "Cargo.lock")
@@ -326,9 +304,9 @@ fn overlapping_crates(
                             || path.as_bytes().get(prefix.len()) == Some(&b'/'))
             })
     };
-    Ok(a.iter().any(|p| global(p)) && !b.is_empty()
+    a.iter().any(|p| global(p)) && !b.is_empty()
         || b.iter().any(|p| global(p)) && !a.is_empty()
-        || a.iter().any(|p| b.iter().any(|q| project(p) == project(q))))
+        || a.iter().any(|p| b.iter().any(|q| project(p) == project(q)))
 }
 
 /// Replay merges against their recorded parents in an isolated bare repository. Git's
@@ -972,48 +950,50 @@ mod tests {
 
     #[test]
     fn main_changes_require_build_for_the_same_crate_or_workspace() {
-        let files = |names: &[&str]| serde_json::json!({"files": names.iter().map(|n| serde_json::json!({"filename": n})).collect::<Vec<_>>()});
-        assert!(
-            overlapping_crates(
-                &files(&["crates/a/src/lib.rs"]),
-                &files(&["crates/a/tests/x.rs"]),
-                &[]
-            )
-            .unwrap()
-        );
-        assert!(
-            !overlapping_crates(
-                &files(&["crates/a/src/lib.rs"]),
-                &files(&["crates/b/src/lib.rs"]),
-                &[]
-            )
-            .unwrap()
-        );
-        assert!(
-            overlapping_crates(
-                &files(&["Cargo.lock"]),
-                &files(&["crates/a/src/lib.rs"]),
-                &[]
-            )
-            .unwrap()
-        );
-        assert!(
-            overlapping_crates(
-                &files(&["runtime/cpp/arena.cpp"]),
-                &files(&["runtime/cpp/arena.cpp"]),
-                &[]
-            )
-            .unwrap()
-        );
-        assert!(
-            overlapping_crates(
-                &files(&["spec/hgl_spec/a"]),
-                &files(&["crates/a/a"]),
-                &["spec/hgl_spec".into()]
-            )
-            .unwrap()
-        );
-        assert!(overlapping_crates(&serde_json::json!({}), &files(&[]), &[]).is_err());
+        let change = |path: &str, from: Option<&str>| ChangedPath {
+            path: path.into(),
+            previous_path: from.map(String::from),
+            status: if from.is_some() {
+                "renamed"
+            } else {
+                "modified"
+            }
+            .into(),
+        };
+        let files = |names: &[&str]| -> Vec<ChangedPath> {
+            names.iter().map(|n| change(n, None)).collect()
+        };
+        assert!(overlapping_crates(
+            &files(&["crates/a/src/lib.rs"]),
+            &files(&["crates/a/tests/x.rs"]),
+            &[]
+        ));
+        assert!(!overlapping_crates(
+            &files(&["crates/a/src/lib.rs"]),
+            &files(&["crates/b/src/lib.rs"]),
+            &[]
+        ));
+        assert!(overlapping_crates(
+            &files(&["Cargo.lock"]),
+            &files(&["crates/a/src/lib.rs"]),
+            &[]
+        ));
+        assert!(overlapping_crates(
+            &files(&["runtime/cpp/arena.cpp"]),
+            &files(&["runtime/cpp/arena.cpp"]),
+            &[]
+        ));
+        assert!(overlapping_crates(
+            &files(&["spec/hgl_spec/a"]),
+            &files(&["crates/a/a"]),
+            &["spec/hgl_spec".into()]
+        ));
+        // A rename's source counts as a changed path.
+        assert!(overlapping_crates(
+            &[change("crates/c/src/lib.rs", Some("crates/a/src/lib.rs"))],
+            &files(&["crates/a/tests/x.rs"]),
+            &[]
+        ));
     }
 
     #[tokio::test]

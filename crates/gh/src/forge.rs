@@ -664,6 +664,8 @@ pub struct PullSource {
 pub struct PullIdentity {
     pub pr: PullRequest,
     pub author: Option<String>,
+    /// The description, empty when it has none.
+    pub body: String,
     /// `owner/repo` of the base branch.
     pub base_repo: Option<String>,
 }
@@ -751,12 +753,7 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
     } else {
         let repos = forgejo_repos
             .into_iter()
-            .map(|(repo, resolved, credential)| {
-                Ok((
-                    repo,
-                    forgejo::ForgejoForge::from_resolved(resolved, credential)?,
-                ))
-            })
+            .map(|(repo, resolved, credential)| Ok((repo, forgejo_provider(resolved, credential)?)))
             .collect::<Result<Vec<_>>>()?;
         Some(Box::new(forgejo::ForgejoFleet::new(
             settings.clone(),
@@ -1405,18 +1402,21 @@ pub fn for_resolved<'a, G: Gh>(
                 gh, resolved, credential,
             )?))
         }
-        ForgeProvider::Forgejo => {
-            #[cfg(test)]
-            if let Ok(scripted) = test_transport::CURRENT.try_with(std::sync::Arc::clone) {
-                return Ok(Adapter::Forgejo(forgejo::ForgejoForge::with_transport(
-                    scripted, resolved, credential,
-                )?));
-            }
-            Ok(Adapter::Forgejo(forgejo::ForgejoForge::from_resolved(
-                resolved, credential,
-            )?))
-        }
+        ForgeProvider::Forgejo => Ok(Adapter::Forgejo(forgejo_provider(resolved, credential)?)),
     }
+}
+
+/// The Forgejo provider of a resolved repository; in tests, over the scripted transport in
+/// [`test_transport::CURRENT`] while it is set.
+fn forgejo_provider(
+    resolved: ResolvedRepo,
+    credential: RoleCredential,
+) -> Result<forgejo::ForgejoForge<'static>> {
+    #[cfg(test)]
+    if let Ok(scripted) = test_transport::CURRENT.try_with(std::sync::Arc::clone) {
+        return forgejo::ForgejoForge::with_transport(scripted, resolved, credential);
+    }
+    forgejo::ForgejoForge::from_resolved(resolved, credential)
 }
 
 /// Tests: a Forgejo repository resolved from settings ([`for_repo`]) is served over the
