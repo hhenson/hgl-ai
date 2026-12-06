@@ -80,6 +80,9 @@ impl ForgejoForge<'_> {
             state: state.to_owned(),
             is_pull_request: !matches!(v.get("pull_request"), None | Some(Value::Null)),
             labels: super::labels_of(what, &v)?,
+            body: v["body"].as_str().map(String::from),
+            author: str_at(&v, "/user/login"),
+            created_at: v["created_at"].as_str().map(String::from),
         }))
     }
 

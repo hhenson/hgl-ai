@@ -143,3 +143,36 @@ Opus implements where it was strong: cross-cutting refactors (t3: 4/4 at high an
 and tooling (most of hgl-ai was written by Opus agents and held up under Carbon's and the GPT
 bot's reviews). Its high effort matched xhigh, so high is the default. It does not review a gate
 alone: its verdicts were lenient.
+
+## Back-tests (hgl-ai#1212)
+
+Replays recorded history to a model binding without letting it act, and scores each answer
+against what the fleet decided. Slice 1 covers triage. Controller, pre-review, delta review,
+conflict merge and implementor follow (the issue lists the slices).
+
+```
+hgl-ai backtest archive DIR                          # hub notes and turn records (kept 14 days)
+hgl-ai backtest corpus triage DIR OUT [--since DATE] # first classed assign per issue, with the issue
+hgl-ai backtest run CORPUS ANSWERS --model B [--limit N] [--dry-run]
+hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json for the data
+```
+
+- `archive` only reads the hub and `corpus` only reads the forge. Each output file is replaced
+  whole, and a rerun adds only what is new. Reading `HGL_TURNS` needs the controller's or the
+  console's credential. With a seat credential, `notes.jsonl` is written and the command then
+  fails on turns.
+- `run` uses the pre-check model runner: a fresh empty directory, no tools and no shell. `B` is
+  a seat or a `[precheck.bindings]` name. A binding that no local seat runs goes through the
+  pre-check mailbox of the host that configures it. Kimi is refused because its print mode
+  enables tools. The prompt is the live triage turn's, with the commands replaced by one JSON
+  answer.
+- Answers are appended one line at a time under a lock, so a rerun resumes. They are keyed by
+  binding, so the same corpus scores any model.
+- Agree means the answer's class equals the class on the first `assign`. Final is the highest
+  class a later `assign` or ROLE-15 `sendback` set. Invented facts are SHAs, `#N` and file paths
+  that are not in the item's input. Turn time is the nearest-rank median and p90.
+- Limits: the issue body is the forge's current one, and a sendback is matched to its issue
+  only through the task's `landed` note.
+- Corpus and answer files hold forge text, so keep them out of tracked trees.
+
+Results: none yet. The GLM run waits for the operator (w32 is under dispatch hold #3).

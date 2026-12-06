@@ -12,7 +12,8 @@ use hgl_ai_proto::{
 use crate::cmd::{Ctx, EXIT_OK, gh};
 
 mod evaluate;
-use evaluate::{Model, Reply, Request, Runner};
+use evaluate::Request;
+pub(crate) use evaluate::{Model, Reply, RunStatus, Runner};
 
 #[derive(clap::Args)]
 pub(super) struct Args {
@@ -87,7 +88,7 @@ pub(crate) struct ConfiguredRunner {
 }
 
 impl ConfiguredRunner {
-    fn new(cfg: &hgl_ai_config::Config) -> Self {
+    pub(crate) fn new(cfg: &hgl_ai_config::Config) -> Self {
         Self {
             local: cfg.seats.iter().map(|seat| seat.name.clone()).collect(),
             mem_bytes: cfg.limits.memcap_gb.saturating_mul(1 << 30),

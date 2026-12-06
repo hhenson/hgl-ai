@@ -3,6 +3,7 @@
 
 pub mod agent;
 mod audit;
+pub mod backtest;
 pub mod bridge;
 pub mod build;
 pub mod builder;
