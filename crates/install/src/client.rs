@@ -219,12 +219,14 @@ pub async fn configure(
     if daemon == Some(Service::Builder) {
         return Ok(ClientOutcome { hub_error: None });
     }
-    let clis = skill::installed_clis(sys);
-    if clis.is_empty() {
-        sys.say("agent CLIs: none of claude, codex, agy on PATH; install one and rerun to add the skill");
-    }
-    for (rt, bin) in &clis {
-        let before = skill::install(sys, *rt)?;
+    for &rt in Runtime::ALL {
+        let Some(bin) = skill::discover(sys, rt) else {
+            sys.say(&format!(
+                "skill: {rt} skipped (no `{rt}` in the bridge service PATH, its native directories, the local bin directory or PATH; install it and rerun)"
+            ));
+            continue;
+        };
+        let before = skill::install(sys, rt)?;
         let what = match before {
             Status::Missing => "installed",
             Status::Stale => "updated",
@@ -232,7 +234,7 @@ pub async fn configure(
         };
         sys.say(&format!(
             "skill: {} ({what}; {rt} at {})",
-            env.contract(&skill::skill_path(env, *rt)),
+            env.contract(&skill::skill_path(env, rt)),
             bin.display()
         ));
     }
@@ -379,6 +381,53 @@ mod tests {
             builder: true,
             builder_user: None,
         }
+    }
+
+    /// hgl-ai#1201: a runtime that is only in a native directory or the local `bin`, not
+    /// on `PATH`, still gets the skill; each skill written, kept or skipped is said.
+    #[tokio::test]
+    async fn skills_follow_runtimes_off_path_and_each_outcome_is_reported() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        let home = f.env.home.clone();
+        let claude = f.tool_at("claude", &home.join(".claude/local"));
+        let codex = f.tool_at("codex", &home.join(".local/bin"));
+        let kimi = f.tool_at("kimi", &home.join(".kimi-code/bin"));
+        f.on(
+            |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", _) => Output::success("1000\n"),
+                ("loginctl", Some("show-user")) => Output::success("no\n"),
+                _ => Output::success(""),
+            },
+        );
+        std::fs::write(home.join("hub.token"), "c0ffee\n").unwrap();
+        assert!(!f.env.path_var.contains(".local/bin"));
+        // Codex's skill is already current and Kimi's is out of date.
+        skill::install(&f, Runtime::Codex).unwrap();
+        skill::install(&f, Runtime::Kimi).unwrap();
+        std::fs::write(skill::skill_path(&f.env, Runtime::Kimi), "old").unwrap();
+
+        install(&f, &FakeHub::up(), &opts()).await.unwrap();
+
+        for rt in [Runtime::Claude, Runtime::Codex, Runtime::Kimi] {
+            assert_eq!(skill::status(&f, rt), Status::Current, "{rt}");
+        }
+        assert_eq!(skill::status(&f, Runtime::Agy), Status::Missing);
+        let out = f.output();
+        let line = |prefix: &str| out.lines().find(|l| l.starts_with(prefix)).unwrap_or("");
+        for (prefix, what, bin) in [
+            ("skill: ~/.claude/", "installed", &claude),
+            ("skill: ~/.codex/", "current", &codex),
+            ("skill: ~/.kimi-code/", "updated", &kimi),
+        ] {
+            let l = line(prefix);
+            assert!(
+                l.contains(&format!("({what};")) && l.contains(&bin.display().to_string()),
+                "{out}"
+            );
+        }
+        assert!(!line("skill: agy skipped (no `agy` in").is_empty(), "{out}");
+        assert!(!out.contains("agent CLIs: none"), "{out}");
     }
 
     #[tokio::test]

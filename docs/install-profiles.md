@@ -1608,8 +1608,11 @@ the client user, checks that it (and so its agents) cannot read them. It finds t
 server user and its home from the hub's system unit (`User=`, `HOME`). With
 `--client-user NAME`, `doctor` as you checks the server side only and points at
 `sudo -u NAME env HOME=<its home> hgl-ai doctor`; there it finds the bridge without a
-login session (`/run/user/<uid>`) and the CLIs on the bridge unit's `PATH` or in
-`~/.local/bin`.
+login session (`/run/user/<uid>`) and the CLIs.
+
+`client install` and `doctor` find each agent CLI the same way: the bridge unit's
+recorded `PATH`, the CLIs' native directories, `~/.local/bin`, then the caller's `PATH`. `install` prints a `skill:` line for every
+runtime, written or skipped with the reason.
 
 ## Agents
 
