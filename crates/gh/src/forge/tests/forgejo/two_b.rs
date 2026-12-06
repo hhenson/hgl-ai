@@ -115,6 +115,52 @@ async fn forgejo_2b_branch_pulls() {
 }
 
 #[tokio::test]
+async fn forgejo_2b_merged_pulls_holding() {
+    let merged = |number, head, merged| {
+        pull(
+            number,
+            "b",
+            head,
+            "org-alpha/alpha",
+            json!({"state": "closed", "merged": merged}),
+        )
+    };
+    let p2 = format!("{API}/{R}/pulls?state=closed&limit=50&page=2");
+    let first = json!([merged(7, C_OTHER, true), merged(9, C_HEAD, false)]);
+    let second = json!([merged(8, C_HEAD, true)]);
+    // H1: every closed pull request read; the merged one ending at the commit kept.
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls?state=closed&limit=50"),
+                &first.to_string(),
+                3,
+                Some(&p2),
+            )
+            .page(&p2[API.len() + 1..], &second.to_string(), 3, None),
+    );
+    cases::merged_pulls_holding_keep_the_merged(&fx.f).await;
+    assert!(
+        fx.t.calls()
+            .iter()
+            .all(|c| c.contains("pulls?state=closed"))
+    );
+
+    // H2: the second page fails.
+    let fx = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls?state=closed&limit=50"),
+                &first.to_string(),
+                3,
+                Some(&p2),
+            )
+            .status(&p2[API.len() + 1..], 500),
+    );
+    cases::merged_pulls_holding_refuse_a_failed_page(&fx.f).await;
+}
+
+#[tokio::test]
 async fn forgejo_2b_open_pulls() {
     let rows = json!([
         pull(3, "b", C_HEAD, "org-alpha/alpha", json!({})),

@@ -911,12 +911,14 @@ For seats using `agy`, run the macOS CLI installer in this bridge-account
 shell. It installs `$HOME/.local/bin/agy`. Verify it there with
 `"$HOME/.local/bin/agy" --version`. [Google Antigravity CLI installation](https://antigravity.google/docs/getting-started?tab=cli)
 
-Sign in to the runtimes the seats use in the same shell.
+Sign in to the runtimes the seats use in the same shell. On macOS, `agy` needs
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so it writes its OAuth login to a file
+instead of the Keychain (which the LaunchDaemon cannot unlock).
 
 ```sh
 claude auth login
 codex login
-agy
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy
 gh auth login
 gh api user --jq .login
 ```
@@ -1647,7 +1649,8 @@ The session starts the seat's runtime with its model and effort in
 `<work_root>/<seat>/_interactive` (`--cwd` overrides), with `HGL_AI_SEAT`,
 `HGL_AI_ROLE`, `HGL_AI_TASK_DIR` and `TMPDIR` set.
 
-Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`, `kimi login`).
+Each CLI must be signed in once by its user (`claude`, `codex login`, `agy` — with
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` on macOS —, `kimi login`).
 `doctor` reports a CLI that is installed but not signed in, and for `codex`
 whether it applies the turns' permission profile (`codex profile`) and loads its
 `config.toml` under `--strict-config` (`codex config`).
@@ -1665,7 +1668,8 @@ environment credential. On such a Mac, leave that runtime out of the seat's
 primary and fallback bindings. Unattended CLIs run without a controlling terminal
 and read a finite pipe. Browser helpers are disabled. Before an agy turn or
 quota probe, the launcher runs `agy models` to check the login. Both commands
-use noninteractive headless mode.
+use noninteractive headless mode, and on macOS set
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (as does `doctor`).
 
 ## Proxy builders
 

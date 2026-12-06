@@ -632,7 +632,7 @@ pub(super) fn configured_gh(
 /// bound to the host of its profile's API. A repository another forge serves asks GitHub
 /// nothing: its executor opens no GitHub credential file and refuses every `gh` run,
 /// before any ambient credential is looked for.
-fn repo_gh(
+pub(super) fn repo_gh(
     cfg: &hgl_ai_config::Config,
     s: &Settings,
     repo: &str,
