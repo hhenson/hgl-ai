@@ -15,6 +15,8 @@ pub const ENV: &[(&str, &str)] = &[
     ("GH_PROMPT_DISABLED", "1"),
     ("AGY_CLI_NONINTERACTIVE_HEADLESS", "1"),
     ("AGY_CLI_INTERACTIVE_HEADLESS", "0"),
+    #[cfg(target_os = "macos")]
+    ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
 ];
 
 /// A pipe already at EOF. Unlike /dev/null, this identifies a noninteractive
@@ -63,4 +65,21 @@ pub fn agy_has_models(ok: bool, stdout: &[u8]) -> bool {
         .lines()
         .map(str::trim)
         .any(|line| !line.is_empty() && !line.starts_with("Fetching"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_forces_agy_file_token_storage() {
+        let cmd = command("agy").unwrap();
+        let envs: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let expected = cfg!(target_os = "macos").then_some(Some(OsStr::new("1")));
+        assert_eq!(
+            envs.get(OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))
+                .copied(),
+            expected
+        );
+    }
 }

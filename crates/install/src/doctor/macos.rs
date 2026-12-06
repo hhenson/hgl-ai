@@ -149,7 +149,7 @@ fn daemon_sign_in(sys: &dyn System, pid: u32, cfg: &Config) -> Vec<Check> {
                     "not signed in at bridge startup",
                     format!(
                         "{} as the client user, then restart the bridge",
-                        sign_in_fix(rt)
+                        sign_in_fix(sys.env().os, rt)
                     ),
                 ),
                 None => Check::fail(
@@ -838,6 +838,13 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                 assert_eq!(cmd.program, "/usr/bin/agy");
                 assert_eq!(cmd.args, ["models"]);
                 assert_eq!(cmd.input, crate::sys::Input::Secret(Vec::new()));
+                assert!(
+                    cmd.env
+                        .iter()
+                        .any(|(k, v)| k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && v == "1"),
+                    "{:?}",
+                    cmd.env
+                );
                 output.clone()
             });
             record_bridge_sign_in(&f, &seats, &cfg).unwrap();
@@ -865,10 +872,23 @@ fallback = [{ runtime = "codex", tier = "fast" }]
         f.remove_file(&token).unwrap();
         f.on(|_| panic!("missing credentials must skip the CLI"));
         record_bridge_sign_in(&f, &seats, &cfg).unwrap();
+        let missing = status(pid);
         assert!(
-            status(pid)
+            missing
                 .iter()
                 .all(|c| c.detail == "not signed in at bridge startup")
+        );
+        let agy_missing = missing
+            .iter()
+            .find(|c| c.name == "cli agy daemon sign-in")
+            .unwrap();
+        assert!(
+            agy_missing
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy"),
+            "{agy_missing:?}"
         );
     }
 

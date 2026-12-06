@@ -17,7 +17,14 @@ pub fn signed_in(
         Runtime::Claude => Cmd::unattended(b).args(["auth", "status", "--json"]),
         Runtime::Codex => Cmd::unattended(b).args(["login", "status"]),
         // models checks both subscription and Gemini API-key logins without starting OAuth.
-        Runtime::Agy => Cmd::unattended(b).arg(probe?),
+        Runtime::Agy => {
+            let cmd = Cmd::unattended(b).arg(probe?);
+            if sys.env().os == crate::Os::MacOs {
+                cmd.env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            } else {
+                cmd
+            }
+        }
         Runtime::Kimi => return Some(creds.present(Runtime::Kimi)),
     };
     let o = sys.query(&cmd.timeout(PROBE)).ok()?;
@@ -38,10 +45,13 @@ pub fn signed_in(
     }
 }
 
-pub(super) fn sign_in_fix(rt: Runtime) -> &'static str {
+pub(super) fn sign_in_fix(os: crate::Os, rt: Runtime) -> &'static str {
     match rt {
         Runtime::Claude => "`claude auth login`",
         Runtime::Codex => "`codex login`",
+        Runtime::Agy if os == crate::Os::MacOs => {
+            "run `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` once and sign in"
+        }
         Runtime::Agy => "run `agy` once and sign in",
         Runtime::Kimi => "`kimi login`",
     }

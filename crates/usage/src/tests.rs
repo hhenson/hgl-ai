@@ -22,10 +22,15 @@ fn fake_cli(dir: &Path, name: &str, auth: Option<&str>, usage: &str) -> PathBuf 
         || "echo 'not signed in' >&2; exit 1".to_string(),
         |a| format!("cat '{}'", fixture(a).display()),
     );
+    let agy_guard = if name == "agy" && cfg!(target_os = "macos") {
+        "[ \"${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}\" = 1 ] || { echo 'missing AGY_CLI_FORCE_FILE_TOKEN_STORAGE' >&2; exit 3; }\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &p,
         format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n  'models ') echo fixture-model ;;\n  'auth status') {auth} ;;\n  '-p /usage') cat '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n",
+            "#!/bin/sh\n{agy_guard}case \"$1 $2\" in\n  'models ') echo fixture-model ;;\n  'auth status') {auth} ;;\n  '-p /usage') cat '{}' ;;\n  *) echo \"unexpected: $*\" >&2; exit 2 ;;\nesac\n",
             fixture(usage).display()
         ),
     )
