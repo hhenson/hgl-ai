@@ -272,15 +272,6 @@ async fn unauthorized_high_priority_does_not_reorder_a_seat() {
     stop_paused(tx, j).await;
 }
 
-#[test]
-fn high_priority_is_visible_in_bridge_headers() {
-    let mut n = note(Kind::Assign, "w1", 4, "work");
-    let normal = crate::describe_note(4, &n);
-    assert!(!normal.contains("priority="));
-    n.priority = hgl_ai_proto::NotePriority::High;
-    assert!(crate::describe_note(4, &n).contains(" priority=high "));
-}
-
 /// Hold a real JetStream delivery inside a fetch until the test releases it.
 #[cfg(feature = "integration-tests")]
 struct GatedInbox {

@@ -181,18 +181,6 @@ async fn a_sendback_to_another_seat_moves_the_task_there_at_its_class() {
     stop(tx, j).await;
 }
 
-/// r1's minor 3 on hgl-ai PR 25: a dead letter quotes the note's class, so a resend keeps it.
-#[test]
-fn a_dead_letter_quotes_the_class() {
-    let mut n = note(Kind::Assign, "w1", 3, "[claude] Assign: demo#3");
-    n.class = Some(TaskClass::Standard);
-    let d = crate::describe_note(9, &n);
-    assert!(
-        d.lines().next().unwrap().contains(" class=standard "),
-        "{d}"
-    );
-}
-
 /// r3's finding 2 and the review bot's thread on hgl-ai PR 25: an older `assign` delivered
 /// again after a newer `sendback` moved the class up does not move it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

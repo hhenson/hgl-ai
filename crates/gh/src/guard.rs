@@ -6,25 +6,49 @@
 //! that follows (accepted: one GitHub call per landing). Hub writes are not held: they record
 //! what GitHub answered, and the landing record's are fenced instead ([`crate::lock`]).
 
+use std::future::Future;
+use std::pin::Pin;
+
 use hgl_ai_bus::Bus;
 use serde_json::Value;
 
 use crate::exec::{self, BranchUpdate, BranchUpdated, Gh, Output};
-use crate::lock::LandLock;
+use crate::forge::hold_active;
 use crate::{Error, Result};
+
+/// The hub state key carrying an active API rate-limit or operator hold.
+pub const KEY_HOLD: &str = "hold";
+
+/// Confirming that a landing lease is still held before a forge write (`docs/design.md` §13,
+/// hgl-ai#949). Implemented by [`crate::lock::LandLock`] in the gate group.
+pub trait LeaseCheck: Sync {
+    fn confirm<'a>(
+        &'a self,
+        before: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
+/// Read the hub hold now. `Some(until)` while it holds, bounded to 80 characters.
+pub async fn hold_now(bus: &Bus) -> Result<Option<String>> {
+    Ok(bus
+        .state_get(KEY_HOLD)
+        .await?
+        .filter(|h| hold_active(&h.value, chrono::Utc::now()))
+        .map(|h| h.value.trim().chars().take(80).collect()))
+}
 
 /// The landing's hub and its lock, if any: what each write is checked against.
 #[derive(Clone, Copy)]
 pub struct Guard<'a> {
     bus: Option<&'a Bus>,
-    lock: Option<&'a LandLock>,
+    lock: Option<&'a dyn LeaseCheck>,
 }
 
 impl<'a> Guard<'a> {
     /// A guard over `bus` (the hold) and `lock` (the lease). Without the hub nothing is
     /// read (a dry run); without a lock no lease is confirmed (a write outside a landing,
     /// such as the pin pull request's branch, which the hold still stops).
-    pub fn new(bus: Option<&'a Bus>, lock: Option<&'a LandLock>) -> Guard<'a> {
+    pub fn new(bus: Option<&'a Bus>, lock: Option<&'a dyn LeaseCheck>) -> Guard<'a> {
         Guard { bus, lock }
     }
 
@@ -43,7 +67,7 @@ impl<'a> Guard<'a> {
     /// Read the hub hold alone (without re-confirming the lease).
     pub(crate) async fn check_hold(&self, before: &str) -> Result<()> {
         if let Some(b) = self.bus
-            && let Some(until) = crate::intent::hold_now(b).await?
+            && let Some(until) = hold_now(b).await?
         {
             return Err(Error::Held {
                 until,

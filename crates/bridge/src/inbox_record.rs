@@ -4,7 +4,7 @@
 //! The watchdog record ([`InboxHeld`]) lists, from the seat loop's state, the deliveries
 //! held for the tick (`held`), those owed a turn (`owed`), and a tick's batch while it is
 //! acknowledged (`settling`). Before a handled delivery leaves `owed` or is acknowledged
-//! or terminated, its decision (and any dead-letter or cannot-start notice, stored in its
+//! or terminated, its decision (and any pending notice, stored in its
 //! own signed reusable KV slot `inbox.release.<seat>.n.<slot>` with a stable message ID)
 //! is persisted to the fenced, CAS-updated release index ([`InboxRelease`]). Every slot
 //! put is preceded by a durable reservation in [`InboxRelease::reserved_slots`] and both
@@ -201,6 +201,7 @@ impl<D> PendingRelease<D> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn dead_letter(delivery: Arc<D>, notice: Option<Arc<PendingNotice>>) -> Self {
         let decision = ReleaseDecision::DeadLetter {
             notice_id: notice.as_ref().map(|n| n.id.clone()),
@@ -661,7 +662,6 @@ impl<B: BusApi> Bridge<B> {
         let mut changed = false;
         for (seq, is_term) in settled {
             st.watch.confirmed_settlement(seq, is_term);
-            lock(&seat.failures).clear(seq);
             st.releasing.retain(|r| r.delivery.seq() != seq);
             changed |= st.release.mark_settled(seq);
         }
@@ -1557,9 +1557,6 @@ impl<B: BusApi> Bridge<B> {
                             None => tells.push((notice, done.is_ok())),
                         }
                     }
-                    if done.is_ok() {
-                        lock(&seat.failures).clear(seq);
-                    }
                     continue;
                 }
                 if let Err(e) = done {
@@ -1573,7 +1570,6 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
                 st.watch.confirmed_settlement(seq, is_term);
-                lock(&seat.failures).clear(seq);
                 release_changed |= st.release.mark_settled(seq);
             }
             if !seat.cfg.headless {

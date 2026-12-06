@@ -10,7 +10,7 @@ use serde::Deserialize;
 use super::round::parse_rate;
 use crate::exec;
 use crate::exec::Gh;
-use crate::intake::{Event, Item, ItemKind, Node, Reading};
+use crate::forge::intake::{Event, Item, ItemKind, Node, Reading};
 use crate::{Error, Result, Settings};
 
 fn connection(kind: ItemKind) -> &'static str {

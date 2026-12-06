@@ -46,19 +46,17 @@ use regex::Regex;
 use serde_json::Value;
 use sha1::Digest as _;
 
-use crate::bot::Comment;
-use crate::bump::{TreeNode, VersionReader};
 use crate::exec;
-use crate::merge::Submission;
 use crate::{Error, Result, invalid};
 
 use super::http::{self, Reply, Request, Transport};
+use super::version_only::{Node as TreeNode, VersionReader};
 use super::{
-    ChangedPath, CheckRun, CommitMeta, DiffFileStat, FilePatch, Forge, IssueRef, LabelAction,
-    LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
-    ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
-    TierPullSnapshot,
+    ChangedPath, CheckRun, Comment, CommitMeta, DiffFileStat, FilePatch, Forge, IssueRef,
+    LabelAction, LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot,
+    LandingTarget, MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo,
+    ReviewActivity, ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential,
+    Submission, TierIssue, TierPullSnapshot,
 };
 use crate::guard::Guard;
 
@@ -412,10 +410,10 @@ pub(crate) fn parse_pr(v: &Value) -> Result<PullRequest> {
         title: str_at(v, "/title").unwrap_or_default(),
         merge_commit,
         url: str_at(v, "/html_url").unwrap_or_default(),
-        review_tier: crate::review_record::label_tier(v),
+        review_tier: super::label_tier(v),
         merged_at: str_at(v, "/merged_at")
             .as_deref()
-            .and_then(crate::table::parse_time),
+            .and_then(super::parse_time),
     })
 }
 
@@ -2221,7 +2219,7 @@ impl Forge for ForgejoForge<'_> {
                 &format!("{api}/issues/{}/timeline", issue.number),
             )
             .await
-            .map_err(crate::tier::landing_read_error)?;
+            .map_err(super::landing_read_error)?;
         let mut out = Vec::new();
         for e in &events {
             if e.get("type").and_then(Value::as_str) != Some("label") {
@@ -2312,7 +2310,7 @@ impl Forge for ForgejoForge<'_> {
             forge: self,
             api: self.repo_api(repo)?,
         };
-        crate::bump::version_only_with(&reader, repo, base, head, branch).await
+        super::version_only::version_only_with(&reader, repo, base, head, branch).await
     }
 
     async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {

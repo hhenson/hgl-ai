@@ -274,7 +274,7 @@ pub(crate) async fn land_acquired<G: Gh>(
         Ok(r) => r,
         Err(e) => {
             if let Error::Unsupported(ref op) = e {
-                forge::alert_unsupported_once(s, bus, repo, number, outcome.head(), op).await;
+                gate::alert_unsupported_once(s, bus, repo, number, outcome.head(), op).await;
             }
             let left = format!("the {} pins are", s.wrapper);
             let outcome = Outcome::partial(repo, number, outcome.head(), merge, &left, e)?
@@ -377,7 +377,7 @@ async fn land_locked<G: Gh>(
     let forge = match landing_forge(gh, s, repo, Some(bus)) {
         Ok(f) => f,
         Err(Error::Unsupported(op)) => {
-            forge::alert_unsupported_once(s, bus, repo, number, head, &op).await;
+            gate::alert_unsupported_once(s, bus, repo, number, head, &op).await;
             return Err(Error::Unsupported(op));
         }
         Err(e) => return Err(e),
@@ -400,7 +400,7 @@ pub(crate) async fn land_locked_with_forge<F: Forge, G: Gh>(
 ) -> Result<(Landing, String)> {
     let result = land_locked_inner(forge, gh, s, bus, repo, number, head, o, lock, front).await;
     if let Err(Error::Unsupported(ref op)) = result {
-        forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+        gate::alert_unsupported_once(s, bus, repo, number, head, op).await;
     }
     result
 }
@@ -534,7 +534,7 @@ async fn land_locked_inner<F: Forge, G: Gh>(
             // A read that failed after a merge was seen: the merge is still evidence.
             Verdict::Unread(e) => {
                 if let Error::Unsupported(ref op) = e {
-                    forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+                    gate::alert_unsupported_once(s, bus, repo, number, head, op).await;
                 }
                 return failed_read(seen.as_ref(), e);
             }
@@ -889,7 +889,7 @@ pub(crate) async fn merge_locked<G: Gh>(
     let forge = match landing_forge(gh, s, repo, Some(bus)) {
         Ok(f) => f,
         Err(Error::Unsupported(op)) => {
-            forge::alert_unsupported_once(s, bus, repo, number, head, &op).await;
+            gate::alert_unsupported_once(s, bus, repo, number, head, &op).await;
             return Err(Error::Unsupported(op));
         }
         Err(e) => return Err(e),
@@ -911,7 +911,7 @@ pub(crate) async fn merge_locked_with_forge<F: Forge, G: Gh>(
 ) -> Result<Landing> {
     let result = merge_locked_inner(forge, gh, s, bus, repo, number, head, o, lock).await;
     if let Err(Error::Unsupported(ref op)) = result {
-        forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+        gate::alert_unsupported_once(s, bus, repo, number, head, op).await;
     }
     result
 }
@@ -1107,7 +1107,7 @@ async fn finish<F: Forge, G: Gh>(
         Ok(what) => Ok((Landing { outcome, after }, what)),
         Err(e) => {
             if let Error::Unsupported(ref op) = e {
-                forge::alert_unsupported_once(s, bus, repo, number, outcome.head(), op).await;
+                gate::alert_unsupported_once(s, bus, repo, number, outcome.head(), op).await;
             }
             partial(Some(&p), e, after)
         }
@@ -1516,7 +1516,7 @@ pub async fn record<G: Gh>(
     append_landed(bus, repo, number, merge, &line).await?;
     // Every GitHub request for `main`, a retry's included, after the hold and (under a
     // landing lock) the lease check (r6's finding 8 on #254).
-    let gh = &Checked::new(gh, Guard::new(Some(bus), lock));
+    let gh = &Checked::new(gh, Guard::new(Some(bus), lock.map(|l| l as _)));
     store::put_fresh(bus, state::KEY_MAIN, || main_text(gh, s)).await?;
     Ok(format!(
         "recorded {repo} #{number} at {} in {} and {}",

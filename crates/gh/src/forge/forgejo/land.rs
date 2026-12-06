@@ -34,12 +34,13 @@ use hgl_ai_config::CommitIdentity;
 use serde_json::{Value, json};
 
 use super::{ForgejoForge, MAX_JSON, check_sha, resp, sha_at};
+use crate::forge::git::{GitEndpoint, GitWorkspace};
 use crate::forge::http::Method;
-use crate::forge::{Forge, LandingAttempt, LandingChecks, LandingTarget, ReviewState};
+use crate::forge::release_back::basic_git_auth;
+use crate::forge::{
+    Asked, Forge, LandingAttempt, LandingChecks, LandingTarget, Merge, ReviewState, Submission,
+};
 use crate::guard::Guard;
-use crate::merge::{Asked, Merge, Submission};
-use crate::release_back::git::{GitEndpoint, ReleaseWorkspace};
-use crate::release_back::port::basic_git_auth;
 use crate::{Error, Result, invalid};
 
 /// The refusal for a head or `main` that is not the one the gate passed (PC-1).
@@ -108,7 +109,7 @@ fn head_moved(target: &LandingTarget, merge: &str, now: &str, shown: bool) -> Er
 
 /// The Git side of one landing: an isolated workspace and the two remotes.
 struct Remotes {
-    ws: ReleaseWorkspace,
+    ws: GitWorkspace,
     forge: GitEndpoint,
     mirror: GitEndpoint,
 }
@@ -183,7 +184,7 @@ impl ForgejoForge<'_> {
         })?;
         let token = self.landing_token()?;
         Ok(Remotes {
-            ws: ReleaseWorkspace::new().await?,
+            ws: GitWorkspace::new().await?,
             forge: GitEndpoint {
                 url: self.resolved.clone_url.clone(),
                 auth: basic_git_auth(&token),
