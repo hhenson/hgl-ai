@@ -1301,10 +1301,10 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
 
   ```json
   {
-    "v": 1, "id": "w5-41-failed-r1",
-    "at": "20261206T120000Z", "by": "w5", "kind": "failed", "repo": "demo",
+    "v": 1, "id": "example-seat-41-failed-r1",
+    "at": "20261206T120000Z", "by": "example-seat", "kind": "failed", "repo": "demo",
     "task": {"repo": "demo", "issue": 40},
-    "note": {"seq": 41, "kind": "assign", "from": "controller"},
+    "note": {"seq": 41, "kind": "assign", "from": "example-controller"},
     "ending": {"kind": "crashed", "exit": 2},
     "progress": "summary: ...; branch demo-40 at 4f2a9c1; last stderr: ...",
     "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
