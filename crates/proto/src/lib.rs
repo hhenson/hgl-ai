@@ -91,6 +91,10 @@ impl NotePriority {
 /// Build recipes, jobs, summaries and builder records (docs/build.md).
 pub mod build;
 
+/// Capability rows on the hub (hgl-ai#1069).
+pub mod caps;
+pub use caps::*;
+
 #[cfg(test)]
 mod tests {
     use super::*;

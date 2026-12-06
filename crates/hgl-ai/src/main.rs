@@ -97,6 +97,8 @@ enum Command {
     Note(cmd::note::Args),
     /// Read and write shared state.
     State(cmd::state::Args),
+    /// Capability rows on the hub: set, unset and list them.
+    Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,
     /// The dispatch hold: seats that get no notes and start no turns until it clears.
@@ -350,6 +352,7 @@ fn dispatch(
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),
         Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
+        Command::Fleet(a) => Box::pin(cmd::fleet::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),

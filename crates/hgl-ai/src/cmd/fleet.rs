@@ -1,0 +1,264 @@
+//! `hgl-ai fleet capability`: the capability rows on the hub (hgl-ai#1069). One cell
+//! per seat and role; an implementor or reviewer cell also names a complexity and a
+//! risk, and a cell may add a model family as a further rule. The table is revisioned
+//! (each cell keeps its KV revisions) and every change is recorded in `decisions.log`
+//! with its reason. Only the controller's and the owner's (the console's) hub
+//! credentials write; every role reads.
+//!
+//! A change and its reason are one write, as screen rules do it: the message that
+//! sets or removes a cell carries the decision's stamp and reason, marked until its
+//! line is in `decisions.log`. `Bus::caps_set` and `Bus::caps_unset` hold the whole
+//! step — finish any marked message on the cell, write with the mark, log, clear —
+//! so a later writer (the console's) cannot skip a step. A request that changes
+//! nothing writes nothing.
+
+use anyhow::ensure;
+use hgl_ai_bus::{Bus, BusError, Credential, read_credential};
+use hgl_ai_proto::{
+    CAP_VERSION, Capability, Complexity, Family, Risk, Role, Seat, cap_key, check_reason,
+};
+use serde::Serialize;
+
+use super::{Ctx, EXIT_OK, NotReady};
+
+#[derive(clap::Args)]
+pub struct Args {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Subcommand)]
+enum Cmd {
+    /// Capability rows: which seat holds which role.
+    Capability {
+        #[command(subcommand)]
+        cmd: CapCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum CapCmd {
+    /// Set one capability cell, recording the change with its reason.
+    Set {
+        seat: Seat,
+        role: Role,
+        /// The task complexity this seat can take (an implementor or reviewer cell).
+        #[arg(long, value_name = "C")]
+        complexity: Option<Complexity>,
+        /// The task risk this seat can take (an implementor or reviewer cell).
+        #[arg(long, value_name = "R")]
+        risk: Option<Risk>,
+        /// A further rule: the model family the capability binds.
+        #[arg(long, value_name = "F")]
+        family: Option<Family>,
+        /// Why, one line: recorded in `decisions.log`.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Remove one capability cell, recording the change with its reason.
+    Unset {
+        seat: Seat,
+        role: Role,
+        /// Why, one line: recorded in `decisions.log`.
+        #[arg(long)]
+        reason: String,
+    },
+    /// The whole table, one cell per line.
+    List,
+}
+
+/// What a list row prints: the cell and its revision.
+#[derive(Serialize)]
+struct Row {
+    #[serde(flatten)]
+    cell: Capability,
+    revision: u64,
+}
+
+async fn writer_bus(ctx: &Ctx) -> anyhow::Result<Bus> {
+    let cfg = ctx.load_config()?;
+    let cred = read_credential(&cfg.token_file()?)?;
+    ensure!(
+        matches!(&cred, Some(Credential::Nkey { role, .. }) if matches!(role.as_deref(), Some("controller" | "console"))),
+        "fleet capability writes need the controller's or the owner's hub credential \
+         (HGL_AI_HUB_CREDENTIAL): a hub user of role `controller` or `console`"
+    );
+    Ok(Bus::connect_with(&cfg.hub.url, cred).await?)
+}
+
+fn check_reason_arg(reason: &str) -> anyhow::Result<()> {
+    check_reason(reason).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// A lost compare-and-set is a gate not satisfied (exit status 3).
+fn conflict_is_not_ready(key: &str, e: BusError) -> anyhow::Error {
+    match e {
+        BusError::Conflict { .. } => NotReady(format!(
+            "another writer changed {key}; read it and try again"
+        ))
+        .into(),
+        other => other.into(),
+    }
+}
+
+fn cell(
+    seat: Seat,
+    role: Role,
+    complexity: Option<Complexity>,
+    risk: Option<Risk>,
+    family: Option<Family>,
+) -> anyhow::Result<Capability> {
+    let cell = Capability {
+        v: CAP_VERSION,
+        seat,
+        role,
+        complexity,
+        risk,
+        family,
+    };
+    cell.check().map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(cell)
+}
+
+/// `[complexity; risk] family claude`, or nothing: the cell's extras.
+fn describe(cell: &Capability) -> String {
+    let mut parts = Vec::new();
+    if let (Some(complexity), Some(risk)) = (cell.complexity, cell.risk) {
+        parts.push(format!("[{complexity}; {risk}]"));
+    }
+    if let Some(family) = cell.family {
+        parts.push(format!("family {family}"));
+    }
+    parts.join(" ")
+}
+
+/// One `set` on the hub, recorded with its reason (hgl-ai#1069): the bus function
+/// finishes any marked message on the cell, writes the change with its mark, logs
+/// the line and clears the mark. A lost compare-and-set is not ready (exit 3).
+async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
+    let reason = reason.trim();
+    let key = cap_key(&want.seat, want.role);
+    match bus
+        .caps_set(want, reason)
+        .await
+        .map_err(|e| conflict_is_not_ready(&key, e))?
+    {
+        hgl_ai_bus::CapsWrite::Changed(revision) => println!("revision {revision}"),
+        hgl_ai_bus::CapsWrite::Unchanged(revision) => {
+            println!("unchanged: revision {revision}")
+        }
+    }
+    Ok(())
+}
+
+/// One `unset` on the hub, recorded with its reason.
+async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Result<()> {
+    let reason = reason.trim();
+    let key = cap_key(seat, role);
+    match bus
+        .caps_unset(seat, role, reason)
+        .await
+        .map_err(|e| conflict_is_not_ready(&key, e))?
+    {
+        hgl_ai_bus::CapsWrite::Changed(_) | hgl_ai_bus::CapsWrite::Unchanged(_) => {
+            println!("unset")
+        }
+    }
+    Ok(())
+}
+
+pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    match args.cmd {
+        Cmd::Capability { cmd: CapCmd::List } => {
+            let bus = Bus::connect(&ctx.load_config()?).await?;
+            let rows = bus.caps_list().await?;
+            if ctx.json {
+                let rows: Vec<Row> = rows
+                    .into_iter()
+                    .map(|e| Row {
+                        cell: e.cell,
+                        revision: e.revision,
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string(&rows)?);
+            } else if rows.is_empty() {
+                println!("no capability rows");
+            } else {
+                for e in rows {
+                    let mut line = format!("{:<32} {:<12}", e.cell.seat, e.cell.role);
+                    let d = describe(&e.cell);
+                    if !d.is_empty() {
+                        line.push_str(&format!(" {d}"));
+                    }
+                    line.push_str(&format!(" (revision {})", e.revision));
+                    println!("{line}");
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Cmd::Capability {
+            cmd:
+                CapCmd::Set {
+                    seat,
+                    role,
+                    complexity,
+                    risk,
+                    family,
+                    reason,
+                },
+        } => {
+            check_reason_arg(&reason)?;
+            let want = cell(seat, role, complexity, risk, family)?;
+            let bus = writer_bus(ctx).await?;
+            set(&bus, &want, &reason).await?;
+            Ok(EXIT_OK)
+        }
+        Cmd::Capability {
+            cmd: CapCmd::Unset { seat, role, reason },
+        } => {
+            check_reason_arg(&reason)?;
+            let bus = writer_bus(ctx).await?;
+            unset(&bus, &seat, role, &reason).await?;
+            Ok(EXIT_OK)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_shows_grade_and_family_only_when_present() {
+        let seat = Seat::new("w5").unwrap();
+        assert_eq!(
+            describe(&Capability {
+                v: CAP_VERSION,
+                seat: seat.clone(),
+                role: Role::Implementor,
+                complexity: Some(Complexity::Complex),
+                risk: Some(Risk::Any),
+                family: Some(Family::Claude),
+            }),
+            "[complex; any] family claude"
+        );
+        assert_eq!(
+            describe(&Capability {
+                v: CAP_VERSION,
+                seat,
+                role: Role::Architect,
+                complexity: None,
+                risk: None,
+                family: None,
+            }),
+            ""
+        );
+    }
+
+    #[test]
+    fn reasons_are_one_bounded_line() {
+        assert!(check_reason_arg("scarcity").is_ok());
+        assert!(check_reason_arg("").is_err());
+        assert!(check_reason_arg(&"a".repeat(hgl_ai_proto::CAP_REASON_MAX + 1)).is_err());
+    }
+}

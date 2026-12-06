@@ -57,6 +57,9 @@ hgl-ai hold clear ID ... | --host H --seat S ... | --all   deliver what it kept
 hgl-ai hold list                        the holds and each held seat's queued notes
 hgl-ai state put KEY VALUE|- [--if-revision N]
 hgl-ai state append KEY LINE|-
+hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] --reason TEXT
+hgl-ai fleet capability unset SEAT ROLE --reason TEXT
+hgl-ai fleet capability list          the capability rows, one cell per line
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
                                         (sendback --class C --to SEAT: moves the task up a
                                         class to SEAT in one step, ROLE-15; no assign)
@@ -74,6 +77,10 @@ hgl-ai gh tap release VERSION           the Homebrew bottle flow
 Run `screen` commands with the owner's `screen-rules` NKey through
 `HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
 `decisions.log`. See docs/install-profiles.md, Hub users, for the rule fields.
+Run `fleet capability set|unset` with the controller's (`controller`) or the
+owner's (`console`) hub credential through `HGL_AI_HUB_CREDENTIAL`; each change
+is revisioned and recorded in `decisions.log` with its reason. `list` reads with
+any role's credential.
 
 Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same
