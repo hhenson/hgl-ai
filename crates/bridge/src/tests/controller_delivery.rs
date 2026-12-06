@@ -297,70 +297,6 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
     stop_paused(tx, j).await;
 }
 
-/// r6 6158102452, 6159253333 and hgl-ai#764: a dead-letter decision is persisted before
-/// dropping the delivery from the watchdog record and before termination. A stop after
-/// the release write commits carries out the saved termination after restart without
-/// running the note again, and sends the dead-letter notice once with a stable message ID.
-#[tokio::test(start_paused = true)]
-async fn dead_letters_persist_decision_across_restart_without_replaying() {
-    let mut h = harness();
-    headless_controller(&mut h);
-    h.opts.max_failures = 1;
-    h.script("codex", "echo failing on purpose >&2; exit 9");
-    let dead_letters = |h: &H| h.bus.sent_containing("[bridge] Dead letter:").len();
-
-    let failing = h.bus.push(
-        "claude",
-        message(Kind::Note, "coord", "[coord] Alert: this turn fails"),
-    );
-    h.bus.fail_removal(failing, usize::MAX);
-    let (tx, j) = h.start(&["claude"]);
-    paused_until("the turn fails and persists its release decision", || {
-        h.calls("codex").len() == 1
-            && h.bus
-                .release_record("claude")
-                .is_some_and(|rec| rec.decisions.contains_key(&failing))
-    })
-    .await;
-    settle(Duration::from_millis(400)).await;
-    assert!(
-        h.bus.events(failing).is_empty(),
-        "not terminated before the watchdog record drops it"
-    );
-    assert_eq!(dead_letters(&h), 0, "not reported before termination");
-
-    // Stopped after persisting the release decision and before termination: even if the
-    // first release-record read fails at startup, the restarted bridge waits until it
-    // adopts the decision, terminates without running codex again, and reports once.
-    stop_paused(tx, j).await;
-    h.bus.fail_removal(failing, 0);
-    h.bus.fail_release_reads(2);
-    let (tx, j) = h.start(&["claude"]);
-    paused_until("terminated without replaying", || {
-        h.bus.events(failing).last() == Some(&Ev::Term)
-    })
-    .await;
-    assert_eq!(h.calls("codex").len(), 1, "not replayed after the restart");
-    paused_until("reported once", || dead_letters(&h) == 1).await;
-    let want_id = hgl_ai_proto::dead_letter_notice_id(&seat("claude"), failing);
-    assert!(
-        h.bus
-            .sent_id_calls()
-            .iter()
-            .any(|(id, n)| id == &want_id && n.body.contains("[bridge] Dead letter:")),
-        "stable dead-letter message ID"
-    );
-    paused_until("release record empties after send confirmation", || {
-        h.bus
-            .release_record("claude")
-            .is_some_and(|rec| rec.is_empty())
-    })
-    .await;
-    settle(Duration::from_millis(200)).await;
-    assert_eq!(dead_letters(&h), 1);
-    stop_paused(tx, j).await;
-}
-
 /// hgl-ai#764: a release decision must be persisted before the watchdog record drops the
 /// delivery or settles it. If release writes are refused before a stop, the note stays
 /// owed and replays cleanly after restart; if a release write's reply is lost after
@@ -489,17 +425,17 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     // Part 2: failed TERM stays pending, sends no notice, and retries on redelivery.
     let mut h = harness();
     headless_controller(&mut h);
-    h.opts.max_failures = 1;
-    h.script("codex", "echo boom >&2; exit 9");
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
     let term_note = message(Kind::Note, "coord", "[coord] Alert: term fails once");
     let seq = h.bus.push("claude", term_note.clone());
     h.bus.fail_term(seq, 1);
     let (tx, j) = h.start(&["claude"]);
-    paused_until("turn failed and term failed once", || {
-        h.calls("codex").len() == 1
-            && h.bus
-                .release_record("claude")
-                .is_some_and(|rec| rec.decisions.contains_key(&seq))
+    paused_until("the turn could not start and term failed once", || {
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.decisions.contains_key(&seq))
     })
     .await;
     let unrelated = h.bus.push("claude", disk_notice());
@@ -511,8 +447,8 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     .await;
     assert!(h.bus.events(seq).is_empty());
     assert!(
-        h.bus.sent_containing("[bridge] Dead letter:").is_empty(),
-        "no dead-letter notice before term succeeds"
+        h.bus.sent_containing("cannot start a turn in").is_empty(),
+        "no notice before term succeeds"
     );
     assert!(
         h.bus
@@ -525,13 +461,9 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     h.bus.redeliver("claude", seq, term_note);
     let (tx, j) = h.start(&["claude"]);
     paused_until("retried term succeeds", || h.bus.events(seq) == [Ev::Term]).await;
-    assert_eq!(
-        h.calls("codex").len(),
-        1,
-        "no second turn after failed term"
-    );
-    paused_until("dead-letter notice sent once", || {
-        h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+    assert_eq!(h.calls("codex").len(), 0, "no turn after failed term");
+    paused_until("the cannot-start notice sent once", || {
+        h.bus.sent_containing("cannot start a turn in").len() == 1
     })
     .await;
     paused_until("release record empties", || {
@@ -720,40 +652,38 @@ async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial
 /// failure before a crash is reconciled via the consumer's `ack_floor` on restart.
 #[tokio::test(start_paused = true)]
 async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_id() {
-    // Part 1: dead-letter TERM succeeds while send fails; restart recovers and sends once.
+    // Part 1: a cannot-start TERM succeeds while send fails; restart recovers and sends once.
     let mut h = harness();
     headless_controller(&mut h);
-    h.opts.max_failures = 1;
-    h.script("codex", "echo fail >&2; exit 9");
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
     h.bus.fail_sends(Kind::Note, usize::MAX as u64);
     let failing = h.bus.push(
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: send fails after term"),
     );
     let (tx, j) = h.start(&["claude"]);
-    paused_until(
-        "terminated with pending dead-letter notice persisted",
-        || {
-            h.bus.events(failing) == [Ev::Term]
-                && h.bus.release_record("claude").is_some_and(|rec| {
-                    rec.decisions.is_empty()
-                        && rec.notices.len() == 1
-                        && rec.notices.values().all(|n| n.wait_for.is_empty())
-                })
-        },
-    )
+    paused_until("terminated with the pending notice persisted", || {
+        h.bus.events(failing) == [Ev::Term]
+            && h.bus.release_record("claude").is_some_and(|rec| {
+                rec.decisions.is_empty()
+                    && rec.notices.len() == 1
+                    && rec.notices.values().all(|n| n.wait_for.is_empty())
+            })
+    })
     .await;
-    assert!(h.bus.sent_containing("[bridge] Dead letter:").is_empty());
+    assert!(h.bus.sent_containing("cannot start a turn in").is_empty());
     stop_paused(tx, j).await;
 
     // Restart with sends working: notice is recovered at startup with no redelivery.
     h.bus.fail_sends(Kind::Note, 0);
     let (tx, j) = h.start(&["claude"]);
-    paused_until("dead-letter notice recovered after restart", || {
-        h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+    paused_until("the notice recovered after restart", || {
+        h.bus.sent_containing("cannot start a turn in").len() == 1
     })
     .await;
-    let dl_id = hgl_ai_proto::dead_letter_notice_id(&seat("claude"), failing);
+    let dl_id = hgl_ai_proto::cannot_start_notice_id(&seat("claude"), &[failing]);
     let dl_calls: Vec<_> = h
         .bus
         .sent_id_calls()
@@ -1809,8 +1739,9 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     // Part 2: lost TERM reply keeps decision pending until ack_floor proves termination.
     let mut h = harness();
     headless_controller(&mut h);
-    h.opts.max_failures = 1;
-    h.script("codex", "echo boom >&2; exit 9");
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
     let seq = h.bus.push(
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: lost term reply"),
@@ -1829,15 +1760,15 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
     )
     .await;
     assert!(
-        h.bus.sent_containing("[bridge] Dead letter:").is_empty(),
+        h.bus.sent_containing("cannot start a turn in").is_empty(),
         "no notice before consumer confirms TERM"
     );
     // Once consumer ack_floor reflects the applied TERM, bridge reconciles and sends notice.
     h.bus.set_settled_through("claude", seq);
     paused_until(
-        "lost TERM reply reconciled via ack_floor and dead-letter notice sent",
+        "lost TERM reply reconciled via ack_floor and the notice sent",
         || {
-            h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+            h.bus.sent_containing("cannot start a turn in").len() == 1
                 && h.bus
                     .release_record("claude")
                     .is_some_and(|rec| rec.is_empty())
@@ -1925,39 +1856,11 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
     stop_paused(tx, j).await;
 }
 
-/// r5 6163310921 (P1 · Keep release persistence within the KV limit; P2 · Share the
-/// cannot-start batch notice):
-/// - Part 1: 16 valid 64 KiB dead-letter bodies (which previously produced a >1 MiB
-///   envelope and deadlocked every retry) persist as individual signed notice records
-///   and drain cleanly within `MAX_VALUE_BYTES`.
-/// - Part 2: a multi-note `CannotStart` batch shares a single `Arc<PendingNotice>` and
-///   issues only one `inbox_release_notice_put` for the whole group.
+/// r5 6164097737 (P2 · Share the cannot-start batch notice): a multi-note
+/// `CannotStart` batch shares a single `Arc<PendingNotice>` and issues only one
+/// `inbox_release_notice_put` for the whole group.
 #[tokio::test(start_paused = true)]
-async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
-    // Part 1: 16 x 64 KiB dead-letter bodies.
-    let mut h = harness();
-    headless_controller(&mut h);
-    h.opts.max_failures = 1;
-    h.script("codex", "echo fail >&2; exit 9");
-    let big_body = format!("[coord] Alert: {}", "x".repeat(64 * 1024));
-    let mut seqs = Vec::new();
-    for _ in 0..16 {
-        seqs.push(
-            h.bus
-                .push("claude", message(Kind::Note, "coord", &big_body)),
-        );
-    }
-    let (tx, j) = h.start(&["claude"]);
-    paused_until("all 16 large dead letters terminated and noticed", || {
-        seqs.iter().all(|s| h.bus.events(*s) == [Ev::Term])
-            && h.bus.sent_containing("[bridge] Dead letter:").len() == 16
-            && h.bus
-                .release_record("claude")
-                .is_some_and(|rec| rec.is_empty())
-    })
-    .await;
-    stop_paused(tx, j).await;
-
+async fn cannot_start_batch_shares_one_notice_record() {
     // Part 2: a 12-note CannotStart batch writes ONE shared notice KV record.
     let mut h = harness();
     headless_controller(&mut h);
@@ -2367,9 +2270,9 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
 }
 
 /// r5 6163723246 (P1 · Drain saved settlements when the index is full): when the release
-/// index is filled up to `RELEASE_VALUE_LIMIT` and a new dead-letter item cannot fit yet,
-/// already-persisted saved ACKs still settle immediately, freeing room so the new dead
-/// letter then persists, terminates, and sends its notice.
+/// index is filled up to `RELEASE_VALUE_LIMIT` and a new settlement cannot fit yet,
+/// already-persisted saved ACKs still settle immediately, freeing room so the new one
+/// then persists and the note is released.
 #[tokio::test(start_paused = true)]
 async fn saved_settlement_drains_when_release_index_is_full() {
     use hgl_ai_bus::{
@@ -2421,7 +2324,6 @@ async fn saved_settlement_drains_when_release_index_is_full() {
 
     let mut h = harness();
     headless_controller(&mut h);
-    h.opts.max_failures = 1;
     h.script("codex", "echo fail >&2; exit 9");
     h.bus.set_release_record("claude", full);
     let (tx, j) = h.start(&["claude"]);
@@ -2433,26 +2335,25 @@ async fn saved_settlement_drains_when_release_index_is_full() {
     })
     .await;
 
-    // Push a new failing note: turn runs, dead-letter cannot fit into the full index yet,
-    // so it waits unpersisted in `st.releasing`.
-    let new_dead = h.bus.push(
+    // Push a new failing note: the turn runs and publishes its `failed` event, but its
+    // Ack cannot fit into the full index yet, so it waits unpersisted in `st.releasing`.
+    let new_failed = h.bus.push(
         "claude",
-        message(Kind::Note, "coord", "[coord] Alert: new dead letter"),
+        message(Kind::Note, "coord", "[coord] Alert: new failed run"),
     );
-    paused_until("new dead letter ran and is waiting on full index", || {
-        h.calls("codex").len() == 1
+    paused_until("the new failed run is waiting on the full index", || {
+        h.calls("codex").len() == 1 && h.bus.failed_events().len() == 1
     })
     .await;
     settle(Duration::from_millis(300)).await;
     assert!(
-        h.bus.events(new_dead).is_empty(),
-        "new dead letter cannot terminate before persisting"
+        h.bus.events(new_failed).is_empty(),
+        "the note cannot settle before its decision persists"
     );
 
     // Redeliver 10 saved ACK entries from the full index: they MUST settle immediately
-    // even while `new_dead` is stuck unpersisted in `st.releasing`, freeing room below
-    // `RELEASE_ADMIT_LIMIT` so `new_dead` then persists, terminates, and delivers its
-    // dead-letter notice.
+    // even while `new_failed` is stuck unpersisted in `st.releasing`, freeing room below
+    // `RELEASE_ADMIT_LIMIT` so `new_failed` then persists and the note is released.
     let saved_seqs: Vec<u64> = (0..10).map(|i| base_seq + i).collect();
     for &s in &saved_seqs {
         h.bus.redeliver(
@@ -2462,11 +2363,10 @@ async fn saved_settlement_drains_when_release_index_is_full() {
         );
     }
     paused_until(
-        "saved ACKs drained and freed space for new dead letter",
+        "saved ACKs drained and freed space for the new settlement",
         || {
             saved_seqs.iter().all(|s| h.bus.events(*s) == [Ev::Ack])
-                && h.bus.events(new_dead) == [Ev::Term]
-                && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                && h.bus.events(new_failed) == [Ev::Ack]
         },
     )
     .await;
@@ -3174,9 +3074,10 @@ async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_owners
 async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survives_restart() {
     let mut h = harness();
     headless_controller(&mut h);
-    h.opts.max_failures = 1;
     h.opts.hub_retry = Duration::from_millis(50);
-    h.script("codex", "echo fail >&2; exit 9");
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
     let (tx_a, j_a) = h.start(&["claude"]);
     paused_until("Bridge A adopted gen 1", || {
@@ -3193,10 +3094,9 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
         message(Kind::Note, "coord", "[coord] Alert: lost phase 3 reply"),
     );
     paused_until(
-        "Bridge A ran once, committed Phase 1 reservation, and paused before Phase 2 put",
+        "Bridge A could not start, committed Phase 1 reservation, and paused before Phase 2 put",
         || {
-            h.calls("codex").len() == 1
-                && h.bus.notice_puts_held() == 1
+            h.bus.notice_puts_held() == 1
                 && h.bus
                     .release_record("claude")
                     .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
@@ -3272,10 +3172,10 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
         message(Kind::Note, "coord", "[coord] Alert: lost phase 3 reply"),
     );
     paused_until(
-        "restarted bridge terminated saved decision and sent dead-letter notice once",
+        "restarted bridge terminated saved decision and sent the notice once",
         || {
             h.bus.events(seq) == [Ev::Term]
-                && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                && h.bus.sent_containing("cannot start a turn in").len() == 1
                 && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
                 && !h.bus.release_notice_live("claude", 0)
         },
@@ -3283,8 +3183,8 @@ async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survi
     .await;
     assert_eq!(
         h.calls("codex").len(),
-        1,
-        "handled delivery must never run a second turn after restart"
+        0,
+        "handled delivery must never run a turn after restart"
     );
     stop_paused(tx_b, j_b).await;
 }
@@ -3338,7 +3238,7 @@ async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
 /// cleanup purge the committed notice payload. Claiming cleanup with an index CAS at the
 /// reservation revision fails with `Conflict` against the committed index, rereads and
 /// adopts the committed notice (or retries cleanly if reads stay lagged), and a fresh
-/// restart before TERM terminates once and delivers the dead-letter notice once.
+/// restart before TERM terminates once and delivers the cannot-start notice once.
 #[tokio::test(start_paused = true)]
 async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload_across_restart() {
     // Test both 1 lagged recovery read (r5's exact repro) and 6 consecutive lagged reads
@@ -3346,9 +3246,10 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
     for stale_reads in [1usize, 6usize] {
         let mut h = harness();
         headless_controller(&mut h);
-        h.opts.max_failures = 1;
         h.opts.hub_retry = Duration::from_millis(50);
-        h.script("codex", "echo fail >&2; exit 9");
+        h.opts
+            .bins
+            .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
         let (tx_a, j_a) = h.start(&["claude"]);
         paused_until("Bridge A adopted gen 1", || {
@@ -3369,10 +3270,9 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
             ),
         );
         paused_until(
-            "Bridge A ran once, committed Phase 1 reservation, and paused before Phase 2 put",
+            "Bridge A could not start, committed Phase 1 reservation, and paused before Phase 2 put",
             || {
-                h.calls("codex").len() == 1
-                    && h.bus.notice_puts_held() == 1
+                h.bus.notice_puts_held() == 1
                     && h.bus
                         .release_record("claude")
                         .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
@@ -3436,10 +3336,10 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
             ),
         );
         paused_until(
-            "fresh restart terminated once, delivered dead-letter notice once, and cleared index",
+            "fresh restart terminated once, delivered the notice once, and cleared index",
             || {
                 h.bus.events(seq) == [Ev::Term]
-                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.sent_containing("cannot start a turn in").len() == 1
                     && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
                     && !h.bus.release_notice_live("claude", 0)
             },
@@ -3447,8 +3347,8 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
         .await;
         assert_eq!(
             h.calls("codex").len(),
-            1,
-            "stale_reads={stale_reads}: handled delivery must never run a second turn"
+            0,
+            "stale_reads={stale_reads}: handled delivery never runs a turn"
         );
         stop_paused(tx_b, j_b).await;
     }
@@ -3473,9 +3373,10 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
     ] {
         let mut h = harness();
         headless_controller(&mut h);
-        h.opts.max_failures = 1;
         h.opts.hub_retry = Duration::from_millis(50);
-        h.script("codex", "echo final failure >&2; exit 9");
+        h.opts
+            .bins
+            .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
         let (tx_a, j_a) = h.start(&["claude"]);
         paused_until("Bridge A adopted gen 1", || {
@@ -3494,8 +3395,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
         paused_until(
             "Bridge A persisted decision and notice payload in slot 0 before TERM",
             || {
-                h.calls("codex").len() == 1
-                    && h.bus.release_notice_live("claude", 0)
+                h.bus.release_notice_live("claude", 0)
                     && h.bus
                         .release_record("claude")
                         .is_some_and(|r| r.decisions.contains_key(&seq) && r.notices.len() == 1)
@@ -3523,13 +3423,15 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             }
             "stale_mismatched_body_below_slot_rev" => {
                 let old_notice = PendingNotice {
-                    id: hgl_ai_proto::dead_letter_notice_id(&controller, 9999),
-                    reason: NoticeReason::DeadLetter,
+                    id: hgl_ai_proto::cannot_start_notice_id(&controller, &[9999]),
+                    reason: NoticeReason::CannotStart,
                     wait_for: [9999].into(),
                     after_seq: 9999,
                     from: controller.clone(),
                     task: None,
-                    body: "[bridge] Dead letter: older slot occupant".into(),
+                    body:
+                        "[bridge] cannot start a turn in the inbox directory: older slot occupant"
+                            .into(),
                     created_at: chrono::Utc::now(),
                 };
                 h.bus
@@ -3540,12 +3442,13 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
                 // uncommitted attempt's failure body at a lower slot revision.
                 let first_failure = PendingNotice {
                     id: meta.id.clone(),
-                    reason: NoticeReason::DeadLetter,
+                    reason: NoticeReason::CannotStart,
                     wait_for: [seq].into(),
                     after_seq: seq,
                     from: controller.clone(),
                     task: None,
-                    body: "[bridge] Dead letter: first failure".into(),
+                    body: "[bridge] cannot start a turn in the inbox directory: first attempt"
+                        .into(),
                     created_at: chrono::Utc::now(),
                 };
                 h.bus
@@ -3564,28 +3467,28 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             "restarted bridge retained notice across lagged slot reads and sent it once",
             || {
                 h.bus.events(seq) == [Ev::Term]
-                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.sent_containing("cannot start a turn in").len() == 1
                     && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
                     && !h.bus.release_notice_live("claude", 0)
             },
         )
         .await;
-        let sent = h.bus.sent_containing("[bridge] Dead letter:");
-        assert_eq!(sent.len(), 1, "{case}: exactly one dead-letter notice sent");
+        let sent = h.bus.sent_containing("cannot start a turn in");
+        assert_eq!(sent.len(), 1, "{case}: exactly one notice sent");
         assert!(
-            sent[0].body.contains("final failure"),
-            "{case}: must publish committed final failure body, got: {}",
+            sent[0].body.contains("missing-codex"),
+            "{case}: must publish the committed body, got: {}",
             sent[0].body
         );
         assert!(
-            !sent[0].body.contains("first failure"),
-            "{case}: must never publish stale lower-revision body, got: {}",
+            !sent[0].body.contains("first attempt"),
+            "{case}: must never publish a stale lower-revision body, got: {}",
             sent[0].body
         );
         assert_eq!(
             h.calls("codex").len(),
-            1,
-            "{case}: handled delivery never runs a second turn"
+            0,
+            "{case}: handled delivery never runs a turn"
         );
         stop_paused(tx_b, j_b).await;
     }
@@ -3651,9 +3554,10 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
     {
         let mut h = harness();
         headless_controller(&mut h);
-        h.opts.max_failures = 1;
         h.opts.hub_retry = Duration::from_millis(50);
-        h.script("codex", "echo fail >&2; exit 9");
+        h.opts
+            .bins
+            .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
         let gen1_rec = InboxRelease {
             fence: Some(gen1_fence.clone()),
@@ -3676,7 +3580,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             message(Kind::Note, "coord", "[coord] Alert: gen1 stale recovery"),
         );
         paused_until("gen 2 paused before Phase 2 put", || {
-            h.calls("codex").len() == 1 && h.bus.notice_puts_held() == 1
+            h.bus.notice_puts_held() == 1
         })
         .await;
         h.bus.lose_release_write_replies(1);
@@ -3687,7 +3591,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             "Part A: gen 2 ignored stale gen-1 recovery read, terminated seq, and sent notice",
             || {
                 h.bus.events(seq) == [Ev::Term]
-                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.sent_containing("cannot start a turn in").len() == 1
                     && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
                     && !h.bus.release_notice_live("claude", 0)
             },
@@ -3704,9 +3608,10 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
     {
         let mut h = harness();
         headless_controller(&mut h);
-        h.opts.max_failures = 1;
         h.opts.hub_retry = Duration::from_millis(50);
-        h.script("codex", "echo fail >&2; exit 9");
+        h.opts
+            .bins
+            .insert(Runtime::Codex, h.bin.join("missing-codex"));
 
         let gen1_rec = InboxRelease {
             fence: Some(gen1_fence.clone()),
@@ -3735,8 +3640,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
         paused_until(
             "Part B: gen 2 reserved slot 0 and paused at Phase 2",
             || {
-                h.calls("codex").len() == 1
-                    && h.bus.notice_puts_held() == 1
+                h.bus.notice_puts_held() == 1
                     && h.bus
                         .release_record("claude")
                         .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
@@ -3757,7 +3661,7 @@ async fn stale_older_generation_read_does_not_displace_current_holder_across_rec
             "Part B: gen 2 ignored stale gen-1 read on CAS conflict, adopted notice, and sent it",
             || {
                 h.bus.events(seq) == [Ev::Term]
-                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.sent_containing("cannot start a turn in").len() == 1
                     && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
                     && !h.bus.release_notice_live("claude", 0)
             },

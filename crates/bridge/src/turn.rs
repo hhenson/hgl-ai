@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use hgl_ai_config::RetryCause;
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
@@ -638,11 +639,68 @@ pub struct Job {
     pub slot: TreeSlot,
 }
 
+/// How a run ended (seats.md 6, hgl-ai#1023). A clean run publishes no event; the
+/// others say how they ended to the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ending {
+    /// The runtime exited non-zero, or never started and the last attempt failed.
+    Crashed { exit: Option<i32> },
+    /// The hard limit of the run stopped it.
+    Limit(hgl_ai_proto::EventLimit),
+    /// The runtime could not be started this time.
+    StartFailed { why: String },
+}
+
+impl Ending {
+    pub fn event(&self) -> hgl_ai_proto::EventEnding {
+        match self {
+            Ending::Crashed { exit } => hgl_ai_proto::EventEnding::Crashed { exit: *exit },
+            Ending::Limit(limit) => hgl_ai_proto::EventEnding::Limit { limit: *limit },
+            Ending::StartFailed { why } => hgl_ai_proto::EventEnding::StartFailed {
+                why: hgl_ai_proto::redact::single_line(why, hgl_ai_proto::EVENT_WHY_MAX),
+            },
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Ending::Crashed { exit: Some(code) } => format!("crashed (exit {code})"),
+            Ending::Crashed { exit: None } => "crashed".into(),
+            Ending::Limit(limit) => format!("stopped at the {limit}"),
+            Ending::StartFailed { why } => format!("could not start: {why}"),
+        }
+    }
+}
+
+/// A failed run (hgl-ai#1023): how it ended, the progress its role knows, the note and
+/// task it carried, and the passing cause a written rule may retry. A crash or a stop at
+/// a limit is published as a `failed` event at once; only a listed cause is retried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The one-line reason, as the log and the turn record give it.
+    pub why: String,
+    pub ending: Ending,
+    /// The passing cause, when the bridge classified one; the rule table decides whether
+    /// it is retried.
+    pub cause: Option<hgl_ai_config::RetryCause>,
+    /// What the role knows of the progress so far.
+    pub progress: String,
+    /// The note the run handled: (stream sequence, kind, sender).
+    pub note: Option<(u64, Kind, Seat)>,
+    /// The task, for a run in a task's tree.
+    pub task: Option<TaskKey>,
+    /// The bridge's id of the turn, for the event's stable id; empty for a turn task that
+    /// never got one (it panicked).
+    pub turn_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Clean,
     Quota(String),
-    Failed(String),
+    /// Boxed: the failure is the size of its report, and a turn's error path should not
+    /// carry it in every `Result::Err` of the seat loop.
+    Failed(Box<Failure>),
     /// Stopped because its task ended.
     Stopped,
     Shutdown,
@@ -778,6 +836,17 @@ impl<B: BusApi> Bridge<B> {
             draft.finish(&outcome);
             if let Err(e) = self.bus.turn_put(&draft.record).await {
                 tracing::warn!(seat = %job.seat.name(), turn = %turn_id, "publishing the turn record: {e}");
+            }
+        }
+        // The controller carried these failed events; only a clean turn has answered
+        // them, so a failed one leaves them for the next batch (hgl-ai#1023).
+        if matches!(outcome, Outcome::Clean)
+            && let Some((seq, at)) = draft.failed_cursor.take()
+        {
+            let key = crate::failure::cursor_key(job.seat.name());
+            let value = crate::failure::cursor_json(seq, at);
+            if let Err(e) = self.bus.state_put(&key, &value).await {
+                tracing::warn!(seat = %job.seat.name(), "recording the failed-event cursor: {e}; the events wait for the next batch");
             }
         }
         TurnOut {
@@ -1230,6 +1299,16 @@ impl<B: BusApi> Bridge<B> {
             // The revision the prompt was built under; a later publish never relabels it.
             draft.set_runbook(runbook.revision);
         }
+        // A controller's batch carries the failed runs since its last clean turn
+        // (hgl-ai#1023); the cursor moves only once this turn completes cleanly.
+        let failed_events = if seat.cfg.role == Role::Controller {
+            self.controller_failed_events(&name).await
+        } else {
+            Vec::new()
+        };
+        if let Some((seq, at, _)) = failed_events.last() {
+            draft.failed_cursor = Some((*seq, *at));
+        }
         let text = prompt::build(
             &prompt::Context {
                 deferred: &tick_items,
@@ -1251,6 +1330,8 @@ impl<B: BusApi> Bridge<B> {
                 }),
                 controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
+                failed_events: &failed_events,
+                controller_failed_max: self.opts.controller_failed_max,
             },
             &items,
         );
@@ -1573,27 +1654,90 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let err = parsed.error.clone().unwrap_or_default();
+        let progress = failure_progress(draft, file.as_ref(), &run);
+        let note = job
+            .notes
+            .iter()
+            .min_by_key(|(seq, _, _)| *seq)
+            .map(|(seq, _, n)| (*seq, n.kind, n.sender.clone()));
+        let task = match &job.target {
+            Target::Tree { task, .. } => Some(task.clone()),
+            Target::Inbox => None,
+        };
+        let network = (!parsed.success(exited_ok) && parsed.network).then_some(RetryCause::Network);
+        let fail = |why: String, ending: Ending, cause: Option<RetryCause>| {
+            Outcome::Failed(Box::new(Failure {
+                why,
+                ending,
+                cause,
+                progress: progress.clone(),
+                note: note.clone(),
+                task: task.clone(),
+                turn_id: turn_id.to_string(),
+            }))
+        };
         match run.ended {
             Ended::Stopped => Outcome::Stopped,
             Ended::ShutdownKilled => Outcome::Shutdown,
-            Ended::TimedOut => Outcome::Failed(format!("time limit {:?}", self.opts.turn_timeout)),
-            Ended::MemoryCap => Outcome::Failed(format!("memory cap {mem_gb} GiB reached")),
-            Ended::SpawnFailed(e) => Outcome::Failed(e),
+            Ended::TimedOut => fail(
+                format!("time limit {:?}", self.opts.turn_timeout),
+                Ending::Limit(hgl_ai_proto::EventLimit::Time),
+                None,
+            ),
+            Ended::MemoryCap => fail(
+                format!("memory cap {mem_gb} GiB reached"),
+                Ending::Limit(hgl_ai_proto::EventLimit::Memory),
+                None,
+            ),
+            Ended::SpawnFailed(e) => fail(
+                e.clone(),
+                Ending::StartFailed { why: e },
+                Some(RetryCause::Spawn),
+            ),
             Ended::CannotStart(e) => Outcome::CannotStart(e),
             Ended::Exited(_) if rollback_error.is_some() => {
                 Outcome::PrepFailed(rollback_error.unwrap())
             }
             Ended::Exited(_) if parsed.success(exited_ok) => Outcome::Clean,
-            Ended::Exited(_) if quota => Outcome::Quota(if err.is_empty() {
-                "quota refusal".into()
-            } else {
-                err
-            }),
-            Ended::Exited(code) if r.runtime == Runtime::Kimi => Outcome::Failed(match code {
-                4 => "Kimi session is in use".into(),
-                0 => "Kimi exited without a successful session result".into(),
-                _ => format!("Kimi turn failed (exit {code})"),
-            }),
+            Ended::Exited(code) if quota => {
+                // A vendor rate limit is a passing cause when a written rule says so;
+                // otherwise the refusal keeps today's fallback path (until hgl-ai#1028).
+                let rate_limited =
+                    parsed.rate_limit && self.retry_rule(RetryCause::RateLimit).is_some();
+                if rate_limited {
+                    fail(
+                        if err.is_empty() {
+                            "rate limit refusal".into()
+                        } else {
+                            err
+                        },
+                        Ending::Crashed {
+                            exit: (code != 0).then_some(code),
+                        },
+                        Some(RetryCause::RateLimit),
+                    )
+                } else {
+                    Outcome::Quota(if err.is_empty() {
+                        "quota refusal".into()
+                    } else {
+                        err
+                    })
+                }
+            }
+            Ended::Exited(code) if r.runtime == Runtime::Kimi => {
+                let why = match code {
+                    4 => "Kimi session is in use".into(),
+                    0 => "Kimi exited without a successful session result".into(),
+                    _ => format!("Kimi turn failed (exit {code})"),
+                };
+                fail(
+                    why,
+                    Ending::Crashed {
+                        exit: (code != 0).then_some(code),
+                    },
+                    network,
+                )
+            }
             Ended::Exited(code) => {
                 let tail = run
                     .stderr_tail
@@ -1603,17 +1747,74 @@ impl<B: BusApi> Bridge<B> {
                     .unwrap_or("")
                     .to_string();
                 let message = format!("exit {code}: {err} {tail}");
-                if sandbox.is_some() {
-                    Outcome::Failed(format!(
-                        "Seatbelt seat: {}",
-                        single_line(message.trim(), 512)
-                    ))
+                let why = if sandbox.is_some() {
+                    format!("Seatbelt seat: {}", single_line(message.trim(), 512))
                 } else {
-                    Outcome::Failed(message.trim().to_string())
-                }
+                    message.trim().to_string()
+                };
+                fail(
+                    why,
+                    Ending::Crashed {
+                        exit: (code != 0).then_some(code),
+                    },
+                    network,
+                )
             }
         }
     }
+
+    /// The rule a passing cause is retried by, if the configuration writes one
+    /// (hgl-ai#1023, seats.md 6).
+    fn retry_rule(&self, cause: RetryCause) -> Option<&hgl_ai_config::RetryRule> {
+        self.opts.retry.iter().find(|rule| rule.cause == cause)
+    }
+}
+
+/// What the role knows of a failed run's progress (roles.md 8): the runtime's closing
+/// summary and actions where the seat is captured, the tree's branch, and how long the
+/// turn ran. Redacted and bounded like every event text; never model secrets.
+fn failure_progress(
+    draft: &record::Draft,
+    file: Option<&hgl_ai_tree::TaskFile>,
+    run: &proc::Run,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(summary) = draft.record.summary.as_deref()
+        && !summary.trim().is_empty()
+    {
+        parts.push(format!("summary: {}", summary.trim()));
+    }
+    if !draft.record.actions.is_empty() {
+        parts.push(format!("{} actions", draft.record.actions.len()));
+    }
+    if let Some(file) = file {
+        let branch = file
+            .branch
+            .as_deref()
+            .map_or_else(|| "detached".to_string(), |b| format!("branch {b}"));
+        let head = file
+            .head
+            .as_deref()
+            .or(Some(file.start.as_str()))
+            .map(|h| format!(" at {}", h.get(..8).unwrap_or(h)))
+            .unwrap_or_default();
+        parts.push(format!("{branch}{head}"));
+    }
+    let tail = run
+        .stderr_tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    if !tail.trim().is_empty() {
+        parts.push(format!("last stderr: {}", tail.trim()));
+    }
+    let text = if parts.is_empty() {
+        "no progress exposed".to_string()
+    } else {
+        parts.join("; ")
+    };
+    hgl_ai_proto::turns::sanitize_text(&text, None, 2048)
 }
 
 impl<B: BusApi> Bridge<B> {

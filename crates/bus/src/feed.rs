@@ -476,6 +476,23 @@ impl Bus {
         Ok(found)
     }
 
+    /// The first event of `subject` after stream sequence `seq`, read by sequence and
+    /// subject only: the oldest such event, so a reader can page forward without holding
+    /// the history (hgl-ai#1023).
+    pub async fn event_next(&self, subject: &str, seq: u64) -> Result<Option<StreamMsg>> {
+        let Some(from) = seq.checked_add(1) else {
+            return Ok(None);
+        };
+        let stream = self
+            .js
+            .get_stream_no_info(hgl_ai_proto::STREAM_EVENTS)
+            .await
+            .map_err(|e| nats("opening the events stream", e))?;
+        self.stream_raw(hgl_ai_proto::STREAM_EVENTS, &stream, from, Some(subject))
+            .await
+            .map(|message| message.map(raw_msg))
+    }
+
     /// The provisioned durable of one event responder (hub.md §6): the admin makes it,
     /// the responder's role pulls from and acknowledges it; the access table grants no
     /// create. An event published while the responder is away waits there, and a

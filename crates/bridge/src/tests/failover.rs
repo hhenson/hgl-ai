@@ -107,8 +107,7 @@ async fn an_agy_third_party_quota_refusal_moves_the_seat_to_its_fallback() {
     h.cfg.seats[0].binding.family = Some(Family::Claude);
     h.cfg.seats[0].binding.effort = None;
     h.cfg.seats[0].fallback[0].family = Some(Family::Gemini);
-    // One failure short of a dead letter: a refusal counted as a failure would show.
-    h.opts.max_failures = 1;
+    // A refusal counted as a failure would publish a `failed` event (hgl-ai#1023).
     let agy_home = h.opts.usage_sources.agy_home.as_ref().unwrap();
     std::fs::create_dir_all(agy_home.join("log")).unwrap();
     std::fs::write(
@@ -156,7 +155,10 @@ async fn an_agy_third_party_quota_refusal_moves_the_seat_to_its_fallback() {
         moved[0].body
     );
     assert_eq!(moved[0].recipient.as_str(), "claude");
-    assert!(h.bus.sent_containing("Dead letter").is_empty());
+    assert!(
+        h.bus.failed_events().is_empty(),
+        "a refusal is not a failure"
+    );
     stop(tx, j).await;
 }
 
@@ -334,8 +336,10 @@ async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
     assert!(h.bus.usage().is_empty());
 }
 
+/// hgl-ai#1023: a crash is published as a `failed` event and settled; it neither moves
+/// the seat nor keeps the note naked for a blind retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_crash_naks_without_failover() {
+async fn a_crash_fails_without_failover() {
     let h = harness();
     h.script("codex", "echo boom >&2; exit 2");
     let (tx, j) = h.start(&["w1"]);
@@ -343,8 +347,8 @@ async fn a_crash_naks_without_failover() {
         "w1",
         note(Kind::Assign, "w1", 4, "[claude] Assign: demo#4 Four"),
     );
-    eventually("nak", || {
-        h.bus.events(a).first() == Some(&Ev::Nak(Duration::from_millis(50)))
+    eventually("the failed event and the settled note", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
     })
     .await;
     assert!(h.bus.sent_containing("Failover").is_empty());
