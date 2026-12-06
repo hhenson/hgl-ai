@@ -150,6 +150,11 @@ Replays recorded history to a model binding without letting it act, and scores e
 against what the fleet decided. Slice 1 covers triage. Controller, pre-review, delta review,
 conflict merge and implementor follow (the issue lists the slices).
 
+Only the local GLM seat runs. Each answer is scored against the recorded outcome, never against
+another model's answer (owner, 2026-12-06: "For now we compare to the actual result, I don't
+want to spend tokens with other models for now", #1212). The harness takes any binding, but
+no other binding is run.
+
 ```
 hgl-ai backtest archive DIR                          # hub notes and turn records (kept 14 days)
 hgl-ai backtest corpus triage DIR OUT [--since DATE] # first classed assign per issue, with the issue
@@ -167,7 +172,7 @@ hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json f
   enables tools. The prompt is the live triage turn's, with the commands replaced by one JSON
   answer.
 - Answers are appended one line at a time under a lock, so a rerun resumes. They are keyed by
-  binding, so the same corpus scores any model.
+  binding, so another seat can be scored later without a change.
 - Agree means the answer's class equals the class on the first `assign`. Final is the highest
   class a later `assign` or ROLE-15 `sendback` set. Invented facts are SHAs, `#N` and file paths
   that are not in the item's input. Turn time is the nearest-rank median and p90.
