@@ -1289,6 +1289,18 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
+        // The release package follows the binary's inputs: a crate change builds it and
+        // a docs-only change skips it (hgl-ai#1109).
+        let package = steps
+            .iter()
+            .find(|s| s["name"] == "package-x86_64-unknown-linux-musl")
+            .unwrap();
+        let expected = if path == "crates/demo/src/lib.rs" {
+            "pass"
+        } else {
+            "skipped"
+        };
+        assert_eq!(package["status"], expected, "{path} package step");
         let guard = steps
             .iter()
             .find(|s| s["name"] == "deployment-literals")
