@@ -111,6 +111,8 @@ enum Command {
     Cap(cmd::cap::Args),
     /// GitHub services and gates.
     Gh(cmd::gh::Args),
+    /// The operator's open landing requests.
+    Land(cmd::land::Args),
     /// Ask the owner a question; prints its id.
     Ask(Box<cmd::owner::AskArgs>),
     /// Owner threads: list, show, reply, withdraw.
@@ -361,6 +363,7 @@ fn dispatch(
         Command::Work(a) => Box::pin(cmd::work::run(ctx, a)),
         Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),
         Command::Gh(a) => cmd::gh::run(ctx, a),
+        Command::Land(a) => Box::pin(cmd::land::run(ctx, a)),
         Command::Ask(a) => Box::pin(cmd::owner::ask(ctx, *a)),
         Command::Thread(a) => Box::pin(cmd::owner::thread(ctx, a)),
         Command::Status(a) => Box::pin(cmd::owner::status(ctx, a)),
