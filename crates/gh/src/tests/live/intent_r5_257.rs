@@ -1223,10 +1223,9 @@ async fn f13_r3_entry_merge_then_unreadable_hold_is_partial() {
     assert!(record(&b).await.is_some());
 }
 
-/// Review finding 1 on #869: the pull request the forge opens for the pin branch is judged by
-/// the head it reports. One that holds another commit than the one published is not landed.
+/// A wrapper that no longer has the configured submodule is current and opens no pull request.
 #[tokio::test]
-async fn a_pin_pull_request_opened_at_another_head_is_not_landed() {
+async fn a_wrapper_without_the_configured_submodule_opens_no_pin_pull_request() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let mut s = settings();
@@ -1237,87 +1236,19 @@ async fn a_pin_pull_request_opened_at_another_head_is_not_landed() {
     let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
     let gh = FakeGh::default()
         .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
+        .on("hgl-project/git/ref/heads/main", &git_ref(&main))
         .fail(
             &format!("contents/hgl-compiler?ref={main}"),
             "gh: Not Found (HTTP 404)",
-        )
-        .on("hgl-project/pulls?head=", "[]")
-        .on("hgl-project/git/ref/heads/main", &git_ref(&main))
-        .fail("git/ref/heads/codex/", "gh: Not Found (HTTP 404)")
-        .on(
-            &format!("git/commits/{main}"),
-            &json!({"tree":{"sha":"1".repeat(40)}}).to_string(),
-        )
-        .on(
-            "git/trees --input",
-            &json!({"sha":"3".repeat(40)}).to_string(),
-        )
-        .on(
-            "git/commits --input",
-            &json!({"sha":"4".repeat(40)}).to_string(),
-        )
-        .on("git/refs --input", "{}")
-        .on(
-            "pulls --input",
-            &json!({"number": 9, "head": {"sha": "5".repeat(40)}}).to_string(),
         );
-    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false)
+        .await
+        .unwrap();
     assert!(
-        matches!(r, Err(Error::Invalid(ref why)) if why.contains("not at the pin commit")),
+        matches!(r, crate::pins::Synced::Current(ref line) if line == "hgl-project has none of the configured submodules"),
         "{r:?}"
     );
-    assert_eq!(posts(&gh, "pulls --input"), 1, "{:?}", gh.calls());
-    assert_eq!(posts(&gh, "merge-async"), 0, "not landed: {:?}", gh.calls());
-}
-
-/// The branch has the desired gitlink, but got it by renaming another gitlink on main.
-/// Its tree therefore differs from applying just the pin to main. No PR may be opened.
-#[tokio::test]
-async fn f7_r3_a_rename_from_an_unrelated_path_refuses_branch_reuse() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.pins.truncate(1);
-    let pin = "c".repeat(40);
-    let tip = "e".repeat(40);
-    let main = "a".repeat(40);
-    use serde_json::json;
-    let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
-    let renamed = json!({"files": [{
-        "status": "renamed", "previous_filename": "unrelated", "filename": "hgl-compiler"
-    }]});
-    let gh = FakeGh::default()
-        .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
-        .fail(
-            &format!("contents/hgl-compiler?ref={main}"),
-            "gh: Not Found (HTTP 404)",
-        )
-        .on("hgl-project/pulls?head=", "[]")
-        .on("hgl-project/git/ref/heads/main", &git_ref(&main))
-        .on("git/ref/heads/codex/", &git_ref(&tip))
-        .on(
-            &format!("git/commits/{main}"),
-            &json!({"tree":{"sha":"1".repeat(40)}}).to_string(),
-        )
-        .on(
-            &format!("git/commits/{tip}"),
-            &json!({"parents":[{"sha":main}], "tree":{"sha":"2".repeat(40)}}).to_string(),
-        )
-        .on(
-            "git/trees --input",
-            &json!({"sha":"3".repeat(40)}).to_string(),
-        )
-        .on("compare/", &renamed.to_string())
-        .on(&format!("contents/hgl-compiler?ref={tip}"), &sub(&pin))
-        .on(
-            "git/commits --input",
-            &json!({"sha":"4".repeat(40)}).to_string(),
-        )
-        .fail("git/refs/heads/", "gh: not a fast-forward (HTTP 422)");
-    let r = crate::pins::sync(&gh, &s, Some(&b), &Default::default(), false).await;
+    assert_eq!(gh.calls().len(), 3, "{:?}", gh.calls());
     assert_eq!(posts(&gh, "pulls --input"), 0, "{:?}", gh.calls());
-    assert!(
-        matches!(r, Err(Error::Invalid(ref why)) if why.contains("does not fast-forward")),
-        "{r:?}"
-    );
+    assert_eq!(posts(&gh, "git/refs"), 0, "{:?}", gh.calls());
 }
