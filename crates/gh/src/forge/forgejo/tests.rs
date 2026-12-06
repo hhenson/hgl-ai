@@ -109,7 +109,8 @@ fn file_statuses_use_the_port_vocabulary() {
     }
 }
 
-fn listed(path: &str, from: Option<&str>) -> DiffFileStat {
+/// A listed file as the files endpoint gives it, with its counts.
+fn listed(path: &str, from: Option<&str>, counts: (u64, u64)) -> DiffFileStat {
     DiffFileStat {
         path: path.into(),
         previous_path: from.map(String::from),
@@ -119,9 +120,13 @@ fn listed(path: &str, from: Option<&str>) -> DiffFileStat {
             "modified"
         }
         .into(),
-        additions: 0,
-        deletions: 0,
+        additions: counts.0,
+        deletions: counts.1,
     }
+}
+
+fn assert_incomplete(r: Result<Vec<FilePatch>>) {
+    assert!(matches!(r, Err(Error::IncompleteComparison(_))), "{r:?}");
 }
 
 /// A pull request diff is split by file into each listed file's hunks and counts; a rename
@@ -144,9 +149,10 @@ fn a_pull_request_diff_splits_into_each_listed_files_patch() {
         Binary files a/logo.png and b/logo.png differ\n";
     let files = || {
         vec![
-            listed("src/a.rs", None),
-            listed("new name.rs", Some("old name.rs")),
-            listed("logo.png", None),
+            listed("src/a.rs", None, (1, 1)),
+            listed("new name.rs", Some("old name.rs"), (0, 0)),
+            // Whatever the forge counts for a binary file, its section has no lines.
+            listed("logo.png", None, (3, 0)),
         ]
     };
     let patches = split_patches(diff, files()).unwrap();
@@ -162,12 +168,10 @@ fn a_pull_request_diff_splits_into_each_listed_files_patch() {
     );
     assert_eq!(patches[2].patch, None);
 
-    let incomplete = |r: Result<Vec<FilePatch>>| {
-        assert!(matches!(r, Err(Error::IncompleteComparison(_))), "{r:?}");
-    };
+    let incomplete = assert_incomplete;
     // A listed file the diff does not show.
     let mut more = files();
-    more.push(listed("src/b.rs", None));
+    more.push(listed("src/b.rs", None, (0, 0)));
     incomplete(split_patches(diff, more));
     // A file the diff shows and the list does not.
     incomplete(split_patches(diff, files()[..2].to_vec()));
@@ -177,4 +181,92 @@ fn a_pull_request_diff_splits_into_each_listed_files_patch() {
         files(),
     ));
     incomplete(split_patches(&format!("warning: x\n{diff}"), files()));
+}
+
+/// Git quotes a path with special characters (`quote_c_style`): a header naming one is
+/// matched in either quoting, beside a plain one (#838, r6 on #1232).
+#[test]
+fn a_quoted_path_matches_its_listed_file() {
+    assert_eq!(git_quoted("a/plain name.rs", true), None);
+    assert_eq!(
+        git_quoted("a/quote\"name.rs", true).as_deref(),
+        Some(r#""a/quote\"name.rs""#)
+    );
+    assert_eq!(
+        git_quoted("a/caf\u{e9}\\x\t.rs", true).as_deref(),
+        Some(r#""a/caf\303\251\\x\t.rs""#)
+    );
+    assert_eq!(
+        git_quoted("a/caf\u{e9}.rs", false),
+        None,
+        "core.quotePath off writes UTF-8 plain"
+    );
+    let hunk = "@@ -0,0 +1 @@\n+x\n";
+    let diff = format!(
+        "diff --git \"a/quote\\\"name.rs\" \"b/quote\\\"name.rs\"\n\
+         new file mode 100644\n\
+         --- /dev/null\n\
+         +++ \"b/quote\\\"name.rs\"\n{hunk}\
+         diff --git \"a/caf\\303\\251.rs\" \"b/caf\\303\\251.rs\"\n{hunk}\
+         diff --git a/plain.rs b/plain.rs\n{hunk}"
+    );
+    let files = vec![
+        listed("quote\"name.rs", None, (1, 0)),
+        listed("caf\u{e9}.rs", None, (1, 0)),
+        listed("plain.rs", None, (1, 0)),
+    ];
+    let patches = split_patches(&diff, files).unwrap();
+    assert_eq!(patches.len(), 3);
+    assert!(
+        patches
+            .iter()
+            .all(|p| p.patch.as_deref() == Some("@@ -0,0 +1 @@\n+x"))
+    );
+    assert_eq!(patches[0].path, "quote\"name.rs");
+}
+
+/// Every hunk must hold the lines its header declares, and each file's patch the lines the
+/// forge counts for it: a cut-short last hunk or a lost last hunk is incomplete (#838, r6).
+#[test]
+fn a_truncated_patch_is_incomplete() {
+    let first = "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+    let files = || vec![listed("a.rs", None, (1, 1)), listed("b.rs", None, (2, 0))];
+    let whole = format!("{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2,2 @@\n+c\n+d\n");
+    let patches = split_patches(&whole, files()).unwrap();
+    assert_eq!((patches[1].additions, patches[1].deletions), (2, 0));
+    // The last hunk declares two added lines and holds one, the forge counting two.
+    assert_incomplete(split_patches(
+        &format!("{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2,2 @@\n+c\n"),
+        files(),
+    ));
+    // The same, its header agreeing with the cut: the forge's count still has two.
+    assert_incomplete(split_patches(
+        &format!("{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2 @@\n+c\n"),
+        files(),
+    ));
+    // The listed file's section is there, its only hunk gone.
+    assert_incomplete(split_patches(
+        &format!("{first}diff --git a/b.rs b/b.rs\nindex 1..2 100644\n--- a/b.rs\n+++ b/b.rs\n"),
+        files(),
+    ));
+    // A hunk running past its header, or holding a line no hunk has.
+    assert_incomplete(split_patches(
+        &format!("{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2,2 @@\n+c\n+d\n+e\n"),
+        files(),
+    ));
+    assert_incomplete(split_patches(
+        &format!("{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2,2 @@\n+c\nd\n"),
+        files(),
+    ));
+    // Cut short in its trailing context: the counts agree, the hunk's header does not.
+    let context = |tail: &str| {
+        format!("{first}diff --git a/b.rs b/b.rs\n@@ -1,2 +1,4 @@\n x\n+c\n+d\n{tail}")
+    };
+    assert!(split_patches(&context(" y\n"), files()).is_ok());
+    assert_incomplete(split_patches(&context(""), files()));
+    // A missing-newline marker is not a line of the file.
+    let marked = format!(
+        "{first}diff --git a/b.rs b/b.rs\n@@ -1,0 +2,2 @@\n+c\n+d\n\\ No newline at end of file\n"
+    );
+    assert!(split_patches(&marked, files()).is_ok());
 }
