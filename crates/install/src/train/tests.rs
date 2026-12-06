@@ -172,15 +172,13 @@ fn installs_a_timer_per_train_repository() {
 #[test]
 fn gh_directory_joins_the_path() {
     let d = tempfile::tempdir().unwrap();
-    let f = fixture(d.path(), |_| {});
+    let mut f = fixture(d.path(), |_| {});
+    f.env.path_var = "/opt/gh/bin:/usr/bin".into();
     f.tool_at("gh", Path::new("/opt/gh/bin"));
     f.on(|_| Output::success("fleet-bot\n"));
     install(&f, &with_token()).unwrap();
     let (service, _) = units(&f);
-    assert!(
-        service.contains("Environment=\"PATH=/opt/gh/bin:"),
-        "{service}"
-    );
+    assert!(service.contains(":/opt/gh/bin:"), "{service}");
 }
 
 #[test]

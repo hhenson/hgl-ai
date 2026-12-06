@@ -64,25 +64,6 @@ pub(super) fn nofile_check(sys: &dyn System, s: Service, pid: u32) -> Option<Che
     })
 }
 
-/// Where this user's agent CLIs are: the caller's `PATH`, then the one the bridge's unit
-/// records (what turns run with), then `~/.local/bin`. A plain `sudo -u NAME` resets
-/// `PATH`, so the caller's alone can miss them.
-pub(super) fn client_path(sys: &dyn System) -> String {
-    let env = sys.env();
-    let mut dirs: Vec<String> = Vec::new();
-    let local = env.home.join(".local/bin").display().to_string();
-    let recorded = service::recorded_path(sys, Service::Bridge).unwrap_or_default();
-    for d in [env.path_var.as_str(), recorded.as_str(), local.as_str()]
-        .iter()
-        .flat_map(|p| p.split(':'))
-    {
-        if !d.is_empty() && !dirs.iter().any(|x| x == d) {
-            dirs.push(d.to_string());
-        }
-    }
-    dirs.join(":")
-}
-
 /// What the installed bridge service itself sees (hgl-ai#713): the CLIs of `used` on the
 /// `PATH` its unit records (the caller's own `PATH` does not count), and on Linux, the
 /// same drop-in environment on both A/B units, so a handover keeps it.

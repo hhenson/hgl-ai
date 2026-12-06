@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use hgl_ai_proto::Runtime;
 
 use crate::env::Env;
+use crate::service::{self, Service};
 use crate::sys::System;
 use crate::{Result, io_at};
 
@@ -64,11 +65,43 @@ pub fn remove(sys: &dyn System, rt: Runtime) -> Result<bool> {
     Ok(had)
 }
 
-/// The agent CLIs found on `PATH`.
+/// Where this user's agent CLIs may be, in search order (hgl-ai#1201): the `PATH` the
+/// installed bridge service records (what turns run with), the CLIs' native install
+/// directories, `~/.local/bin`, then the caller's own `PATH`. A plain `sudo -u NAME`
+/// resets `PATH`, and a native install is often on none, so `PATH` alone misses them.
+/// `client install` and `doctor` both look here.
+pub fn search_path(sys: &dyn System) -> String {
+    let env = sys.env();
+    let recorded = service::recorded_path(sys, Service::Bridge).unwrap_or_default();
+    let native = [
+        env.home.join(".claude/local"),
+        env.home.join(hgl_ai_config::KIMI_BIN_DIR),
+        env.home.join(".local/bin"),
+    ]
+    .map(|d| d.display().to_string());
+    let mut dirs: Vec<&str> = Vec::new();
+    for d in std::iter::once(recorded.as_str())
+        .chain(native.iter().map(String::as_str))
+        .chain(std::iter::once(env.path_var.as_str()))
+        .flat_map(|p| p.split(':'))
+    {
+        if !d.is_empty() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(":")
+}
+
+/// `rt`'s CLI, wherever [`search_path`] finds it.
+pub fn discover(sys: &dyn System, rt: Runtime) -> Option<PathBuf> {
+    sys.which_on(&search_path(sys), rt.as_str())
+}
+
+/// The agent CLIs [`discover`] finds.
 pub fn installed_clis(sys: &dyn System) -> Vec<(Runtime, PathBuf)> {
     Runtime::ALL
         .iter()
-        .filter_map(|&rt| runtime_bin(sys, None, rt).map(|p| (rt, p)))
+        .filter_map(|&rt| discover(sys, rt).map(|p| (rt, p)))
         .collect()
 }
 

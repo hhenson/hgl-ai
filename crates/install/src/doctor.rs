@@ -720,7 +720,7 @@ pub async fn run_with(
             .is_some_and(|s| s.units == hgl_ai_config::Units::System)
     });
     let no_client = server_side || client_user.is_some() || no_seats;
-    let path = client_path(sys);
+    let path = skill::search_path(sys);
     if let Some(cfg) = &cfg
         && let Some(credential_file) = &cfg.precheck.credential_file
     {
@@ -773,7 +773,7 @@ pub async fn run_with(
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
+        let Some(bin) = skill::discover(sys, rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",
