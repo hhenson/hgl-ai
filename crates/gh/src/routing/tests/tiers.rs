@@ -36,11 +36,24 @@ fn pr(s: &Settings, head: &str, labels: &[&str]) -> Value {
 }
 
 fn script(gh: FakeGh, s: &Settings, head: &str, path: &str, labels: &[&str]) -> FakeGh {
+    script_with_issue_labels(gh, s, head, path, labels, &[])
+}
+
+fn script_with_issue_labels(
+    gh: FakeGh,
+    s: &Settings,
+    head: &str,
+    path: &str,
+    labels: &[&str],
+    issue_labels: &[&str],
+) -> FakeGh {
     let files = json!({"files": [{
         "filename": path, "status": "modified", "additions": 1, "deletions": 0
     }]});
     let issue = json!({
-        "number": 980, "labels": [],
+        "number": 980,
+        "state": "open",
+        "labels": issue_labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
         "repository_url": format!("https://api.github.com/repos/{}", s.full("alpha"))
     });
     let links = json!({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}});
@@ -74,6 +87,41 @@ async fn selects_the_computed_tier_and_honors_higher_labels() {
         assert!(
             matches!(&action, Action::Review { to, .. } if to.as_str() == expected),
             "{action:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sensitive_task_risk_raises_the_review_tier() {
+    use hgl_ai_proto::{CAP_VERSION, Capability, Complexity, Risk};
+
+    for (risk, expected) in [(Risk::Ordinary, "r1"), (Risk::Sensitive, "r2")] {
+        let (mut s, mut infos) = (settings(), Vec::new());
+        let gh = script_with_issue_labels(
+            FakeGh::default(),
+            &s,
+            FIRST,
+            "docs/readme.md",
+            &[],
+            &["complexity:standard", &format!("risk:{}", risk.as_str())],
+        );
+        let mut f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+        let capability = |seat: &str, risk| Capability {
+            v: CAP_VERSION,
+            seat: Seat::new(seat).unwrap(),
+            role: Role::Reviewer,
+            complexity: Some(Complexity::Standard),
+            risk: Some(risk),
+            family: None,
+        };
+        f.capabilities = vec![
+            capability("r1", Risk::Ordinary),
+            capability("r2", Risk::Sensitive),
+        ];
+        let action = f.plan(&gh, &ready(980, FIRST)).await.unwrap();
+        assert!(
+            matches!(&action, Action::Review { to, .. } if to.as_str() == expected),
+            "risk {risk}: {action:?}"
         );
     }
 }

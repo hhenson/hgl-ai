@@ -4,10 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::{Bus, StreamNote, check_note};
 use hgl_ai_config::Github;
-use hgl_ai_proto::{Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeRecord, Verdict};
+use hgl_ai_proto::{
+    Capability, Family, HostRecord, Kind, Note, Role, Seat, TaskKey, TreeRecord, Verdict,
+};
 use serde::{Deserialize, Serialize};
 
 mod checks;
+mod class;
 pub(crate) mod events;
 mod watchdog;
 pub mod worker;
@@ -16,7 +19,7 @@ use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
-use crate::{Error, Result, Settings, invalid, short, state, verdict};
+use crate::{Error, Result, Settings, invalid, redacted_gh_error, short, state, verdict};
 pub use checks::{CheckRequest, Judgement, JudgementEvaluation, JudgementResult, ready_digest};
 
 const CHECKPOINT: &str = "coord.routing";
@@ -633,6 +636,7 @@ struct Facts<'a> {
     bus: Option<&'a Bus>,
     pulls: Vec<Pull<'a>>,
     hosts: Vec<HostRecord>,
+    capabilities: Vec<Capability>,
     trees: Vec<TreeRecord>,
     history: History,
 }
@@ -647,6 +651,18 @@ impl Facts<'_> {
             to: self.settings.controller.clone(),
             ready: Some(ready),
         }
+    }
+
+    fn capable(&self, requirement: Option<class::Requirement>, seat: &Seat) -> bool {
+        requirement.is_none_or(|requirement| {
+            self.hosts
+                .iter()
+                .flat_map(|host| &host.seats)
+                .find(|record| &record.seat == seat)
+                .is_some_and(|record| {
+                    requirement.permits(&self.capabilities, seat, Role::Reviewer, record.family)
+                })
+        })
     }
 
     fn escalation(pull: &Pull<'_>, past: &PullHistory) -> Option<ReadyHandoff> {
@@ -717,11 +733,35 @@ impl Facts<'_> {
                 Action::AlreadyRouted
             }
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
+                let requirement = if self.capabilities.is_empty() {
+                    None
+                } else {
+                    let issue = crate::forge::for_repo(gh, self.settings, &pull.pr.row.repo)?
+                        .tier_issue(&crate::forge::IssueRef::new(
+                            self.settings.full(&pull.pr.row.repo),
+                            pull.issue,
+                        ))
+                        .await;
+                    match issue {
+                        Ok(issue) => issue
+                            .filter(|issue| !issue.is_pull_request)
+                            .and_then(|issue| class::Requirement::parse(&issue.labels)),
+                        Err(error @ Error::RateLimited(_)) => {
+                            return Err(redacted_gh_error("reading the task complexity and risk")(
+                                error,
+                            ));
+                        }
+                        Err(_) => return Ok(self.forward()),
+                    }
+                };
                 if !pull.pr.risk_high {
                     if past.merge_reviews.contains(head) {
                         return Ok(Action::AlreadyRouted);
                     }
-                    if let Some(action) = self.merge_review(gh, pull, past, &authors, pool).await? {
+                    if let Some(action) = self
+                        .merge_review(gh, pull, past, &authors, pool, requirement)
+                        .await?
+                    {
                         return Ok(action);
                     }
                 }
@@ -736,7 +776,9 @@ impl Facts<'_> {
                         Ok(Some(tier)) if tier.risk_high => {
                             return Ok(self.handoff(past.handoff(pr, head, ReadyReason::RiskHigh)));
                         }
-                        Ok(Some(tier)) => pool.seats_for(tier.tier),
+                        Ok(Some(tier)) => pool.seats_for(
+                            requirement.map_or(tier.tier, |class| class.review_tier(tier.tier)),
+                        ),
                         Err(Error::RateLimited(_)) => {
                             return Err(Error::RateLimited("reading the review pool tier".into()));
                         }
@@ -745,7 +787,7 @@ impl Facts<'_> {
                 } else {
                     &pool.seats
                 };
-                self.pick_reviewer(pull, seats, &authors, past)
+                self.pick_reviewer(pull, seats, &authors, past, requirement)
             }
             Kind::Receipt => {
                 let Some(receipt) = state::routed_receipt(&self.settings.owner, n) else {
@@ -789,6 +831,7 @@ impl Facts<'_> {
         past: &PullHistory,
         authors: &[Family],
         pool: &hgl_ai_config::ReviewPool,
+        requirement: Option<class::Requirement>,
     ) -> Result<Option<Action>> {
         let Some((to, prior, review_base)) = &past.prior_clean else {
             return Ok(None);
@@ -797,6 +840,7 @@ impl Facts<'_> {
         let repo = &info.row.repo;
         let head = &info.row.head;
         if !self.eligible(pull, to, authors)
+            || !self.capable(requirement, to)
             || !pool.all_seats().any(|seat| seat == to)
             || hgl_ai_proto::check_branch(&info.branch).is_err()
             || crate::precheck::sensitive(&info.branch)
@@ -929,9 +973,14 @@ impl Facts<'_> {
         pool: &[Seat],
         authors: &[Family],
         past: &PullHistory,
+        requirement: Option<class::Requirement>,
     ) -> Action {
         let retargets = past.outstanding.clone();
-        let eligible = |seat: &Seat| pool.contains(seat) && self.eligible(pull, seat, authors);
+        let eligible = |seat: &Seat| {
+            pool.contains(seat)
+                && self.eligible(pull, seat, authors)
+                && self.capable(requirement, seat)
+        };
         let load = |seat: &Seat| self.history.load(seat, &pull.pr.row.repo, pull.number());
         let preferred = retargets
             .as_ref()
@@ -982,7 +1031,9 @@ impl Facts<'_> {
         settings: &'a Settings,
         infos: &'a [PrInfo],
     ) -> Result<Facts<'a>> {
-        let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
+        let (hosts, trees, capabilities) =
+            tokio::try_join!(bus.hosts(), bus.trees(), bus.caps_list())?;
+        let capabilities = capabilities.into_iter().map(|entry| entry.cell).collect();
         let pulls: Vec<_> = infos
             .iter()
             .map(|pr| {
@@ -1008,6 +1059,7 @@ impl Facts<'_> {
             bus: Some(bus),
             pulls,
             hosts,
+            capabilities,
             trees,
             history,
         })
@@ -1893,7 +1945,40 @@ async fn merge_review_current(
         return Ok(fallback);
     }
     let author_families = state::author_families(&trees, repo, issue);
-    if !independent(&hosts, &trees, repo, issue, to, &author_families) {
+    let capabilities: Vec<_> = bus
+        .caps_list()
+        .await?
+        .into_iter()
+        .map(|entry| entry.cell)
+        .collect();
+    let requirement = if capabilities.is_empty() {
+        None
+    } else {
+        match crate::forge::for_repo(gh, s, repo)?
+            .tier_issue(&crate::forge::IssueRef::new(s.full(repo), issue))
+            .await
+        {
+            Ok(issue) => issue
+                .filter(|issue| !issue.is_pull_request)
+                .and_then(|issue| class::Requirement::parse(&issue.labels)),
+            Err(error @ (Error::RateLimited(_) | Error::Auth(_))) => {
+                return Err(redacted_gh_error("reading the task complexity and risk")(
+                    error,
+                ));
+            }
+            Err(_) => return Ok(fallback),
+        }
+    };
+    let capable = requirement.is_none_or(|requirement| {
+        hosts
+            .iter()
+            .flat_map(|host| &host.seats)
+            .find(|record| &record.seat == to)
+            .is_some_and(|record| {
+                requirement.permits(&capabilities, to, Role::Reviewer, record.family)
+            })
+    });
+    if !independent(&hosts, &trees, repo, issue, to, &author_families) || !capable {
         return Ok(fallback);
     }
     if merge_review_main(gh, s, repo).await? != *main
@@ -1914,7 +1999,13 @@ async fn merge_review_current(
         Ok(Some(assessment)) if assessment.risk_high => {
             Ok(MergeReady::Forward(ReadyReason::RiskHigh))
         }
-        Ok(Some(assessment)) if pool.seats_for(assessment.tier).contains(to) => {
+        Ok(Some(assessment))
+            if pool
+                .seats_for(
+                    requirement.map_or(assessment.tier, |class| class.review_tier(assessment.tier)),
+                )
+                .contains(to) =>
+        {
             Ok(MergeReady::Review)
         }
         Err(error @ (Error::RateLimited(_) | Error::Auth(_))) => Err(crate::redacted_gh_error(
@@ -3263,6 +3354,7 @@ mod tests {
             bus: None,
             pulls,
             hosts,
+            capabilities: Vec::new(),
             trees,
             history: History::default(),
         }
@@ -3343,6 +3435,65 @@ mod tests {
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
+    }
+
+    #[tokio::test]
+    async fn issue_class_labels_match_reviewer_capabilities_with_legacy_fallback() {
+        use hgl_ai_proto::{CAP_VERSION, Complexity, Risk};
+
+        let head = "b".repeat(40);
+        for (labels, expected) in [
+            (&["complexity:standard", "risk:ordinary"][..], Some("r1")),
+            (&["complexity:complex", "risk:sensitive"][..], Some("r2")),
+            (&["complexity:simple", "risk:low"][..], None),
+            (&["complexity:complex"][..], Some("r1")),
+            (&["risk:sensitive"][..], Some("r1")),
+            (
+                &["complexity:standard", "complexity:complex", "risk:ordinary"][..],
+                Some("r1"),
+            ),
+            (
+                &["complexity:standard", "risk:ordinary", "risk:sensitive"][..],
+                Some("r1"),
+            ),
+        ] {
+            let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &head, "codex/q980-fix")],
+                &[(980, "codex/q980-fix")],
+            );
+            let capability = |seat: &str, complexity, risk| Capability {
+                v: CAP_VERSION,
+                seat: Seat::new(seat).unwrap(),
+                role: Role::Reviewer,
+                complexity: Some(complexity),
+                risk: Some(risk),
+                family: None,
+            };
+            f.capabilities = vec![
+                capability("r1", Complexity::Standard, Risk::Ordinary),
+                capability("r2", Complexity::Complex, Risk::Sensitive),
+            ];
+            let issue = serde_json::json!({
+                "number": 980,
+                "state": "open",
+                "labels": labels.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+                "repository_url": format!("https://api.github.com/repos/{}", f.settings.full("alpha")),
+            });
+            let gh = crate::exec::fake::FakeGh::default().on("issues/980", &issue.to_string());
+            let action = f.plan(&gh, &ready(980, &head)).await.unwrap();
+            match (action, expected) {
+                (Action::Review { to, .. }, Some(expected)) => {
+                    assert_eq!(to.as_str(), expected, "{labels:?}")
+                }
+                (Action::Forward { to, .. }, None) => {
+                    assert_eq!(to, f.settings.controller, "{labels:?}")
+                }
+                (action, expected) => panic!("{action:?} for {labels:?}, expected {expected:?}"),
+            }
+        }
     }
 
     #[test]

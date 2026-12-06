@@ -3,7 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_config::{Config, ImplementorPool, TierModels};
-use hgl_ai_proto::{Family, HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
+use hgl_ai_proto::{
+    Capability, Complexity, Family, HostRecord, Risk, Role, Seat, SeatRecord, TaskKey, Tier,
+    TreeRecord,
+};
 use serde::Serialize;
 
 use crate::bot::{self, Comment};
@@ -40,6 +43,7 @@ pub enum Exclusion {
     NoLiveRecord,
     DuplicateLiveRecords,
     WrongRole,
+    Capability,
     InTurn,
     TaskLimit,
 }
@@ -129,16 +133,25 @@ type Waiting<'a> = BTreeSet<(&'a str, &'a str)>;
 /// Pick in pool order, preferring a tier only when enabled.
 fn pick(
     labels: &[String],
+    capabilities: &[Capability],
     availability: &[Availability<'_>],
     waiting: &Waiting<'_>,
     pool: &ImplementorPool,
     models: &BTreeMap<Family, TierModels>,
 ) -> Recommendation {
-    let complex = labels.iter().any(|l| {
-        l.eq_ignore_ascii_case("complex")
-            || l.eq_ignore_ascii_case("tier-3")
-            || l.eq_ignore_ascii_case("risk-high")
-    });
+    let requirement = super::class::Requirement::parse(labels).filter(|_| !capabilities.is_empty());
+    let complex = requirement.map_or_else(
+        || {
+            labels.iter().any(|l| {
+                l.eq_ignore_ascii_case("complex")
+                    || l.eq_ignore_ascii_case("tier-3")
+                    || l.eq_ignore_ascii_case("risk-high")
+            })
+        },
+        |requirement| {
+            requirement.complexity == Complexity::Complex || requirement.risk == Risk::Sensitive
+        },
+    );
     let preference = pool.prefer_balanced.then_some(if complex {
         Tier::Frontier
     } else {
@@ -160,7 +173,16 @@ fn pick(
                                     .is_none_or(|b| !waiting.contains(&(task.repo.as_str(), b)))
                         })
                         .count();
-                    if active < pool.max_active {
+                    if requirement.is_some_and(|requirement| {
+                        !requirement.permits(
+                            capabilities,
+                            candidate.seat,
+                            Role::Implementor,
+                            record.family,
+                        )
+                    }) {
+                        Some(Exclusion::Capability)
+                    } else if active < pool.max_active {
                         eligible.push(record);
                         None
                     } else {
@@ -443,9 +465,25 @@ pub async fn recommend(
         });
     }
     let pool = &cfg.github.implementor_pool;
+    let capabilities = if super::class::Requirement::parse(&labels).is_some() {
+        bus.caps_list()
+            .await?
+            .into_iter()
+            .map(|entry| entry.cell)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let availability = inspect(pool, &hosts, &trees);
     let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
-    Ok(pick(&labels, &availability, &waiting, pool, &cfg.models))
+    Ok(pick(
+        &labels,
+        &capabilities,
+        &availability,
+        &waiting,
+        pool,
+        &cfg.models,
+    ))
 }
 
 /// A conflict is follow-up work for an already claimed task. Use the same pool
@@ -535,7 +573,15 @@ pub(crate) async fn merge_worker(
         Some(hgl_ai_proto::TaskClass::Complex) => vec!["complex".to_owned()],
         _ => Vec::new(),
     };
-    Ok(pick(&labels, &availability, &waiting, pool, &settings.models).seat)
+    Ok(pick(
+        &labels,
+        &[],
+        &availability,
+        &waiting,
+        pool,
+        &settings.models,
+    )
+    .seat)
 }
 
 #[cfg(test)]
@@ -574,6 +620,7 @@ mod tests {
     fn selected(cfg: &Config, hosts: &[HostRecord], labels: &[&str]) -> Recommendation {
         pick(
             &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            &[],
             &inspect(&cfg.github.implementor_pool, hosts, &[]),
             &Waiting::new(),
             &cfg.github.implementor_pool,
@@ -617,6 +664,75 @@ mod tests {
     }
 
     #[test]
+    fn task_class_labels_match_capabilities_with_legacy_fallback() {
+        let (cfg, hosts) = fixtures();
+        let capability = |seat: &str, complexity, risk| Capability {
+            v: hgl_ai_proto::CAP_VERSION,
+            seat: Seat::new(seat).unwrap(),
+            role: Role::Implementor,
+            complexity: Some(complexity),
+            risk: Some(risk),
+            family: None,
+        };
+        let capabilities = [
+            capability("balanced", Complexity::Standard, Risk::Ordinary),
+            capability("frontier", Complexity::Complex, Risk::Sensitive),
+        ];
+        let selected_with = |labels: &[&str]| {
+            let labels = labels
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect::<Vec<_>>();
+            pick(
+                &labels,
+                &capabilities,
+                &inspect(&cfg.github.implementor_pool, &hosts, &[]),
+                &Waiting::new(),
+                &cfg.github.implementor_pool,
+                &cfg.models,
+            )
+        };
+        let name =
+            |recommendation: Recommendation| recommendation.seat.map(|seat| seat.to_string());
+        assert_eq!(
+            name(selected_with(&[
+                "complexity:standard",
+                "risk:ordinary",
+                "complex",
+                "risk-high",
+            ]))
+            .as_deref(),
+            Some("balanced")
+        );
+        assert_eq!(
+            name(selected_with(&["complexity:complex", "risk:sensitive"])).as_deref(),
+            Some("frontier")
+        );
+        let unmatched = selected_with(&["complexity:simple", "risk:low"]);
+        assert_eq!(unmatched.seat, None);
+        assert!(
+            unmatched
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.excluded_by == Some(Exclusion::Capability))
+                .count()
+                >= 2
+        );
+        for labels in [
+            &["complexity:complex"][..],
+            &["risk:sensitive"][..],
+            &["complexity:simple", "complexity:complex", "risk:ordinary"][..],
+            &["complexity:standard", "risk:low", "risk:sensitive"][..],
+        ] {
+            assert_eq!(
+                name(selected_with(labels)).as_deref(),
+                Some("balanced"),
+                "missing or conflicting labels keep legacy routing: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sleeping_workers_are_excluded_even_when_preferred() {
         let (cfg, mut hosts) = fixtures();
         assert!(hosts[0].power.awake(), "old bridge records are awake");
@@ -657,6 +773,7 @@ mod tests {
         let recommend = |cfg: &Config, trees: &[TreeRecord]| {
             pick(
                 &[],
+                &[],
                 &inspect(&cfg.github.implementor_pool, &hosts, trees),
                 &Waiting::new(),
                 &cfg.github.implementor_pool,
@@ -683,6 +800,7 @@ mod tests {
         hosts[0].seats[0].turn = Some(serde_json::from_value(json!({"started_at":"now"})).unwrap());
         let trees = [tree(1)];
         let result = pick(
+            &[],
             &[],
             &inspect(&cfg.github.implementor_pool, &hosts, &trees),
             &Waiting::new(),
@@ -780,7 +898,7 @@ mod tests {
             let waiting = waiting_on_review(&gh, &settings, pool, &candidates)
                 .await
                 .unwrap();
-            let result = pick(&[], &candidates, &waiting, pool, &cfg.models);
+            let result = pick(&[], &[], &candidates, &waiting, pool, &cfg.models);
             assert_eq!(result.seat.unwrap().as_str(), expected);
             assert_eq!(gh.calls().len(), calls);
         }
