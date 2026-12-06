@@ -304,6 +304,18 @@ parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3", "tool:nats-server"]
 
 [[step]]
+name = "forge-reads-integration"
+# A Forgejo and a GitHub repository, each read with its own profile token: a loopback
+# Forgejo, a NATS JetStream hub and a scripted gh (hgl-ai#1220).
+run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live"
+platforms = ["linux"]
+paths = ["crates/hgl-ai/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "15m"
+parser = "lines"
+needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:nats-server"]
+
+[[step]]
 name = "web"
 # The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
 # web/dist must be what the sources build to (the binary embeds it).
