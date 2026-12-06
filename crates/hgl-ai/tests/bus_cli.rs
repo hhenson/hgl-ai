@@ -1913,16 +1913,19 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
             risk: Some(Risk::Ordinary),
             family: None,
         };
-        let revision = controller_bus.caps_update(&changed, 2, None).await.unwrap();
+        let revision = controller_bus
+            .caps_update_fixture(&changed, 2, None)
+            .await
+            .unwrap();
         assert_eq!(revision, 5);
         assert!(matches!(
-            controller_bus.caps_update(&changed, 2, None).await,
+            controller_bus.caps_update_fixture(&changed, 2, None).await,
             Err(hgl_ai_bus::BusError::Conflict { .. })
         ));
         changed.family = Some(Family::Kimi);
         assert_eq!(
             controller_bus
-                .caps_update(&changed, revision, None)
+                .caps_update_fixture(&changed, revision, None)
                 .await
                 .unwrap(),
             6
@@ -1941,7 +1944,7 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
         };
         let marked = decision("held back");
         controller_bus
-            .caps_update(&w2, 0, Some(&marked))
+            .caps_update_fixture(&w2, 0, Some(&marked))
             .await
             .unwrap();
         assert_eq!(
@@ -2005,7 +2008,7 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
             .unwrap()
             .revision;
         controller_bus
-            .caps_purge("cap.w9.architect", w9_rev, Some(&marked))
+            .caps_purge_fixture("cap.w9.architect", w9_rev, Some(&marked))
             .await
             .unwrap();
         assert_eq!(
@@ -2052,7 +2055,7 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
         };
         let stranded = decision("stranded");
         controller_bus
-            .caps_update(&w8, 0, Some(&stranded))
+            .caps_update_fixture(&w8, 0, Some(&stranded))
             .await
             .unwrap();
         assert_eq!(
@@ -2248,6 +2251,163 @@ async fn fleet_capability_commands_write_by_credential_and_record_each_change() 
                 .iter()
                 .any(|l| l.contains("capability set r13 reviewer (revision 25): reviews")),
             "{lines:?}"
+        );
+
+        // A write based on the finishing snapshot conflicts with a message another
+        // writer marked after the snapshot, instead of replacing it (the mark and
+        // its decision survive), and the next command logs exactly one line.
+        let w4 = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w4").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        let snapshot = controller_bus
+            .caps_finish_marks("cap.w4.architect")
+            .await
+            .unwrap();
+        let sneak = decision("sneak");
+        controller_bus
+            .caps_update_fixture(&w4, snapshot.revision, Some(&sneak))
+            .await
+            .unwrap();
+        let after = controller_bus.caps_last("cap.w4.architect").await.unwrap();
+        assert!(after.decision.is_some());
+        assert!(matches!(
+            controller_bus
+                .caps_update_fixture(&w4, snapshot.revision, Some(&decision("stale")))
+                .await,
+            Err(hgl_ai_bus::BusError::Conflict { .. })
+        ));
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w4.architect")
+                .await
+                .unwrap()
+                .decision
+                .as_ref(),
+            Some(&sneak)
+        );
+        let sneak_at = controller_bus
+            .caps_last("cap.w4.architect")
+            .await
+            .unwrap()
+            .revision;
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w4",
+                    "architect",
+                    "--reason",
+                    "sneak"
+                ],
+            )),
+            format!("unchanged: revision {}\n", sneak_at + 1)
+        );
+        let marker = hgl_ai_proto::decision_line("set", &w4.seat, w4.role, sneak_at, &sneak)
+            .split_once(' ')
+            .map_or("", |(_, m)| m)
+            .to_string();
+        assert_eq!(
+            lines_of(&hub)
+                .iter()
+                .filter(|l| l.ends_with(&format!(" {marker}")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w4.architect")
+                .await
+                .unwrap()
+                .decision,
+            None
+        );
+
+        // The library entry points trim the reason before building the message, so
+        // a recovery after an already-successful append dedupes to one line even
+        // for a reason ending in a non-breaking space.
+        let w3 = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w3").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        assert_eq!(
+            controller_bus
+                .caps_set(&w3, "trim me\u{00a0}")
+                .await
+                .unwrap(),
+            hgl_ai_bus::CapsWrite::Changed(31)
+        );
+        let trimmed = lines_of(&hub)
+            .iter()
+            .find(|l| l.ends_with(": trim me"))
+            .expect("the reason is trimmed in the line")
+            .clone();
+        assert!(trimmed.contains("(revision 31)"), "{trimmed}");
+        // The stop after a successful append and before the mark-clearing: the
+        // same command again writes no second line.
+        let held = decision("held2");
+        let w3b = Capability {
+            v: CAP_VERSION,
+            seat: Seat::new("w3b").unwrap(),
+            role: Role::Architect,
+            complexity: None,
+            risk: None,
+            family: None,
+        };
+        controller_bus
+            .caps_update_fixture(&w3b, 0, Some(&held))
+            .await
+            .unwrap();
+        let held_rev = controller_bus
+            .caps_last("cap.w3b.architect")
+            .await
+            .unwrap()
+            .revision;
+        let held_line = hgl_ai_proto::decision_line("set", &w3b.seat, w3b.role, held_rev, &held);
+        controller_bus.decision_once(&held_line).await.unwrap();
+        let held_marker = held_line.split_once(' ').map_or("", |(_, m)| m).to_string();
+        assert_eq!(
+            ok(&run_as(
+                &hub,
+                &controller_cred,
+                &[
+                    "fleet",
+                    "capability",
+                    "set",
+                    "w3b",
+                    "architect",
+                    "--reason",
+                    "held2"
+                ],
+            )),
+            format!("unchanged: revision {}\n", held_rev + 1)
+        );
+        assert_eq!(
+            lines_of(&hub)
+                .iter()
+                .filter(|l| l.ends_with(&format!(" {held_marker}")))
+                .count(),
+            1
+        );
+        assert_eq!(
+            controller_bus
+                .caps_last("cap.w3b.architect")
+                .await
+                .unwrap()
+                .decision,
+            None
         );
 
         // The cell stream keeps the revisions: the newest message holds the last set.

@@ -116,8 +116,10 @@ impl Bus {
     /// Write one revision of a cell: create when `revision` is 0, else the
     /// compare-and-set replace. One writer wins; the loser sees the conflict
     /// (PC-11). A decision marks the message until its line is logged. Returns the
-    /// new revision.
-    pub async fn caps_update(
+    /// new revision. Crate-private: library callers go through [`Bus::caps_set`]
+    /// and [`Bus::caps_unset`], which hold the whole step — a raw write could
+    /// replace a marked message and lose its decision.
+    pub(crate) async fn caps_update(
         &self,
         cell: &Capability,
         revision: u64,
@@ -142,8 +144,8 @@ impl Bus {
     /// Delete a cell and its history, compare-and-set on `revision`: another
     /// writer's change makes this fail with [`BusError::Conflict`]. A decision
     /// marks the delete marker until its line is logged. Returns the revision of
-    /// the delete.
-    pub async fn caps_purge(
+    /// the delete. Crate-private, as [`Bus::caps_update`].
+    pub(crate) async fn caps_purge(
         &self,
         key: &str,
         revision: u64,
@@ -168,15 +170,18 @@ impl Bus {
     }
 
     /// Log the line of a marked message on this cell and clear its mark, whoever
-    /// made it (hgl-ai#1069 guarantee 5). Nothing to do without a mark.
-    pub async fn caps_finish_marks(&self, key: &str) -> Result<()> {
+    /// made it (hgl-ai#1069 guarantee 5). Returns the unmarked message the loop
+    /// actually observed: the snapshot [`Bus::caps_set`] and [`Bus::caps_unset`]
+    /// compare and compare-and-set on, so a message another writer marks after
+    /// this observation conflicts instead of being replaced.
+    pub async fn caps_finish_marks(&self, key: &str) -> Result<CapsMessage> {
         if cap_key_parts(key).is_none() {
             return Err(nats(key, "not a capability key"));
         }
         for _ in 0..8 {
             let msg = self.caps_last(key).await?;
             let Some(decision) = msg.decision else {
-                return Ok(());
+                return Ok(msg);
             };
             let (seat, role) = cap_key_parts(key).expect("checked above");
             let line = decision_line(
@@ -205,13 +210,15 @@ impl Bus {
 
     /// One `set`: finish any marked message on the cell, then write the cell with
     /// its own mark, log the line and clear the mark. A cell that already holds the
-    /// wanted value is not written (guarantee 6). Returns the outcome.
+    /// wanted value is not written (guarantee 6). The compare-and-set runs on the
+    /// snapshot [`Bus::caps_finish_marks`] observed, so a message another writer
+    /// marks meanwhile conflicts instead of being replaced. Returns the outcome.
     pub async fn caps_set(&self, cell: &Capability, reason: &str) -> Result<CapsWrite> {
         cell.check()?;
+        let reason = reason.trim();
         check_reason(reason)?;
         let key = cap_key(&cell.seat, cell.role);
-        self.caps_finish_marks(&key).await?;
-        let msg = self.caps_last(&key).await?;
+        let msg = self.caps_finish_marks(&key).await?;
         if msg.cell.as_ref() == Some(cell) {
             return Ok(CapsWrite::Unchanged(msg.revision));
         }
@@ -228,12 +235,13 @@ impl Bus {
 
     /// One `unset`: finish any marked message on the cell, then delete the cell
     /// with its own mark, log the line and clear the mark. A cell that is already
-    /// gone is not written (guarantee 6). Returns the outcome.
+    /// gone is not written (guarantee 6). The compare-and-set runs on the snapshot
+    /// [`Bus::caps_finish_marks`] observed. Returns the outcome.
     pub async fn caps_unset(&self, seat: &Seat, role: Role, reason: &str) -> Result<CapsWrite> {
+        let reason = reason.trim();
         check_reason(reason)?;
         let key = cap_key(seat, role);
-        self.caps_finish_marks(&key).await?;
-        let msg = self.caps_last(&key).await?;
+        let msg = self.caps_finish_marks(&key).await?;
         if msg.cell.is_none() {
             return Ok(CapsWrite::Unchanged(msg.revision));
         }
@@ -244,6 +252,30 @@ impl Bus {
         let revision = self.caps_purge(&key, msg.revision, Some(&decision)).await?;
         self.caps_finish_marks(&key).await?;
         Ok(CapsWrite::Changed(revision))
+    }
+
+    /// The raw cell write, for a test fixture of an interrupted decision (a stop
+    /// after the write and before the log append, hgl-ai#1069). Library callers
+    /// use [`Bus::caps_set`], which holds the whole step.
+    #[cfg(feature = "integration-tests")]
+    pub async fn caps_update_fixture(
+        &self,
+        cell: &Capability,
+        revision: u64,
+        decision: Option<&CapsDecision>,
+    ) -> Result<u64> {
+        self.caps_update(cell, revision, decision).await
+    }
+
+    /// The raw delete write, for the same test fixture.
+    #[cfg(feature = "integration-tests")]
+    pub async fn caps_purge_fixture(
+        &self,
+        key: &str,
+        revision: u64,
+        decision: Option<&CapsDecision>,
+    ) -> Result<u64> {
+        self.caps_purge(key, revision, decision).await
     }
 }
 
