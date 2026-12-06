@@ -342,7 +342,7 @@ flowchart LR
 | Implementation | Implementor | A `codex/` branch and a pull request. |
 | Ready | Implementor | A `Ready` comment with the exact commit, and `pr-ready`. |
 | Review | Review bot, then a reviewer | A `tier-N` label and review comments. Findings come back as `Sent back`. |
-| Landing | Controller and the gate | The merge and a `Landed` comment. Wrapper pins are updated where needed. The task's directory is removed. |
+| Landing | Controller and the gate | The merge and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |
 
 What you decide: priorities, `needs-owner` questions, and release tags. On

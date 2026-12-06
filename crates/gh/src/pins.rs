@@ -2,9 +2,10 @@
 //! `main`, or the commit a submodule path holds in another pin's new commit (the wrapper pins
 //! the specification and core the compiler builds against, not their own `main`).
 //!
-//! When the pins are current nothing happens. Otherwise an open pin pull request for the new
-//! commit is landed, or one is made: a commit on the wrapper's `main` that changes only the
-//! gitlinks (GitHub's git data API, so no clone is needed), a branch
+//! When no pins are configured, or none of their paths is a submodule on the wrapper's `main`,
+//! nothing happens. When the pins are current nothing happens. Otherwise an open pin pull
+//! request for the new commit is landed, or one is made: a commit on the wrapper's `main` that
+//! changes only the gitlinks (GitHub's git data API, so no clone is needed), a branch
 //! `<branch_prefix><pin_branch>` and a pull request, which then goes through `gh land`.
 
 use std::time::Duration;
@@ -479,6 +480,12 @@ async fn sync_pins<G: Gh>(
     let Some((_, primary, _)) = p.primary().cloned() else {
         return Ok(Synced::Current("no pins configured".into()));
     };
+    if p.have.iter().all(|(_, commit)| commit.is_none()) {
+        return Ok(Synced::Current(format!(
+            "{} has none of the configured submodules",
+            s.wrapper
+        )));
+    }
     if p.current() {
         let stop = match bus {
             Some(b) if !dry_run => unsettled(gh, s, b, &wrapper_head).await?,
@@ -889,6 +896,44 @@ mod tests {
         assert!(
             plan(&s.pins, &[], &[], vec![]).is_err(),
             "a followed repository without its main"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_without_configured_pins_or_submodules_is_current() {
+        let mut s = settings();
+        s.pins.clear();
+        let gh = crate::exec::ReadOnly(FakeGh::default());
+        let r = sync(&gh, &s, None, &PinOpts::default(), true)
+            .await
+            .unwrap();
+        assert!(matches!(&r, Synced::Current(l) if l == "no pins configured"));
+        assert!(gh.0.calls().is_empty());
+
+        let mut s = settings();
+        s.pins.truncate(1);
+        let git_ref = |c: char| json!({"object": {"sha": sha(c)}}).to_string();
+        let gh = crate::exec::ReadOnly(
+            FakeGh::default()
+                .on("hgl-project/git/ref/heads/main", &git_ref('a'))
+                .on("hgl-compiler/git/ref/heads/main", &git_ref('c'))
+                .on(
+                    &format!("hgl-project/contents/hgl-compiler?ref={}", sha('a')),
+                    &json!({"type": "file"}).to_string(),
+                ),
+        );
+        let r = sync(&gh, &s, None, &PinOpts::default(), true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&r, Synced::Current(l) if l == "hgl-project has none of the configured submodules"),
+            "{r:?}"
+        );
+        let calls = gh.0.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.contains("/pulls")),
+            "no pull request lookup or creation: {calls:?}"
         );
     }
 

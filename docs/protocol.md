@@ -926,7 +926,9 @@ GitHub: the wrapper's `main` pins the repository at the record's merge or a desc
 A record is retired only when it says it may go: a valid Merged record (a head and a merge
 of 40 hex digits), every step done, and `PINS` when it owes the pins. Configuration
 requires lower-case repository names. Commands use the lower-case name for records,
-locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
+locks and pins. With no pins configured, or none of their paths present as submodules on the
+wrapper's `main`, `gh pins sync` reports success and opens no pull request.
+`gh land --no-pins` and `gh merge-if-clean` on a pin source
 keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
 current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
 the evidence and retires the record; `gh land` does the same through it. It marks or
