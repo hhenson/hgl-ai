@@ -33,7 +33,10 @@ request=$(jq -nc --arg repo "${TAP_REPO#*/}" \
 response=$(call POST "app/installations/$installation/access_tokens" "$request") ||
   fail "Cannot mint a token for $TAP_REPO."
 token=$(jq -r '.token // empty' <<< "$response")
-[[ $token =~ ^[A-Za-z0-9_]{20,255}$ ]] || fail 'Unexpected installation token.'
+# GitHub's installation tokens: the classic ghs_ shape, or a longer dotted
+# stateless one. Validate first, so a rejected value is never echoed; mask
+# only one that passed.
+[[ $token =~ ^[A-Za-z0-9_.-]{20,4096}$ ]] || fail 'Unexpected installation token.'
 echo "::add-mask::$token"
 jq -e --arg repo "$TAP_REPO" '[.repositories[].full_name] == [$repo]' <<< "$response" >/dev/null ||
   fail "The minted token does not cover $TAP_REPO alone."

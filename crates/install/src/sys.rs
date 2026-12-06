@@ -96,10 +96,6 @@ impl Cmd {
         self.output_limit = limit;
         self
     }
-    #[cfg(test)]
-    pub(crate) fn output_limit(&self) -> u64 {
-        self.output_limit
-    }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
         self
@@ -1240,7 +1236,7 @@ pub(crate) mod fake {
             file_mode(p)
         }
         fn which(&self, name: &str) -> Option<PathBuf> {
-            self.tools.borrow().get(name).cloned()
+            self.which_on(&self.env.path_var, name)
         }
         fn which_on(&self, path_var: &str, name: &str) -> Option<PathBuf> {
             self.tools.borrow().get(name).cloned().filter(|p| {

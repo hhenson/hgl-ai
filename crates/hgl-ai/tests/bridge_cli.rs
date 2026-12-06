@@ -40,12 +40,18 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(tag: &str) -> Scratch {
+        // A process-wide counter keeps concurrent tests apart (hgl-ai#306): a
+        // wall-clock stamp and the pid can coincide for two tests in the same tick.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let p = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("bridge-cli-{tag}-{}-{stamp}", std::process::id()));
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "bridge-cli-{tag}-{}-{stamp}-{n}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&p).unwrap();
         Scratch(p.canonicalize().unwrap())
     }
@@ -725,6 +731,8 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: Some(4),
         headless: false,
@@ -795,7 +803,9 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         20,
         &bridge_log,
         || {
-            let o = hgl(&p, &["--json", "usage", "show"]).output().unwrap();
+            let o = hgl(&p, &["--json", "usage", "show", "--all"])
+                .output()
+                .unwrap();
             serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&o.stdout).is_ok_and(|rec| {
                 rec.runtime == Runtime::Codex && rec.host == "test-host" && !rec.buckets.is_empty()
             })
@@ -962,6 +972,8 @@ fn two_bridges_for_one_seat_only_one_serves() {
                 model: None,
                 effort: None,
             },
+            cost: None,
+            qualities: Vec::new(),
             fallback: vec![],
             memcap_gb: Some(4),
             headless: false,
@@ -1090,6 +1102,8 @@ fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (P
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: Some(4),
         headless: false,
@@ -1490,6 +1504,8 @@ fn pending_review_priority_orders_live_turns() {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: Some(4),
         headless: false,
@@ -1605,6 +1621,8 @@ fn startup_drains_live_backlog_before_dispatch() {
             model: None,
             effort: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: Some(4),
         headless: false,
@@ -1801,6 +1819,8 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
                 role: Role::Controller,
                 headless: true,
                 binding: binding.clone(),
+                cost: None,
+                qualities: Vec::new(),
                 fallback: vec![],
                 memcap_gb: None,
             },
@@ -1809,6 +1829,8 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
                 role: Role::Implementor,
                 headless: false,
                 binding,
+                cost: None,
+                qualities: Vec::new(),
                 fallback: vec![],
                 memcap_gb: None,
             },
@@ -2042,6 +2064,8 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             effort: None,
             profile: None,
         },
+        cost: None,
+        qualities: Vec::new(),
         fallback: vec![],
         memcap_gb: None,
     }];

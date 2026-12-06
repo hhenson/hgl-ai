@@ -11,6 +11,7 @@
 pub mod forgejo;
 pub mod github;
 pub mod http;
+pub mod release_back;
 pub(crate) mod write;
 
 pub use write::{
@@ -605,6 +606,12 @@ pub struct IssueSummary {
     pub state: String,
     pub is_pull_request: bool,
     pub labels: Vec<String>,
+    /// The body as the forge holds it now (an edit after filing replaces it).
+    pub body: Option<String>,
+    /// The author's login.
+    pub author: Option<String>,
+    /// When the issue was filed, as the forge reports it.
+    pub created_at: Option<String>,
 }
 
 /// A comment with the forge's stable id.
@@ -643,6 +650,19 @@ pub struct OpenPull {
     pub branch: String,
     pub head_repo: Option<String>,
     pub draft: bool,
+}
+
+/// Where a pull request's branch lives: what a task lookup needs, without the merge
+/// fields a gate decides on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullSource {
+    pub number: u64,
+    /// `open` or `closed`.
+    pub state: String,
+    pub branch: String,
+    pub head: String,
+    /// `owner/repo` of the head branch; `None` when the forge does not report it.
+    pub head_repo: Option<String>,
 }
 
 /// A pull request with who opened it and where it merges.
@@ -978,6 +998,25 @@ pub trait Forge: Sync {
     /// Read a pull request and verify it matches `number`.
     fn fetch_pr(&self, repo: &str, number: u64)
     -> impl Future<Output = Result<PullRequest>> + Send;
+
+    /// Pull request `number`'s state, branch, head and source repository. A provider whose
+    /// `pulls/N` lacks the merge fields [`Self::fetch_pr`] requires reads only these.
+    fn pull_source(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<PullSource>> + Send {
+        async move {
+            let pr = self.fetch_pr(repo, number).await?;
+            Ok(PullSource {
+                number: pr.number,
+                state: pr.state,
+                branch: pr.branch,
+                head: pr.head,
+                head_repo: pr.head_repo,
+            })
+        }
+    }
 
     /// Current commit SHA of `main`.
     fn main_head(&self, repo: &str) -> impl Future<Output = Result<String>> + Send;
@@ -1447,7 +1486,8 @@ pub fn for_repo<'a, G: Gh>(
         settings.resolved_repo(repo),
         settings.role_credential_for(repo),
     )?
-    .with_landing_mirror(settings.landing_mirror(repo));
+    .with_landing_mirror(settings.landing_mirror(repo))
+    .with_landing_alert(AlertRoute::new(settings, repo));
     Ok(match adapter {
         Adapter::Github(f) => Adapter::Github(f.with_reserve(settings.hold_below)),
         forgejo @ Adapter::Forgejo(_) => forgejo,
@@ -1470,6 +1510,14 @@ impl<'a, G> Adapter<'a, G> {
         match (self, mirror) {
             (Self::Forgejo(f), Some(m)) => Self::Forgejo(f.with_landing_mirror(m)),
             (adapter, _) => adapter,
+        }
+    }
+
+    /// Give the provider where it alerts when the second host fails a landing (FORGE-15).
+    pub fn with_landing_alert(self, route: AlertRoute) -> Self {
+        match self {
+            Self::Forgejo(f) => Self::Forgejo(f.with_landing_alert(route)),
+            adapter => adapter,
         }
     }
 }
@@ -1550,30 +1598,107 @@ pub(crate) async fn alert_unsupported_once(
     let repo_key = s.repo_name(repo);
     let head_key = head.to_ascii_lowercase();
     let id = format!("forge-unsupported/{repo_key}/{number}/{head_key}/{op_id}");
-    match bus.retained_note(Some(&s.controller), 1, &id).await {
+    let text = format!(
+        "[{}] Alert: forge cannot satisfy {op_clean} for {repo_key}#{number} at {}; landing stopped.",
+        s.controller_runtime,
+        crate::short(head),
+    );
+    send_alert_once(bus, &s.controller, &id, text, &repo_key, number, head).await;
+}
+
+/// Send `text` to the alert recipient as a note retained under `id`, unless `id` was sent before.
+/// Best-effort: bus errors are logged and never mask the refusal.
+async fn send_alert_once(
+    bus: &Bus,
+    controller: &hgl_ai_proto::Seat,
+    id: &str,
+    text: String,
+    repo_key: &str,
+    number: u64,
+    head: &str,
+) {
+    match bus.retained_note(Some(controller), 1, id).await {
         Ok(Some(_)) => return,
         Ok(None) => {}
         Err(e) => {
-            tracing::warn!("checking retained forge unsupported alert: {e}");
+            tracing::warn!("checking retained alert: {e}");
             return;
         }
     }
     let mut note = hgl_ai_proto::Note::new(
-        s.controller.clone(),
-        s.controller.clone(),
+        controller.clone(),
+        controller.clone(),
         hgl_ai_proto::Kind::Note,
-        format!(
-            "[{}] Alert: forge cannot satisfy {op_clean} for {repo_key}#{number} at {}; landing stopped.",
-            s.controller_runtime,
-            crate::short(head),
-        ),
+        text,
     );
-    note.repo = Some(repo_key);
+    note.repo = Some(repo_key.to_owned());
     note.issue = number;
     note.head = Some(head.to_owned());
-    if let Err(e) = bus.send_with_id(&note, &id).await {
-        tracing::warn!("sending forge unsupported alert: {e}");
+    if let Err(e) = bus.send_with_id(&note, id).await {
+        tracing::warn!("sending alert: {e}");
     }
+}
+
+/// Where a landing's alert about the second host goes: the controller, and the repository
+/// as the hub names it (FORGE-15).
+#[derive(Clone, Debug)]
+pub struct AlertRoute {
+    controller: hgl_ai_proto::Seat,
+    runtime: String,
+    repo: String,
+}
+
+impl AlertRoute {
+    pub fn new(s: &Settings, repo: &str) -> Self {
+        Self {
+            controller: s.controller.clone(),
+            runtime: s.controller_runtime.clone(),
+            repo: s.repo_name(repo),
+        }
+    }
+
+    /// The alert's id and text: one for each repository, pull request and head, whichever
+    /// step failed. `step` is a fixed phrase naming the step, never a URL or Git's output.
+    pub(crate) fn second_host(
+        &self,
+        number: u64,
+        head: &str,
+        step: &str,
+        moved: Option<bool>,
+    ) -> (String, String) {
+        let id = format!(
+            "forge-second-host/{}/{number}/{}",
+            self.repo,
+            head.to_ascii_lowercase()
+        );
+        let main = match moved {
+            Some(true) => "the forge's main moved to the landing",
+            Some(false) => "the forge's main did not move",
+            // A resumed landing: the staged merge could not be read to compare with it.
+            None => "whether the forge's main moved is not known",
+        };
+        let text = format!(
+            "[{}] Alert: the second host failed for {}#{number} at {}: {step}; {main}; nothing is acknowledged.",
+            self.runtime,
+            self.repo,
+            crate::short(head),
+        );
+        (id, text)
+    }
+}
+
+/// Emit one deduplicated controller alert when the second host did not take a landing
+/// (FORGE-15), for each repository, pull request and head.
+pub(crate) async fn alert_second_host_once(
+    route: &AlertRoute,
+    bus: &Bus,
+    number: u64,
+    head: &str,
+    step: &str,
+    moved: Option<bool>,
+) {
+    let (id, text) = route.second_host(number, head, step, moved);
+    send_alert_once(bus, &route.controller, &id, text, &route.repo, number, head).await;
 }
 
 /// Emit one deduplicated controller alert when the fleet's reads cannot be satisfied
@@ -1648,6 +1773,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         match self {
             Self::Github(f) => f.fetch_pr(repo, number).await,
             Self::Forgejo(f) => f.fetch_pr(repo, number).await,
+        }
+    }
+
+    async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
+        match self {
+            Self::Github(f) => f.pull_source(repo, number).await,
+            Self::Forgejo(f) => f.pull_source(repo, number).await,
         }
     }
 
@@ -2078,6 +2210,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         self.guard.check("reading pull request").await?;
         self.forge.fetch_pr(repo, number).await
+    }
+
+    async fn pull_source(&self, repo: &str, number: u64) -> Result<PullSource> {
+        self.guard.check("reading pull request").await?;
+        self.forge.pull_source(repo, number).await
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {

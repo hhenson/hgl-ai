@@ -63,6 +63,7 @@ fn concurrent_checkouts_share_a_clone() {
                         base: Some("main".into()),
                         issue: 0,
                         shell: false,
+                        slot: None,
                     };
                     let ws = ex.prepare(&c).map_err(|e| format!("{e:?}"))?;
                     assert!(Path::new(&ws.src).join("f.txt").is_file());
@@ -103,6 +104,7 @@ fn every_configured_sdk_reaches_a_step() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let logs = tmp.path().join("logs");
     let opts = Options {
@@ -147,6 +149,7 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let drive = |only: &[&str]| {
         let opts = Options {
@@ -183,6 +186,87 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
     assert_eq!(blocked.steps[0].status, StepStatus::NotRun);
 }
 
+/// hgl-ai#691: rejecting an unknown or wrong-platform step request names the valid
+/// steps for that platform and the exact `hgl-ai build recipe show` command for the
+/// rejected build's repository and revision.
+#[test]
+fn rejected_step_request_lists_valid_steps_and_inspection_command() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_build::summary;
+    use hgl_ai_proto::build::{BuildStatus, NotRunCause, Platform};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let platform = ex.platform();
+    let other_platform = match platform {
+        Platform::Linux => Platform::Macos,
+        Platform::Macos | Platform::Windows => Platform::Linux,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(&format!(
+        "repo = \"hgraph\"\n\
+         [[step]]\nname = \"configure\"\nrun = \"true\"\nplatforms = [\"{platform}\"]\n\
+         [[step]]\nname = \"other-only\"\nrun = \"true\"\nplatforms = [\"{other_platform}\"]\n\
+         [[step]]\nname = \"test\"\nrun = \"true\"\n"
+    ))
+    .unwrap();
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = Meta {
+        repo: "hgraph".into(),
+        recipe_rev: Some(36190),
+        ..Meta::default()
+    };
+    let drive = |only: &[&str]| {
+        let opts = Options {
+            only: Some(only.iter().map(|s| s.to_string()).collect()),
+            log_dir: tmp.path().join("logs"),
+            ..Options::default()
+        };
+        driver::drive(
+            &ex,
+            &ws,
+            &recipe,
+            &meta,
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .summary
+    };
+
+    for requested in ["help", "other-only"] {
+        let rejected = drive(&[requested]);
+        assert_eq!(rejected.status, BuildStatus::NotRun);
+        assert_eq!(rejected.not_run_cause, Some(NotRunCause::InvalidRequest));
+        assert!(rejected.steps.is_empty());
+        let reason = rejected.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains(requested), "{reason}");
+        assert!(
+            reason.contains("hgl-ai build recipe show hgraph --rev 36190"),
+            "{reason}"
+        );
+        let (_, valid_part) = reason
+            .split_once(&format!("valid {platform} steps: "))
+            .unwrap_or_else(|| panic!("missing valid steps in: {reason}"));
+        assert_eq!(valid_part, "configure, test");
+        let text = summary::render(&rejected);
+        assert!(
+            text.contains("hgl-ai build recipe show hgraph --rev 36190"),
+            "{text}"
+        );
+        assert!(text.contains("configure, test"), "{text}");
+    }
+}
+
 /// `Local`, but its dependency fetch fails as a builder without network does, or
 /// (hgl-ai#636) stages the sources asked for under a directory, or stages none.
 struct OfflineFetch {
@@ -190,6 +274,8 @@ struct OfflineFetch {
     fetched: std::sync::atomic::AtomicUsize,
     fetch: Fetch,
     asked: std::sync::Mutex<Vec<String>>,
+    /// The URL its checkout's `origin` answers, or `None` as a plain directory does.
+    origin_url: Option<String>,
 }
 
 enum Fetch {
@@ -222,6 +308,21 @@ impl Executor for OfflineFetch {
         cwd: &str,
         args: &[&str],
     ) -> Result<hgl_ai_build::exec::Out, hgl_ai_build::exec::HostError> {
+        if args == ["remote", "get-url", "origin"] {
+            return Ok(match &self.origin_url {
+                Some(url) => hgl_ai_build::exec::Out {
+                    ok: true,
+                    code: Some(0),
+                    stdout: format!("{url}\n"),
+                    stderr: String::new(),
+                },
+                None => hgl_ai_build::exec::Out {
+                    code: Some(128),
+                    stderr: "fatal: No such remote 'origin'".into(),
+                    ..Default::default()
+                },
+            });
+        }
         self.inner.git(cwd, args)
     }
     fn prepare(
@@ -303,8 +404,11 @@ impl Executor for OfflineFetch {
     ) -> Result<(), hgl_ai_build::exec::HostError> {
         self.inner.cleanup(ws)
     }
-    fn clean_all(&self) -> Result<(), hgl_ai_build::exec::HostError> {
-        self.inner.clean_all()
+    fn clean_all(
+        &self,
+        keep: &std::collections::BTreeSet<String>,
+    ) -> Result<(), hgl_ai_build::exec::HostError> {
+        self.inner.clean_all(keep)
     }
     fn cargo_cache_slots(&self) -> Result<Vec<String>, hgl_ai_build::exec::HostError> {
         self.inner.cargo_cache_slots()
@@ -348,6 +452,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         fetched: Default::default(),
         fetch: Fetch::Offline,
         asked: Default::default(),
+        origin_url: None,
     };
     let ws = Workspace {
         src: src.display().to_string(),
@@ -356,6 +461,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let opts = Options {
         log_dir: tmp.path().join("logs"),
@@ -402,6 +508,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         fetched: Default::default(),
         fetch: Fetch::CacheMiss,
         asked: Default::default(),
+        origin_url: None,
     };
     let ws = Workspace {
         src: src.display().to_string(),
@@ -410,6 +517,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let recipe = hgl_ai_build::Recipe::parse(
         "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = 'cargo test --locked'\npaths = [\"other/**\"]\nmemcap_gb = 1\n",
@@ -440,6 +548,133 @@ fn a_full_gate_build_runs_the_gate_preflight() {
         Some(hgl_ai_build::store::CARGO_CACHE_MISS)
     );
     assert!(d.summary.steps.is_empty());
+}
+
+/// hgl-ai#887: a local run selects a recipe by repository, but its checkout is the
+/// caller's. Another repository's checkout is not run: a compiler recipe in a core
+/// checkout would fail on core's missing manifest and be recorded as a compiler test
+/// failure. The verdict is `not-run` and names both repositories.
+#[test]
+fn a_recipe_is_not_run_in_another_repositorys_checkout() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // A checkout is its repository's top level (hgl-ai#1196); the fake names its origin.
+    git(&src, &["init", "--quiet"]);
+    let ex = OfflineFetch {
+        inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
+        fetched: Default::default(),
+        // If the diagnosis is missing, the fetch passes and the step runs (and fails).
+        fetch: Fetch::NoSources,
+        asked: Default::default(),
+        origin_url: Some("https://forge.example.test/owner/hgl_core.git".into()),
+    };
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"hgl-compiler\"\n[[step]]\nname = \"fmt\"\nrun = \"test -f Cargo.toml\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "hgl-compiler".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let s = d.summary;
+    assert_eq!(
+        s.status,
+        BuildStatus::NotRun,
+        "{}",
+        s.reason.as_deref().unwrap_or_default()
+    );
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-compiler"), "{reason}");
+}
+
+/// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
+/// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
+/// The enclosing repository's origin names another repository, and the recipe still runs.
+#[test]
+fn a_plain_directory_inside_another_repository_runs_its_recipe() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let outer = tmp.path().join("outer");
+    let src = outer.join("target/tmp/src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&outer, &["init", "--quiet"]);
+    git(
+        &outer,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl_core.git",
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "demo".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(
+        d.summary.status,
+        BuildStatus::Pass,
+        "{:?}",
+        d.summary.reason
+    );
+    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].
@@ -507,6 +742,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             fetched: Default::default(),
             fetch,
             asked: Default::default(),
+            origin_url: None,
         };
         let ws = Workspace {
             src: src.display().to_string(),
@@ -515,6 +751,7 @@ fn a_step_reads_the_sources_it_needs_from_the_fetch() {
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let logs = tmp.path().join("logs");
         let opts = Options {
@@ -624,6 +861,7 @@ fn artifacts_are_regular_files_opened_within_the_workspace() {
             job: daemon.then(|| job.display().to_string()),
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let dest = root.path().join(format!("collected-{daemon}"));
         let saved = ex.collect(&ws, ".", &patterns, &env, &dest, &Cancel::default());
@@ -754,6 +992,7 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         base: None,
         issue: 0,
         shell: false,
+        slot: None,
     };
     assert!(
         matches!(remote.prepare(&checkout), Err(Prep::NotRun(reason)) if reason.contains("native macOS"))
@@ -765,6 +1004,7 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     assert_eq!(
         remote.shell(&ws, &[]).unwrap_err().kind(),

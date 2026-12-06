@@ -1036,7 +1036,7 @@ async fn expired_restart_and_empty_probe_tips_cannot_overwrite_recreated_success
             kv.entry("req.u.r1").await.unwrap().is_none()
         })
         .await;
-        hub.restart_same_port();
+        hub.restart();
 
         let proxy = SlowAck::start(&hub.url).await;
         let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
@@ -3139,7 +3139,7 @@ async fn same_store_restart_recreates_fire_stream_and_consumers_but_keeps_kv(lay
         .clone();
 
     // The same store, a new server: a hub restart.
-    hub.restart_graceful_same_port();
+    hub.restart_graceful();
     hub.as_role(HubRole::Admin)
         .await
         .provision_timer(&call_users, &mut |_| {})

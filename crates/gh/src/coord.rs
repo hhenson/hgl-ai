@@ -459,6 +459,8 @@ where
     let mut last_backlog: Option<Instant> = None;
     let mut last_intake: Option<Instant> = None;
     loop {
+        // A round finishes before a stop for a replaced binary (hgl-ai#1136).
+        let unit = hgl_ai_bus::upgrade::work().unit().await;
         let now = Utc::now();
         let mut hold = match bus {
             Some(b) => match b.state_get(state::KEY_HOLD).await {
@@ -489,6 +491,7 @@ where
             let until = table::parse_time(h.split_whitespace().next().unwrap_or(""))
                 .and_then(|t| (t - now).to_std().ok())
                 .unwrap_or(o.interval);
+            drop(unit);
             tokio::time::sleep(until.min(o.interval).max(Duration::from_secs(30))).await;
             continue;
         }
@@ -721,6 +724,7 @@ where
         if o.once {
             return Ok(());
         }
+        drop(unit);
         tokio::time::sleep(o.interval).await;
     }
 }

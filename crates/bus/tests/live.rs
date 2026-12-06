@@ -117,11 +117,12 @@ impl Hub {
         self.url = self.inner.url().to_string();
     }
 
-    /// Gracefully stop the hub and start it again on the same port and store (TIMER-20's
-    /// same-store restart: the file streams and buckets keep their keys; memory streams
-    /// and their consumers are gone).
-    fn restart_graceful_same_port(&mut self) {
-        self.inner.restart_graceful_same_port();
+    /// Gracefully stop the hub and start it again on the same store and a fresh port, for
+    /// a test that connects again after the restart (hgl-ai#196; TIMER-20's same-store
+    /// restart: the file streams and buckets keep their keys; memory streams and their
+    /// consumers are gone).
+    fn restart_graceful(&mut self) {
+        self.inner.restart_graceful();
         self.url = self.inner.url().to_string();
     }
 
@@ -231,6 +232,7 @@ fn usage(host: &str, observed_at: &str) -> hgl_ai_proto::UsageRecord {
         }],
         limit_reached: None,
         unparsed: vec![],
+        replaced_by: None,
     }
 }
 

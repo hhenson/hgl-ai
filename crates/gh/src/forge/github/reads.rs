@@ -81,6 +81,12 @@ pub(super) async fn issue<G: Gh>(
         state: state.to_owned(),
         is_pull_request: v.get("pull_request").is_some_and(|p| !p.is_null()),
         labels,
+        body: v["body"].as_str().map(String::from),
+        author: v
+            .pointer("/user/login")
+            .and_then(Value::as_str)
+            .map(String::from),
+        created_at: v["created_at"].as_str().map(String::from),
     }))
 }
 

@@ -4,6 +4,12 @@
 //! directory of its own, runs the recipe, keeps the summary in `HGL_BUILD/run.<id>`,
 //! sends the `receipt`, and removes the checkout. It advertises itself in
 //! `HGL_HOSTS/builder.<label>` with its health, and honours `drain` and `retire`.
+//!
+//! Handover (hgl-ai#1122): on SIGHUP a lane takes no new job, gives the label's hub lease
+//! and host lock to the incoming builder, finishes its running builds (stopping them at
+//! the deadline) and ends. The incoming one waits for the lock, leaves the outgoing one's
+//! runs, job directories and cache slots alone ([`crate::live`]), and takes at most
+//! `concurrency` minus the outgoing one's running builds.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -12,15 +18,17 @@ use std::time::Duration;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
+use hgl_ai_bus::upgrade::fired;
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, BuilderRecord, StepStatus, Summary, verdict_platform,
+    BuildJob, BuildStatus, BuilderRecord, SlotUse, StepStatus, Summary, verdict_platform,
 };
 use hgl_ai_proto::{Kind, Seat, utc_now_stamp};
 use tokio::sync::{Notify, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
-use crate::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Probe, Workspace, ssh};
+use crate::exec::{Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Workspace, ssh};
+use crate::live::{self, Live};
 use crate::store;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
@@ -83,7 +91,7 @@ pub struct Lane {
     gate: Mutex<Gate>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
-    stale: Mutex<Vec<(Workspace, Option<Lease>)>>,
+    stale: Mutex<Vec<Stale>>,
     /// One stale cleanup pass at a time.
     stale_pass: tokio::sync::Mutex<()>,
     /// Job directories of builds running now; no cleanup touches them.
@@ -98,6 +106,14 @@ pub struct Lane {
     power_writer: tokio::sync::Mutex<()>,
     power_awake: AtomicBool,
     active_jobs: Mutex<Vec<ActiveBuild>>,
+    /// The runs of this lane's builder processes on this host (hgl-ai#1122).
+    pub runs: Arc<Live>,
+    /// The outgoing builder process still running jobs of this lane: its PID and jobs.
+    outgoing: Mutex<Option<(u32, u32)>>,
+    /// This process handed the lane over: it takes no job and writes no record.
+    handed_over: AtomicBool,
+    /// The handover deadline passed: builds stopped now end `stopped`, not queued again.
+    expired: AtomicBool,
 }
 
 impl Lane {
@@ -116,7 +132,6 @@ impl Lane {
             proxy: None,
             conn: None,
             kick: None,
-            logs,
             busy: AtomicU32::new(0),
             cleaned: AtomicBool::new(false),
             gate: Mutex::new(Gate::Active),
@@ -133,6 +148,11 @@ impl Lane {
             power_writer: Default::default(),
             power_awake: AtomicBool::new(true),
             active_jobs: Default::default(),
+            runs: Live::new(&logs),
+            outgoing: Mutex::new(None),
+            handed_over: AtomicBool::new(false),
+            expired: AtomicBool::new(false),
+            logs,
         }
     }
 
@@ -142,6 +162,10 @@ impl Lane {
         bus: &Bus,
         event: PowerEvent,
     ) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
+        if self.handed_over.load(Ordering::SeqCst) {
+            // The incoming builder holds the presence now; this one only finishes.
+            return Ok(hgl_ai_proto::Power::Awake);
+        }
         if let Some((host, portable)) = &self.main_node {
             bus.main_event(
                 host,
@@ -242,6 +266,36 @@ impl Lane {
         self.busy.load(Ordering::SeqCst)
     }
 
+    /// The outgoing builder process of this lane, while one runs jobs: PID and jobs.
+    pub fn outgoing(&self) -> Option<(u32, u32)> {
+        *self.outgoing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Reread the outgoing builder's runs; once it has none, never again (it takes no
+    /// new job). `force` reads even when none was seen (at the lane's start).
+    fn refresh_outgoing(&self, force: bool) {
+        if !force && self.outgoing().is_none() {
+            return;
+        }
+        let seen = match self.runs.others() {
+            Ok(o) => o.outgoing(),
+            Err(e) => {
+                tracing::warn!(builder = %self.label, "reading the running builds of this host: {e}");
+                return;
+            }
+        };
+        let mut g = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_some() && seen.is_none() {
+            tracing::info!(builder = %self.label, "the outgoing builder finished its builds");
+        }
+        *g = seen;
+    }
+
+    /// Builds running for this lane on this host: this process's and the outgoing one's.
+    fn load(&self) -> u32 {
+        self.busy() + self.outgoing().map_or(0, |(_, jobs)| jobs)
+    }
+
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         BuilderRecord {
@@ -271,10 +325,18 @@ impl Lane {
             }
             .to_string(),
             slots: self.slots,
-            busy: self.busy(),
+            busy: self.load(),
+            change_slots: self
+                .cargo_cache
+                .as_ref()
+                .map(|cache| cache.change_slots())
+                .unwrap_or_default(),
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             updated_at: utc_now_stamp(),
+            outgoing: self
+                .outgoing()
+                .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
         }
     }
 }
@@ -286,11 +348,18 @@ pub struct Settings {
     pub clone_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
     pub toolchains: Vec<String>,
     pub heartbeat: Duration,
-    /// Why the startup probe was denied. Gate builds stop before the recipe (BUILD-15).
+    /// Why the startup probe was denied (BUILD-15). With a denial no lane starts
+    /// ([`require_builder_role`], BUILD-16).
     pub verdict_write_denial: Option<String>,
     /// Asks GitHub whether a pull request is merged or closed, so its verdict keys may go;
     /// `None`: they go only by age.
     pub pr_ended: Option<store::PrEnded>,
+    /// Started as the incoming builder of a handover (its service manager's): wait for the
+    /// outgoing process to give up a label's host lock instead of refusing to start.
+    pub wait_for_outgoing: bool,
+    /// How long running builds may take after a handover is requested; `None`: the longest
+    /// step `time` of the recipes the lanes serve ([`handover_timeout`]).
+    pub handover_timeout: Option<Duration>,
 }
 
 /// Run the lanes until `shutdown` turns true; then cancel running builds (their remote
@@ -302,6 +371,72 @@ pub async fn serve(
     settings: Settings,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
+    let (_never, handover) = watch::channel(false);
+    let (_never_drain, drain) = watch::channel(false);
+    serve_with(bus, lanes, settings, shutdown, handover, drain).await
+}
+
+/// [`serve`], and hand the lanes over when `handover` turns true (SIGHUP, hgl-ai#1122):
+/// take no new job, give each label to the incoming builder, finish the running builds by
+/// the deadline, and return `Ok`.
+pub async fn serve_with_handover(
+    bus: Arc<Bus>,
+    lanes: Vec<Arc<Lane>>,
+    settings: Settings,
+    shutdown: watch::Receiver<bool>,
+    handover: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
+    let (_never, drain) = watch::channel(false);
+    serve_with(bus, lanes, settings, shutdown, handover, drain).await
+}
+
+/// [`serve`], and once `drain` turns true take no new job, let the running ones finish
+/// and publish, then stop as on `shutdown` (hgl-ai#1136: a replaced binary restarts the
+/// builder between jobs, never mid-job). A `shutdown` while draining still cancels them.
+pub async fn serve_draining(
+    bus: Arc<Bus>,
+    lanes: Vec<Arc<Lane>>,
+    settings: Settings,
+    shutdown: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
+    let (_never, handover) = watch::channel(false);
+    serve_with(bus, lanes, settings, shutdown, handover, drain).await
+}
+
+/// [`serve_with_handover`] and [`serve_draining`] in one: a handover (SIGHUP) and a drain
+/// (a replaced binary the service manager cannot hand over). A handover requested while
+/// draining keeps the running builds and hands the label over.
+pub async fn serve_with(
+    bus: Arc<Bus>,
+    lanes: Vec<Arc<Lane>>,
+    settings: Settings,
+    shutdown: watch::Receiver<bool>,
+    mut handover: watch::Receiver<bool>,
+    drain: watch::Receiver<bool>,
+) -> Result<(), ServiceError> {
+    // Before any lease, executor or write (BUILD-16).
+    require_builder_role(settings.verdict_write_denial.as_deref())?;
+    let (deadline_tx, deadline) = watch::channel(Handing::No);
+    let announce = {
+        let (bus, timeout) = (bus.clone(), settings.handover_timeout);
+        let platforms: Vec<_> = lanes.iter().map(|l| l.exec.platform()).collect();
+        tokio::spawn(async move {
+            if handover.wait_for(|h| *h).await.is_err() {
+                return;
+            }
+            let _ = deadline_tx.send(Handing::Requested);
+            let timeout = match timeout {
+                Some(t) => t,
+                None => handover_timeout(&bus, &platforms).await,
+            };
+            tracing::info!(
+                ?timeout,
+                "handover requested: taking no new job; finishing running builds"
+            );
+            let _ = deadline_tx.send(Handing::Until(tokio::time::Instant::now() + timeout));
+        })
+    };
     // One lane that cannot serve ends them all, with its error, so that the service
     // manager restarts the whole builder (no lane left dead beside the others).
     let (stop_all, all_rx) = watch::channel(false);
@@ -319,7 +454,8 @@ pub async fn serve(
     let mut tasks = tokio::task::JoinSet::new();
     for lane in lanes {
         let (bus, settings, rx) = (bus.clone(), settings.clone(), all_rx.clone());
-        tasks.spawn(async move { lane_loop(bus, lane, settings, rx).await });
+        let (deadline, drain) = (deadline.clone(), drain.clone());
+        tasks.spawn(async move { lane_loop(bus, lane, settings, rx, deadline, drain).await });
     }
     let mut first_err = None;
     while let Some(t) = tasks.join_next().await {
@@ -335,18 +471,67 @@ pub async fn serve(
         }
     }
     forward.abort();
+    announce.abort();
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
     }
 }
 
+/// Whether a handover was requested, and the running builds' deadline once known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handing {
+    No,
+    Requested,
+    Until(tokio::time::Instant),
+}
+
+/// The default handover deadline: the longest step `time` of the active recipes, for the
+/// platforms the lanes build (a recipe's default where a step names none); the recipe
+/// default when no recipe can be read.
+pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platform]) -> Duration {
+    let fallback =
+        hgl_ai_config::parse_duration(crate::recipe::DEFAULT_TIME).expect("a valid default");
+    let keys = match bus.build_keys("recipe.").await {
+        Ok(k) => k,
+        Err(e) => {
+            tracing::warn!("reading the recipes for the handover deadline: {e}");
+            return fallback;
+        }
+    };
+    let mut longest = None;
+    for key in keys {
+        let repo = &key["recipe.".len()..];
+        let Ok(Some(stored)) = store::recipe_get(bus, repo, None).await else {
+            continue;
+        };
+        for p in platforms {
+            for step in stored.recipe.plan(*p, None).unwrap_or_default() {
+                longest = longest.max(Some(step.time_limit()));
+            }
+        }
+    }
+    longest.unwrap_or(fallback)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
     #[error(transparent)]
     Bus(#[from] hgl_ai_bus::BusError),
+    /// The hub user may not write `HGL_VERDICTS` (docs/build.md BUILD-16).
+    #[error("no lane starts without the `builder` hub role: {0}")]
+    NoBuilderRole(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// BUILD-16: a lane serves only with a hub user that may write `HGL_VERDICTS`, the probe
+/// of BUILD-15 (`denial`, `None` when it passed). A hub with one shared token passes.
+pub fn require_builder_role(denial: Option<&str>) -> Result<(), ServiceError> {
+    match denial {
+        Some(reason) => Err(ServiceError::NoBuilderRole(reason.to_string())),
+        None => Ok(()),
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -360,50 +545,88 @@ async fn lane_loop(
     lane: Arc<Lane>,
     settings: Settings,
     outer: watch::Receiver<bool>,
+    mut handing: watch::Receiver<Handing>,
+    mut drain: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
-    // One builder per label, before anything is cleaned, connected or fetched: a `flock`
-    // on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
+    // One builder takes a label's jobs, before anything is cleaned, connected or fetched:
+    // a `flock` on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
+    // An outgoing builder (hgl-ai#1122) gives back the lease first, then the `flock`.
     let lock_path = lane.logs.with_extension("lock");
-    let _flock = match crate::lock::FileLock::try_lock(&lock_path) {
-        Ok(Some(l)) => l,
-        Ok(None) => {
-            return Err(ServiceError::Other(format!(
-                "builder {} already runs on this host (it holds {})",
-                lane.label,
-                lock_path.display()
-            )));
-        }
-        Err(e) => {
-            return Err(ServiceError::Other(format!(
-                "builder {}: locking {}: {e}",
-                lane.label,
-                lock_path.display()
-            )));
+    let mut waiting = false;
+    let flock = loop {
+        match crate::lock::FileLock::try_lock(&lock_path) {
+            Ok(Some(l)) => break l,
+            Ok(None) if settings.wait_for_outgoing => {
+                if !waiting {
+                    tracing::info!(builder = %lane.label, "waiting for the outgoing builder of this host to hand the label over");
+                    waiting = true;
+                }
+                let mut outer = outer.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = outer.wait_for(|s| *s) => return Ok(()),
+                    _ = handing.wait_for(|h| *h != Handing::No) => return Ok(()),
+                }
+            }
+            Ok(None) => {
+                return Err(ServiceError::Other(format!(
+                    "builder {} already runs on this host (it holds {})",
+                    lane.label,
+                    lock_path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(ServiceError::Other(format!(
+                    "builder {}: locking {}: {e}",
+                    lane.label,
+                    lock_path.display()
+                )));
+            }
         }
     };
+    lane.refresh_outgoing(true);
+    if let Some((pid, jobs)) = lane.outgoing() {
+        tracing::info!(builder = %lane.label, "taking the label over from PID {pid}, which finishes {jobs} builds");
+    }
     let host = lane.proxy.clone().unwrap_or_else(|| lane.label.clone());
     let lease_name = lease_key(&lane.label);
     // `<host> pid <pid> (builder) id <host-id>` (PROTO-6): a host that shares the label
     // by mistake has another id and is never taken over.
     let holder = hgl_ai_bridge::holder::holder(&host, &lane.host_id, "builder");
-    let lease = match bus.lock_acquire(&lease_name, &holder).await {
-        Ok(l) => l,
-        // A builder of this host that is gone: this process holds the host's lock.
-        Err(hgl_ai_bus::BusError::Held { holder: old, .. })
-            if hgl_ai_bridge::holder::dead_own(&old, &host, &lane.host_id) =>
-        {
-            bus.lock_take_over(&lease_name, &holder, &old).await?
+    let lease = loop {
+        match bus.lock_acquire(&lease_name, &holder).await {
+            Ok(l) => break l,
+            // A builder of this host that is gone: this process holds the host's lock.
+            Err(hgl_ai_bus::BusError::Held { holder: old, .. })
+                if hgl_ai_bridge::holder::dead_own(&old, &host, &lane.host_id) =>
+            {
+                break bus.lock_take_over(&lease_name, &holder, &old).await?;
+            }
+            // The outgoing builder of this host, whose release went unanswered: the lease
+            // expires unless it is refreshed, which that builder no longer does.
+            Err(hgl_ai_bus::BusError::Held { holder: old, .. })
+                if settings.wait_for_outgoing && same_host(&old, &host, &lane.host_id) =>
+            {
+                tracing::info!(builder = %lane.label, "waiting for {old} to give back the lease");
+                let mut outer = outer.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = outer.wait_for(|s| *s) => return Ok(()),
+                    _ = handing.wait_for(|h| *h != Handing::No) => return Ok(()),
+                }
+            }
+            Err(hgl_ai_bus::BusError::Held {
+                holder: old, since, ..
+            }) => {
+                return Err(ServiceError::Other(format!(
+                    "builder {} is served by {old} since {since}",
+                    lane.label
+                )));
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(hgl_ai_bus::BusError::Held {
-            holder: old, since, ..
-        }) => {
-            return Err(ServiceError::Other(format!(
-                "builder {} is served by {old} since {since}",
-                lane.label
-            )));
-        }
-        Err(e) => return Err(e.into()),
     };
+    tracing::info!(builder = %lane.label, "serving the label");
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
@@ -424,15 +647,22 @@ async fn lane_loop(
     let deadline = max_age / 2;
     let lease = Arc::new(tokio::sync::Mutex::new(Some(lease)));
     let lost: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    // Stops this lane: the service's shutdown, or the lease lost.
+    // Stops this lane taking jobs: the service's shutdown, a handover, or the lease lost.
     let (stop_tx, mut shutdown) = watch::channel(false);
+    let handover = Arc::new(AtomicBool::new(false));
     let forward = {
-        let (mut outer, tx) = (outer, stop_tx.clone());
+        let (mut outer, tx) = (outer.clone(), stop_tx.clone());
+        let (mut handing, handover) = (handing.clone(), handover.clone());
         tokio::spawn(async move {
-            while !*outer.borrow() {
-                if outer.changed().await.is_err() {
-                    break;
-                }
+            tokio::select! {
+                _ = async {
+                    while !*outer.borrow() {
+                        if outer.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => {}
+                _ = requested(&mut handing) => handover.store(true, Ordering::SeqCst),
             }
             let _ = tx.send(true);
         })
@@ -486,7 +716,7 @@ async fn lane_loop(
         })
     };
     let (conn_stop_tx, conn_stop) = watch::channel(false);
-    let supervisor = match (&lane.conn, &lane.kick) {
+    let mut supervisor = match (&lane.conn, &lane.kick) {
         (Some(c), Some(k)) => Some(tokio::spawn(ssh::supervise(
             c.clone(),
             settings.heartbeat,
@@ -525,7 +755,16 @@ async fn lane_loop(
                     // Leftovers of an earlier run of this builder, before any job is taken.
                     let l = lane.clone();
                     match blocking(move || -> Result<(), crate::exec::HostError> {
-                        l.exec.clean_all()?;
+                        // An outgoing builder's job directories are live (hgl-ai#1122); it
+                        // adds none while this holds the gate.
+                        let io = |e: std::io::Error| {
+                            crate::exec::HostError::Failed(format!(
+                                "this host's running builds: {e}"
+                            ))
+                        };
+                        let _gate = l.runs.gate().map_err(io)?;
+                        let keep = l.runs.others().map_err(io)?.dirs;
+                        l.exec.clean_all(&keep)?;
                         if let Some(cache) = &l.cargo_cache {
                             cache.clean(l.exec.as_ref())?;
                         }
@@ -555,9 +794,7 @@ async fn lane_loop(
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                     }
                 }
-                if settings.verdict_write_denial.is_none()
-                    && beat.is_multiple_of(VERDICT_SWEEP_EVERY)
-                {
+                if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
                     let now = chrono::Utc::now().timestamp();
                     let age = VERDICT_KEEP_DAYS * 86_400;
                     match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
@@ -570,6 +807,7 @@ async fn lane_loop(
                 }
                 was_reachable = reachable;
                 beat = beat.wrapping_add(1);
+                lane.refresh_outgoing(false);
                 if lost.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     // The record is the new holder's now.
                     break;
@@ -578,7 +816,7 @@ async fn lane_loop(
                     lane.power_event(&bus, PowerEvent::Heartbeat)
                         .await
                         .map(drop)
-                } else if gate == Gate::Retired && lane.busy() == 0 {
+                } else if gate == Gate::Retired && lane.load() == 0 {
                     bus.builder_del(&lane.label).await
                 } else {
                     bus.builder_put(&lane.record()).await
@@ -623,26 +861,30 @@ async fn lane_loop(
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
     while let Some(inbox) = inbox.as_mut() {
-        if *shutdown.borrow() {
+        if *shutdown.borrow() || *drain.borrow() {
             break;
         }
         while jobs.try_join_next().is_some() {}
+        lane.refresh_outgoing(false);
+        // With the outgoing builder's running builds: `concurrency` for both processes.
         let open = lane.power_awake.load(Ordering::SeqCst)
             && lane.cleaned.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
             && lane.reachable()
-            && lane.busy() < lane.slots;
+            && lane.load() < lane.slots;
         if !open {
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 _ = idle.notified() => {}
                 _ = shutdown.changed() => {}
+                () = fired(&mut drain) => {}
             }
             continue;
         }
         let got = tokio::select! {
             r = inbox.fetch(1, Duration::from_secs(2)) => r,
             _ = shutdown.changed() => continue,
+            () = fired(&mut drain) => continue,
         };
         let deliveries = match got {
             Ok(d) => d,
@@ -657,7 +899,6 @@ async fn lane_loop(
                 // `landed` or `closed`: a hint, never proof (notes are not authenticated,
                 // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
                 if d.note.kind.ends_task()
-                    && settings.verdict_write_denial.is_none()
                     && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
                     && d.note.issue > 0
                 {
@@ -725,6 +966,19 @@ async fn lane_loop(
                 let _ = d.nak(Duration::from_secs(15)).await;
                 continue;
             }
+            // Held on this host's disk while it runs: an incoming builder leaves it alone.
+            let run = match lane.runs.register(&job.id) {
+                Ok(r) => Arc::new(Mutex::new(r)),
+                Err(e) => {
+                    tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
+                    running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job.id);
+                    let _ = d.nak(Duration::from_secs(15)).await;
+                    continue;
+                }
+            };
             if lane.sleep_grace.is_some() {
                 lane.active_jobs
                     .lock()
@@ -742,6 +996,7 @@ async fn lane_loop(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&job.id);
+                    drop(run);
                     let _ = d.nak(Duration::from_secs(5)).await;
                     continue;
                 }
@@ -769,23 +1024,12 @@ async fn lane_loop(
                 // publish that result, build nothing again.
                 let out = match claim {
                     Claim::Saved(s) => JobOutcome::Publish(s),
-                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel, d.seq).await,
+                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run).await,
                 };
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
                 let published = match &out {
-                    JobOutcome::Publish(s) => {
-                        finish(
-                            &bus,
-                            &lane,
-                            &job,
-                            s,
-                            &cancel,
-                            d.seq,
-                            settings.verdict_write_denial.is_none(),
-                        )
-                        .await
-                    }
+                    JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
                     JobOutcome::Done => true,
                     JobOutcome::Retry => false,
                 };
@@ -806,25 +1050,55 @@ async fn lane_loop(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|j| j.seq != d.seq);
+                drop(run);
                 lane.busy.fetch_sub(1, Ordering::SeqCst);
                 idle.notify_one();
             });
         }
     }
-    // Shutdown: stop running builds; they clean up and return their jobs.
-    for c in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
-        c.cancel();
+    // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
+    // shutdown (or a lost lease) comes before they do; a handover keeps them running.
+    if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
+        tracing::info!(builder = %lane.label, running = jobs.len(), "draining: finishing running builds");
+        loop {
+            tokio::select! {
+                j = jobs.join_next() => if j.is_none() { break },
+                _ = shutdown.changed() => break,
+            }
+        }
     }
-    while jobs.join_next().await.is_some() {}
+    let handing_over = handover.load(Ordering::SeqCst)
+        && fatal.is_none()
+        && lost.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && log_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+    if handing_over {
+        // From here the incoming builder speaks for the label: no presence, no record,
+        // and the borrowers' link to an SSH master is its to set.
+        lane.handed_over.store(true, Ordering::SeqCst);
+        if let Some(conn) = &lane.conn {
+            conn.retire_link();
+        }
+    } else {
+        // Shutdown: stop running builds; they clean up and return their jobs.
+        for c in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            c.cancel();
+        }
+        while jobs.join_next().await.is_some() {}
+    }
     if let Some(log_server) = log_server {
         log_server.abort();
         let _ = log_server.await;
     }
     hb.abort();
     let _ = hb.await;
-    let _ = conn_stop_tx.send(true);
-    if let Some(s) = supervisor {
-        let _ = s.await;
+    if !handing_over {
+        let _ = conn_stop_tx.send(true);
+        if let Some(s) = &mut supervisor {
+            let _ = s.await;
+        }
     }
     refresher.abort();
     let _ = refresher.await;
@@ -839,6 +1113,9 @@ async fn lane_loop(
             }
             if lane.sleep_grace.is_some() {
                 bus.power_exit(&lane.power_id).await
+            } else if handing_over {
+                // The label stays `active`: the incoming builder rewrites its record.
+                Ok(())
             } else {
                 bus.builder_del(&lane.label).await
             }
@@ -853,6 +1130,17 @@ async fn lane_loop(
             }
         }
         let _ = tokio::time::timeout(bounded, l.release()).await;
+    }
+    if handing_over {
+        // The lease went first: the incoming builder takes the label with this lock.
+        drop(flock);
+        finish_handed_over(&lane, &mut jobs, &running, outer, handing).await;
+        let _ = conn_stop_tx.send(true);
+        if let Some(s) = supervisor {
+            let _ = s.await;
+        }
+    } else {
+        drop(flock);
     }
     forward.abort();
     if let Some(why) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -873,6 +1161,67 @@ async fn lane_loop(
     }
 }
 
+/// Until a handover is requested; never when nobody can request one any more.
+async fn requested(handing: &mut watch::Receiver<Handing>) {
+    if handing.wait_for(|h| *h != Handing::No).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Whether lease `holder` names a builder of this host (label `host`, host id `id`).
+fn same_host(holder: &str, host: &str, id: &str) -> bool {
+    holder.starts_with(&format!("{host} pid "))
+        && holder.contains(" (builder) ")
+        && holder.ends_with(&format!(" id {id}"))
+}
+
+/// After a lane is handed over: its running builds finish. At the deadline they are
+/// stopped and end `stopped` (the sender may run them again); on a shutdown they are
+/// stopped and their jobs go back to the inbox.
+async fn finish_handed_over(
+    lane: &Lane,
+    jobs: &mut tokio::task::JoinSet<()>,
+    running: &Mutex<std::collections::BTreeMap<String, Cancel>>,
+    mut outer: watch::Receiver<bool>,
+    mut handing: watch::Receiver<Handing>,
+) {
+    let stop_all = || {
+        let running = running.lock().unwrap_or_else(|e| e.into_inner());
+        for c in running.values() {
+            c.cancel();
+        }
+        running.len()
+    };
+    tracing::info!(builder = %lane.label, "handed over; finishing {} running builds", jobs.len());
+    let (mut stopping, mut announced) = (false, true);
+    loop {
+        let until = match *handing.borrow() {
+            Handing::Until(t) => Some(t),
+            _ => None,
+        };
+        tokio::select! {
+            j = jobs.join_next() => if j.is_none() { break },
+            _ = async move {
+                match until {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            }, if !stopping => {
+                lane.expired.store(true, Ordering::SeqCst);
+                let n = stop_all();
+                tracing::warn!(builder = %lane.label, "the handover deadline passed: stopping {n} running builds");
+                stopping = true;
+            }
+            r = handing.changed(), if announced => announced = r.is_ok(),
+            _ = outer.wait_for(|s| *s), if !stopping => {
+                let n = stop_all();
+                tracing::info!(builder = %lane.label, "stopping: cancelling {n} running builds");
+                stopping = true;
+            }
+        }
+    }
+}
+
 /// Before taking new jobs under the lane lease, distinguish its old jobs from
 /// foreground builds on the same host. Older summaries left a local request
 /// or a queued revision on the hub.
@@ -881,9 +1230,13 @@ async fn abandon_runs(
     lane: &Lane,
     lease: &tokio::sync::Mutex<Option<hgl_ai_bus::Lease>>,
 ) -> Result<(), store::StoreError> {
+    // An outgoing builder's runs are live (hgl-ai#1122), whatever the hub says.
+    let others = lane.runs.others().map_err(|e| {
+        store::StoreError::Other(format!("reading this host's running builds: {e}"))
+    })?;
     for key in bus.build_keys("run.").await? {
         let id = &key["run.".len()..];
-        if hgl_ai_proto::build::check_build_id(id).is_err() {
+        if hgl_ai_proto::build::check_build_id(id).is_err() || others.runs.contains_key(id) {
             continue;
         }
         let (s, revision) = match store::run_revision(bus, id).await {
@@ -944,12 +1297,33 @@ async fn read_gate(bus: &Bus, label: &str) -> Gate {
     }
 }
 
+/// A job's workspace whose cleanup waits for the remote, its slot still held, and whether
+/// the slot is kept for the change once cleanup finishes (hgl-ai#1065).
+type Stale = (Workspace, Option<Lease>, bool);
+
+/// Clean up `ws`, then release its slot, kept for the change if `keep`. On a cleanup error
+/// the slot stays held and comes back for a later retry, which passes the same `keep`.
+fn clean_and_release(
+    cleanup: impl FnOnce() -> Result<(), HostError>,
+    ex: &dyn Executor,
+    lease: Option<Lease>,
+    keep: bool,
+) -> Result<(), Box<(HostError, Option<Lease>)>> {
+    if let Err(e) = cleanup() {
+        return Err(Box::new((e, lease)));
+    }
+    if let Some(lease) = lease {
+        lease.finish(ex, keep);
+    }
+    Ok(())
+}
+
 /// Remove the workspaces whose cleanup waited for the remote, one pass at a time (the
 /// heartbeat and a retrying job both call this), never one a job is using.
 async fn retry_stale(lane: &Arc<Lane>) {
     let _one = lane.stale_pass.lock().await;
     let stale = std::mem::take(&mut *lane.stale.lock().unwrap_or_else(|e| e.into_inner()));
-    for (ws, lease) in stale {
+    for (ws, lease, keep) in stale {
         let live = ws.job.as_ref().is_some_and(|j| {
             lane.live
                 .lock()
@@ -961,21 +1335,14 @@ async fn retry_stale(lane: &Arc<Lane>) {
         }
         let ex = lane.exec.clone();
         let w = ws.clone();
-        let lease = blocking(move || {
-            if ex.cleanup(&w).is_err() {
-                return Err(lease);
-            }
-            if let Some(lease) = lease {
-                lease.finish(ex.as_ref(), false);
-            }
-            Ok(())
-        })
-        .await;
-        if let Err(lease) = lease {
+        let done =
+            blocking(move || clean_and_release(|| ex.cleanup(&w), ex.as_ref(), lease, keep)).await;
+        if let Err(failed) = done {
+            let (_, lease) = *failed;
             lane.stale
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((ws, lease));
+                .push((ws, lease, keep));
         }
     }
 }
@@ -1012,6 +1379,7 @@ async fn run_job(
     job: &BuildJob,
     cancel: &Cancel,
     seq: u64,
+    run: &Arc<Mutex<live::Run>>,
 ) -> JobOutcome {
     let meta = Meta {
         builder_job: true,
@@ -1025,6 +1393,7 @@ async fn run_job(
         proxy: lane.proxy.clone(),
         requester: Some(job.requester.clone()),
         recipe_rev: None,
+        slot: None,
     };
     if !lane.await_wake(bus, cancel).await {
         return JobOutcome::Retry;
@@ -1086,7 +1455,7 @@ async fn run_job(
             return JobOutcome::Retry;
         }
     }
-    match execute_job(bus, lane, settings, job, cancel, meta, s0, seq).await {
+    match execute_job(bus, lane, settings, job, cancel, meta, s0, seq, run).await {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
         None => JobOutcome::Retry,
     }
@@ -1103,14 +1472,10 @@ async fn execute_job(
     meta: Meta,
     mut s0: Summary,
     seq: u64,
+    run: &Arc<Mutex<live::Run>>,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
     let expected_recipe = s0.recipe_rev.take();
-    if job.verdict.is_some()
-        && let Some(reason) = &settings.verdict_write_denial
-    {
-        return Some(driver::not_run(s0, reason));
-    }
     let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -1156,11 +1521,14 @@ async fn execute_job(
         base: job.base.clone(),
         issue: job.issue,
         shell: false,
+        slot: None,
     };
     let mut retried = false;
+    // The first attempt's steps, while a retry waits for the remote.
+    let mut started: Option<Summary> = None;
     loop {
         if cancel.is_cancelled() {
-            return None;
+            return stopped_at_deadline(lane, started);
         }
         // A retry checks out in a directory of its own (`<id>-r1`): the first attempt's
         // may still be waiting for its cleanup.
@@ -1170,16 +1538,28 @@ async fn execute_job(
         }
         let ex = lane.exec.clone();
         let cache = lane.cargo_cache.clone().filter(|_| !retried);
+        let (live, run) = (lane.runs.clone(), run.clone());
+        let change = hgl_ai_proto::build::change_key(job.issue, &job.head);
         let (prepared, lease) = blocking(move || {
-            let lease = cache.and_then(|cache| match cache.reserve(&c.repo, ex.as_ref()) {
-                Ok(lease) => lease,
-                Err(e) => {
-                    tracing::warn!("reserving the Cargo cache for {}: {e}", c.repo);
-                    None
+            let lease =
+                cache.and_then(|cache| match cache.reserve(&c.repo, &change, ex.as_ref()) {
+                    Ok(lease) => lease,
+                    Err(e) => {
+                        tracing::warn!("reserving a build slot for {} {change}: {e}", c.repo);
+                        None
+                    }
+                });
+            c.slot = lease.as_ref().map(|lease| lease.path.clone());
+            // A job directory under `jobs/` is recorded before it exists: an incoming
+            // builder's cleanup keeps it. A slot's is not under `jobs/`; its lock keeps it.
+            if lease.is_none() {
+                let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(e) = live.add_dir(&mut run, &c.id) {
+                    return (
+                        Err(Prep::NotRun(format!("recording the job directory: {e}"))),
+                        None,
+                    );
                 }
-            });
-            if let Some(lease) = &lease {
-                c.id = lease.checkout_id();
             }
             match ex.prepare(&c) {
                 Ok(ws) => (Ok(ws), lease),
@@ -1232,6 +1612,11 @@ async fn execute_job(
         // What the head was merged onto: the verdict binds it (BUILD-15).
         let meta = Meta {
             base_sha: ws.base_sha.clone(),
+            slot: Some(if lease.as_ref().is_some_and(|l| l.warm()) {
+                SlotUse::Warm
+            } else {
+                SlotUse::Cold
+            }),
             ..meta.clone()
         };
         if job.verdict.is_some() && lane.await_wake(bus, cancel).await {
@@ -1306,24 +1691,16 @@ async fn execute_job(
                 .remove(j);
         }
         let (ex, w) = (lane.exec.clone(), ws.clone());
-        let keep = !driven.unreachable && driven.summary.status == BuildStatus::Pass;
-        if let Err(stale) = blocking(move || {
-            if let Err(e) = ex.cleanup(&w) {
-                return Err(Box::new((e, lease)));
-            }
-            if let Some(lease) = lease {
-                lease.finish(ex.as_ref(), keep);
-            }
-            Ok(())
-        })
-        .await
+        let keep = !driven.unreachable && ran_to_end(&driven.summary);
+        if let Err(stale) =
+            blocking(move || clean_and_release(|| ex.cleanup(&w), ex.as_ref(), lease, keep)).await
         {
             let (e, lease) = *stale;
             tracing::warn!(builder = %lane.label, "cleaning up {}: {e:?}; retrying when the remote answers", job.id);
             lane.stale
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push((ws, lease));
+                .push((ws, lease, keep));
         }
         if driven.unreachable {
             if retried {
@@ -1334,8 +1711,9 @@ async fn execute_job(
             }
             retried = true;
             if !wait_reachable(lane, cancel).await {
-                return None;
+                return stopped_at_deadline(lane, Some(driven.summary));
             }
+            started = Some(driven.summary);
             retry_stale(lane).await;
             continue;
         }
@@ -1345,6 +1723,9 @@ async fn execute_job(
             .steps
             .iter()
             .any(|x| x.status == StepStatus::Stopped);
+        if cancel.is_cancelled() && unfinished && lane.expired.load(Ordering::SeqCst) {
+            return stopped_at_deadline(lane, Some(driven.summary));
+        }
         if cancel.is_cancelled() && unfinished {
             // Not the partial aggregate (a failed step before it under --keep-going): the
             // job runs again, so what waiters see is that it is queued.
@@ -1359,6 +1740,45 @@ async fn execute_job(
         }
         return Some(driven.summary);
     }
+}
+
+/// The build ended by itself, passed, failed or not run, with no step stopped part way: its
+/// slot is kept for the change's next build (hgl-ai#1065). A stopped one is not.
+fn ran_to_end(s: &Summary) -> bool {
+    matches!(
+        s.status,
+        BuildStatus::Pass | BuildStatus::Fail | BuildStatus::NotRun
+    ) && !s
+        .steps
+        .iter()
+        .any(|x| matches!(x.status, StepStatus::Stopped | StepStatus::Running))
+}
+
+/// A started build cancelled at the handover deadline (hgl-ai#1122) ends `stopped`, final:
+/// the sender may run it again; never back to the inbox, where the incoming builder would
+/// run its steps again unasked. `None` (back to the inbox) otherwise, or before any step.
+/// An earlier failed step keeps its `fail` verdict (hgl-ai#306): the deadline stopped the
+/// later steps, not the failure.
+fn stopped_at_deadline(lane: &Lane, started: Option<Summary>) -> Option<Summary> {
+    let s = started.filter(|_| lane.expired.load(Ordering::SeqCst))?;
+    Some(stop_at_deadline(s))
+}
+
+/// The final summary of a build the handover deadline ended: steps still running
+/// become `stopped`, and the overall verdict follows the steps, so an earlier
+/// failed step keeps its `fail` (hgl-ai#306).
+fn stop_at_deadline(mut s: Summary) -> Summary {
+    for step in &mut s.steps {
+        if step.status == StepStatus::Running {
+            step.status = StepStatus::Stopped;
+        }
+    }
+    s.status = crate::summary::overall(&s.steps);
+    s.ended_at.get_or_insert_with(utc_now_stamp);
+    if s.status == BuildStatus::Stopped {
+        s.reason = Some("stopped at the outgoing builder's handover deadline".into());
+    }
+    s
 }
 
 /// A gate build only on a builder of the platform its verdict names: no builder speaks
@@ -1441,7 +1861,6 @@ async fn finish(
     s: &Summary,
     cancel: &Cancel,
     seq: u64,
-    verdicts: bool,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
     if let Err(e) = store::write_builder_final(&dir, s, seq) {
@@ -1454,8 +1873,7 @@ async fn finish(
             s.reason.as_deref(),
             Some(store::CANCELLED | store::ABANDONED)
         );
-    // A hub user that may not write verdicts does not try (the run says why).
-    let mut verdict_kept = job.verdict.is_none() || !verdicts;
+    let mut verdict_kept = job.verdict.is_none();
     let mut to = vec![job.reply_to.clone()];
     to.extend(job.notify.clone());
     let mut pause = Duration::from_secs(1);
@@ -1731,4 +2149,106 @@ pub fn ssh_program() -> PathBuf {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("ssh"))
+}
+
+#[cfg(test)]
+mod tests {
+    use hgl_ai_proto::build::StepSummary;
+
+    use super::*;
+
+    fn summary(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
+        serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "test", "repo": "test", "host": "local",
+            "platform": "linux", "executor": "local", "status": "running",
+            "started_at": "", "log_dir": "", "steps": steps
+        }))
+        .unwrap()
+    }
+
+    fn step(name: &str, status: StepStatus, exit: Option<i32>) -> hgl_ai_proto::build::StepSummary {
+        let mut s = hgl_ai_proto::build::StepSummary::new(name, status);
+        s.exit = exit;
+        s
+    }
+
+    #[test]
+    fn deadline_keeps_an_earlier_failed_step() {
+        let s = stop_at_deadline(summary(vec![
+            step("fail", StepStatus::Fail, Some(1)),
+            step("test", StepStatus::Stopped, Some(143)),
+        ]));
+        // The deadline stopped the later step; it did not cause the failure.
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert!(s.reason.is_none());
+        assert!(s.ended_at.is_some());
+    }
+
+    #[test]
+    fn deadline_stops_a_still_running_step_and_reports_stopped() {
+        let s = stop_at_deadline(summary(vec![
+            step("a", StepStatus::Pass, Some(0)),
+            step("b", StepStatus::Running, None),
+        ]));
+        assert_eq!(s.status, BuildStatus::Stopped);
+        assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert_eq!(
+            s.reason.as_deref(),
+            Some("stopped at the outgoing builder's handover deadline")
+        );
+        assert!(s.ended_at.is_some());
+    }
+
+    /// hgl-ai#1065: a build that ends, passed, failed or not run, keeps its slot; one with
+    /// a step stopped part way does not.
+    #[test]
+    fn a_failed_build_keeps_its_slot_and_a_stopped_one_does_not() {
+        let with = |status, steps: &[StepStatus]| {
+            let mut s = crate::summary::tests::sample();
+            s.status = status;
+            s.steps = steps.iter().map(|st| StepSummary::new("a", *st)).collect();
+            ran_to_end(&s)
+        };
+        assert!(with(BuildStatus::Pass, &[StepStatus::Pass]));
+        assert!(with(
+            BuildStatus::Fail,
+            &[StepStatus::Fail, StepStatus::Skipped]
+        ));
+        assert!(with(BuildStatus::NotRun, &[StepStatus::NotRun]));
+        assert!(!with(BuildStatus::Stopped, &[StepStatus::Stopped]));
+        assert!(
+            !with(BuildStatus::Fail, &[StepStatus::Fail, StepStatus::Stopped]),
+            "a failure then a stop"
+        );
+        assert!(!with(BuildStatus::Running, &[StepStatus::Running]));
+    }
+
+    /// r15 F2 on #1173: a slot whose cleanup waited for the remote is released, once the
+    /// retry cleans up, as the build left it: a failed build's slot is still kept.
+    #[test]
+    fn a_slot_whose_cleanup_is_retried_keeps_its_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            Default::default(),
+            Default::default(),
+        );
+        let cache = Arc::new(Cache::new(dir.path(), "index".into(), 1));
+        let lease = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        let path = lease.path.clone();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(Path::new(&path).join("artifact"), "x").unwrap();
+        let keep = true;
+        let unreachable = || Err(HostError::Unreachable("dropped".into()));
+        let Err(failed) = clean_and_release(unreachable, &ex, Some(lease), keep) else {
+            panic!("the cleanup failed");
+        };
+        let (_, held) = *failed;
+        assert!(held.is_some(), "the slot stays held until cleanup finishes");
+        assert!(cache.change_slots().is_empty(), "not lent while held");
+        assert!(clean_and_release(|| Ok(()), &ex, held, keep).is_ok());
+        let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        assert_eq!(again.path, path, "kept for the change's next build");
+        assert!(again.warm());
+    }
 }

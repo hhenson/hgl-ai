@@ -23,7 +23,7 @@ enum Sub {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Make the forge's users, tokens, permissions and `main` protection match `[forge]`.
+    /// Make repositories, teams, labels, users, tokens, permissions and `main` protection match `[forge]`.
     /// Run as the forge's service user, on its host.
     Provision {
         /// Look and print what would change; change nothing.
@@ -100,12 +100,14 @@ enum CredentialCmd {
     },
 }
 
-fn forge_config(sys: &dyn System) -> anyhow::Result<hgl_ai_config::ForgeInstall> {
-    let cfg = install::load_config(sys, sys.env())
+fn config(sys: &dyn System) -> anyhow::Result<hgl_ai_config::Config> {
+    install::load_config(sys, sys.env())
         .map_err(super::server::lift)?
-        .ok_or_else(|| {
-            anyhow::anyhow!("no configuration in {}", sys.env().config_path.display())
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("no configuration in {}", sys.env().config_path.display()))
+}
+
+fn forge_config(sys: &dyn System) -> anyhow::Result<hgl_ai_config::ForgeInstall> {
+    let cfg = config(sys)?;
     cfg.resolve_forge_install()?
         .ok_or_else(|| anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display()))
 }
@@ -123,12 +125,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Sub::Provision { dry_run } => {
             let sys: &dyn System = if dry_run { &dry } else { &real };
-            let f = forge_config(sys)?;
+            let cfg = config(sys)?;
+            let f = cfg.resolve_forge_install()?.ok_or_else(|| {
+                anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display())
+            })?;
             let client = api::Client::for_install(&f).map_err(anyhow::Error::msg)?;
-            for line in forge::provision::provision(sys, &f, &client)
-                .await
-                .map_err(super::server::lift)?
-            {
+            let lines = match &cfg.forge {
+                Some(inventory) => {
+                    forge::provision::provision_with_inventory(sys, &f, inventory, &client).await
+                }
+                None => forge::provision::provision(sys, &f, &client).await,
+            };
+            for line in lines.map_err(super::server::lift)? {
                 println!("{line}");
             }
         }
@@ -322,11 +330,12 @@ fn resolve_release_provider(
     } else {
         None
     };
-    Ok(match provider {
-        Some(hgl_ai_config::ForgeProvider::Github) => forge::reconcile::ReleaseProvider::GitHub,
-        Some(hgl_ai_config::ForgeProvider::Forgejo) | None => {
-            forge::reconcile::ReleaseProvider::Forge
-        }
+    // The provider→release-provider mapping is the config enum's own (`is_github`), never a
+    // branch on the provider's variants here (FORGE-2, §13 step 2, hgl-ai#948).
+    Ok(if provider.is_some_and(|p| p.is_github()) {
+        forge::reconcile::ReleaseProvider::GitHub
+    } else {
+        forge::reconcile::ReleaseProvider::Forge
     })
 }
 

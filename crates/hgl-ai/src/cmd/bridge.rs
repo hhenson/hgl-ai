@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
@@ -25,7 +26,9 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Serve this host's seats. SIGHUP drains them for a replacement bridge.
+    /// Serve this host's seats. SIGHUP drains them for a replacement bridge; so does a
+    /// replaced binary, after which the bridge exits 75 for a restart unless another
+    /// service slot took the seats.
     Run(RunArgs),
     /// Show the fleet's bridges, their seats and any handover in progress.
     Status,
@@ -51,7 +54,7 @@ struct RunArgs {
     systemd_notify: bool,
 }
 
-fn handover_timeout(s: &str) -> Result<Duration, String> {
+pub(super) fn handover_timeout(s: &str) -> Result<Duration, String> {
     hgl_ai_config::parse_duration(s)
         .filter(|d| !d.is_zero() && Instant::now().checked_add(*d).is_some())
         .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
@@ -65,6 +68,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    super::raise_nofile("bridge");
     let _config = super::client::relabel::guard_client(ctx)?;
     if a.require_seatbelt {
         hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
@@ -92,13 +96,9 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         );
         let mailbox = Bus::connect_with(&cfg.hub.url, credential).await?;
         let host = Bus::connect(&cfg).await?;
-        let (tx, rx) = watch::channel(false);
-        tokio::spawn(async move {
-            shutdown_signal().await;
-            tx.send_replace(true);
-        });
+        let (rx, replaced) = stop_on_signal_or_upgrade();
         hgl_ai_bridge::precheck::serve(cfg, host, mailbox, rx).await?;
-        return Ok(EXIT_OK);
+        return Ok(exit_code(&replaced));
     }
     let notify_socket = if a.systemd_notify {
         anyhow::ensure!(
@@ -122,7 +122,19 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     let control = if a.seats.iter().any(Seat::is_screen) {
         None
     } else {
-        Some(bridge_signals(timeout)?)
+        // A systemd slot hands over to the other slot when the binary is replaced
+        // (hgl-ai#176, hgl-ai#1136); any other bridge drains and restarts in place.
+        let successor = if a.systemd_notify {
+            let sys = super::server::real_system(ctx)?;
+            let pid = std::process::id();
+            let start: Successor = Box::new(move || {
+                hgl_ai_install::service::hand_over_bridge(&sys, pid).map_err(Into::into)
+            });
+            Some(start)
+        } else {
+            None
+        };
+        Some(bridge_signals(timeout, successor)?)
     };
     let screen = if a.seats.iter().any(Seat::is_screen) {
         anyhow::ensure!(
@@ -201,14 +213,11 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     opts.config_path = Some(ctx.config_path()?);
     let bridge = Bridge::new(cfg.clone(), bus, trees, deps, opts);
     if let Some((screen, controller)) = screen {
-        let (tx, rx) = watch::channel(false);
-        tokio::spawn(async move {
-            shutdown_signal().await;
-            let _ = tx.send(true);
-        });
+        let (rx, replaced) = stop_on_signal_or_upgrade();
         bridge.run_screen(screen, controller, rx).await?;
+        Ok(exit_code(&replaced))
     } else {
-        let control = control.expect("seat bridge signals");
+        let (control, restart) = control.expect("seat bridge signals");
         if a.record_sign_in {
             let sys = super::server::real_system(ctx)?;
             let seats = bridge.select(&a.seats)?;
@@ -226,21 +235,48 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
                 tracing::info!("no seats configured; waiting for a service restart or handover");
                 let mut control = control;
                 let _ = control.wait_for(|state| *state != RunState::Serving).await;
-                return Ok(EXIT_OK);
+                return Ok(exit_code(&restart));
             }
         }
         bridge.run(&a.seats, control).await?;
+        Ok(exit_code(&restart))
     }
-    Ok(EXIT_OK)
+}
+
+/// [`EXIT_RESTART`](hgl_ai_bus::upgrade::EXIT_RESTART) once `restart` is set: the
+/// service manager starts the replaced binary.
+fn exit_code(restart: &AtomicBool) -> i32 {
+    if restart.load(Ordering::SeqCst) {
+        hgl_ai_bus::upgrade::EXIT_RESTART
+    } else {
+        EXIT_OK
+    }
+}
+
+/// Turns true on SIGTERM or SIGINT, or once the binary is replaced; the flag says which
+/// (a restart for the new binary).
+fn stop_on_signal_or_upgrade() -> (watch::Receiver<bool>, Arc<AtomicBool>) {
+    let (tx, rx) = watch::channel(false);
+    let restart = Arc::new(AtomicBool::new(false));
+    let flag = restart.clone();
+    let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            () = hgl_ai_bus::upgrade::fired(&mut replaced) => flag.store(true, Ordering::SeqCst),
+        }
+        tx.send_replace(true);
+    });
+    (rx, restart)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn notify_ready(_: &std::ffi::OsStr) -> std::io::Result<()> {
+pub(super) fn notify_ready(_: &std::ffi::OsStr) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
 #[cfg(target_os = "linux")]
-fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
+pub(super) fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr, UnixDatagram};
@@ -254,30 +290,90 @@ fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
-fn bridge_signals(timeout: Duration) -> std::io::Result<watch::Receiver<RunState>> {
+/// Starts a replacement bridge in the other service unit, which then hands this one's
+/// seats over to it (hgl-ai#176). Blocking.
+type Successor = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
+/// The bridge's run state from its signals and its binary; the flag is set when the
+/// bridge should exit for the service manager to start the new binary.
+fn bridge_signals(
+    timeout: Duration,
+    successor: Option<Successor>,
+) -> std::io::Result<(watch::Receiver<RunState>, Arc<AtomicBool>)> {
     #[cfg(unix)]
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let (tx, rx) = watch::channel(RunState::Serving);
-    tokio::spawn(async move {
-        let shutdown = shutdown_signal();
-        tokio::pin!(shutdown);
-        #[cfg(unix)]
-        tokio::select! {
-            _ = &mut shutdown => {}
-            _ = hup.recv() => {
-                let now = Instant::now();
-                let deadline = now.checked_add(timeout).unwrap_or(now);
-                tx.send_replace(RunState::Handover(deadline));
-                tracing::info!(?timeout, "handover requested; draining seats");
-                shutdown.await;
-            }
+    let hup = {
+        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+        async move {
+            hup.recv().await;
         }
-        #[cfg(not(unix))]
-        shutdown.await;
-        tracing::info!("stopping: finishing running turns within the grace");
-        tx.send_replace(RunState::Shutdown);
-    });
-    Ok(rx)
+    };
+    #[cfg(not(unix))]
+    let hup = std::future::pending::<()>();
+    let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let restart = Arc::new(AtomicBool::new(false));
+    tokio::spawn(control(
+        tx,
+        restart.clone(),
+        timeout,
+        shutdown_signal(),
+        hup,
+        async move { hgl_ai_bus::upgrade::fired(&mut replaced).await },
+        successor,
+    ));
+    Ok((rx, restart))
+}
+
+/// SIGHUP (an install's handover) or a replaced binary drains the seats; a replaced
+/// binary first asks `successor` to start the new one beside this bridge. Without one,
+/// or when it fails, `restart` is set: the service manager starts the new binary once
+/// this bridge exits. SIGTERM or SIGINT then stops the running turns within the grace.
+async fn control(
+    tx: watch::Sender<RunState>,
+    restart: Arc<AtomicBool>,
+    timeout: Duration,
+    shutdown: impl Future<Output = ()>,
+    hup: impl Future<Output = ()>,
+    replaced: impl Future<Output = ()>,
+    successor: Option<Successor>,
+) {
+    let drain = |why: &str| {
+        let now = Instant::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
+        tx.send_replace(RunState::Handover(deadline));
+        tracing::info!(?timeout, "{why}; draining seats");
+    };
+    tokio::pin!(shutdown);
+    tokio::select! {
+        () = &mut shutdown => {}
+        () = hup => {
+            drain("handover requested");
+            shutdown.as_mut().await;
+        }
+        () = replaced => {
+            let handed = match successor {
+                None => false,
+                Some(start) => match tokio::task::spawn_blocking(start).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(e)) => {
+                        tracing::warn!("starting the replacement bridge: {e:#}; restarting in place");
+                        false
+                    }
+                    Err(e) => {
+                        tracing::warn!("starting the replacement bridge: {e}; restarting in place");
+                        false
+                    }
+                },
+            };
+            restart.store(!handed, Ordering::SeqCst);
+            drain("the binary was replaced");
+            shutdown.as_mut().await;
+            // Stopped by the service manager: not a restart.
+            restart.store(false, Ordering::SeqCst);
+        }
+    }
+    tracing::info!("stopping: finishing running turns within the grace");
+    tx.send_replace(RunState::Shutdown);
 }
 
 pub(super) async fn shutdown_signal() {
@@ -391,6 +487,9 @@ impl IssueTitle for GhTitle {
     }
 }
 
+/// Head branch and commit of the open same-repository PR that `issue` names, `None` when it
+/// is no PR, not open, or from another repository. An error names the step that failed and
+/// why, for the prep-failed note (hgl-ai#1215).
 async fn task_pr(
     forge: &impl Forge,
     owner: &str,
@@ -400,26 +499,29 @@ async fn task_pr(
     let record = forge
         .issue(repo, issue)
         .await
-        .ok()
-        .flatten()
-        .ok_or("issue lookup failed")?;
+        .map_err(|e| format!("issue lookup: {e}"))?
+        .ok_or("issue lookup: no such issue")?;
     if !record.is_pull_request {
         return Ok(None);
     }
     let pr = forge
-        .fetch_pr(repo, issue)
+        .pull_source(repo, issue)
         .await
-        .map_err(|_| "PR lookup failed".to_string())?;
+        .map_err(|e| format!("PR lookup: {e}"))?;
     if pr.state != "open" {
         return Ok(None);
     }
     // Absence only for a verified other source; an unreadable source is an error.
-    let source = pr.head_repo.as_deref().ok_or("invalid PR response")?;
+    let source = pr
+        .head_repo
+        .as_deref()
+        .ok_or("PR source: the forge does not report the head repository")?;
     if !source.eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
         return Ok(None);
     }
-    hgl_ai_proto::check_branch(&pr.branch).map_err(|_| "invalid PR response")?;
-    hgl_ai_proto::check_head(&pr.head).map_err(|_| "invalid PR response")?;
+    hgl_ai_proto::check_branch(&pr.branch)
+        .map_err(|e| format!("PR source: invalid head branch: {e}"))?;
+    hgl_ai_proto::check_head(&pr.head).map_err(|e| format!("PR source: invalid head: {e}"))?;
     Ok(Some((pr.branch, pr.head)))
 }
 
@@ -531,6 +633,90 @@ pub async fn issue_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One run of [`control`]: its triggers, the run states it sends and the restart flag.
+    struct Control {
+        state: watch::Receiver<RunState>,
+        restart: Arc<AtomicBool>,
+        replace: tokio::sync::oneshot::Sender<()>,
+        term: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn control_with(successor: Option<Successor>) -> Control {
+        let (tx, state) = watch::channel(RunState::Serving);
+        let restart = Arc::new(AtomicBool::new(false));
+        let (replace, replaced) = tokio::sync::oneshot::channel::<()>();
+        let (term, termed) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(control(
+            tx,
+            restart.clone(),
+            Duration::from_secs(3600),
+            async move {
+                let _ = termed.await;
+            },
+            std::future::pending(),
+            async move {
+                let _ = replaced.await;
+            },
+            successor,
+        ));
+        Control {
+            state,
+            restart,
+            replace,
+            term,
+            task,
+        }
+    }
+
+    /// hgl-ai#1136: a replaced binary starts the successor slot, then drains the seats
+    /// as SIGHUP does, and the bridge exits 0 (the successor serves). Without a
+    /// successor, or when it cannot start, it drains and exits 75 for a restart; a
+    /// SIGTERM while draining is the service manager's stop, not a restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_binary_hands_over_or_restarts() {
+        for (successor, handed) in [
+            (Some(Ok(())), true),
+            (Some(Err("unit busy")), false),
+            (None, false),
+        ] {
+            let started = Arc::new(AtomicBool::new(false));
+            let flag = started.clone();
+            let start = successor.map(|r: Result<(), &str>| -> Successor {
+                Box::new(move || {
+                    flag.store(true, Ordering::SeqCst);
+                    r.map_err(anyhow::Error::msg)
+                })
+            });
+            let tried = start.is_some();
+            let mut c = control_with(start);
+            assert_eq!(*c.state.borrow(), RunState::Serving);
+            c.replace.send(()).unwrap();
+            c.state
+                .wait_for(|s| matches!(s, RunState::Handover(_)))
+                .await
+                .unwrap();
+            assert_eq!(started.load(Ordering::SeqCst), tried);
+            assert_eq!(c.restart.load(Ordering::SeqCst), !handed);
+            assert_eq!(exit_code(&c.restart) == EXIT_OK, handed);
+            c.term.send(()).unwrap();
+            c.task.await.unwrap();
+            assert_eq!(*c.state.borrow(), RunState::Shutdown);
+            assert!(!c.restart.load(Ordering::SeqCst));
+        }
+    }
+
+    /// A SIGTERM before any replacement stops the turns and is no restart.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_is_no_restart() {
+        let c = control_with(None);
+        c.term.send(()).unwrap();
+        c.task.await.unwrap();
+        assert_eq!(*c.state.borrow(), RunState::Shutdown);
+        assert_eq!(exit_code(&c.restart), EXIT_OK);
+        drop(c.replace);
+    }
 
     /// The GitHub provider for `owner/repo` on `gh`.
     fn forge_of<'a>(gh: &'a GhCli, owner: &str, repo: &str) -> forge::Adapter<'a, GhCli> {
@@ -763,6 +949,115 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// `gh api` answers by path, in process.
+    struct Paths(Vec<(&'static str, hgl_ai_gh::exec::Output)>);
+
+    impl hgl_ai_gh::exec::Gh for Paths {
+        async fn exec(
+            &self,
+            args: Vec<String>,
+            _: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            let path = args.last().expect("a path");
+            Ok(self
+                .0
+                .iter()
+                .find(|(p, _)| path.ends_with(p))
+                .map(|(_, out)| out.clone())
+                .unwrap_or_else(|| panic!("unexpected read of {path}")))
+        }
+    }
+
+    fn reply(stdout: &str) -> hgl_ai_gh::exec::Output {
+        hgl_ai_gh::exec::Output {
+            ok: true,
+            stdout: stdout.into(),
+            ..Default::default()
+        }
+    }
+
+    fn refusal(stderr: &str) -> hgl_ai_gh::exec::Output {
+        hgl_ai_gh::exec::Output {
+            ok: false,
+            stderr: stderr.into(),
+            ..Default::default()
+        }
+    }
+
+    fn pr_issue() -> hgl_ai_gh::exec::Output {
+        reply(r#"{"number":41,"state":"open","pull_request":{}}"#)
+    }
+
+    fn pr_reply(head: &str) -> hgl_ai_gh::exec::Output {
+        reply(&format!(r#"{{"number":41,"state":"open","head":{head}}}"#))
+    }
+
+    async fn task_pr_over(gh: Paths) -> std::result::Result<Option<(String, String)>, String> {
+        let forge = forge::for_resolved(
+            Some(&gh),
+            forge::ResolvedRepo::new(
+                "r",
+                forge::ForgeProvider::Github,
+                "o",
+                "https://github.com",
+                "https://api.github.com",
+                "https://github.com/o/r.git",
+            ),
+            forge::RoleCredential::default(),
+        )
+        .unwrap();
+        task_pr(&forge, "o", "r", 41).await
+    }
+
+    /// hgl-ai#1215: the forge behind the fleet's `gh` stand-in answers `pulls/N` without
+    /// `mergeable_state`, which a gate requires and a task lookup does not.
+    #[tokio::test]
+    async fn task_pr_reads_a_pr_the_forge_sends_without_merge_fields() {
+        let sha = "a".repeat(40);
+        let head = format!(r#"{{"ref":"codex/q1-x","sha":"{sha}","repo":{{"full_name":"o/r"}}}}"#);
+        let found = task_pr_over(Paths(vec![
+            ("/issues/41", pr_issue()),
+            ("/pulls/41", pr_reply(&head)),
+        ]))
+        .await;
+        assert_eq!(found, Ok(Some(("codex/q1-x".into(), sha))));
+    }
+
+    /// hgl-ai#1215: each failed step reaches the prep-failed note by name, with its error.
+    #[tokio::test]
+    async fn task_pr_errors_name_the_step_and_the_error() {
+        let sha = "a".repeat(40);
+        let err = async |issue: hgl_ai_gh::exec::Output, pull: hgl_ai_gh::exec::Output| {
+            task_pr_over(Paths(vec![("/issues/41", issue), ("/pulls/41", pull)]))
+                .await
+                .unwrap_err()
+        };
+        let gone = err(refusal("gh: Not Found (HTTP 404)"), pr_reply("{}")).await;
+        assert_eq!(gone, "issue lookup: no such issue");
+        let down = err(refusal("gh: HTTP 500"), pr_reply("{}")).await;
+        assert!(down.starts_with("issue lookup: "), "{down}");
+        assert!(down.contains("could not read"), "{down}");
+        let unreadable = err(pr_issue(), refusal("gh: HTTP 500")).await;
+        assert!(unreadable.starts_with("PR lookup: "), "{unreadable}");
+        let malformed = err(pr_issue(), pr_reply(r#"{"ref":"b","sha":"short"}"#)).await;
+        assert!(malformed.starts_with("PR lookup: "), "{malformed}");
+        assert!(malformed.contains("head.sha"), "{malformed}");
+        let sourceless = err(
+            pr_issue(),
+            pr_reply(&format!(r#"{{"ref":"b","sha":"{sha}"}}"#)),
+        )
+        .await;
+        assert!(sourceless.starts_with("PR source: "), "{sourceless}");
+        let bad_branch = err(
+            pr_issue(),
+            pr_reply(&format!(
+                r#"{{"ref":"-b","sha":"{sha}","repo":{{"full_name":"o/r"}}}}"#
+            )),
+        )
+        .await;
+        assert!(bad_branch.starts_with("PR source: "), "{bad_branch}");
     }
 
     /// A task PR from a verified other repository is absent; one whose source the forge does

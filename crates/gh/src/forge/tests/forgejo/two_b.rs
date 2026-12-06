@@ -29,7 +29,8 @@ async fn forgejo_2b_issue_reads_an_item_or_none() {
             .ok(
                 &format!("{R}/issues/5"),
                 &json!({"number": 5, "state": "open", "pull_request": null,
-                        "labels": [{"name": "ready"}]})
+                        "labels": [{"name": "ready"}], "body": "b",
+                        "user": {"login": "filer"}, "created_at": "2026-12-01T08:00:00Z"})
                 .to_string(),
             )
             .ok(

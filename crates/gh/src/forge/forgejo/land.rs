@@ -14,6 +14,11 @@
 //! 4. the pull request is marked merged by that commit (`manually-merged`) and read back;
 //! 5. the staged ref, its work done, is deleted.
 //!
+//! Each push to the second host is read back there (steps 1 and 3) and the landing goes on
+//! only when the host shows it. A failure there names the second host and the step (no URL,
+//! user or Git output), and alerts the controller once for the repository, pull request and
+//! head (hgl-ai#1225); nothing is acknowledged.
+//!
 //! A head pushed in the window between the last check and the move cannot be fenced (the
 //! forge takes no lease on a pull request's head): the reviewed head lands, the pull request
 //! is not marked merged, and the answer says so and is not retried (PC-1's limit here).
@@ -113,6 +118,54 @@ impl ForgejoForge<'_> {
     pub fn with_landing_mirror(mut self, mirror: &str) -> Self {
         self.landing_mirror = Some(mirror.to_owned());
         self
+    }
+
+    /// Tell the controller, through `route`, when the second host fails a landing.
+    pub fn with_landing_alert(mut self, route: crate::forge::AlertRoute) -> Self {
+        self.landing_alert = Some(route);
+        self
+    }
+
+    /// The second host failed `step` of the landing of `target`: the controller is told once
+    /// (a hub-less run, such as a dry run, has no one to tell), and the answer names the
+    /// host and the step, never a URL, user or Git's output (PC-4). `moved`: whether the forge's
+    /// `main` holds the landing (`None`: not known, a resumed landing whose staged ref could not
+    /// be read).
+    async fn second_host_failed(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        step: &str,
+        moved: Option<bool>,
+    ) -> Error {
+        if let (Some(route), Some(bus)) = (&self.landing_alert, guard.bus()) {
+            crate::forge::alert_second_host_once(
+                route,
+                bus,
+                target.number,
+                &target.head,
+                step,
+                moved,
+            )
+            .await;
+        }
+        invalid(format!("the second host {step}"))
+    }
+
+    /// `Ok(true)` when `full_ref` on the second host shows `merge` (or, for `main`, a commit
+    /// past it); `Ok(false)` when it shows anything else; `Err` when it cannot be read.
+    async fn mirror_holds(
+        &self,
+        r: &Remotes,
+        full_ref: &str,
+        merge: &str,
+        past_ok: bool,
+    ) -> Result<bool> {
+        Ok(match r.ws.remote_ref(&r.mirror, full_ref).await? {
+            Some(m) if m == merge => true,
+            Some(m) => past_ok && r.ws.is_ancestor(merge, &m).await?,
+            None => false,
+        })
     }
 
     /// The lander's credential: it alone may move `main` (FORGE-4).
@@ -234,9 +287,19 @@ impl ForgejoForge<'_> {
             return Err(invalid(CHANGED));
         }
         let staged_ref = landing_ref(target.number);
-        let staged =
-            r.ws.fetch_ref_history(&r.mirror, &staged_ref, "refs/hgl/staged")
-                .await?;
+        let staged = match r
+            .ws
+            .fetch_ref_history(&r.mirror, &staged_ref, "refs/hgl/staged")
+            .await
+        {
+            Ok(staged) => staged,
+            Err(_) => {
+                let step = format!("could not be read for `{staged_ref}`; nothing moved");
+                return Err(self
+                    .second_host_failed(target, guard, &step, Some(false))
+                    .await);
+            }
+        };
         // An earlier attempt's merge of this base and head is this landing's (PC-10).
         let reused = match &staged {
             Some(m) if r.ws.parents_of(m).await? == [main.to_owned(), head.clone()] => {
@@ -270,13 +333,26 @@ impl ForgejoForge<'_> {
         // 1. Staged off the host before `main` moves (FORGE-15).
         self.admitted(repo, guard, "staging the landing").await?;
         if staged.as_deref() != Some(merge.as_str()) {
-            r.ws.push_ref(
-                &r.mirror,
-                &merge,
-                &staged_ref,
-                Some(staged.as_deref().unwrap_or("")),
-            )
-            .await?;
+            let pushed =
+                r.ws.push_ref(
+                    &r.mirror,
+                    &merge,
+                    &staged_ref,
+                    Some(staged.as_deref().unwrap_or("")),
+                )
+                .await;
+            // The ref read back from the host that took it, before `main` moves.
+            if pushed.is_err()
+                || !matches!(
+                    self.mirror_holds(&r, &staged_ref, &merge, false).await,
+                    Ok(true)
+                )
+            {
+                let step = format!("did not take `{staged_ref}`; nothing moved");
+                return Err(self
+                    .second_host_failed(target, guard, &step, Some(false))
+                    .await);
+            }
         }
         // 2. The exact head, then `main` from exactly the base the gate saw (PC-1, PC-11).
         self.admitted(repo, guard, "moving main").await?;
@@ -313,20 +389,45 @@ impl ForgejoForge<'_> {
     ) -> Result<Finished> {
         // 3. The second host's `main` follows, before the acknowledgement (FORGE-15).
         guard.check("moving the second host's main").await?;
-        match r.ws.remote_ref(&r.mirror, "refs/heads/main").await? {
-            Some(m) if m == merge || r.ws.is_ancestor(merge, &m).await? => {}
-            Some(m) if r.ws.is_ancestor(&m, merge).await? => {
-                r.ws.push_ref(&r.mirror, merge, "refs/heads/main", Some(&m))
-                    .await?
+        const NOT_TAKEN: &str = "did not take `main`";
+        let shown = match r.ws.remote_ref(&r.mirror, "refs/heads/main").await {
+            Ok(shown) => shown,
+            Err(_) => {
+                let step = "could not be read for `main`";
+                return Err(self
+                    .second_host_failed(target, guard, step, Some(true))
+                    .await);
             }
+        };
+        let old = match &shown {
+            Some(m) if m == merge || r.ws.is_ancestor(merge, m).await? => None,
+            Some(m) if r.ws.is_ancestor(m, merge).await? => Some(m.as_str()),
             Some(_) => {
-                return Err(invalid(
-                    "the second host's main is not behind the landing; reconcile it (FORGE-15)",
-                ));
+                return Err(self
+                    .second_host_failed(
+                        target,
+                        guard,
+                        "has a `main` that is not behind the landing; reconcile it (FORGE-15)",
+                        Some(true),
+                    )
+                    .await);
             }
-            None => {
-                r.ws.push_ref(&r.mirror, merge, "refs/heads/main", Some(""))
-                    .await?
+            None => Some(""),
+        };
+        if let Some(old) = old {
+            // The ref read back from the host that took it, before the acknowledgement.
+            let pushed =
+                r.ws.push_ref(&r.mirror, merge, "refs/heads/main", Some(old))
+                    .await;
+            if pushed.is_err()
+                || !matches!(
+                    self.mirror_holds(r, "refs/heads/main", merge, true).await,
+                    Ok(true)
+                )
+            {
+                return Err(self
+                    .second_host_failed(target, guard, NOT_TAKEN, Some(true))
+                    .await);
             }
         }
         // 4. The pull request shown merged by this commit, only while it is at the head that
@@ -399,11 +500,20 @@ impl ForgejoForge<'_> {
             return Ok(false);
         }
         let r = self.remotes().await?;
-        let Some(staged) =
-            r.ws.fetch_ref_history(&r.mirror, &landing_ref(target.number), "refs/hgl/staged")
-                .await?
-        else {
-            return Ok(false);
+        let staged_ref = landing_ref(target.number);
+        let staged = match r
+            .ws
+            .fetch_ref_history(&r.mirror, &staged_ref, "refs/hgl/staged")
+            .await
+        {
+            Ok(Some(staged)) => staged,
+            Ok(None) => return Ok(false),
+            // Not known whether `main` moved: the staged merge is what it is compared with.
+            Err(_) => {
+                let step =
+                    format!("could not be read for `{staged_ref}`; the landing is not finished");
+                return Err(self.second_host_failed(target, guard, &step, None).await);
+            }
         };
         let parents = r.ws.parents_of(&staged).await?;
         if parents.len() != 2 || parents[1] != head {

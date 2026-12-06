@@ -285,7 +285,8 @@ repository per day.
   live implementor seats without a running turn or current implementation tree.
   When the latest backlog reading still shows unassigned issues, the coordinator
   alerts the controller at 30 minutes of observed seat idleness and posts an
-  owner status report at 60 minutes. Alerts wait during `hold` or `drain`.
+  owner status report at 60 minutes. Seats in `[github.implementor_pool] exclude`
+  raise no idle alert. Alerts wait during `hold` or `drain`.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.

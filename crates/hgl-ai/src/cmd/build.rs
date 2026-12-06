@@ -441,11 +441,12 @@ impl TurnSignal {
         }
         // The child can die before the OS runs our handler. Keep this step active
         // briefly for matching evidence, since a command can also exit 143 on its own.
+        // A recorded reason must not hide the evidence: the macOS seatbelt runner
+        // records a diagnostic for every non-zero exit, including a turn kill.
         if !self.term_wait.is_zero()
             && step.status == StepStatus::Fail
             && step.exit == Some(128 + libc::SIGTERM)
             && step.limit.is_none()
-            && step.reason.is_none()
             && step.errors == 0
             && !failed_tests
             && !self.interrupted.contains(&step.name)
@@ -604,6 +605,8 @@ fn detach(id: &str, run_dir: &Path, log_root: &Path) -> anyhow::Result<()> {
 }
 
 async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
+    // A local build runs its steps through CapCommand in this process (hgl-ai#1157).
+    super::raise_nofile("build");
     // The bridge ends a turn with every process of its slice and every process that
     // carries its marker: a build detached here would end with the turn.
     let in_turn = std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty());
@@ -713,6 +716,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         job: None,
         clone: None,
         base_sha: None,
+        slot: false,
     };
     let work_root = cfg
         .as_ref()
@@ -737,6 +741,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         proxy: None,
         requester: Some(requester(cfg.as_ref())),
         recipe_rev: rev,
+        slot: None,
     };
     let cargo = if let Some(task) = task {
         let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
@@ -848,8 +853,18 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     {
         return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
     }
+    // The task's pull request, so a `--notify` receipt resumes the seat's task.
+    let issue = match (
+        a.issue,
+        task_dir().and_then(|t| hgl_ai_tree::read_task(&t).ok()),
+    ) {
+        (0, Some(t)) if t.repo == repo => t.issue,
+        (n, _) => n,
+    };
+    // The builder that holds the change's slot builds it warm (hgl-ai#1065).
+    let slot = hgl_ai_proto::build::ChangeSlot::of(&repo, issue, &head);
     let builders = bus.builders().await?;
-    let Some(b) = choose(&builders, platform, a.builder.as_deref()) else {
+    let Some(b) = choose(&builders, platform, a.builder.as_deref(), Some(&slot)) else {
         return Err(NotReady(match &a.builder {
             Some(l) => format!("no {platform} builder {l} is registered"),
             None => format!("no {platform} builder is registered on the hub"),
@@ -863,14 +878,6 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
-    // The task's pull request, so a `--notify` receipt resumes the seat's task.
-    let issue = match (
-        a.issue,
-        task_dir().and_then(|t| hgl_ai_tree::read_task(&t).ok()),
-    ) {
-        (0, Some(t)) if t.repo == repo => t.issue,
-        (n, _) => n,
-    };
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let job = BuildJob {
@@ -1124,7 +1131,8 @@ fn read_task_log(
     None
 }
 
-/// The local status, marked stopped when its process is gone before the end.
+/// The local status, marked when its process is gone before the end: the running step
+/// stops, and an earlier failed step keeps its `fail` verdict (hgl-ai#306).
 /// A run of `build run` on this host keeps its process id in `pid`; a builder's runs do
 /// not (the builder service runs them), and their end is read from the hub.
 fn local_run(dir: &Path) -> bool {
@@ -1151,8 +1159,17 @@ fn local_status(dir: &Path) -> Option<Summary> {
         .and_then(|p| p.trim().parse().ok())
         .unwrap_or(0);
     if !s.status.is_final() && !pid_alive(pid) {
-        s.status = BuildStatus::Stopped;
-        s.reason = Some("the build's process is gone".into());
+        // The process ended the steps it could; an earlier failed step keeps its
+        // `fail` verdict (hgl-ai#306): the death did not cause the failure.
+        for step in &mut s.steps {
+            if step.status == StepStatus::Running {
+                step.status = StepStatus::Stopped;
+            }
+        }
+        s.status = summary::overall(&s.steps);
+        if s.status == BuildStatus::Stopped {
+            s.reason = Some("the build's process is gone".into());
+        }
     }
     Some(s)
 }
@@ -1382,6 +1399,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
         base: a.base.clone(),
         issue: a.issue,
         shell: true,
+        slot: None,
     };
     let cfg2 = cfg.clone();
     let platform = a.platform;
@@ -1674,6 +1692,25 @@ mod tests {
     }
 
     #[test]
+    fn exit_143_with_a_diagnostic_still_matches_the_turn_signal() {
+        let mut s = signal_summary();
+        let mut state = TurnSignal {
+            term_wait: Duration::from_millis(10),
+            ..TurnSignal::default()
+        };
+        s.steps.push(signal_step("a", StepStatus::Running, None));
+        state.progress(&s);
+        s.steps[0] = signal_step("a", StepStatus::Fail, Some(143));
+        // The macOS seatbelt runner records a diagnostic for every non-zero exit.
+        s.steps[0].reason = Some("Seatbelt builder-step: ended".into());
+        state.pending.store(TERM_SIGNAL, Ordering::SeqCst);
+        assert!(state.progress(&s));
+        mark_turn_interruption(&mut s, &state);
+        assert_eq!(s.steps[0].status, StepStatus::Stopped);
+        assert_eq!(s.status, BuildStatus::Stopped);
+    }
+
+    #[test]
     fn signal_after_passing_step_keeps_build_passed() {
         let mut s = signal_summary();
         let mut state = TurnSignal::default();
@@ -1716,10 +1753,12 @@ mod tests {
             reason: None,
             state: "active".into(),
             slots: 1,
+            change_slots: Vec::new(),
             busy,
             free_gb: None,
             toolchains: Default::default(),
             updated_at: String::new(),
+            outgoing: None,
         }
     }
 
@@ -1739,7 +1778,7 @@ mod tests {
             b.power = p;
             assert!(!b.ready());
             for label in [Some("b"), None] {
-                assert!(choose(std::slice::from_ref(&b), Platform::Linux, label).is_none());
+                assert!(choose(std::slice::from_ref(&b), Platform::Linux, label, None).is_none());
             }
         }
     }
@@ -1752,26 +1791,129 @@ mod tests {
             rec("c", Platform::Windows, false, 0),
             rec("d", Platform::Linux, false, 0),
         ];
-        assert_eq!(choose(&b, Platform::Linux, None).unwrap().label, "b");
-        assert_eq!(choose(&b, Platform::Linux, Some("d")).unwrap().label, "d");
+        assert_eq!(choose(&b, Platform::Linux, None, None).unwrap().label, "b");
         assert_eq!(
-            choose(&b, Platform::Windows, None).unwrap().label,
+            choose(&b, Platform::Linux, Some("d"), None).unwrap().label,
+            "d"
+        );
+        assert_eq!(
+            choose(&b, Platform::Windows, None, None).unwrap().label,
             "c",
             "an unreachable one holds the job"
         );
-        assert!(choose(&b, Platform::Macos, None).is_none());
+        assert!(choose(&b, Platform::Macos, None, None).is_none());
         let mut comparison = b[0].clone();
         comparison.state = "comparison".into();
         comparison.executor = "container".into();
-        assert!(choose(std::slice::from_ref(&comparison), Platform::Linux, None).is_none());
+        assert!(
+            choose(
+                std::slice::from_ref(&comparison),
+                Platform::Linux,
+                None,
+                None
+            )
+            .is_none()
+        );
         assert_eq!(
-            choose(&[comparison], Platform::Linux, Some("a"))
+            choose(&[comparison], Platform::Linux, Some("a"), None)
                 .unwrap()
                 .executor,
             "container"
         );
         let mut r = b.clone();
         r[1].state = "draining".into();
-        assert_eq!(choose(&r, Platform::Linux, None).unwrap().label, "a");
+        assert_eq!(choose(&r, Platform::Linux, None, None).unwrap().label, "a");
+    }
+
+    /// hgl-ai#1065: a job goes to the ready builder that holds its change's slot, however
+    /// busy, before a less busy one; with no ready holder, to the usual choice (cold).
+    #[test]
+    fn chooses_the_builder_holding_the_change_slot() {
+        use hgl_ai_proto::build::ChangeSlot;
+        let mut b = vec![
+            rec("a", Platform::Linux, true, 0),
+            rec("b", Platform::Linux, true, 1),
+        ];
+        b[1].slots = 4;
+        let slot = ChangeSlot::of("demo", 12, &"a".repeat(40));
+        b[1].change_slots.push(slot.clone());
+        assert_eq!(choose(&b, Platform::Linux, None, None).unwrap().label, "a");
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&slot))
+                .unwrap()
+                .label,
+            "b"
+        );
+        let other = ChangeSlot::of("demo", 13, &"a".repeat(40));
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&other))
+                .unwrap()
+                .label,
+            "a",
+            "no builder holds it: the least busy, cold"
+        );
+        let elsewhere = ChangeSlot::of("tool", 12, &"a".repeat(40));
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&elsewhere))
+                .unwrap()
+                .label,
+            "a"
+        );
+        b[1].busy = 4;
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&slot))
+                .unwrap()
+                .label,
+            "a",
+            "the holder is full: a ready one, cold"
+        );
+        b[0].busy = 1;
+        assert_eq!(choose(&b, Platform::Linux, None, None).unwrap().label, "a");
+        assert_eq!(
+            choose(&b, Platform::Linux, None, Some(&slot))
+                .unwrap()
+                .label,
+            "b",
+            "none ready: the job waits for the holder"
+        );
+    }
+
+    /// A stored non-final summary and a pid that is not alive: what `build status`
+    /// reports. Deterministic: pid 0 is never alive, no process or wall clock.
+    fn gone_status(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pid"), "0\n").unwrap();
+        let mut s = signal_summary();
+        s.steps = steps;
+        std::fs::write(
+            dir.path().join(store::STATUS_FILE),
+            serde_json::to_vec_pretty(&s).unwrap(),
+        )
+        .unwrap();
+        local_status(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn gone_build_keeps_an_earlier_failed_step() {
+        let s = gone_status(vec![
+            signal_step("fail", StepStatus::Fail, Some(1)),
+            signal_step("test", StepStatus::Running, None),
+        ]);
+        // The death stopped the running step; it did not cause the failure.
+        assert_eq!(s.status, BuildStatus::Fail);
+        assert_eq!(s.steps[0].status, StepStatus::Fail);
+        assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert!(s.reason.is_none());
+    }
+
+    #[test]
+    fn gone_build_without_a_failure_reports_stopped() {
+        let s = gone_status(vec![
+            signal_step("a", StepStatus::Pass, Some(0)),
+            signal_step("b", StepStatus::Running, None),
+        ]);
+        assert_eq!(s.status, BuildStatus::Stopped);
+        assert_eq!(s.steps[1].status, StepStatus::Stopped);
+        assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
     }
 }

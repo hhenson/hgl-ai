@@ -29,6 +29,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
             model: "gpt-6.2-astra".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,
@@ -93,6 +94,69 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
         })
     })
     .await;
+    stop(tx, j).await;
+}
+
+/// hgl-ai#1084: agy refusing a Claude model for its third-party quota (exit 3) is a spent
+/// allowance, not a failure. The seat moves to its fallback at once and the note runs
+/// there; the refusal reaches usage and the controller; nothing is dead-lettered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agy_third_party_quota_refusal_moves_the_seat_to_its_fallback() {
+    let mut h = harness();
+    h.cfg.seats[0].binding.runtime = Runtime::Agy;
+    h.cfg.seats[0].binding.family = Some(Family::Claude);
+    h.cfg.seats[0].binding.effort = None;
+    h.cfg.seats[0].fallback[0].family = Some(Family::Gemini);
+    // One failure short of a dead letter: a refusal counted as a failure would show.
+    h.opts.max_failures = 1;
+    let agy_home = h.opts.usage_sources.agy_home.as_ref().unwrap();
+    std::fs::create_dir_all(agy_home.join("log")).unwrap();
+    std::fs::write(
+        agy_home.join("log/cli-test.log"),
+        "applyAuthResult: email=example@example.test\n",
+    )
+    .unwrap();
+    h.script(
+        "agy",
+        &format!(
+            "case \"$*\" in *claude-test-frontier*) cat '{quota}'; cat '{err}' >&2; exit 3;; esac\ncat '{ok}'",
+            quota = fixture("agy-third-party-quota.jsonl"),
+            err = fixture("agy-third-party-quota.stderr"),
+            ok = fixture("agy-ok.jsonl"),
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 3, "[claude] Assign: demo#3 Three"),
+    );
+    eventually("ran on the fallback", || h.bus.events(a) == [Ev::Ack]).await;
+    let models: Vec<String> = h
+        .calls("agy")
+        .iter()
+        .map(|c| {
+            let i = c.args.iter().position(|a| a == "--model").unwrap();
+            c.args[i + 1].clone()
+        })
+        .collect();
+    assert_eq!(models, ["claude-test-frontier", "gemini-test-frontier"]);
+    eventually("refusal published", || h.bus.quota_refusals().len() == 1).await;
+    let refusal = &h.bus.quota_refusals()[0];
+    assert_eq!(
+        (refusal.runtime, refusal.family, refusal.seat.as_str()),
+        (Runtime::Agy, Family::Claude, "w1")
+    );
+    let moved = h.bus.sent_containing(
+        "moved from agy claude/claude-test-frontier to agy gemini/gemini-test-frontier",
+    );
+    assert_eq!(moved.len(), 1);
+    assert!(
+        moved[0].body.contains("Third-party quota reached"),
+        "{}",
+        moved[0].body
+    );
+    assert_eq!(moved[0].recipient.as_str(), "claude");
+    assert!(h.bus.sent_containing("Dead letter").is_empty());
     stop(tx, j).await;
 }
 
@@ -401,6 +465,7 @@ async fn a_failover_that_breaks_role_9_is_not_taken() {
             model: "claude-opus-5-5".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,
@@ -566,6 +631,7 @@ async fn same_family_fallback_after_refusal_still_checks_reviewers() {
             model: "test".into(),
             effort: None,
             turn: None,
+            held: None,
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,
@@ -621,6 +687,7 @@ async fn recorded_authors_are_checked_for_failover() {
                 model: "test".into(),
                 effort: None,
                 turn: None,
+                held: None,
             },
             hgl_ai_proto::SeatRecord {
                 profile: None,
@@ -631,6 +698,7 @@ async fn recorded_authors_are_checked_for_failover() {
                 model: "test".into(),
                 effort: None,
                 turn: None,
+                held: None,
             },
         ],
         memcap_gb: 64,
@@ -709,12 +777,14 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
         ),
     );
     let release = h.root.join("release");
+    let done = h.root.join("codex-done");
     h.script(
         "codex",
         &format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; exit 1",
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; touch '{}'; exit 1",
             release.display(),
-            fixture("codex-quota.synthetic.jsonl")
+            fixture("codex-quota.synthetic.jsonl"),
+            done.display(),
         ),
     );
     let (tx, j) = h.start(&["w1"]);
@@ -749,6 +819,21 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
     settle(Duration::from_millis(450)).await;
     assert_eq!(counts(), at);
     std::fs::write(release, "").unwrap();
+    // The scripted turn ends in real time (it reads the refusal and exits), while the
+    // handover deadline is virtual: wait for the script's marker in real time, without
+    // advancing the clock. Advancing first lets the deadline beat the real process under
+    // parallel load; the turn is then killed and its note naked with the ordinary delay
+    // instead of immediately (hgl-ai#1184).
+    let mut polls = 0;
+    while !done.exists() {
+        assert!(
+            polls < 4000,
+            "timed out waiting for: the codex script to finish (real time)"
+        );
+        polls += 1;
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
     join_paused("the handover returns the quota work and stops", j).await;
     let events = h.bus.events(seq);
     assert!(events.contains(&Ev::Nak(Duration::ZERO)), "{events:?}");

@@ -265,6 +265,25 @@ pub enum NotRunCause {
     InvalidRequest,
 }
 
+/// Whether a builder job built in a slot its change had kept (hgl-ai#1065).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SlotUse {
+    /// In the change's slot, kept from an earlier build of the change on this builder.
+    Warm,
+    /// From scratch: the builder held no idle slot of the change, or keeps none.
+    Cold,
+}
+
+impl SlotUse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SlotUse::Warm => "warm",
+            SlotUse::Cold => "cold",
+        }
+    }
+}
+
 /// What a build reports (BUILD-4): in `summary.json`, a `receipt` body and `run.<id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
@@ -300,6 +319,10 @@ pub struct Summary {
     /// This run belongs to a builder inbox (including a native builder).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builder_job: bool,
+    /// A builder job's start: warm in its change's slot, or cold (hgl-ai#1065). `None`
+    /// for a local run and until the builder has checked it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<SlotUse>,
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -446,6 +469,10 @@ pub struct BuilderRecord {
     pub state: String,
     pub slots: u32,
     pub busy: u32,
+    /// The build slots it holds (hgl-ai#1064), most recently used first, at most
+    /// [`CHANGE_SLOTS_LISTED`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_slots: Vec<ChangeSlot>,
     /// Free space where its builds run, in GB (10^9 bytes), where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_gb: Option<u64>,
@@ -453,6 +480,50 @@ pub struct BuilderRecord {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toolchains: BTreeMap<String, String>,
     pub updated_at: String,
+    /// A handover in progress (hgl-ai#1122): the outgoing process of this builder still
+    /// finishing its jobs. They count in `busy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outgoing: Option<OutgoingBuilder>,
+}
+
+/// The outgoing process of a builder handing over to its replacement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingBuilder {
+    pub pid: u32,
+    /// Its jobs not finished yet.
+    pub jobs: u32,
+}
+
+/// A builder's build slot (hgl-ai#1064): a checkout of one change of a repository, updated
+/// in place across the change's heads, with its build outputs.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ChangeSlot {
+    pub repo: String,
+    /// [`change_key`].
+    pub change: String,
+}
+
+impl ChangeSlot {
+    /// The slot a job of `repo` at `head` for pull request `issue` (0 for none) builds in.
+    pub fn of(repo: &str, issue: u64, head: &str) -> Self {
+        Self {
+            repo: repo.to_string(),
+            change: change_key(issue, head),
+        }
+    }
+}
+
+/// Bound on [`BuilderRecord::change_slots`].
+pub const CHANGE_SLOTS_LISTED: usize = 100;
+
+/// The change a job builds, which names its build slot: `pr/<n>` for a pull request,
+/// otherwise `head/<sha>`, the head being its own change.
+pub fn change_key(issue: u64, head: &str) -> String {
+    if issue > 0 {
+        format!("pr/{issue}")
+    } else {
+        format!("head/{head}")
+    }
 }
 
 impl BuilderRecord {
@@ -1263,6 +1334,7 @@ mod tests {
     fn a_summary_ran_full_only_with_no_step_chosen_by_path() {
         let mut s = Summary {
             builder_job: true,
+            slot: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -1331,6 +1403,7 @@ mod tests {
     fn summary_round_trip() {
         let s = Summary {
             builder_job: false,
+            slot: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

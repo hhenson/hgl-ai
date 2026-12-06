@@ -97,8 +97,12 @@ enum Command {
     Note(cmd::note::Args),
     /// Read and write shared state.
     State(cmd::state::Args),
+    /// Capability rows on the hub: set, unset and list them.
+    Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,
+    /// The dispatch hold: seats that get no notes and start no turns until it clears.
+    Hold(cmd::hold::Args),
     /// List and remove task worktrees.
     Tree(cmd::tree::Args),
     /// Commit and push the running turn's tree, or show its state (`[bridge] work`).
@@ -131,13 +135,17 @@ enum Command {
     Build(cmd::build::Args),
     /// Manage pre-check rules, record judgement runs and report results.
     Precheck(cmd::precheck::Args),
+    /// Back-tests: replay recorded history to a model binding and score its answers.
+    Backtest(cmd::backtest::Args),
     /// The builder service and the fleet's builders.
     Builder(cmd::builder::Args),
+    /// Direct LAN paths to peers: resolve, and the ssh ProxyCommand.
+    Lan(cmd::lan::Args),
 }
 
 fn main() {
     let cli = Cli::parse();
-    let notify_socket = if matches!(&cli.command, Command::Bridge(_)) {
+    let notify_socket = if matches!(&cli.command, Command::Bridge(_) | Command::Builder(_)) {
         let socket = std::env::var_os("NOTIFY_SOCKET");
         for name in [
             "NOTIFY_SOCKET",
@@ -161,13 +169,14 @@ fn main() {
 
 #[tokio::main]
 async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
-    // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings and GraphQL usage).
+    // Logs go to stderr; `HGL_AI_LOG` sets the filter (default: warnings, GraphQL usage and
+    // the path a builder's remote connection takes).
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
                 tracing_subscriber::EnvFilter::new(
-                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info",
+                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info,hgl_ai_build::exec::route=info",
                 )
             }),
         )
@@ -345,7 +354,9 @@ fn dispatch(
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),
         Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
+        Command::Fleet(a) => Box::pin(cmd::fleet::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
+        Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),
         Command::Work(a) => Box::pin(cmd::work::run(ctx, a)),
         Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),
@@ -362,7 +373,9 @@ fn dispatch(
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
         Command::Build(a) => Box::pin(cmd::build::run(ctx, a)),
         Command::Precheck(a) => Box::pin(cmd::precheck::run(ctx, a)),
-        Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a)),
+        Command::Backtest(a) => Box::pin(cmd::backtest::run(ctx, a)),
+        Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a, notify_socket)),
+        Command::Lan(a) => Box::pin(cmd::lan::run(ctx, a)),
     }
 }
 

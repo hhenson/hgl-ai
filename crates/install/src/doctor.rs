@@ -3,7 +3,7 @@
 //! enforce role boundaries lets `hub boundary` write) and never spends a model turn.
 
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hgl_ai_bus::{InboxCheck, InboxCheckResult};
@@ -59,17 +59,17 @@ impl Check {
             fix,
         }
     }
-    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    pub(crate) fn warn(
+    pub fn warn(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
     ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    pub(crate) fn fail(
+    pub fn fail(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
@@ -103,7 +103,8 @@ mod deps;
 mod forge;
 pub use forge::{
     checks as forge_checks, checks_at as forge_checks_at, checks_for as forge_checks_for,
-    checks_for_at as forge_checks_for_at,
+    checks_for_at as forge_checks_for_at, checks_for_inventory as forge_checks_for_inventory,
+    checks_with_inventory as forge_checks_with_inventory,
 };
 mod host;
 mod macos;
@@ -112,6 +113,7 @@ pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod recipes;
 use recipes::checks as recipe_checks;
+pub use recipes::{ForgeFiles, MainFile};
 mod separation;
 mod single_user;
 mod train;
@@ -153,6 +155,15 @@ async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str)
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
+    run_with(sys, hub, None).await
+}
+
+/// [`run`], with the recipe drift check reading each source through `files`.
+pub async fn run_with(
+    sys: &dyn System,
+    hub: &impl Hub,
+    files: Option<&dyn ForgeFiles>,
+) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
     if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
@@ -248,7 +259,20 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     .as_ref()
                     .and_then(|c| c.server.as_ref())
                     .map(|srv| env.expand(&srv.store_dir));
-                out.extend(forge::checks_for(sys, &f, &client, hub_store.as_deref()).await);
+                let checks = match cfg.as_ref().and_then(|c| c.forge.as_ref()) {
+                    Some(inventory) => {
+                        forge::checks_for_inventory(
+                            sys,
+                            &f,
+                            inventory,
+                            &client,
+                            hub_store.as_deref(),
+                        )
+                        .await
+                    }
+                    None => forge::checks_for(sys, &f, &client, hub_store.as_deref()).await,
+                };
+                out.extend(checks);
             }
             Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
         },
@@ -307,6 +331,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .as_ref()
         .is_some_and(|c| c.seats.is_empty() && c.server.is_none() && client_user.is_none());
     let mut live_hosts = Err("the hub is unreachable".into());
+    let mut hub_reached = false;
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
         let shown = if builder_only {
             c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
@@ -371,6 +396,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
         let health = hub.health(&health_cfg).await;
         let reached = health.is_ok();
+        hub_reached = reached;
         out.push(match health {
             Err(e) => Check::fail(
                 "hub",
@@ -694,7 +720,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .is_some_and(|s| s.units == hgl_ai_config::Units::System)
     });
     let no_client = server_side || client_user.is_some() || no_seats;
-    let path = client_path(sys);
+    let path = skill::search_path(sys);
     if let Some(cfg) = &cfg
         && let Some(credential_file) = &cfg.precheck.credential_file
     {
@@ -747,7 +773,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
+        let Some(bin) = skill::discover(sys, rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",
@@ -964,6 +990,8 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         // The client's own services (bridge, builder) are never the server user's.
         let client = |s: Service| matches!(s, Service::Bridge | Service::Builder);
         let system = |s: Service| system_units || (!client(s) && su.is_some());
+        // This user's builder service, where it has one (BUILD-16's role check below).
+        let mut builder_state = None;
         for (s, install) in svcs {
             let name = format!("service {}", s.short());
             // launchctl print only knows loaded jobs. A daemon plist can still
@@ -971,8 +999,12 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             // outlive migration.
             if env.os == crate::Os::MacOs && client(s) {
                 let state = service::system_state(sys, s);
+                if s == Service::Builder {
+                    builder_state = Some(state);
+                }
                 let account = service::system_account(sys, s);
-                let plist = service::system_unit_path(env.os, s);
+                // The builder's selected daemon of its two (hgl-ai#1122).
+                let plist = service::daemon_plist(sys, s);
                 if state != State::NotInstalled || account.is_some() || sys.exists(&plist) {
                     let user = account.as_ref().map(|(user, _)| user.as_str());
                     let expected = match s {
@@ -986,8 +1018,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             "correct the LaunchDaemon UserName",
                         )
                     } else {
-                        let detail =
+                        let mut detail =
                             user.map_or_else(|| "system".into(), |u| format!("system, user {u}"));
+                        if s == Service::Builder
+                            && let Some(daemons) = service::daemon_pair::detail(sys)
+                        {
+                            detail.push_str(&format!("; {daemons}"));
+                        }
                         match state {
                             State::Running => Check::ok(name, format!("running ({detail})")),
                             State::Stopped => Check::fail(
@@ -1056,6 +1093,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             format!("check the builder service as {user}"),
                         )
                     });
+                    if active
+                        && matches_user
+                        && let Some(pid) = systemd_main_pid(sys, &s.unit())
+                        && let Some(check) = nofile_check(sys, s, pid)
+                    {
+                        out.push(check);
+                    }
                     continue;
                 }
                 if Some(user) != me.as_deref() {
@@ -1066,6 +1110,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                         .map(|o| o.stdout.trim().to_string());
                     let result = uid.and_then(|uid| {
                         let cmd = match env.os {
+                            // Either unit of the pair may be the selected one (hgl-ai#1122).
                             crate::Os::Linux => Cmd::new("systemctl").args([
                                 "--user",
                                 "--machine",
@@ -1073,21 +1118,34 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                                 "--no-ask-password",
                                 "show",
                                 "-p",
-                                "LoadState,ActiveState",
+                                "Id,LoadState,ActiveState,MainPID",
                                 &s.unit(),
+                                "hgl-ai-builder-next.service",
                             ]),
                             crate::Os::MacOs => Cmd::new("launchctl")
                                 .args(["print", &format!("gui/{uid}/{}", s.label())]),
                         };
                         sys.query(&cmd.timeout(PROBE)).ok().filter(|o| o.ok())
                     });
+                    let pids = result
+                        .as_ref()
+                        .map(|o| active_pids(&o.stdout))
+                        .unwrap_or_default();
                     out.push(match result {
                         Some(o)
                             if o.stdout.lines().any(|l| {
                                 matches!(l.trim(), "ActiveState=active" | "state = running")
                             }) =>
                         {
-                            Check::ok(name, format!("running (user {user})"))
+                            let units = active_units(&o.stdout);
+                            Check::ok(
+                                name,
+                                if units.is_empty() {
+                                    format!("running (user {user})")
+                                } else {
+                                    format!("running (user {user}, {})", units.join("; "))
+                                },
+                            )
                         }
                         Some(_) => Check::fail(
                             name,
@@ -1101,6 +1159,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             None,
                         ),
                     });
+                    for pid in pids {
+                        if let Some(check) = nofile_check(sys, s, pid) {
+                            out.push(check);
+                        }
+                    }
                     continue;
                 }
             }
@@ -1120,6 +1183,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             } else {
                 local
             };
+            if s == Service::Builder {
+                builder_state = Some(st);
+            }
             let hint = if use_system {
                 let start = match env.os {
                     crate::Os::Linux => format!("`sudo systemctl start {}`", s.unit()),
@@ -1129,7 +1195,23 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             } else {
                 format!("`{}`", service::start_hint(sys, s))
             };
+            // hgl-ai#1195: the other unit of the pair serves; the fix adopts it, never
+            // starts the selected one beside it.
+            let mismatch = (!use_system && st == State::Stopped)
+                .then(|| service::slot_mismatch(sys, s))
+                .flatten();
             out.push(match st {
+                State::Stopped if mismatch.is_some() => {
+                    let m = mismatch.as_ref().expect("checked");
+                    Check::warn(
+                        name,
+                        format!(
+                            "running ({}); the selection names {}, which is not running",
+                            m.running, m.selected
+                        ),
+                        "`hgl-ai client start` selects the running unit and starts no second one",
+                    )
+                }
                 State::Running => Check::ok(
                     name,
                     if use_system {
@@ -1145,6 +1227,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                             live_hosts.as_deref().unwrap_or_default(),
                             &c.host,
                         )
+                    } else if let Some(unit) = (s == Service::Builder)
+                        .then(|| service::service_detail(sys, s))
+                        .flatten()
+                    {
+                        format!("running ({unit})")
                     } else {
                         "running".to_string()
                     },
@@ -1184,6 +1271,30 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                     crate::system::LOG_UPGRADE,
                 ));
             }
+            if (st == State::Running || mismatch.is_some())
+                && matches!(s, Service::Bridge | Service::Builder)
+            {
+                let pid = if let Some(m) = &mismatch {
+                    m.running_pid
+                } else if use_system {
+                    systemd_main_pid(sys, &s.unit())
+                } else {
+                    service::running_pid(sys, s)
+                };
+                if let Some(check) = pid.and_then(|pid| nofile_check(sys, s, pid)) {
+                    out.push(check);
+                }
+            }
+        }
+        // Another account's builder is checked by that account's doctor.
+        if hub_reached
+            && builder_state.is_some_and(|st| st != State::NotInstalled)
+            && c.builder
+                .user
+                .as_deref()
+                .is_none_or(|u| Some(u) == me.as_deref())
+        {
+            out.push(builder_role_check(sys, hub, c).await);
         }
         if let Some(con) = &c.console {
             out.extend(console_checks(sys, con));
@@ -1329,43 +1440,19 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
     }
-    let Some(gh) = tool("gh") else {
-        out.push(Check::fail("gh", "not on PATH", "install gh"));
-        return out;
-    };
-    if gh_token.is_none() && (token_file.is_some() || !env.probe_credentials.github()) {
-        out.push(Check::fail(
-            "gh",
-            "no credential for unattended gh (operator commands can use the keyring)",
-            "configure the fleet bot credential",
-        ));
-        return out;
+    let gh = authenticated_gh(
+        sys,
+        tool("gh"),
+        token_file.is_some(),
+        gh_token.as_deref(),
+        env.probe_credentials.github(),
+        &mut out,
+    );
+    // Each recipe source is read through the forge port, wherever it resolves (#839).
+    if let (Some(cfg), Some(files)) = (&cfg, files) {
+        out.extend(recipe_checks(hub, cfg, files).await);
     }
-    let auth = Cmd::unattended(gh.display().to_string())
-        .env("GH_PROMPT_DISABLED", "1")
-        .args(["auth", "status"])
-        .timeout(PROBE);
-    let auth = match &gh_token {
-        Some(t) => auth.env("GH_TOKEN", t.clone()),
-        None => auth,
-    };
-    let check = match sys.query(&auth) {
-        Ok(o) if o.ok() => Check::ok("gh", format!("{} (authenticated)", gh.display())),
-        Ok(o) if o.timed_out => Check::new("gh", Level::Warn, "`gh auth status` timed out", None),
-        _ if token_file.is_some() => Check::fail(
-            "gh",
-            "`gh auth status` failed with the token in [github] token_file",
-            "renew the token",
-        ),
-        _ => Check::fail("gh", "`gh auth status` failed", "`gh auth login`"),
-    };
-    let authenticated = check.level == Level::Ok;
-    out.push(check);
-    if authenticated && let Some(cfg) = &cfg {
-        out.extend(recipe_checks(sys, hub, cfg, &gh, gh_token.as_deref()).await);
-    }
-    if authenticated
-        && let (Some(cfg), Some(token)) = (&cfg, gh_token)
+    if let (Some(gh), Some(cfg), Some(token)) = (&gh, &cfg, gh_token)
         && cfg
             .github
             .repos
@@ -1373,7 +1460,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
     {
         match cfg.resolve_forge_repo("hgl-ai") {
-            Ok(resolved) => out.push(github_tier_labels(sys, &gh, &resolved.owner, token)),
+            Ok(resolved) => out.push(github_tier_labels(sys, gh, &resolved.owner, token)),
             Err(_) => out.push(Check::fail(
                 "github tier labels",
                 "could not resolve the hgl-ai forge owner",
@@ -1382,6 +1469,87 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         }
     }
     out
+}
+
+/// Checks `gh` on PATH and its authentication; the path when it is ready for unattended use.
+fn authenticated_gh(
+    sys: &dyn System,
+    gh: Option<PathBuf>,
+    token_file: bool,
+    gh_token: Option<&str>,
+    keyring_allowed: bool,
+    out: &mut Vec<Check>,
+) -> Option<PathBuf> {
+    let Some(gh) = gh else {
+        out.push(Check::fail("gh", "not on PATH", "install gh"));
+        return None;
+    };
+    if gh_token.is_none() && (token_file || !keyring_allowed) {
+        out.push(Check::fail(
+            "gh",
+            "no credential for unattended gh (operator commands can use the keyring)",
+            "configure the fleet bot credential",
+        ));
+        return None;
+    }
+    let auth = Cmd::unattended(gh.display().to_string())
+        .env("GH_PROMPT_DISABLED", "1")
+        .args(["auth", "status"])
+        .timeout(PROBE);
+    let auth = match gh_token {
+        Some(t) => auth.env("GH_TOKEN", t),
+        None => auth,
+    };
+    let check = match sys.query(&auth) {
+        Ok(o) if o.ok() => Check::ok("gh", format!("{} (authenticated)", gh.display())),
+        Ok(o) if o.timed_out => Check::new("gh", Level::Warn, "`gh auth status` timed out", None),
+        _ if token_file => Check::fail(
+            "gh",
+            "`gh auth status` failed with the token in [github] token_file",
+            "renew the token",
+        ),
+        _ => Check::fail("gh", "`gh auth status` failed", "`gh auth login`"),
+    };
+    let authenticated = check.level == Level::Ok;
+    out.push(check);
+    authenticated.then_some(gh)
+}
+
+/// BUILD-16: the builder serves only as a hub user that may write `HGL_VERDICTS` (the
+/// probe of BUILD-15), with the credential `builder run` connects with. A hub with one
+/// shared token passes.
+async fn builder_role_check(sys: &dyn System, hub: &impl Hub, c: &Config) -> Check {
+    let name = "builder role";
+    let shown = c.builder.credential.as_ref().unwrap_or(&c.hub.token_file);
+    let path = sys.env().expand(shown);
+    let credential = match token::read_credential(sys, &path) {
+        Ok(Some(credential)) => credential,
+        _ => {
+            return Check::fail(
+                name,
+                format!("cannot read {shown}"),
+                "install the builder's hub credential there, mode 600",
+            );
+        }
+    };
+    if credential.is_token() {
+        return Check::ok(name, "shared token: any client may write verdicts");
+    }
+    let mut probe = c.clone();
+    probe.hub.token_file = path.display().to_string();
+    match hub.builder_role(&probe, credential).await {
+        Ok(None) => Check::ok(name, format!("{shown} may write HGL_VERDICTS")),
+        Ok(Some(reason)) => Check::fail(
+            name,
+            format!("{shown}: the builder starts no lane (docs/build.md BUILD-16): {reason}"),
+            "give the builder a `builder` hub user in [builder] credential, then restart it",
+        ),
+        Err(e) => Check::warn(
+            name,
+            format!("cannot probe {shown}: {e}"),
+            "check the link to the hub and the credential",
+        ),
+    }
 }
 
 // The lander's private config is readable by the installed helper.
@@ -1572,13 +1740,60 @@ fn github_tier_labels(sys: &dyn System, gh: &Path, owner: &str, token: String) -
     }
 }
 
+/// The active units in `systemctl show -p Id,ActiveState,MainPID` output for several
+/// units (blocks separated by blank lines): `<unit>, PID <pid>` each. During a builder
+/// handover both units run: the outgoing one drains.
+fn active_units(show: &str) -> Vec<String> {
+    show.split("\n\n")
+        .filter(|block| block.lines().any(|l| l.trim() == "ActiveState=active"))
+        .filter_map(|block| {
+            let field = |k: &str| block.lines().find_map(|l| l.trim().strip_prefix(k));
+            let id = field("Id=")?;
+            Some(match field("MainPID=").filter(|p| *p != "0") {
+                Some(pid) => format!("{id}, PID {pid}"),
+                None => id.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The main PIDs in `systemctl show` output blocks whose state is active.
+fn active_pids(show: &str) -> Vec<u32> {
+    show.split("\n\n")
+        .filter(|block| block.lines().any(|l| l.trim() == "ActiveState=active"))
+        .filter_map(|block| {
+            block
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("MainPID="))
+                .and_then(|p| p.parse().ok())
+                .filter(|p| *p > 0)
+        })
+        .collect()
+}
+
+/// The main PID systemd reports for `unit` under the system manager (Linux).
+fn systemd_main_pid(sys: &dyn System, unit: &str) -> Option<u32> {
+    if sys.env().os != crate::Os::Linux {
+        return None;
+    }
+    sys.query(
+        &Cmd::new("systemctl")
+            .args(["show", "--property=MainPID", "--value", unit])
+            .timeout(PROBE),
+    )
+    .ok()
+    .filter(|o| o.ok())
+    .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+    .filter(|pid| *pid > 0)
+}
+
 fn bridge_running_detail(
     sys: &dyn System,
     hosts: &[hgl_ai_proto::HostRecord],
     local_host: &str,
 ) -> String {
     let mut detail = "running".to_string();
-    if let Some(unit) = service::bridge_service_detail(sys) {
+    if let Some(unit) = service::service_detail(sys, Service::Bridge) {
         detail.push_str(&format!(" ({unit})"));
     }
     for record in hosts.iter().filter(|h| h.host == local_host) {
@@ -1647,13 +1862,7 @@ mod tests {
         assert!(check.detail.contains("owner"));
 
         let mut per_repo = example.replace("default_profile = \"github\"\n", "");
-        for repo in [
-            "hgl-compiler",
-            "hgl_spec",
-            "hgl_core",
-            "hgl-project",
-            "homebrew-hgraph",
-        ] {
+        for repo in &cfg.github.repos {
             per_repo.push_str(&format!("[forge.repos.{repo}]\nprofile = \"github\"\n"));
         }
         let cfg: Config = toml::from_str(&per_repo).unwrap();
@@ -1724,6 +1933,60 @@ mod tests {
             Some(200)
         );
         assert_eq!(parse_df("garbage"), None);
+    }
+
+    #[test]
+    fn parses_proc_nofile_limits() {
+        let text = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max open files            1024                 524288               files
+Max locked memory         8388608              8388608              bytes
+";
+        assert_eq!(parse_nofile_limits(text), Some((1024, 524288)));
+        assert_eq!(
+            parse_nofile_limits("Max open files unlimited unlimited files"),
+            Some((u64::MAX, u64::MAX))
+        );
+        assert_eq!(parse_nofile_limits("nothing to see"), None);
+    }
+
+    /// hgl-ai#1157: the daemons raise their own soft limit at startup; doctor reports a
+    /// running one that still has a soft limit below its hard limit.
+    #[tokio::test]
+    async fn doctor_reports_a_low_soft_file_descriptor_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let path = PathBuf::from("/proc/42/limits");
+        let set = |limits: &str| {
+            f.system_files
+                .borrow_mut()
+                .insert(path.clone(), limits.into());
+            f.on(|c: &Cmd| {
+                let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                match (c.program.as_str(), a.as_slice()) {
+                    ("systemctl", [_, "is-active", _]) => Output::success("active\n"),
+                    ("systemctl", args) if args.contains(&"--property=MainPID") => {
+                        Output::success("42\n")
+                    }
+                    _ => Output::success(""),
+                }
+            });
+        };
+        set("Max open files            1024                 524288               files\n");
+        let cs = run(&f, &FakeHub::up()).await;
+        for name in ["bridge file descriptors", "builder file descriptors"] {
+            let c = check(&cs, name).unwrap_or_else(|| panic!("no check {name}"));
+            assert_eq!(c.level, Level::Warn, "{c:?}");
+            assert!(c.detail.contains("soft 1024, hard 524288"), "{c:?}");
+            assert!(c.fix.as_deref().unwrap().contains("restart"), "{c:?}");
+        }
+        // The daemon raised the limit at startup: every descriptor the host allows.
+        set("Max open files            524288               524288               files\n");
+        let cs = run(&f, &FakeHub::up()).await;
+        for name in ["bridge file descriptors", "builder file descriptors"] {
+            let c = check(&cs, name).unwrap_or_else(|| panic!("no check {name}"));
+            assert_eq!(c.level, Level::Ok, "{c:?}");
+        }
     }
 
     #[test]
@@ -2165,6 +2428,78 @@ mod tests {
         );
     }
 
+    /// BUILD-16 (hgl-ai#775): doctor fails a builder whose hub user may not write
+    /// `HGL_VERDICTS`, probing with the credential `builder run` uses; a `builder` user
+    /// and a shared token pass, and another account's builder is that account's check.
+    #[tokio::test]
+    async fn the_builder_role_is_probed_with_the_builders_credential() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = Config::new("build-1");
+        cfg.builder.credential = Some("~/builder.cred".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
+        f.on(
+            move |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", Some("-u")) => Output::success(format!("{uid}\n")),
+                ("systemctl", _) => Output::success("active\n"),
+                ("df", _) => Output::success(DF),
+                _ => Output::success(""),
+            },
+        );
+        let cred = f.env.home.join("builder.cred");
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        crate::sys::write_atomic(&cred, seed.as_bytes(), 0o600).unwrap();
+        let role = |cs: &[Check]| cs.iter().find(|c| c.name == "builder role").cloned();
+
+        // A seat's user: the hub refuses the probe.
+        let denied = FakeHub {
+            builder_denial: Some(
+                "verdict write probe denied: missing publish permission for $KV.HGL_VERDICTS.>"
+                    .into(),
+            ),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &denied).await;
+        let c = role(&cs).expect("a builder role check");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(
+            c.detail.contains("~/builder.cred")
+                && c.detail.contains("BUILD-16")
+                && c.detail.contains("$KV.HGL_VERDICTS.>"),
+            "{c:?}"
+        );
+        let at = denied
+            .calls
+            .borrow()
+            .iter()
+            .position(|c| *c == "builder_role")
+            .unwrap();
+        assert_eq!(denied.creds.borrow()[at], cred.display().to_string());
+
+        // A `builder` user.
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(role(&cs).unwrap().level, Level::Ok);
+        assert!(!any_fail(&cs), "{cs:?}");
+
+        // A hub with one shared token passes without a probe.
+        std::fs::write(&cred, "token").unwrap();
+        let hub = FakeHub {
+            builder_denial: Some("refused".into()),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &hub).await;
+        assert_eq!(role(&cs).unwrap().level, Level::Ok);
+        assert!(!hub.calls.borrow().contains(&"builder_role"));
+
+        // The builder of another account: that account's doctor probes it.
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        crate::sys::write_atomic(&cred, seed.as_bytes(), 0o600).unwrap();
+        let cs = run(&f, &denied).await;
+        assert!(role(&cs).is_none(), "{cs:?}");
+    }
+
     #[tokio::test]
     async fn builder_classification_uses_config_and_checks_regular_credential() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -2450,6 +2785,48 @@ mod tests {
         }
     }
 
+    /// hgl-ai#1122: of the builder's two daemons, doctor checks the journal's, and names
+    /// the outgoing one while it drains.
+    #[tokio::test]
+    async fn macos_builder_reports_the_selected_daemon_and_a_handover() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let mut cfg = Config::new("build-1");
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.system_files
+            .borrow_mut()
+            .insert(service::daemon_pair::journal_path(), "b\n".into());
+        let next = "/Library/LaunchDaemons/io.github.hhenson.hgl-ai.builder-next.plist";
+        f.on(move |c| {
+            let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            match (c.program.as_str(), a.as_slice()) {
+                ("id", ["-un"]) => Output::success("agents\n"),
+                ("launchctl", ["print", "system/io.github.hhenson.hgl-ai.builder-next"]) => {
+                    Output::success("\tstate = running\n\tpid = 41\n")
+                }
+                ("launchctl", ["print", "system/io.github.hhenson.hgl-ai.builder"]) => {
+                    Output::success("\tstate = running\n\tpid = 40\n")
+                }
+                ("launchctl", _) => Output::failure(113, "no such job"),
+                ("plutil", ["-extract", "UserName", "raw", "-o", "-", p]) if *p == next => {
+                    Output::success("builder")
+                }
+                _ => Output::failure(1, "not found"),
+            }
+        });
+        let cs = run(&f, &FakeHub::up()).await;
+        let c = cs.iter().find(|c| c.name == "service builder").unwrap();
+        assert_eq!(c.level, Level::Ok, "{c:?}");
+        assert!(
+            c.detail.contains(
+                "user builder; io.github.hhenson.hgl-ai.builder-next, PID 41; \
+                 outgoing io.github.hhenson.hgl-ai.builder, PID 40"
+            ),
+            "{c:?}"
+        );
+    }
+
     #[tokio::test]
     async fn builder_other_user_service_is_reported() {
         let d = tempfile::tempdir().unwrap();
@@ -2457,13 +2834,17 @@ mod tests {
         let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
         cfg.builder.user = Some("builder".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
+        f.system_files.borrow_mut().insert(
+            PathBuf::from("/proc/42/limits"),
+            "Max open files            1024                 524288               files\n".into(),
+        );
         f.on(
             |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
                 ("id", Some("-un")) => Output::success("agents\n"),
                 ("id", _) => Output::success("1001\n"),
-                ("systemctl", Some("--user")) => {
-                    Output::success("LoadState=loaded\nActiveState=active\n")
-                }
+                ("systemctl", Some("--user")) => Output::success(
+                    "Id=hgl-ai-builder.service\nLoadState=loaded\nActiveState=active\nMainPID=42\n",
+                ),
                 ("systemctl", _) => Output::success("LoadState=not-found\nActiveState=inactive\n"),
                 _ => Output::success(""),
             },
@@ -2472,6 +2853,10 @@ mod tests {
         assert!(cs.iter().any(|c| c.name == "service builder"
             && c.level == Level::Ok
             && c.detail.contains("user builder")));
+        // The check reads the other user's process through /proc, not this process's limit.
+        let c = check(&cs, "builder file descriptors").unwrap();
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.detail.contains("soft 1024, hard 524288"), "{c:?}");
     }
 
     #[tokio::test]
@@ -2534,6 +2919,29 @@ mod tests {
                 "{cs:?}"
             );
         }
+    }
+
+    /// hgl-ai#1122: a separate builder account's units, both shown in one query; during
+    /// a handover both run.
+    #[test]
+    fn the_running_builder_units_are_named() {
+        let one = "Id=hgl-ai-builder.service\nLoadState=loaded\nActiveState=inactive\nMainPID=0\n\n\
+                   Id=hgl-ai-builder-next.service\nLoadState=loaded\nActiveState=active\nMainPID=42\n";
+        assert_eq!(active_units(one), ["hgl-ai-builder-next.service, PID 42"]);
+        let both = one.replace(
+            "ActiveState=inactive\nMainPID=0",
+            "ActiveState=active\nMainPID=7",
+        );
+        assert_eq!(
+            active_units(&both),
+            [
+                "hgl-ai-builder.service, PID 7",
+                "hgl-ai-builder-next.service, PID 42"
+            ]
+        );
+        assert_eq!(active_pids(&both), [7, 42]);
+        assert!(active_units("LoadState=loaded\nActiveState=active\n").is_empty());
+        assert!(active_pids("LoadState=loaded\nActiveState=active\n").is_empty());
     }
 
     #[tokio::test]
@@ -3136,6 +3544,93 @@ base = "https://api.kimi.example.test/coding/v1"
         assert!(cs.iter().any(|c| c.name == "console credential"));
     }
 
+    /// hgl-ai#1195: with the unselected unit serving and the selected one idle, doctor
+    /// warns and its fix adopts the running unit; it never suggests starting a second one
+    /// while one runs. Selected x running, for the bridge's pair.
+    #[tokio::test]
+    async fn doctor_never_fixes_a_slot_mismatch_by_starting_a_second_unit() {
+        let (first, next) = ("hgl-ai-bridge.service", "hgl-ai-bridge-next.service");
+        for selected in ["a", "b"] {
+            // A unit stopping is not a unit to start beside the serving one.
+            for (a_state, b_state) in [
+                ("inactive", "inactive"),
+                ("active", "inactive"),
+                ("inactive", "active"),
+                ("active", "active"),
+                ("deactivating", "active"),
+                ("active", "deactivating"),
+                ("deactivating", "inactive"),
+                ("deactivating", "deactivating"),
+            ] {
+                let (a_up, b_up) = (a_state == "active", b_state == "active");
+                let d = tempfile::tempdir().unwrap();
+                let f = healthy(d.path());
+                let unit = service::unit_path(&f.env, Service::Bridge);
+                f.write(&unit.with_file_name(next), b"", 0o644).unwrap();
+                f.write(
+                    &unit.with_file_name("hgl-ai-bridge.slot"),
+                    format!("{selected}\n").as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+                f.on(move |c| {
+                    let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                    match (c.program.as_str(), a.as_slice()) {
+                        (_, ["auth", "status", "--json"]) => {
+                            Output::success(r#"{"loggedIn": true}"#)
+                        }
+                        (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                        ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
+                        ("id", _) => Output::success("1000\n"),
+                        ("loginctl", _) => Output::success("yes\n"),
+                        ("systemctl", [_, "is-active", u]) => {
+                            let state = if *u == first { a_state } else { b_state };
+                            // systemctl prints the state, and exits 3 when not active.
+                            Output {
+                                code: Some(if state == "active" { 0 } else { 3 }),
+                                stdout: format!("{state}\n"),
+                                ..Output::default()
+                            }
+                        }
+                        ("df", _) => Output::success(DF),
+                        _ => Output::success(""),
+                    }
+                });
+                let cs = run(&f, &FakeHub::up()).await;
+                let c = cs
+                    .iter()
+                    .find(|c| c.name == "service bridge")
+                    .unwrap_or_else(|| panic!("no service bridge: {cs:?}"));
+                let (sel_unit, sel_up, other_unit, other_up) = if selected == "a" {
+                    (first, a_up, next, b_up)
+                } else {
+                    (next, b_up, first, a_up)
+                };
+                let fix = c.fix.clone().unwrap_or_default();
+                match (sel_up, other_up) {
+                    (true, _) => assert_eq!(c.level, Level::Ok, "{c:?}"),
+                    (false, true) => {
+                        assert_eq!(c.level, Level::Warn, "{c:?}");
+                        assert!(
+                            c.detail.contains(&format!("running ({other_unit}")),
+                            "{c:?}"
+                        );
+                        assert!(c.detail.contains(sel_unit), "{c:?}");
+                        assert_eq!(
+                            fix,
+                            "`hgl-ai client start` selects the running unit and starts no second one"
+                        );
+                        assert!(!fix.contains("systemctl") && !fix.contains(".service"));
+                    }
+                    (false, false) => {
+                        assert_eq!(c.level, Level::Fail, "{c:?}");
+                        assert_eq!(fix, format!("`systemctl --user start {sel_unit}`"));
+                    }
+                }
+            }
+        }
+    }
+
     /// The client user of a hub host: its configuration (`client install`) names no
     /// server user, so doctor finds it from the installed hub unit and checks the
     /// separation.
@@ -3398,6 +3893,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 },
             )]),
             repos: std::collections::BTreeMap::new(),
+            ..Default::default()
         });
         cfg.github.repos = vec!["hgl-ai".into()];
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
@@ -3452,6 +3948,64 @@ base = "https://api.kimi.example.test/coding/v1"
                 assert!(!result.line().contains("github_pat_example"));
             }
         }
+    }
+
+    /// The recipe drift check reads through the forge port it is given, so a host whose
+    /// recipe sources are on a Forgejo profile checks them with no `gh` at all (#839).
+    #[tokio::test]
+    async fn recipe_sources_are_read_through_the_port_without_gh() {
+        struct Files;
+        impl ForgeFiles for Files {
+            fn main_file<'a>(
+                &'a self,
+                _: &'a Config,
+                repo: &'a str,
+                path: &'a str,
+            ) -> MainFile<'a> {
+                let out = (repo, path) == ("hgl-ai", "recipes/hgl-ai.toml");
+                Box::pin(async move { Ok(out.then(|| b"active\n".to_vec())) })
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        f.tools.borrow_mut().remove("gh");
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.github.owner = hgl_ai_config::default_legacy_owner();
+        cfg.github.legacy_presence = Default::default();
+        cfg.github.repos = vec!["hgl-ai".into()];
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("mirror".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "mirror".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "fixture-owner".into(),
+                    web_base: "https://forge.example.test".into(),
+                    api_base: "https://forge.example.test/api/v1".into(),
+                    clone_url: "https://forge.example.test/{owner}/{repo}.git".into(),
+                },
+            )]),
+            repos: std::collections::BTreeMap::new(),
+            ..Default::default()
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let hub = FakeHub {
+            active_recipes: vec![crate::hub::ActiveRecipe {
+                repo: "hgl-ai".into(),
+                content: b"active\n".to_vec(),
+                revision: 3,
+            }],
+            ..FakeHub::up()
+        };
+
+        let checks = run_with(&f, &hub, Some(&Files)).await;
+        assert_eq!(check(&checks, "gh").unwrap().level, Level::Fail);
+        let recipe = check(&checks, "recipe hgl-ai").unwrap();
+        assert_eq!(recipe.level, Level::Ok, "{}", recipe.line());
+        assert!(recipe.detail.contains("revision 3 matches hgl-ai main"));
+        // Without a port the check is not made.
+        let checks = run(&f, &hub).await;
+        assert!(check(&checks, "recipe hgl-ai").is_none());
     }
 
     /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).
@@ -3617,6 +4171,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 started_at: String::new(),
                 runbook: None,
             }),
+            held: None,
         });
         let detail = bridge_running_detail(&f, &[old], "example");
         assert!(

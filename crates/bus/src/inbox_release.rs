@@ -665,7 +665,7 @@ impl Bus {
         target
             .scoped_kv(KV_STATE, &key)
             .await?
-            .purge_at(&key, expected_revision)
+            .purge_at(&key, expected_revision, &[])
             .await
     }
 

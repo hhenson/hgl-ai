@@ -6,7 +6,7 @@ use hgl_ai_config::{ForgeProvider, ResolvedRepo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::super::public::{HttpPublicProvider, ReleasePublicPort};
+use super::super::public::{ForgejoPublicProvider, GithubPublicProvider, ReleasePublicPort};
 use crate::Error;
 
 const R: &str = "1111111111111111111111111111111111111111";
@@ -127,7 +127,7 @@ async fn serve(log: Arc<Mutex<Vec<String>>>) -> String {
 async fn github_dialect_meets_each_entry_and_refuses_partial_answers() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let base = serve(Arc::clone(&log)).await;
-    let gh = HttpPublicProvider::new(&resolved(ForgeProvider::Github, base), Some(SECRET.into()))
+    let gh = GithubPublicProvider::new(&resolved(ForgeProvider::Github, base), Some(SECRET.into()))
         .unwrap();
 
     // Runs at R across pages, each with its jobs.
@@ -184,7 +184,7 @@ async fn github_dialect_meets_each_entry_and_refuses_partial_answers() {
 async fn forgejo_dialect_cannot_satisfy_run_jobs_and_sends_nothing() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let base = serve(Arc::clone(&log)).await;
-    let fj = HttpPublicProvider::new(&resolved(ForgeProvider::Forgejo, base), None).unwrap();
+    let fj = ForgejoPublicProvider::new(&resolved(ForgeProvider::Forgejo, base), None).unwrap();
     let err = fj.runs_at("alpha", R).await.unwrap_err();
     assert!(
         matches!(err, Error::Unsupported(ref m) if m.contains("cannot satisfy")),

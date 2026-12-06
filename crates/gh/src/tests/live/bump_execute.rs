@@ -45,6 +45,12 @@ targets=["linux"]
 checksums="sha256"
 "#;
 const ARCHIVE: &str = "tool-1.2.4-linux.zip";
+// The tag workflow of the fixture; its variables and secrets the preflight checks.
+const WORKFLOW: &str = concat!(
+    "name: Ship\non: push\njobs:\n  ship:\n    runs-on: ubuntu-latest\n",
+    "    env:\n      SHIP_TOKEN: ${{ vars.SHIP_TOKEN }}\n      SHIP_KEY: ${{ secrets.SHIP_KEY }}\n",
+    "    steps: []\n",
+);
 
 #[derive(Default)]
 struct Remote {
@@ -62,6 +68,7 @@ struct Remote {
     main_moved: bool,
     fail_workflow: bool,
     wrong_formula: bool,
+    missing_vars: bool,
 }
 struct Github(Arc<Mutex<Remote>>, &'static str);
 fn branch() -> String {
@@ -240,8 +247,23 @@ impl Gh for Github {
                 x if x.starts_with("issues?") && r.orphan_closed => json!([{"number":19}]),
                 x if x.starts_with("tags?") || x.starts_with("issues?") => json!([]),
                 x if x.starts_with("actions/workflows?") => {
-                    json!({"workflows":[{"id":4,"name":"Ship","state":"active"}]})
+                    json!({"workflows":[{"id":4,"name":"Ship","state":"active","path":".github/workflows/ship.yml"}]})
                 }
+                x if x.starts_with("actions/variables?") => {
+                    if r.missing_vars {
+                        json!({"total_count":0,"variables":[]})
+                    } else {
+                        json!({"total_count":1,"variables":[{"name":"SHIP_TOKEN"}]})
+                    }
+                }
+                x if x.starts_with("actions/secrets?") => {
+                    if r.missing_vars {
+                        json!({"total_count":0,"secrets":[]})
+                    } else {
+                        json!({"total_count":1,"secrets":[{"name":"SHIP_KEY"}]})
+                    }
+                }
+                x if x.starts_with("contents/.github/workflows/") => blob(WORKFLOW),
                 x if x.contains("/runs?status=") => json!({"workflow_runs":[]}),
                 x if x.contains("/runs?event=") => {
                     json!({"workflow_runs":[{"event":"push","head_branch":"main","head_sha":MERGE,"workflow_id":4,"status":"completed","conclusion":"success"},{"event":"push","head_branch":"v1.2.4","head_sha":MERGE,"workflow_id":4,"id":5,"status":"completed","conclusion":if r.fail_workflow{"failure"}else{"success"}}]})
@@ -590,5 +612,50 @@ async fn recover() {
     assert_eq!(
         (r.refs, r.prs, r.requests, r.merges, r.pushes, r.tap_merges),
         (1, 1, 1, 1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn missing_workflow_variables_and_secrets_refuse_before_any_tag_push() {
+    Box::pin(refused()).await;
+}
+async fn refused() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let rev = release::import_config(&b, "tool", CONFIG, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let config = release::Config::parse("tool", CONFIG).unwrap();
+    let entry = config.select("tool", None).unwrap();
+    let s = {
+        let mut s = settings();
+        s.repos.push("Tool".into());
+        s
+    };
+    let gh = Github(Arc::default(), "hhenson");
+    let fleet = Github(gh.0.clone(), "octo");
+    gh.0.lock().unwrap().missing_vars = true;
+    let error = Box::pin(bump::execute(
+        &gh,
+        &fleet,
+        &s,
+        &b,
+        options(entry, rev),
+        async |_, _| panic!("no landing before the preflight"),
+    ))
+    .await
+    .unwrap_err()
+    .to_string();
+    // The refusal names each missing variable and secret and its owner step.
+    assert!(error.contains("variable SHIP_TOKEN"), "{error}");
+    assert!(error.contains("secret SHIP_KEY"), "{error}");
+    assert!(error.contains("tap-app-checklist"), "{error}");
+    let r = gh.0.lock().unwrap();
+    assert_eq!(r.pushes, 0, "the preflight refused before any tag push");
+    assert_eq!(
+        (r.prs, r.refs),
+        (0, 0),
+        "nothing was written before the refusal"
     );
 }

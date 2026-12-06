@@ -251,7 +251,10 @@ pub(super) async fn schedule(gate: &GateAdapter<'_, impl Gh>) -> Result<Vec<Stri
                         .filter(|b| b.ready() && (!position.synthetic || b.projected_bases))
                         .cloned()
                         .collect::<Vec<_>>();
-                    if let Some(chosen) = hgl_ai_build::request::choose(&eligible, platform, None) {
+                    let slot = hgl_ai_proto::build::ChangeSlot::of(gate.repo, *pr, head);
+                    if let Some(chosen) =
+                        hgl_ai_build::request::choose(&eligible, platform, None, Some(&slot))
+                    {
                         free.iter_mut()
                             .find(|b| b.label == chosen.label)
                             .expect("chosen free builder")

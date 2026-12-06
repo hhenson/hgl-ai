@@ -782,3 +782,347 @@ async fn duplicate_assign_on_another_host_is_dropped_via_tree_registry() {
     );
     stop(tx, j).await;
 }
+
+/// The cleanup file's entry for `issue`, as the retry reads it (hgl-ai#872).
+fn owed(h: &H, issue: u64) -> Option<serde_json::Value> {
+    let p = h.root.join("data/bridge/cleanup/w1.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+    v.as_array()?.iter().find(|o| o["issue"] == issue).cloned()
+}
+
+fn push(h: &H, src: &std::path::Path, branch: &str) {
+    h.git
+        .run(
+            src,
+            [
+                "push",
+                "--quiet",
+                "origin",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        )
+        .unwrap();
+}
+
+/// hgl-ai#872: with a registered tree and a cleanup retry pending, a cancelled release and a
+/// reassignment to the same seat leave the next task notes — the assign, then the sendback
+/// for its PR — running in the retained tree, with the checkout's uncommitted work untouched.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_release_runs_the_next_task_notes_in_the_retained_tree() {
+    let mut h = harness();
+    // The fetcher's idle round outlasts the cleanup retry, so the retry comes due while the
+    // reassignment is delivered but its turn has not started.
+    h.opts.fetch_wait = Duration::from_millis(600);
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            88,
+            "[claude] Assign: demo#88 Eighty-eight",
+        ),
+    );
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-88");
+    let src = dir.join("src");
+    let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
+    let pushed = commit(&h.git, &src, "work.txt", "pushed\n", "w1's work");
+    push(&h, &src, &branch);
+    std::fs::write(src.join("local.txt"), "uncommitted\n").unwrap();
+    let created = hgl_ai_tree::read_task(&dir).unwrap().created_at.clone();
+
+    // The release: the removal fails (a directory is in the record's way) and is owed.
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let l = h.bus.push("w1", landed_for(&h, "w1", 88, false));
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert_eq!(
+        h.bus
+            .sent_containing("Cleanup: demo#88 on build-1/w1")
+            .len(),
+        1
+    );
+    assert!(src.join(".git").exists(), "the checkout stays");
+    paused_until("the retry owed the removal again", || {
+        owed(&h, 88).is_some_and(|o| o["tries"].as_u64() >= Some(2))
+    })
+    .await;
+
+    // The release is cancelled: the same task is assigned back to the same seat.
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    let calls = h.calls("codex").len();
+    let a2 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 88, "[claude] Assign: demo#88 Again"),
+    );
+    paused_until("reassigned", || h.bus.events(a2) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 1);
+    assert_eq!(
+        h.calls("codex").last().unwrap().cwd,
+        src.display().to_string(),
+        "the turn ran in the retained tree"
+    );
+    assert!(
+        src.join("local.txt").exists(),
+        "the checkout keeps its uncommitted work"
+    );
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().created_at,
+        created,
+        "the retained tree, not a fresh one"
+    );
+
+    // The next task note: the sendback for its PR.
+    let mut sb = note(
+        Kind::Sendback,
+        "w1",
+        88,
+        "[claude] Sendback: demo#88 findings",
+    );
+    sb.branch = Some(branch.clone());
+    sb.head = Some(pushed.clone());
+    let s = h.bus.push("w1", sb);
+    paused_until("sendback acked", || h.bus.events(s) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 2);
+    assert_eq!(
+        h.calls("codex").last().unwrap().cwd,
+        src.display().to_string(),
+        "the sendback ran in the retained tree"
+    );
+    assert!(src.join("local.txt").exists());
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#872: the old cleanup retry replays after the reassignment was delivered but is
+/// waiting for the hub (deferred): it retires without removing or unregistering the tree.
+#[tokio::test(start_paused = true)]
+async fn a_replayed_cleanup_retry_retires_while_the_reassignment_waits_for_the_hub() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    h.opts.hub_retry = Duration::from_millis(200);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            89,
+            "[claude] Assign: demo#89 Eighty-nine",
+        ),
+    );
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-89");
+    let src = dir.join("src");
+    let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
+    commit(&h.git, &src, "work.txt", "pushed\n", "w1's work");
+    push(&h, &src, &branch);
+    std::fs::write(src.join("local.txt"), "uncommitted\n").unwrap();
+    let created = hgl_ai_tree::read_task(&dir).unwrap().created_at.clone();
+
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let l = h.bus.push("w1", landed_for(&h, "w1", 89, false));
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    paused_until("the retry owed the removal again", || {
+        owed(&h, 89).is_some_and(|o| o["tries"].as_u64() >= Some(2))
+    })
+    .await;
+    std::fs::remove_dir_all(&obstruction).unwrap();
+
+    // The reassignment arrives, but the hub cannot say whether the task ended: deferred.
+    h.bus.ended_down(true, false);
+    let a2 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 89, "[claude] Assign: demo#89 Again"),
+    );
+    paused_until("held while the hub cannot answer", || h.bus.progressed(a2)).await;
+    assert!(h.bus.events(a2).is_empty(), "{:?}", h.bus.events(a2));
+    h.bus.ended_down(false, false);
+
+    // The retry replays with the reassignment delivered: it retires, the tree stays.
+    paused_until("the owed removal retired", || owed(&h, 89).is_none()).await;
+    assert!(
+        src.join("local.txt").exists(),
+        "the tree keeps its uncommitted work"
+    );
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().created_at,
+        created,
+        "the retained tree, not a fresh one"
+    );
+    assert!(
+        h.bus.trees().contains_key("build-1.w1.demo-89"),
+        "still registered"
+    );
+
+    // The reassignment runs in the retained tree once the hub answers.
+    paused_until("reassigned", || h.bus.events(a2) == [Ev::Ack]).await;
+    assert_eq!(
+        h.calls("codex").last().unwrap().cwd,
+        src.display().to_string(),
+        "the turn ran in the retained tree"
+    );
+    assert!(src.join("local.txt").exists());
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#872: a bridge restart replays the old cleanup retry with the reassignment still
+/// undelivered: it waits for the inbox to hand over its notes, and the retained tree runs
+/// the reassigned turn with its uncommitted work.
+#[tokio::test(start_paused = true)]
+async fn a_cleanup_retry_replayed_across_a_restart_keeps_the_reassigned_tree() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 90, "[claude] Assign: demo#90 Ninety"),
+    );
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-90");
+    let src = dir.join("src");
+    let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
+    commit(&h.git, &src, "work.txt", "pushed\n", "w1's work");
+    push(&h, &src, &branch);
+    std::fs::write(src.join("local.txt"), "uncommitted\n").unwrap();
+    let created = hgl_ai_tree::read_task(&dir).unwrap().created_at.clone();
+
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let l = h.bus.push("w1", landed_for(&h, "w1", 90, false));
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    paused_until("the retry owed the removal again", || {
+        owed(&h, 90).is_some_and(|o| o["tries"].as_u64() >= Some(2))
+    })
+    .await;
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    stop_paused(tx, j).await;
+
+    // The release was cancelled and the task assigned back while the bridge was down.
+    let a2 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 90, "[claude] Assign: demo#90 Again"),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("reassigned", || h.bus.events(a2) == [Ev::Ack]).await;
+    assert_eq!(
+        h.calls("codex").last().unwrap().cwd,
+        src.display().to_string(),
+        "the turn ran in the retained tree"
+    );
+    assert!(
+        src.join("local.txt").exists(),
+        "the checkout keeps its uncommitted work"
+    );
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().created_at,
+        created,
+        "the retained tree, not a fresh one"
+    );
+    assert!(
+        h.bus.trees().contains_key("build-1.w1.demo-90"),
+        "still registered"
+    );
+    paused_until("the owed removal retired", || owed(&h, 90).is_none()).await;
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#872: an owed removal whose settle failed to save survives a restart even though
+/// the reassignment's turn ran: the tree's own records name the newer assignment, so the
+/// replayed retry retires without removing the tree, and later task notes still route to it.
+#[tokio::test(start_paused = true)]
+async fn a_stale_owed_removal_replayed_across_a_restart_retires_after_the_reassignment_ran() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(150);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(
+            Kind::Assign,
+            "w1",
+            91,
+            "[claude] Assign: demo#91 Ninety-one",
+        ),
+    );
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-91");
+    let src = dir.join("src");
+    let branch = hgl_ai_tree::read_task(&dir).unwrap().branch.unwrap();
+    let pushed = commit(&h.git, &src, "work.txt", "pushed\n", "w1's work");
+    push(&h, &src, &branch);
+    std::fs::write(src.join("local.txt"), "uncommitted\n").unwrap();
+    let created = hgl_ai_tree::read_task(&dir).unwrap().created_at.clone();
+
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let l = h.bus.push("w1", landed_for(&h, "w1", 91, false));
+    paused_until("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    paused_until("the retry owed the removal again", || {
+        owed(&h, 91).is_some_and(|o| o["tries"].as_u64() >= Some(2))
+    })
+    .await;
+    std::fs::remove_dir_all(&obstruction).unwrap();
+
+    // The reassignment's turn runs in the retained tree and settles the owed removal.
+    let a2 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 91, "[claude] Assign: demo#91 Again"),
+    );
+    paused_until("reassigned", || h.bus.events(a2) == [Ev::Ack]).await;
+    assert!(src.join("local.txt").exists());
+    assert!(owed(&h, 91).is_none());
+    stop_paused(tx, j).await;
+
+    // The settle's save failed and the bridge restarted: the owed entry is back as it was.
+    let p = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::write(
+        &p,
+        serde_json::json!([{
+            "repo": "demo", "issue": 91, "review": false, "end": l,
+            "expected": branch, "error": "the save failed", "tries": 3,
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("the replayed retry retired", || owed(&h, 91).is_none()).await;
+    settle(Duration::from_millis(400)).await;
+    assert!(
+        src.join("local.txt").exists(),
+        "the tree keeps its uncommitted work"
+    );
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().created_at,
+        created,
+        "the retained tree, not a fresh one"
+    );
+    assert!(
+        h.bus.trees().contains_key("build-1.w1.demo-91"),
+        "still registered"
+    );
+
+    // Subsequent task notes still route to the retained tree.
+    let mut sb = note(
+        Kind::Sendback,
+        "w1",
+        91,
+        "[claude] Sendback: demo#91 findings",
+    );
+    sb.branch = Some(branch);
+    sb.head = Some(pushed);
+    let s = h.bus.push("w1", sb);
+    paused_until("sendback acked", || h.bus.events(s) == [Ev::Ack]).await;
+    assert_eq!(
+        h.calls("codex").last().unwrap().cwd,
+        src.display().to_string(),
+        "the sendback ran in the retained tree"
+    );
+    assert!(src.join("local.txt").exists());
+    stop_paused(tx, j).await;
+}

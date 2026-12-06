@@ -111,6 +111,97 @@ impl Bus {
         })
     }
 
+    /// After `rec`, a host's current login of its runtime, was reported: mark the other
+    /// records of the same runtime that this host last reported (no profile) as replaced
+    /// by it, so a login the host signed out of stops looking current. A newer
+    /// observation of such a login from any host replaces the record and clears the mark.
+    /// Returns the keys marked. A record with a profile is one of several logins the host
+    /// holds at once and replaces nothing.
+    pub async fn usage_supersede(&self, rec: &UsageRecord) -> Result<Vec<String>> {
+        rec.validate()?;
+        let mut marked = Vec::new();
+        if rec.profile.is_some() {
+            return Ok(marked);
+        }
+        let store = self.store(&self.usage, KV_USAGE).await?;
+        let own = rec.key();
+        let prefix = format!("{}.", rec.runtime);
+        let names = keys(self, store, |k| k.starts_with(&prefix) && k != own).await?;
+        for key in names {
+            let kv_subject = self.kv_subject(KV_USAGE, &key);
+            for attempt in 0..APPEND_ATTEMPTS {
+                let Some(e) = live_entry(store, &key).await? else {
+                    break;
+                };
+                let Ok(mut old) = serde_json::from_slice::<UsageRecord>(&e.value) else {
+                    break;
+                };
+                if old.host != rec.host
+                    || old.profile.is_some()
+                    || old.runtime != rec.runtime
+                    || old.account == rec.account
+                    || old.replaced_by.as_deref() == Some(rec.account.as_str())
+                {
+                    break;
+                }
+                old.replaced_by = Some(rec.account.clone());
+                let value =
+                    serde_json::to_vec(&old).map_err(|e| nats(&format!("encoding {key}"), e))?;
+                let res = self
+                    .guarded(&kv_subject, async {
+                        store
+                            .update(&key, value.into(), e.revision)
+                            .await
+                            .map_err(|err| match err.kind() {
+                                kv::UpdateErrorKind::WrongLastRevision => {
+                                    conflict(&key, e.revision)
+                                }
+                                _ => nats(&format!("marking usage {key}"), err),
+                            })
+                    })
+                    .await;
+                match res {
+                    Ok(_) => {
+                        marked.push(key.clone());
+                        break;
+                    }
+                    Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(marked)
+    }
+
+    /// Delete every usage record of `account`, whatever its runtime (`hgl-ai usage forget`).
+    /// A host still holding the login writes its record again at its next collection. The
+    /// label and the history stay. Returns the keys deleted.
+    pub async fn usage_forget(&self, account: &str) -> Result<Vec<String>> {
+        check_account(account)?;
+        let store = self.store(&self.usage, KV_USAGE).await?;
+        let suffix = format!(".{account}");
+        let names = keys(self, store, |k| {
+            k.ends_with(&suffix) && !k.starts_with("label.")
+        })
+        .await?;
+        let mut gone = Vec::new();
+        for key in names {
+            if live_entry(store, &key).await?.is_none() {
+                continue;
+            }
+            let subject = self.kv_subject(KV_USAGE, &key);
+            self.guarded(&subject, async {
+                store
+                    .purge(&key)
+                    .await
+                    .map_err(|e| nats(&format!("deleting {key}"), e))
+            })
+            .await?;
+            gone.push(key);
+        }
+        Ok(gone)
+    }
+
     /// Publish a refusal without updating the latest usage record in KV.
     pub async fn usage_quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<u64> {
         event.validate()?;

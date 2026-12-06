@@ -75,13 +75,16 @@ pub(crate) mod cases {
         assert_eq!(commit.signed_by_forge, Some(true));
     }
 
-    /// Scenario I1: issue #5 is open with label `ready`; #6 is a pull request; #7 does not
-    /// exist.
+    /// Scenario I1: issue #5 is open with label `ready`, body `b`, filed by `filer` at
+    /// 2026-12-01T08:00:00Z; #6 is a pull request; #7 does not exist.
     pub(crate) async fn issue_reads_an_item_or_none(forge: &impl Forge) {
         let five = forge.issue("alpha", 5).await.unwrap().unwrap();
         assert_eq!((five.number, five.state.as_str()), (5, "open"));
         assert!(!five.is_pull_request);
         assert_eq!(five.labels, ["ready"]);
+        assert_eq!(five.body.as_deref(), Some("b"));
+        assert_eq!(five.author.as_deref(), Some("filer"));
+        assert_eq!(five.created_at.as_deref(), Some("2026-12-01T08:00:00Z"));
         assert!(
             forge
                 .issue("alpha", 6)
@@ -508,8 +511,10 @@ async fn github_issue_reads_an_item_or_none() {
     let gh = FakeGh::default()
         .on(
             "issues/5",
-            &json!({"number": 5, "state": "open", "title": "t", "labels": [{"name": "ready"}]})
-                .to_string(),
+            &json!({"number": 5, "state": "open", "title": "t", "labels": [{"name": "ready"}],
+                    "body": "b", "user": {"login": "filer"},
+                    "created_at": "2026-12-01T08:00:00Z"})
+            .to_string(),
         )
         .on(
             "issues/6",

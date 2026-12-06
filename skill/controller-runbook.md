@@ -5,6 +5,7 @@ Controller runbook (OWN-7; skill/controller-runbook.md):
 - blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
 - answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.
 - tick: run the tick checklist.
+- fleet capability set|unset: pass `--if-revision N` with the revision you read; exit 3 names the current revision, so read the cell again. The owner's console may write without it.
 
 GitHub access:
 - Read hub state first: `hgl-ai state get prs`, `train.<repo>`, `train.timers`, `landed.log`, `hgl-ai route list`, `hgl-ai decision tail`.
@@ -33,3 +34,11 @@ Note rules:
 - A round-3 review escalation is your call; a focused check on the remaining finding is usually right.
 - Route shadow and calibration reviews as notes without receipts; they never gate.
 - Escalate the owner-only actions below with `hgl-ai ask`; never take them.
+- A dispatch hold is `hgl-ai hold set --host H | --seat S ... | --all --reason R`, cleared with `hgl-ai hold clear ID`; never hold by withholding notes, which leaves queued notes to be delivered. Under a hold, keep sending notes as usual: the bridge keeps them for the clear. `hgl-ai hold list` shows the holds and each held seat's queued notes.
+
+Architect and designer (owner, 2026-12-06):
+- The architect (Claude Fable, hub account) keeps operations, slicing and scoping of the current workload, all sign-offs (spec/core, showpiece) and convergence calls. The designer (Claude Fable 5.2, account claude-hh-ggl; role architect in config until a designer role exists) takes only design and architecture items: design questions, reviews of existing architecture, and new-feature designs that become sliced issues for the farm. Never route general work, sign-offs or convergence calls to the designer.
+- Designer spikes: the designer may ask the controller for implementor slots for spikes. Grant them within the open-PR caps and the normal seat and model rules. The spike PR follows the normal review path.
+- Designer usage guard: before giving the designer a new item, read `hgl-ai usage show` for claude-hh-ggl. Give no new item when the Fable week is >= 50% (reserved for the architect fallback) or the all-models week is >= 75%, and tell the operator when either threshold is first crossed. A turn already started may finish.
+- Fallback: when the architect's account is out of Fable, the architect moves to claude-hh-ggl automatically (config). Pause designer work while it is there, and tell the operator. Codex Astra xhigh is used only when both Claude accounts are out of Fable.
+- Routing test: "what should this look like / is this architecture right / design feature X" goes to the designer. "How do we cut, sequence, sign off or converge the work in flight" goes to the architect. When unsure, send it to the architect.

@@ -1,5 +1,6 @@
-//! Exclusive `flock` locks on files: one builder per label on a host, one git
-//! operation at a time on a shared clone. Released when dropped, by an explicit
+//! Exclusive `flock` locks on files: one builder taking a label's jobs on a host, one
+//! git operation at a time on a shared clone, a run or a cache slot held by the process
+//! using it (hgl-ai#1122). Released when dropped, by an explicit
 //! `LOCK_UN`: a `flock` belongs to the open file description, and a child forked by
 //! any thread holds a copy of it until `exec`, so closing the file alone does not
 //! release it then.
@@ -40,6 +41,25 @@ impl FileLock {
             Ok(None)
         } else {
             Err(e)
+        }
+    }
+
+    /// Replace the locked file's contents (what other processes read beside the lock).
+    pub fn rewrite(&self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+        let mut f = &self.0;
+        f.set_len(0)?;
+        f.seek(std::io::SeekFrom::Start(0))?;
+        f.write_all(bytes)
+    }
+
+    /// Whether `path` still names the locked file: another process may have removed a
+    /// stale lock file and created a new one there since it was opened.
+    pub fn is_at(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (self.0.metadata(), std::fs::metadata(path)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
         }
     }
 

@@ -104,7 +104,7 @@ before hub users takes one shared token until it moves.
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
-| Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver (§12) |
+| Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
@@ -131,12 +131,16 @@ in numeric order.
     refusal with no binding left to move to (every 10 min), a tree that cannot
     be prepared yet (from 60 s, doubling to 16 min; the controller is told once),
     `HGL_ENDED` that cannot be read or written (every 15 s), the gates
-    (ROLE-18, ROLE-19), a turn lock another process holds.
+    (ROLE-18, ROLE-19), a turn lock another process holds, the dispatch hold
+    (`dispatch.hold`, §8; a turn that fails or is killed under it is held too).
   - *Real failure* (a crash, a memory or time limit, a turn that could not be
     started this time): counted per note in `<data_dir>/bridge/failures/<seat>.json`
     and naked with a 15 s delay. At the fifth the bridge sends `term` and a
     *dead letter* to the controller: a `note` whose body starts
     `[bridge] Dead letter:`, gives the reason and quotes the note.
+    `hgl-ai note resend` sends such notes again, unchanged, with `Nats-Msg-Id`
+    `resend/<seat>/<seq>`, so each goes once; it skips ticks, dead letters,
+    broadcasts, notes from build addresses and notes of a task ended since.
   - A turn that can never start (the CLI is missing, or the command line is over
     the system's limit) is not retried: the bridge sends `term` and tells the
     controller which notes it dropped.
@@ -335,8 +339,11 @@ standing Ready while it is retained.
   removal that fails (a salvage patch that cannot be written, a local branch git
   refuses to delete: the task directory then stays, its record set aside before the
   checkout goes, so no turn reuses it) does not undo the end: it is kept in `<data_dir>/bridge/cleanup/<seat>.json`, said in the cleanup
-  receipt, tried again every 5 min until it works, and reported then; a later note
-  of the task that runs a turn there takes the tree over instead. A tree whose removal
+  receipt, tried again every 5 min until it works, and reported then. A retry
+  asks for the inbox drain first, and retires without touching the tree once a
+  delivered note newer than the end targets it, or the tree's record names a
+  newer handoff or completed assign (hgl-ai#872): a later note of the task
+  takes the tree over instead. A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that
@@ -711,6 +718,7 @@ standing Ready while it is retained.
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
+| `dispatch.hold` | `hgl-ai hold` (operator, controller) | JSON `{"next","holds":[{"id","host","seats","reason","by","at"}]}`, written by compare-and-set (hgl-ai#1154). A hold covers a seat when its `host` (if any) serves it and it names the seat or, naming none, any seat but the controller. A covered seat's bridge delivers no notes and starts no turns: queued notes stay unacked, kept alive and in order, and are looked at once it clears; a turn killed under it is held, not naked. A value that does not parse, or cannot be read, holds every seat but the controller. Each bridge reads it again every 15 s while held, and before each turn. |
 | `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
 | `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
@@ -977,7 +985,10 @@ clients have no stream-creation grant.
 ```
 
 `turn` is the seat's running turn, absent when it runs none: its task (absent for the
-inbox), `"review": true` in a review tree, and when it started.
+inbox), `"review": true` in a review tree, and when it started. `held` is the
+dispatch hold on the seat (§8 `dispatch.hold`), absent when none: `{"id","reason","queued"}`,
+`id` absent when the hold could not be read, `queued` the notes the bridge keeps for the
+clear. `hgl-ai bridge status` and `hgl-ai hold list` print it.
 
 `host` is a configured label, never a network name or address.
 During an upgrade, the two bridges publish independently and transfer seats
@@ -994,11 +1005,15 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 ```json
 {"label": "win1", "inbox": "builder-win1", "platform": "windows", "executor": "ssh",
  "proxy": "lab1", "reachable": true, "state": "active", "slots": 1, "busy": 0,
+ "change_slots": [{"repo": "demo", "change": "pr/42"}],
  "free_gb": 410, "toolchains": {"git": "git version 2.53.0"}, "updated_at": "20261127T083000Z"}
 ```
 
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
-`retired`.
+`retired`. `slots` counts the jobs it runs at once. `change_slots` lists the build slots
+it holds (`docs/build.md`), most recently used first, at most 100: `change` is `pr/<n>`,
+or `head/<sha>` for a job without a pull request. A sender picks the ready builder
+that holds the job's change before a less busy one (hgl-ai#1065).
 
 ### Sleep and wake
 
@@ -1067,7 +1082,7 @@ selected runtime of the host's agent user without a model turn:
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last `applyAuthResult: email=<address>` line of its newest logs holding a whole address; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
@@ -1075,12 +1090,21 @@ selected runtime of the host's agent user without a model turn:
   or token is published.
   A record: `runtime`, `account`, `label`, `host` (the reporter), `plan`,
   `observed_at` (when the numbers were true: the probe, or Codex's last turn),
-  `collected_at`, `source_age_s`, `buckets` `[{scope, window, used_pct, resets_at}]`
+  `collected_at`, `source_age_s`, `replaced_by`, `buckets` `[{scope, window, used_pct, resets_at}]`
   (`scope` `all`, a model, `gemini`, `claude+gpt`, `code`; `window` `5h`, `week`, `month` or
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
   `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `replaced_by` is the account fingerprint the record's host reported later as its
+  current login of the runtime (a record with a `profile` is one of several the host holds
+  and replaces nothing); `usage collect` and the bridge mark the host's other records
+  when they write the current one, and a newer observation of a marked login clears it.
+  A record is *replaced* so, or *not seen* when observed longer ago than its shortest
+  window; `usage show` and the console's meters leave both out and the console's table
+  greys them (`usage show --all` lists them with their state). `usage forget ACCOUNT`
+  deletes the account's records (not its label or history); a host still signed in writes
+  the record again.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key
@@ -1214,8 +1238,12 @@ a CLI session directory, and encrypted `redacted_thinking` is skipped.
 
 An event names no receiver (design/components/hub.md §2, §6): a part that decides or
 notices something publishes one on `HGL_EVENTS` and knows nothing of who listens. Each
-responder is to read through its own durable, so an event waits for a responder that is
-away. `hgl-ai event tail [--kind K]` reads the newest events.
+responder reads through its own provisioned durable, `ev-<responder>` — one each for
+`coordinator`, `console`, `controller`, `notifier`, `pin-updater`, `recipe-refresher`,
+`watcher`, `forge-adaptor`, `usage-service` and `state-projector` — so an event
+published while a responder is away waits there and is delivered once when the
+responder pulls; the role that will run a responder pulls from and acknowledges its
+durables only. `hgl-ai event tail [--kind K]` reads the newest events.
 
 ```json
 {

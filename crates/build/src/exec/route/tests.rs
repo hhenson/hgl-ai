@@ -1,0 +1,259 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use hgl_ai_config::lan::{Lan, Peer};
+use hgl_ai_lan::{Identity, Probe, Resolver, Service};
+
+use super::{Dial, Target, connect, target};
+
+const PEER: &str = "peer-a.example.ts.net";
+
+// Private addresses are built, not written: tracked files carry no deployment addresses.
+fn wired() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))
+}
+
+/// Answers on `answers`; every answering endpoint holds the pinned key unless `wrong_key`.
+#[derive(Default)]
+struct Fake {
+    answers: HashSet<SocketAddr>,
+    wrong_key: bool,
+    probes: AtomicUsize,
+}
+
+impl Probe for Fake {
+    async fn via(&self, _peer: &str) -> Option<IpAddr> {
+        None
+    }
+    async fn answers(&self, addr: SocketAddr) -> bool {
+        self.probes.fetch_add(1, Ordering::SeqCst);
+        self.answers.contains(&addr)
+    }
+    async fn identity(&self, _peer: &str, _addr: SocketAddr, _s: Service) -> Identity {
+        if self.wrong_key {
+            Identity::Mismatch("another host key".into())
+        } else {
+            Identity::Verified
+        }
+    }
+}
+
+fn resolver(port: u16, answering: bool) -> Resolver<Fake> {
+    resolver_with(port, answering, false)
+}
+
+fn resolver_with(port: u16, answering: bool, wrong_key: bool) -> Resolver<Fake> {
+    let lan = Lan {
+        peers: vec![Peer {
+            name: PEER.into(),
+            endpoints: vec![wired()],
+            via: false,
+        }],
+        ..Lan::default()
+    };
+    let mut fake = Fake {
+        wrong_key,
+        ..Fake::default()
+    };
+    if answering {
+        fake.answers.insert(SocketAddr::new(wired(), port));
+    }
+    Resolver::new(lan, fake)
+}
+
+fn peer(port: u16) -> Target {
+    Target {
+        name: PEER.into(),
+        port,
+        own: None,
+    }
+}
+
+/// Dials in order; each answers from `results` (the rest succeed).
+struct Script {
+    dials: Mutex<Vec<Dial>>,
+    results: Mutex<Vec<Result<(), String>>>,
+}
+
+impl Script {
+    fn new(results: Vec<Result<(), String>>) -> Self {
+        Self {
+            dials: Mutex::new(Vec::new()),
+            results: Mutex::new(results.into_iter().rev().collect()),
+        }
+    }
+    async fn dial(&self, d: Dial) -> Result<(), String> {
+        self.dials.lock().unwrap().push(d);
+        self.results.lock().unwrap().pop().unwrap_or(Ok(()))
+    }
+    fn dials(&self) -> Vec<Dial> {
+        self.dials.lock().unwrap().clone()
+    }
+}
+
+fn lan_dial(port: u16, key_alias: &str) -> Dial {
+    Dial::Lan {
+        addr: SocketAddr::new(wired(), port),
+        key_alias: key_alias.into(),
+    }
+}
+
+#[tokio::test]
+async fn a_verified_lan_endpoint_carries_the_master_with_the_name_as_key_alias() {
+    let r = resolver(22, true);
+    let s = Script::new(vec![]);
+    let path = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(s.dials(), vec![lan_dial(22, PEER)]);
+    assert_eq!(
+        path,
+        format!(
+            "{PEER} ssh port 22: lan {} (config)",
+            SocketAddr::new(wired(), 22)
+        )
+    );
+}
+
+#[tokio::test]
+async fn off_port_22_the_key_alias_is_the_bracketed_pin() {
+    let r = resolver(2200, true);
+    let s = Script::new(vec![]);
+    connect(&r, "win1", Some(&peer(2200)), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(s.dials(), vec![lan_dial(2200, &format!("[{PEER}]:2200"))]);
+}
+
+#[tokio::test]
+async fn a_lan_master_that_does_not_come_up_falls_back_to_tailscale_and_is_forgotten() {
+    let r = resolver(22, true);
+    let s = Script::new(vec![Err("Connection timed out".into())]);
+    let path = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(s.dials(), vec![lan_dial(22, PEER), Dial::Alias]);
+    assert_eq!(
+        path,
+        format!(
+            "{PEER} ssh port 22: tailscale (lan {} failed)",
+            SocketAddr::new(wired(), 22)
+        )
+    );
+    // Forgotten: the next connect probes again, not the cached LAN path.
+    let probes = r_probes(&r);
+    let s = Script::new(vec![]);
+    let path = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(r_probes(&r), probes + 1);
+    assert!(!path.contains("cached"), "{path}");
+}
+
+fn r_probes(r: &Resolver<Fake>) -> usize {
+    r.probe().probes.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn a_silent_lan_endpoint_dials_the_alias() {
+    let r = resolver(22, false);
+    let s = Script::new(vec![]);
+    let path = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(s.dials(), vec![Dial::Alias]);
+    assert_eq!(path, format!("{PEER} ssh port 22: tailscale"));
+}
+
+#[tokio::test]
+async fn a_wrong_host_key_on_the_lan_dials_the_alias() {
+    let r = resolver_with(22, true, true);
+    let s = Script::new(vec![]);
+    let path = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
+        .await
+        .unwrap();
+    assert_eq!(s.dials(), vec![Dial::Alias]);
+    assert!(path.ends_with(": tailscale"), "{path}");
+}
+
+#[tokio::test]
+async fn an_ssh_configuration_with_its_own_route_is_not_probed() {
+    let r = resolver(22, true);
+    let s = Script::new(vec![]);
+    let t = Target {
+        own: Some("proxycommand is set".into()),
+        ..peer(22)
+    };
+    let path = connect(&r, "win1", Some(&t), |d| s.dial(d)).await.unwrap();
+    assert_eq!(s.dials(), vec![Dial::Alias]);
+    assert_eq!(path, "ssh alias (proxycommand is set)");
+    assert_eq!(r_probes(&r), 0);
+    let path = connect(&r, "win1", None, |d| s.dial(d)).await.unwrap();
+    assert!(path.starts_with("ssh alias"), "{path}");
+    assert_eq!(r_probes(&r), 0);
+}
+
+#[tokio::test]
+async fn a_failed_tailscale_dial_is_the_error() {
+    let r = resolver(22, true);
+    let s = Script::new(vec![Err("lan down".into()), Err("tailscale down".into())]);
+    let e = connect(&r, "win1", Some(&peer(22)), |d| s.dial(d))
+        .await
+        .unwrap_err();
+    assert_eq!(e, "tailscale down");
+}
+
+#[test]
+fn a_lan_dial_names_the_address_and_checks_the_key_by_name() {
+    assert!(Dial::Alias.opts().is_empty());
+    assert_eq!(
+        lan_dial(2200, "[peer-a]:2200").opts(),
+        vec![
+            format!("HostName={}", wired()),
+            "Port=2200".to_string(),
+            "HostKeyAlias=[peer-a]:2200".to_string(),
+            "CheckHostIP=no".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn ssh_g_output_names_the_target() {
+    let t = target(&format!(
+        "user hgl\nhostname {PEER}\nport 2200\nbatchmode no\n"
+    ))
+    .unwrap();
+    assert_eq!(t, peer(2200));
+    assert_eq!(t.key_alias(), format!("[{PEER}]:2200"));
+    assert_eq!(
+        target(&format!("hostname {PEER}\nport 22\n"))
+            .unwrap()
+            .key_alias(),
+        PEER
+    );
+    // `none` turns a route off.
+    let t = target(&format!("hostname {PEER}\nport 22\nproxycommand none\n")).unwrap();
+    assert_eq!(t.own, None);
+    for own in [
+        "proxycommand nc %h %p",
+        "proxyjump bastion",
+        "hostkeyalias other",
+    ] {
+        let t = target(&format!("hostname {PEER}\nport 22\n{own}\n")).unwrap();
+        assert!(t.own.is_some(), "{own}");
+    }
+    let t = target(&format!(
+        "hostname {}\nport 22\n",
+        Ipv4Addr::new(100, 64, 0, 7)
+    ))
+    .unwrap();
+    assert_eq!(
+        t.own.as_deref(),
+        Some("hostname is an address, not a Tailscale name")
+    );
+    assert_eq!(target("port 22\n"), None);
+    assert_eq!(target(&format!("hostname {PEER}\n")), None);
+    assert_eq!(target(&format!("hostname {PEER}\nport 22\nport x\n")), None);
+}

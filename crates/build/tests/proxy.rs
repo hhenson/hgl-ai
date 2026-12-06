@@ -70,7 +70,9 @@ impl World {
     fn new() -> World {
         let tmp = tempfile::Builder::new().prefix("hb").tempdir().unwrap();
         let root = tmp.path().to_path_buf();
-        let bare = root.join("origin.git");
+        // The URL's last segment is the repository's name, as a builder's clone URL is
+        // (hgl-ai#887).
+        let bare = root.join("demo.git");
         std::fs::create_dir_all(&bare).unwrap();
         git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
         let seed = root.join("seed");
@@ -133,6 +135,7 @@ impl World {
             base: None,
             issue: 0,
             shell: false,
+            slot: None,
         }
     }
 
@@ -449,6 +452,57 @@ fn a_drop_during_a_step_is_not_a_build_failure() {
     conn.close();
 }
 
+/// hgl-ai#1181: a slot's cleanup removes `build` and `tmp` without following a link
+/// nested inside one (Windows PowerShell 5.1's `Remove-Item -Recurse -Force` deleted
+/// through a junction). The rig's remote shell is POSIX, so a symlink stands in for the
+/// junction; the PowerShell script itself is checked in the unit tests.
+#[test]
+fn cleanup_keeps_the_target_of_a_link_nested_in_a_slot() {
+    let w = World::new();
+    let Some(conn) = w.conn() else { return };
+    conn.connect().unwrap();
+    let ex = Ssh::new(
+        Platform::Windows,
+        Dialect::Posix,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    );
+    let slot = w.remote.join("cargo-cache/windows/cache-test-1");
+    std::fs::create_dir_all(&slot).unwrap();
+    let mut c = w.checkout("20261127-083000-eeeeee");
+    c.slot = Some(slot.display().to_string());
+    let ws = ex.prepare(&c).unwrap();
+
+    // What a step can leave behind: links below `build/` and `tmp/`, at a depth the
+    // top-level check of hgl-ai#1160 never saw.
+    let victim = w.root.join("victim");
+    std::fs::create_dir_all(victim.join("deep")).unwrap();
+    std::fs::write(victim.join("deep/keep.txt"), "mine\n").unwrap();
+    std::fs::create_dir_all(Path::new(&ws.build).join("sub")).unwrap();
+    std::os::unix::fs::symlink(&victim, Path::new(&ws.build).join("sub/link")).unwrap();
+    std::fs::create_dir_all(Path::new(&ws.tmp).join("a/b")).unwrap();
+    std::os::unix::fs::symlink(&victim, Path::new(&ws.tmp).join("a/b/link")).unwrap();
+
+    ex.cleanup(&ws).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(victim.join("deep/keep.txt")).unwrap(),
+        "mine\n",
+        "the link's target is untouched"
+    );
+    assert!(
+        !Path::new(&ws.build).exists(),
+        "the slot's build is removed"
+    );
+    assert!(!Path::new(&ws.tmp).exists(), "the slot's tmp is removed");
+    assert!(
+        Path::new(&ws.src).join("main.c").is_file(),
+        "the slot's checkout is kept"
+    );
+    conn.close();
+}
+
 /// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
 struct Nats(hgl_ai_test_hub::TestHub, String);
 
@@ -591,6 +645,8 @@ time = "2m"
         heartbeat: Duration::from_secs(2),
         verdict_write_denial: None,
         pr_ended: None,
+        wait_for_outgoing: false,
+        handover_timeout: None,
     };
     // A leftover job directory that cannot be removed yet: no job may start before the
     // startup cleanup is done.
@@ -744,13 +800,8 @@ run = 'test -f main.c'
     );
     assert!(!orphan.exists(), "the previous proxy's cache is gone");
     let slot = std::fs::read_dir(&cache).unwrap().next().unwrap().unwrap();
-    let outputs = std::fs::read_dir(slot.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        std::fs::read_to_string(outputs.path().join("marker")).unwrap(),
+        std::fs::read_to_string(slot.path().join("intermediates/marker")).unwrap(),
         "warm\n"
     );
 
@@ -871,8 +922,9 @@ time = "2m"
 
     // Shutdown during a build: the remote tree is killed, the job directory removed, the
     // master closed, the record gone, and the job back in the inbox.
-    // With --keep-going and a failed step before it, so the aggregate is `fail`.
-    let long = "repo = \"demo\"\n[[step]]\nname = \"lint\"\nrun = \"false\"\n[[step]]\nname = \"build\"\nrun = \"sleep 60 & echo $! > ../../../long.pid; wait\"\ntime = \"5m\"\n";
+    // With --keep-going and a failed step before it, so the aggregate is `fail`. The
+    // checkout is the build slot's, `cargo-cache/<platform>/<slot>/src`.
+    let long = "repo = \"demo\"\n[[step]]\nname = \"lint\"\nrun = \"false\"\n[[step]]\nname = \"build\"\nrun = \"sleep 60 & echo $! > ../../../../long.pid; wait\"\ntime = \"5m\"\n";
     store::recipe_put(&bus, long, None).await.unwrap();
     let (mut note, reply) = job("20261127-090000-cccccc", &w.head);
     let mut j: BuildJob = serde_json::from_str(note.body.trim()).unwrap();
@@ -1002,5 +1054,87 @@ fn remote_checkouts_take_turns_across_processes() {
             h.join().unwrap().unwrap();
         }
     }
+    conn.close();
+}
+
+/// Every endpoint answers with the pinned key: the resolver chooses the configured LAN
+/// endpoint.
+struct LanAnswers;
+
+impl hgl_ai_lan::Probe for LanAnswers {
+    async fn via(&self, _peer: &str) -> Option<std::net::IpAddr> {
+        None
+    }
+    async fn answers(&self, _addr: std::net::SocketAddr) -> bool {
+        true
+    }
+    async fn identity(
+        &self,
+        _peer: &str,
+        _addr: std::net::SocketAddr,
+        _s: hgl_ai_lan::Service,
+    ) -> hgl_ai_lan::Identity {
+        hgl_ai_lan::Identity::Verified
+    }
+}
+
+/// hgl-ai#1159: the master to a remote dials a verified LAN endpoint; when that master
+/// does not come up, it is forgotten and the alias (Tailscale) carries the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_master_takes_the_lan_path_and_falls_back_to_tailscale() {
+    use hgl_ai_build::exec::route::{self, Dial, Target};
+    let w = World::new();
+    let Some(conn) = w.conn() else { return };
+    // Built, not written: tracked files carry no deployment addresses.
+    let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+    let lan = hgl_ai_config::lan::Lan {
+        peers: vec![hgl_ai_config::lan::Peer {
+            name: "peer-a".into(),
+            endpoints: vec![ip],
+            via: false,
+        }],
+        ..Default::default()
+    };
+    let resolver = hgl_ai_lan::Resolver::new(lan, LanAnswers);
+    let target = Target {
+        name: "peer-a".into(),
+        port: 22,
+        own: None,
+    };
+    let dial = |d: Dial| {
+        let c = conn.clone();
+        async move {
+            tokio::task::spawn_blocking(move || c.connect_via(&d))
+                .await
+                .unwrap()
+        }
+    };
+    let dials = || {
+        std::fs::read_to_string(w.state.join("dials"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+
+    let path = route::connect(&resolver, "win1", Some(&target), dial)
+        .await
+        .unwrap();
+    assert!(path.contains(&format!(": lan {ip}:22")), "{path}");
+    assert_eq!(dials(), [ip.to_string()]);
+    assert!(conn.answers(), "commands run over the LAN master");
+    conn.close();
+
+    std::fs::write(w.state.join("lan-down"), "").unwrap();
+    let path = route::connect(&resolver, "win1", Some(&target), dial)
+        .await
+        .unwrap();
+    assert!(
+        path.ends_with(&format!(": tailscale (lan {ip}:22 failed)")),
+        "{path}"
+    );
+    assert_eq!(dials(), [ip.to_string(), ip.to_string(), "alias".into()]);
+    assert!(conn.is_reachable());
+    assert!(conn.answers(), "commands run over the Tailscale master");
     conn.close();
 }

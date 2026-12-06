@@ -461,12 +461,55 @@ fn proc_disjoint_foreign(
         })
 }
 
-/// Verify via `proc_root` (`/proc`) that no other process holds descriptors or is configured to write `store`.
+/// Attempts, and the pause between them, for a `/proc` scan that could not read a process (hgl-ai#1207).
 #[cfg(target_os = "linux")]
+const COLD_SCAN_ATTEMPTS: u32 = 100;
+#[cfg(target_os = "linux")]
+const COLD_SCAN_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// `verify_cold_store_via_proc` for a live host. A process on the host that is not ours (another
+/// hub or test hub of the same user, mid-`exec`) can have its `fd` directory unreadable for a
+/// moment; the scan fails closed on it, so it runs again after `pause` while only such a read
+/// failed. A store held open or configured, or a process still unreadable after the last attempt,
+/// stays an error.
+#[cfg(target_os = "linux")]
+fn verify_cold_store_settled(
+    proc_root: &Path,
+    store: &Path,
+    allowed_pid: Option<u32>,
+    attempts: u32,
+    pause: &dyn Fn(),
+) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        let mut unreadable = false;
+        match scan_cold_store(proc_root, store, allowed_pid, &mut unreadable) {
+            Err(_) if unreadable && attempt < attempts => {
+                attempt += 1;
+                pause();
+            }
+            res => return res,
+        }
+    }
+}
+
+/// One scan of `proc_root` (`/proc`): no other process holds descriptors or is configured to write `store`.
+#[cfg(all(test, target_os = "linux"))]
 fn verify_cold_store_via_proc(
     proc_root: &Path,
     store: &Path,
     allowed_pid: Option<u32>,
+) -> Result<()> {
+    scan_cold_store(proc_root, store, allowed_pid, &mut false)
+}
+
+/// `unreadable` is set when the error is a process the scan could not read, which a later scan may read.
+#[cfg(target_os = "linux")]
+fn scan_cold_store(
+    proc_root: &Path,
+    store: &Path,
+    allowed_pid: Option<u32>,
+    unreadable: &mut bool,
 ) -> Result<()> {
     let canon_store = std::fs::canonicalize(store).map_err(|e| {
         other(format!(
@@ -504,6 +547,7 @@ fn verify_cold_store_via_proc(
                 continue;
             }
             Err(ie) => {
+                *unreadable = true;
                 return Err(other(format!(
                     "cannot inspect PID {pid} identity/descriptors for cold hub store {}: {ie}",
                     store.display()
@@ -549,6 +593,7 @@ fn verify_cold_store_via_proc(
                             continue;
                         }
                         Err(fe) => {
+                            *unreadable = true;
                             return Err(other(format!(
                                 "cannot read descriptor entry for PID {pid} on hub store {}: {fe}",
                                 store.display()
@@ -564,6 +609,7 @@ fn verify_cold_store_via_proc(
                         Ok(_) => {}
                         Err(le) if le.kind() == std::io::ErrorKind::NotFound => {}
                         Err(le) if !allow_inaccessible_fd() => {
+                            *unreadable = true;
                             return Err(other(format!(
                                 "cannot inspect descriptor link of nats-server PID {pid} ({le}) for hub store {}",
                                 store.display()
@@ -590,6 +636,7 @@ fn verify_cold_store_via_proc(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) if !allow_inaccessible_fd() => {
+                *unreadable = true;
                 return Err(other(format!(
                     "cannot verify inaccessible descriptors of nats-server PID {pid} ({e}) for hub store {}",
                     store.display()
@@ -628,7 +675,9 @@ fn snapshot_hub_store(
         #[cfg(target_os = "linux")]
         {
             verify_pid_is_store_nats_server(proc_root, pid, store)?;
-            verify_cold_store_via_proc(proc_root, store, Some(pid))?;
+            verify_cold_store_settled(proc_root, store, Some(pid), COLD_SCAN_ATTEMPTS, &|| {
+                std::thread::sleep(COLD_SCAN_PAUSE)
+            })?;
         }
         let snap_dir = staging.join("hub-snapshot");
         sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
@@ -681,7 +730,9 @@ fn snapshot_hub_store(
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    verify_cold_store_via_proc(proc_root, store, None)?;
+    verify_cold_store_settled(proc_root, store, None, COLD_SCAN_ATTEMPTS, &|| {
+        std::thread::sleep(COLD_SCAN_PAUSE)
+    })?;
     #[cfg(not(target_os = "linux"))]
     {
         let out = sys
@@ -2023,5 +2074,69 @@ hub_store_dir = "{d}/hub-store"
         )
         .unwrap();
         verify_cold_store_via_proc(&proc_root, &store, None).unwrap();
+    }
+
+    /// hgl-ai#1207: another process's `fd` directory that cannot be read for a moment (a nats-server
+    /// of another hub mid-`exec`) is read again; a held store or a process that stays unreadable is
+    /// not accepted. The pause is a closure, so no test waits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cold_store_scan_reads_an_unreadable_process_again_and_fails_closed() {
+        use std::cell::Cell;
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // A root reader is never refused the directory, so there is nothing to retry.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("hub-store");
+        std::fs::create_dir_all(&store).unwrap();
+        let proc_root = dir.path().join("proc");
+        let pid_dir = proc_root.join("4300");
+        let fd_dir = pid_dir.join("fd");
+        std::fs::create_dir_all(&fd_dir).unwrap();
+        std::fs::write(pid_dir.join("comm"), b"nats-server\n").unwrap();
+        std::fs::write(pid_dir.join("cmdline"), b"/usr/local/bin/nats-server\0").unwrap();
+        std::fs::write(
+            pid_dir.join("status"),
+            b"Name:\tnats-server\nState:\tS (sleeping)\nThreads:\t1\n",
+        )
+        .unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&fd_dir, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+
+        // Readable on the second look: accepted after exactly one pause.
+        let pauses = Cell::new(0u32);
+        verify_cold_store_settled(&proc_root, &store, None, 5, &|| {
+            pauses.set(pauses.get() + 1);
+            mode(0o700).unwrap();
+        })
+        .unwrap();
+        assert_eq!(pauses.get(), 1);
+
+        // Unreadable on every attempt: refused after the last, with one pause fewer than attempts.
+        mode(0o000).unwrap();
+        pauses.set(0);
+        let err = verify_cold_store_settled(&proc_root, &store, None, 4, &|| {
+            pauses.set(pauses.get() + 1);
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("inaccessible descriptors"),
+            "{err}"
+        );
+        assert_eq!(pauses.get(), 3);
+
+        // A store that is held is refused at once, not read again.
+        mode(0o700).unwrap();
+        symlink(store.join("jetstream.lck"), fd_dir.join("3")).unwrap();
+        pauses.set(0);
+        let err = verify_cold_store_settled(&proc_root, &store, None, 4, &|| {
+            pauses.set(pauses.get() + 1);
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("4300"), "{err}");
+        assert_eq!(pauses.get(), 0);
     }
 }

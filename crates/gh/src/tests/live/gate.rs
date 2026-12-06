@@ -349,10 +349,12 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 1,
         free_gb: None,
         toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        outgoing: None,
     };
     r.b.builder_put(&parked).await.unwrap();
     for (label, until, why) in [

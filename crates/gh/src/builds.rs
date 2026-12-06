@@ -1160,7 +1160,8 @@ async fn resolve(
     } else {
         live
     };
-    let Some(builder) = request::choose(&live, platform, None) else {
+    let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
+    let Some(builder) = request::choose(&live, platform, None, Some(&slot)) else {
         let why = format!("no live {platform} builder is registered");
         return Ok(VerdictState::Missing(Some(match lost {
             Some(l) => format!("{l}; {why}"),

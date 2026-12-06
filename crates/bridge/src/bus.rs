@@ -385,7 +385,12 @@ impl BusApi for hgl_ai_bus::Bus {
             Ok(label) => rec.label = label,
             Err(e) => tracing::warn!(account = %rec.account, "reading the usage label: {e}"),
         }
-        hgl_ai_bus::Bus::usage_put(self, &rec).await.map(drop)
+        hgl_ai_bus::Bus::usage_put(self, &rec).await?;
+        // The host's other logins of the runtime are no longer current (hgl-ai#1219).
+        if let Err(e) = hgl_ai_bus::Bus::usage_supersede(self, &rec).await {
+            tracing::warn!(account = %rec.account, "marking replaced logins: {e}");
+        }
+        Ok(())
     }
     async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
         hgl_ai_bus::Bus::turn_put(self, rec).await.map(drop)

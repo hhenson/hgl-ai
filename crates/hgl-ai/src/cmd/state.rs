@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
-    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
+    HostRecord, KV_CAPS, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
     KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
     KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
 };
@@ -184,6 +184,7 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         KV_CONSOLE,
         KV_SLACK,
         KV_SCREEN,
+        KV_CAPS,
         KV_PRECHECK,
         KV_PRECHECK_REQUESTS,
         KV_PRECHECK_RUNS,
@@ -225,6 +226,14 @@ fn host_line(h: &HostRecord) -> String {
                     Some(k) => format!(" (in a turn: {}#{})", k.repo, k.issue),
                 },
             };
+            let held = s.held.as_ref().map_or_else(String::new, |x| {
+                let id = x.id.map(|i| format!(" #{i}")).unwrap_or_default();
+                let why = hgl_ai_proto::redact::single_line(
+                    &x.reason,
+                    hgl_ai_proto::dispatch_hold::MAX_REASON,
+                );
+                format!(" (held{id}, {} queued: {why})", x.queued)
+            });
             let effort = s
                 .effort
                 .as_ref()
@@ -235,7 +244,7 @@ fn host_line(h: &HostRecord) -> String {
                 .as_ref()
                 .map_or_else(|| s.runtime.to_string(), |p| format!("{}@{p}", s.runtime));
             format!(
-                "{} {}/{}/{}{effort}{turn}",
+                "{} {}/{}/{}{effort}{turn}{held}",
                 s.seat, s.role, runtime, s.model
             )
         })
@@ -297,6 +306,7 @@ mod tests {
                 model: "gpt-6.1-sol".into(),
                 effort: None,
                 turn: None,
+                held: None,
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
@@ -327,6 +337,17 @@ mod tests {
             runbook: None,
         });
         assert!(host_line(&h).ends_with("gpt-6.1-sol (in a turn: alpha#7)"));
+        h.seats[0].held = Some(hgl_ai_proto::SeatHeld {
+            id: Some(3),
+            reason: "cutover".into(),
+            queued: 2,
+        });
+        assert!(
+            host_line(&h).ends_with("(in a turn: alpha#7) (held #3, 2 queued: cutover)"),
+            "{}",
+            host_line(&h)
+        );
+        h.seats[0].held = None;
         h.seats.clear();
         assert!(host_line(&h).ends_with(": no seats"));
     }

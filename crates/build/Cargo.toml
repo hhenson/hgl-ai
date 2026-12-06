@@ -16,6 +16,7 @@ integration-tests = []
 hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true
+hgl-ai-lan.workspace = true
 hgl-ai-bus.workspace = true
 hgl-ai-cap.workspace = true
 hgl-ai-tree.workspace = true

@@ -52,6 +52,7 @@ fn direct_streams() -> Vec<String> {
         KV_SLACK,
         KV_VERDICTS,
         KV_PRECHECK,
+        KV_CAPS,
     ];
     [
         STREAM_NOTES,
@@ -196,6 +197,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             if role == Role::Controller {
                 allow.push(format!("$KV.{KV_BUILD}.review-recipe.>"));
+                // The capability table the controller writes with the owner (hgl-ai#1069).
+                allow.push(format!("$KV.{KV_CAPS}.>"));
             }
             if role == Role::Builder {
                 allow.push(format!("$KV.{KV_VERDICTS}.>"));
@@ -283,6 +286,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(KV_CONSOLE)));
             allow.push(format!("$KV.{KV_STATE}.decisions.log"));
             allow.push(format!("$KV.{KV_CONSOLE}.>"));
+            // The capability table the owner (the console) writes with the controller
+            // (hgl-ai#1069).
+            allow.push(format!("$KV.{KV_CAPS}.>"));
         }
         Role::Viewer
         | Role::Slack
@@ -304,6 +310,30 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         {
             allow.push(s.clone());
         }
+    }
+    // The provisioned event durables (hgl-ai#1006): each role pulls from and
+    // acknowledges its own responders' only, as on the account layout.
+    let events_feeds = |responders: &[&str]| -> Vec<String> {
+        responders
+            .iter()
+            .flat_map(|r| {
+                let c = hgl_ai_proto::responder_consumer(r);
+                [
+                    format!(
+                        "$JS.API.CONSUMER.MSG.NEXT.{}.{c}",
+                        hgl_ai_proto::STREAM_EVENTS
+                    ),
+                    format!("$JS.ACK.{}.{c}.>", hgl_ai_proto::STREAM_EVENTS),
+                ]
+            })
+            .collect()
+    };
+    match role {
+        Role::Coord => allow.extend(events_feeds(&["coordinator", "watcher"])),
+        Role::Lander => allow.extend(events_feeds(&["pin-updater", "recipe-refresher"])),
+        Role::Controller => allow.extend(events_feeds(&["controller"])),
+        Role::Console => allow.extend(events_feeds(&["console"])),
+        _ => {}
     }
     // Broad legacy message APIs must never bypass the mailbox's key grants.
     for run_bucket in [kv(KV_PRECHECK_REQUESTS), kv(KV_PRECHECK_RUNS)] {

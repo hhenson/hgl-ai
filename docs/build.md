@@ -1,6 +1,7 @@
 # Builds
 
-Status: proposed. §1, §2, §2a and BUILD-15 are implemented (`crates/build`, `crates/gh`);
+Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
+(`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller lands with `hgl-ai gh land`
 (`docs/protocol.md` §8). The
 current rules are in `docs/protocol.md`, `docs/roles.md` and `docs/design.md`.
@@ -162,8 +163,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   The JSON summary and build receipt include `tree`, the 40-hex root tree ID of
   `checkout_sha` after any merge and before the steps run. For dirty local builds,
   it identifies the committed tree. Older summaries and runs without a checkout
-  may omit it.
+  may omit it. A builder job's summary has `slot`: `warm` when it built in a slot
+  its change kept on that builder, `cold` otherwise; the text says which (hgl-ai#1065).
   Shared summaries omit host-local log paths; local status files retain them.
+  A local run compares the checkout's `origin` repository with the repository the
+  build is for and the one its recipe names. A checkout of another repository is
+  `not-run` before any step, naming both, so a missing manifest is not recorded as
+  the recipe repository's failure (hgl-ai#887).
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
   To review a proposed step before changing the gate, an admin, the lander or the controller inspects
   its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
@@ -187,15 +193,23 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns the summary as a `receipt`. The agent's own host need not have that platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
-    one (`--builder LABEL` to choose); an unreachable one holds the job until it is back.
+    one, the one holding the change's build slot first, then the least busy
+    (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
+    one holds the job until it is back. A job no ready builder holds the slot of builds
+    cold, and its summary says so.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
-    to merge onto). The builder checks it out under `<work_root>/builder/jobs/` from its
-    clone in `clones/<repo>` (submodules too), runs the recipe, and removes the checkout
-    (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
-    One process serves a builder: it holds a `flock` on this host and the lease
+    to merge onto). The builder checks it out in the change's build slot (below), or under
+    `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
+    (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
+    and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
+    One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder
-    run` refuses to start. A lease lost, or not confirmed for half the bucket's
+    run` refuses to start. The service hands over between two units on Linux and two
+    LaunchDaemons on macOS (hgl-ai#1122, docs/install-profiles.md): the incoming builder
+    (`--systemd-notify`, `--launchd-slot`) waits for the lock, the outgoing one gives up the lease and the lock on SIGHUP and finishes its
+    builds. Each process holds its running builds in `logs/<label>.live/` and its cache
+    slots with a `flock`, so neither cleans, evicts or reuses the other's. A lease lost, or not confirmed for half the bucket's
     `max_age`, or any lane that cannot serve, ends the whole service with an error, and
     the service manager restarts it. Checkouts and removals on one shared clone take
     turns.
@@ -205,17 +219,28 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
     `mode = drain` drains every builder. A shutdown cancels running builds and returns
-    their jobs to the inbox. On restart a builder marks its abandoned running jobs
+    their jobs to the inbox. A replaced binary does not: the builder takes no new job,
+    lets the running ones finish and publish, then exits 75 and the service manager
+    starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
+    the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
     `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
-  - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
-    work directory. A cache slot belongs to one repository and one job at a time.
-    It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
-    outputs for every job. Its intermediates are partitioned by checkout path and prepared
-    Git tree, including the base merge. Only passing jobs that finish cleanup leave reusable slots.
-    Set `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
-    disable). The builder evicts the least recently used idle slots to that limit.
-    Active jobs can temporarily exceed it.
+  - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
+    `head/<sha>` for a job without a pull request. It is a directory in
+    `cargo-cache/<platform>/` under the executor's work directory, with the change's
+    checkout (`src`), its Cargo final outputs (`target`) and intermediates
+    (`intermediates`, Cargo 1.91+), and the job's `build` and `tmp`. The next job of
+    the change checks out in the same slot, updated in place (reset, checkout, `clean
+    -ffdx`, then the base merge), so only the files that differ get a new time and
+    Cargo rebuilds what depends on them. Two changes never share a slot, and a slot
+    serves one job at a time: a second job of a busy change gets a new slot. `build`
+    and `tmp` are removed when the job ends. A job that ends, passed, failed or not
+    run, with no step stopped part way, keeps its slot once cleanup finishes
+    (hgl-ai#1065); the builder record lists the slots held (`change_slots`). Set
+    `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
+    disable slots: each job then checks out fresh under `jobs/`). The builder evicts the
+    least recently used idle slots, by last use, to that limit; a slot larger than the
+    limit is not kept. Active jobs can temporarily exceed it.
 - **BUILD-7 — Metrics.** Every run's summary is kept on the hub (`HGL_BUILD/run.<id>`, with
   a retention limit) so the console can chart build time, failure rate and peak memory per
   repository, step and platform. The hub keeps the first 20 errors and failures of each
@@ -308,11 +333,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     For a follower with a different proposed base, let the cars ahead land first. Run
     the command when the PR is evaluated against current `main`, then rerun the train.
   - Only a `builder` hub user writes verdicts; seat, coordinator and console users are
-    refused. `builder run` connects with `[builder] credential` and asks the hub whether
-    its user may write verdicts (a probe write), so a bare NKey seed works. A builder
-    whose user may not reports gate builds not run. `client install --token-file`
-    refuses a builder credential, as it does the console's: it would let every seat of
-    the host write verdicts.
+    refused. `builder run` connects with `[builder] credential` (else `hub.token`) and
+    asks the hub whether its user may write verdicts (a probe write), so a bare NKey
+    seed works. A builder whose user may not starts no lane and says why (BUILD-16);
+    `hgl-ai doctor` fails it as `builder role`. `client install --token-file` refuses a
+    builder credential, as it does the console's: it would let every seat of the host
+    write verdicts.
   - Limitation: the hub knows a user, not a process. While a builder's OS user is also
     the agents' (they share a host account today), an agent can read the builder's
     credential and write a verdict. Keep that file readable only by an OS user no agent
@@ -336,15 +362,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   It is a builder like any other (`builder-win1`, its own record with `proxy`). The proxy
   owns one OpenSSH master connection per remote (control socket in
   `<data_dir>/builder/ssh/`, mode 0700), checks it on its heartbeat and reconnects with
-  backoff. A job in flight when it drops is *remote unreachable*, not a failure, and is
+  backoff. Each master takes a direct LAN path when one proves the remote's identity,
+  else Tailscale (docs/lan-paths.md, Builder remotes). A job in flight when it drops is *remote unreachable*, not a failure, and is
   retried once on reconnect; jobs wait while it is down.
-- **BUILD-13 — How it runs.** Git checks out the head under `<work_dir>/jobs/` on the
-  remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
+- **BUILD-13 — How it runs.** Git checks out the head in a build slot (or under
+  `<work_dir>/jobs/`) on the remote; each step runs as `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
   -EncodedCommand <step>` (no machine-wide policy change), its output streamed back into
   the proxy's log and parsed there. The proxy enforces the time limit: on expiry or cancel
   it kills the remote tree (`taskkill /T /F`), then the session. No memory cap on Windows.
-  The job directory is always removed; a shutdown kills the running tree, removes job
-  directories and closes the connection.
+  The job directory is always removed, and of a slot its `build` and `tmp`; a shutdown
+  kills the running tree, removes job directories and closes the connection.
 - **BUILD-14 — Debugging.** `hgl-ai build shell --platform P [REPO] [--head SHA]` opens an
   interactive shell in a fresh checkout on this host's builder of P (over ssh for a
   remote), removed when the shell ends. It checks out under `shells/`, which a builder's
@@ -353,7 +380,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
 ## 2b. Builder ownership (hgl-ai#766)
 
-Status: proposed, not implemented. Rules BUILD-16 to BUILD-20.
+Status: proposed. Rules BUILD-16 to BUILD-20. Implemented: BUILD-16's `builder` role
+prerequisite (slice 2, hgl-ai#775).
 
 **What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
 serving process (BUILD-6). A job moved to another builder is fenced by its delivery
@@ -375,9 +403,8 @@ label, which holds the same label and the same delivery sequence:
 - **BUILD-16 — Storage epoch.** A builder owns its storage from the write of an epoch,
   not from the lease.
   - **Prerequisite: the `builder` hub role.** A lane serves only with a hub user that
-    may write `HGL_VERDICTS` (the probe of BUILD-15). Today a lane with a seat's
-    credential serves ordinary jobs and refuses gate builds; under this rule it does
-    not start, and `hgl-ai doctor` fails it first. Without that one credential a
+    may write `HGL_VERDICTS` (the probe of BUILD-15). A lane with a seat's credential
+    does not start and says why, and `hgl-ai doctor` fails it (`builder role`). Without that one credential a
     run-only successor could not fence a former holder's verdicts, and would have no
     store a seat cannot write for BUILD-17's owed receipts. A hub with one shared token
     passes the probe and is unchanged.

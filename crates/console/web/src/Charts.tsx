@@ -15,7 +15,8 @@ const ICON = { ok: "✓", warn: "⚠", crit: "✗", none: "?", reset: "↺" } as
 
 export function UsageMeters({ store }: { store: Store }) {
   useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
-  const all = store.rows("usage").filter((r) => r.used_pct != null);
+  // A replaced or not-seen login is no subscription in use: left out of the meters, greyed in the table.
+  const all = store.rows("usage").filter((r) => r.used_pct != null && r.state == null);
   // IDs are internal record keys plus scope/window. A shared account has one record.
   const pool = (r: (typeof all)[number]) => `${String(r.id).split("/")[0]}/${String(r.scope)}`;
   const longest = new Map<string, number>();

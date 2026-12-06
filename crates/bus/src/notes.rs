@@ -205,6 +205,20 @@ impl Bus {
         .await
     }
 
+    /// One page of the notes on `subjects` from stream sequence `from` on, without waiting,
+    /// and the sequence of the last message read; with `msg_id`, only the note published
+    /// with that `Nats-Msg-Id` (`note resend`, hgl-ai#1084).
+    pub async fn read_subjects_page(
+        &self,
+        subjects: Vec<String>,
+        from: u64,
+        max: usize,
+        msg_id: Option<&str>,
+    ) -> Result<(Vec<StreamNote>, Option<u64>)> {
+        self.read(subjects, from, max, Duration::ZERO, None, msg_id)
+            .await
+    }
+
     /// Recover a publish by its retained ID after the JetStream deduplication window.
     /// A missing recipient searches all regular note subjects.
     pub async fn retained_note(

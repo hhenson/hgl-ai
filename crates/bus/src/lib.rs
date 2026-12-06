@@ -41,7 +41,9 @@
 //! `provision` fail with a hint to run `hgl-ai init` when the stream or a
 //! bucket is missing.
 
+mod caps;
 pub mod cred;
+mod decision;
 mod feed;
 mod fence;
 mod inbox_release;
@@ -51,13 +53,16 @@ mod screen;
 mod startup;
 pub mod timers;
 mod turns;
+pub mod upgrade;
 mod usage;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use caps::{CapsEntry, CapsMessage, CapsWrite};
 pub use cred::{Credential, parse_credential, read_credential};
+pub use decision::{DECISION_LINE_MAX, DECISIONS_KEEP, DECISIONS_MAX_BYTES};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, FenceEpoch, fence_supported, server_version};
 pub use inbox_release::{
@@ -75,11 +80,11 @@ use async_nats::jetstream::{self, AckKind, context::Publish, kv, stream};
 use futures::StreamExt;
 use hgl_ai_config::Config;
 use hgl_ai_proto::{
-    BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE,
-    KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS,
-    KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note, OWNER_PREFIX,
-    STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey,
-    TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
+    BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CAPS,
+    KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_PRECHECK_REQUESTS,
+    KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord,
+    Note, OWNER_PREFIX, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE, SUBJECT_PREFIX,
+    Seat, TaskKey, TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -91,6 +96,7 @@ use kv_read::keys;
 mod build;
 pub use build::BUILD_HISTORY;
 mod builder;
+mod builder_role;
 pub use builder::{
     BuilderBucket, BuilderDecision, BuilderEntry, BuilderEpoch, BuilderOwner, BuilderPrev,
     BuilderSnapshot, BuilderStore,
@@ -415,6 +421,9 @@ impl Bus {
                             && !expected_precheck_probe_denial(m)
                             && !m.contains(
                                 "JS.HUB.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule._ids",
+                            )
+                            && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_CAPS.$KV.HGL_CAPS.cap.probe",
                             )
                             && !m.contains(
                                 "JS.HUB.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",

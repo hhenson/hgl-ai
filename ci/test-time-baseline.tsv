@@ -24,6 +24,7 @@ sleep	crates/console/tests/common/mod.rs	1	the shared `until` helper sleeps betw
 hub	crates/console/tests/common/mod.rs	1	`start_hub_with` starts the test hub (skips without nats-server in the unit tier)
 process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
 process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
+process	crates/gh/src/bump/publish.rs	1	the doctor-entry test launches a scripted gh CLI (hgl-ai#1198)
 process	crates/gh/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
 process	crates/gh/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
 sleep	crates/gh/src/forge/tests.rs	1	a credential test bounds a FIFO open with a real timeout
@@ -44,7 +45,7 @@ clock	crates/hgl-ai/tests/bridge_cli.rs	1	the scratch dir stamp reads SystemTime
 process	crates/hgl-ai/tests/bridge_cli.rs	1	bridge CLI tests run the built binary
 sleep	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests poll output with real sleeps
 clock	crates/hgl-ai/tests/build_cli.rs	11	build CLI tests measure elapsed time and poll deadlines
-process	crates/hgl-ai/tests/build_cli.rs	14	build CLI tests run the built binary and child CLIs
+process	crates/hgl-ai/tests/build_cli.rs	4	build CLI tests run the built binary and child CLIs
 clock	crates/hgl-ai/tests/bus_cli.rs	1	a cap test measures elapsed wall time
 process	crates/hgl-ai/tests/bus_cli.rs	1	bus CLI tests run the built binary
 process	crates/hgl-ai/tests/non_utf8_args.rs	1	the test runs the binary with non-UTF-8 arguments

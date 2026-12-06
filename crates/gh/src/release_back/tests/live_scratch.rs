@@ -20,7 +20,7 @@ use super::super::port::{
     BoxFuture, MergeCommitHint, MergedPullRequest, ReleaseForgePort, read_token_file,
 };
 use super::super::promote::{PassOpts, PassOutcome, ReleaseAlerts, release_pass};
-use super::super::public::HttpPublicProvider;
+use super::super::public::GithubPublicProvider;
 use super::super::store::MemoryReleaseStore;
 use super::super::{History, PrepareOpts, ReleaseBackRecord};
 use super::{GitFixture, ScriptedPort, test_identity};
@@ -195,7 +195,7 @@ async fn one_release_pass_against_the_scratch_repository() {
         fork.url(),
     )]);
     let public_port = PublicPort(release);
-    let api = HttpPublicProvider::new(
+    let api = GithubPublicProvider::new(
         &ResolvedRepo {
             repo: s.repo.clone(),
             profile_id: "scratch".into(),

@@ -20,23 +20,48 @@ pub(super) fn parse_df(out: &str) -> Option<u64> {
     Some(kb.saturating_mul(1024) / 1_000_000_000)
 }
 
-/// Where this user's agent CLIs are: the caller's `PATH`, then the one the bridge's unit
-/// records (what turns run with), then `~/.local/bin`. A plain `sudo -u NAME` resets
-/// `PATH`, so the caller's alone can miss them.
-pub(super) fn client_path(sys: &dyn System) -> String {
-    let env = sys.env();
-    let mut dirs: Vec<String> = Vec::new();
-    let local = env.home.join(".local/bin").display().to_string();
-    let recorded = service::recorded_path(sys, Service::Bridge).unwrap_or_default();
-    for d in [env.path_var.as_str(), recorded.as_str(), local.as_str()]
-        .iter()
-        .flat_map(|p| p.split(':'))
-    {
-        if !d.is_empty() && !dirs.iter().any(|x| x == d) {
-            dirs.push(d.to_string());
-        }
+/// The soft and hard `RLIMIT_NOFILE` in `/proc/<pid>/limits`; `unlimited` is forever.
+pub(super) fn parse_nofile_limits(text: &str) -> Option<(u64, u64)> {
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("Max open files"))?;
+    let mut fields = line.split_whitespace();
+    let value = |f: Option<&str>| match f? {
+        "unlimited" => Some(u64::MAX),
+        v => v.parse().ok(),
+    };
+    // "Max open files <soft> <hard> files".
+    let _ = (fields.next(), fields.next(), fields.next());
+    Some((value(fields.next())?, value(fields.next())?))
+}
+
+/// A running bridge or builder whose soft `RLIMIT_NOFILE` is below its hard limit: its
+/// steps inherit the soft limit, and parallel steps exhaust it (hgl-ai#1157, #1146).
+/// Linux only: neither launchd nor `ps` reports another process's limits, and the
+/// daemons raise their own limit at startup.
+pub(super) fn nofile_check(sys: &dyn System, s: Service, pid: u32) -> Option<Check> {
+    if sys.env().os != crate::Os::Linux {
+        return None;
     }
-    dirs.join(":")
+    let path = PathBuf::from(format!("/proc/{pid}/limits"));
+    let (soft, hard) = parse_nofile_limits(&sys.read_to_string(&path).ok()?)?;
+    let name = format!("{} file descriptors", s.short());
+    Some(if soft < hard {
+        Check::warn(
+            name,
+            format!(
+                "soft {soft}, hard {hard}; a step inherits the soft limit and parallel steps can \
+                 exhaust it"
+            ),
+            format!(
+                "restart the {} service: this version raises its soft limit to the hard limit at \
+                 startup",
+                s.short()
+            ),
+        )
+    } else {
+        Check::ok(name, format!("soft {soft}, hard {hard}"))
+    })
 }
 
 /// What the installed bridge service itself sees (hgl-ai#713): the CLIs of `used` on the
@@ -45,7 +70,7 @@ pub(super) fn client_path(sys: &dyn System) -> String {
 pub(super) fn bridge_service_checks(sys: &dyn System, used: &[Runtime]) -> Vec<Check> {
     let mut out = Vec::new();
     if sys.env().os == crate::Os::Linux
-        && let Some([(a, ea), (b, eb)]) = service::slot_environments(sys)
+        && let Some([(a, ea), (b, eb)]) = service::slot_environments(sys, Service::Bridge)
     {
         let keys: std::collections::BTreeSet<&String> = ea.keys().chain(eb.keys()).collect();
         let differ: Vec<&str> = keys

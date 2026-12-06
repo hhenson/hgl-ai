@@ -1,4 +1,4 @@
-//! `hgl-ai usage collect|show|label` (docs/protocol.md PROTO-23, PROTO-24).
+//! `hgl-ai usage collect|show|label|forget` (docs/protocol.md PROTO-23, PROTO-24).
 
 use hgl_ai_bus::{Bus, UsagePut};
 use hgl_ai_proto::Runtime;
@@ -24,16 +24,40 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Every login's limits across hosts and runtimes, with hours to reset.
-    Show,
+    /// Every login's limits across hosts and runtimes, with hours to reset. Records
+    /// replaced by a newer login of their host, or not observed for longer than their
+    /// shortest window, are left out.
+    Show {
+        /// Include replaced and not-seen records, with their state.
+        #[arg(long)]
+        all: bool,
+    },
     /// Give an account fingerprint a label; an empty label removes it.
     Label { account: String, label: String },
+    /// Delete the usage records of an account fingerprint, whatever its runtime. A host
+    /// still signed in to it writes the record again at its next collection.
+    Forget { account: String },
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Collect { runtimes, dry_run } => collect(ctx, &runtimes, dry_run).await,
-        Cmd::Show => show(ctx).await,
+        Cmd::Show { all } => show(ctx, all).await,
+        Cmd::Forget { account } => {
+            let bus = Bus::connect(&ctx.load_config()?).await?;
+            let gone = bus.usage_forget(&account).await?;
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "account": account, "forgotten": gone })
+                );
+            } else if gone.is_empty() {
+                println!("no usage record of {account}");
+            } else {
+                println!("{account} forgotten: {}", gone.join(", "));
+            }
+            Ok(if gone.is_empty() { EXIT_FAIL } else { EXIT_OK })
+        }
         Cmd::Label { account, label } => {
             let label = Some(label.trim()).filter(|l| !l.is_empty());
             let bus = Bus::connect(&ctx.load_config()?).await?;
@@ -94,20 +118,38 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
             Collected::Record(mut r) => {
                 r.label = labels.get(&r.account).cloned();
                 let key = r.key();
+                // This host's other logins of the runtime are no longer current, whether
+                // or not this observation was the newest of the login.
+                let replaced = match bus.usage_supersede(&r).await {
+                    Ok(keys) => keys,
+                    Err(e) => {
+                        code = EXIT_FAIL;
+                        eprintln!(
+                            "{key}: other logins of {} not marked replaced: {e}",
+                            r.runtime
+                        );
+                        Vec::new()
+                    }
+                };
+                let note = if replaced.is_empty() {
+                    String::new()
+                } else {
+                    format!("; replaced {}", replaced.join(", "))
+                };
                 match bus.usage_put(&r).await {
                     Ok(UsagePut::Written { revision, .. }) => (
                         format!(
-                            "{key}: {} bucket{}, written",
+                            "{key}: {} bucket{}, written{note}",
                             r.buckets.len(),
                             if r.buckets.len() == 1 { "" } else { "s" }
                         ),
-                        serde_json::json!({ "key": key, "outcome": "written", "revision": revision }),
+                        serde_json::json!({ "key": key, "outcome": "written", "revision": revision, "replaced": replaced }),
                     ),
                     Ok(UsagePut::Stale { host, observed_at }) => (
                         format!(
-                            "{key}: the hub holds a newer observation ({observed_at} from {host})"
+                            "{key}: the hub holds a newer observation ({observed_at} from {host}){note}"
                         ),
-                        serde_json::json!({ "key": key, "outcome": "stale", "host": host, "observed_at": observed_at }),
+                        serde_json::json!({ "key": key, "outcome": "stale", "host": host, "observed_at": observed_at, "replaced": replaced }),
                     ),
                     Err(e) => {
                         code = EXIT_FAIL;
@@ -128,12 +170,20 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
     Ok(code)
 }
 
-async fn show(ctx: &Ctx) -> anyhow::Result<i32> {
-    let records = Bus::connect(&ctx.load_config()?).await?.usage().await?;
+async fn show(ctx: &Ctx, all: bool) -> anyhow::Result<i32> {
+    let mut records = Bus::connect(&ctx.load_config()?).await?.usage().await?;
     let now = chrono::Utc::now();
+    let total = records.len();
+    if !all {
+        records.retain(|r| hgl_ai_usage::stale(r, now).is_none());
+    }
     if !ctx.json {
-        if records.is_empty() {
+        if total == 0 {
             println!("no usage records; run `hgl-ai usage collect`");
+        } else if records.is_empty() {
+            println!(
+                "every usage record is replaced or not seen; `hgl-ai usage show --all` lists them"
+            );
         } else {
             print!("{}", hgl_ai_usage::table(&records, now));
         }
@@ -141,6 +191,9 @@ async fn show(ctx: &Ctx) -> anyhow::Result<i32> {
     }
     for r in &records {
         let mut v = serde_json::to_value(r)?;
+        if let Some(state) = hgl_ai_usage::stale(r, now) {
+            v["state"] = serde_json::json!(state.word());
+        }
         if let Some(bs) = v["buckets"].as_array_mut() {
             for (b, rb) in bs.iter_mut().zip(&r.buckets) {
                 b["hours_to_reset"] =

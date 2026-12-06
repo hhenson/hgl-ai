@@ -412,10 +412,18 @@ impl ScopedKv<'_> {
     /// stream via NATS subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`),
     /// asserting `expected_last_subject_sequence == revision` so a displaced writer cannot
     /// purge a reused slot.
-    pub(crate) async fn purge_at(&self, key: &str, revision: u64) -> Result<u64> {
+    pub(crate) async fn purge_at(
+        &self,
+        key: &str,
+        revision: u64,
+        extra: &[(&str, &str)],
+    ) -> Result<u64> {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("KV-Operation", "PURGE");
         headers.insert("Nats-Rollup", "sub");
+        for (name, value) in extra {
+            headers.insert(*name, *value);
+        }
         self.update(key, Publish::build().headers(headers), revision)
             .await
     }
@@ -451,7 +459,7 @@ impl ScopedKv<'_> {
             .await
     }
 
-    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+    pub(crate) async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
         let stream = self.stream().await?;
         let prefix = format!("$KV.{}.{prefix}", self.bucket);
         let info = format!("{}.STREAM.INFO.KV_{}", self.api, self.bucket);
@@ -460,12 +468,12 @@ impl ScopedKv<'_> {
                 let mut subjects = stream
                     .info_with_subjects(format!("{prefix}>"))
                     .await
-                    .map_err(|e| nats("listing screen records", e))?;
+                    .map_err(|e| nats(&format!("listing {} records", self.bucket), e))?;
                 let mut keys = Vec::new();
                 while let Some((subject, _)) = subjects
                     .try_next()
                     .await
-                    .map_err(|e| nats("listing screen records", e))?
+                    .map_err(|e| nats(&format!("listing {} records", self.bucket), e))?
                 {
                     if let Some(key) = subject.strip_prefix(&prefix) {
                         keys.push(key.to_owned());

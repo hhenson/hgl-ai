@@ -186,6 +186,11 @@ impl Config {
             .find(|r| r.name(repo) == name.unwrap_or(repo))
             .ok_or_else(|| invalid("select a configured release with REPO:NAME"))
     }
+
+    /// Every configured release entry, for checks that cover all of them.
+    pub fn entries(&self) -> &[Entry] {
+        &self.release
+    }
 }
 
 pub fn config_key(repo: &str) -> String {

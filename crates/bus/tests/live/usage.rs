@@ -213,8 +213,95 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     }
 }
 
+/// hgl-ai#1219: a host's report of its current login marks its other logins of the runtime
+/// replaced; a login with a profile, another host's, and another runtime's are left; a newer
+/// observation of a replaced login clears the mark; `usage_forget` deletes by account.
+async fn usage_supersedes_a_hosts_other_logins_and_forgets(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let login = |host: &str, id: &str, at: &str| {
+        let mut r = usage(host, at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    let old = login("host-1", "old", "20261127T100000Z");
+    let elsewhere = login("host-2", "elsewhere", "20261127T100000Z");
+    let mut profiled = login("host-1", "profiled", "20261127T100000Z");
+    profiled.profile = Some("demo".into());
+    let mut other_runtime = login("host-1", "other", "20261127T100000Z");
+    other_runtime.runtime = Runtime::Codex;
+    for r in [&old, &elsewhere, &profiled, &other_runtime] {
+        bus.usage_put(r).await.unwrap();
+        assert!(bus.usage_supersede(r).await.unwrap().is_empty());
+    }
+    // The profiled login is one of several the host holds: it replaces nothing.
+    let current = login("host-1", "current", "20261127T110000Z");
+    bus.usage_put(&current).await.unwrap();
+    assert_eq!(
+        bus.usage_supersede(&current).await.unwrap(),
+        [old.key()],
+        "only host-1's other profile-less claude login"
+    );
+    // Marked once: the same report again marks nothing.
+    assert!(bus.usage_supersede(&current).await.unwrap().is_empty());
+    let by_key = |all: Vec<hgl_ai_proto::UsageRecord>| {
+        all.into_iter()
+            .map(|r| (r.key(), r))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let all = by_key(bus.usage().await.unwrap());
+    assert_eq!(all.len(), 5);
+    assert_eq!(
+        all[&old.key()].replaced_by.as_deref(),
+        Some(current.account.as_str())
+    );
+    // Marking keeps the observation it marks.
+    assert_eq!(all[&old.key()].observed_at, old.observed_at);
+    for r in [&elsewhere, &profiled, &other_runtime, &current] {
+        assert_eq!(all[&r.key()].replaced_by, None, "{}", r.key());
+    }
+
+    // The host signs back in to the old login: its newer observation clears the mark and
+    // marks the one it replaces.
+    let back = login("host-1", "old", "20261127T120000Z");
+    bus.usage_put(&back).await.unwrap();
+    assert_eq!(bus.usage_supersede(&back).await.unwrap(), [current.key()]);
+    let all = by_key(bus.usage().await.unwrap());
+    assert_eq!(all[&old.key()].replaced_by, None);
+    assert_eq!(
+        all[&current.key()].replaced_by.as_deref(),
+        Some(back.account.as_str())
+    );
+
+    // Forget deletes the account's records, whatever the runtime; the label stays.
+    bus.usage_label(&other_runtime.account, Some("keep"))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.usage_forget(&current.account).await.unwrap(),
+        [current.key()]
+    );
+    assert!(bus.usage_forget(&current.account).await.unwrap().is_empty());
+    let mut shared = login("host-1", "shared", "20261127T130000Z");
+    bus.usage_put(&shared).await.unwrap();
+    shared.runtime = Runtime::Codex;
+    bus.usage_put(&shared).await.unwrap();
+    assert_eq!(bus.usage_forget(&shared.account).await.unwrap().len(), 2);
+    assert_eq!(bus.usage().await.unwrap().len(), 4);
+    assert_eq!(bus.usage_labels().await.unwrap().len(), 1);
+    assert!(bus.usage_forget("not-hex").await.is_err());
+    // A forgotten login a host still holds comes back at its next report.
+    assert!(matches!(
+        bus.usage_put(&current).await.unwrap(),
+        hgl_ai_bus::UsagePut::Written { .. }
+    ));
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     usage_keeps_the_newest_observation,
     usage_labels_come_off_and_history_catches_up,
     usage_history_never_repeats_an_observation,
+    usage_supersedes_a_hosts_other_logins_and_forgets,
 } }

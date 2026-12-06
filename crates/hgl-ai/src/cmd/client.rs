@@ -24,6 +24,13 @@ enum Sub {
     /// Write config.toml, copy the token, check the hub, install the skill and the bridge
     /// and builder services.
     Install(InstallArgs),
+    /// Start the bridge and builder services as their selected units; a running unselected
+    /// unit is selected instead of a second one started. For restore scripts.
+    Start {
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Configure a LaunchDaemon's private home without installing a login service.
     #[command(hide = true)]
     ConfigureDaemon {
@@ -127,9 +134,33 @@ struct InstallArgs {
     /// Record the OS user running a separately installed builder.
     #[arg(long, conflicts_with = "no_builder")]
     builder_user: Option<String>,
+    /// Linux, as a builder's own account: configure it as a builder (--token-file its
+    /// builder-role credential) and install only its service. A running builder hands
+    /// over to the new one.
+    #[arg(long, conflicts_with_all = ["single_user", "client_user", "builder_runtime", "builder_token_file", "no_builder", "builder_user", "print_root_steps"])]
+    builder_only: bool,
+    /// Wait for a handover that is still draining instead of refusing, up to DURATION
+    /// (a bare --wait waits up to the configured turn timeout), then hand over
+    /// (hgl-ai#1194). The wait reports the outgoing unit's PID and open turns.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        num_args = 0..=1,
+        require_equals = true,
+        value_parser = wait_duration,
+        conflicts_with_all = ["single_user", "client_user", "builder_runtime", "print_root_steps"]
+    )]
+    wait: Option<Option<std::time::Duration>>,
     /// Print what would change; change nothing.
     #[arg(long)]
     dry_run: bool,
+}
+
+/// `--wait=DURATION`: positive, and small enough to add to the clock (hgl-ai#1194).
+fn wait_duration(s: &str) -> Result<std::time::Duration, String> {
+    hgl_ai_config::parse_duration(s)
+        .filter(|d| !d.is_zero() && std::time::Instant::now().checked_add(*d).is_some())
+        .ok_or_else(|| "expected a positive duration such as 30s or 2h".into())
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
@@ -168,6 +199,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             return Ok(EXIT_OK);
         }
+        Sub::Start { dry_run } => {
+            client::start(pick(dry_run)).map_err(lift)?;
+            return Ok(EXIT_OK);
+        }
         Sub::Install(a) => (a, None, false),
         Sub::ConfigureDaemon {
             args,
@@ -192,6 +227,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         linger: a.linger,
         builder: !a.no_builder,
         builder_user: a.builder_user,
+        wait: a.wait,
     };
     if a.single_user {
         anyhow::ensure!(daemon.is_none(), "--single-user requires client install");
@@ -244,6 +280,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             .map_err(lift)?;
         return Ok(EXIT_OK);
     }
+    if a.builder_only {
+        anyhow::ensure!(
+            daemon.is_none() && real.env().os == Os::Linux,
+            "--builder-only installs a Linux builder's service with client install"
+        );
+        let out = client::install_builder(pick(a.dry_run), &BusHub, &o)
+            .await
+            .map_err(lift)?;
+        if let Some(e) = out.hub_error {
+            eprintln!("hgl-ai: {e}");
+            return Ok(EXIT_UNREACHABLE);
+        }
+        return Ok(EXIT_OK);
+    }
     if real.env().os == Os::MacOs && daemon.is_none() {
         client::macos::install(
             &real,
@@ -277,4 +327,20 @@ pub(super) fn require_legacy_mode(cfg: &hgl_ai_config::Config) -> anyhow::Result
         "this operation requires the single-user Seatbelt launcher"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_duration_is_positive_and_adds_to_the_clock() {
+        assert_eq!(
+            wait_duration("90s").unwrap(),
+            std::time::Duration::from_secs(90)
+        );
+        for bad in ["0s", "0", "-1s", "x", "18446744073709551615s"] {
+            assert!(wait_duration(bad).is_err(), "{bad:?}");
+        }
+    }
 }

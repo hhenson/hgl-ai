@@ -181,6 +181,7 @@ crates/hgl-ai/src/cmd/slack.rs	.config/hgl-ai	1	deployment	Install/service/netwo
 crates/hgl-ai/src/cmd/slack.rs	~/.config/hgl-ai	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/hgl-ai/src/cmd/state.rs	.config/hgl-ai	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/hgl-ai/src/cmd/state.rs	~/.config/hgl-ai/hub-users/	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
+crates/hgl-ai/src/cmd/fleet.rs	controller	2	protocol	controller is the hub role label of the controller's credential (a protocol identity, with the console's for the owner), not a deployment seat
 crates/hgl-ai/src/main.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
@@ -202,14 +203,12 @@ crates/install/src/client/single_user/credentials.rs	github.com	1	deployment	Ins
 crates/install/src/client/single_user/files.rs	.codex	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/doctor.rs	hgl-lander	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
-crates/install/src/doctor/host.rs	~/.local/bin	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/doctor/podman-probe.py	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor/podman-probe.py	.codex	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor/podman-probe.py	.config/gh	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/doctor/podman-probe.py	.gemini	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor/podman-probe.py	/var/lib/hgl-ai	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/doctor/podman.rs	/var/lib/hgl-builder	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
-crates/install/src/doctor/recipes.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/doctor/separation.rs	.config/hgl-ai	2	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/env.rs	~/.config	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/nats.rs	127.0.0.1	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
@@ -231,6 +230,7 @@ crates/install/src/skill.rs	.claude/skills	1	deployment	Per-runtime skill/config
 crates/install/src/skill.rs	.codex/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/skill.rs	.gemini/config/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/skill.rs	.kimi-code/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
+crates/install/src/skill.rs	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/sys.rs	/Library/LaunchDaemons	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	.config/hgl-ai	7	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/system.rs	.local/share/hgl-ai	2	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
@@ -242,14 +242,17 @@ crates/install/src/system.rs	coord	1	protocol	coord is a protocol role or docume
 crates/install/src/system.rs	~/.config/hgl-ai/hub.token	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	~/.local/share/hgl-ai/system-units	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/train.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
+crates/install/src/users/access_events.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/access_events.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	CONTROLLER	1	protocol	CONTROLLER is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	COORD	1	protocol	COORD is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	coord	1	protocol	coord is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
+crates/install/src/users/single.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/single.rs; only routing identities are deployment settings
 crates/notify/src/email.rs	localhost	2	deployment	Reviewed host deployment literal at crates/notify/src/email.rs; replacement is tracked through #839
 crates/owner/src/event.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/owner/src/event.rs	controller	1	deployment	Configured controller recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/owner/src/lib.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/owner/src/lib.rs; only routing identities are deployment settings
+crates/proto/src/events.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/events.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
@@ -488,7 +491,7 @@ docs/owner.md	w1	1	protocol	w1 is an existing quoted protocol/documentation exam
 docs/protocol.md	.codex	2	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 docs/protocol.md	architect	1	protocol	architect is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
 docs/protocol.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/protocol.md	controller	2	protocol	controller is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
+docs/protocol.md	controller	3	protocol	controller is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
 docs/protocol.md	hgl-compiler	5	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -549,10 +552,10 @@ packaging/hgl-approve-and-merge	hgl-lander	1	deployment	OS role account identity
 recipes/hgl-ai.toml	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl-compiler.toml	codeload.github.com	1	provenance	Upstream archive host of the doctest v2.5.3 source tarball, pinned by its sha256 in a [[source]] entry (#636, #1104)
 recipes/hgl-compiler.toml	doctest	1	provenance	Upstream owner of the doctest v2.5.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS runtime steps stage it (#636, #1104)
-recipes/hgl-compiler.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgl-compiler	4	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_core	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_spec	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl-compiler.toml	hgraph	13	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgraph	30	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgraph.toml	HowardHinnant	1	provenance	Upstream owner of the date v3.0.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#636, #1101)
@@ -573,7 +576,7 @@ release.toml	homebrew-hgraph	1	deployment	Release destination, package target or
 skill/SKILL.md	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 skill/SKILL.md	GitHub	7	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-skill/SKILL.md	controller	1	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
+skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

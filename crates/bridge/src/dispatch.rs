@@ -135,6 +135,10 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
         }
+        // The dispatch hold (hgl-ai#1154): looked at once it clears, in order.
+        if self.hold_back(seat, st, &d).await {
+            return;
+        }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
             && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)
@@ -728,6 +732,32 @@ impl<B: BusApi> Bridge<B> {
             if st.running.as_ref().is_some_and(|r| r.target == target) {
                 continue;
             }
+            // A newer note of the task, delivered but not run yet (held for the hub, a
+            // busy target, a quota hold, a tick): its turn uses the retained tree, or its
+            // create finishes the partial one. This older removal retires (hgl-ai#872).
+            let reused = st
+                .pending
+                .iter()
+                .chain(st.deferred.iter().map(|(d, _)| d))
+                .chain(st.tick_batch.values())
+                .any(|d| {
+                    d.note().task().as_ref() == Some(&task)
+                        && d.seq() > o.end
+                        && match self.plan(seat, d.note()) {
+                            turn::Plan {
+                                target: Target::Tree { review, .. },
+                                create,
+                            } if review == o.review => {
+                                create.is_none()
+                                    || self.trees.existing(seat.name(), &task, o.review).is_some()
+                            }
+                            _ => false,
+                        }
+                });
+            if reused {
+                lock(&seat.cleanup).settle(&task, o.review);
+                continue;
+            }
             if let Some(dir) = self
                 .trees
                 .layout()
@@ -746,10 +776,14 @@ impl<B: BusApi> Bridge<B> {
                     })
                 });
                 if changed
-                    || file
-                        .as_ref()
-                        .and_then(|f| f.seq)
-                        .is_some_and(|seq| seq > o.end)
+                    || file.as_ref().is_some_and(|f| {
+                        // A tree a newer assignment reused keeps its own `seq`; its newer
+                        // handoff or completed assign proves it (hgl-ai#872).
+                        [f.seq, f.handoff_seq, f.assign_done_seq]
+                            .into_iter()
+                            .flatten()
+                            .any(|seq| seq > o.end)
+                    })
                 {
                     lock(&seat.cleanup).settle(&task, o.review);
                     continue;

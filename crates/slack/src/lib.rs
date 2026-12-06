@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use futures::{SinkExt as _, StreamExt as _};
+use hgl_ai_bus::upgrade::{until_stopped, work};
 use hgl_ai_bus::{Bus, BusError, Credential, StreamMsg};
 use hgl_ai_config::OwnerTimeZone;
 use hgl_ai_config::slack::{APP_TOKEN_FILE, BOT_TOKEN_FILE, Slack};
@@ -238,6 +239,9 @@ fn secret(dir: &Path, name: &str, prefix: &str) -> Result<String> {
 }
 
 /// Run the Slack service. Tokens are read once and a service restart reloads them.
+/// Serve until `stop` resolves (hgl-ai#1136: the binary was replaced); then return once
+/// the deliveries and owner actions in progress are acknowledged.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     hub_url: &str,
     credential: Credential,
@@ -246,6 +250,7 @@ pub async fn run(
     console_origin: &str,
     timezone: OwnerTimeZone,
     secret_dir: &Path,
+    stop: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     cfg.validate().map_err(anyhow::Error::msg)?;
     let api_base = cfg.api_base.clone().ok_or_else(|| {
@@ -263,46 +268,63 @@ pub async fn run(
         app,
         bot,
     )?;
+    let mut stop = std::pin::pin!(stop);
     let mut hub_retry = Backoff::default();
-    let bus = loop {
-        match Bus::connect_with(hub_url, Some(credential.clone())).await {
-            Ok(bus) => break bus,
-            Err(e) => {
-                pause(
-                    &mut hub_retry,
-                    Some(e.into()),
-                    "connecting the Slack adapter to the hub",
-                )
-                .await
+    let connect = async {
+        loop {
+            match Bus::connect_with(hub_url, Some(credential.clone())).await {
+                Ok(bus) => break bus,
+                Err(e) => {
+                    pause(
+                        &mut hub_retry,
+                        Some(e.into()),
+                        "connecting the Slack adapter to the hub",
+                    )
+                    .await
+                }
             }
         }
+    };
+    // Nothing is in progress before the adapter starts: a stop ends the startup at once.
+    let bus = tokio::select! {
+        bus = connect => bus,
+        () = &mut stop => return Ok(()),
     };
     let mut slack_retry = Backoff::default();
-    let adapter = loop {
-        match Adapter::new(
-            &bus,
-            cfg.clone(),
-            controller.clone(),
-            console_origin.into(),
-            timezone,
-            web.clone(),
-        )
-        .await
-        {
-            Ok(adapter) => {
-                break adapter;
-            }
-            Err(e) => {
-                let delay = startup_failure(&bus, &mut slack_retry, &e).await;
-                sleep(delay).await;
+    let start = async {
+        loop {
+            match Adapter::new(
+                &bus,
+                cfg.clone(),
+                controller.clone(),
+                console_origin.into(),
+                timezone,
+                web.clone(),
+            )
+            .await
+            {
+                Ok(adapter) => {
+                    break adapter;
+                }
+                Err(e) => {
+                    let delay = startup_failure(&bus, &mut slack_retry, &e).await;
+                    sleep(delay).await;
+                }
             }
         }
     };
-    tokio::join!(
-        adapter.outbound_loop(None),
-        adapter.socket_loop(),
-        adapter.status_loop()
-    );
+    let adapter = tokio::select! {
+        adapter = start => adapter,
+        () = &mut stop => return Ok(()),
+    };
+    let serving = async {
+        tokio::join!(
+            adapter.outbound_loop(None),
+            adapter.socket_loop(),
+            adapter.status_loop()
+        )
+    };
+    Box::pin(until_stopped(work(), serving, stop)).await;
     Ok(())
 }
 
@@ -655,6 +677,9 @@ impl<'a> Adapter<'a> {
             let Some(id) = &envelope.envelope_id else {
                 continue;
             };
+            // Saved and acknowledged before a stop (hgl-ai#1136); Slack retries an
+            // envelope the process stopped before.
+            let _unit = work().unit().await;
             let handled = match envelope.kind.as_str() {
                 "events_api" => self.ingest_event(&envelope).await.map(|()| None),
                 "interactive" => self.ingest_interaction(&envelope.payload).await,
@@ -704,6 +729,9 @@ impl<'a> Adapter<'a> {
             let Some(message) = feed.next(FEED_POLL).await? else {
                 continue;
             };
+            // A delivery and its acknowledgement finish before a stop (hgl-ai#1136); a
+            // message taken but not started is redelivered to the next process.
+            let unit = work().unit().await;
             let deliver = async {
                 match status_channel {
                     Some(channel) => self.deliver_digest(channel, &message).await,
@@ -726,6 +754,7 @@ impl<'a> Adapter<'a> {
                     let delay = retries.delay(Some(&error));
                     tracing::warn!(seq = message.seq, ?delay, "Slack delivery pending: {error}");
                     message.nak(delay).await?;
+                    drop(unit);
                     sleep(delay).await;
                 }
             } else {

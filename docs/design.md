@@ -23,7 +23,7 @@ no GitHub or git library.
 | `proto` | Note, kinds, receipts, host, tree and lock records, name and key validation, message ids. No I/O. | — |
 | `config` | `config.toml` schema, defaults, path expansion, load and save. | `proto` |
 | `bus` | NATS connection, provisioning, send, inbox fetch, ack/nak/term/in-progress, KV, leases. | `proto`, `config` |
-| `cap` | Memory and time caps for a command tree (`systemd-run --user --scope` on Linux, `setrlimit` and a resident-memory watchdog elsewhere; macOS does not enforce `RLIMIT_AS`, so there the watchdog alone limits memory). A bridge turn gets a transient slice of its own, `app-hgl_ai_turn_<id>.slice` with the seat's `MemoryMax`, named in `HGL_AI_SLICE`; a cap inside the turn puts its scope there. The command leads a process group, which is signalled too. Tests that go over a cap on purpose run only with `HGL_AI_OOM_TESTS=1` (CI sets it). | — |
+| `cap` | Memory and time caps for a command tree (`systemd-run --user --scope` on Linux, `setrlimit` and a resident-memory watchdog elsewhere; macOS does not enforce `RLIMIT_AS`, so there the watchdog alone limits memory). Before a run the soft `RLIMIT_NOFILE` rises to the hard limit (clamped to `kern.maxfilesperproc` on macOS), so parallel steps inherit the host's allowance instead of a 1024 login or service default; the bridge, the builder and `hgl-ai build run` do the same at startup. A bridge turn gets a transient slice of its own, `app-hgl_ai_turn_<id>.slice` with the seat's `MemoryMax`, named in `HGL_AI_SLICE`; a cap inside the turn puts its scope there. The command leads a process group, which is signalled too. Tests that go over a cap on purpose run only with `HGL_AI_OOM_TESTS=1` (CI sets it). | — |
 | `tree` | Worktree layout, create, register, salvage, remove, stale listing. | `proto`, `config`, `bus` |
 | `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, usage scheduling, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus` |
@@ -32,7 +32,8 @@ no GitHub or git library.
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
 | `usage` | Runtime usage sources, account fingerprints and the `usage show` table (PROTO-23). | `proto` |
 | `console` | The owner's web console: pages, the telemetry page (`web/`), its API, passkey and OAuth sign-in, the fold, ticks. | `proto`, `config`, `bus`, `owner`, `notify` |
-| `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree` |
+| `build` | Recipes, output parsers, bounded summaries, executors (this host under `cap`; a remote over one owned ssh connection, LAN first), the build driver, the builder service (`docs/build.md`). | `proto`, `config`, `bus`, `cap`, `tree`, `lan` |
+| `lan` | Per-peer path resolver: a direct LAN endpoint that passes a probe and an identity check, else Tailscale; the ssh ProxyCommand (`docs/lan-paths.md`). | `config` |
 | `hgl-ai` | The `clap` command line; thin over the crates. | all |
 
 Async runtime `tokio`; NATS client `async-nats`; errors `anyhow` at the edge,
@@ -79,16 +80,22 @@ hgl-ai bridge run [--seat NAME ...]       the daemon (the user service runs this
 hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] (--body TEXT | --body-file F)
 hgl-ai note wait SEAT [--timeout DUR]     block, print, ack; holds the seat lock and lease
 hgl-ai note peek SEAT                     print what the inbox has not acked; spends no delivery
+hgl-ai note resend (--seat SEAT --seq N ... | --since STAMP [--until STAMP] [--seat SEAT]) [--dry-run]
+                                          send dead-lettered notes again, each once
 hgl-ai state get|put|del KEY [VALUE|-] [--if-revision N]
 hgl-ai state append KEY LINE|-
+hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] [--if-revision N] --reason TEXT
+hgl-ai fleet capability unset SEAT ROLE [--if-revision N] --reason TEXT   capability rows on the hub (HGL_CAPS);
+hgl-ai fleet capability list          only the controller's and the owner's hub credentials write
 hgl-ai precheck rules get
 hgl-ai precheck rules put FILE --if-revision N --reason TEXT
 hgl-ai precheck judgement REPO PR HEAD [--dry-run]
 hgl-ai precheck report [--since YYYY-MM-DD] [--json]
 hgl-ai hosts
 hgl-ai usage collect [--runtime R ...] [--dry-run]   one record per signed-in login (PROTO-23)
-hgl-ai usage show                         every login's limits, with hours to reset
+hgl-ai usage show [--all]                 every login's limits, with hours to reset; --all adds replaced and not-seen records
 hgl-ai usage label ACCOUNT LABEL          an owner's label for a fingerprint; empty removes it
+hgl-ai usage forget ACCOUNT               delete an account's records (not its label or history)
 
 hgl-ai tree list [--stale] [--local] [--json]   HGL_TREES, or this host's work_root
 hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`, by hand
@@ -120,6 +127,8 @@ hgl-ai build recipe show|edit|import|export|history [REPO|FILE] [--rev N]
 hgl-ai builder run                        the builder service (the user service runs this)
 hgl-ai builder list
 hgl-ai builder drain|retire|resume LABEL
+hgl-ai lan resolve PEER [--tls] [--port N]  the path to a peer and each candidate (docs/lan-paths.md)
+hgl-ai lan ssh-proxy HOST PORT            ssh ProxyCommand over the resolved path
 ```
 
 Every `gh` command takes `--dry-run`. Exit status: 0 success, 1 failure, 2 usage,
@@ -155,6 +164,44 @@ target_budget_gb = 50                  # decimal GB before a task tree's build d
 # [bridge]
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge
 # max_file_bytes = 5000000             # a bridge commit refuses a bigger file
+
+# Named destination plus the forge's declarative inventory. `repos` below is the runtime
+# inventory; `repositories` here states what provisioning manages. Each repository sets
+# exactly one of `make` (a fresh forge) or `adopt` (an existing repository).
+[forge]
+default_profile = "main"
+statuses = ["build", "gate"]          # every status a protection may name
+
+[forge.profiles.main]
+provider = "forgejo"                   # or github
+owner = "<owner>"
+web_base = "https://forge.example.com"
+api_base = "https://forge.example.com/api/v1"
+clone_url = "https://forge.example.com/{owner}/{repo}.git"
+
+[forge.teams.owners]
+permission = "admin"                  # read, write or admin
+members = ["<owner-login>"]
+
+[forge.labels.ready]
+color = "#0e8a16"
+description = "Ready to take"
+
+[forge.webhooks.adaptor]               # configuration only until hgl-ai#1010
+url = "https://forge.example.com/events"
+events = ["issues", "issue_comment", "pull_request", "pull_request_review", "push"]
+secret_file = "<mode-0600-secret-file>" # the file holds the secret, not this table
+
+[forge.repositories.demo]
+adopt = true                           # make = true on a fresh loopback instead
+teams = ["owners"]                    # named teams, labels and webhooks must exist
+labels = ["ready"]
+webhooks = ["adaptor"]
+[forge.repositories.demo.protection]
+merge_users = ["<lander-login>"]      # merge_teams = [...] is also available
+required_statuses = ["gate"]          # unknown names are refused with this field named
+require_up_to_date = true              # refuse a branch behind main
+required_approvals = 1                 # at least 1 when github.gate.<repo>.owner_bar = true
 
 [github]
 owner = "hhenson"
@@ -254,10 +301,13 @@ fast = "gemini-3.8-flash"
 
 [[seat]]
 name = "w1"
-role = "implementor"                   # controller|architect|triage|implementor|reviewer
+role = "implementor"                   # deprecated (hgl-ai#1071): controller|architect|triage|implementor|reviewer
 runtime = "codex"                      # claude|codex|agy|kimi
-tier = "frontier"                      # or `model = "<slug>"` to pin one
-effort = "high"
+model = "<slug>"                       # the model this seat runs; changing it is one line
+family = "gpt"                         # its family (default: the runtime's own)
+effort = "high"                        # the thinking level: low|medium|high|xhigh|max
+cost = "plentiful"                     # what it costs the fleet: scarce|plentiful
+qualities = ["fast on small tasks"]    # what is known about the seat, one line each
 fallback = [{ runtime = "agy", family = "claude", tier = "frontier" }]
 
 [builder]                              # all optional
@@ -271,6 +321,13 @@ platform = "windows"
 ssh = "winbox"
 work_dir = "C:/hgl-ai/work"
 shell = "powershell"
+
+[lan]                                  # direct LAN paths (docs/lan-paths.md); all optional
+probe_ms = 800
+[[lan.peer]]
+name = "<tailscale-name>"
+endpoints = ["<wired-address>"]        # preferred first
+via = false                            # skip Tailscale's endpoint for this peer
 
 [server]                               # hub host only
 listen = "127.0.0.1"
@@ -393,7 +450,9 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
   that exceeds `turn_timeout` is stopped and counted as a failure (PROTO-8).
 - The adapter recognises quota from the runtime's error protocol. Kimi 2.8.1
   uses a terminal `provider.rate_limit` diagnostic on stderr. A retry event
-  alone does not trigger fallback.
+  alone does not trigger fallback. `agy` refuses with a failed result ("Third-party
+  quota reached", exit 3) and a typed `AGY_ERROR:` line on stderr; status
+  `RESOURCE_EXHAUSTED` or HTTP 429 there is a refusal (hgl-ai#1084).
 
 ## 5. Worktree layout
 

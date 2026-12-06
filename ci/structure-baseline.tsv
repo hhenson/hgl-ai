@@ -63,9 +63,7 @@ provider-branch	crates/gh/src/bump.rs	1	bump's provider branch; #925 or a task a
 provider-branch	crates/gh/src/bump/execute.rs	1	bump's provider branch; #925 or a task after it (§13.4)
 provider-branch	crates/gh/src/bump/git.rs	1	bump's provider branch; #925 or a task after it (§13.4)
 provider-branch	crates/gh/src/forge.rs	9	the port picks the provider from config and builds its URLs; moves with the port (#950)
-provider-branch	crates/gh/src/release_back/port.rs	3	release-back's provider answers; step 2 (#948) moves them under the providers
-provider-branch	crates/gh/src/release_back/public.rs	9	release-back's provider answers; step 2 (#948) moves them under the providers
-provider-branch	crates/hgl-ai/src/cmd/forge.rs	2	`forge reconcile` maps the provider to a release provider; step 2 (#948)
+provider-branch	crates/gh/src/forge/release_back.rs	5	release-back's routing port, moved under the forge code (hgl-ai#948); replaces the provider-branch entries of crates/gh/src/release_back/port.rs and crates/gh/src/release_back/public.rs
 provider-branch	crates/hgl-ai/src/cmd/gh/bump.rs	2	bump command's provider branch; #925 or a task after it (§13.4)
 gh-bound	crates/gh/src/batch.rs	3	train's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/batch/github.rs	1	train's runner use; reads move to the port (slice 2b, #871)
@@ -89,7 +87,6 @@ gh-bound	crates/gh/src/merge.rs	1	gate group's runner use; reads move to the por
 gh-bound	crates/gh/src/pins.rs	10	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/precheck.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/release.rs	2	release group's runner use; onto the port before step 6 (#952)
-gh-bound	crates/gh/src/release_back/port.rs	3	release group's runner use; onto the port before step 6 (#952)
 gh-bound	crates/gh/src/review_record.rs	1	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/review_record/report.rs	2	gate group's runner use; reads move to the port (slice 2b, #871)
 gh-bound	crates/gh/src/routing.rs	15	coordinator's runner use; reads move to the port (slice 2b, #871)
@@ -118,7 +115,7 @@ edge	gate>forge	27	a flow on the port; allowed down the crate map (CRATE-4)
 edge	gate>release	2	a flow on release; allowed down the crate map (CRATE-4)
 edge	gate>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	release>coord	1	release group's edges into the flows; step 6 (#952) cuts them
-edge	release>forge	7	release group's edges into the flows; step 6 (#952) cuts them
+edge	release>forge	6	release group's edges into the flows; step 6 (#952) cuts them (hgl-ai#948 moved release-back's providers out, dropping the port file's edge to exec)
 edge	release>gate	6	release group's edges into the flows; step 6 (#952) cuts them
 edge	release>train	1	release group's edges into the flows; step 6 (#952) cuts them
 edge	train>coord	8	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
