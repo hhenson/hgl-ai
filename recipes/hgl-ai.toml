@@ -638,6 +638,23 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "build_cli"
+# GitHub CI's target-dir layout on the builder (hgl-ai#1202): the runs above keep
+# CARGO_TARGET_DIR in the build workspace, but GitHub runs build_cli with it inside the
+# checkout, where a fixture directory under target/tmp sits in the enclosing hgl-ai
+# repository. hgl-ai#887's regression passed here and failed only on GitHub; this step
+# is the suite under GitHub's layout. The build dir goes with the target dir: the
+# driver's CARGO_BUILD_BUILD_DIR would otherwise move the test binary (and with it
+# CARGO_TARGET_TMPDIR) back outside the checkout.
+run = "CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target cargo test -p hgl-ai --locked --features integration-tests --test build_cli"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
 name = "hgl-ai-cli-integration"
 # Live nats-server and the binary: every real-hub CLI case in the hgl-ai crate
 # (hgl-ai#938, hgl-ai#305). The narrower steps above still select individual cases for

@@ -58,9 +58,9 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
             .trigger
             .workflows
             .iter()
-            .zip(ids)
+            .zip(ids.iter())
             .find(|(name, _)| *name == workflow)
-            .map(|(_, id)| id)
+            .map(|(_, id)| *id)
             .ok_or_else(|| invalid("the release workflow is not configured"))
     }
 }
@@ -137,7 +137,8 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
             let api = self.api(repo)?;
             let ids = publish::workflow_ids(self.app, &api, self.release).await?;
             let mut out = Vec::new();
-            for (name, id) in self.release.trigger.workflows.iter().zip(ids) {
+            for (name, id) in self.release.trigger.workflows.iter().zip(ids.iter()) {
+                let id = *id;
                 let page: Value = get(
                     self.app,
                     &format!("{api}/actions/workflows/{id}/runs?head_sha={commit}&per_page=100"),
@@ -247,7 +248,7 @@ mod tests {
     fn workflows(gh: FakeGh) -> FakeGh {
         gh.on(
             "actions/workflows?per_page=100",
-            r#"{"workflows":[{"id":7,"name":"Release","state":"active"}]}"#,
+            r#"{"workflows":[{"id":7,"name":"Release","state":"active","path":".github/workflows/release.yml"}]}"#,
         )
     }
 

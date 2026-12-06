@@ -24,6 +24,13 @@ enum Sub {
     /// Write config.toml, copy the token, check the hub, install the skill and the bridge
     /// and builder services.
     Install(InstallArgs),
+    /// Start the bridge and builder services as their selected units; a running unselected
+    /// unit is selected instead of a second one started. For restore scripts.
+    Start {
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Configure a LaunchDaemon's private home without installing a login service.
     #[command(hide = true)]
     ConfigureDaemon {
@@ -190,6 +197,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             } else {
                 client::uninstall(pick(dry_run), purge).map_err(lift)?;
             }
+            return Ok(EXIT_OK);
+        }
+        Sub::Start { dry_run } => {
+            client::start(pick(dry_run)).map_err(lift)?;
             return Ok(EXIT_OK);
         }
         Sub::Install(a) => (a, None, false),

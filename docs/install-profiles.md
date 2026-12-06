@@ -477,10 +477,10 @@ hgl-ai server user ...`).
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
-| `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
+| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*` and the capability table `HGL_CAPS`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
-| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
-| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
+| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15); a builder starts only as this role (BUILD-16) |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS`; reads `HGL_TURNS` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
@@ -689,6 +689,24 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
 
 ## Multi-host and builders: clients
+
+### Builder credential
+
+A builder starts only with a hub user that may write `HGL_VERDICTS`: a `builder`
+user, or any client of a hub with one shared token (`docs/build.md` BUILD-16). With a
+seat's credential it exits at start and logs why; earlier versions served ordinary
+jobs and reported gate builds not run. `hgl-ai doctor`, as the builder's OS user,
+probes the credential `builder run` uses (`[builder] credential`, else `hub.token`)
+and fails `builder role` when the hub refuses it. Before upgrading a builder:
+
+```sh
+hgl-ai server user add <label>-builder --role builder   # on the hub
+```
+
+Copy the credential to the builder's OS user (mode 0600), set `[builder] credential`
+to it, restart the builder and check that `builder role` is `ok`. `client install
+--token-file` refuses a builder credential: it would let every seat of the host
+write verdicts. A host that builds nothing installs with `--no-builder`.
 
 ### Renaming a host
 
@@ -1026,7 +1044,7 @@ hgl-ai doctor
 4. Installs and starts the bridge user service, with the `PATH` of the install, and
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
    this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
-   `[builder.sdk]`.
+   `[builder.sdk]`. The builder needs its own `builder` hub user (below).
 
 On Linux, the first install over a bridge without handover support restarts it
 normally. Later installs alternate between `hgl-ai-bridge.service` and
@@ -1043,6 +1061,14 @@ Doctor also reports the selected service unit. An install attempted during a han
 refuses, naming the flag: rerun it with `client install --wait[=DURATION]` to wait for
 the outgoing bridge to exit (reporting its PID and the open turns), or retry it after
 the outgoing bridge exits. On timeout the install exits non-zero and changes nothing.
+
+`hgl-ai client start` starts the selected unit of the bridge and the builder; restore
+scripts use it, not unit names. When the unselected unit is the one running (a script
+started it by hand) and the selected one is idle, `doctor` warns instead of failing and
+names `client start`, and `client start` and `client install` (also `--builder-only`)
+select the running unit; the install then hands over from it as usual. Neither starts a
+second unit beside a running one; a selected unit that is stopping counts as idle, and an
+install then waits for it to stop. The same holds for the builder.
 
 Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
 are copied from the running unit to the incoming one at each handover, replacing
@@ -1594,8 +1620,11 @@ the client user, checks that it (and so its agents) cannot read them. It finds t
 server user and its home from the hub's system unit (`User=`, `HOME`). With
 `--client-user NAME`, `doctor` as you checks the server side only and points at
 `sudo -u NAME env HOME=<its home> hgl-ai doctor`; there it finds the bridge without a
-login session (`/run/user/<uid>`) and the CLIs on the bridge unit's `PATH` or in
-`~/.local/bin`.
+login session (`/run/user/<uid>`) and the CLIs.
+
+`client install` and `doctor` find each agent CLI the same way: the bridge unit's
+recorded `PATH`, the CLIs' native directories, `~/.local/bin`, then the caller's `PATH`. `install` prints a `skill:` line for every
+runtime, written or skipped with the reason.
 
 ## Agents
 

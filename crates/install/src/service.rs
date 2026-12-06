@@ -862,6 +862,26 @@ pub(crate) fn running_pid(sys: &dyn System, s: Service) -> Option<u32> {
     ab_units::running_pid(sys, s).ok().flatten()
 }
 
+/// A unit of `s` running while the selection names the other, idle one (hgl-ai#1195).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SlotMismatch {
+    /// The running unit and its process: `<unit>, PID <pid>`.
+    pub running: String,
+    pub running_pid: Option<u32>,
+    pub selected: String,
+}
+
+/// Whether `s` (Linux A/B units) is served by the slot the selection does not name.
+pub(crate) fn slot_mismatch(sys: &dyn System, s: Service) -> Option<SlotMismatch> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return None;
+    }
+    ab_units::running_mismatch(sys, s)
+        .ok()
+        .flatten()
+        .map(|running| ab_units::slot_mismatch(sys, s, running))
+}
+
 /// The selected unit of `s` and its process, for doctor (Linux A/B units).
 pub(crate) fn service_detail(sys: &dyn System, s: Service) -> Option<String> {
     if sys.env().os == Os::Linux && ab_units::paired(s) {
@@ -891,20 +911,16 @@ fn selected_unit(sys: &dyn System, s: Service) -> Result<String> {
     Ok(s.unit())
 }
 
+/// Start `s`. For the Linux A/B units, the selected unit only: a running unselected slot is
+/// adopted as selected and no second unit starts beside it (hgl-ai#1195).
 pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
-        Os::Linux => {
-            let _lock = if ab_units::paired(s) {
-                ab_units::lock(sys, s)?
-            } else {
-                None
-            };
-            run_ok(
-                sys,
-                &user_systemctl(sys, &["start", &selected_unit(sys, s)?]),
-            )
-            .map(drop)
-        }
+        Os::Linux if ab_units::paired(s) => ab_units::start(sys, s),
+        Os::Linux => run_ok(
+            sys,
+            &user_systemctl(sys, &["start", &selected_unit(sys, s)?]),
+        )
+        .map(drop),
         Os::MacOs => {
             let (domain, target) = launchd_target(sys, s)?;
             if !loaded(sys, &target) {

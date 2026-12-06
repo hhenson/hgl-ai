@@ -169,6 +169,79 @@ pub(super) fn selected(sys: &dyn System, s: Service) -> Result<Slot> {
     Ok(Selection::read(sys, s)?.slot())
 }
 
+/// The slot that serves while the selection names the other, idle one (hgl-ai#1195): a
+/// restore script started the unselected unit by hand. A selected slot that is stopping
+/// counts as idle: a start would queue behind its stop and run beside the serving slot.
+/// `None` while the selected slot is starting or running, or when the other slot is not
+/// running: two running slots are a handover, never a mismatch.
+pub(super) fn running_mismatch(sys: &dyn System, s: Service) -> Result<Option<Slot>> {
+    mismatch_of(sys, s, Selection::read(sys, s)?)
+}
+
+fn mismatch_of(sys: &dyn System, s: Service, selection: Selection) -> Result<Option<Slot>> {
+    let selected = selection.slot();
+    let idle = matches!(
+        selected.status(sys, s)?.as_str(),
+        "inactive" | "failed" | "deactivating"
+    );
+    let running = selected.other();
+    Ok((idle && running.status(sys, s)? == "active").then_some(running))
+}
+
+pub(super) fn slot_mismatch(sys: &dyn System, s: Service, running: Slot) -> SlotMismatch {
+    let pid = main_pid(sys, s, running);
+    SlotMismatch {
+        running: match pid {
+            Some(pid) => format!("{}, PID {pid}", running.name(s)),
+            None => running.name(s),
+        },
+        running_pid: pid,
+        selected: running.other().name(s),
+    }
+}
+
+/// Select the slot that serves when the selection names the idle one, so no second unit
+/// starts beside it: enable the running slot and keep the other from starting at boot.
+/// Returns `selection` itself when there is no mismatch, and the adopted one otherwise;
+/// callers carry it on, as a dry run persists nothing to re-read. A journaled handover is
+/// [`recover`]'s, not this.
+fn adopt_running(sys: &dyn System, s: Service, selection: Selection) -> Result<Selection> {
+    if matches!(selection, Selection::Starting(_) | Selection::Switching(_)) {
+        return Ok(selection);
+    }
+    let Some(running) = mismatch_of(sys, s, selection)? else {
+        return Ok(selection);
+    };
+    sys.say(&format!(
+        "{short}: {} is running but {} was selected; selecting {}",
+        running.name(s),
+        running.other().name(s),
+        running.name(s),
+        short = s.short(),
+    ));
+    let adopted = Selection::Active(running);
+    adopted.write(sys, s)?;
+    // A slot retired by an earlier handover keeps its `Restart=no` override: lift it, so
+    // the serving unit restarts after a crash again.
+    let retirement = running.retirement_override(sys, s);
+    if sys.exists(&retirement) {
+        sys.remove_file(&retirement).map_err(io_at(&retirement))?;
+        command(sys, &["daemon-reload"])?;
+    }
+    command(sys, &["enable", &running.name(s)])?;
+    disable_standby(sys, s, running.other())?;
+    Ok(adopted)
+}
+
+/// Start the selected unit of `s` and nothing else (`hgl-ai client start`): under the
+/// install lock, finish or undo a journaled handover, adopt a running unselected slot
+/// (hgl-ai#1195), then start the selected unit if it is not already running.
+pub(super) fn start(sys: &dyn System, s: Service) -> Result<()> {
+    let _lock = lock(sys, s)?;
+    let (selection, _) = settle(sys, s)?;
+    command(sys, &["start", &selection.slot().name(s)])
+}
+
 /// Serialize changes to this user's units of `s`, including the client config that will
 /// be read by the replacement. The file is just a local manager lock.
 pub(super) fn lock(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallGuard>> {
@@ -185,46 +258,33 @@ fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
     run_ok(sys, &user_systemctl(sys, args)).map(drop)
 }
 
-/// Whether the standby unit of `s` is still running: an outgoing process draining.
-pub(super) fn in_progress(sys: &dyn System, s: Service) -> Result<bool> {
-    in_progress_of(sys, s, Selection::read(sys, s)?)
+/// Whether `standby` is stopping with no retirement override: not an outgoing unit
+/// draining, but the slot an adoption passed over (hgl-ai#1195). A start would queue
+/// behind its stop, so an install waits for it, saying so.
+fn only_stopping(sys: &dyn System, s: Service, standby: Slot, state: &str) -> bool {
+    state == "deactivating" && !sys.exists(&standby.retirement_override(sys, s))
 }
 
-/// [`in_progress`] for a known selection: a dry run's recovery resolves the journal
-/// only in memory, so its state stands in for the disk's.
-fn in_progress_of(sys: &dyn System, s: Service, selection: Selection) -> Result<bool> {
+/// Whether the standby unit of `s` is still running: an outgoing process draining.
+fn in_progress(sys: &dyn System, s: Service, selection: Selection) -> Result<bool> {
     Ok(match selection {
         Selection::Starting(_) | Selection::Switching(_) => true,
-        selected => matches!(
-            selected.slot().other().status(sys, s)?.as_str(),
-            "active" | "reloading" | "deactivating" | "refreshing"
-        ),
+        selected => {
+            let standby = selected.slot().other();
+            let state = standby.status(sys, s)?;
+            matches!(
+                state.as_str(),
+                "active" | "reloading" | "deactivating" | "refreshing"
+            ) && !only_stopping(sys, s, standby, &state)
+        }
     })
 }
 
 /// Under the install lock: finish or undo a handover an interrupted install journaled
-/// (as [`prepare`] does, without refusing), then whether an outgoing unit still drains.
-/// The resolution is the selection the journaled handover reaches: the incumbent when a
-/// failed replacement is abandoned, else the replacement (a dry run records it only,
-/// and the caller judges the drain from the resolved state, not the journaled one).
+/// (as [`prepare`] does, without refusing), then whether an outgoing unit still drains
+/// (hgl-ai#1194's wait and hgl-ai#1195's adoption both settle here).
 pub(super) fn recover(sys: &dyn System, s: Service) -> Result<bool> {
-    let selection = match Selection::read(sys, s)? {
-        Selection::Starting(slot) | Selection::Switching(slot) => {
-            let retirement = slot.other().retirement_override(sys, s);
-            if !sys.exists(&retirement) && !slot.ready(sys, s)? {
-                abandon_start(sys, s, slot)?;
-                Selection::Active(slot.other())
-            } else {
-                if !sys.dry_run() {
-                    Selection::Switching(slot).write(sys, s)?;
-                    complete_switch(sys, s, slot)?;
-                }
-                Selection::Active(slot)
-            }
-        }
-        selected => selected,
-    };
-    in_progress_of(sys, s, selection)
+    settle(sys, s).map(|(_, draining)| draining)
 }
 
 /// How often a wait looks again at the outgoing unit.
@@ -241,7 +301,7 @@ pub(super) async fn wait_drained(
 ) -> Result<()> {
     let mut seen: Option<(Option<u32>, usize)> = None;
     loop {
-        if !in_progress(sys, s)? {
+        if !in_progress(sys, s, Selection::read(sys, s)?)? {
             sys.say(&format!("the outgoing {} exited", s.short()));
             return Ok(());
         }
@@ -325,6 +385,27 @@ fn held(path: &Path) -> bool {
     matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
+/// [`recover`], and the selection in force afterwards: a dry run persists nothing, so
+/// the caller must not read it back.
+fn settle(sys: &dyn System, s: Service) -> Result<(Selection, bool)> {
+    let mut selection = Selection::read(sys, s)?;
+    if let Selection::Starting(slot) | Selection::Switching(slot) = selection {
+        let retirement = slot.other().retirement_override(sys, s);
+        if !sys.exists(&retirement) && !slot.ready(sys, s)? {
+            selection = abandon_start(sys, s, slot)?;
+        } else {
+            if !sys.dry_run() {
+                Selection::Switching(slot).write(sys, s)?;
+                complete_switch(sys, s, slot)?;
+            }
+            selection = Selection::Active(slot);
+        }
+    }
+    selection = adopt_running(sys, s, selection)?;
+    let draining = in_progress(sys, s, selection)?;
+    Ok((selection, draining))
+}
+
 pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
     match Selection::read(sys, s)? {
         Selection::Starting(slot) | Selection::Switching(slot) => {
@@ -345,9 +426,22 @@ pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
             )))
         }
         selected => {
+            let adopted = adopt_running(sys, s, selected)?;
+            if adopted != selected {
+                return Ok(adopted);
+            }
             let standby = selected.slot().other();
+            let state = standby.status(sys, s)?;
+            // The adoption stays; the install retries once the passed-over slot stopped.
+            if only_stopping(sys, s, standby, &state) {
+                return Err(other(format!(
+                    "{} is still stopping; retry the install once it has stopped ({})",
+                    standby.name(s),
+                    status_hint(s),
+                )));
+            }
             if matches!(
-                standby.status(sys, s)?.as_str(),
+                state.as_str(),
                 "active" | "reloading" | "deactivating" | "refreshing"
             ) {
                 return Err(other(format!(
@@ -449,22 +543,25 @@ pub(super) fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
 /// Start the other unit with the selected one's own unit file and drop-ins, and hand
 /// over to it: a configuration change with no new unit (`hgl-ai builder handover`).
 pub(super) fn handover(sys: &dyn System, s: Service) -> Result<()> {
-    let selection = Selection::read(sys, s)?;
-    let Selection::Active(slot) = selection else {
-        return match selection {
-            Selection::Legacy => Err(other(format!(
+    match Selection::read(sys, s)? {
+        Selection::Legacy if running_mismatch(sys, s)?.is_none() => {
+            return Err(other(format!(
                 "this {short} was installed without a second unit; reinstall it (`hgl-ai client install`) to enable handover",
                 short = s.short()
-            ))),
-            _ => prepare(sys, s).map(drop),
-        };
+            )));
+        }
+        // A journaled handover is finished or refused, never started over.
+        Selection::Starting(_) | Selection::Switching(_) => return prepare(sys, s).map(drop),
+        _ => {}
+    }
+    // A running unselected slot is adopted, and then is the one handed over.
+    let Selection::Active(slot) = prepare(sys, s)? else {
+        return Err(other(format!("no {} slot is selected", s.short())));
     };
-    prepare(sys, s)?;
     if slot.status(sys, s)? != "active" {
         return Err(other(format!(
-            "{} is not running; start it (`systemctl --user start {}`) instead",
+            "{} is not running; start it (`hgl-ai client start`) instead",
             slot.name(s),
-            slot.name(s)
         )));
     }
     let path = slot.path(sys, s);
@@ -754,6 +851,229 @@ mod tests {
         }
     }
 
+    fn runs_start(sys: &Fake, unit: &str) -> bool {
+        sys.runs()
+            .contains(&format!("systemctl --user start {unit}"))
+    }
+
+    /// hgl-ai#1195: the state matrix, selected slot x which units run, for both services'
+    /// pairs. Only "selected idle, other running" is a mismatch; two running is a handover.
+    #[test]
+    fn running_mismatch_is_only_an_idle_selected_slot_beside_a_running_other() {
+        for (s, first, next) in [
+            (S, FIRST, NEXT),
+            (
+                Service::Builder,
+                "hgl-ai-builder.service",
+                "hgl-ai-builder-next.service",
+            ),
+        ] {
+            for selected_slot in [Slot::A, Slot::B] {
+                for (a, b) in [
+                    ("inactive", "inactive"),
+                    ("active", "inactive"),
+                    ("inactive", "active"),
+                    ("active", "active"),
+                    ("failed", "active"),
+                    ("active", "failed"),
+                    ("activating", "active"),
+                    ("deactivating", "active"),
+                    ("active", "deactivating"),
+                    ("deactivating", "inactive"),
+                ] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let sys = Fake::new(dir.path(), Os::Linux);
+                    Selection::Active(selected_slot).write(&sys, s).unwrap();
+                    let (a, b) = (a.to_owned(), b.to_owned());
+                    sys.on(move |cmd| {
+                        let line = cmd.line();
+                        let state = if line == format!("systemctl --user is-active {first}") {
+                            &a
+                        } else if line == format!("systemctl --user is-active {next}") {
+                            &b
+                        } else {
+                            ""
+                        };
+                        Output::success(state)
+                    });
+                    let state_of = |slot: Slot| slot.status(&sys, s).unwrap();
+                    let selected_state = state_of(selected_slot);
+                    let other_state = state_of(selected_slot.other());
+                    let expected = (matches!(
+                        selected_state.as_str(),
+                        "inactive" | "failed" | "deactivating"
+                    ) && other_state == "active")
+                        .then_some(selected_slot.other());
+                    assert_eq!(
+                        running_mismatch(&sys, s).unwrap(),
+                        expected,
+                        "{s:?} selected {selected_slot:?}: {selected_state}/{other_state}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// hgl-ai#1195: `client start` starts the selected unit, or adopts the running other
+    /// one and starts nothing, in every state of the matrix; never both units.
+    #[test]
+    fn start_adopts_a_running_unselected_slot_and_never_starts_a_second() {
+        for selected_slot in [Slot::A, Slot::B] {
+            let (sel, oth) = (selected_slot.name(S), selected_slot.other().name(S));
+            // selected running / other idle; both idle: the selected unit starts.
+            for sel_up in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let sys = Fake::new(dir.path(), Os::Linux);
+                Selection::Active(selected_slot).write(&sys, S).unwrap();
+                let (s2, o2) = (sel.clone(), oth.clone());
+                sys.on(move |cmd| {
+                    let line = cmd.line();
+                    if line == format!("systemctl --user is-active {s2}") {
+                        Output::success(if sel_up { "active" } else { "inactive" })
+                    } else if line == format!("systemctl --user is-active {o2}") {
+                        Output::success("inactive")
+                    } else {
+                        Output::success("")
+                    }
+                });
+                start(&sys, S).unwrap();
+                assert_eq!(selected(&sys, S).unwrap(), selected_slot);
+                assert!(runs_start(&sys, &sel));
+                assert!(!runs_start(&sys, &oth), "{:?}", sys.runs());
+            }
+            // the other unit runs, the selected one is idle: adopt it, start nothing.
+            let dir = tempfile::tempdir().unwrap();
+            let sys = Fake::new(dir.path(), Os::Linux);
+            Selection::Active(selected_slot).write(&sys, S).unwrap();
+            sys.write(&selected_slot.other().path(&sys, S), b"unit", 0o644)
+                .unwrap();
+            let (s2, o2) = (sel.clone(), oth.clone());
+            sys.on(move |cmd| {
+                let line = cmd.line();
+                if line == format!("systemctl --user is-active {s2}") {
+                    Output::success("inactive")
+                } else if line == format!("systemctl --user is-active {o2}") {
+                    Output::success("active")
+                } else {
+                    Output::success("")
+                }
+            });
+            start(&sys, S).unwrap();
+            assert_eq!(selected(&sys, S).unwrap(), selected_slot.other());
+            assert_eq!(
+                Selection::read(&sys, S).unwrap(),
+                Selection::Active(selected_slot.other())
+            );
+            assert!(runs_start(&sys, &oth));
+            assert!(!runs_start(&sys, &sel), "{:?}", sys.runs());
+            assert!(
+                sys.runs()
+                    .contains(&format!("systemctl --user enable {oth}"))
+            );
+        }
+    }
+
+    /// hgl-ai#1195: an install from the mismatched state (the running slot is the
+    /// unselected one) adopts it, hands over to the other slot and leaves one running.
+    #[test]
+    fn install_from_a_mismatched_slot_adopts_it_and_ends_with_one_bridge() {
+        for service_spec in [spec(), builder_spec()] {
+            let s = service_spec.service;
+            for running in [Slot::A, Slot::B] {
+                let selected_slot = running.other();
+                let dir = tempfile::tempdir().unwrap();
+                let sys = Fake::new(dir.path(), Os::Linux);
+                Selection::Active(selected_slot).write(&sys, s).unwrap();
+                sys.write(&running.path(&sys, s), b"old", 0o644).unwrap();
+                let live = running.name(s);
+                let idle = selected_slot.name(s);
+                let (live2, idle2) = (live.clone(), idle.clone());
+                sys.on(move |cmd| {
+                    let line = cmd.line();
+                    Output::success(if line == format!("systemctl --user is-active {live2}") {
+                        "active"
+                    } else if line == format!("systemctl --user is-active {idle2}") {
+                        "inactive"
+                    } else if line.starts_with("systemctl --user show --property=Restart --value ")
+                    {
+                        "no"
+                    } else {
+                        ""
+                    })
+                });
+                // The install lock's preflight no longer says "handover in progress".
+                assert_eq!(
+                    prepare(&sys, s).unwrap(),
+                    Selection::Active(running),
+                    "{s:?}"
+                );
+                sys.cmds.borrow_mut().clear();
+                install(&sys, &service_spec).unwrap();
+                // Exactly one start: the other slot, handed over to from the running one.
+                let starts: Vec<_> = sys
+                    .runs()
+                    .into_iter()
+                    .filter(|c| c.starts_with("systemctl --user start "))
+                    .collect();
+                assert_eq!(starts, [format!("systemctl --user start {idle}")]);
+                assert!(sys.runs().contains(&format!(
+                    "systemctl --user kill --kill-whom=main --signal=HUP {live}"
+                )));
+                assert_eq!(selected(&sys, s).unwrap(), selected_slot);
+            }
+        }
+    }
+
+    /// hgl-ai#1195: adopting a slot an earlier handover retired lifts its `Restart=no`
+    /// override and reloads, so the serving unit restarts after a crash; a selected slot
+    /// that is stopping is adopted away from, never started beside the serving one.
+    #[test]
+    fn adoption_lifts_the_retirement_override_and_passes_a_stopping_selected_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        Selection::Active(Slot::B).write(&sys, S).unwrap();
+        let retired = Slot::A.retirement_override(&sys, S);
+        sys.write(&retired, b"[Service]\nRestart=no\n", 0o644)
+            .unwrap();
+        sys.write(&Slot::B.path(&sys, S), b"unit", 0o644).unwrap();
+        status(&sys, "active", "deactivating");
+        // `install` refuses neither with "handover in progress" nor starts a second unit.
+        assert_eq!(prepare(&sys, S).unwrap(), Selection::Active(Slot::A));
+        assert!(!sys.exists(&retired));
+        assert!(
+            sys.runs()
+                .contains(&"systemctl --user daemon-reload".to_owned())
+        );
+        sys.cmds.borrow_mut().clear();
+        Selection::Active(Slot::B).write(&sys, S).unwrap();
+        start(&sys, S).unwrap();
+        assert!(runs_start(&sys, FIRST));
+        assert!(!runs_start(&sys, NEXT), "{:?}", sys.runs());
+    }
+
+    /// hgl-ai#1195: `recover` (the builder install's check) adopts too, so it reports no
+    /// handover in progress; two running slots remain one.
+    #[test]
+    fn recover_adopts_a_running_unselected_slot_but_reports_a_real_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        Selection::Active(Slot::B).write(&sys, S).unwrap();
+        status(&sys, "active", "inactive");
+        assert!(!recover(&sys, S).unwrap());
+        assert_eq!(
+            Selection::read(&sys, S).unwrap(),
+            Selection::Active(Slot::A)
+        );
+        // The incoming slot runs and the outgoing one drains: a real handover.
+        Selection::Active(Slot::B).write(&sys, S).unwrap();
+        status(&sys, "active", "active");
+        assert!(recover(&sys, S).unwrap());
+        assert_eq!(
+            Selection::read(&sys, S).unwrap(),
+            Selection::Active(Slot::B)
+        );
+    }
+
     /// hgl-ai#1136: a bridge whose binary was replaced starts the standby slot with the
     /// running slot's own unit (not the standby's stale one) and drop-ins, then retires
     /// itself as an install does. A process that is not the selected slot's main process
@@ -1006,7 +1326,7 @@ mod tests {
 
         // While the outgoing builder drains, a second handover waits for it.
         builder_status(&sys, "active", "active");
-        assert!(in_progress(&sys, b).unwrap());
+        assert!(in_progress(&sys, b, Selection::read(&sys, b).unwrap()).unwrap());
         let e = install(&sys, &builder_spec()).unwrap_err().to_string();
         assert!(
             e.contains("builder handover is in progress") && e.contains("builder list"),

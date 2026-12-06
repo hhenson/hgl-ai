@@ -376,12 +376,8 @@ pub fn install(sys: &dyn System, o: &Opts) -> Result<()> {
     }
 
     let exe = env.service_exe(sys);
-    let mut path_var = env.service_path(&exe);
-    if let Some(dir) = gh.parent().map(|d| d.display().to_string())
-        && !path_var.split(':').any(|p| p == dir)
-    {
-        path_var = format!("{dir}:{path_var}");
-    }
+    // `gh` was found on `PATH`, which the service's `PATH` keeps whole.
+    let path_var = env.service_path(&exe);
     let service_text = render_service(&exe, &path_var, &env.config_path, id.env_file.as_deref())?;
 
     // The env file first: the unit that names it must not run without it.

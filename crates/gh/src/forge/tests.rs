@@ -3118,15 +3118,24 @@ checksums="sha256"
         "content": b64(version_text),
     })
     .to_string();
+    let workflow_text = "name: Ship\non: push\njobs:\n  ship:\n    env:\n      SHIP_TOKEN: ${{ vars.SHIP_TOKEN }}\n      SHIP_KEY: ${{ secrets.SHIP_KEY }}\n";
+    let workflow_content = json!({
+        "type": "file",
+        "encoding": "base64",
+        "content": b64(workflow_text),
+    })
+    .to_string();
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let log_path = dir.path().join("bump-execute.log");
     let release_json_path = dir.path().join("release.json");
     let version_json_path = dir.path().join("version.json");
+    let workflow_json_path = dir.path().join("workflow.json");
     let pull_json_path = dir.path().join("pull.json");
     std::fs::write(&release_json_path, &release_content).unwrap();
     std::fs::write(&version_json_path, &version_content).unwrap();
+    std::fs::write(&workflow_json_path, &workflow_content).unwrap();
 
     let branch = format!("release-bump/beta/1.2.4/{MAIN}");
     let pull_json = json!({
@@ -3219,7 +3228,19 @@ case "$*" in
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows?per_page=100")
     hdr
-    printf '{{"workflows":[{{"id":1,"name":"Ship","state":"active"}}]}}'
+    printf '{{"workflows":[{{"id":1,"name":"Ship","state":"active","path":".github/workflows/ship.yml"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/.github/workflows/ship.yml?ref="*)
+    hdr
+    cat "{workflow_json}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/variables?per_page=100")
+    hdr
+    printf '{{"total_count":1,"variables":[{{"name":"SHIP_TOKEN"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/secrets?per_page=100")
+    hdr
+    printf '{{"total_count":1,"secrets":[{{"name":"SHIP_KEY"}}]}}'
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows/1/runs?"*)
     hdr
@@ -3278,6 +3299,7 @@ esac
         tree = tree_sha,
         version_json = version_json_path.display(),
         release_json = release_json_path.display(),
+        workflow_json = workflow_json_path.display(),
         pull_json = pull_json_path.display(),
     );
     std::fs::write(&draft, script).unwrap();
@@ -3839,6 +3861,7 @@ flow="workflow-pr"
     let main_sha_path = dir.path().join("main-sha.txt");
     let release_json_path = dir.path().join("release.json");
     let version_json_path = dir.path().join("version.json");
+    let workflow_json_path = dir.path().join("workflow.json");
     let base_tmpl_path = dir.path().join("base-tmpl.json");
     let merged_tmpl_path = dir.path().join("merged-tmpl.json");
     let pull_json_path = dir.path().join("pull.json");
@@ -3846,10 +3869,12 @@ flow="workflow-pr"
     let merged_sha = "4444444444444444444444444444444444444444";
     let tree_sha = "3333333333333333333333333333333333333333";
     let valid_tmpl = "url \"{{url:beta-1.2.4.zip}}\"\nsha256 \"{{sha256:beta-1.2.4.zip}}\"\n";
+    let workflow_text = "name: Ship\non: push\njobs:\n  ship:\n    env:\n      SHIP_TOKEN: ${{ vars.SHIP_TOKEN }}\n      SHIP_KEY: ${{ secrets.SHIP_KEY }}\n";
 
     std::fs::write(&main_sha_path, MAIN).unwrap();
     std::fs::write(&release_json_path, content_blob(release_toml)).unwrap();
     std::fs::write(&version_json_path, content_blob("1.2.3\n")).unwrap();
+    std::fs::write(&workflow_json_path, content_blob(workflow_text)).unwrap();
     std::fs::write(&base_tmpl_path, content_blob(valid_tmpl)).unwrap();
     std::fs::write(&merged_tmpl_path, content_blob(valid_tmpl)).unwrap();
 
@@ -3929,7 +3954,19 @@ case "$*" in
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows?per_page=100")
     hdr
-    printf '{{"workflows":[{{"id":1,"name":"Ship","state":"active"}}]}}'
+    printf '{{"workflows":[{{"id":1,"name":"Ship","state":"active","path":".github/workflows/ship.yml"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/.github/workflows/ship.yml?ref="*)
+    hdr
+    cat "{workflow_json}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/variables?per_page=100")
+    hdr
+    printf '{{"total_count":1,"variables":[{{"name":"SHIP_TOKEN"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/secrets?per_page=100")
+    hdr
+    printf '{{"total_count":1,"secrets":[{{"name":"SHIP_KEY"}}]}}'
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows/1/runs?"*)
     hdr
@@ -3983,6 +4020,7 @@ esac
         tree = tree_sha,
         version_json = version_json_path.display(),
         release_json = release_json_path.display(),
+        workflow_json = workflow_json_path.display(),
         base_tmpl = base_tmpl_path.display(),
         merged_tmpl = merged_tmpl_path.display(),
         pull_json = pull_json_path.display(),

@@ -59,17 +59,17 @@ impl Check {
             fix,
         }
     }
-    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    pub(crate) fn warn(
+    pub fn warn(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
     ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    pub(crate) fn fail(
+    pub fn fail(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
@@ -331,6 +331,7 @@ pub async fn run_with(
         .as_ref()
         .is_some_and(|c| c.seats.is_empty() && c.server.is_none() && client_user.is_none());
     let mut live_hosts = Err("the hub is unreachable".into());
+    let mut hub_reached = false;
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
         let shown = if builder_only {
             c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
@@ -395,6 +396,7 @@ pub async fn run_with(
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
         let health = hub.health(&health_cfg).await;
         let reached = health.is_ok();
+        hub_reached = reached;
         out.push(match health {
             Err(e) => Check::fail(
                 "hub",
@@ -718,7 +720,7 @@ pub async fn run_with(
             .is_some_and(|s| s.units == hgl_ai_config::Units::System)
     });
     let no_client = server_side || client_user.is_some() || no_seats;
-    let path = client_path(sys);
+    let path = skill::search_path(sys);
     if let Some(cfg) = &cfg
         && let Some(credential_file) = &cfg.precheck.credential_file
     {
@@ -771,7 +773,7 @@ pub async fn run_with(
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
+        let Some(bin) = skill::discover(sys, rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",
@@ -988,6 +990,8 @@ pub async fn run_with(
         // The client's own services (bridge, builder) are never the server user's.
         let client = |s: Service| matches!(s, Service::Bridge | Service::Builder);
         let system = |s: Service| system_units || (!client(s) && su.is_some());
+        // This user's builder service, where it has one (BUILD-16's role check below).
+        let mut builder_state = None;
         for (s, install) in svcs {
             let name = format!("service {}", s.short());
             // launchctl print only knows loaded jobs. A daemon plist can still
@@ -995,6 +999,9 @@ pub async fn run_with(
             // outlive migration.
             if env.os == crate::Os::MacOs && client(s) {
                 let state = service::system_state(sys, s);
+                if s == Service::Builder {
+                    builder_state = Some(state);
+                }
                 let account = service::system_account(sys, s);
                 // The builder's selected daemon of its two (hgl-ai#1122).
                 let plist = service::daemon_plist(sys, s);
@@ -1176,6 +1183,9 @@ pub async fn run_with(
             } else {
                 local
             };
+            if s == Service::Builder {
+                builder_state = Some(st);
+            }
             let hint = if use_system {
                 let start = match env.os {
                     crate::Os::Linux => format!("`sudo systemctl start {}`", s.unit()),
@@ -1185,7 +1195,23 @@ pub async fn run_with(
             } else {
                 format!("`{}`", service::start_hint(sys, s))
             };
+            // hgl-ai#1195: the other unit of the pair serves; the fix adopts it, never
+            // starts the selected one beside it.
+            let mismatch = (!use_system && st == State::Stopped)
+                .then(|| service::slot_mismatch(sys, s))
+                .flatten();
             out.push(match st {
+                State::Stopped if mismatch.is_some() => {
+                    let m = mismatch.as_ref().expect("checked");
+                    Check::warn(
+                        name,
+                        format!(
+                            "running ({}); the selection names {}, which is not running",
+                            m.running, m.selected
+                        ),
+                        "`hgl-ai client start` selects the running unit and starts no second one",
+                    )
+                }
                 State::Running => Check::ok(
                     name,
                     if use_system {
@@ -1245,8 +1271,12 @@ pub async fn run_with(
                     crate::system::LOG_UPGRADE,
                 ));
             }
-            if st == State::Running && matches!(s, Service::Bridge | Service::Builder) {
-                let pid = if use_system {
+            if (st == State::Running || mismatch.is_some())
+                && matches!(s, Service::Bridge | Service::Builder)
+            {
+                let pid = if let Some(m) = &mismatch {
+                    m.running_pid
+                } else if use_system {
                     systemd_main_pid(sys, &s.unit())
                 } else {
                     service::running_pid(sys, s)
@@ -1255,6 +1285,16 @@ pub async fn run_with(
                     out.push(check);
                 }
             }
+        }
+        // Another account's builder is checked by that account's doctor.
+        if hub_reached
+            && builder_state.is_some_and(|st| st != State::NotInstalled)
+            && c.builder
+                .user
+                .as_deref()
+                .is_none_or(|u| Some(u) == me.as_deref())
+        {
+            out.push(builder_role_check(sys, hub, c).await);
         }
         if let Some(con) = &c.console {
             out.extend(console_checks(sys, con));
@@ -1473,6 +1513,43 @@ fn authenticated_gh(
     let authenticated = check.level == Level::Ok;
     out.push(check);
     authenticated.then_some(gh)
+}
+
+/// BUILD-16: the builder serves only as a hub user that may write `HGL_VERDICTS` (the
+/// probe of BUILD-15), with the credential `builder run` connects with. A hub with one
+/// shared token passes.
+async fn builder_role_check(sys: &dyn System, hub: &impl Hub, c: &Config) -> Check {
+    let name = "builder role";
+    let shown = c.builder.credential.as_ref().unwrap_or(&c.hub.token_file);
+    let path = sys.env().expand(shown);
+    let credential = match token::read_credential(sys, &path) {
+        Ok(Some(credential)) => credential,
+        _ => {
+            return Check::fail(
+                name,
+                format!("cannot read {shown}"),
+                "install the builder's hub credential there, mode 600",
+            );
+        }
+    };
+    if credential.is_token() {
+        return Check::ok(name, "shared token: any client may write verdicts");
+    }
+    let mut probe = c.clone();
+    probe.hub.token_file = path.display().to_string();
+    match hub.builder_role(&probe, credential).await {
+        Ok(None) => Check::ok(name, format!("{shown} may write HGL_VERDICTS")),
+        Ok(Some(reason)) => Check::fail(
+            name,
+            format!("{shown}: the builder starts no lane (docs/build.md BUILD-16): {reason}"),
+            "give the builder a `builder` hub user in [builder] credential, then restart it",
+        ),
+        Err(e) => Check::warn(
+            name,
+            format!("cannot probe {shown}: {e}"),
+            "check the link to the hub and the credential",
+        ),
+    }
 }
 
 // The lander's private config is readable by the installed helper.
@@ -2349,6 +2426,78 @@ Max locked memory         8388608              8388608              bytes
             cs.iter()
                 .any(|c| c.name == "service builder" && c.level == Level::Ok)
         );
+    }
+
+    /// BUILD-16 (hgl-ai#775): doctor fails a builder whose hub user may not write
+    /// `HGL_VERDICTS`, probing with the credential `builder run` uses; a `builder` user
+    /// and a shared token pass, and another account's builder is that account's check.
+    #[tokio::test]
+    async fn the_builder_role_is_probed_with_the_builders_credential() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = Config::new("build-1");
+        cfg.builder.credential = Some("~/builder.cred".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
+        f.on(
+            move |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", Some("-u")) => Output::success(format!("{uid}\n")),
+                ("systemctl", _) => Output::success("active\n"),
+                ("df", _) => Output::success(DF),
+                _ => Output::success(""),
+            },
+        );
+        let cred = f.env.home.join("builder.cred");
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        crate::sys::write_atomic(&cred, seed.as_bytes(), 0o600).unwrap();
+        let role = |cs: &[Check]| cs.iter().find(|c| c.name == "builder role").cloned();
+
+        // A seat's user: the hub refuses the probe.
+        let denied = FakeHub {
+            builder_denial: Some(
+                "verdict write probe denied: missing publish permission for $KV.HGL_VERDICTS.>"
+                    .into(),
+            ),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &denied).await;
+        let c = role(&cs).expect("a builder role check");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(
+            c.detail.contains("~/builder.cred")
+                && c.detail.contains("BUILD-16")
+                && c.detail.contains("$KV.HGL_VERDICTS.>"),
+            "{c:?}"
+        );
+        let at = denied
+            .calls
+            .borrow()
+            .iter()
+            .position(|c| *c == "builder_role")
+            .unwrap();
+        assert_eq!(denied.creds.borrow()[at], cred.display().to_string());
+
+        // A `builder` user.
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(role(&cs).unwrap().level, Level::Ok);
+        assert!(!any_fail(&cs), "{cs:?}");
+
+        // A hub with one shared token passes without a probe.
+        std::fs::write(&cred, "token").unwrap();
+        let hub = FakeHub {
+            builder_denial: Some("refused".into()),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &hub).await;
+        assert_eq!(role(&cs).unwrap().level, Level::Ok);
+        assert!(!hub.calls.borrow().contains(&"builder_role"));
+
+        // The builder of another account: that account's doctor probes it.
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        crate::sys::write_atomic(&cred, seed.as_bytes(), 0o600).unwrap();
+        let cs = run(&f, &denied).await;
+        assert!(role(&cs).is_none(), "{cs:?}");
     }
 
     #[tokio::test]
@@ -3393,6 +3542,93 @@ base = "https://api.kimi.example.test/coding/v1"
             Level::Fail
         );
         assert!(cs.iter().any(|c| c.name == "console credential"));
+    }
+
+    /// hgl-ai#1195: with the unselected unit serving and the selected one idle, doctor
+    /// warns and its fix adopts the running unit; it never suggests starting a second one
+    /// while one runs. Selected x running, for the bridge's pair.
+    #[tokio::test]
+    async fn doctor_never_fixes_a_slot_mismatch_by_starting_a_second_unit() {
+        let (first, next) = ("hgl-ai-bridge.service", "hgl-ai-bridge-next.service");
+        for selected in ["a", "b"] {
+            // A unit stopping is not a unit to start beside the serving one.
+            for (a_state, b_state) in [
+                ("inactive", "inactive"),
+                ("active", "inactive"),
+                ("inactive", "active"),
+                ("active", "active"),
+                ("deactivating", "active"),
+                ("active", "deactivating"),
+                ("deactivating", "inactive"),
+                ("deactivating", "deactivating"),
+            ] {
+                let (a_up, b_up) = (a_state == "active", b_state == "active");
+                let d = tempfile::tempdir().unwrap();
+                let f = healthy(d.path());
+                let unit = service::unit_path(&f.env, Service::Bridge);
+                f.write(&unit.with_file_name(next), b"", 0o644).unwrap();
+                f.write(
+                    &unit.with_file_name("hgl-ai-bridge.slot"),
+                    format!("{selected}\n").as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+                f.on(move |c| {
+                    let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                    match (c.program.as_str(), a.as_slice()) {
+                        (_, ["auth", "status", "--json"]) => {
+                            Output::success(r#"{"loggedIn": true}"#)
+                        }
+                        (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                        ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
+                        ("id", _) => Output::success("1000\n"),
+                        ("loginctl", _) => Output::success("yes\n"),
+                        ("systemctl", [_, "is-active", u]) => {
+                            let state = if *u == first { a_state } else { b_state };
+                            // systemctl prints the state, and exits 3 when not active.
+                            Output {
+                                code: Some(if state == "active" { 0 } else { 3 }),
+                                stdout: format!("{state}\n"),
+                                ..Output::default()
+                            }
+                        }
+                        ("df", _) => Output::success(DF),
+                        _ => Output::success(""),
+                    }
+                });
+                let cs = run(&f, &FakeHub::up()).await;
+                let c = cs
+                    .iter()
+                    .find(|c| c.name == "service bridge")
+                    .unwrap_or_else(|| panic!("no service bridge: {cs:?}"));
+                let (sel_unit, sel_up, other_unit, other_up) = if selected == "a" {
+                    (first, a_up, next, b_up)
+                } else {
+                    (next, b_up, first, a_up)
+                };
+                let fix = c.fix.clone().unwrap_or_default();
+                match (sel_up, other_up) {
+                    (true, _) => assert_eq!(c.level, Level::Ok, "{c:?}"),
+                    (false, true) => {
+                        assert_eq!(c.level, Level::Warn, "{c:?}");
+                        assert!(
+                            c.detail.contains(&format!("running ({other_unit}")),
+                            "{c:?}"
+                        );
+                        assert!(c.detail.contains(sel_unit), "{c:?}");
+                        assert_eq!(
+                            fix,
+                            "`hgl-ai client start` selects the running unit and starts no second one"
+                        );
+                        assert!(!fix.contains("systemctl") && !fix.contains(".service"));
+                    }
+                    (false, false) => {
+                        assert_eq!(c.level, Level::Fail, "{c:?}");
+                        assert_eq!(fix, format!("`systemctl --user start {sel_unit}`"));
+                    }
+                }
+            }
+        }
     }
 
     /// The client user of a hub host: its configuration (`client install`) names no

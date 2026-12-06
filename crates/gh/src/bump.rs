@@ -4,6 +4,7 @@ mod config;
 mod execute;
 mod files;
 mod git;
+mod preflight;
 pub(crate) use git::resolved_git_url;
 pub(crate) use git::{push_owner_tag, update_branch_if};
 mod publish;
@@ -124,11 +125,12 @@ impl BumpRepo {
     }
 }
 
-pub use config::Release;
 pub(crate) use config::check_repo;
+pub use config::{Release, TriggerKind};
+pub use publish::release_variables_at_main;
 pub use version::Part;
 
-use config::{Scheme, Source, Target, Trigger, TriggerKind, component};
+use config::{Scheme, Source, Target, Trigger, component};
 
 pub(crate) fn valid_tag(tag: &str) -> bool {
     component(tag) && !tag.ends_with(".lock")
