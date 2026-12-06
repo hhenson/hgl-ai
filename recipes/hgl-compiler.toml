@@ -1,3 +1,7 @@
+# hgl-compiler#1262 renamed the target cpp to hgraph (runtime/hgraph,
+# scripts/check-hgraph-sdk.sh, --test hgraph, --target hgraph, the job
+# hgraph-macos). Each step picks the name the checkout has, so one recipe
+# serves a head from before the rename as well as after it.
 # hgl-compiler (draft): the CI jobs of .github/workflows/ci.yml and the
 # macOS C++ suite of .github/workflows/release.yml (`cpp-macos`) as steps.
 # The C++ steps need hgraph's SDK, of the tag the checkout's HGRAPH_TAG names,
@@ -71,7 +75,7 @@ export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 ca="$HGL_SDK_HGRAPH_DEPS/ssl/cacert.pem"
 [ -r "$ca" ] || ca=
 build="$HGL_AI_BUILD_DIR/cpp-plain"
-cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TLS_CAINFO="$ca"
+cmake -S "$([ -d runtime/hgraph ] && echo runtime/hgraph || echo runtime/cpp)" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TLS_CAINFO="$ca"
 cmake --build "$build"
 '''
 platforms = ["linux"]
@@ -100,7 +104,7 @@ export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 ca="$HGL_SDK_HGRAPH_DEPS/ssl/cacert.pem"
 [ -r "$ca" ] || ca=
 build="$HGL_AI_BUILD_DIR/cpp-sanitize"
-cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TLS_CAINFO="$ca" -DHGLRT_SANITIZE=ON
+cmake -S "$([ -d runtime/hgraph ] && echo runtime/hgraph || echo runtime/cpp)" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TLS_CAINFO="$ca" -DHGLRT_SANITIZE=ON
 cmake --build "$build"
 '''
 platforms = ["linux"]
@@ -125,7 +129,7 @@ needs = ["step:runtime-sanitize", "sdk:hgraph-deps"]
 # The C++ target on the SDK (the ignored cpp tests), plain then sanitized.
 [[step]]
 name = "sdk-plain"
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$(nproc) && cases=$((jobs < 8 ? jobs : 8)) && scripts/check-cpp-sdk.sh "$jobs" "$cases" --message-format=json'
+run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$(nproc) && cases=$((jobs < 8 ? jobs : 8)) && "$([ -x scripts/check-hgraph-sdk.sh ] && echo scripts/check-hgraph-sdk.sh || echo scripts/check-cpp-sdk.sh)" "$jobs" "$cases" --message-format=json'
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
 memcap_gb = 64
@@ -136,7 +140,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 [[step]]
 name = "sdk-sanitize"
 address_limit = false
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$(nproc) && cases=$((jobs < 8 ? jobs : 8)) && scripts/check-cpp-sdk.sh "$jobs" "$cases" --message-format=json'
+run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$(nproc) && cases=$((jobs < 8 ? jobs : 8)) && "$([ -x scripts/check-hgraph-sdk.sh ] && echo scripts/check-hgraph-sdk.sh || echo scripts/check-cpp-sdk.sh)" "$jobs" "$cases" --message-format=json'
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined" }
 memcap_gb = 64
@@ -144,7 +148,8 @@ time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
-# Core's cases, held to crates/hgl_cpp/ci/unsupported_cases.toml by the build tool.
+# Core's cases, held to crates/hgl_hgraph/ci/unsupported_cases.toml (before
+# hgl-compiler#1262, crates/hgl_cpp/...) by the build tool.
 [[step]]
 name = "build-tool-test"
 run = "cargo test --locked -p hgl_build_tool --message-format=json"
@@ -166,7 +171,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 # Core's documentation examples (ci.yml: plain mode only).
 [[step]]
 name = "core-doc-examples"
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && "${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target cpp'
+run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && "${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target "$([ -d crates/hgl_hgraph ] && echo hgraph || echo cpp)"'
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 memcap_gb = 32
@@ -208,7 +213,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 build="$HGL_AI_BUILD_DIR/cpp-macos-plain"
-cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+cmake -S "$([ -d runtime/hgraph ] && echo runtime/hgraph || echo runtime/cpp)" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug \
   -DFETCHCONTENT_SOURCE_DIR_DOCTEST="$HGL_AI_SOURCE_DOCTEST/doctest-2.5.3"
 cmake --build "$build"
 '''
@@ -235,7 +240,7 @@ set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }
 export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 build="$HGL_AI_BUILD_DIR/cpp-macos-sanitize"
-cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHGLRT_SANITIZE=ON \
+cmake -S "$([ -d runtime/hgraph ] && echo runtime/hgraph || echo runtime/cpp)" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DHGLRT_SANITIZE=ON \
   -DFETCHCONTENT_SOURCE_DIR_DOCTEST="$HGL_AI_SOURCE_DOCTEST/doctest-2.5.3"
 cmake --build "$build"
 '''
@@ -262,7 +267,7 @@ needs = ["step:macos-runtime-sanitize"]
 # at opt-level=3 by the test step, in the same Cargo target directory.
 [[step]]
 name = "macos-sdk-plain"
-run = "export HGL_HGRAPH_SDK=\"$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)\"; [ -f \"$HGL_HGRAPH_SDK/hgl-sdk.txt\" ] || { echo \"no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS\" >&2; exit 1; }; export PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\" && cargo test -p hgl_cli --locked --config \"profile.dev.package.'*'.opt-level=3\" --test cpp --message-format=json -- --ignored --test-threads=4"
+run = "export HGL_HGRAPH_SDK=\"$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)\"; [ -f \"$HGL_HGRAPH_SDK/hgl-sdk.txt\" ] || { echo \"no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS\" >&2; exit 1; }; export PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\" && cargo test -p hgl_cli --locked --config \"profile.dev.package.'*'.opt-level=3\" --test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) --message-format=json -- --ignored --test-threads=4"
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CARGO_BUILD_JOBS = "8", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "" }
 memcap_gb = 64
@@ -288,7 +293,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
 [[step]]
 name = "macos-sdk-sanitize"
-run = "export HGL_HGRAPH_SDK=\"$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)\"; [ -f \"$HGL_HGRAPH_SDK/hgl-sdk.txt\" ] || { echo \"no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS\" >&2; exit 1; }; export PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\" && cargo test -p hgl_cli --locked --config \"profile.dev.package.'*'.opt-level=3\" --test cpp --message-format=json -- --ignored --test-threads=4"
+run = "export HGL_HGRAPH_SDK=\"$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)\"; [ -f \"$HGL_HGRAPH_SDK/hgl-sdk.txt\" ] || { echo \"no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS\" >&2; exit 1; }; export PATH=\"$HGL_SDK_HGRAPH_DEPS/bin:$PATH\" && cargo test -p hgl_cli --locked --config \"profile.dev.package.'*'.opt-level=3\" --test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) --message-format=json -- --ignored --test-threads=4"
 platforms = ["macos"]
 address_limit = false
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", CARGO_BUILD_JOBS = "8", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }

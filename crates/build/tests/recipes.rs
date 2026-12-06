@@ -422,14 +422,18 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     assert!(doctest.url.contains("/refs/tags/v2.5.3"), "{}", doctest.url);
     assert!(plain.needs().contains(&Need::Source("doctest".into())));
 
-    // The SDK tests (--test cpp -- --ignored --test-threads=4) and core's
-    // cases, plain and sanitized; the sanitized run has its own native cache.
+    // The SDK tests (--test hgraph, before hgl-compiler#1262 --test cpp;
+    // -- --ignored --test-threads=4) and core's cases, plain and sanitized;
+    // the sanitized run has its own native cache.
     let sdk_plain = mac.iter().find(|s| s.name == "macos-sdk-plain").unwrap();
     let sdk_san = mac.iter().find(|s| s.name == "macos-sdk-sanitize").unwrap();
     for (s, sanitized) in [(sdk_plain, false), (sdk_san, true)] {
         let run = s.run_for(Platform::Macos).unwrap();
         assert!(
-            run.contains("--test cpp --message-format=json -- --ignored --test-threads=4"),
+            run.contains(
+                "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
+                 --message-format=json -- --ignored --test-threads=4"
+            ),
             "{run}"
         );
         assert!(
