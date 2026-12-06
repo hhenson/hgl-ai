@@ -533,6 +533,8 @@ pub struct ForgejoForge<'a> {
     landing_token_file: Option<std::path::PathBuf>,
     /// The second host's copy of the repository, where landings are staged (FORGE-15).
     landing_mirror: Option<String>,
+    /// Where the controller is told the second host failed a landing (FORGE-15).
+    landing_alert: Option<crate::forge::AlertRoute>,
 }
 
 /// Unix seconds by this host's clock.
@@ -576,6 +578,7 @@ impl<'a> ForgejoForge<'a> {
             clock: Arc::new(system_now),
             landing_token_file: credential.landing_token_file.clone(),
             landing_mirror: None,
+            landing_alert: None,
         })
     }
 

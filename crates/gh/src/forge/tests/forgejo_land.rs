@@ -967,6 +967,201 @@ async fn stopped_after_main_moved_the_landing_is_finished_once() {
     }
 }
 
+/// A `post-receive` hook on the second host that takes a push and then undoes it for the
+/// refs matching `pattern`: Git's answer is success, and the host does not show the ref.
+fn lying_second_host(repos: &Repos, pattern: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = repos.mirror.join("hooks/post-receive");
+    let script = format!(
+        "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    {pattern})\n      if [ \"$old\" = 0000000000000000000000000000000000000000 ]; then git update-ref -d \"$ref\"; else git update-ref \"$ref\" \"$old\"; fi;;\n  esac\ndone\n"
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    hook
+}
+
+/// What a second-host failure's text must hold: the host named, no URL, no path, no user,
+/// no credential and no Git output (PC-4).
+fn assert_names_the_second_host_only(fx: &Fx, err: &Error) {
+    let text = err.to_string();
+    assert!(text.contains("second host"), "{text}");
+    for leaked in [
+        "://",
+        "git push",
+        "git ls-remote",
+        "git fetch",
+        TOKEN,
+        &fx.repos.mirror.display().to_string(),
+        &fx.repos.forge.display().to_string(),
+        &fx.owner,
+    ] {
+        assert!(!text.contains(leaked), "{leaked:?} in {text}");
+    }
+}
+
+/// hgl-ai#1225: the second host takes the push of the staged ref and does not show it. The
+/// forge's `main` does not move and nothing is acknowledged. Without the read back, `git
+/// push` answers success and `main` moves on a staged ref the second host does not hold.
+#[tokio::test]
+async fn a_staged_ref_the_second_host_does_not_show_stops_the_landing_before_main_moves() {
+    let fx = Fx::new();
+    let base = fx.repos.base.clone();
+    lying_second_host(&fx.repos, "refs/landing/*");
+    let err = merge(&fx.forge(), &fx.target(7), &base).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("the second host did not take `refs/landing/7`; nothing moved"),
+        "{err}"
+    );
+    assert_names_the_second_host_only(&fx, &err);
+    assert_eq!(fx.repos.main(), base, "the forge's main did not move");
+    assert_eq!(fx.repos.mirror_main(), base);
+    assert_eq!(fx.fake.merged(7), None);
+    assert_eq!(fx.repos.landings(), 0);
+    // The second host back: the same landing finishes, once.
+    std::fs::remove_file(fx.repos.mirror.join("hooks/post-receive")).unwrap();
+    merge(&fx.forge(), &fx.target(7), &base).await.unwrap();
+    assert_landed_once(&fx, 7, &base);
+    assert_eq!(fx.repos.landings(), 1);
+}
+
+/// hgl-ai#1225: the second host fails after the forge's `main` moved, at its `main`: it
+/// takes the push and does not show it, refuses it, or cannot be read. Nothing is
+/// acknowledged ([`ForgejoForge::resume_landing`] has not finished), the text says `main`
+/// moved and names the second host; with the host back the landing finishes once (PC-10).
+#[tokio::test]
+async fn a_second_host_failing_after_main_moved_names_it_and_the_restart_finishes_once() {
+    for case in ["not shown", "refused", "unreadable"] {
+        let fx = Fx::new();
+        let base = fx.repos.base.clone();
+        let mirror_gone = fx.repos.mirror.with_extension("away");
+        let undo = match case {
+            "not shown" => {
+                lying_second_host(&fx.repos, "refs/heads/main");
+                None
+            }
+            "refused" => {
+                std::fs::write(fx.repos.mirror.join("refs/heads/main.lock"), "").unwrap();
+                None
+            }
+            _ => {
+                // Gone after the staged ref is on it, before the forge's `main` moves.
+                let (from, to) = (fx.repos.mirror.clone(), mirror_gone.clone());
+                fx.fake
+                    .on_repo_read(2, move || std::fs::rename(from, to).unwrap());
+                Some(())
+            }
+        };
+        let err = merge(&fx.forge(), &fx.target(7), &base).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("main moved to the staged merge"),
+            "{case}: {text}"
+        );
+        assert!(
+            text.contains("landing it again finishes it"),
+            "{case}: {text}"
+        );
+        assert_names_the_second_host_only(&fx, &err);
+        if undo.is_some() {
+            std::fs::rename(&mirror_gone, &fx.repos.mirror).unwrap();
+        }
+        let moved = fx.repos.main();
+        assert_ne!(moved, base, "{case}: the forge's main moved");
+        assert_ne!(
+            fx.repos.mirror_main(),
+            moved,
+            "{case}: the host has no main"
+        );
+        assert_eq!(fx.fake.merged(7), None, "{case}: nothing acknowledged");
+        // The second host back: the same landing finishes once.
+        let _ = std::fs::remove_file(fx.repos.mirror.join("hooks/post-receive"));
+        let _ = std::fs::remove_file(fx.repos.mirror.join("refs/heads/main.lock"));
+        assert!(
+            fx.forge()
+                .resume_landing(&fx.target(7), Guard::new(None, None))
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        assert_eq!(assert_landed_once(&fx, 7, &base), moved, "{case}");
+        assert_eq!(fx.repos.landings(), 1, "{case}");
+        assert_eq!(fx.fake.state.lock().unwrap().marks, 1, "{case}");
+    }
+}
+
+/// The second host cannot be read before the landing starts: nothing moved, and it says so.
+#[tokio::test]
+async fn an_unreadable_second_host_before_staging_stops_with_nothing_moved() {
+    let fx = Fx::new();
+    let base = fx.repos.base.clone();
+    std::fs::remove_dir_all(&fx.repos.mirror).unwrap();
+    let err = merge(&fx.forge(), &fx.target(7), &base).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("the second host could not be read for `refs/landing/7`; nothing moved"),
+        "{err}"
+    );
+    assert_names_the_second_host_only(&fx, &err);
+    assert_eq!(fx.repos.main(), base);
+}
+
+/// hgl-ai#1225: a resumed landing whose second host cannot be read names the host and the
+/// step, not Git's `ls-remote failed`.
+#[tokio::test]
+async fn a_resumed_landing_with_an_unreadable_second_host_names_it() {
+    let fx = Fx::new();
+    std::fs::remove_dir_all(&fx.repos.mirror).unwrap();
+    let err = fx
+        .forge()
+        .resume_landing(&fx.target(7), Guard::new(None, None))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(
+            "the second host could not be read for `refs/landing/7`; the landing is not finished"
+        ),
+        "{err}"
+    );
+    assert_names_the_second_host_only(&fx, &err);
+    assert!(!err.to_string().contains("ls-remote"), "{err}");
+}
+
+/// The alert says the host failed, the step and whether `main` moved; one id for each
+/// repository, pull request and head, whichever step failed; no URL (PC-4).
+#[test]
+fn the_second_host_alert_is_one_per_head_and_names_what_moved() {
+    let route = crate::forge::AlertRoute::new(&settings(), "alpha");
+    let head = "1F461FA77BBA922FE81383DF4C475FEB58B7C233";
+    let (id, before) = route.second_host(
+        7,
+        head,
+        "did not take `refs/landing/7`; nothing moved",
+        Some(false),
+    );
+    let (again, after) =
+        route.second_host(7, &head.to_lowercase(), "did not take `main`", Some(true));
+    assert_eq!(id, again, "one alert whichever step failed");
+    assert!(id.ends_with(&head.to_lowercase()), "{id}");
+    assert!(before.contains("Alert: the second host failed"), "{before}");
+    assert!(before.contains("main did not move"), "{before}");
+    assert!(after.contains("main moved to the landing"), "{after}");
+    let (_, unknown) = route.second_host(7, head, "could not be read", None);
+    assert!(
+        unknown.contains("whether the forge's main moved is not known"),
+        "{unknown}"
+    );
+    for text in [&before, &after] {
+        assert!(text.contains("nothing is acknowledged"), "{text}");
+        assert!(!text.contains("://"), "{text}");
+    }
+    assert_ne!(id, route.second_host(8, head, "x", Some(false)).0);
+    assert_ne!(
+        id,
+        route.second_host(7, &"2".repeat(40), "x", Some(false)).0
+    );
+}
+
 /// Nothing staged, or a staged merge `main` does not hold: nothing to finish.
 #[tokio::test]
 async fn resume_finishes_only_a_merge_main_holds() {
@@ -1756,4 +1951,70 @@ async fn a_thread_its_record_resolved_does_not_block_the_landing() {
     );
     assert_landed_once(&fx, 7, &fx.repos.base);
     assert_eq!(logged(&bus, 7).await.len(), 1);
+}
+
+/// hgl-ai#1225 on live JetStream: a second host that fails after `main` moved is told to the
+/// controller once, however many attempts stop there; nothing is acknowledged; with the host
+/// back the landing finishes once.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_second_host_failure_alerts_the_controller_once_across_attempts() {
+    let Some(h) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus: Bus = crate::live_tests::bus(&h).await;
+    let s = settings();
+    let fx = Fx::owned(&s.owner);
+    let base = fx.repos.base.clone();
+    let target = fx.target(7);
+    let guard = Guard::new(Some(&bus), None);
+    let f = fx
+        .forge()
+        .with_landing_alert(crate::forge::AlertRoute::new(&s, "alpha"));
+    let lock = fx.repos.mirror.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    // The first attempt moves the forge's `main` and stops at the second host's.
+    let err = f
+        .merge_at_head(&target, &base, guard, &NoLandingChecks)
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(err.to_string().contains("main moved"), "{err}");
+    // The next attempts are the lander's resume, which stops there again.
+    for _ in 0..2 {
+        let err = f.resume_landing(&target, guard).await.unwrap_err();
+        assert!(err.to_string().contains("second host"), "{err}");
+    }
+    let alerts: Vec<_> = bus
+        .peek(&s.controller, 10, Duration::ZERO)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.note.body.contains("Alert: the second host failed"))
+        .collect();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    let note = &alerts[0].note;
+    assert!(
+        note.body
+            .starts_with(&format!("[{}] Alert:", s.controller_runtime)),
+        "{}",
+        note.body
+    );
+    assert!(
+        note.body.contains("main moved to the landing"),
+        "{}",
+        note.body
+    );
+    assert!(
+        note.body.contains("nothing is acknowledged"),
+        "{}",
+        note.body
+    );
+    assert!(!note.body.contains("://"), "{}", note.body);
+    assert_eq!(note.head.as_deref(), Some(target.head.as_str()));
+    assert_eq!(fx.fake.merged(7), None, "nothing acknowledged");
+    // The host back: the same landing finishes once.
+    std::fs::remove_file(&lock).unwrap();
+    assert!(f.resume_landing(&target, guard).await.unwrap());
+    assert_landed_once(&fx, 7, &base);
 }
