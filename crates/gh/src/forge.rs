@@ -12,6 +12,7 @@ pub mod forgejo;
 pub mod github;
 pub mod http;
 pub mod release_back;
+pub mod tree_state;
 pub(crate) mod write;
 
 pub use write::{

@@ -780,7 +780,7 @@ fn slice_2b_modules_read_only_through_the_port() {
         "src/routing/worker.rs",
         "../hgl-ai/src/cmd/bridge.rs",
         "../hgl-ai/src/cmd/tree.rs",
-        "src/tree_state.rs",
+        "src/forge/tree_state.rs",
     ];
     // Their remaining `repos/` paths are writes, moved by #831.
     let reads_only = [

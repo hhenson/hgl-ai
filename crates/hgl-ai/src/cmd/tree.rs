@@ -3,7 +3,7 @@
 
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
-use hgl_ai_gh::tree_state::{self, PullState};
+use hgl_ai_gh::forge::tree_state::{self, PullState};
 use std::sync::Arc;
 
 use anyhow::bail;
