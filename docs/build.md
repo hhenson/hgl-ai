@@ -223,7 +223,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
     the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
-    `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
+    `not-run` before accepting deliveries. It also makes one pass over the leftover job
+    directories and cache slots before taking jobs. A leftover it cannot remove does not
+    hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
+    beside them, keeping every job directory in use, and lends no slot until the cache
+    is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
+    says what is left. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
   - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
     `head/<sha>` for a job without a pull request. It is a directory in

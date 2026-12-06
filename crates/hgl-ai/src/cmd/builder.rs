@@ -475,7 +475,11 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .map(|p| format!(" {p}"))
                     .unwrap_or_default();
                 let health = if b.reachable {
-                    "reachable".to_string()
+                    // A reachable builder's reason: leftovers it cannot remove (hgl-ai#1250).
+                    match &b.reason {
+                        Some(why) => format!("reachable ({why})"),
+                        None => "reachable".to_string(),
+                    }
                 } else {
                     format!("unreachable ({})", b.reason.as_deref().unwrap_or("?"))
                 };
