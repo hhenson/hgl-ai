@@ -219,6 +219,7 @@ pub(crate) fn failed_event(
             count: rule.count,
             wait_secs: rule.wait().as_secs(),
         }),
+        tick: None,
     }
 }
 

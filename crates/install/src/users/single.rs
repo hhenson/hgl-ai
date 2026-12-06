@@ -53,6 +53,7 @@ fn direct_streams() -> Vec<String> {
         KV_VERDICTS,
         KV_PRECHECK,
         KV_CAPS,
+        hgl_ai_bus::timers::KV_TIMERS,
     ];
     [
         STREAM_NOTES,
@@ -74,7 +75,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::ScreenRules
         | Role::PrecheckRules
         | Role::Precheck
-        | Role::ControllerBridge => {
+        | Role::ControllerBridge
+        | Role::Scheduler => {
             return Some(Permissions {
                 publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
                 publish_deny: Vec::new(),
@@ -242,6 +244,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 "$KV.{KV_STATE}.{}",
                 hgl_ai_proto::INBOX_RELEASE_KEYS
             ));
+            // Only the controller and console (owner) write dynamic schedules and manual
+            // trigger requests (hgl-ai#1018).
+            if role != Role::Controller {
+                deny.push(format!(
+                    "$KV.{KV_STATE}.{}",
+                    hgl_ai_proto::SCHEDULE_STATE_KEYS
+                ));
+            }
             deny.extend(
                 [
                     "$JS.API.STREAM.CREATE.>",
@@ -289,6 +299,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // The capability table the owner (the console) writes with the controller
             // (hgl-ai#1069).
             allow.push(format!("$KV.{KV_CAPS}.>"));
+            // Dynamic schedules and manual trigger requests (hgl-ai#1018).
+            allow.push(format!(
+                "$KV.{KV_STATE}.{}",
+                hgl_ai_proto::SCHEDULE_STATE_KEYS
+            ));
         }
         Role::Viewer
         | Role::Slack
@@ -297,6 +312,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::PrecheckRules
         | Role::Precheck
         | Role::ControllerBridge
+        | Role::Scheduler
         | Role::Admin => {
             unreachable!()
         }

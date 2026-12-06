@@ -42,6 +42,10 @@ enum Command {
     },
     /// Read hub events (`HGL_EVENTS`).
     Event(cmd::event::Args),
+    /// Run the ticks-only scheduler service on the hub host.
+    Scheduler(cmd::scheduler::Args),
+    /// Manage and trigger registered schedules.
+    Schedule(cmd::schedule::Args),
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltProbe {
@@ -351,6 +355,8 @@ fn dispatch(
             Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
         }
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
+        Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
+        Command::Schedule(a) => Box::pin(cmd::schedule::run(ctx, a)),
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),

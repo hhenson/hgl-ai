@@ -241,3 +241,67 @@ export function postOwner(path: string, csrf: string, fields: Record<string, str
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...fields, csrf }),
   });
 }
+
+export interface SchedulerHeartbeat {
+  instance: string;
+  lease: number;
+  at: string;
+  stale: boolean;
+  schedules: number;
+  armed: number;
+  overdue: number;
+}
+
+export interface ScheduleRow {
+  name: string;
+  schedule: string;
+  source: "config" | "dynamic";
+  last_ran: string | null;
+  last_due: string | null;
+  last_manual: string | null;
+  next: string | null;
+  seq: number;
+  misses: number;
+  grace_secs: number;
+  not_after_secs: number;
+  overdue: boolean;
+  pending: boolean;
+}
+
+export interface SchedulesResponse {
+  heartbeat: SchedulerHeartbeat | null;
+  schedules: ScheduleRow[];
+  error?: string;
+}
+
+export const getSchedules = () => request<SchedulesResponse>("/api/schedules");
+
+export function addSchedule(
+  csrf: string,
+  form: { name: string; kind: "every" | "cron" | "at"; value: string; tz?: string; grace?: string; not_after?: string },
+) {
+  return request<{ name: string; schedule: string; revision: number }>("/api/schedules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...form, csrf }),
+  });
+}
+
+export function removeSchedule(csrf: string, name: string) {
+  return request<{ name: string; removed: boolean }>(`/api/schedules/${encodeURIComponent(name)}/remove`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ csrf }),
+  });
+}
+
+export function triggerSchedule(csrf: string, name: string) {
+  return request<{ name: string; trigger_id: string; revision: number }>(
+    `/api/schedules/${encodeURIComponent(name)}/trigger`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ csrf }),
+    },
+  );
+}

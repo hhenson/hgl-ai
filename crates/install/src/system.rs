@@ -415,6 +415,13 @@ pub fn specs(sys: &dyn System, o: &SystemOpts) -> Vec<Spec> {
         ],
         log: service::system_log_path(os, s),
     };
+    out.push(svc(
+        Service::Scheduler,
+        &["scheduler", "run"],
+        layout
+            .creds()
+            .join(format!("{}.cred", crate::server::SCHEDULER_USER)),
+    ));
     if o.coord {
         out.push(svc(
             Service::Coord,
@@ -831,6 +838,7 @@ pub fn status(
     let mut up = true;
     for s in [
         Service::Hub,
+        Service::Scheduler,
         Service::Coord,
         Service::Console,
         Service::Slack,
@@ -881,6 +889,7 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
     };
     let mut svcs = vec![
         Service::Hub,
+        Service::Scheduler,
         Service::Coord,
         Service::Console,
         Service::Slack,
@@ -952,6 +961,7 @@ pub fn uninstall(
         Service::Slack,
         Service::Console,
         Service::Coord,
+        Service::Scheduler,
         Service::Hub,
     ];
     let mut failed = Vec::new();

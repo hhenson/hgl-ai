@@ -56,6 +56,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "controller.runbook.>" => ("controller.runbook.r1", "seed.a"),
                             "forge.findings.>" => ("forge.findings.seed", "seed.a"),
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
+                            "schedule.>" => ("schedule.seed", "seed.a"),
+                            "st.>" => ("st.seed", "seed.a"),
+                            "hb" => ("hb", "seed.a"),
+                            "timer.generator" => ("timer.generator", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
                         let value = if keys == "decisions.log" {
@@ -65,10 +69,13 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         };
                         let got = get(key).await;
                         // An exact-key row another role in this loop writes (`rules` by
-                        // precheck-rules, `controller.runbook` by the lander) already holds
-                        // that writer's `ok` for the roles after it in `ROLE_USERS` and the
-                        // seed for the roles before it; either value proves the read.
-                        if matches!(keys.as_str(), "rules" | "controller.runbook") {
+                        // precheck-rules, `controller.runbook` by the lander,
+                        // `timer.generator` by the scheduler) already holds that writer's
+                        // `ok` for roles after it and `seed` before it.
+                        if matches!(
+                            keys.as_str(),
+                            "rules" | "controller.runbook" | "timer.generator"
+                        ) {
                             assert!(
                                 matches!(got.as_deref(), Some("seed") | Some("ok")),
                                 "{what}: {got:?}"
@@ -80,13 +87,18 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         if keys == "authors.>"
                             || keys.starts_with("controller.runbook")
                             || keys == "forge.findings.>"
+                            || keys == "schedule.>"
                         {
                             continue;
                         }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
                             assert_eq!(get(private).await, None, "{what}");
                         }
-                        let stream_info = role != Role::ScreenRules || bucket != KV_SCREEN;
+                        let stream_info = (role != Role::ScreenRules || bucket != KV_SCREEN)
+                            && (role != Role::Scheduler
+                                || (bucket != hgl_ai_proto::KV_LOCKS
+                                    && bucket != hgl_ai_proto::KV_STATE))
+                            && bucket != hgl_ai_bus::timers::KV_TIMERS;
                         if stream_info {
                             unanswered(
                                 &conn,
@@ -135,6 +147,24 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                 .expect(&what);
                             assert_eq!(pull(&c, 2).await.len(), 2, "a batch: {what}");
                         }
+                    }
+                    Target::DirectKeys { bucket, .. } => {
+                        let store = js.get_key_value(bucket).await.expect(&what);
+                        assert_eq!(
+                            store.get("seed.a").await.expect(&what).unwrap(),
+                            "seed",
+                            "{what}"
+                        );
+                        let p = hgl_ai_proto::HUB_API_PREFIX;
+                        let sn = format!("KV_{bucket}");
+                        unanswered(
+                            &conn,
+                            vec![(
+                                format!("{p}.CONSUMER.CREATE.{sn}"),
+                                serde_json::json!({"stream_name": sn, "config": {}}),
+                            )],
+                        )
+                        .await;
                     }
                     Target::Canary(bucket) => {
                         // Keys by direct get, a lookup by subject; no consumer of any form,
@@ -248,7 +278,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         if bucket != KV_SCREEN
                             && bucket != hgl_ai_proto::KV_PRECHECK
                             && keys != "decisions.log"
-                            && keys != hgl_ai_proto::INBOX_RELEASE_KEYS =>
+                            && keys != hgl_ai_proto::INBOX_RELEASE_KEYS
+                            && keys != hgl_ai_bus::timers::TIMER_GENERATOR_LEASE =>
                     {
                         let key = subject.strip_prefix(&format!("$KV.{bucket}.")).unwrap();
                         js.get_key_value(bucket)
@@ -258,7 +289,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .await
                             .expect(&what);
                     }
-                    Target::Keys { .. } => {
+                    Target::Keys { .. } | Target::DirectKeys { .. } => {
                         js.publish(local_subject(&subject), "ok".into())
                             .await
                             .expect(&what)
@@ -286,6 +317,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 | Role::PrecheckRules
                 | Role::Precheck
                 | Role::ControllerBridge
+                | Role::Scheduler
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await
@@ -345,6 +377,22 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             .await
             .unwrap()
             .unwrap();
+        let hb_before = admin
+            .get_key_value(hgl_ai_bus::timers::KV_TIMERS)
+            .await
+            .unwrap()
+            .entry("hb")
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
+        let timer_lease_before = admin
+            .get_key_value(hgl_ai_proto::KV_LOCKS)
+            .await
+            .unwrap()
+            .entry(hgl_ai_bus::timers::TIMER_GENERATOR_LEASE)
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
         let (c, mut rx) = spy(&hub, who).await;
         let js = jetstream::with_prefix(c.clone(), hgl_ai_proto::HUB_API_PREFIX);
         let mine = writes_of(role);
@@ -486,6 +534,26 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     .unwrap()
                     .map(|entry| entry.revision);
                 assert_eq!(after, decisions_before, "{who} ({role}) wrote {s}");
+            } else if s == "$KV.HGL_TIMERS.hb" {
+                let after = admin
+                    .get_key_value(hgl_ai_bus::timers::KV_TIMERS)
+                    .await
+                    .unwrap()
+                    .entry("hb")
+                    .await
+                    .unwrap()
+                    .map(|entry| entry.revision);
+                assert_eq!(after, hb_before, "{who} ({role}) wrote {s}");
+            } else if s == "$KV.HGL_LOCKS.timer.generator" {
+                let after = admin
+                    .get_key_value(hgl_ai_proto::KV_LOCKS)
+                    .await
+                    .unwrap()
+                    .entry(hgl_ai_bus::timers::TIMER_GENERATOR_LEASE)
+                    .await
+                    .unwrap()
+                    .map(|entry| entry.revision);
+                assert_eq!(after, timer_lease_before, "{who} ({role}) wrote {s}");
             } else {
                 assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
             }
@@ -592,9 +660,13 @@ async fn accounts_ack_batch_and_leases_work_across_accounts() {
         let (_c, js) = hub.js_of(who).await;
         let key = format!("seat.{role}");
         if !role_writes_locks(role) {
-            // The console reads the bucket; Slack does not see it.
+            // The console reads the bucket; the scheduler holds only `timer.generator`;
+            // Slack does not see it.
             if let Ok(locks) = js.get_key_value("HGL_LOCKS").await {
-                assert_eq!(role, Role::Console);
+                assert!(
+                    matches!(role, Role::Console | Role::Scheduler),
+                    "unexpected HGL_LOCKS reader {role}"
+                );
                 assert!(locks.create(&key, "x".into()).await.is_err(), "{who}");
             }
             continue;

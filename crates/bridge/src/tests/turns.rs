@@ -622,6 +622,7 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
         ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
         progress: Some("two files edited, nothing pushed".into()),
         retry: None,
+        tick: None,
     };
     h.bus.push_event(failed);
     let (tx, j) = h.start(&["claude"]);
@@ -759,6 +760,7 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
             progress: Some("two files edited".into()),
             retry: None,
+            tick: None,
         });
     }
     let (tx, j) = h.start(&["claude"]);

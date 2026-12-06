@@ -214,7 +214,8 @@ pub struct EventRetry {
 /// One hub event: a stable `id`, the publisher's `at` and `by` stamps, one [`EventKind`],
 /// and, for an event about code, the repository and the exact 40-character commit.
 /// A run event adds its role's task, the note it handled, how it ended, the progress so
-/// far and, when a rule retries it, that retry. No field names a receiver.
+/// far and, when a rule retries it, that retry. A `tick` event carries its [`TickEvent`]
+/// payload. No field names a receiver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub v: u32,
@@ -236,6 +237,53 @@ pub struct Event {
     pub progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<EventRetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<TickEvent>,
+}
+
+/// Payload of a [`EventKind::Tick`] event (design/components/scheduler.md, hgl-ai#1018).
+/// A schedule publishes only a tick naming itself; `not_after` lets a reader drop a stale
+/// tick, and `manual` marks a tick started by an explicit trigger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickEvent {
+    /// The registered schedule name (`TimerName`).
+    pub schedule: String,
+    /// Monotonic per-schedule tick sequence number (starts at 1).
+    pub seq: u64,
+    /// The slot instant (`YYYYMMDDTHHMMSSZ`), or the trigger instant when `manual`.
+    pub due: String,
+    /// Expiry instant (`YYYYMMDDTHHMMSSZ`): a reader may drop a stale tick past this.
+    pub not_after: String,
+    /// True when produced by an explicit manual trigger (`hgl-ai schedule trigger` or console).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+}
+
+impl TickEvent {
+    pub fn check(&self) -> Result<(), ProtoError> {
+        crate::timer::TimerName::new(&self.schedule)?;
+        if self.seq == 0 {
+            return Err(ProtoError::Note("tick seq must be at least 1".into()));
+        }
+        let due = parse_stamp(&self.due).ok_or_else(|| {
+            ProtoError::Note(format!(
+                "tick due {:?}: expected YYYYMMDDTHHMMSSZ",
+                self.due
+            ))
+        })?;
+        let not_after = parse_stamp(&self.not_after).ok_or_else(|| {
+            ProtoError::Note(format!(
+                "tick not_after {:?}: expected YYYYMMDDTHHMMSSZ",
+                self.not_after
+            ))
+        })?;
+        if not_after < due {
+            return Err(ProtoError::Note(
+                "tick not_after must not precede due".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Event {
@@ -274,6 +322,21 @@ impl Event {
                 "a `{}` event names the repository and the exact commit",
                 self.kind
             )));
+        }
+        match (self.kind == EventKind::Tick, &self.tick) {
+            (true, Some(t)) => t.check()?,
+            (true, None) => {
+                return Err(ProtoError::Note(
+                    "a `tick` event must carry its tick payload".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(ProtoError::Note(format!(
+                    "a `{}` event must not carry a tick payload",
+                    self.kind
+                )));
+            }
+            (false, None) => {}
         }
         if let Some(task) = &self.task {
             crate::build::check_repo(&task.repo)?;
@@ -351,6 +414,16 @@ impl Event {
 mod tests {
     use super::*;
 
+    fn sample_tick() -> TickEvent {
+        TickEvent {
+            schedule: "watch".into(),
+            seq: 1,
+            due: "20261205T041000Z".into(),
+            not_after: "20261205T041500Z".into(),
+            manual: false,
+        }
+    }
+
     fn event(kind: EventKind) -> Event {
         let ending = match kind {
             EventKind::Failed => Some(EventEnding::Crashed { exit: Some(2) }),
@@ -370,6 +443,7 @@ mod tests {
             ending,
             progress: None,
             retry: None,
+            tick: (kind == EventKind::Tick).then(sample_tick),
         }
     }
 
@@ -618,6 +692,53 @@ mod tests {
             from: Seat::new("w5").unwrap(),
         });
         assert!(e.check().is_err());
+    }
+
+    #[test]
+    fn tick_payload_is_required_only_on_tick_events_and_validated() {
+        let mut tick_event = Event {
+            repo: None,
+            commit: None,
+            ..event(EventKind::Tick)
+        };
+        assert!(tick_event.check().is_ok());
+
+        // Missing tick payload on a tick event is refused.
+        tick_event.tick = None;
+        assert!(tick_event.check().is_err());
+
+        // Tick payload on a non-tick event is refused.
+        let mut non_tick = event(EventKind::Run);
+        non_tick.tick = Some(sample_tick());
+        assert!(non_tick.check().is_err());
+
+        // Bad tick fields are refused.
+        for bad in [
+            TickEvent {
+                schedule: "BadName".into(),
+                ..sample_tick()
+            },
+            TickEvent {
+                seq: 0,
+                ..sample_tick()
+            },
+            TickEvent {
+                due: "not-a-stamp".into(),
+                ..sample_tick()
+            },
+            TickEvent {
+                not_after: "20261205T040900Z".into(),
+                ..sample_tick()
+            },
+        ] {
+            let e = Event {
+                repo: None,
+                commit: None,
+                tick: Some(bad),
+                ..event(EventKind::Tick)
+            };
+            assert!(e.check().is_err());
+        }
     }
 
     #[test]

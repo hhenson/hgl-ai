@@ -49,6 +49,7 @@ mod fence;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;
+pub mod scheduler;
 mod screen;
 mod startup;
 pub mod timers;

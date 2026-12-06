@@ -31,6 +31,7 @@ impl Role {
             Role::PrecheckRules => "PRECHECK_RULES",
             Role::Precheck => "PRECHECK",
             Role::ControllerBridge => "CONTROLLER_BRIDGE",
+            Role::Scheduler => "SCHEDULER",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
             Role::Viewer => "VIEWER",
             Role::Admin => HUB_ACCOUNT,
@@ -66,6 +67,13 @@ impl Target {
                         out.extend(consumers(&s));
                     }
                 }
+                Target::DirectKeys { bucket, keys } => {
+                    let s = kv(bucket);
+                    out.push(api_stream(&format!("DIRECT.GET.{s}.$KV.{bucket}.{keys}")));
+                    if keys == ">" {
+                        out.push(api(&format!("STREAM.INFO.{s}")));
+                    }
+                }
                 Target::Stream(s) => {
                     out.push(api(&format!("STREAM.INFO.{s}")));
                     out.push(api(&format!("STREAM.MSG.GET.{s}")));
@@ -99,7 +107,9 @@ impl Target {
         }
         if access.writes() {
             match self {
-                Target::Keys { bucket, keys } => out.push(plain(format!("$KV.{bucket}.{keys}"))),
+                Target::Keys { bucket, keys } | Target::DirectKeys { bucket, keys } => {
+                    out.push(plain(format!("$KV.{bucket}.{keys}")))
+                }
                 Target::Subjects(s) => out.push(plain(s.clone())),
                 _ => {}
             }
@@ -151,6 +161,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     "controller.runbook.>",
     "forge.findings.>",
     hgl_ai_proto::INBOX_RELEASE_KEYS,
+    hgl_ai_proto::SCHEDULE_STATE_KEYS,
 ];
 
 /// The local subjects `role`'s users may not publish although an import allows them:

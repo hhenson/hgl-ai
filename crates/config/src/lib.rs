@@ -15,6 +15,7 @@ pub mod forge_install;
 pub mod github;
 pub mod lan;
 pub mod release;
+pub mod scheduler;
 pub mod turns;
 mod work_labels;
 pub use work_labels::{WorkLabel, WorkLabels};
@@ -40,6 +41,7 @@ pub use forge_install::{
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};
+pub use scheduler::{ScheduleEntry, Scheduler};
 pub use turns::Turns;
 
 #[derive(Debug, thiserror::Error)]
@@ -179,6 +181,9 @@ pub struct Config {
     /// Direct LAN paths to peers (hgl-ai#1159); read alone by `hgl-ai lan`.
     #[serde(default, skip_serializing_if = "lan::Lan::is_default")]
     pub lan: lan::Lan,
+    /// Configured schedules owned by the scheduler service (hgl-ai#1018).
+    #[serde(default, skip_serializing_if = "Scheduler::is_default")]
+    pub scheduler: Scheduler,
 }
 
 /// One deployment value the configuration file does not set, found by
@@ -1221,6 +1226,7 @@ impl Config {
             builder: Builder::default(),
             bridge: Bridge::default(),
             lan: lan::Lan::default(),
+            scheduler: Scheduler::default(),
         }
     }
 
@@ -1391,6 +1397,7 @@ impl Config {
             }
         }
         self.turns.validate().map_err(ConfigError::Invalid)?;
+        self.scheduler.validate()?;
         fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {

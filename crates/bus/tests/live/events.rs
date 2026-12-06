@@ -3,7 +3,7 @@
 //! persistence.
 
 use super::*;
-use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS};
+use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, TickEvent};
 
 fn event(id: &str, kind: EventKind) -> Event {
     let ending = match kind {
@@ -15,15 +15,27 @@ fn event(id: &str, kind: EventKind) -> Event {
         v: 1,
         id: id.to_string(),
         at: "20261205T041100Z".to_string(),
-        by: "w5".to_string(),
+        by: if kind == EventKind::Tick {
+            "scheduler".to_string()
+        } else {
+            "w5".to_string()
+        },
         kind,
-        repo: Some("hgl-ai".into()),
-        commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        repo: (kind != EventKind::Tick).then(|| "hgl-ai".into()),
+        commit: (kind != EventKind::Tick)
+            .then(|| "f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         task: None,
         note: None,
         ending,
         progress: None,
         retry: None,
+        tick: (kind == EventKind::Tick).then(|| TickEvent {
+            schedule: "watch".into(),
+            seq: 1,
+            due: "20261205T041000Z".into(),
+            not_after: "20261205T041500Z".into(),
+            manual: false,
+        }),
     }
 }
 
@@ -295,11 +307,22 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
 
+    let scheduler = hub.as_role(HubRole::Scheduler).await;
+    scheduler
+        .publish_hub_event(&event("s1", EventKind::Tick))
+        .await
+        .unwrap();
+    let err = scheduler
+        .publish_hub_event(&event("s2", EventKind::Ready))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("may not publish"), "{err}");
+
     // Each published event reached the stream exactly once.
-    for id in ["b1", "b2", "c1", "l1", "k1", "k2"] {
+    for id in ["b1", "b2", "c1", "l1", "k1", "k2", "s1"] {
         assert!(admin.event_find(id).await.unwrap().is_some(), "{id}");
     }
-    for id in ["b3", "c2", "l2", "k3"] {
+    for id in ["b3", "c2", "l2", "k3", "s2"] {
         assert_eq!(admin.event_find(id).await.unwrap(), None, "{id}");
     }
 }

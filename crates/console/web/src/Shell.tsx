@@ -18,6 +18,7 @@ const ROUTES: Record<string, RouteInfo> = {
   "/conversations": { section: "Owner", title: "Conversations" },
   "/decisions": { section: "Operations", title: "Controller log" },
   "/runbook": { section: "Operations", title: "Runbook" },
+  "/schedules": { section: "Operations", title: "Schedules" },
   "/turns": { section: "Operations", title: "Agent activity" },
   "/telemetry": { section: "Operations", title: "Telemetry" },
 };
@@ -157,6 +158,7 @@ export function Shell({ path, user, csrf, openCount, children }: {
         { href: "/decisions", label: "Controller log" },
         { href: "/turns", label: "Agent activity" },
         { href: "/runbook", label: "Runbook" },
+        { href: "/schedules", label: "Schedules" },
         { href: "/telemetry", label: "Telemetry" },
       ],
     },

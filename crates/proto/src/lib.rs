@@ -20,7 +20,7 @@ pub mod usage;
 pub use events::{
     EVENT_ID_MAX, EVENT_PROGRESS_MAX, EVENT_RESPONDERS, EVENT_VERSION, EVENT_WHY_MAX,
     EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE, EVENTS_PREFIX, Event, EventEnding, EventKind,
-    EventLimit, EventNoteRef, EventRetry, EventTask, STREAM_EVENTS, check_publisher,
+    EventLimit, EventNoteRef, EventRetry, EventTask, STREAM_EVENTS, TickEvent, check_publisher,
     responder_consumer,
 };
 pub use usage::{

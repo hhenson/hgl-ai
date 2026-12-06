@@ -1320,11 +1320,31 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
     "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
   }
   ```
+- A `tick` event (`kind: "tick"`, `hgl.events.tick`, published only by hub role
+  `scheduler`; hgl-ai#1018, `design/components/scheduler.md`) carries
+  `tick: { schedule, seq, due, not_after, manual }`. Its deterministic `id`
+  (`tick-<escaped-name>-<bucket-created>-g<gen>-<seq>`, at most 160 bytes) is sent as
+  `Nats-Msg-Id` so crash-recovery retries of a persisted `pending_tick` deduplicate in
+  JetStream while recreating a schedule under the same name gets a strictly higher
+  per-registration generation `gen` and never collides. Dynamic schedule definitions live
+  at `HGL_STATE/schedule.def.<name>` and manual trigger requests at
+  `HGL_STATE/schedule.trigger.<name>` (writable only by the controller, console or admin;
+  read by `scheduler` via `STREAM.INFO` + `DIRECT.GET` without consumers).
+  `schedule.trigger.<name>` is a single coalescing slot per schedule (last-writer-wins:
+  concurrent triggers before the scheduler's next step overwrite each other and emit one
+  manual tick); requests older than 5 min (`TRIGGER_MAX_AGE`) or predating the schedule's
+  current registration (`created_at`) are ignored as stale. Per-schedule state
+  `HGL_TIMERS/st.<name>` (`name`, `source`, `spec`, `schedule_text`, `generation`,
+  `created_at`, `last_ran`, `last_due`, `last_manual`, `next`, `seq`, `misses`,
+  `last_trigger_id`, `pending_tick`) and the scheduler heartbeat `HGL_TIMERS/hb` (`instance`, `lease`, `at`,
+  `created`, `schedules`, `armed`, `overdue`, every 30 s) are written solely by
+  `scheduler` under the fenced `HGL_LOCKS/timer.generator` lease and read without
+  consumers by `schedule list`, the console `/schedules` tab, `doctor` and the watcher.
 - Who may publish each kind is a row per kind per hub role in the access table: a
   seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
   `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
   `verdict` and `not-run`; the coordinator `stall` and `decision-routing`; the
-  controller `decision-controller`; the lander `gate`; only the console or the operator
-  an owner's `decision-owner`. `merged`, `tick` and the forge's own kinds have no
-  publisher yet (the forge adaptor, A1; the scheduler, S1). The rows bind once the
-  hub's per-role accounts are cut over.
+  controller `decision-controller`; the lander `gate`; only the scheduler `tick`; only
+  the console or the operator an owner's `decision-owner`. `merged` and the forge's own
+  kinds have no publisher yet (the forge adaptor, A1). The rows bind once the hub's
+  per-role accounts are cut over.

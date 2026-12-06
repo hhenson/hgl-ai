@@ -498,6 +498,14 @@ pub async fn run_with(
                 Ok(None) => Check::warn(name, "no result recorded", fix),
                 Err(_) => Check::warn(name, "cannot read last result", fix),
             });
+            out.push(match hub.scheduler_health(&health_cfg).await {
+                Ok(h) => scheduler_check_at(&h, chrono::Utc::now().timestamp()),
+                Err(e) => Check::fail(
+                    "scheduler",
+                    format!("cannot read HGL_TIMERS: {e}"),
+                    "check hub connectivity and role grants",
+                ),
+            });
         }
         let dir = env.expand(&c.paths.data_dir);
         let audit = c
@@ -993,6 +1001,7 @@ pub async fn run_with(
         }
         if c.server.is_some() || su.is_some() {
             svcs.push((Service::Hub, "`hgl-ai server install`".into()));
+            svcs.push((Service::Scheduler, "`hgl-ai server install`".into()));
             svcs.push((Service::Coord, "`hgl-ai server install`".into()));
             svcs.push((
                 Service::Console,
@@ -1262,6 +1271,9 @@ pub async fn run_with(
                 ),
                 State::NotInstalled if s == Service::Coord => {
                     Check::new(name, Level::Warn, "not installed on this hub host", None)
+                }
+                State::NotInstalled if s == Service::Scheduler => {
+                    Check::warn(name, "not installed on this hub host", install)
                 }
                 State::NotInstalled if s == Service::Console => Check::warn(
                     name,
@@ -1869,8 +1881,132 @@ fn hub_version_check(version: &str) -> Check {
     }
 }
 
+/// Evaluate scheduler heartbeat and schedule overdue status at `now` (hgl-ai#1018).
+pub fn scheduler_check_at(
+    health: &crate::hub::SchedulerHealth,
+    now: hgl_ai_proto::timer::Secs,
+) -> Check {
+    use hgl_ai_proto::timer::HB_STALE;
+    let total = health.schedules.len();
+    let Some(hb) = &health.hb else {
+        return Check::warn(
+            "scheduler",
+            format!("no scheduler heartbeat recorded ({total} schedules)"),
+            "start the scheduler service (`hgl-ai scheduler run` or `hgl-ai server install`)",
+        );
+    };
+    let age = (now - hb.at).max(0);
+    if age > HB_STALE {
+        return Check::fail(
+            "scheduler",
+            format!(
+                "heartbeat stale ({age}s old, last on {}, lease {})",
+                hb.instance, hb.lease
+            ),
+            "check the scheduler service (`hgl-ai server status`)",
+        );
+    }
+    let armed = health.schedules.iter().filter(|s| s.is_armed(now)).count();
+    let overdue: Vec<&str> = health
+        .schedules
+        .iter()
+        .filter(|s| s.is_overdue(now))
+        .map(|s| s.name.as_str())
+        .collect();
+    if !overdue.is_empty() {
+        return Check::warn(
+            "scheduler",
+            format!(
+                "running on {} ({total} schedules, {} overdue: {})",
+                hb.instance,
+                overdue.len(),
+                overdue.join(", ")
+            ),
+            "inspect overdue schedules with `hgl-ai schedule list`",
+        );
+    }
+    Check::ok(
+        "scheduler",
+        format!(
+            "running on {} (lease {}, {total} schedules, {armed} armed)",
+            hb.instance, hb.lease
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduler_check_reports_missing_stale_overdue_and_healthy() {
+        use super::*;
+        use crate::hub::SchedulerHealth;
+        use hgl_ai_proto::timer::{
+            DesiredSchedule, HB_STALE, Hb, Schedule, ScheduleSource, ScheduleSpec, TimerName,
+            reconcile_schedule,
+        };
+
+        let missing = scheduler_check_at(&SchedulerHealth::default(), 1000);
+        assert_eq!(missing.level, Level::Warn);
+        assert!(missing.detail.contains("no scheduler heartbeat"));
+
+        let desired = DesiredSchedule {
+            name: TimerName::new("watch").unwrap(),
+            source: ScheduleSource::Config,
+            spec: ScheduleSpec {
+                schedule: Schedule::Every {
+                    period: 300,
+                    offset: 0,
+                },
+                not_after: 60,
+                grace: 60,
+            },
+            registered_at: None,
+        };
+        let (st, _) = reconcile_schedule(None, &desired, 1, 100);
+        let hb = Hb {
+            instance: "hub-1:7".into(),
+            lease: 3,
+            at: 200,
+            created: 1,
+            schedules: 1,
+            armed: 1,
+            overdue: 0,
+        };
+
+        let ok = scheduler_check_at(
+            &SchedulerHealth {
+                hb: Some(hb.clone()),
+                schedules: vec![st.clone()],
+            },
+            250,
+        );
+        assert_eq!(ok.level, Level::Ok);
+        assert!(ok.detail.contains("1 schedules, 1 armed"));
+
+        let overdue = scheduler_check_at(
+            &SchedulerHealth {
+                hb: Some(Hb {
+                    at: 305,
+                    ..hb.clone()
+                }),
+                schedules: vec![st.clone()],
+            },
+            310,
+        );
+        assert_eq!(overdue.level, Level::Warn);
+        assert!(overdue.detail.contains("1 overdue: watch"));
+
+        let stale = scheduler_check_at(
+            &SchedulerHealth {
+                hb: Some(hb),
+                schedules: vec![st],
+            },
+            200 + HB_STALE + 1,
+        );
+        assert_eq!(stale.level, Level::Fail);
+        assert!(stale.detail.contains("heartbeat stale"));
+    }
+
     #[test]
     fn github_defaults_warns_for_omissions_and_accepts_explicit_settings() {
         use super::*;

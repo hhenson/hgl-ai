@@ -25,6 +25,13 @@ pub struct ActiveRecipe {
     pub revision: u64,
 }
 
+/// Snapshot of the scheduler's heartbeat and registered schedules for `doctor` (hgl-ai#1018).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchedulerHealth {
+    pub hb: Option<hgl_ai_proto::timer::Hb>,
+    pub schedules: Vec<hgl_ai_proto::timer::ScheduleState>,
+}
+
 pub trait Hub {
     /// Connect with the host configuration (client install).
     fn check(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
@@ -57,18 +64,14 @@ pub trait Hub {
     ) -> impl Future<Output = Result<(), BusError>> {
         async { provision_as(cfg, sys, Some(credential)).await }
     }
-    /// TIMER-20: make `HGL_TIMER`, `req-intake`, one `timer-<user>` consumer per
-    /// `call_users`, and `KV_HGL_TIMERS`, idempotently, as the configured admin. A
-    /// reloaded hub's `server user add` passes the new user here; a restarted hub
-    /// provisions every consumer itself at start.
-    fn provision_timer(
-        &self,
-        cfg: &Config,
-        call_users: &[String],
-    ) -> impl Future<Output = Result<(), BusError>>;
     /// Doctor: `Err` when unreachable, else the streams and buckets that are missing, of
     /// those the credential's role may look up by the access table.
     fn health(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
+    /// Doctor (hgl-ai#1018): scheduler heartbeat and registered schedules from `HGL_TIMERS`.
+    fn scheduler_health(
+        &self,
+        cfg: &Config,
+    ) -> impl Future<Output = Result<SchedulerHealth, String>>;
     /// [`health`](Self::health) with an explicitly supplied credential, ignoring ambient
     /// overrides (`HGL_AI_HUB_CREDENTIAL`).
     fn health_credential(
@@ -385,13 +388,12 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 7] = [
+const STREAMS: [&str; 6] = [
     STREAM_NOTES,
     STREAM_OWNER,
     STREAM_TURNS,
     STREAM_USAGE,
     hgl_ai_proto::STREAM_ROUTING,
-    hgl_ai_proto::STREAM_TIMER,
     STREAM_EVENTS,
 ];
 const BUCKETS: [&str; 19] = [
@@ -623,15 +625,12 @@ async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
 /// plain method): create the streams and buckets, then [`upgrade_cleanup_as`].
 async fn provision_as(
     cfg: &Config,
-    sys: &dyn System,
+    _sys: &dyn System,
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<(), BusError> {
-    let timer_call_users =
-        crate::users::call_users(sys, cfg).map_err(|e| BusError::Nats(e.to_string()))?;
     let bus = Bus::connect_configured(cfg, cred.clone()).await?;
     bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
         .await?;
-    bus.provision_timer(&timer_call_users, &mut |_| {}).await?;
     for line in upgrade_cleanup_as(cfg, cred)
         .await
         .map_err(BusError::Nats)?
@@ -777,11 +776,11 @@ impl Hub for BusHub {
         provision_as(cfg, sys, config_credential(cfg)?).await
     }
 
-    async fn provision_timer(&self, cfg: &Config, call_users: &[String]) -> Result<(), BusError> {
-        Bus::connect(cfg)
-            .await?
-            .provision_timer(call_users, &mut |_| {})
-            .await
+    async fn scheduler_health(&self, cfg: &Config) -> Result<SchedulerHealth, String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        let hb = bus.scheduler_hb().await.map_err(|e| e.to_string())?;
+        let schedules = bus.schedule_list().await.map_err(|e| e.to_string())?;
+        Ok(SchedulerHealth { hb, schedules })
     }
 
     async fn train_holder(&self, cfg: &Config, repo: &str) -> Result<Option<String>, String> {
@@ -901,8 +900,8 @@ pub(crate) mod fake {
         pub version: String,
         /// What [`Hub::train_holder`] answers when reachable.
         pub train_holder: Option<String>,
-        /// The call users each [`Hub::provision_timer`] was asked for, in order.
-        pub timer_users: RefCell<Vec<String>>,
+        /// What [`Hub::scheduler_health`] answers when reachable.
+        pub scheduler_health: SchedulerHealth,
         /// What [`Hub::builder_role`] answers when reachable: the probe's denial.
         pub builder_denial: Option<String>,
     }
@@ -926,7 +925,7 @@ pub(crate) mod fake {
                 active_recipes: Vec::new(),
                 version: "2.15.3".into(),
                 train_holder: None,
-                timer_users: RefCell::new(Vec::new()),
+                scheduler_health: SchedulerHealth::default(),
                 builder_denial: None,
             }
         }
@@ -989,16 +988,12 @@ pub(crate) mod fake {
         async fn provision(&self, cfg: &Config, _sys: &dyn System) -> Result<(), BusError> {
             self.answer("provision", cfg)
         }
-        async fn provision_timer(
-            &self,
-            cfg: &Config,
-            call_users: &[String],
-        ) -> Result<(), BusError> {
-            self.answer("provision_timer", cfg)?;
-            self.timer_users
-                .borrow_mut()
-                .extend(call_users.iter().cloned());
-            Ok(())
+        async fn scheduler_health(&self, cfg: &Config) -> Result<SchedulerHealth, String> {
+            if self.reachable {
+                Ok(self.scheduler_health.clone())
+            } else {
+                Err(format!("unreachable at {}", cfg.hub.url))
+            }
         }
         async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
             self.answer("slack_startup", cfg)
@@ -1310,12 +1305,11 @@ mod live {
         );
     }
 
-    /// TIMER-20: the hub-start provisioning reads the registry and makes `HGL_TIMER`,
-    /// `req-intake`, one `timer-<user>` per `call` user and `KV_HGL_TIMERS` with §10.3's
-    /// settings; running it again changes nothing.
+    /// hgl-ai#1018: hub-start provisioning makes `KV_HGL_TIMERS` (file-backed, history 5,
+    /// per-message TTL) idempotently, and does NOT create the retired `HGL_TIMER` memory
+    /// stream or per-registrant consumers.
     #[tokio::test]
-    async fn provisioning_makes_the_timer_primitives_per_call_user() {
-        use async_nats::jetstream::consumer::AckPolicy;
+    async fn provisioning_makes_kv_hgl_timers_without_hgl_timer_stream() {
         use async_nats::jetstream::stream::StorageType;
 
         let d = tempfile::tempdir().unwrap();
@@ -1332,24 +1326,8 @@ mod live {
             .start();
         let mut cfg = Config::new("t");
         cfg.hub.url = _hub.url().to_string();
-        // The fixture's own credential, supplied explicitly: a caller's
-        // `HGL_AI_HUB_CREDENTIAL` must not select another (hgl-ai#739).
         let cred = hgl_ai_bus::Credential::Token(token.clone());
-
-        // The registry on the hub host's disk: two call users and one that is not.
         let f = crate::sys::fake::Fake::new(d.path(), crate::env::Os::Linux);
-        let data_dir = f.env().expand(&cfg.paths.data_dir);
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let mut reg = crate::users::Registry::default();
-        for (name, role) in [
-            ("coord", Role::Coord),
-            ("land", Role::Lander),
-            ("agent", Role::Seat),
-        ] {
-            let kp = nkeys::KeyPair::new_user();
-            reg.register(name, role, &kp.public_key(), false).unwrap();
-        }
-        reg.save(&f, &data_dir).unwrap();
 
         BusHub
             .provision_credential(&cfg, &f, cred.clone())
@@ -1361,33 +1339,10 @@ mod live {
             .await
             .unwrap();
         let js = async_nats::jetstream::new(client);
-        let timer = js.get_stream("HGL_TIMER").await.unwrap();
-        let info = timer.cached_info().clone();
-        assert_eq!(info.config.subjects, vec!["hgl.timer.>".to_string()]);
-        assert_eq!(info.config.storage, StorageType::Memory);
-        assert_eq!(info.config.max_age, Duration::from_secs(3600));
-        assert!(!info.config.allow_rollup, "no rollup headers");
-        assert!(info.config.deny_purge, "no purge");
-        let intake = timer.consumer_info("req-intake").await.unwrap();
-        assert_eq!(intake.config.durable_name.as_deref(), Some("req-intake"));
-        assert_eq!(
-            intake.config.filter_subjects,
-            vec!["hgl.timer.req.>".to_string()]
+        assert!(
+            js.get_stream("HGL_TIMER").await.is_err(),
+            "retired HGL_TIMER stream must not be provisioned"
         );
-        assert_eq!(intake.config.ack_policy, AckPolicy::Explicit);
-        for user in ["coord", "land"] {
-            let name = format!("timer-{user}");
-            let c = timer.consumer_info(&name).await.unwrap();
-            assert_eq!(c.config.durable_name.as_deref(), Some(name.as_str()));
-            assert_eq!(
-                c.config.filter_subjects,
-                vec![format!("hgl.timer.fire.{user}")]
-            );
-            assert_eq!(c.config.ack_policy, AckPolicy::Explicit);
-            assert_eq!(c.config.ack_wait, Duration::from_secs(60));
-        }
-        // A seat is not a call registrant (TIMER-16): no consumer.
-        assert!(timer.consumer_info("timer-agent").await.is_err());
         let kv = js
             .get_stream("KV_HGL_TIMERS")
             .await
@@ -1399,22 +1354,15 @@ mod live {
         assert!(kv.config.allow_message_ttl);
         assert_eq!(kv.config.subject_delete_marker_ttl, None);
 
-        // A second provision changes nothing: same creation times, no new consumers.
-        let stream_created = info.created;
-        let intake_created = intake.created;
+        // A second provision changes nothing: same creation time.
+        let kv_created = kv.created;
         BusHub.provision_credential(&cfg, &f, cred).await.unwrap();
-        let info = js
-            .get_stream("HGL_TIMER")
+        let kv_after = js
+            .get_stream("KV_HGL_TIMERS")
             .await
             .unwrap()
             .cached_info()
             .clone();
-        assert_eq!(info.created, stream_created);
-        let intake = timer.consumer_info("req-intake").await.unwrap();
-        assert_eq!(intake.created, intake_created);
-        assert_eq!(
-            intake.config.filter_subjects,
-            vec!["hgl.timer.req.>".to_string()]
-        );
+        assert_eq!(kv_after.created, kv_created);
     }
 }
