@@ -1312,9 +1312,13 @@ impl Hub {
 
 /// A hub whose configuration admits anonymous clients admits every key, the probe's
 /// included: the probe proves nothing there and must say so (hgl-ai#407, r5).
+///
+/// Bound to loopback, not nats-server's default wildcard (hgl-ai#516): the ports file
+/// names the endpoint the child actually serves, so the first connection cannot race
+/// a wildcard address the IPv4 listener does not answer (hgl-ai#897).
 #[tokio::test]
 async fn a_hub_that_admits_anyone_does_not_pass_the_probe() {
-    let Some(hub) = HubOptions::conf("port: -1\n")
+    let Some(hub) = HubOptions::conf("host: \"127.0.0.1\"\nport: -1\n")
         .require(cfg!(feature = "integration-tests"))
         .try_start()
     else {

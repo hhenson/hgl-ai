@@ -6,6 +6,8 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,6 +16,10 @@ use tempfile::TempDir;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// How long a readiness attempt waits to connect and to read the NATS greeting.
+const GREETING_TIMEOUT: Duration = Duration::from_secs(1);
+/// A NATS `INFO` line is far smaller; the cap only bounds a peer that never ends it.
+const GREETING_MAX_BYTES: u64 = 64 * 1024;
 
 /// Locate `name` on `PATH` as a regular file.
 pub fn on_path(name: &str) -> Option<PathBuf> {
@@ -500,6 +506,14 @@ fn parse_ports_file(bytes: &[u8]) -> Option<(String, u16, Option<u16>)> {
     Some((url, port, ws_port))
 }
 
+/// Wait for the child's ports file and then for its NATS `INFO` greeting on the URL it
+/// reports.
+///
+/// The ports file proves the listener exists, not that the server answers the
+/// protocol: a connection made in that window can be closed before the greeting
+/// (hgl-ai#897). Waiting for the greeting is what lets a caller connect as soon as
+/// this returns without racing the child's listener. The file is re-read each round so
+/// a stale file (a reused pid on a restart) cannot pin the wait to a dead port.
 fn wait_for_ports(
     child: &mut Child,
     ports_path: &Path,
@@ -510,26 +524,62 @@ fn wait_for_ports(
     loop {
         if let Ok(bytes) = fs::read(ports_path)
             && let Some(parsed) = parse_ports_file(&bytes)
+            && greeting_addr(&parsed.0).is_some_and(greeted)
         {
             return parsed;
         }
-        let status = child.try_wait().expect("check nats-server status");
-        let timed_out = Instant::now() >= deadline;
-        if status.is_some() || timed_out {
-            if status.is_none() {
-                let _ = child.kill();
-            }
-            let status = status.unwrap_or_else(|| child.wait().expect("reap nats-server"));
-            let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
-            let log = log_path
-                .and_then(|p| fs::read_to_string(p).ok())
-                .unwrap_or_default();
-            panic!(
-                "nats-server startup failed (status: {status}; timeout: {timed_out}):\n{stderr}{log}"
-            );
+        if !startup_still_running(child, deadline) {
+            startup_failed(child, deadline, stderr_path, log_path);
         }
         std::thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// The address [`greeted`] reads from a `nats://host:port` URL the ports file reports.
+fn greeting_addr(url: &str) -> Option<SocketAddr> {
+    url.strip_prefix("nats://")?.parse().ok()
+}
+
+/// Whether `addr` accepts a connection and speaks the NATS protocol, i.e. sends the
+/// `INFO` greeting every server sends before a client identifies itself. A connection
+/// accepted and closed without one is not ready; the caller retries until its deadline.
+fn greeted(addr: SocketAddr) -> bool {
+    let Ok(stream) = TcpStream::connect_timeout(&addr, GREETING_TIMEOUT) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(GREETING_TIMEOUT));
+    let mut line = Vec::new();
+    let mut reader = BufReader::new(stream).take(GREETING_MAX_BYTES);
+    match reader.read_until(b'\n', &mut line) {
+        Ok(_) => line.starts_with(b"INFO "),
+        Err(_) => false,
+    }
+}
+
+/// Whether the child is still starting: running and inside the startup deadline.
+fn startup_still_running(child: &mut Child, deadline: Instant) -> bool {
+    let status = child.try_wait().expect("check nats-server status");
+    status.is_none() && Instant::now() < deadline
+}
+
+/// Panic with the child's exit status, whether the deadline passed, and its diagnostics.
+fn startup_failed(
+    child: &mut Child,
+    deadline: Instant,
+    stderr_path: &Path,
+    log_path: Option<&Path>,
+) -> ! {
+    let timed_out = Instant::now() >= deadline;
+    let status = child.try_wait().expect("check nats-server status");
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let status = status.unwrap_or_else(|| child.wait().expect("reap nats-server"));
+    let stderr = fs::read_to_string(stderr_path).unwrap_or_default();
+    let log = log_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    panic!("nats-server startup failed (status: {status}; timeout: {timed_out}):\n{stderr}{log}");
 }
 
 #[cfg(test)]
@@ -556,6 +606,43 @@ mod tests {
             parse_ports_file(json),
             Some(("nats://127.0.0.1:41234".into(), 41234, Some(41235)))
         );
+    }
+
+    #[test]
+    fn greeting_addr_reads_the_ports_file_url() {
+        assert_eq!(
+            greeting_addr("nats://127.0.0.1:41234"),
+            Some("127.0.0.1:41234".parse().unwrap())
+        );
+        assert_eq!(
+            greeting_addr("nats://[::1]:41234"),
+            Some("[::1]:41234".parse().unwrap())
+        );
+        assert_eq!(greeting_addr("ws://127.0.0.1:41234"), None);
+        assert_eq!(greeting_addr("nats://127.0.0.1"), None);
+    }
+
+    /// hgl-ai#897: a listener that accepts and closes before `INFO` is not ready; the
+    /// fixture must keep waiting until the server actually greets.
+    #[test]
+    fn greeting_waits_past_a_connection_closed_before_info() {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (silent, _) = listener.accept().unwrap();
+            drop(silent);
+            let (mut speaking, _) = listener.accept().unwrap();
+            speaking
+                .write_all(b"INFO {\"server_id\":\"fixture\"}\r\n")
+                .unwrap();
+        });
+        assert!(
+            !greeted(addr),
+            "a connection closed before INFO is not readiness"
+        );
+        assert!(greeted(addr), "the INFO greeting is readiness");
+        server.join().unwrap();
     }
 
     #[test]
