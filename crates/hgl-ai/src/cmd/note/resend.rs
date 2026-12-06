@@ -38,14 +38,30 @@ fn stamp(s: &str) -> Result<String, String> {
         .ok_or_else(|| format!("invalid time {s:?}: use YYYYMMDDTHHMMSSZ (UTC)"))
 }
 
+/// Every subject a note to `seat` can be on: its own, the owner's and the screen's to it,
+/// and broadcasts (PROTO-20).
+fn subjects(seat: &Seat) -> Vec<String> {
+    vec![
+        seat.subject(),
+        seat.owner_subject(),
+        seat.screen_subject(),
+        Seat::broadcast().subject(),
+    ]
+}
+
 /// What `resend` needs of the hub.
 pub(super) trait Hub {
-    /// One page of `seat`'s notes from stream sequence `from`, and the last sequence read.
-    async fn page(&self, seat: &Seat, from: u64) -> anyhow::Result<(Vec<StreamNote>, Option<u64>)>;
-    /// The sequence of a note on `seat` after `after` sent with `msg_id`, if any.
+    /// One page of the notes on `subjects` from stream sequence `from`, and the last
+    /// sequence read (`None`: none).
+    async fn page(
+        &self,
+        subjects: &[String],
+        from: u64,
+    ) -> anyhow::Result<(Vec<StreamNote>, Option<u64>)>;
+    /// The sequence of a note on `subjects` after `after` sent with `msg_id`, if any.
     async fn sent_with_id(
         &self,
-        seat: &Seat,
+        subjects: &[String],
         after: u64,
         msg_id: &str,
     ) -> anyhow::Result<Option<u64>>;
@@ -56,21 +72,34 @@ pub(super) trait Hub {
 }
 
 impl Hub for Bus {
-    async fn page(&self, seat: &Seat, from: u64) -> anyhow::Result<(Vec<StreamNote>, Option<u64>)> {
+    async fn page(
+        &self,
+        subjects: &[String],
+        from: u64,
+    ) -> anyhow::Result<(Vec<StreamNote>, Option<u64>)> {
         Ok(self
-            .read_page(std::slice::from_ref(seat), from, PAGE)
+            .read_subjects_page(subjects.to_vec(), from, PAGE, None)
             .await?)
     }
     async fn sent_with_id(
         &self,
-        seat: &Seat,
+        subjects: &[String],
         after: u64,
         msg_id: &str,
     ) -> anyhow::Result<Option<u64>> {
-        Ok(self
-            .retained_note(Some(seat), after + 1, msg_id)
-            .await?
-            .map(|n| n.seq))
+        let mut from = after + 1;
+        loop {
+            let (notes, last) = self
+                .read_subjects_page(subjects.to_vec(), from, PAGE, Some(msg_id))
+                .await?;
+            if let Some(n) = notes.first() {
+                return Ok(Some(n.seq));
+            }
+            match last {
+                Some(last) => from = last + 1,
+                None => return Ok(None),
+            }
+        }
     }
     async fn ended(&self, seat: &Seat, task: &TaskKey) -> anyhow::Result<Option<u64>> {
         Ok(self.ended_get(seat, task).await?.map(|r| r.seq))
@@ -131,7 +160,8 @@ async fn dead_letters(
     let mut found = BTreeSet::new();
     let mut from = 1;
     loop {
-        let (notes, last) = hub.page(controller, from).await?;
+        // The bridge sends a dead letter as the seat, so it is on the controller's subject.
+        let (notes, last) = hub.page(&[controller.subject()], from).await?;
         for n in notes {
             // Compact stamps compare in time order.
             let at = n.note.created_at.as_str();
@@ -153,10 +183,16 @@ async fn dead_letters(
 
 /// Send note `seq` of `seat` again, as it was; what happened.
 async fn one(hub: &impl Hub, seat: &Seat, seq: u64, dry_run: bool) -> anyhow::Result<String> {
-    let (notes, _) = hub.page(seat, seq).await?;
+    let subjects = subjects(seat);
+    let (notes, _) = hub.page(&subjects, seq).await?;
     let Some(note) = notes.into_iter().find(|n| n.seq == seq).map(|n| n.note) else {
         return Ok("not found: past the hub's 14 days, or not a note to the seat".into());
     };
+    if note.recipient.is_broadcast() {
+        return Ok(format!(
+            "skipped: a broadcast; send it to {seat} with `hgl-ai note send`"
+        ));
+    }
     if note.kind == Kind::Tick {
         return Ok("skipped: a tick (the console sends the next)".into());
     }
@@ -177,7 +213,7 @@ async fn one(hub: &impl Hub, seat: &Seat, seq: u64, dry_run: bool) -> anyhow::Re
         ));
     }
     let id = hgl_ai_proto::resend_note_id(seat, seq);
-    if let Some(again) = hub.sent_with_id(seat, seq, &id).await? {
+    if let Some(again) = hub.sent_with_id(&subjects, seq, &id).await? {
         return Ok(format!("skipped: already sent again as seq {again}"));
     }
     if let Some(task) = note.task()
@@ -210,33 +246,43 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        notes: Mutex<Vec<StreamNote>>,
-        ids: Mutex<Vec<(u64, String)>>,
+        /// Each note with the `Nats-Msg-Id` it was sent with, if `send` sent it.
+        notes: Mutex<Vec<(StreamNote, Option<String>)>>,
         ended: Vec<(Seat, TaskKey, u64)>,
     }
 
     impl Fake {
         fn push(&self, note: Note) -> u64 {
+            self.publish(note, None)
+        }
+        fn publish(&self, note: Note, id: Option<&str>) -> u64 {
             let mut notes = self.notes.lock().unwrap();
             let seq = notes.len() as u64 + 1;
-            notes.push(StreamNote { seq, note });
+            notes.push((StreamNote { seq, note }, id.map(String::from)));
             seq
+        }
+        fn count(&self) -> usize {
+            self.notes.lock().unwrap().len()
+        }
+        fn note(&self, seq: u64) -> Note {
+            self.notes.lock().unwrap()[seq as usize - 1].0.note.clone()
         }
     }
 
     impl Hub for Fake {
         async fn page(
             &self,
-            seat: &Seat,
+            subjects: &[String],
             from: u64,
         ) -> anyhow::Result<(Vec<StreamNote>, Option<u64>)> {
-            // Two per page, so paging is exercised.
+            // Two per page, so paging is exercised; each note on its own subject.
             let page: Vec<StreamNote> = self
                 .notes
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|n| n.seq >= from && n.note.recipient == *seat)
+                .map(|(n, _)| n)
+                .filter(|n| n.seq >= from && subjects.contains(&n.note.subject()))
                 .take(2)
                 .cloned()
                 .collect();
@@ -245,17 +291,21 @@ mod tests {
         }
         async fn sent_with_id(
             &self,
-            _: &Seat,
+            subjects: &[String],
             after: u64,
             msg_id: &str,
         ) -> anyhow::Result<Option<u64>> {
             Ok(self
-                .ids
+                .notes
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(seq, id)| *seq > after && id == msg_id)
-                .map(|(seq, _)| *seq))
+                .find(|(n, id)| {
+                    n.seq > after
+                        && id.as_deref() == Some(msg_id)
+                        && subjects.contains(&n.note.subject())
+                })
+                .map(|(n, _)| n.seq))
         }
         async fn ended(&self, seat: &Seat, task: &TaskKey) -> anyhow::Result<Option<u64>> {
             Ok(self
@@ -265,9 +315,7 @@ mod tests {
                 .map(|(_, _, seq)| *seq))
         }
         async fn send(&self, note: &Note, msg_id: &str) -> anyhow::Result<u64> {
-            let seq = self.push(note.clone());
-            self.ids.lock().unwrap().push((seq, msg_id.to_string()));
-            Ok(seq)
+            Ok(self.publish(note.clone(), Some(msg_id)))
         }
     }
 
@@ -360,6 +408,13 @@ mod tests {
             3,
             "20261204T225700Z",
         ));
+        // On `hgl.notes.screen.w1` and `hgl.notes.all`, not `hgl.notes.w1`.
+        let mut screen = note("controller", "w1", Kind::Note, 3, "20261204T225800Z");
+        screen.sender = Seat::screen();
+        let screen = fake.push(screen);
+        let mut all = note("controller", "w1", Kind::Note, 0, "20261204T225900Z");
+        all.recipient = Seat::broadcast();
+        let all = fake.push(all);
         let earlier = fake.push(note("controller", "w1", Kind::Note, 4, "20261204T200000Z"));
         dead_letter(&fake, &w1, earlier, "20261204T200500Z");
         dead_letter(&fake, &w1, assign, "20261204T225500Z");
@@ -367,6 +422,8 @@ mod tests {
         dead_letter(&fake, &controller, tick, "20261204T230000Z");
         dead_letter(&fake, &controller, reply, "20261204T230100Z");
         dead_letter(&fake, &controller, built, "20261204T230200Z");
+        dead_letter(&fake, &w1, screen, "20261204T230300Z");
+        dead_letter(&fake, &w1, all, "20261204T230400Z");
         let window = args(
             None,
             &[],
@@ -376,14 +433,10 @@ mod tests {
 
         let mut dry = args(None, &[], Some("20261204T225400Z"), None);
         dry.dry_run = true;
-        let before = fake.notes.lock().unwrap().len();
+        let before = fake.count();
         let (failed, out) = lines(&fake, &dry).await;
         assert!(!failed);
-        assert_eq!(
-            fake.notes.lock().unwrap().len(),
-            before,
-            "a dry run sends nothing"
-        );
+        assert_eq!(fake.count(), before, "a dry run sends nothing");
         assert!(
             out.contains(&format!(
                 "w1 seq {assign}: would send again (assign from controller)"
@@ -408,15 +461,25 @@ mod tests {
                     again + 1
                 ),
                 format!("w1 seq {ended}: skipped: demo#9 ended after it (seq 100)"),
+                format!(
+                    "w1 seq {screen}: sent again as seq {} (note from screen)",
+                    again + 2
+                ),
+                format!(
+                    "w1 seq {all}: skipped: a broadcast; send it to w1 with `hgl-ai note send`"
+                ),
             ]
         );
-        let notes = fake.notes.lock().unwrap().clone();
         assert_eq!(
-            notes[again as usize].note,
-            notes[assign as usize - 1].note,
+            fake.note(again + 1),
+            fake.note(assign),
             "sent again as it was"
         );
-        assert_eq!(fake.ids.lock().unwrap()[1].1, format!("resend/w1/{assign}"));
+        assert_eq!(fake.note(again + 2).subject(), "hgl.notes.screen.w1");
+        assert_eq!(
+            fake.notes.lock().unwrap()[again as usize].1.as_deref(),
+            Some(format!("resend/w1/{assign}").as_str())
+        );
 
         // Run again: nothing goes twice.
         let (_, out) = lines(&fake, &window).await;
@@ -424,6 +487,13 @@ mod tests {
             out.contains(&format!(
                 "w1 seq {assign}: skipped: already sent again as seq {}",
                 again + 1
+            )),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!(
+                "w1 seq {screen}: skipped: already sent again as seq {}",
+                again + 2
             )),
             "{out:?}"
         );
@@ -444,7 +514,7 @@ mod tests {
             [
                 format!(
                     "w1 seq {earlier}: sent again as seq {} (note from controller)",
-                    again + 2
+                    again + 3
                 ),
                 "w1 seq 999: not found: past the hub's 14 days, or not a note to the seat".into(),
             ]

@@ -41,8 +41,8 @@ enum Cmd {
     Peek(PeekArgs),
     /// Send dead-lettered notes again to their seats, as they were: those named with
     /// `--seat` and `--seq`, or every one a dead letter sent since `--since` names. Each
-    /// goes once; ticks, dead letters, notes from build addresses and notes of a task
-    /// ended since are skipped.
+    /// goes once; ticks, dead letters, broadcasts, notes from build addresses and notes of
+    /// a task ended since are skipped.
     Resend(resend::ResendArgs),
 }
 

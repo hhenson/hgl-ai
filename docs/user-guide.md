@@ -427,7 +427,7 @@ Never run `gh release create` by hand. If a run fails, see
 | Services stop at logout (Linux) | Lingering off | `loginctl enable-linger`. |
 | Assigned work does not start | Low disk, `drain` mode, or no such seat live | Check `hgl-ai hosts` and `hgl-ai state get mode`. The bridge tells the controller about low disk and drain. |
 | `blocked` note naming a task directory | Its branch diverged or has conflicting local changes | Sort out the named files; the notes are retried. |
-| `[bridge] Dead letter:` | A note failed five times | Fix the stated cause, then `hgl-ai note resend --seat SEAT --seq N` (or `--since STAMP` for every dead letter since then). |
+| `[bridge] Dead letter:` | A note failed five times | Fix the stated cause, then `hgl-ai note resend --seat SEAT --seq N` (or `--since STAMP` for every dead letter since then). Under `single_user` intake, run it on the original sender's host: a resend signed with another host's key prints as sent, but the receiving bridge refuses it. |
 | Seat switched model | Quota used up; fallback binding | `hgl-ai usage show`. It returns after the cooldown (1 h by default). |
 | Build reports `not-run` | Missing recipe, tool or SDK | Add the tool, set `[builder.sdk]`, or import the recipe. |
 | A landed recipe change has no effect | The recipe is for another repository (#702) | An admin imports it. |

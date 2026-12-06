@@ -43,6 +43,7 @@ The controller also uses:
 ```
 hgl-ai note wait SEAT [--timeout DUR]   block, print, ack
 hgl-ai note peek SEAT                   print what is not acked yet; takes nothing
+hgl-ai note resend --seat SEAT --seq N  send a dead-lettered note again, once (--since STAMP: every one since)
 hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
 hgl-ai screen rule retire ID            retire a rule and keep its history
 hgl-ai screen rule list                 list active, expired and retired rules

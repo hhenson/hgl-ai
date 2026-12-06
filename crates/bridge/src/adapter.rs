@@ -362,6 +362,11 @@ impl Parser {
         if is_quota(msg) {
             self.quota_hint = true;
         }
+        self.set_error(msg);
+    }
+
+    /// Record the message without reading it for quota wording.
+    fn set_error(&mut self, msg: &str) {
         let msg: String = msg.chars().take(500).collect();
         self.p.error = Some(msg);
     }
@@ -383,10 +388,11 @@ impl Parser {
                 if error.quota {
                     self.quota_hint = true;
                 }
+                // Only the typed fields decide; the free text is the message alone.
                 if self.p.error.is_none()
                     && let Some(msg) = error.message
                 {
-                    self.error(&msg);
+                    self.set_error(&msg);
                 }
             }
             self.p.quota = self.quota_hint;
@@ -581,6 +587,11 @@ mod tests {
         assert!(!parse(Runtime::Agy, AGY_CRASH, false, &typed("INTERNAL", 500)).quota);
         assert!(parse(Runtime::Agy, AGY_CRASH, false, &typed("INTERNAL", 429)).quota);
         assert!(parse(Runtime::Agy, "", false, &typed("RESOURCE_EXHAUSTED", 0)).quota);
+        // No result: the typed message is the error, and its wording decides nothing.
+        let worded = r#"AGY_ERROR: {"short_error":"upstream: rate limit exceeded","status":"INTERNAL","error_code":500,"code_kind":"http"}"#;
+        let p = parse(Runtime::Agy, &head, false, worded);
+        assert!(!p.quota, "{p:?}");
+        assert_eq!(p.error.as_deref(), Some("upstream: rate limit exceeded"));
         assert!(!parse(Runtime::Agy, "", false, "AGY_ERROR: not json").quota);
         assert!(!parse(Runtime::Codex, "", false, AGY_THIRD_PARTY_ERR).quota);
         // A turn that succeeded is never a refusal, whatever stderr says.

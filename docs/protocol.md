@@ -140,7 +140,7 @@ in numeric order.
     `[bridge] Dead letter:`, gives the reason and quotes the note.
     `hgl-ai note resend` sends such notes again, unchanged, with `Nats-Msg-Id`
     `resend/<seat>/<seq>`, so each goes once; it skips ticks, dead letters,
-    notes from build addresses and notes of a task ended since.
+    broadcasts, notes from build addresses and notes of a task ended since.
   - A turn that can never start (the CLI is missing, or the command line is over
     the system's limit) is not retried: the bridge sends `term` and tells the
     controller which notes it dropped.
