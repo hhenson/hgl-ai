@@ -4,13 +4,18 @@
 //! (each cell keeps its KV revisions) and every change is recorded in `decisions.log`
 //! with its reason. Only the controller's and the owner's (the console's) hub
 //! credentials write; every role reads.
+//!
+//! Every decision record goes through a pending record in `HGL_CAPS` first — the
+//! broker-authorised write that backs the `decisions.log` line — and a retry after a
+//! lost append finishes the original pending line instead of re-applying its
+//! mutation, so an intervening writer's newer change is never overwritten.
 
 use anyhow::{Context as _, ensure};
 use hgl_ai_bus::{Bus, BusError, Credential, read_credential};
 use hgl_ai_owner as owner;
 use hgl_ai_proto::{
     CAP_VERSION, Capability, Complexity, Family, Risk, Role, Seat, cap_key, check_reason,
-    utc_now_stamp,
+    pending_key, utc_now_stamp,
 };
 use serde::Serialize;
 
@@ -138,32 +143,140 @@ fn marker(verb: &str, seat: &Seat, role: Role, revision: Option<u64>, reason: &s
     }
 }
 
-/// Whether `decisions.log` already holds this change: a retried command converges on
-/// one line per decision, even though each attempt stamps the line anew.
-async fn decision_recorded(bus: &Bus, marker: &str) -> anyhow::Result<bool> {
-    let lines = owner::decisions_tail(bus, owner::DECISIONS_KEEP)
-        .await
-        .context("reading decisions.log; retry this command")?;
-    Ok(lines.iter().any(|l| {
-        l.split_once(' ').is_some_and(|(stamp, rest)| {
-            hgl_ai_proto::parse_stamp(stamp).is_some() && rest == marker
-        })
-    }))
+/// `capability <verb> <seat> <role> [ (revision N) ]: <reason>` as its parts, the
+/// revision dropped: one decision's markers match however the cell's revisions
+/// moved between the attempts.
+fn marker_parts(marker: &str) -> Option<(&str, &str, &str, &str)> {
+    let body = marker.strip_prefix("capability ")?;
+    let (verb, rest) = body.split_once(' ')?;
+    if !matches!(verb, "set" | "unset") {
+        return None;
+    }
+    let (seat, rest) = rest.split_once(' ')?;
+    // The role runs to the next space or the colon: a marker without a revision
+    // has none between the role and its reason.
+    let end = rest.find([' ', ':'])?;
+    let (role, rest) = rest.split_at(end);
+    let rest = rest.strip_prefix(' ').or_else(|| rest.strip_prefix(": "))?;
+    let reason = match rest.strip_prefix("(revision ") {
+        Some(t) => t.split_once("): ")?.1,
+        None => rest,
+    };
+    Some((verb, seat, role, reason))
 }
 
-/// Publish the change with its reason, once.
-async fn record_decision(bus: &Bus, marker: &str) -> anyhow::Result<()> {
-    if decision_recorded(bus, marker).await? {
-        return Ok(());
+/// Whether two decision markers name one decision, revisions aside.
+fn same_decision(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (marker_parts(a), marker_parts(b)),
+            (Some(x), Some(y)) if x == y
+        )
+}
+
+/// The marker of a stamped decision line: everything after its stamp.
+fn line_marker(line: &str) -> &str {
+    line.split_once(' ').map_or(line, |(_, m)| m)
+}
+
+/// Append one decision line unless its marker is already recorded; the check runs
+/// inside the log's compare-and-set loop, so concurrent writers of lines with
+/// different stamps but one meaning converge on one record.
+async fn record(bus: &Bus, line: &str) -> anyhow::Result<()> {
+    let marker = line_marker(line);
+    let matches = |stored: &str| {
+        stored.split_once(' ').is_some_and(|(stamp, rest)| {
+            hgl_ai_proto::parse_stamp(stamp).is_some() && rest == marker
+        })
+    };
+    owner::decision_append_unless(bus, line, &matches).await?;
+    Ok(())
+}
+
+/// One unique token for a pending-decision key: the time, the process and a
+/// counter, hashed.
+fn pending_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(t);
+    h.write_u32(std::process::id());
+    h.write_u64(n);
+    format!("{:016x}", h.finish())
+}
+
+/// Persist one pending decision and return its key: the create is the
+/// broker-authorised `HGL_CAPS` write that backs every `decisions.log` record.
+async fn put_pending(bus: &Bus, seat: &Seat, role: Role, line: &str) -> anyhow::Result<String> {
+    for _ in 0..8 {
+        let key = pending_key(seat, role, &pending_token());
+        match bus.caps_pending_put(&key, line).await {
+            Ok(_) => return Ok(key),
+            Err(BusError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    let line = format!("{} {marker}", utc_now_stamp());
-    owner::decision_once(bus, &line)
+    anyhow::bail!("the pending-decision key kept colliding")
+}
+
+/// Persist the pending decision, append it to `decisions.log` and clear the record.
+async fn decide(bus: &Bus, seat: &Seat, role: Role, line: &str) -> anyhow::Result<()> {
+    let key = put_pending(bus, seat, role, line).await?;
+    record(bus, line)
         .await
-        .context("recording the decision in decisions.log; retry this command")
+        .context("recording the decision in decisions.log; retry this command")?;
+    bus.caps_pending_del(&key)
+        .await
+        .context("clearing the decision record; retry this command")
+}
+
+/// Record every pending decision on this cell, removing the ones this command made
+/// and leaving the others for their own retry. Returns whether one of this
+/// command's pendings was recovered: the retry then finishes the original append
+/// and never re-applies a mutation another writer superseded.
+async fn recover(bus: &Bus, seat: &Seat, role: Role, match_marker: &str) -> anyhow::Result<bool> {
+    let pendings = bus.caps_pendings(seat, role).await?;
+    let mut recovered = false;
+    for (key, line) in pendings {
+        record(bus, &line)
+            .await
+            .context("recording the pending decision in decisions.log; retry this command")?;
+        if same_decision(line_marker(&line), match_marker) {
+            bus.caps_pending_del(&key)
+                .await
+                .context("clearing the pending decision; retry this command")?;
+            recovered = true;
+        }
+    }
+    Ok(recovered)
 }
 
 async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
+    let reason = reason.trim();
     let key = cap_key(&want.seat, want.role);
+    let match_marker = marker("set", &want.seat, want.role, Some(0), reason);
+    if recover(bus, &want.seat, want.role, &match_marker).await? {
+        // The earlier attempt's decision is now recorded; never overwrite a change
+        // another writer made since.
+        let (current, _) = bus.caps_last(&key).await?;
+        if let Some(entry) = &current
+            && entry.cell == *want
+        {
+            println!("unchanged: revision {}", entry.revision);
+            return Ok(());
+        }
+        return Err(NotReady(
+            "an earlier attempt's decision was unfinished and is now recorded; \
+             the cell changed since — read it and set again"
+                .to_string(),
+        )
+        .into());
+    }
     // `caps_last` keeps a purged cell's revision, so a cell re-set after an unset
     // replaces the purge marker instead of colliding with it.
     let (current, revision) = bus.caps_last(&key).await?;
@@ -172,11 +285,12 @@ async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
     {
         // The cell already holds this: an unchanged set still records the decision
         // (once), and a retry after a lost decision write finishes it.
-        record_decision(
-            bus,
-            &marker("set", &want.seat, want.role, Some(entry.revision), reason),
-        )
-        .await?;
+        let line = format!(
+            "{} {}",
+            utc_now_stamp(),
+            marker("set", &want.seat, want.role, Some(entry.revision), reason)
+        );
+        decide(bus, &want.seat, want.role, &line).await?;
         println!("unchanged: revision {}", entry.revision);
         return Ok(());
     }
@@ -184,32 +298,58 @@ async fn set(bus: &Bus, want: &Capability, reason: &str) -> anyhow::Result<()> {
         .caps_update(want, revision)
         .await
         .map_err(|e| conflict_is_not_ready(&key, e))?;
-    record_decision(
-        bus,
-        &marker("set", &want.seat, want.role, Some(revision), reason),
-    )
-    .await?;
+    let line = format!(
+        "{} {}",
+        utc_now_stamp(),
+        marker("set", &want.seat, want.role, Some(revision), reason)
+    );
+    decide(bus, &want.seat, want.role, &line).await?;
     println!("revision {revision}");
     Ok(())
 }
 
 async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Result<()> {
+    let reason = reason.trim();
     let key = cap_key(seat, role);
+    let match_marker = marker("unset", seat, role, Some(0), reason);
+    if recover(bus, seat, role, &match_marker).await? {
+        // The earlier attempt's decision is now recorded; never purge a cell another
+        // writer set again since.
+        let (current, _) = bus.caps_last(&key).await?;
+        match current {
+            None => {
+                println!("unset");
+                return Ok(());
+            }
+            Some(_) => {
+                return Err(NotReady(
+                    "an earlier attempt's decision was unfinished and is now recorded; \
+                     the cell was set again since — read it and unset again"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
+    }
     let (current, revision) = bus.caps_last(&key).await?;
     match current {
         None => {
             // The cell is gone: the change stands; a retry after a lost decision write
             // only finishes the record. The marker names the delete's revision when the
             // cell ever existed, so a later distinct unset of the same cell is its own
-            // decision, and the retry finds the same marker to converge on.
-            let marker = marker(
-                "unset",
-                seat,
-                role,
-                (revision > 0).then_some(revision),
-                reason,
+            // decision.
+            let line = format!(
+                "{} {}",
+                utc_now_stamp(),
+                marker(
+                    "unset",
+                    seat,
+                    role,
+                    (revision > 0).then_some(revision),
+                    reason
+                )
             );
-            record_decision(bus, &marker).await?;
+            decide(bus, seat, role, &line).await?;
             println!("unset");
             Ok(())
         }
@@ -218,8 +358,12 @@ async fn unset(bus: &Bus, seat: &Seat, role: Role, reason: &str) -> anyhow::Resu
                 .caps_purge(&key, revision)
                 .await
                 .map_err(|e| conflict_is_not_ready(&key, e))?;
-            let marker = marker("unset", seat, role, Some(revision), reason);
-            record_decision(bus, &marker).await?;
+            let line = format!(
+                "{} {}",
+                utc_now_stamp(),
+                marker("unset", seat, role, Some(revision), reason)
+            );
+            decide(bus, seat, role, &line).await?;
             println!("unset");
             Ok(())
         }
@@ -303,6 +447,48 @@ mod tests {
             marker("unset", &seat, Role::Architect, None, "pool change"),
             "capability unset w5 architect: pool change"
         );
+    }
+
+    #[test]
+    fn one_decision_matches_however_its_revisions_moved() {
+        let seat = Seat::new("w5").unwrap();
+        let set5 = marker("set", &seat, Role::Implementor, Some(5), "scarcity");
+        let set6 = marker("set", &seat, Role::Implementor, Some(6), "scarcity");
+        assert_ne!(set5, set6);
+        assert!(same_decision(&set5, &set6), "the retry matches its pending");
+        assert!(!same_decision(&set5, &set6.replace("scarcity", "other")));
+        assert!(!same_decision(
+            &set5,
+            &marker("unset", &seat, Role::Implementor, Some(5), "scarcity")
+        ));
+        assert!(!same_decision(
+            &set5,
+            &marker(
+                "set",
+                &Seat::new("r13").unwrap(),
+                Role::Reviewer,
+                Some(5),
+                "scarcity"
+            )
+        ));
+        // The marker without a revision matches the same decision with one.
+        let bare = marker("unset", &seat, Role::Implementor, None, "scarcity");
+        assert!(same_decision(
+            &bare,
+            &marker("unset", &seat, Role::Implementor, Some(6), "scarcity")
+        ));
+        assert_eq!(
+            marker_parts(&set5),
+            Some(("set", "w5", "implementor", "scarcity"))
+        );
+        assert_eq!(marker_parts("not a marker"), None);
+    }
+
+    #[test]
+    fn line_markers_split_the_stamp_off() {
+        let seat = Seat::new("w5").unwrap();
+        let marker = marker("set", &seat, Role::Implementor, Some(5), "scarcity");
+        assert_eq!(line_marker(&format!("20261206T041100Z {marker}")), marker);
     }
 
     #[test]

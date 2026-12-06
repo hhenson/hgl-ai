@@ -44,6 +44,35 @@ pub fn cap_key_parts(key: &str) -> Option<(Seat, Role)> {
     Some((seat.parse().ok()?, role.parse().ok()?))
 }
 
+/// The prefix of one capability cell's pending-decision keys:
+/// `pending.<seat>.<role>.<token>`.
+pub const PENDING_PREFIX: &str = "pending.";
+
+/// `pending.<seat>.<role>.<token>`: the durable record of one interrupted decision
+/// on the cell, its exact `decisions.log` line. The token keeps one writer's pending
+/// from colliding with another's, so an intervening writer never erases the evidence
+/// a retry needs.
+pub fn pending_key(seat: &Seat, role: Role, token: &str) -> String {
+    format!("{PENDING_PREFIX}{seat}.{role}.{token}")
+}
+
+/// `pending.<seat>.<role>.` with `token` appended: the prefix one cell's pending
+/// keys share.
+pub fn pending_cell_prefix(seat: &Seat, role: Role) -> String {
+    format!("{PENDING_PREFIX}{seat}.{role}.")
+}
+
+/// The seat and role a pending-decision key names, when it is well formed.
+pub fn pending_key_parts(key: &str) -> Option<(Seat, Role)> {
+    let rest = key.strip_prefix(PENDING_PREFIX)?;
+    let (seat, rest) = rest.split_once('.')?;
+    let (role, token) = rest.split_once('.')?;
+    if role.contains('.') || token.is_empty() || token.contains('.') {
+        return None;
+    }
+    Some((seat.parse().ok()?, role.parse().ok()?))
+}
+
 /// Validate the reason of one capability change.
 pub fn check_reason(reason: &str) -> Result<(), ProtoError> {
     let ok = !reason.trim().is_empty()
@@ -143,6 +172,24 @@ mod tests {
             "cap.W5.implementor",
         ] {
             assert_eq!(cap_key_parts(bad), None, "{bad:?}");
+        }
+        let pending = pending_key(&Seat::new("w5").unwrap(), Role::Reviewer, "t-1");
+        assert_eq!(pending, "pending.w5.reviewer.t-1");
+        assert_eq!(
+            pending_key_parts(&pending),
+            Some((Seat::new("w5").unwrap(), Role::Reviewer))
+        );
+        assert_eq!(
+            pending_cell_prefix(&Seat::new("w5").unwrap(), Role::Reviewer),
+            "pending.w5.reviewer."
+        );
+        for bad in [
+            "",
+            "pending.w5",
+            "pending.w5.reviewer",
+            "pending.w5.x.y.z.q",
+        ] {
+            assert_eq!(pending_key_parts(bad), None, "{bad:?}");
         }
     }
 

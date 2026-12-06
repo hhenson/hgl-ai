@@ -419,6 +419,9 @@ impl Bus {
                                 "JS.HUB.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule._ids",
                             )
                             && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_CAPS.$KV.HGL_CAPS.cap.probe",
+                            )
+                            && !m.contains(
                                 "JS.HUB.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
                             )
                             && !m.contains(

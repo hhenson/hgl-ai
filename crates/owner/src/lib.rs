@@ -670,12 +670,24 @@ pub async fn decision_append(bus: &Bus, line: &str) -> Result<()> {
             line.len()
         )));
     }
-    append_decision(bus, line, false).await
+    append_decision(bus, line, None).await
 }
 
 /// [`decision_append`], unless the log already holds `line` (a fold done again).
 pub async fn decision_once(bus: &Bus, line: &str) -> Result<()> {
-    append_decision(bus, line, true).await
+    let matches: &(dyn Fn(&str) -> bool + Sync) = &|l| l == line;
+    append_decision(bus, line, Some(matches)).await
+}
+
+/// [`decision_append`], unless the log already holds a line `matches` accepts.
+/// The check runs inside the compare-and-set loop, so concurrent writers of lines
+/// with different stamps but one meaning converge on one record.
+pub async fn decision_append_unless(
+    bus: &Bus,
+    line: &str,
+    matches: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<()> {
+    append_decision(bus, line, Some(matches)).await
 }
 
 /// The log's bytes kept at most: well inside the bucket's value limit.
@@ -697,13 +709,17 @@ fn appended(text: &str, line: &str) -> String {
     value
 }
 
-async fn append_decision(bus: &Bus, line: &str, once: bool) -> Result<()> {
+async fn append_decision(
+    bus: &Bus,
+    line: &str,
+    matches: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> Result<()> {
     let line = line.replace(['\n', '\r'], " ");
     let line = line.trim();
     for _ in 0..64 {
         let cur = bus.decision_get().await?;
         let (text, rev) = cur.map_or((String::new(), 0), |e| (e.value, e.revision));
-        if once && text.lines().any(|l| l == line) {
+        if matches.is_some_and(|m| text.lines().any(m)) {
             return Ok(());
         }
         let value = appended(&text, line);

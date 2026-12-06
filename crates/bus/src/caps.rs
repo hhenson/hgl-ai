@@ -4,7 +4,10 @@
 //! change is recorded in `decisions.log` with its reason by the caller.
 
 use async_nats::jetstream::{context::Publish, message::StreamMessage};
-use hgl_ai_proto::{CAPS_PREFIX, Capability, KV_CAPS, cap_key, cap_key_parts};
+use hgl_ai_proto::{
+    CAPS_PREFIX, Capability, KV_CAPS, Role, Seat, cap_key, cap_key_parts, pending_cell_prefix,
+    pending_key_parts,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -93,6 +96,75 @@ impl Bus {
             return Err(nats(key, "not a capability key"));
         }
         self.caps_kv().await?.purge_at(key, revision).await
+    }
+
+    /// One pending decision's exact `decisions.log` line, if the record is live.
+    pub async fn caps_pending_get(&self, key: &str) -> Result<Option<String>> {
+        if pending_key_parts(key).is_none() {
+            return Err(nats(key, "not a pending-decision key"));
+        }
+        let kv = self.caps_kv().await?;
+        match kv.get(key).await?.filter(is_put) {
+            None => Ok(None),
+            Some(m) => {
+                let line = String::from_utf8(m.payload.to_vec())
+                    .map_err(|_| nats(key, "the pending decision is not UTF-8"))?;
+                if line.trim() != line || line.is_empty() || line.chars().any(char::is_control) {
+                    return Err(nats(key, "the pending decision is not one line"));
+                }
+                Ok(Some(line))
+            }
+        }
+    }
+
+    /// Persist one pending decision (create-only): the writer's broker-authorised
+    /// proof that a capability decision was made. [`BusError::Conflict`] when the
+    /// key exists.
+    pub async fn caps_pending_put(&self, key: &str, line: &str) -> Result<u64> {
+        if pending_key_parts(key).is_none() {
+            return Err(nats(key, "not a pending-decision key"));
+        }
+        if line.trim() != line || line.is_empty() || line.chars().any(char::is_control) {
+            return Err(nats(key, "the pending decision is not one line"));
+        }
+        check_value_size(key, line.len())?;
+        let kv = self.caps_kv().await?;
+        kv.update(
+            key,
+            Publish::build().payload(line.as_bytes().to_vec().into()),
+            0,
+        )
+        .await
+    }
+
+    /// Remove one pending-decision record; an absent one succeeds.
+    pub async fn caps_pending_del(&self, key: &str) -> Result<()> {
+        if pending_key_parts(key).is_none() {
+            return Err(nats(key, "not a pending-decision key"));
+        }
+        let kv = self.caps_kv().await?;
+        match kv.get(key).await?.filter(is_put) {
+            None => Ok(()),
+            Some(m) => {
+                kv.purge_at(key, m.sequence).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Every live pending decision on one cell, `(key, line)` in key order.
+    pub async fn caps_pendings(&self, seat: &Seat, role: Role) -> Result<Vec<(String, String)>> {
+        let prefix = pending_cell_prefix(seat, role);
+        let kv = self.caps_kv().await?;
+        let mut out = Vec::new();
+        for rest in kv.keys(&prefix).await? {
+            let key = format!("{prefix}{rest}");
+            if let Some(line) = self.caps_pending_get(&key).await? {
+                out.push((key, line));
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 }
 
