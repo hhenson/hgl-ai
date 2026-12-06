@@ -235,11 +235,10 @@ impl Bus {
                 records.push(b);
             }
         }
-        let mode = self.state_get("mode").await?;
+        let mode = Box::pin(self.state_get("mode")).await?;
         for record in &mut records {
-            let (own, revision) = self
-                .state_last(&format!("builder.{}", record.label))
-                .await?;
+            let (own, revision) =
+                Box::pin(self.state_last(&format!("builder.{}", record.label))).await?;
             record.state = match own.as_ref().map(|e| e.value.trim()) {
                 Some("retire") => "retired".to_string(),
                 Some("drain") => "draining".to_string(),
