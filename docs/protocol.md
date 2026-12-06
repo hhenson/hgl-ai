@@ -384,10 +384,11 @@ standing Ready while it is retained.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
      commits); a review tree's is `start` (the commit it was made at).
-  3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
-     (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
-     fetching `refs/pull/N/head`); no branch name and no recorded pull request is
-     consulted. A review tree's own pull request is merged or closed. No answer is no
+  3. The forge serving the repository, through the forge port: an implementor tree's
+     `HEAD` is in a merged pull request of its repository (GitHub: those it associates with
+     the commit; Forgejo: those whose final head is `HEAD`) whose final head is `HEAD`, or
+     has `HEAD` as an ancestor (after fetching `refs/pull/N/head`); no branch name and no
+     recorded pull request is consulted. A review tree's own pull request is merged or closed. No answer is no
      removal.
   4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
      `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all

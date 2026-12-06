@@ -72,7 +72,7 @@ fn unattended_cli_spawn_sites_use_the_launcher() {
         ),
         (
             "hgl-ai/src/cmd/tree.rs",
-            "super::gh::configured_gh(",
+            "super::gh::repo_gh(",
             "Command::new(",
         ),
     ] {

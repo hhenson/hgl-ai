@@ -2493,6 +2493,14 @@ impl Forge for ForgejoForge<'_> {
         self.read_pull_identity(repo, number).await
     }
 
+    async fn merged_pulls_holding(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> Result<Vec<crate::forge::MergedPull>> {
+        self.read_merged_pulls_holding(repo, sha).await
+    }
+
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.read_gitlink(repo, path, rev).await
     }

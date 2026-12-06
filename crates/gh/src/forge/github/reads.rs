@@ -10,8 +10,8 @@ use super::{GithubForge, parse_pr};
 use crate::bot::Comment;
 use crate::exec::{self, Gh};
 use crate::forge::{
-    BranchPull, BranchPulls, CommentRecord, InlineComment, IssueSummary, OpenPull, PullIdentity,
-    RepoFile,
+    BranchPull, BranchPulls, CommentRecord, InlineComment, IssueSummary, MergedPull, OpenPull,
+    PullIdentity, RepoFile,
 };
 use crate::{Error, Result, invalid};
 
@@ -186,6 +186,43 @@ pub(super) async fn open_pulls<G: Gh>(
             })
         })
         .collect()
+}
+
+/// The merged pull requests GitHub associates with commit `sha`, every page.
+pub(super) async fn merged_pulls_holding<G: Gh>(
+    forge: &GithubForge<'_, G>,
+    repo: &str,
+    sha: &str,
+) -> Result<Vec<MergedPull>> {
+    // A full commit id only: it goes into the request path.
+    hgl_ai_proto::check_head(sha).map_err(|_| invalid("invalid commit id"))?;
+    let path = format!(
+        "repos/{}/commits/{sha}/pulls?per_page=100",
+        forge.full(repo)
+    );
+    let text = forge.read_bounded_pages(&path, LIST_MAX).await?;
+    let bad = || invalid("invalid pull requests of a commit response");
+    let mut found = Vec::new();
+    for pull in stream("pull requests of a commit", &text)? {
+        match pull.get("merged_at") {
+            Some(Value::Null) => continue,
+            Some(Value::String(at)) if !at.is_empty() => {}
+            _ => return Err(bad()),
+        }
+        let head = pull
+            .pointer("/head/sha")
+            .and_then(Value::as_str)
+            .filter(|h| hgl_ai_proto::check_head(h).is_ok())
+            .ok_or_else(bad)?;
+        found.push(MergedPull {
+            number: pull["number"]
+                .as_u64()
+                .filter(|n| *n != 0)
+                .ok_or_else(bad)?,
+            head: head.to_owned(),
+        });
+    }
+    Ok(found)
 }
 
 pub(super) async fn comment_records<G: Gh>(

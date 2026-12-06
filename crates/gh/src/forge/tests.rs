@@ -943,6 +943,14 @@ impl Forge for StubForge {
         Err(Error::Unsupported("pull_identity".into()))
     }
 
+    async fn merged_pulls_holding(
+        &self,
+        _repo: &str,
+        _sha: &str,
+    ) -> Result<Vec<forge::MergedPull>> {
+        Err(Error::Unsupported("merged_pulls_holding".into()))
+    }
+
     async fn gitlink(&self, _repo: &str, _path: &str, _rev: &str) -> Result<Option<String>> {
         Err(Error::Unsupported("gitlink".into()))
     }
@@ -2747,9 +2755,11 @@ case "$*" in
     printf '{{"login":"pub-owner"}}'
     ;;
   *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments"*)
+    cat >/dev/null
     printf '{{"created_at":"2026-12-03T15:00:00Z"}}'
     ;;
   *"--hostname github.com"*"-X POST"*"repos/pub-owner/alpha/issues/7/comments"*)
+    cat >/dev/null
     printf '{{"created_at":"2026-12-03T15:00:01Z"}}'
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments?per_page=100"*)
@@ -3283,6 +3293,7 @@ case "$*" in
     printf ']'
     ;;
   *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments"*)
+    cat >/dev/null
     printf '{{"created_at":"2026-12-03T16:30:00Z"}}'
     ;;
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments?per_page=100"*)
