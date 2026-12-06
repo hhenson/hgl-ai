@@ -25,6 +25,9 @@ pub const DEFAULT_NOT_AFTER: Secs = 300;
 pub const HB_EVERY: Secs = 30;
 /// Heartbeat age past which `doctor` marks the scheduler stale: 2 min.
 pub const HB_STALE: Secs = 120;
+/// Maximum age of a manual trigger request (`HGL_STATE/schedule.trigger.<name>`) before
+/// the scheduler ignores it as stale: 5 min.
+pub const TRIGGER_MAX_AGE: Secs = 300;
 /// Key of the scheduler's heartbeat in `HGL_TIMERS`.
 pub const HB_KEY: &str = "hb";
 /// Prefix of per-schedule runtime state keys in `HGL_TIMERS`: `st.<name>`.
@@ -96,6 +99,10 @@ pub fn schedule_def_key(name: &TimerName) -> String {
 }
 
 /// Key of a manual trigger request in `HGL_STATE`: `schedule.trigger.<name>`.
+///
+/// Single-slot coalescing (last-writer-wins): a newer trigger written before the
+/// scheduler processes the prior one overwrites this key, so concurrent trigger requests
+/// between scheduler steps coalesce into one manual tick.
 pub fn schedule_trigger_key(name: &TimerName) -> String {
     format!("{SCHEDULE_TRIGGER_PREFIX}{name}")
 }
@@ -110,9 +117,12 @@ pub fn secs_to_stamp(t: Secs) -> String {
 }
 
 /// Deterministic, collision-free `Event.id` for a tick (`[A-Za-z0-9_-]`, <= 160 bytes).
-/// Used as `Nats-Msg-Id` on `HGL_EVENTS` so a retry or post-restart republication is
-/// deduplicated by JetStream.
-pub fn tick_event_id(name: &TimerName, created: Created, seq: u64) -> String {
+/// Mixes the schedule name, the `HGL_TIMERS` bucket creation time (`created`), the
+/// per-registration monotonic generation (`generation`), and the per-registration sequence
+/// (`seq`), so removing and recreating a schedule under the same name never reuses an
+/// event id within JetStream's duplicate window while retrying the same `PendingTick`
+/// still deduplicates cleanly by `Nats-Msg-Id`.
+pub fn tick_event_id(name: &TimerName, created: Created, generation: u64, seq: u64) -> String {
     let raw = name.as_str();
     let escaped = if raw.contains(['=', '_']) {
         let mut s = String::with_capacity(raw.len() + 8);
@@ -123,7 +133,7 @@ pub fn tick_event_id(name: &TimerName, created: Created, seq: u64) -> String {
                 c => s.push(c),
             }
         }
-        if s.len() <= 80 {
+        if s.len() <= 64 {
             s
         } else {
             let prefix: String = raw
@@ -142,7 +152,7 @@ pub fn tick_event_id(name: &TimerName, created: Created, seq: u64) -> String {
     } else {
         created.to_string()
     };
-    format!("tick-{escaped}-{created_tok}-{seq}")
+    format!("tick-{escaped}-{created_tok}-g{generation}-{seq}")
 }
 
 // ---- Wire records -------------------------------------------------------------------
@@ -225,6 +235,11 @@ impl ScheduleDef {
 
 /// Manual trigger request stored in `HGL_STATE/schedule.trigger.<name>` by the owner
 /// (console) or controller (`hgl-ai schedule trigger`).
+///
+/// Single-slot overwrite semantics: there is one key per schedule, so two triggers sent
+/// before the scheduler processes the first overwrite each other (last-writer-wins) and
+/// produce one manual tick. Requests older than [`TRIGGER_MAX_AGE`] or predating the
+/// schedule's current registration are ignored as stale.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerRequest {
     /// Unique request id; the scheduler records the last processed id per schedule so
@@ -309,11 +324,17 @@ mod tests {
         let a = TimerName::new("foo_bar").unwrap();
         let b = TimerName::new("foo=bar").unwrap();
         let long_eq = TimerName::new(format!("a{}", "=".repeat(63))).unwrap();
-        let id_a = tick_event_id(&a, 1_700_000_000_000_000_000, 1);
-        let id_b = tick_event_id(&b, 1_700_000_000_000_000_000, 1);
-        let id_long = tick_event_id(&long_eq, 1_700_000_000_000_000_000, 42);
+        let id_a = tick_event_id(&a, 1_700_000_000_000_000_000, 1, 1);
+        let id_b = tick_event_id(&b, 1_700_000_000_000_000_000, 1, 1);
+        let id_a_recreated = tick_event_id(&a, 1_700_000_000_000_000_000, 2, 1);
+        let id_long = tick_event_id(&long_eq, i128::MIN, u64::MAX, u64::MAX);
         assert_ne!(id_a, id_b);
-        for id in [&id_a, &id_b, &id_long] {
+        assert_ne!(
+            id_a, id_a_recreated,
+            "recreating a schedule under the same name gets a fresh generation and distinct event id"
+        );
+        assert!(id_long.len() <= 160, "len={}", id_long.len());
+        for id in [&id_a, &id_b, &id_a_recreated, &id_long] {
             let e = Event {
                 v: crate::EVENT_VERSION,
                 id: id.clone(),

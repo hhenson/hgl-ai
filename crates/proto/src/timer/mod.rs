@@ -13,6 +13,7 @@ pub use engine::{
 pub use schedule::{Cron, Level, Schedule, ScheduleError, Secs, Span, Window, train_timer_name};
 pub use wire::{
     Created, DEFAULT_GRACE, DEFAULT_NOT_AFTER, HB_EVERY, HB_KEY, HB_STALE, Hb, MIN_PERIOD,
-    STATE_PREFIX, ScheduleDef, ScheduleSource, ScheduleSpec, TimerName, TriggerRequest,
-    schedule_def_key, schedule_state_key, schedule_trigger_key, secs_to_stamp, tick_event_id,
+    STATE_PREFIX, ScheduleDef, ScheduleSource, ScheduleSpec, TRIGGER_MAX_AGE, TimerName,
+    TriggerRequest, schedule_def_key, schedule_state_key, schedule_trigger_key, secs_to_stamp,
+    tick_event_id,
 };

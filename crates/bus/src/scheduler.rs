@@ -14,14 +14,14 @@ use std::future::Future;
 use std::time::Duration;
 
 use chrono::Utc;
-use hgl_ai_proto::Event;
 use hgl_ai_proto::timer::{
-    Created, DesiredSchedule, DueOutcome, HB_EVERY, HB_KEY, Hb, ScheduleDef, ScheduleSource,
-    ScheduleState, Secs, TimerName, TriggerRequest, build_hb, next_wakeup, reconcile_schedule,
-    schedule_state_key, step_due, step_manual_trigger,
+    Created, DesiredSchedule, DueOutcome, HB_EVERY, HB_KEY, Hb, ScheduleSource, ScheduleState,
+    Secs, TimerName, TriggerRequest, build_hb, next_wakeup, reconcile_schedule, schedule_state_key,
+    step_due, step_manual_trigger,
 };
+use hgl_ai_proto::{Event, parse_stamp};
 
-use crate::timers::{GENERATOR_POLL, TimerStore};
+use crate::timers::{GENERATOR_POLL, ScheduleDefsSnapshot, TimerStore};
 use crate::{Bus, BusError, Result, SendReceipt};
 
 /// Default publisher stamp on published `tick` events.
@@ -53,11 +53,15 @@ pub struct StepSummary {
 pub trait SchedulerBackend {
     fn timers_identity(&self) -> Created;
     fn lease_generation(&self) -> u64;
+    /// Monotonically increasing per-registration generation (e.g. next `KV_HGL_TIMERS`
+    /// stream sequence) so removing and recreating a schedule under the same name never
+    /// collides with prior tick event ids.
+    fn next_generation(&self) -> u64;
     async fn list_states(&mut self) -> Result<Vec<ScheduleState>>;
     async fn put_state(&mut self, state: &ScheduleState) -> Result<()>;
     async fn delete_state(&mut self, name: &TimerName) -> Result<()>;
     async fn put_hb(&mut self, hb: &Hb) -> Result<()>;
-    async fn list_dynamic_defs(&mut self) -> Result<Vec<ScheduleDef>>;
+    async fn list_dynamic_defs(&mut self) -> Result<ScheduleDefsSnapshot>;
     async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>>;
     async fn publish_tick(&mut self, event: &Event) -> Result<SendReceipt>;
     async fn refresh_lease(&mut self) -> Result<()>;
@@ -92,6 +96,10 @@ impl SchedulerBackend for BusSchedulerBackend<'_> {
         self.store.generation()
     }
 
+    fn next_generation(&self) -> u64 {
+        self.store.token().unwrap_or(0).saturating_add(1)
+    }
+
     async fn list_states(&mut self) -> Result<Vec<ScheduleState>> {
         self.bus.schedule_list().await
     }
@@ -117,8 +125,8 @@ impl SchedulerBackend for BusSchedulerBackend<'_> {
         Ok(())
     }
 
-    async fn list_dynamic_defs(&mut self) -> Result<Vec<ScheduleDef>> {
-        self.bus.schedule_defs().await
+    async fn list_dynamic_defs(&mut self) -> Result<ScheduleDefsSnapshot> {
+        self.bus.schedule_defs_snapshot().await
     }
 
     async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>> {
@@ -209,23 +217,28 @@ impl SchedulerEngine {
         }
 
         // 2. Reconcile configured + dynamic schedules.
+        let dyn_defs = backend.list_dynamic_defs().await?;
         let mut desired: BTreeMap<TimerName, DesiredSchedule> = BTreeMap::new();
         for d in &self.config_schedules {
             desired.insert(d.name.clone(), d.clone());
         }
-        for def in backend.list_dynamic_defs().await? {
+        for def in dyn_defs.valid {
             // Config schedules cannot be shadowed by dynamic definitions.
+            let registered_at = parse_stamp(&def.at).map(|dt| dt.timestamp());
             desired.entry(def.name.clone()).or_insert(DesiredSchedule {
                 name: def.name,
                 source: ScheduleSource::Dynamic,
                 spec: def.spec,
+                registered_at,
             });
         }
 
-        // Remove schedules that are no longer desired.
+        // Remove schedules that are no longer desired; preserve any schedule whose dynamic
+        // definition key is still live in `HGL_STATE` but currently malformed so a bad write
+        // cannot delete its state or reset its sequence.
         let stale: Vec<TimerName> = states
             .keys()
-            .filter(|name| !desired.contains_key(*name))
+            .filter(|name| !desired.contains_key(*name) && !dyn_defs.malformed.contains(*name))
             .cloned()
             .collect();
         for name in stale {
@@ -236,7 +249,8 @@ impl SchedulerEngine {
         // Add or update desired schedules.
         for (name, want) in desired {
             let existing = states.remove(&name);
-            let (st, changed) = reconcile_schedule(existing, &want, now);
+            let next_gen = backend.next_generation();
+            let (st, changed) = reconcile_schedule(existing, &want, next_gen, now);
             if changed {
                 backend.put_state(&st).await?;
             }
@@ -258,7 +272,13 @@ impl SchedulerEngine {
                     // uses the exact same `tick.id` on restart (deduped by JetStream).
                     backend.put_state(st).await?;
                     let event = tick.to_event(&st.name, &self.publisher);
-                    backend.publish_tick(&event).await?;
+                    let receipt = backend.publish_tick(&event).await?;
+                    if receipt.duplicate {
+                        return Err(BusError::Nats(format!(
+                            "fresh tick {} unexpectedly deduplicated by broker",
+                            event.id
+                        )));
+                    }
                     st.pending_tick = None;
                     backend.put_state(st).await?;
                     summary.ticks_published += 1;
@@ -275,7 +295,13 @@ impl SchedulerEngine {
             if let Some(tick) = step_manual_trigger(st, &req, created, now) {
                 backend.put_state(st).await?;
                 let event = tick.to_event(&st.name, &self.publisher);
-                backend.publish_tick(&event).await?;
+                let receipt = backend.publish_tick(&event).await?;
+                if receipt.duplicate {
+                    return Err(BusError::Nats(format!(
+                        "fresh manual tick {} unexpectedly deduplicated by broker",
+                        event.id
+                    )));
+                }
                 st.pending_tick = None;
                 backend.put_state(st).await?;
                 summary.manual_ticks_published += 1;
@@ -377,7 +403,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use hgl_ai_proto::EventKind;
-    use hgl_ai_proto::timer::{Schedule, ScheduleSpec, secs_to_stamp};
+    use hgl_ai_proto::timer::{Schedule, ScheduleDef, ScheduleSpec, secs_to_stamp, tick_event_id};
 
     use super::*;
 
@@ -392,9 +418,12 @@ mod tests {
     struct FakeHubInner {
         created: Created,
         lease_gen: u64,
+        /// Monotonic `KV_HGL_TIMERS` stream sequence (advances on epoch install and every write/delete).
+        timers_seq: u64,
         states: BTreeMap<TimerName, ScheduleState>,
         hb: Option<Hb>,
         dynamic_defs: BTreeMap<TimerName, ScheduleDef>,
+        malformed_defs: BTreeSet<TimerName>,
         triggers: BTreeMap<TimerName, TriggerRequest>,
         events: Vec<Event>,
         seen_ids: BTreeSet<String>,
@@ -416,6 +445,7 @@ mod tests {
         fn backend(&self) -> FakeBackend {
             let mut g = self.inner.lock().unwrap();
             g.lease_gen += 1;
+            g.timers_seq += 1;
             let lease_gen = g.lease_gen;
             FakeBackend {
                 hub: self.clone(),
@@ -441,19 +471,23 @@ mod tests {
         }
 
         fn add_dynamic(&self, def: ScheduleDef) {
-            self.inner
-                .lock()
-                .unwrap()
-                .dynamic_defs
-                .insert(def.name.clone(), def);
+            let mut g = self.inner.lock().unwrap();
+            g.malformed_defs.remove(&def.name);
+            g.dynamic_defs.insert(def.name.clone(), def);
+        }
+
+        fn set_malformed_dynamic(&self, name: &str) {
+            let key = TimerName::new(name).unwrap();
+            let mut g = self.inner.lock().unwrap();
+            g.dynamic_defs.remove(&key);
+            g.malformed_defs.insert(key);
         }
 
         fn remove_dynamic(&self, name: &str) {
-            self.inner
-                .lock()
-                .unwrap()
-                .dynamic_defs
-                .remove(&TimerName::new(name).unwrap());
+            let key = TimerName::new(name).unwrap();
+            let mut g = self.inner.lock().unwrap();
+            g.dynamic_defs.remove(&key);
+            g.malformed_defs.remove(&key);
         }
 
         fn put_trigger(&self, name: &str, req: TriggerRequest) {
@@ -479,6 +513,10 @@ mod tests {
             self.lease_gen
         }
 
+        fn next_generation(&self) -> u64 {
+            self.hub.inner.lock().unwrap().timers_seq.saturating_add(1)
+        }
+
         async fn list_states(&mut self) -> Result<Vec<ScheduleState>> {
             Ok(self
                 .hub
@@ -502,30 +540,31 @@ mod tests {
                 });
             }
             g.just_published = false;
+            g.timers_seq += 1;
             g.states.insert(state.name.clone(), state.clone());
             Ok(())
         }
 
         async fn delete_state(&mut self, name: &TimerName) -> Result<()> {
-            self.hub.inner.lock().unwrap().states.remove(name);
+            let mut g = self.hub.inner.lock().unwrap();
+            g.timers_seq += 1;
+            g.states.remove(name);
             Ok(())
         }
 
         async fn put_hb(&mut self, hb: &Hb) -> Result<()> {
-            self.hub.inner.lock().unwrap().hb = Some(hb.clone());
+            let mut g = self.hub.inner.lock().unwrap();
+            g.timers_seq += 1;
+            g.hb = Some(hb.clone());
             Ok(())
         }
 
-        async fn list_dynamic_defs(&mut self) -> Result<Vec<ScheduleDef>> {
-            Ok(self
-                .hub
-                .inner
-                .lock()
-                .unwrap()
-                .dynamic_defs
-                .values()
-                .cloned()
-                .collect())
+        async fn list_dynamic_defs(&mut self) -> Result<ScheduleDefsSnapshot> {
+            let g = self.hub.inner.lock().unwrap();
+            Ok(ScheduleDefsSnapshot {
+                valid: g.dynamic_defs.values().cloned().collect(),
+                malformed: g.malformed_defs.clone(),
+            })
         }
 
         async fn list_triggers(&mut self) -> Result<Vec<(TimerName, TriggerRequest)>> {
@@ -580,6 +619,7 @@ mod tests {
                 not_after,
                 grace,
             },
+            registered_at: None,
         }
     }
 
@@ -827,5 +867,214 @@ mod tests {
         hub.remove_dynamic("custom");
         engine.step(&mut backend, 115).await.unwrap();
         assert!(hub.state("custom").is_none());
+    }
+
+    /// Finding 1 (P2): removing and recreating a schedule under the same name allocates a
+    /// strictly higher generation so new ticks never collide with earlier event ids within
+    /// JetStream's 24h dedup window.
+    #[tokio::test]
+    async fn remove_and_readd_allocates_fresh_generation_and_publishes_distinct_ticks() {
+        let hub = FakeHub::new();
+        let mut backend = hub.backend();
+        let mut engine = SchedulerEngine::new("hub-1:1", Vec::new());
+
+        let make_def = |at: Secs| ScheduleDef {
+            name: TimerName::new("watch").unwrap(),
+            spec: ScheduleSpec {
+                schedule: Schedule::Every {
+                    period: 60,
+                    offset: 0,
+                },
+                not_after: 60,
+                grace: 60,
+            },
+            by: "owner".into(),
+            at: secs_to_stamp(at),
+        };
+
+        // First registration ticks at t=60 (seq=1, generation=g1).
+        hub.add_dynamic(make_def(10));
+        engine.step(&mut backend, 10).await.unwrap();
+        let g1 = hub.state("watch").unwrap().generation;
+        let s = engine.step(&mut backend, 60).await.unwrap();
+        assert_eq!(s.ticks_published, 1);
+        assert_eq!(hub.events().len(), 1);
+        let id1 = hub.events()[0].id.clone();
+
+        // Remove and immediately recreate under the same name (even at the same second!).
+        hub.remove_dynamic("watch");
+        engine.step(&mut backend, 70).await.unwrap();
+        assert!(hub.state("watch").is_none());
+
+        hub.add_dynamic(make_def(70));
+        engine.step(&mut backend, 70).await.unwrap();
+        let g2 = hub.state("watch").unwrap().generation;
+        assert!(
+            g2 > g1,
+            "recreated schedule must advance generation: g1={g1}, g2={g2}"
+        );
+
+        // Next due at t=120 has seq=1 again, but distinct gen -> NOT deduplicated!
+        let s = engine.step(&mut backend, 120).await.unwrap();
+        assert_eq!(s.ticks_published, 1);
+        let events = hub.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "recreated schedule's tick must not be dropped by dedup"
+        );
+        assert_eq!(events[1].tick.as_ref().unwrap().seq, 1);
+        assert_ne!(id1, events[1].id);
+    }
+
+    /// Finding 1 (P2): a malformed dynamic definition in `HGL_STATE/schedule.def.<name>`
+    /// does not delete the existing `st.<name>` or reset its generation/seq.
+    #[tokio::test]
+    async fn malformed_dynamic_def_preserves_state_and_generation_until_repaired() {
+        let hub = FakeHub::new();
+        let mut backend = hub.backend();
+        let mut engine = SchedulerEngine::new("hub-1:1", Vec::new());
+
+        let def = ScheduleDef {
+            name: TimerName::new("watch").unwrap(),
+            spec: ScheduleSpec {
+                schedule: Schedule::Every {
+                    period: 60,
+                    offset: 0,
+                },
+                not_after: 60,
+                grace: 60,
+            },
+            by: "owner".into(),
+            at: secs_to_stamp(10),
+        };
+        hub.add_dynamic(def.clone());
+        engine.step(&mut backend, 10).await.unwrap();
+        engine.step(&mut backend, 60).await.unwrap();
+        let st_before = hub.state("watch").unwrap();
+        assert_eq!(st_before.seq, 1);
+        assert_eq!(hub.events().len(), 1);
+
+        // Corrupt `schedule.def.watch`: scheduler must keep `st.watch` instead of deleting it.
+        hub.set_malformed_dynamic("watch");
+        engine.step(&mut backend, 70).await.unwrap();
+        let st_during = hub
+            .state("watch")
+            .expect("existing state preserved on malformed def");
+        assert_eq!(st_during.generation, st_before.generation);
+        assert_eq!(st_during.seq, 1);
+
+        // Repair `schedule.def.watch`: continues seamlessly at seq=2 under the same generation.
+        hub.add_dynamic(def);
+        let s = engine.step(&mut backend, 120).await.unwrap();
+        assert_eq!(s.ticks_published, 1);
+        let st_after = hub.state("watch").unwrap();
+        assert_eq!(st_after.generation, st_before.generation);
+        assert_eq!(st_after.seq, 2);
+        assert_eq!(hub.events().len(), 2);
+    }
+
+    /// Finding 1 (P2): an unexpected broker duplicate receipt on a freshly allocated tick
+    /// surfaces as an error instead of silently clearing `pending_tick` and reporting success,
+    /// while crash-recovery retries of an already-persisted `pending_tick` still deduplicate.
+    #[tokio::test]
+    async fn unexpected_duplicate_on_fresh_publish_returns_error() {
+        let hub = FakeHub::new();
+        let mut backend = hub.backend();
+        let mut engine = SchedulerEngine::new("hub-1:1", vec![desired("watch", 300, 120, 60)]);
+
+        engine.step(&mut backend, 100).await.unwrap();
+        let st = hub.state("watch").unwrap();
+        let colliding_id = tick_event_id(&st.name, backend.timers_identity(), st.generation, 1);
+        hub.inner.lock().unwrap().seen_ids.insert(colliding_id);
+
+        let err = engine.step(&mut backend, 300).await.unwrap_err();
+        assert!(
+            err.to_string().contains("unexpectedly deduplicated"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            hub.state("watch").unwrap().pending_tick.is_some(),
+            "pending_tick must not be silently cleared on unexpected fresh duplicate"
+        );
+        assert!(hub.events().is_empty());
+    }
+
+    /// Finding 2 (P3): a lingering trigger request left behind across schedule remove/re-add
+    /// (both short-term and day-old) does not fire, and two concurrent triggers between
+    /// steps coalesce via last-writer-wins on the single trigger key.
+    #[tokio::test]
+    async fn stale_trigger_after_recreate_is_ignored_and_concurrent_triggers_coalesce() {
+        let hub = FakeHub::new();
+        let mut backend = hub.backend();
+        let mut engine = SchedulerEngine::new("hub-1:1", Vec::new());
+
+        let make_def = |at: Secs| ScheduleDef {
+            name: TimerName::new("watch").unwrap(),
+            spec: ScheduleSpec {
+                schedule: Schedule::Every {
+                    period: 3600,
+                    offset: 0,
+                },
+                not_after: 60,
+                grace: 60,
+            },
+            by: "owner".into(),
+            at: secs_to_stamp(at),
+        };
+
+        // Add at t=100, queue a trigger at t=150, then remove at t=200 leaving the trigger key behind.
+        hub.add_dynamic(make_def(100));
+        engine.step(&mut backend, 100).await.unwrap();
+        hub.put_trigger(
+            "watch",
+            TriggerRequest {
+                id: "trig-old".into(),
+                by: "owner".into(),
+                at: secs_to_stamp(150),
+            },
+        );
+        hub.remove_dynamic("watch");
+        engine.step(&mut backend, 200).await.unwrap();
+        assert!(hub.state("watch").is_none());
+
+        // Recreate 50s later (within TRIGGER_MAX_AGE) -> old trigger still predates created_at!
+        hub.add_dynamic(make_def(250));
+        let s = engine.step(&mut backend, 250).await.unwrap();
+        assert_eq!(s.manual_ticks_published, 0);
+        assert!(hub.events().is_empty());
+
+        // Recreate a full day later -> old trigger is also past TRIGGER_MAX_AGE!
+        hub.remove_dynamic("watch");
+        engine.step(&mut backend, 300).await.unwrap();
+        hub.add_dynamic(make_def(86_500));
+        let s = engine.step(&mut backend, 86_500).await.unwrap();
+        assert_eq!(s.manual_ticks_published, 0);
+        assert!(hub.events().is_empty());
+
+        // Two triggers written between steps overwrite the single slot (last-writer-wins).
+        hub.put_trigger(
+            "watch",
+            TriggerRequest {
+                id: "trig-first".into(),
+                by: "owner".into(),
+                at: secs_to_stamp(86_510),
+            },
+        );
+        hub.put_trigger(
+            "watch",
+            TriggerRequest {
+                id: "trig-second".into(),
+                by: "controller".into(),
+                at: secs_to_stamp(86_511),
+            },
+        );
+        let s = engine.step(&mut backend, 86_512).await.unwrap();
+        assert_eq!(s.manual_ticks_published, 1);
+        assert_eq!(hub.events().len(), 1);
+        assert_eq!(
+            hub.state("watch").unwrap().last_trigger_id.as_deref(),
+            Some("trig-second")
+        );
     }
 }

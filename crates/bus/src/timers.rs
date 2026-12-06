@@ -24,6 +24,7 @@
 //! - `Nats-Expected-Last-Subject-Sequence-Subject: $KV.HGL_TIMERS.inc.<bucket_id>`
 //! - `Nats-Msg-Id: <next_msg_id>`
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::{kv, stream};
@@ -39,6 +40,16 @@ use crate::{
     Bus, BusError, Lease, MAX_VALUE_BYTES, Result, check_kv_key, check_value_size, kv_read,
     live_entry_at, nats,
 };
+
+/// Snapshot of dynamic schedule definitions read from `HGL_STATE/schedule.def.*`.
+/// Live keys that fail size, JSON decoding, key/name match or spec validation are kept in
+/// `malformed` so scheduler reconciliation preserves their existing `HGL_TIMERS/st.<name>`
+/// state instead of deleting it and resetting `seq`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScheduleDefsSnapshot {
+    pub valid: Vec<ScheduleDef>,
+    pub malformed: BTreeSet<TimerName>,
+}
 
 /// The timer generator's KV bucket (`docs/design.md` §10.3).
 pub const KV_TIMERS: &str = "HGL_TIMERS";
@@ -301,30 +312,60 @@ impl Bus {
     }
 
     /// List all dynamic schedule definitions from `HGL_STATE/schedule.def.*` via
-    /// `STREAM.INFO` + direct get (no consumer, works for `Role::Scheduler`).
-    pub async fn schedule_defs(&self) -> Result<Vec<ScheduleDef>> {
+    /// `STREAM.INFO` + direct get (no consumer, works for `Role::Scheduler`), preserving
+    /// the names of any live malformed/invalid keys so reconciliation does not delete
+    /// existing schedule state.
+    pub async fn schedule_defs_snapshot(&self) -> Result<ScheduleDefsSnapshot> {
         let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
         let keys = kv_read::keys_by_subject(store, &format!("{SCHEDULE_DEF_PREFIX}>"), |k| {
             k.starts_with(SCHEDULE_DEF_PREFIX)
         })
         .await?;
-        let mut out = Vec::with_capacity(keys.len());
+        let mut out = ScheduleDefsSnapshot::default();
         for key in keys {
+            let Some(raw_name) = key.strip_prefix(SCHEDULE_DEF_PREFIX) else {
+                continue;
+            };
+            let Ok(key_name) = TimerName::new(raw_name) else {
+                tracing::warn!("skipping schedule definition with invalid key HGL_STATE/{key}");
+                continue;
+            };
             if let Some(entry) = live_entry_at(store, &self.url, &key).await? {
-                check_value_size(&key, entry.value.len())?;
+                if let Err(e) = check_value_size(&key, entry.value.len()) {
+                    tracing::warn!("skipping oversized schedule definition HGL_STATE/{key}: {e}");
+                    out.malformed.insert(key_name);
+                    continue;
+                }
                 match serde_json::from_slice::<ScheduleDef>(&entry.value) {
-                    Ok(def) if def.check().is_ok() => out.push(def),
-                    Ok(_) => tracing::warn!("skipping invalid schedule definition HGL_STATE/{key}"),
+                    Ok(def) if def.name == key_name && def.check().is_ok() => out.valid.push(def),
+                    Ok(def) if def.name != key_name => {
+                        tracing::warn!(
+                            "skipping schedule definition HGL_STATE/{key}: name {:?} does not match key",
+                            def.name.as_str()
+                        );
+                        out.malformed.insert(key_name);
+                    }
+                    Ok(_) => {
+                        tracing::warn!("skipping invalid schedule definition HGL_STATE/{key}");
+                        out.malformed.insert(key_name);
+                    }
                     Err(e) => {
                         tracing::warn!(
                             "skipping malformed schedule definition HGL_STATE/{key}: {e}"
-                        )
+                        );
+                        out.malformed.insert(key_name);
                     }
                 }
             }
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.valid.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// List all valid dynamic schedule definitions from `HGL_STATE/schedule.def.*` via
+    /// `STREAM.INFO` + direct get (no consumer, works for `Role::Scheduler`).
+    pub async fn schedule_defs(&self) -> Result<Vec<ScheduleDef>> {
+        self.schedule_defs_snapshot().await.map(|s| s.valid)
     }
 
     /// Write a dynamic schedule definition to `HGL_STATE/schedule.def.<name>` (controller,
@@ -347,11 +388,14 @@ impl Bus {
         .await
     }
 
-    /// Remove a dynamic schedule definition from `HGL_STATE/schedule.def.<name>` (controller,
+    /// Remove a dynamic schedule definition from `HGL_STATE/schedule.def.<name>` and clean
+    /// up any live trigger request `HGL_STATE/schedule.trigger.<name>` (controller,
     /// console/owner, or admin only).
     pub async fn schedule_def_del(&self, name: &TimerName) -> Result<()> {
         let key = schedule_def_key(name);
         check_kv_key(&key)?;
+        let trigger_key = schedule_trigger_key(name);
+        check_kv_key(&trigger_key)?;
         let store = self.store(&self.state, hgl_ai_proto::KV_STATE).await?;
         self.guarded(&self.kv_subject(hgl_ai_proto::KV_STATE, &key), async {
             store
@@ -359,7 +403,24 @@ impl Bus {
                 .await
                 .map_err(|e| nats(&format!("deleting state {key}"), e))
         })
-        .await
+        .await?;
+        if live_entry_at(store, &self.url, &trigger_key)
+            .await?
+            .is_some()
+        {
+            let _ = self
+                .guarded(
+                    &self.kv_subject(hgl_ai_proto::KV_STATE, &trigger_key),
+                    async {
+                        store
+                            .delete(&trigger_key)
+                            .await
+                            .map_err(|e| nats(&format!("deleting state {trigger_key}"), e))
+                    },
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// List all manual trigger requests from `HGL_STATE/schedule.trigger.*` via
@@ -395,6 +456,10 @@ impl Bus {
 
     /// Write a manual trigger request to `HGL_STATE/schedule.trigger.<name>` (controller,
     /// console/owner, or admin only).
+    ///
+    /// Explicit overwrite semantics: there is one trigger slot per schedule, so concurrent
+    /// calls before the scheduler's next step overwrite each other (last-writer-wins) and
+    /// coalesce into a single manual tick.
     pub async fn schedule_trigger_put(
         &self,
         name: &TimerName,

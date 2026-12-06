@@ -812,6 +812,7 @@ async fn schedules_tab_lists_adds_triggers_and_removes_schedules() {
             not_after: 120,
             grace: 60,
         },
+        registered_at: None,
     }];
     let store = TimerStore::try_acquire(&sched_bus, "hub-1:1")
         .await

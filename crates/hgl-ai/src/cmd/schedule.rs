@@ -55,7 +55,8 @@ enum Cmd {
         /// Schedule name to remove.
         name: String,
     },
-    /// Trigger a schedule immediately, emitting a tick marked manual.
+    /// Queue a manual trigger for a schedule (last-writer-wins: replaces any unprocessed
+    /// trigger for the same schedule before the scheduler's next step).
     Trigger {
         /// Schedule name to trigger.
         name: String,
@@ -283,10 +284,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         "schedule": name.as_str(),
                         "trigger_id": id,
                         "revision": rev,
+                        "coalescing": "last-writer-wins",
                     })
                 );
             } else {
-                println!("triggered schedule {name} ({id})");
+                println!("queued manual trigger for schedule {name} ({id})");
             }
         }
     }

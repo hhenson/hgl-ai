@@ -46,6 +46,7 @@ impl Scheduler {
                 name,
                 source: ScheduleSource::Config,
                 spec,
+                registered_at: None,
             });
         }
         Ok(out)

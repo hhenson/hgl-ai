@@ -358,6 +358,10 @@ pub async fn remove(
 }
 
 /// `POST /api/schedules/{name}/trigger`
+///
+/// Writes `HGL_STATE/schedule.trigger.<name>` (single coalescing slot per schedule,
+/// last-writer-wins: concurrent triggers before the scheduler polls replace each other
+/// and produce one manual tick).
 pub async fn trigger(
     State(app): AppState,
     Path(raw_name): Path<String>,

@@ -1960,8 +1960,9 @@ mod tests {
                 not_after: 60,
                 grace: 60,
             },
+            registered_at: None,
         };
-        let (st, _) = reconcile_schedule(None, &desired, 100);
+        let (st, _) = reconcile_schedule(None, &desired, 1, 100);
         let hb = Hb {
             instance: "hub-1:7".into(),
             lease: 3,

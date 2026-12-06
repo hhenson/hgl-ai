@@ -3092,6 +3092,7 @@ async fn live_scheduler_ticks_manual_trigger_and_role_boundaries(layout: Layout)
             not_after: 120,
             grace: 60,
         },
+        registered_at: None,
     }];
 
     // Scheduler acquires lease under `Role::Scheduler` and reconciles at t=100.
@@ -3183,6 +3184,36 @@ async fn live_scheduler_ticks_manual_trigger_and_role_boundaries(layout: Layout)
         .unwrap();
     engine2.step(&mut backend2, 305).await.unwrap();
     assert_eq!(admin.schedule_list().await.unwrap().len(), 1);
+
+    // Re-add dynamic schedule under the same name within JetStream's 24h dedup window:
+    // its fresh generation gives a distinct event id so the broker accepts the new seq=1 tick.
+    let recreated_def = ScheduleDef {
+        at: secs_to_stamp(310),
+        ..dynamic_def.clone()
+    };
+    controller2.schedule_def_put(&recreated_def).await.unwrap();
+    engine2.step(&mut backend2, 310).await.unwrap();
+    let s = engine2.step(&mut backend2, 360).await.unwrap();
+    assert_eq!(s.ticks_published, 1);
+    let rows_after = admin
+        .history(
+            STREAM_EVENTS,
+            &EventKind::Tick.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_after.len(),
+        5,
+        "recreated schedule's seq=1 tick must not be dropped by JetStream dedup"
+    );
+    let last_ev: hgl_ai_proto::Event = serde_json::from_slice(&rows_after[4].payload).unwrap();
+    assert_eq!(last_ev.tick.as_ref().unwrap().schedule, "dyn-check");
+    assert_eq!(last_ev.tick.as_ref().unwrap().seq, 1);
+    assert_ne!(last_ev.id, ticks[0].id);
+
     assert!(backend2.into_store().release().await.unwrap());
 }
 
