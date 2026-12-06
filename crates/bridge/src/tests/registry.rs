@@ -155,7 +155,7 @@ async fn a_report_writing_a_tree_as_cleanup_removes_it_leaves_no_record() {
 }
 
 /// A separate CLI removal waits for a report already inside its registry write.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn cli_removal_waits_for_report_before_deregistering() {
     use hgl_ai_tree::Registry;
 
@@ -166,29 +166,29 @@ async fn cli_removal_waits_for_report_before_deregistering() {
         "w1",
         note(Kind::Assign, "w1", 41, "[claude] Assign: demo#41 Rename it"),
     );
-    eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    stop(tx, j).await;
+    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop_paused(tx, j).await;
 
     let key = "build-1.w1.demo-41";
     h.bus.hold_tree_merges();
     let (tx, j) = h.start(&["w1"]);
-    eventually("report holds its write", || h.bus.tree_merges_held() == 1).await;
+    paused_until("report holds its write", || h.bus.tree_merges_held() == 1).await;
     let mut cli_cfg = h.cfg.clone();
     cli_cfg.paths.data_dir = h.root.join("other-data").display().to_string();
     assert_ne!(cli_cfg.data_dir().unwrap(), h.cfg.data_dir().unwrap());
     let cli_trees = Trees::new(&cli_cfg, h.git.clone()).unwrap();
     let root = cli_trees.layout().root().to_path_buf();
-    let mut cli = tokio::spawn(async move { FileLock::registry(&root, key).await.unwrap() });
+    let cli = tokio::spawn(async move { FileLock::registry(&root, key).await.unwrap() });
+    // The report holds the real registry lock, so the CLI's patient retries cannot take
+    // it however far the virtual clock runs.
+    settle(Duration::from_millis(200)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut cli)
-            .await
-            .is_err()
+        !cli.is_finished(),
+        "the CLI removal waits while the report holds the registry write"
     );
     h.bus.release_tree_merges();
-    let held = tokio::time::timeout(Duration::from_secs(5), cli)
-        .await
-        .unwrap()
-        .unwrap();
+    paused_until("the CLI took the registry lock", || cli.is_finished()).await;
+    let held = cli.await.unwrap();
     let task = TaskKey {
         repo: "demo".into(),
         issue: 41,
@@ -200,12 +200,12 @@ async fn cli_removal_waits_for_report_before_deregistering() {
     h.bus.tree_del(key).await.unwrap();
     drop(held);
     assert!(!h.bus.trees().contains_key(key));
-    stop(tx, j).await;
+    stop_paused(tx, j).await;
 }
 
 /// A CLI holding the second tree's file lock removes it after the report lists it.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn report_checks_tree_after_taking_registry_file_lock() {
     use hgl_ai_tree::Registry;
 
@@ -252,7 +252,7 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
         let bridge = bridge.clone();
         tokio::spawn(async move { bridge.report(None).await })
     };
-    eventually("report waits on the second tree's file lock", || {
+    paused_until("report waits on the second tree's file lock", || {
         crate::lock(&bridge.registry)
             .get(key)
             .is_some_and(|m| m.try_lock().is_err())
@@ -266,10 +266,11 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
     trees.remove(&seat("w1"), &task, false).unwrap().unwrap();
     h.bus.tree_del(key).await.unwrap();
     drop(held);
-    tokio::time::timeout(Duration::from_secs(5), reporting)
-        .await
-        .unwrap()
-        .unwrap();
+    paused_until("the report finishes once the lock is released", || {
+        reporting.is_finished()
+    })
+    .await;
+    reporting.await.unwrap();
     assert!(h.bus.trees().contains_key("build-1.w1.demo-41"));
     assert!(
         !h.bus.trees().contains_key(key),
