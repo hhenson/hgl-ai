@@ -240,6 +240,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
             recipe_rev: None,
             keep_going: false,
             verdict: Some(name.into()),
+            full: false,
             reply_to: hgl_ai_proto::build::reply_seat(&id).unwrap(),
             notify: None,
             requester: "controller".into(),
@@ -348,10 +349,12 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 1,
         free_gb: None,
         toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        outgoing: None,
     };
     r.b.builder_put(&parked).await.unwrap();
     for (label, until, why) in [
@@ -434,6 +437,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         recipe_rev: None,
         keep_going: false,
         verdict: Some(r.name.into()),
+        full: false,
         reply_to: hgl_ai_proto::build::reply_seat("20261127-120000-ffffff").unwrap(),
         notify: None,
         requester: "controller".into(),
@@ -681,6 +685,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
             head: r.head.clone(),
             base: Some(r.m1.clone()),
             verdict,
+            full: false,
             steps: None,
             keep_going: false,
             recipe_rev: None,

@@ -20,6 +20,7 @@ hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
 hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
 hgl-ai tree list [--stale]              task worktrees
+hgl-ai tree set-branch TREE BRANCH     operator: a tree the bridge holds as stale, its checkout on another pushed branch
 hgl-ai cap SIZE --time DUR -- CMD ...   run CMD under a memory and time cap
 hgl-ai cap SIZE --time DUR --no-address-limit -- CMD ...   the same for sanitizer runs (ASan, TSan)
 hgl-ai ask --title T --priority p1|p2|p3 [--issue R#N] [--context-file F] \
@@ -42,11 +43,18 @@ The controller also uses:
 ```
 hgl-ai note wait SEAT [--timeout DUR]   block, print, ack
 hgl-ai note peek SEAT                   print what is not acked yet; takes nothing
+hgl-ai note resend --seat SEAT --seq N  send a dead-lettered note again, once (--since STAMP: every one since)
 hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
 hgl-ai screen rule retire ID            retire a rule and keep its history
 hgl-ai screen rule list                 list active, expired and retired rules
 hgl-ai screen rule show ID              display one rule
 hgl-ai screen log [--since SEQ]         decisions after the original note sequence
+hgl-ai hold set --host H | --seat S ... | --all --reason R
+                                        dispatch hold: the bridges deliver no notes and start
+                                        no turns for those seats (the controller only when
+                                        named); queued notes wait, in order
+hgl-ai hold clear ID ... | --host H --seat S ... | --all   deliver what it kept
+hgl-ai hold list                        the holds and each held seat's queued notes
 hgl-ai state put KEY VALUE|- [--if-revision N]
 hgl-ai state append KEY LINE|-
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
@@ -125,6 +133,11 @@ Use the JSON body below for `receipt`.
 - Prefer `gh api repos/OWNER/REPO/issues/N` or `pulls/N` for seat reads.
   These use the REST allowance and leave GraphQL points for reviews and gates.
 - While `hgl-ai state get hold` has a value, defer every GitHub call that can wait.
+  That is the forge rate-limit hold; the dispatch hold is `hgl-ai hold`.
+- A dispatch hold (an operator's stop, for maintenance) is set with `hgl-ai hold set`,
+  never by withholding notes: notes already queued would still be delivered. A turn
+  running when it is set may finish; one killed under it is not redelivered until
+  `hgl-ai hold clear`. `hgl-ai bridge status` shows held seats and their queued notes.
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
   comment, posted once by the sender. No other GitHub comments for them.
@@ -155,7 +168,7 @@ time with `hgl-ai gh land`, which checks the receipt and rewrites `main`,
 appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
 `hgl_core` or `hgl-compiler` merge. A note starting `[bridge] Dead letter:`
 quotes a note that failed five times and was dropped: fix the cause, then send
-it again.
+it again with `hgl-ai note resend --seat SEAT --seq N`.
 
 Headless runbook: one versioned document in hub state, `controller.runbook`
 (the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md

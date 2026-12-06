@@ -96,10 +96,6 @@ impl Cmd {
         self.output_limit = limit;
         self
     }
-    #[cfg(test)]
-    pub(crate) fn output_limit(&self) -> u64 {
-        self.output_limit
-    }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
         self

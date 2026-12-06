@@ -7,7 +7,8 @@ impl<B: BusApi> Bridge<B> {
     /// that tree's turn. While the gate is closed (ROLE-18, ROLE-19) a note that would make
     /// a new tree stays held in `pending`, kept alive, until it opens: an `assign` under
     /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
-    /// Nothing starts during a quota hold.
+    /// Nothing starts during a quota hold, or while the dispatch hold covers the seat
+    /// (hgl-ai#1154), read again right before a turn starts.
     pub(super) async fn start_next(
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
@@ -20,6 +21,10 @@ impl<B: BusApi> Bridge<B> {
         let now = Instant::now();
         self.back_to_primary(seat).await;
         if lock(&seat.quota_until).is_some_and(|t| t > now) {
+            return None;
+        }
+        // Held: read again only once stale.
+        if st.hold.held() && self.hold_check(seat, st, false).await {
             return None;
         }
         let mut plans: Vec<turn::Plan> = st
@@ -142,6 +147,9 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let idx = best?.0;
+        if self.hold_check(seat, st, true).await {
+            return None;
+        }
         let hold = self.bus.state_get("hold").await.ok().flatten();
         let mode = self.bus.state_get("mode").await.ok().flatten();
         // The signal writer and this dispatch commit share the watch lock. A
@@ -266,9 +274,11 @@ impl<B: BusApi> Bridge<B> {
                     target: "hgl_ai_bridge",
                     seat = %seat.name(), "turn task failed: {e}"
                 );
-                return self
-                    .failed(seat, st, &ds, &format!("the turn task failed: {e}"))
-                    .await;
+                let why = format!("the turn task failed: {e}");
+                if self.hold_returned(seat, st, &ds, &why).await {
+                    return;
+                }
+                return self.failed(seat, st, &ds, &why).await;
             }
         };
         let seqs: Vec<u64> = ds.iter().map(|d| d.seq()).collect();
@@ -420,7 +430,13 @@ impl<B: BusApi> Bridge<B> {
                 );
                 self.release(seat, st, releases).await;
             }
-            Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
+            // A turn killed or failing under the dispatch hold spends no delivery: its
+            // notes wait for the clear (hgl-ai#1154).
+            Outcome::Failed(msg) => {
+                if !self.hold_returned(seat, st, &ds, &msg).await {
+                    self.failed(seat, st, &ds, &msg).await;
+                }
+            }
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
             Outcome::Busy(who) => {
                 // Another process holds the task's turn lock: wait, do not start a second turn.

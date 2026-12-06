@@ -13,6 +13,7 @@ pub mod bus;
 mod cleanup;
 pub mod disk;
 mod disk_alert;
+mod dispatch_hold;
 mod ended;
 mod failures;
 pub mod holder;
@@ -93,6 +94,9 @@ pub struct Options {
     pub quota_retry: Duration,
     /// Retry of a note whose end the hub could not answer or record (`HGL_ENDED`).
     pub hub_retry: Duration,
+    /// How often a held seat reads the dispatch hold again (hgl-ai#1154); also how stale
+    /// a delivery's view of it may be.
+    pub hold_poll: Duration,
     /// How long a seat stays on a fallback binding before it tries its primary again.
     pub failover_cooldown: Duration,
     /// Retry of a tree whose removal on `landed` or `closed` failed.
@@ -140,6 +144,7 @@ impl Options {
             prep_retry: Duration::from_secs(60),
             quota_retry: Duration::from_secs(600),
             hub_retry: Duration::from_secs(15),
+            hold_poll: Duration::from_secs(15),
             failover_cooldown: cfg.failover_cooldown(),
             cleanup_retry: Duration::from_secs(300),
             busy_retry: Duration::from_secs(30),
@@ -333,6 +338,8 @@ struct SeatRt {
     failed_over_at: Mutex<Option<Instant>>,
     /// The turn running now, for the heartbeat, with the id of its [`TurnMark`].
     turn: Mutex<Option<(u64, SeatTurn)>>,
+    /// The dispatch hold on the seat as the seat loop last saw it, for the heartbeat.
+    held: Mutex<Option<hgl_ai_proto::SeatHeld>>,
 }
 
 /// Marks of turns started, for [`TurnMark`].
@@ -408,6 +415,7 @@ impl SeatRt {
             quota_until: Mutex::new(None),
             failed_over_at: Mutex::new(None),
             turn: Mutex::new(None),
+            held: Mutex::new(None),
         }
     }
     /// The predecessor may still be writing these when its successor starts.
@@ -463,6 +471,10 @@ struct SeatState<D> {
     deferred: Vec<(Arc<D>, Instant)>,
     /// Failed preparations in a row, per target: the retry backs off.
     prep_failures: HashMap<Target, u32>,
+    /// The dispatch hold as last read (hgl-ai#1154).
+    hold: dispatch_hold::HoldView,
+    /// Deliveries in `deferred` for the hold, not yet looked at: later ones queue behind.
+    hold_deferred: std::collections::BTreeSet<u64>,
 }
 
 impl<D> SeatState<D> {
@@ -477,6 +489,8 @@ impl<D> SeatState<D> {
             busy: HashMap::new(),
             deferred: Vec::new(),
             prep_failures: HashMap::new(),
+            hold: Default::default(),
+            hold_deferred: Default::default(),
         }
     }
 }
@@ -882,7 +896,9 @@ impl<B: BusApi> Bridge<B> {
         let mut forced = false;
         let mut caught_up = false;
         let mut sync_pending = false;
-        // Removals owed from before (a restart) are tried at once.
+        // Removals owed from before (a restart) are tried at once, after the inbox has
+        // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
+        // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
@@ -969,7 +985,9 @@ impl<B: BusApi> Bridge<B> {
             }
             let wake = if !stopping && st.running.is_none() && !st.pending.is_empty() {
                 let quota = *lock(&seat.quota_until);
-                st.busy.values().copied().chain(quota).min()
+                // A past one is read again by start_next, once caught up.
+                let hold = st.hold.recheck_at().filter(|at| *at > Instant::now());
+                st.busy.values().copied().chain(quota).chain(hold).min()
             } else {
                 None
             };
@@ -1032,8 +1050,17 @@ impl<B: BusApi> Bridge<B> {
                 _ = tokio::time::sleep_until(release_due.unwrap_or_else(Instant::now)), if release_due.is_some() => {
                     self.tick_release_retry(seat, &mut st).await;
                 }
+                // A note newer than the end retires the removal (hgl-ai#872); one still
+                // in the stream or the channel cannot be seen before the inbox hands it
+                // over, so a pass asks for the drain first and removes nothing before it
+                // (start_next's idiom: caught up and the channel empty).
                 _ = tokio::time::sleep_until(cleanup_at), if owed && !stopping => {
                     if *control.borrow() != RunState::Serving {
+                        continue;
+                    }
+                    if !caught_up || !rx.is_empty() {
+                        let _ = sync_tx.send(());
+                        cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
                     }
                     self.retry_cleanup(seat, &mut st).await;
@@ -1077,6 +1104,17 @@ impl<B: BusApi> Bridge<B> {
 
 /// The first line of a dead letter's body.
 const DEAD_LETTER: &str = "[bridge] Dead letter:";
+
+/// The seat and stream sequence of the note a dead letter dropped, read from its body
+/// (`[bridge] Dead letter: <host>/<seat>: note seq <N> (…`); `None` for any other note.
+/// `hgl-ai note resend` finds the notes to send again with it (hgl-ai#1084).
+pub fn dead_letter_of(body: &str) -> Option<(Seat, u64)> {
+    let rest = body.strip_prefix(DEAD_LETTER)?.trim_start();
+    let (place, rest) = rest.split_once(": note seq ")?;
+    let (_, seat) = place.rsplit_once('/')?;
+    let seq = rest.split(' ').next()?.parse().ok()?;
+    Some((Seat::new(seat).ok()?, seq))
+}
 
 /// One handle per note, the newest of a redelivered one, in order.
 fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {

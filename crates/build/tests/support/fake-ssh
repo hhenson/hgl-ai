@@ -2,14 +2,22 @@
 # A stand-in for ssh in tests: runs the remote command on this host, as the remote would.
 # The host alias is a directory that holds the remote's state:
 #   down    present: the remote is unreachable (commands exit 255, the master ends)
-#   master  the master connection's pid while it runs
+#   master  the newest master connection's pid while it runs
 #   log     one line per remote command
+#   lan-down  present: a master dialled at an address (-o HostName=) does not come up
+#   dials   one line per master: the address it dialled, or `alias`
+# Each master belongs to its control socket (the file holds its pid), as with OpenSSH:
+# two processes' masters to one remote are independent.
 ctl=
 master=
 socket=
+hostname=
 while [ $# -gt 0 ]; do
   case $1 in
-    -o) case $2 in ControlPath=*) socket=${2#ControlPath=} ;; esac; shift 2 ;;
+    -o) case $2 in
+          ControlPath=*) socket=${2#ControlPath=} ;;
+          HostName=*) hostname=${2#HostName=} ;;
+        esac; shift 2 ;;
     -O) ctl=$2; shift 2 ;;
     -N) master=1; shift ;;
     --) shift; break ;;
@@ -24,28 +32,44 @@ if [ -e "$state/down" ]; then
   echo "ssh: connect to host $alias port 22: Connection refused" >&2
   exit 255
 fi
+# Forget the newest master's pid when it is master $1.
+forget() {
+  if [ "$(cat "$state/master" 2>/dev/null)" = "$1" ]; then rm -f "$state/master"; fi
+}
 case $ctl in
   check)
-    if [ -e "$state/master" ] && kill -0 "$(cat "$state/master")" 2>/dev/null; then exit 0; fi
+    if [ -s "$socket" ] && kill -0 "$(cat "$socket")" 2>/dev/null; then exit 0; fi
     echo "Control socket connect: No such file or directory" >&2
     exit 255 ;;
   exit)
-    if [ -e "$state/master" ]; then kill "$(cat "$state/master")" 2>/dev/null; rm -f "$state/master" "$socket"; fi
+    if [ -s "$socket" ]; then
+      pid=$(cat "$socket")
+      kill "$pid" 2>/dev/null
+      rm -f "$socket"
+      forget "$pid"
+    fi
     exit 0 ;;
 esac
 if [ -n "$master" ]; then
+  echo "${hostname:-alias}" >> "$state/dials"
+  if [ -n "$hostname" ] && [ -e "$state/lan-down" ]; then
+    echo "ssh: connect to host $hostname port 22: Connection timed out" >&2
+    exit 255
+  fi
   echo $$ > "$state/master"
-  : > "$socket"
-  trap 'rm -f "$state/master" "$socket"; exit 0' TERM
+  echo $$ > "$socket"
+  trap 'rm -f "$socket"; forget $$; exit 0' TERM
   while [ ! -e "$state/down" ]; do sleep 0.05; done
-  rm -f "$state/master" "$socket"
+  rm -f "$socket"
+  forget $$
   echo "Connection to $alias closed by remote host." >&2
   exit 255
 fi
 printf '%s\n' "$*" >> "$state/log"
-# A session runs over the master it started with: when another master has replaced it,
-# the session is gone, as with ssh's control master.
-m0=$(cat "$state/master" 2>/dev/null)
+# A session runs over the master of its control socket: when that master has ended or
+# another has replaced it, the session is gone, as with ssh's control master.
+m0=
+case $socket in ''|none) ;; *) m0=$(cat "$socket" 2>/dev/null) ;; esac
 unset CARGO_BUILD_BUILD_DIR
 sh -c "$*" &
 pid=$!
@@ -55,8 +79,8 @@ while kill -0 "$pid" 2>/dev/null; do
     exit 255
   fi
   if [ -n "$m0" ]; then
-    m=$(cat "$state/master" 2>/dev/null)
-    if [ -n "$m" ] && [ "$m" != "$m0" ]; then
+    m=$(cat "$socket" 2>/dev/null)
+    if [ "$m" != "$m0" ]; then
       echo "Connection to $alias closed by remote host." >&2
       exit 255
     fi

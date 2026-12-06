@@ -3,6 +3,12 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// The shortest value treated as a secret (hgl-ai#1129): a shorter one carries no
+/// meaningful entropy, and masking its literal corrupts ordinary output — a flag like
+/// `CLAUDE_CODE_ATTRIBUTION_HEADER=0` redacted every `0`, session ids included.
+/// The bridge's `Masker` refuses values under this length alike.
+pub const MIN_SECRET_BYTES: usize = 8;
+
 #[derive(Clone)]
 pub struct ProviderEnv {
     values: BTreeMap<String, String>,
@@ -21,7 +27,7 @@ impl ProviderEnv {
     pub fn secrets(&self) -> impl Iterator<Item = &str> {
         self.entries()
             .filter(|(k, v)| {
-                !v.is_empty()
+                v.len() >= MIN_SECRET_BYTES
                     && (k.ends_with("_TOKEN")
                         || k.ends_with("_KEY")
                         || k.ends_with("_SECRET")
@@ -352,6 +358,33 @@ mod tests {
         assert!(load(&env, &[]).is_err());
         write(&state, "CLAUDE_CODE_OAUTH_TOKEN=fixture-oauth-token\n");
         assert!(load(&env, &[]).is_err());
+    }
+
+    /// hgl-ai#1129: a one-character flag value with a secret-shaped key
+    /// (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`) is not a credential and must not reach the
+    /// bridge's masker, where it would redact every `0` in the turn's output.
+    #[test]
+    fn short_secret_shaped_values_are_not_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("provider.env");
+        std::fs::write(
+            &path,
+            format!(
+                "ANTHROPIC_BASE_URL=https://example.invalid\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CODE_ATTRIBUTION_HEADER=0\nCLAUDE_CUSTOM_HEADER_KEY=short7c\nCLAUDE_CONFIG_DIR={}\n",
+                state.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = load(&path, &[]).expect("a short flag value loads");
+        assert_eq!(
+            loaded.secrets().collect::<Vec<_>>(),
+            ["fake-token-123456789"],
+            "values under {MIN_SECRET_BYTES} bytes are not secrets"
+        );
     }
 
     #[test]

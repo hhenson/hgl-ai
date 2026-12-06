@@ -21,6 +21,7 @@ use base64::Engine as _;
 use hgl_ai_proto::build::Platform;
 use sha2::{Digest, Sha256};
 
+pub use super::route::Dial;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
     Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job,
@@ -44,6 +45,28 @@ const PID_MARK: &[u8] = b"hgl-ai-pid ";
 /// keeps its startup environment and non-interactive sessions may omit User `PATH`
 /// entries where `rustup` installs Cargo.
 const PS_REFRESH_PATH: &str = "& { $p = New-Object System.Collections.Generic.List[string]; $c = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cargo\\bin' }; foreach ($v in @($env:PATH) + @(foreach ($t in 'Machine','User') { try { [Environment]::GetEnvironmentVariable('Path', $t) } catch {} }) + @(if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c })) { foreach ($e in ($v -split ';')) { if ($e -and $p -notcontains $e) { $p.Add($e) } } }; $env:PATH = $p -join ';' }";
+
+/// Removes a file or a directory tree without following a reparse point at any depth
+/// (hgl-ai#1181): `Remove-Item -Recurse` deletes through a junction or a symlink nested
+/// inside the tree (PowerShell/PowerShell#26913), so a directory is enumerated one level
+/// at a time, which lists a link without entering it, and any link is deleted as the
+/// link (`[IO.Directory]::Delete(..., $false)` or `[IO.File]::Delete`). Read-only files
+/// and directories have the attribute cleared, as `Remove-Item -Force` did.
+const PS_REMOVE_TREE: &str = r#"function Remove-HglTree($i) {
+if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }
+return
+}
+if ($i.PSIsContainer) {
+foreach ($c in @(Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop)) { Remove-HglTree $c }
+if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }
+[IO.Directory]::Delete($i.FullName, $false)
+} else {
+if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }
+[IO.File]::Delete($i.FullName)
+}
+}
+"#;
 
 /// The remote's shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +183,19 @@ impl Dialect {
         }
     }
 
+    /// A directory itself, not a link (or junction) to one.
+    pub fn is_dir(self, p: &str) -> String {
+        match self {
+            Dialect::PowerShell => format!(
+                "$i = Get-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue; \
+                 if ($i -and $i.PSIsContainer -and -not ($i.Attributes -band \
+                 [IO.FileAttributes]::ReparsePoint)) {{ exit 0 }} else {{ exit 1 }}",
+                self.quote(p)
+            ),
+            Dialect::Posix => format!("test -d {0} && test ! -L {0}", self.quote(p)),
+        }
+    }
+
     pub fn mkdirs(self, p: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
@@ -170,12 +206,18 @@ impl Dialect {
         }
     }
 
+    /// Removes `p`. A reparse point (a junction or a symlink) at any depth is removed as
+    /// the link it is: `Remove-Item -Recurse` would delete through a nested one
+    /// (hgl-ai#1160, hgl-ai#1181).
     pub fn remove(self, p: &str) -> String {
         match self {
-            Dialect::PowerShell => format!(
-                "if (Test-Path -LiteralPath {0}) {{ Remove-Item -LiteralPath {0} -Recurse -Force -ErrorAction Stop }}",
-                self.quote(p)
-            ),
+            Dialect::PowerShell => {
+                let p = self.quote(p);
+                format!(
+                    "{PS_REMOVE_TREE}$root = Get-Item -LiteralPath {p} -Force -ErrorAction SilentlyContinue
+if ($root) {{ try {{ Remove-HglTree $root }} catch {{ Write-Error $_; exit 1 }} }}"
+                )
+            }
             Dialect::Posix => format!("rm -rf {}", self.quote(p)),
         }
     }
@@ -218,16 +260,21 @@ impl Dialect {
     }
 
     fn cache_slots(self, path: &str) -> String {
+        self.dirs(path, "cache-*")
+    }
+
+    /// The names of the directories in `path` matching `pattern` (a literal glob).
+    fn dirs(self, path: &str, pattern: &str) -> String {
         let p = self.quote(path);
         match self {
             Dialect::PowerShell => format!(
                 "if (!(Test-Path -LiteralPath {p} -ErrorAction Stop)) {{ exit 0 }}\n\
-                 Get-ChildItem -LiteralPath {p} -Directory -Force -Filter 'cache-*' -ErrorAction Stop | ForEach-Object {{ $_.Name }}"
+                 Get-ChildItem -LiteralPath {p} -Directory -Force -Filter '{pattern}' -ErrorAction Stop | ForEach-Object {{ $_.Name }}"
             ),
             Dialect::Posix => format!(
                 "if [ ! -e {p} ]; then exit 0; fi\n\
                  cd {p} || exit 1\n\
-                 find . ! -name . -prune -type d -name 'cache-*' -exec printf '%s\\0' {{}} +"
+                 find . ! -name . -prune -type d -name '{pattern}' -exec printf '%s\\0' {{}} +"
             ),
         }
     }
@@ -385,11 +432,22 @@ struct ConnState {
 
 /// The proxy's connection to one remote: an OpenSSH master (`ControlMaster`) that this
 /// process starts, checks and closes; every command goes through its control socket.
+///
+/// The socket is this connection's own (`<label>.<tag>.sock`, or `<tag>` where that is
+/// too long; the tag names the process and connection): during a handover the outgoing and
+/// incoming builders each run a master and never check, close or unlink the other's
+/// (hgl-ai#1122). `<label>.sock` links to the socket of the lane's owner for borrowers;
+/// a connection whose lane was handed over ([`Conn::retire_link`]) leaves it alone.
 pub struct Conn {
     pub label: String,
     alias: String,
     program: PathBuf,
     socket: PathBuf,
+    /// The stable name borrowers use, linked to an owner's socket while its master runs.
+    link: Option<PathBuf>,
+    /// The lane went to another process: this connection no longer links or unlinks
+    /// `link`. Held while it does, so a retirement waits for a link change in progress.
+    retired: Mutex<bool>,
     dir: PathBuf,
     log: PathBuf,
     dialect: Dialect,
@@ -401,6 +459,8 @@ pub struct Conn {
     generation: std::sync::atomic::AtomicU64,
     state: Mutex<ConnState>,
     reachable: tokio::sync::watch::Sender<bool>,
+    /// Chooses the master's path (hgl-ai#1159); none: the alias as configured.
+    router: std::sync::OnceLock<Arc<super::route::Router>>,
 }
 
 impl Conn {
@@ -437,13 +497,18 @@ impl Conn {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         let runtime = runtime.filter(|p| !p.as_os_str().is_empty());
-        let socket = if !owned
+        let (socket, link) = if !owned
             && runtime.is_none()
             && dir.join(format!("{label}.sock")).as_os_str().len() > socket_limit()
         {
-            PathBuf::new()
+            (PathBuf::new(), None)
+        } else if owned {
+            (
+                claim_socket(dir, label, runtime)?,
+                control_socket(dir, label, runtime).ok(),
+            )
         } else {
-            control_socket(dir, label, runtime)?
+            (control_socket(dir, label, runtime)?, None)
         };
         let (tx, _) = tokio::sync::watch::channel(false);
         Ok(Arc::new(Conn {
@@ -452,6 +517,8 @@ impl Conn {
             program,
             log: dir.join(format!("{label}.log")),
             socket,
+            link,
+            retired: Mutex::new(false),
             dir: dir.to_path_buf(),
             dialect,
             owned,
@@ -462,11 +529,23 @@ impl Conn {
                 reason: Some("not connected yet".into()),
             }),
             reachable: tx,
+            router: std::sync::OnceLock::new(),
         }))
     }
 
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The ssh alias this connection dials.
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    /// Let `router` choose the path of each master this connection starts (a LAN
+    /// endpoint or Tailscale, hgl-ai#1159). Set once; a later call is ignored.
+    pub fn route_via(&self, router: Arc<super::route::Router>) {
+        let _ = self.router.set(router);
     }
 
     /// A connection that borrows the proxy's master if it runs, else connects directly.
@@ -641,6 +720,12 @@ impl Conn {
 
     /// Start the master (after closing a stale one) and wait until it answers.
     pub fn connect(&self) -> Result<(), String> {
+        self.connect_via(&Dial::Alias)
+    }
+
+    /// [`Conn::connect`], with the master dialling `dial`. A borrower never starts a
+    /// master, so it ignores `dial`.
+    pub fn connect_via(&self, dial: &Dial) -> Result<(), String> {
         if !self.owned {
             return if self.answers() {
                 self.set(true, None);
@@ -665,7 +750,10 @@ impl Conn {
             "ConnectTimeout=15".into(),
             "ServerAliveInterval=5".into(),
             "ServerAliveCountMax=3".into(),
-        ] {
+        ]
+        .into_iter()
+        .chain(dial.opts())
+        {
             c.arg("-o").arg(o);
         }
         c.args(["-N", "-T"])
@@ -695,6 +783,7 @@ impl Conn {
                 return Err(why);
             }
             if self.control("check") && self.answers() {
+                self.publish_link();
                 self.set(true, None);
                 return Ok(());
             }
@@ -707,6 +796,41 @@ impl Conn {
         }
     }
 
+    /// The lane of this connection went to another builder process (a handover): from now
+    /// on only that process points `<label>.sock` at its master; this one never changes it.
+    pub fn retire_link(&self) {
+        *self.retired.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Point the borrowers' name at this process's socket (replacing it atomically), while
+    /// this process owns the lane.
+    fn publish_link(&self) {
+        let Some(link) = &self.link else { return };
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if *retired {
+            return;
+        }
+        let mut tmp = link.clone().into_os_string();
+        // This connection's own socket name: no other live connection writes this file.
+        tmp.push(".");
+        tmp.push(self.socket.file_name().unwrap_or_default());
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::os::unix::fs::symlink(&self.socket, &tmp)
+            .and_then(|()| std::fs::rename(&tmp, link))
+        {
+            tracing::warn!(
+                "linking {} to {}: {e}",
+                link.display(),
+                self.socket.display()
+            );
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Close this process's own master and remove its socket, and the borrowers' link
+    /// while it still names it. Another process's master is never touched.
     fn stop_master(&self) {
         if self.socket.exists() || self.lock().master.is_some() {
             let _ = self.control("exit");
@@ -716,6 +840,14 @@ impl Conn {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&self.socket);
+        let retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        // Only the lane's owner changes the link: no other process replaces it meanwhile.
+        if !*retired
+            && let Some(link) = &self.link
+            && std::fs::read_link(link).is_ok_and(|to| to == self.socket)
+        {
+            let _ = std::fs::remove_file(link);
+        }
     }
 
     /// Close the master connection.
@@ -774,6 +906,91 @@ fn control_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::R
     Ok(socket)
 }
 
+/// Base-36 digits: socket names are short and case-insensitive file systems keep them apart.
+const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Owned sockets of this process's live connections (hgl-ai#1122): a slot is reused only
+/// once the connection that held it has dropped.
+static CLAIMED: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// The tag of slot `slot` of this process: its PID in five base-36 digits (any Linux or
+/// macOS PID) and the slot in `width` base-36 digits. Unique among the processes of the
+/// host (a fixed-width PID first); no dot, so it never looks like another file here.
+fn owner_tag(slot: usize, width: u32) -> String {
+    let mut tag = format!("{:0>5}", base36(std::process::id()));
+    for i in (0..width).rev() {
+        tag.push(DIGITS[slot / DIGITS.len().pow(i) % DIGITS.len()] as char);
+    }
+    tag
+}
+
+/// The slot digits a bare tag has room for in `dir` (one to three): every label whose
+/// `<label>.sock` fits there shares this width, so labels of two or more characters
+/// share at least 36² names and one-character labels (36 of them at most) 36.
+fn slot_width(dir: &Path) -> u32 {
+    let room = socket_limit().saturating_sub(dir.as_os_str().len() + 1);
+    room.saturating_sub(5).clamp(1, 3) as u32
+}
+
+/// A socket for a new owned connection to `label`: the first slot no live connection of
+/// this process holds at that path. Its name stays within the budget [`own_socket`]
+/// states, however many connections came before.
+fn claim_socket(dir: &Path, label: &str, runtime: Option<&Path>) -> std::io::Result<PathBuf> {
+    let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    let width = slot_width(dir);
+    let slots = DIGITS.len().pow(width);
+    for slot in 0..slots {
+        let socket = own_socket(dir, label, &owner_tag(slot, width), runtime)?;
+        if claimed.insert(socket.clone()) {
+            return Ok(socket);
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "{label}: this process already holds {slots} connections there"
+    )))
+}
+
+/// Give back a socket [`claim_socket`] returned.
+fn release_socket(socket: &Path) {
+    CLAIMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(socket);
+}
+
+/// An owned connection's socket: `<label>.<tag>.sock` where it fits, else `<tag>` (its
+/// slot width fits wherever `<label>.sock` does), else in the private runtime directory
+/// as [`control_socket`] does.
+fn own_socket(
+    dir: &Path,
+    label: &str,
+    tag: &str,
+    runtime: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    for name in [format!("{label}.{tag}.sock"), tag.to_string()] {
+        let socket = dir.join(name);
+        if socket.as_os_str().len() <= socket_limit() {
+            return Ok(socket);
+        }
+    }
+    control_socket(dir, &format!("{label}.{tag}"), runtime)
+}
+
+fn base36(mut n: u32) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(digits[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).expect("ASCII")
+}
+
 fn socket_limit() -> usize {
     // OpenSSH appends a dot and 16 random characters before bind, plus NUL.
     // SAFETY: zero is a valid sockaddr_un value; only the array length is read.
@@ -795,6 +1012,9 @@ impl Drop for Conn {
         if let Some(mut c) = self.lock().master.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if self.owned {
+            release_socket(&self.socket);
         }
     }
 }
@@ -820,20 +1040,28 @@ pub async fn supervise(
             backoff = Duration::from_secs(2);
             every
         } else {
-            let c = conn.clone();
-            match tokio::task::spawn_blocking(move || c.connect()).await {
-                Ok(Ok(())) => {
-                    tracing::info!(remote = %conn.label, "connected");
+            let connected = match conn.router.get() {
+                Some(r) => r.connect(&conn).await,
+                None => {
+                    let c = conn.clone();
+                    tokio::task::spawn_blocking(move || c.connect().map(|()| "ssh alias".into()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()))
+                }
+            };
+            match connected {
+                Ok(path) => {
+                    // The chosen path: logged at info by default (docs/lan-paths.md).
+                    tracing::info!(target: "hgl_ai_build::exec::route", remote = %conn.label, "connected: {path}");
                     backoff = Duration::from_secs(2);
                     every
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     tracing::warn!(remote = %conn.label, "unreachable: {e}; retrying in {backoff:?}");
                     let w = backoff;
                     backoff = (backoff * 2).min(Duration::from_secs(300));
                     w
                 }
-                Err(_) => backoff,
             }
         };
         tokio::select! {
@@ -1017,6 +1245,26 @@ impl ShellExecutor {
         }
     }
 
+    /// Run a [`Dialect::dirs`] listing of `dir`: the directory names.
+    fn list_dirs(&self, listing: &str, dir: &str) -> Result<Vec<String>, HostError> {
+        let out = self.exec(listing, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "listing {dir}: {}",
+                last_line(out.stderr.as_bytes())
+            )));
+        }
+        Ok(match self.dialect {
+            Dialect::Posix => out
+                .stdout
+                .split('\0')
+                .filter_map(|name| name.strip_prefix("./"))
+                .map(str::to_string)
+                .collect(),
+            Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
+        })
+    }
+
     fn kill_orphans(&self) -> Result<(), HostError> {
         let pids = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
         for (n, pid) in pids.iter().enumerate() {
@@ -1139,6 +1387,9 @@ impl HostOps for Ssh {
 
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(self.exec(&self.dialect.exists(path), SHORT)?.ok)
+    }
+    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
+        Ok(self.exec(&self.dialect.is_dir(path), SHORT)?.ok)
     }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         let o = self.exec(&self.dialect.mkdirs(path), SHORT)?;
@@ -1453,30 +1704,25 @@ impl Executor for Ssh {
         remove_job(self, ws)
     }
 
-    fn clean_all(&self) -> Result<(), HostError> {
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
         self.kill_orphans()?;
-        self.remove(&format!("{}/jobs", self.work_dir))
+        let jobs = format!("{}/jobs", self.work_dir);
+        if keep.is_empty() {
+            return self.remove(&jobs);
+        }
+        // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
+        for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
+            if !keep.contains(&name) {
+                self.remove(&format!("{jobs}/{name}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
         let dir = self.cargo_cache_dir();
-        let out = self.exec(&self.dialect.cache_slots(&dir), SHORT)?;
-        if !out.ok {
-            return Err(HostError::Failed(format!(
-                "listing Cargo cache {dir}: {}",
-                last_line(out.stderr.as_bytes())
-            )));
-        }
-        Ok(match self.dialect {
-            Dialect::Posix => out
-                .stdout
-                .split('\0')
-                .filter_map(|name| name.strip_prefix("./"))
-                .map(str::to_string)
-                .collect(),
-            Dialect::PowerShell => out.stdout.lines().map(str::to_string).collect(),
-        })
+        self.list_dirs(&self.dialect.cache_slots(&dir), &dir)
     }
 
     fn cargo_cache_path(&self, slot: &str) -> String {
@@ -1552,6 +1798,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn is_dir_refuses_a_link() {
+        assert_eq!(
+            Dialect::Posix.is_dir("/w/a b/src"),
+            "test -d '/w/a b/src' && test ! -L '/w/a b/src'"
+        );
+        let ps = Dialect::PowerShell.is_dir("C:/w/src");
+        assert!(
+            ps.contains("Get-Item -LiteralPath 'C:/w/src' -Force"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains("PSIsContainer") && ps.contains("ReparsePoint"),
+            "{ps}"
+        );
+    }
+
+    /// hgl-ai#1160, hgl-ai#1181: a reparse point (a junction or a symlink) anywhere in
+    /// the tree is removed as the link itself. PowerShell 5.1's `Remove-Item -Recurse`
+    /// deletes through a nested one, so the script does its own recursion over an
+    /// enumeration that never descends.
+    #[test]
+    fn remove_deletes_a_reparse_point_as_the_link_at_any_depth() {
+        let p = "C:/w/jobs/1/build";
+        let ps = Dialect::PowerShell.remove(p);
+        assert!(
+            ps.contains("$root = Get-Item -LiteralPath 'C:/w/jobs/1/build' -Force"),
+            "{ps}"
+        );
+        // The same check guards the path itself and every entry found below it.
+        assert!(
+            ps.contains("if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)"),
+            "{ps}"
+        );
+        assert!(
+            ps.contains(
+                "if ($i.PSIsContainer) { [IO.Directory]::Delete($i.FullName, $false) } else { [IO.File]::Delete($i.FullName) }"
+            ),
+            "{ps}"
+        );
+        // One level at a time: `Get-ChildItem` without `-Recurse` lists a junction or
+        // symlink without entering it, and each entry goes through the check above.
+        assert!(
+            ps.contains(
+                "foreach ($c in @(Get-ChildItem -LiteralPath $i.FullName -Force -ErrorAction Stop)) { Remove-HglTree $c }"
+            ),
+            "{ps}"
+        );
+        assert!(!ps.contains("-Recurse"), "{ps}");
+        assert!(!ps.contains("Remove-Item"), "{ps}");
+        assert!(ps.contains("catch { Write-Error $_; exit 1 }"), "{ps}");
+        assert_eq!(
+            Dialect::Posix.remove(p),
+            "rm -rf 'C:/w/jobs/1/build'",
+            "POSIX removes the link itself"
+        );
+    }
+
+    #[test]
     fn socket_limit_reserves_openssh_suffix() {
         let label = "r";
         let dir = PathBuf::from("x".repeat(socket_limit() - "/r.sock".len()));
@@ -1561,6 +1865,133 @@ mod tests {
         );
         let too_long = PathBuf::from("x".repeat(socket_limit() - "/r.sock".len() + 1));
         assert!(control_socket(&too_long, label, None).is_err());
+    }
+
+    /// hgl-ai#1122 review r6: where `<label>.sock` fits, an owner's socket fits too, with
+    /// no runtime directory; past that, the runtime directory as before.
+    #[test]
+    fn an_owned_socket_fits_wherever_the_label_socket_did() {
+        let tag = owner_tag(0, 1);
+        assert_eq!(tag.len(), 6, "{tag}");
+        assert!(!tag.contains('.'));
+        for label in ["r", "win1", "a-long-remote-label"] {
+            let edge = socket_limit() - format!("/{label}.sock").len();
+            for len in [edge.saturating_sub(10), edge] {
+                let dir = PathBuf::from("x".repeat(len));
+                assert!(control_socket(&dir, label, None).is_ok());
+                let own = own_socket(&dir, label, &tag, None).unwrap();
+                assert!(own.as_os_str().len() <= socket_limit(), "{}", own.display());
+                assert_ne!(own, control_socket(&dir, label, None).unwrap());
+            }
+            let too_long = PathBuf::from("x".repeat(edge + 1));
+            assert!(control_socket(&too_long, label, None).is_err());
+            if format!("{label}.sock").len() > tag.len() {
+                // Still room for the bare tag: one past the label socket's edge.
+                assert!(own_socket(&too_long, label, &tag, None).is_ok());
+            }
+        }
+        // A real directory at the edge, without XDG_RUNTIME_DIR: the owner starts. (None
+        // can be made where the temporary directory itself is already too long.)
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        if let Some(edge) = socket_limit()
+            .checked_sub("/win1.sock".len() + base.as_os_str().len() + 1)
+            .filter(|n| *n > 0)
+        {
+            let dir = base.join("d".repeat(edge));
+            assert_eq!(dir.join("win1.sock").as_os_str().len(), socket_limit());
+            let conn = Conn::make(
+                "win1",
+                "host",
+                "ssh".into(),
+                &dir,
+                Dialect::Posix,
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(conn.socket().starts_with(&dir) && conn.socket() != dir.join("win1.sock"));
+            assert_eq!(conn.link.as_deref(), Some(dir.join("win1.sock").as_path()));
+        }
+        // Readable where there is room.
+        let own = own_socket(Path::new("/s"), "win1", &tag, None).unwrap();
+        assert_eq!(own, Path::new("/s").join(format!("win1.{tag}.sock")));
+    }
+
+    /// hgl-ai#1122 review r6: however many connections a process makes, an owned socket's
+    /// name stays six characters at a one-character label's `<label>.sock` edge: 36 live
+    /// ones per path, each its own; a slot is reused once its connection drops.
+    #[test]
+    fn owned_socket_names_stay_bounded() {
+        let label = "b";
+        let dir = PathBuf::from("y".repeat(socket_limit() - format!("/{label}.sock").len()));
+        assert!(control_socket(&dir, label, None).is_ok(), "the old edge");
+        let mut held = Vec::new();
+        for _ in 0..36 {
+            let socket = claim_socket(&dir, label, None).unwrap();
+            assert!(
+                socket.as_os_str().len() <= socket_limit(),
+                "{}",
+                socket.display()
+            );
+            assert_eq!(socket.file_name().unwrap().len(), 6, "{}", socket.display());
+            held.push(socket);
+        }
+        let distinct: std::collections::BTreeSet<_> = held.iter().collect();
+        assert_eq!(distinct.len(), 36);
+        assert!(claim_socket(&dir, label, None).is_err(), "a 37th live one");
+        release_socket(&held[7]);
+        assert_eq!(claim_socket(&dir, label, None).unwrap(), held[7]);
+        // Far more connections over time: never a longer name.
+        for _ in 0..2000 {
+            let socket = claim_socket(&dir, label, None).unwrap_or_else(|_| {
+                release_socket(&held[0]);
+                claim_socket(&dir, label, None).unwrap()
+            });
+            assert_eq!(socket.file_name().unwrap().len(), 6);
+            release_socket(&socket);
+        }
+        for socket in &held {
+            release_socket(socket);
+        }
+    }
+
+    /// hgl-ai#1122 review r6: at the edge of two-character labels, 37 distinct labels (more
+    /// than one-character slots) are live at once, each with its own socket within the
+    /// old budget; the bare names never collide across labels or widths.
+    #[test]
+    fn distinct_labels_share_a_wider_slot_space() {
+        let dir = PathBuf::from("z".repeat(socket_limit() - "/aa.sock".len()));
+        assert_eq!(slot_width(&dir), 2);
+        let labels: Vec<String> = (0..37)
+            .map(|i| format!("{}{}", DIGITS[i / 36] as char, DIGITS[i % 36] as char))
+            .collect();
+        let mut held = Vec::new();
+        for label in &labels {
+            assert!(
+                control_socket(&dir, label, None).is_ok(),
+                "{label}: the old edge"
+            );
+            let socket = claim_socket(&dir, label, None).unwrap();
+            assert!(
+                socket.as_os_str().len() <= socket_limit(),
+                "{}",
+                socket.display()
+            );
+            held.push(socket);
+        }
+        let distinct: std::collections::BTreeSet<_> = held.iter().collect();
+        assert_eq!(distinct.len(), 37);
+        // One width per directory; the PID is fixed-width, so widths never meet.
+        assert_eq!(
+            slot_width(&PathBuf::from("z".repeat(socket_limit() - "/a.sock".len()))),
+            1
+        );
+        assert_eq!(slot_width(Path::new("/s")), 3);
+        assert_ne!(owner_tag(36, 2), owner_tag(1, 1));
+        for socket in &held {
+            release_socket(socket);
+        }
     }
 
     #[test]

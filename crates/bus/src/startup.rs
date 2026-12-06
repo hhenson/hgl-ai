@@ -1,7 +1,8 @@
 //! Track redeliveries of notes already outstanding when an inbox opens.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// Allow delivery and consumer-info updates to reach the bridge after the timer.
 const STARTUP_MARGIN: Duration = Duration::from_millis(250);
@@ -10,6 +11,8 @@ pub(crate) struct Startup {
     remaining: usize,
     floor: u64,
     seen: HashSet<u64>,
+    /// On the runtime's clock (hgl-ai#305): the unit tests drive it with paused
+    /// Tokio time, and the running bridge's tokio clock is the wall clock.
     deadline: Instant,
 }
 
@@ -60,7 +63,8 @@ impl Startup {
 #[cfg(test)]
 mod tests {
     use super::Startup;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use tokio::time::Instant;
 
     #[test]
     fn newer_redeliveries_cannot_resolve_older_outstanding_notes() {
@@ -71,23 +75,28 @@ mod tests {
         assert_eq!(s.remaining(), 0);
     }
 
-    #[test]
-    fn the_barrier_expires_at_its_deadline_on_both_sides() {
+    #[tokio::test(start_paused = true)]
+    async fn the_barrier_expires_at_its_deadline_on_both_sides() {
         let open = Startup::at(1, 10, Instant::now() + Duration::from_secs(30));
         assert_eq!(
             open.remaining(),
             1,
             "outstanding notes wait before the deadline"
         );
-        assert!(open.time_left() > Duration::ZERO);
+        let left = open.time_left();
+        assert!(left > Duration::ZERO);
 
-        let expired = Startup::at(1, 10, Instant::now() - Duration::from_secs(1));
+        // The barrier runs down with the clock and expires at its deadline.
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert_eq!(open.remaining(), 1, "still waiting one second short");
+        assert!(open.time_left() < left, "the remaining time runs down");
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(
-            expired.remaining(),
+            open.remaining(),
             0,
             "the barrier lets delivery start past its deadline"
         );
-        assert_eq!(expired.time_left(), Duration::ZERO);
+        assert_eq!(open.time_left(), Duration::ZERO);
 
         let mut still = Startup::at(1, 10, Instant::now() + Duration::from_secs(30));
         still.observe(10, 2);

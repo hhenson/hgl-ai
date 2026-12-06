@@ -39,6 +39,8 @@ pub struct Meta {
     pub proxy: Option<String>,
     pub requester: Option<String>,
     pub recipe_rev: Option<u64>,
+    /// A builder job's start, warm or cold (hgl-ai#1065).
+    pub slot: Option<hgl_ai_proto::build::SlotUse>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -47,6 +49,9 @@ pub struct Options {
     pub only: Option<Vec<String>>,
     pub keep_going: bool,
     pub trigger: Trigger,
+    /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
+    /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
+    pub gate: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -59,6 +64,7 @@ pub struct Options {
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
         builder_job: meta.builder_job,
+        slot: meta.slot,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -142,37 +148,21 @@ fn local_cargo_key(ws: &Workspace) -> String {
     hex::encode(&hash.finalize()[..16])
 }
 
-/// Builder cache slots remain partitioned by checkout and prepared Git tree: a slot can
-/// recreate different trees at the same path, and parallel heads must not reuse each
-/// other's intermediates.
-fn builder_cache_key(ws: &Workspace, tree: Option<&str>) -> String {
-    let Some(tree) = tree else {
-        return hgl_ai_proto::build::new_build_id();
+/// A builder's Cargo outputs are keyed by its build slot (hgl-ai#1064), which holds one
+/// change's checkout, updated in place: Cargo fingerprints what changed since the
+/// change's last build. A job without a slot recreates its directory on each checkout.
+fn cargo_outputs(ws: &Workspace, cargo: Option<&CargoPaths>) -> [(String, String); 2] {
+    let root = match cargo {
+        Some(CargoPaths::BuilderLease(slot)) => slot.display().to_string(),
+        _ if ws.job.is_some() => ws.build.clone(),
+        _ => format!("{}/cargo/{}", ws.build, local_cargo_key(ws)),
     };
-    let mut hash = Sha256::new();
-    hash.update(ws.src.as_bytes());
-    hash.update([0]);
-    hash.update(tree.as_bytes());
-    hex::encode(&hash.finalize()[..16])
-}
-
-fn cargo_outputs(
-    ws: &Workspace,
-    cargo: Option<&CargoPaths>,
-    tree: Option<&str>,
-) -> [(String, String); 2] {
-    let root = format!("{}/cargo/{}", ws.build, local_cargo_key(ws));
-    let intermediates = match cargo {
-        Some(CargoPaths::BuilderLease(slot)) => {
-            format!("{}/{}", slot.display(), builder_cache_key(ws, tree))
-        }
-        _ => format!("{root}/intermediates"),
-    };
-    // The builder recreates its entire job directory on each checkout.
-    let target_root = if ws.job.is_some() { &ws.build } else { &root };
     [
-        ("CARGO_TARGET_DIR".into(), format!("{target_root}/target")),
-        ("CARGO_BUILD_BUILD_DIR".into(), intermediates),
+        ("CARGO_TARGET_DIR".into(), format!("{root}/target")),
+        (
+            "CARGO_BUILD_BUILD_DIR".into(),
+            format!("{root}/intermediates"),
+        ),
     ]
 }
 
@@ -183,6 +173,47 @@ fn read_log(p: &Path) -> Vec<u8> {
         let _ = f.take(PARSE_LIMIT).read_to_end(&mut b);
     }
     b
+}
+
+/// The repository a checkout belongs to, from its `origin` remote's URL (the last path
+/// segment, without `.git`). `None` when the checkout has no origin, or it does not name
+/// a repository: a plain directory, a fixture, or a remote Git cannot read.
+fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
+    let out = exec
+        .git(&ws.src, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|o| o.ok)?;
+    repo_from_url(out.stdout.trim())
+}
+
+fn repo_from_url(url: &str) -> Option<String> {
+    if url.lines().count() != 1 {
+        return None;
+    }
+    let last = url.trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    hgl_ai_proto::build::check_repo(name).ok()?;
+    Some(name.to_owned())
+}
+
+/// Why a checkout of `checkout` must not run a recipe for `recipe_repo` recorded as
+/// `meta_repo`'s build (hgl-ai#887). Both repositories are named, so the operator can
+/// tell which side the wrong one is. `None` when they agree.
+fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Option<String> {
+    if meta_repo == checkout && recipe_repo == checkout {
+        return None;
+    }
+    Some(if meta_repo == recipe_repo {
+        format!(
+            "the checkout belongs to {checkout}, not {meta_repo}: the {meta_repo} recipe \
+             was not run"
+        )
+    } else {
+        format!(
+            "the checkout belongs to {checkout}; the build is for {meta_repo} and its \
+             recipe for {recipe_repo}: no step ran"
+        )
+    })
 }
 
 pub fn drive(
@@ -227,6 +258,19 @@ pub fn drive(
         s.checkout_sha = Some(sha.to_owned());
         s.tree = Some(tree.to_owned());
     }
+    // hgl-ai#887: a local recipe is selected by repository, but the checkout is the
+    // caller's. Another repository's checkout fails a recipe's first step (a missing
+    // manifest) and would be recorded as that repository's failure. Diagnose it before
+    // any step runs. A builder job's checkout is its own repository's by construction.
+    if !meta.builder_job
+        && let Some(checkout) = checkout_repo(exec, ws)
+        && let Some(why) = repository_mismatch(&meta.repo, &recipe.repo, &checkout)
+    {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
+    }
     let platform = exec.platform();
     let plan = match recipe.plan(platform, opts.only.as_deref()) {
         Ok(p) if p.is_empty() => {
@@ -268,8 +312,7 @@ pub fn drive(
     let mut collect = Collect::default();
     let mut stop_rest: Option<String> = None;
     let mut build_env = opts.env.clone();
-    let tree = s.tree.as_deref().filter(|_| !meta.dirty);
-    let outputs = cargo_outputs(ws, opts.cargo.as_ref(), tree);
+    let outputs = cargo_outputs(ws, opts.cargo.as_ref());
     build_env.retain(|(k, _)| !outputs.iter().any(|(name, _)| k == name));
     build_env.extend_from_slice(&outputs);
     if let Some(CargoPaths::Task { home }) = &opts.cargo {
@@ -310,7 +353,7 @@ pub fn drive(
     if runs_a_step
         && !cancel.is_cancelled()
         && meta.builder_job
-        && matches!(opts.trigger, Trigger::PullRequest { .. })
+        && opts.gate
         && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {
@@ -520,5 +563,49 @@ pub fn drive(
     Driven {
         summary: s,
         unreachable: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{repo_from_url, repository_mismatch};
+
+    /// hgl-ai#887: the checkout's repository is read from the last segment of its
+    /// origin URL, in each form Git accepts.
+    #[test]
+    fn an_origin_url_names_its_repository() {
+        for (url, want) in [
+            ("https://forge.example.test/owner/demo.git", Some("demo")),
+            ("https://forge.example.test/owner/demo", Some("demo")),
+            ("https://forge.example.test/owner/demo.git/", Some("demo")),
+            ("git@forge.example.test:owner/demo.git", Some("demo")),
+            ("ssh://git@forge.example.test/owner/demo.git", Some("demo")),
+            ("/srv/git/demo.git", Some("demo")),
+            ("https://forge.example.test/owner/.git", None),
+            ("https://forge.example.test/owner/demo?ref=main", None),
+            ("", None),
+        ] {
+            assert_eq!(repo_from_url(url).as_deref(), want, "{url}");
+        }
+    }
+
+    /// hgl-ai#887: a mismatch names both repositories; agreement is no diagnosis.
+    #[test]
+    fn a_repository_mismatch_names_both_repositories() {
+        assert_eq!(repository_mismatch("demo", "demo", "demo"), None);
+        let why = repository_mismatch("hgl-compiler", "hgl-compiler", "hgl_core").unwrap();
+        assert!(
+            why.contains("hgl_core") && why.contains("hgl-compiler"),
+            "{why}"
+        );
+        let why = repository_mismatch("hgl-compiler", "hgl_core", "hgl_core").unwrap();
+        assert!(
+            why.contains("hgl_core") && why.contains("hgl-compiler"),
+            "{why}"
+        );
+        let why = repository_mismatch("hgl-ai", "hgl-compiler", "hgl_core").unwrap();
+        for repo in ["hgl_core", "hgl-compiler", "hgl-ai"] {
+            assert!(why.contains(repo), "{repo}: {why}");
+        }
     }
 }

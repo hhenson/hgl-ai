@@ -153,6 +153,7 @@ async fn scenarios() {
                 model: "claude-test".into(),
                 effort: None,
                 turn: None,
+                held: None,
             })
             .collect(),
         memcap_gb: 64,

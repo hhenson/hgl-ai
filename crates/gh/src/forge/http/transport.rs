@@ -12,8 +12,6 @@ use std::time::Duration;
 use crate::{Error, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// Longest header value kept in a [`Reply`].
-const MAX_HEADER: usize = 4096;
 
 /// The JSON media type.
 pub const JSON: &str = "application/json";
@@ -133,12 +131,13 @@ pub(crate) fn redact_url(url: &str) -> String {
     out
 }
 
-/// A reply: the status, the headers (names in lower case, values cut to 4096 characters,
-/// those that are not text left out), and at most the requested body bytes.
+/// A reply: the status, every header field (each name's fields in wire order, names in lower case, a value
+/// that is not text as `None`), and at most the requested body bytes. The header block
+/// itself is bounded by the HTTP client (hyper's read buffer and header count).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Reply {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<(String, Option<String>)>,
     pub body: String,
 }
 
@@ -153,16 +152,69 @@ impl Reply {
 
     /// The reply with header `name` set to `value` added.
     pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
-        self.headers.push((name.to_ascii_lowercase(), value.into()));
+        self.headers
+            .push((name.to_ascii_lowercase(), Some(value.into())));
         self
     }
 
-    /// The first value of header `name`, if any.
+    /// The first field of header `name` on the wire, if it is there and is text. A later
+    /// field of the same name never stands in for a first that is not text.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .and_then(|(_, v)| v.as_deref())
+    }
+
+    /// Every field of header `name`, in wire order; `None` for one that is not text.
+    pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Option<&'a str>> {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_deref())
+    }
+}
+
+impl Reply {
+    /// A `gh api --include` answer as a reply: the status line's code (200 when there is
+    /// none), its header fields, and the body after them. Output that does not start with a
+    /// status line is all body (200); a status line and fields with no blank line after
+    /// them leave an empty body.
+    pub fn from_included(raw: &str) -> Self {
+        let (head, body) = split_included(raw);
+        let Some(head) = head else {
+            return Self::new(200, raw);
+        };
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(200);
+        let mut reply = Self::new(status, body);
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                reply = reply.with_header(name.trim(), value.trim());
+            }
+        }
+        reply
+    }
+}
+
+/// The status line and header fields `gh api --include` prints, and the body after the
+/// first blank line (`\r\n\r\n` or `\n\n`, whichever comes first). Output that does not
+/// start with a status line is all body.
+pub(crate) fn split_included(t: &str) -> (Option<&str>, &str) {
+    if !t.starts_with("HTTP/") {
+        return (None, t);
+    }
+    let end = [("\r\n\r\n", 4), ("\n\n", 2)]
+        .iter()
+        .filter_map(|(sep, n)| t.find(sep).map(|i| (i, *n)))
+        .min();
+    match end {
+        Some((i, n)) => (Some(&t[..i]), &t[i + n..]),
+        None => (Some(t), ""),
     }
 }
 
@@ -237,17 +289,15 @@ impl Transport for Http {
     }
 }
 
-/// The headers a [`Reply`] carries: for each name, its first value on the wire, cut to
-/// [`MAX_HEADER`] characters. A name whose first value is not text is left out, never
-/// answered by a later value of the same name.
-pub(crate) fn reply_headers(map: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
-    map.keys()
-        .filter_map(|name| {
-            let value = map.get(name)?.to_str().ok()?;
-            Some((
+/// The headers a [`Reply`] carries: every field in wire order, a value that is not text
+/// kept as `None` so that [`Reply::header`] still answers by the first field.
+pub(crate) fn reply_headers(map: &reqwest::header::HeaderMap) -> Vec<(String, Option<String>)> {
+    map.iter()
+        .map(|(name, value)| {
+            (
                 name.as_str().to_owned(),
-                value.chars().take(MAX_HEADER).collect(),
-            ))
+                value.to_str().ok().map(str::to_owned),
+            )
         })
         .collect()
 }

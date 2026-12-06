@@ -1,4 +1,4 @@
-use hgl_ai_proto::{EventKind, STREAM_EVENTS};
+use hgl_ai_proto::{EventKind, STREAM_EVENTS, responder_consumer};
 
 use super::{Access, Row, Target, row, subj};
 
@@ -17,6 +17,19 @@ pub(super) fn rows() -> Vec<Row> {
         let mut access = [No; 9];
         access[index] = W;
         row(subj(kind.subject()), access)
+    };
+    // The provisioned durables (hub.md §6): pull from and acknowledge the one durable
+    // per responder, each role its own only; the admin provisions them, so the rows
+    // grant no create. The forge adaptor's, the usage service's, the notifier's and
+    // the state projector's durables wait for their roles (A1, U2, S3, A2).
+    let pull = |responder: &str| Target::ProvisionedFeed {
+        stream: STREAM_EVENTS.into(),
+        consumer: responder_consumer(responder),
+    };
+    let pull_one = |index: usize, responder: &str| {
+        let mut access = [No; 9];
+        access[index] = R;
+        row(pull(responder), access)
     };
     vec![
         // Reading is by sequence only (`hgl-ai event tail`): no consumer, no ack.
@@ -59,5 +72,23 @@ pub(super) fn rows() -> Vec<Row> {
             ..row(subj(EventKind::DecisionController.subject()), [No; 9])
         },
         one(3, EventKind::DecisionOwner),
+        // The coordinator's and the watcher's feeds are the coordinator's; the
+        // console's own; the controller's own; the lander's the pin updater's and the
+        // recipe refresher's (its post-merge responders, design/components/landing.md).
+        pull_one(1, "coordinator"),
+        pull_one(1, "watcher"),
+        pull_one(3, "console"),
+        Row {
+            controller: R,
+            ..row(pull("controller"), [No; 9])
+        },
+        Row {
+            lander: R,
+            ..row(pull("pin-updater"), [No; 9])
+        },
+        Row {
+            lander: R,
+            ..row(pull("recipe-refresher"), [No; 9])
+        },
     ]
 }

@@ -191,6 +191,7 @@ impl GateBuilds {
             // and the independent steps after it still report why they passed or broke.
             keep_going: true,
             verdict: Some(w.name.to_string()),
+            full: false,
             reply_to: reply_seat(id)?,
             notify: None,
             requester: self.requester.clone(),
@@ -1159,7 +1160,8 @@ async fn resolve(
     } else {
         live
     };
-    let Some(builder) = request::choose(&live, platform, None) else {
+    let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
+    let Some(builder) = request::choose(&live, platform, None, Some(&slot)) else {
         let why = format!("no live {platform} builder is registered");
         return Ok(VerdictState::Missing(Some(match lost {
             Some(l) => format!("{l}; {why}"),

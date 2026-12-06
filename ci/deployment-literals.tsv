@@ -209,7 +209,6 @@ crates/install/src/doctor/podman-probe.py	.config/gh	1	deployment	Install/servic
 crates/install/src/doctor/podman-probe.py	.gemini	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor/podman-probe.py	/var/lib/hgl-ai	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/doctor/podman.rs	/var/lib/hgl-builder	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
-crates/install/src/doctor/recipes.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/doctor/separation.rs	.config/hgl-ai	2	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/env.rs	~/.config	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/nats.rs	127.0.0.1	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
@@ -242,14 +241,17 @@ crates/install/src/system.rs	coord	1	protocol	coord is a protocol role or docume
 crates/install/src/system.rs	~/.config/hgl-ai/hub.token	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	~/.local/share/hgl-ai/system-units	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/train.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
+crates/install/src/users/access_events.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/access_events.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	CONTROLLER	1	protocol	CONTROLLER is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	COORD	1	protocol	COORD is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	coord	1	protocol	coord is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
+crates/install/src/users/single.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/single.rs; only routing identities are deployment settings
 crates/notify/src/email.rs	localhost	2	deployment	Reviewed host deployment literal at crates/notify/src/email.rs; replacement is tracked through #839
 crates/owner/src/event.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/owner/src/event.rs	controller	1	deployment	Configured controller recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/owner/src/lib.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/owner/src/lib.rs; only routing identities are deployment settings
+crates/proto/src/events.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/events.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
@@ -488,7 +490,7 @@ docs/owner.md	w1	1	protocol	w1 is an existing quoted protocol/documentation exam
 docs/protocol.md	.codex	2	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 docs/protocol.md	architect	1	protocol	architect is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
 docs/protocol.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/protocol.md	controller	2	protocol	controller is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
+docs/protocol.md	controller	3	protocol	controller is a protocol role or documentation label in docs/protocol.md; only routing identities are deployment settings
 docs/protocol.md	hgl-compiler	5	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/protocol.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
@@ -547,19 +549,28 @@ packaging/hgl-ai.rb.tmpl	github.com	1	deployment	Release destination, package ta
 packaging/hgl-approve-and-merge	/var/lib/hgl-lander	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 packaging/hgl-approve-and-merge	hgl-lander	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
 recipes/hgl-ai.toml	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgl-compiler.toml	codeload.github.com	1	provenance	Upstream archive host of the doctest v2.5.3 source tarball, pinned by its sha256 in a [[source]] entry (#636, #1104)
+recipes/hgl-compiler.toml	doctest	1	provenance	Upstream owner of the doctest v2.5.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS runtime steps stage it (#636, #1104)
 recipes/hgl-compiler.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl-compiler.toml	hgl_core	3	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgl_core	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_spec	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl-compiler.toml	hgraph	9	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl-compiler.toml	~/sdk/hgraph	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgraph	13	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	~/sdk	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgraph.toml	HowardHinnant	1	provenance	Upstream owner of the date v3.0.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; macOS configure stages it (#636)
+recipes/hgraph.toml	HowardHinnant	1	provenance	Upstream owner of the date v3.0.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#636, #1101)
 recipes/hgraph.toml	astral-sh	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgraph.toml	catchorg	1	provenance	Upstream owner of the Catch2 v3.6.0 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; macOS configure stages it (#636)
-recipes/hgraph.toml	codeload.github.com	2	provenance	Upstream archive host of the date v3.0.4 and Catch2 v3.6.0 source tarballs, each pinned by its sha256 in a [[source]] entry (#636)
-recipes/hgraph.toml	github.com	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgraph.toml	hgraph	21	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-recipes/hgraph.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgraph.toml	boostorg	2	provenance	Upstream owner of the Boost 1.87.0 release archive and the Boost.Math boost-1.91.0 source archive, each pinned by its sha256 in a [[source]] entry; the macOS extension wheels stage them (#1101)
+recipes/hgraph.toml	codeload.github.com	8	provenance	Upstream archive host of the date, fmt, spdlog, simdjson, librdkafka, curl, nghttp2 and Boost.Math source tarballs, each pinned by its sha256 in a [[source]] entry (#636, #1101)
+recipes/hgraph.toml	confluentinc	1	provenance	Upstream owner of the librdkafka v2.15.0 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS extension wheels stage it (#1101)
+recipes/hgraph.toml	curl	1	provenance	Upstream owner of the curl 8.11.1 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS extension wheels stage it (#1101)
+recipes/hgraph.toml	fmtlib	1	provenance	Upstream owner of the fmt 12.2.0 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
+recipes/hgraph.toml	gabime	1	provenance	Upstream owner of the spdlog v1.15.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
+recipes/hgraph.toml	github.com	3	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgraph.toml	hgraph	25	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgraph.toml	nghttp2	1	provenance	Upstream owner of the nghttp2 v1.64.0 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS web extension wheel stages it (#1101)
+recipes/hgraph.toml	openssl	1	provenance	Upstream owner of the OpenSSL 3.5.9 release archive, pinned by its sha256, that ext-wheels builds privately for the web extension as the release does (#1101)
+recipes/hgraph.toml	simdjson	1	provenance	Upstream owner of the simdjson v4.6.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#1101)
+recipes/hgraph.toml	~/sdk/hgraph-python	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 release.toml	homebrew-hgraph	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 skill/SKILL.md	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 skill/SKILL.md	GitHub	7	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)

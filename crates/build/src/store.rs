@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::Path};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key,
-    run_key, train_build_prefix, verdict_key, verdict_prefix,
+    run_key, train_build_prefix, verdict_prefix,
 };
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -286,13 +286,7 @@ pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictVa
         && let Some(m) = crate::request::movement(bus, id).await?
         && !m.owns_verdict(&v)
     {
-        // Keep only a pending build hint so another gate can follow this ID.
-        v.word = VerdictWord::Running;
-        v.builder = None;
-        v.delivery = None;
-        v.tree = None;
-        v.until = None;
-        v.reason = None;
+        v.demote();
     }
     Ok(Some(v))
 }
@@ -303,10 +297,9 @@ pub(crate) async fn verdict_exists(
     job: &BuildJob,
     recipe: u64,
 ) -> Result<bool, StoreError> {
-    let (Some(name), Some(base)) = (&job.verdict, &job.base) else {
+    let (Some(key), Some(base)) = (job.verdict_key(recipe), &job.base) else {
         return Ok(false);
     };
-    let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
     let judged = async |value: &str| -> Result<bool, StoreError> {
         Ok(effective_verdict(bus, value)
             .await?
@@ -325,7 +318,7 @@ pub(crate) async fn verdict_exists(
 
 /// Write a gate build's verdict (BUILD-15) from its summary, or `running` (bounded by
 /// `until`) while it builds, in the key of what it judges: its head, the `main` commit it
-/// was asked to merge onto, and the recipe revision it runs ([`verdict_key`]). In that key
+/// was asked to merge onto, and the recipe revision it runs ([`BuildJob::verdict_key`]). In that key
 /// `pass` and `fail` are final: a later build of the same pair replaces only `running` or
 /// `not-run` (compare-and-set on the revision); `Ok(false)` when the key was final. Nothing
 /// for a job that is no gate build, or a build that never read its recipe (the gate reads
@@ -357,7 +350,10 @@ async fn verdict_put_for(
     running_until: Option<String>,
     delivery: Option<u64>,
 ) -> Result<bool, StoreError> {
-    let (Some(name), Some(base), Some(recipe)) = (&job.verdict, &job.base, s.recipe_rev) else {
+    let (Some(base), Some(recipe)) = (&job.base, s.recipe_rev) else {
+        return Ok(true);
+    };
+    let Some(key) = job.verdict_key(recipe) else {
         return Ok(true);
     };
     if s.base_sha.as_ref().is_some_and(|m| m != base) {
@@ -378,6 +374,7 @@ async fn verdict_put_for(
             delivery,
             until: Some(until),
             tree: None,
+            full: false,
             reason: None,
         },
         None => match VerdictValue::of(s) {
@@ -389,7 +386,8 @@ async fn verdict_put_for(
     // in its key.
     v.main = base.clone();
     v.delivery = delivery;
-    let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
+    // Full only where the job asked for it and no step was chosen or left out by path.
+    v.full = job.full && v.judged() && s.ran_full();
     let text = v.render();
     // Legacy writers arbitrate through HGL_STATE. If the new bucket already has a
     // final value, use that value instead of introducing a contradictory legacy one.

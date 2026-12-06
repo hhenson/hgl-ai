@@ -174,6 +174,8 @@ fn harness() -> H {
             name: seat("w1"),
             role: Role::Implementor,
             binding: b(Runtime::Codex, None, Tier::Frontier, Some("high")),
+            cost: None,
+            qualities: Vec::new(),
             fallback: vec![b(Runtime::Agy, Some(Family::Claude), Tier::Frontier, None)],
             memcap_gb: None,
             headless: false,
@@ -182,6 +184,8 @@ fn harness() -> H {
             name: seat("r1"),
             role: Role::Reviewer,
             binding: b(Runtime::Claude, None, Tier::Frontier, Some("xhigh")),
+            cost: None,
+            qualities: Vec::new(),
             fallback: vec![],
             memcap_gb: None,
             headless: false,
@@ -685,6 +689,7 @@ mod controller;
 mod disk;
 mod ends;
 mod failover;
+mod hold;
 #[cfg(feature = "integration-tests")]
 mod kimi;
 mod leases;

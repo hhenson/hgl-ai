@@ -456,6 +456,14 @@ impl HostOps for Local {
     fn exists(&self, path: &str) -> Result<bool, HostError> {
         Ok(std::fs::symlink_metadata(path).is_ok())
     }
+    fn is_dir(&self, path: &str) -> Result<bool, HostError> {
+        // A directory itself, not a link (or junction) to one, as
+        // `crate::exec::ssh` and `crates/bridge/src/reclaim.rs` read it.
+        Ok(
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()),
+        )
+    }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
     }
@@ -899,12 +907,15 @@ cargo fetch --offline --locked --target "$host""#;
         remove_job(self, ws)
     }
 
-    fn clean_all(&self) -> Result<(), HostError> {
+    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
         let jobs = self.root.join("jobs");
         let Ok(rd) = std::fs::read_dir(&jobs) else {
             return Ok(());
         };
         for e in rd.flatten() {
+            if keep.contains(&*e.file_name().to_string_lossy()) {
+                continue;
+            }
             let ws = Workspace {
                 src: e.path().join("src").display().to_string(),
                 build: String::new(),
@@ -912,6 +923,7 @@ cargo fetch --offline --locked --target "$host""#;
                 job: Some(e.path().display().to_string()),
                 clone: None,
                 base_sha: None,
+                slot: false,
             };
             self.remove(ws.job.as_deref().unwrap_or_default())?;
         }
@@ -1027,6 +1039,24 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory itself, not a link to one (hgl-ai#1160), as the remote dialects read
+    /// it: on Windows a junction's `symlink_metadata` reports a directory too, and only
+    /// `is_symlink` tells it apart.
+    #[test]
+    fn is_dir_is_the_directory_itself_not_a_link_to_one() {
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let link = fixture.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let is_dir = |p: &Path| local.is_dir(p.to_str().unwrap()).unwrap();
+        assert!(is_dir(&dir));
+        assert!(!is_dir(&link));
+        assert!(!is_dir(&fixture.path().join("absent")));
+    }
+
     #[test]
     fn console_foreground_keeps_host_execution_and_service_steps_require_the_profile() {
         assert_eq!(
@@ -1100,6 +1130,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let step = StepSpec {
             cargo: Some(CargoPaths::Task {
@@ -1174,6 +1205,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
         let mut grants = Vec::new();
@@ -1227,6 +1259,7 @@ touch "$TMPDIR/proof""#
             job: None,
             clone: None,
             base_sha: None,
+            slot: false,
         };
         let local = Local::new(
             fixture.path().into(),

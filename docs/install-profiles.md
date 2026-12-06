@@ -426,6 +426,34 @@ The console's Status page and telemetry's Status reports tab render report
 Markdown. Slack displays reports in native Markdown blocks and links each
 preview to the full report in the console.
 
+### Upgrading the binary: daemons restart themselves
+
+Every daemon (bridge, coordinator, console, Slack adapter, builder) checks every 30
+seconds whether the path its service starts (`argv[0]`, through symlinks, such as
+Homebrew's `opt/hgl-ai`) names a new file: a new inode, size or modification time,
+seen at two checks in a row. It then finishes or hands off its running work and
+exits 75. systemd (`Restart=on-failure`) and launchd (`KeepAlive`, `SuccessfulExit`
+false) both restart a job that exits non-zero, so the new binary starts with no root
+step and no unit change (hgl-ai#1136).
+
+- Bridge: a Linux user slot starts the other slot with its own unit and drop-ins, as
+  `client install` does, and drains on the SIGHUP that follows; it exits 0. Any other
+  bridge, or a slot whose standby cannot start, drains as on SIGHUP and exits 75.
+  Screen and precheck bridges finish their running work and exit 75.
+- Builder: a Linux user unit starts the other unit with its own unit and drop-ins and
+  hands over on the SIGHUP that follows (Builder handover (Linux)); it exits 0. Any
+  other builder (a macOS daemon, whose account cannot start the other one), or a unit
+  whose standby cannot start, takes no new job, lets running jobs finish and publish,
+  and exits 75. SIGTERM still cancels them.
+- Coordinator: the round or check in progress finishes; then it exits.
+- Console: takes no new connection; requests in flight get 30 seconds, then the
+  queued state is written to the hub.
+- Slack adapter: the delivery or owner action in progress is acknowledged. A message
+  taken but not started is redelivered to the next process.
+
+`systemctl stop` or `launchctl bootout` during the drain stops the daemon as before.
+The service manager's restart step is no longer needed after an upgrade.
+
 ### Upgrading an install from before hgl-ai#63
 
 Its units append to `<data_dir>/logs/*.log` in the server user's home, opened by
@@ -1042,6 +1070,66 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
+#### Builder handover (Linux)
+
+The Linux builder service alternates between `hgl-ai-builder.service` and
+`hgl-ai-builder-next.service` (selection `hgl-ai-builder.slot`), as the bridge does.
+`client install` (a builder of the client user) and `client install --builder-only`
+(run as a separate builder account, with its builder-role credential as
+`--token-file`) start the other unit. `hgl-ai builder handover`, as the builder's
+account, does the same with the running unit's own file and drop-ins: a configuration
+change with no upgrade. The first install over a builder without handover support
+restarts it.
+
+The incoming builder signals readiness after it has connected to the hub, read its
+configuration and passed its self-checks: each `[builder.sdk]` prefix is a directory,
+each `[builder] toolchains` tool is on its `PATH`. These checks gate every start of the
+unit. If it fails, the incumbent stays selected and keeps taking jobs. On readiness the
+installer sends the outgoing builder SIGHUP: it takes no new job, gives the label (hub
+lease and host lock) to the incoming one, finishes its running builds, releases their
+cache slots and exits 0. The label stays `active` throughout. The incoming builder takes
+at most `concurrency` minus the outgoing one's running builds, and its startup recovery
+leaves the outgoing one's runs, job directories and cache slots alone. Drop-ins are
+carried as for the bridge. An install interrupted mid-handover is finished or undone by
+the next install.
+
+`builder run --handover-timeout` bounds the wait (default: the longest step `time` of
+the active recipes for the builder's platforms). At the deadline the remaining builds
+end `stopped`; the sender may run them again. `hgl-ai builder list` shows a handover in
+progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the selected
+unit and its PID, and both units of a separate builder account. An install during a
+handover leaves the builder as it is; rerun it once the outgoing builder exits.
+Windows builders behind the ssh proxy run in its process and hand over with it; each
+process runs its own SSH master (`<label>.<tag>.sock`, or `<tag>` where that is too
+long), so neither closes the other's connection. `<label>.sock` links `build shell` to
+the master of the lane's current owner.
+
+#### Builder handover (macOS)
+
+The macOS builder account has two LaunchDaemons, the builder's label and the same with
+`-next`, with the same handover. A root-owned journal, `builder.slot` in the daemon log
+directory, names the selected one (`a`, `b`, `start <x>`, `switch <x>`, as the Linux
+selection file). The owner's `client install` script, and `hgl-ai builder handover` run
+as the owner (its root steps; `--dry-run` prints them), start the other daemon: the
+install with its new plist, the handover with the selected daemon's own. The first
+install over a single builder daemon, a stopped builder or a change of builder account
+restarts it instead, and writes the other daemon disabled.
+
+The incoming daemon (`builder run --launchd-slot <x> --ready-file <file>`) runs the same
+self-checks after it has connected to the hub, then writes its PID to
+`builder-<x>.ready` in its data directory. The script waits up to five minutes for that
+PID to be the one launchd runs. If the daemon exits or the time passes, it is booted out
+and disabled and the incumbent stays selected. On readiness the script journals the
+switch, disables the outgoing daemon and sends it SIGHUP (`launchctl kill HUP`); it
+hands over as on Linux and exits 0, which launchd does not restart. A retired daemon
+that launchd restarts anyway (after a crash) finds the other one selected and exits 0.
+A disabled daemon is not loaded at boot. launchd has no drop-ins: the plist is the whole
+definition; both daemons append to the builder's daemon log. An install interrupted
+mid-handover is finished or undone by the next one; an install during a handover
+configures the accounts and leaves the builder as it is. `doctor` names the selected
+daemon and its PID, and the outgoing one while it drains. A replaced binary restarts
+the selected daemon in place (Upgrading the binary).
+
 #### Builder JDK for Gradle recipes
 
 `recipes/hgl_jetbrains_plugin.toml` needs JDK 25. Install Eclipse Temurin's 25
@@ -1211,15 +1299,31 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
      removed through its verified parent directory. A link, a FIFO, a directory or a second name
      at the name is refused as it is, never read, replaced or removed. So
      `admin_token_file` must be under `data_dir`.
-2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
-   with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
-   permission on each repository, gives the code owner admin, and protects the main branch.
-   A new rule asks for the landing fields only; an existing rule is changed in those fields
-   alone (pushes and merges for the lander only, no team, no deploy key, administrators
-   bound): its approvals, status checks and signing are somebody's policy and stay. A
-   repository the import has not made yet is skipped; run it again after the import. Each
-   step looks first, so a run stopped anywhere is finished by the next; two runs cannot
-   overlap.
+2. **Provision** (as `run_user`). `hgl-ai forge provision` applies the selected profile's
+   `[forge]` inventory. A repository marked `make` is created privately with an initial `main`;
+   one marked `adopt` is used where it is, and an absent one is skipped until the import makes it.
+   Configured teams are created or adopted with exactly their configured members and permission,
+   attached to their repositories, and each configured repository label is created or updated.
+   Read/write teams receive the code, issue and pull-request units. The built-in `Owners` team
+   satisfies an `owners` admin row. Any configured `teams` or `merge_teams` requires the profile
+   owner to be an existing Forgejo organization; provision refuses a user owner before changing
+   anything. Install and provision do not create the organization. A user-owned forge can still
+   provision repositories, labels and protection when neither team field is used.
+   The command also makes each user, issues its token with its row's scopes into
+   `<data_dir>/tokens/<name>` (mode 0600), gives it its row's permission on each repository, and
+   gives the code owner admin. Every resource is read first: a second run changes nothing, and a
+   hand change is put back.
+   Protection sets the configured merge users and teams, required approvals and up-to-date rule.
+   With none of those set, `landing_fields` / `protection_body` remain the lander-only default: a
+   new rule asks for the landing fields only, and an existing rule is changed in those fields
+   alone (pushes and merges for the lander only, no team, no deploy key, administrators bound).
+   Existing status checks and signing stay as they are. Configured required status names are
+   recorded but not enforced until the per-repository landing slices enable them. Each step looks
+   first, so a run stopped anywhere is finished by the next; two runs cannot overlap.
+   `doctor` compares the running forge against the same inventory, read-only, and names every
+   difference: a repository missing (a `make` one the provision creates, an `adopt` one the
+   import makes), a team or its members, a repository label, a team attachment, and each
+   protection field. Nothing is changed by it; the scheduled fix is the next part.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the
@@ -1351,9 +1455,9 @@ wired through `seat_launcher` and are not exercised by this repository's tests.
 - the service does not answer the owner's token, or runs another LTS line than `lts_line`;
 - its version is behind the latest of the line in `releases_url` (a warning when the
   listing cannot be read);
-- `main` is not protected for the lander alone; the code owner does not administer a
-  repository; a user is missing, is an administrator without being the owner, or has another
-  permission than its row, or the forge has no permission record for it on a repository
+- `main` protection differs from its `[forge]` configuration (or the lander-only default);
+  the code owner does not administer a repository; a user is missing, is an administrator
+  without being the owner, or has another permission than its row, or the forge has no permission record for it on a repository
   that exists;
 - a token is refused, belongs to another user, or has a right outside its row, or a probe
   gets an answer that is not the scope's own (a missing resource, a throttle, a server error:
@@ -1399,10 +1503,13 @@ approaches a tenth of the saturation figure.
 The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
 hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
 generation with each role's scopes, and `dump`. The integration tier (`forge-integration`,
-needs `forgejo`, `git` and `sqlite3`) covers real pushes for each row, `doctor` departures,
-the token table read by the scope check (clean, then failing on an over-scoped token), and an
-adopted forge with a custom database and repository root through a restart (the repository
-read back through its API record and a clone). The `access_token` table's columns are those
+needs `forgejo`, `git` and `sqlite3`) creates a fresh organization and repository, adopts the
+built-in owner team, creates a write team and label, proves a second provision sends no writes, covers real pushes for each row, checks `doctor` after
+a fresh provision and after a hand protection change is put back, and checks that configured
+status names are not enforced. It also covers `doctor` departures, the token table read by the
+scope check (clean, then failing on an over-scoped token), and an adopted forge with a custom
+database and repository root through a restart (the repository read back through its API record
+and a clone). The `access_token` table's columns are those
 of Forgejo 15's schema as the check expects them, and are confirmed only by that test. Not
 exercised by any test: the seat sandbox launchers, and `forge credential install` against a
 real Git (its credential helper is written, not run).

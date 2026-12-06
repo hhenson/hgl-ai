@@ -1,7 +1,8 @@
 //! What a builder does with a `build` job it must not run as asked, against a live
 //! `nats-server -js` and a local lane: a malformed id, a reply or notify address that may
 //! not get receipts, and an id already used for another request. Each is terminated before
-//! it touches a path or the hub, and the lane goes on. Integration tier only
+//! it touches a path or the hub, and the lane goes on. A rig's fake remote commands are
+//! killed and checked gone on every exit path (hgl-ai#1156). Integration tier only
 //! (hgl-ai#305, hgl-ai#940): a missing `nats-server` fails the test.
 
 #![cfg(feature = "integration-tests")]
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use hgl_ai_build::service::{self, Settings};
 use hgl_ai_build::store;
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, reply_seat};
+use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, SlotUse, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
 /// A live JetStream hub and the token it accepts (hgl-ai-test-hub, hgl-ai#935).
@@ -67,10 +68,15 @@ struct Rig {
     _nats: Nats,
     _tmp: tempfile::TempDir,
     _socket_tmp: tempfile::TempDir,
+    socket_path: PathBuf,
     root: PathBuf,
     bus: Arc<Bus>,
     heads: [String; 2],
     stop: tokio::sync::watch::Sender<bool>,
+    /// SIGHUP: hand the lanes over (hgl-ai#1122).
+    hup: tokio::sync::watch::Sender<bool>,
+    /// The binary replaced (hgl-ai#1136): finish the running jobs, take no new one.
+    drain: tokio::sync::watch::Sender<bool>,
     svc: Option<tokio::task::JoinHandle<Result<(), service::ServiceError>>>,
     cfg: hgl_ai_config::Config,
     settings: Settings,
@@ -202,7 +208,9 @@ impl Rig {
         git(&seed, &["push", "--quiet", "origin", "main"]);
         let recipe = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
         store::recipe_put(&bus, recipe, None).await.unwrap();
-        let (socket_tmp, socket_path) = short::tempdir();
+        // The ssh handover tests need the lane's own control socket, also on a macOS
+        // builder step whose TMPDIR is too long for sun_path (hgl-ai#1162).
+        let (socket_tmp, socket_path) = short::socket_tempdir("win1");
         let mut cfg = hgl_ai_config::Config::new("lab1");
         cfg.power.can_sleep = o.can_sleep;
         cfg.paths.work_root = root.join("work").display().to_string();
@@ -250,10 +258,21 @@ impl Rig {
                 });
                 f
             }),
+            wait_for_outgoing: false,
+            handover_timeout: None,
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
+        let (hup, hup_rx) = tokio::sync::watch::channel(false);
+        let (drain, drain_rx) = tokio::sync::watch::channel(false);
         let lane = lanes[0].clone();
-        let svc = tokio::spawn(service::serve(svc_bus, lanes, settings.clone(), rx));
+        let svc = tokio::spawn(service::serve_with(
+            svc_bus,
+            lanes,
+            settings.clone(),
+            rx,
+            hup_rx,
+            drain_rx,
+        ));
         Some(Rig {
             lane,
             cut,
@@ -262,10 +281,13 @@ impl Rig {
             _nats: n,
             _tmp: tmp,
             _socket_tmp: socket_tmp,
+            socket_path: socket_path.clone(),
             root,
             bus,
             heads: [heads[0].clone(), heads[1].clone()],
             stop,
+            hup,
+            drain,
             svc: Some(svc),
         })
     }
@@ -283,6 +305,7 @@ impl Rig {
             recipe_rev: None,
             keep_going: false,
             verdict: None,
+            full: false,
             reply_to: reply_seat(id).unwrap_or_else(|_| Seat::new("r-x").unwrap()),
             notify: None,
             requester: "w1".into(),
@@ -290,9 +313,13 @@ impl Rig {
     }
 
     async fn send(&self, j: &BuildJob) {
+        self.send_to(j, "builder-lab1").await;
+    }
+
+    async fn send_to(&self, j: &BuildJob, inbox: &str) {
         let mut n = Note::new(
             Seat::new("w1").unwrap(),
-            Seat::new("builder-lab1").unwrap(),
+            Seat::new(inbox).unwrap(),
             Kind::Build,
             serde_json::to_string(j).unwrap(),
         );
@@ -345,6 +372,40 @@ impl Rig {
         (tx, h)
     }
 
+    /// The incoming builder of a handover, with configuration `cfg` (as its service
+    /// manager starts it: waiting for the outgoing one to give up the label).
+    fn incoming(
+        &self,
+        cfg: &hgl_ai_config::Config,
+        timeout: Option<Duration>,
+    ) -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<Result<(), service::ServiceError>>,
+    ) {
+        let sockets = self.socket_path.clone();
+        let lanes =
+            service::lanes_with(cfg, fake_ssh(), move |label, alias, program, _, dialect| {
+                hgl_ai_build::exec::ssh::Conn::new(label, alias, program, &sockets, dialect)
+            })
+            .unwrap();
+        let settings = Settings {
+            wait_for_outgoing: true,
+            handover_timeout: timeout,
+            ..self.settings.clone()
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (hup, hup_rx) = tokio::sync::watch::channel(false);
+        let h = tokio::spawn(service::serve_with_handover(
+            self.bus.clone(),
+            lanes,
+            settings,
+            rx,
+            hup_rx,
+        ));
+        (tx, hup, h)
+    }
+
     /// Stop the builder service; the hub stays.
     async fn halt(&mut self) {
         let _ = self.stop.send(true);
@@ -362,8 +423,193 @@ impl Rig {
     }
 }
 
+impl Drop for Rig {
+    fn drop(&mut self) {
+        // A test that returns or panics before it stops the service still ends its lane:
+        // no more ssh masters are started.
+        let _ = self.stop.send(true);
+        drop(Leftovers {
+            root: self.root.clone(),
+        });
+    }
+}
+
+/// What a rig's fake remote leaves running, and the check that nothing is (hgl-ai#1156).
+///
+/// Remote commands run on this host through `tests/support/fake-ssh`. A dropped
+/// connection lets the command go on, as on a real remote, so a test that ends while the
+/// command waits would leave its `sh -c` and `sleep` in the transient systemd scope of
+/// the build step, keeping the scope loaded and the work directory open. Every process of
+/// a rig names the rig's root in its arguments (the fake remote's state, work directory,
+/// marks and files), which no other test's do; descendants that name nothing (a `sleep`)
+/// are killed with their parent.
+struct Leftovers {
+    root: PathBuf,
+}
+
+impl Leftovers {
+    /// The live processes of the rig and their descendants, with their arguments.
+    fn live(&self) -> Vec<(u32, String)> {
+        live(&self.root)
+    }
+}
+
+/// The live processes naming `root` and their descendants, with their arguments.
+fn live(root: &Path) -> Vec<(u32, String)> {
+    use hgl_ai_cap::procs;
+    let me = std::process::id();
+    let table = procs::list();
+    let root = root.to_string_lossy();
+    let mut named: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut args: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    for p in &table {
+        if p.pid == me || p.zombie {
+            continue;
+        }
+        let Ok(proc) = procs::Process::open(p.pid) else {
+            continue;
+        };
+        let Ok(id) = proc.identity() else {
+            continue;
+        };
+        if id
+            .args
+            .iter()
+            .any(|a| a.to_string_lossy().contains(root.as_ref()))
+        {
+            named.insert(p.pid);
+            let text: Vec<String> = id.args.iter().map(|a| a.to_string_lossy().into()).collect();
+            args.insert(p.pid, text.join(" "));
+        }
+    }
+    let mut found = named;
+    loop {
+        let more: Vec<u32> = table
+            .iter()
+            .filter(|p| !p.zombie && found.contains(&p.ppid) && !found.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        found.extend(more);
+    }
+    found.remove(&me);
+    let mut out: Vec<(u32, String)> = found
+        .into_iter()
+        .map(|pid| {
+            let args = args.get(&pid).cloned().unwrap_or_else(|| {
+                procs::Process::open(pid)
+                    .and_then(|p| p.identity())
+                    .map(|id| {
+                        id.args
+                            .iter()
+                            .map(|a| a.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            });
+            (pid, args)
+        })
+        .collect();
+    out.sort_unstable_by_key(|(pid, _)| *pid);
+    out
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        // Generous watchdog (AGENTS.md): a killed tree is gone in milliseconds, and the
+        // scope leaves with it. A test that panicked is already failing: only report.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut empty = 0;
+        loop {
+            let left = self.live();
+            if left.is_empty() {
+                // A service that is still stopping may start one more master; see it gone
+                // too before the rig lets go of the runtime.
+                empty += 1;
+                if empty >= 3 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            empty = 0;
+            for (pid, _) in &left {
+                if let Ok(proc) = hgl_ai_cap::procs::Process::open(*pid) {
+                    let _ = proc.signal(libc::SIGKILL);
+                }
+            }
+            if Instant::now() >= deadline {
+                let left = left
+                    .iter()
+                    .map(|(pid, args)| format!("{pid}{}: {args}", transient_scope(*pid)))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let why = format!(
+                    "the test left processes behind (on Linux a transient systemd scope stays loaded with them): {left}"
+                );
+                if std::thread::panicking() {
+                    eprintln!("hgl-ai: {why}");
+                } else {
+                    panic!("{why}");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// ` in run-….scope`, when the process is in a transient systemd scope (Linux).
+fn transient_scope(pid: u32) -> String {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return String::new();
+    };
+    let Some(cg) = text.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return String::new();
+    };
+    match cg.rsplit('/').next() {
+        Some(scope) if scope.ends_with(".scope") => format!(" in {scope}"),
+        _ => String::new(),
+    }
+}
+
+/// hgl-ai#1156: the guard finds a remote command by the rig root in its arguments, kills
+/// it and its `sleep` children, and leaves none behind. Without the kill the shell and its
+/// children would stay in the test step's transient systemd scope.
+#[test]
+fn a_fake_remote_command_and_its_sleep_children_are_reaped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let go = root.join("go");
+    // The shape of the deadline test's remote step: a shell that names the root and
+    // sleeps until a file appears.
+    let script = format!("while [ ! -e {} ]; do sleep 0.1; done", go.display());
+    let mut child = Command::new("sh").args(["-c", &script]).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(&root).len() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the remote shell and its sleep did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(Leftovers { root: root.clone() });
+    assert!(
+        live(&root).is_empty(),
+        "the guard left a process of the test behind"
+    );
+    assert!(child.try_wait().unwrap().is_some(), "the shell is reaped");
+}
+
+/// The build slots of hgl-ai#1064: a change's checkout is updated in place across its
+/// heads, so the second build of a one-file change compiles only what depends on that
+/// file, and two changes never share intermediates. A failed build keeps its slot, and
+/// each summary says whether the build started warm or cold (hgl-ai#1065).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cargo_cache_reuses_the_same_tree_and_isolates_parallel_heads() {
+async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
     let cargo_version = Command::new("cargo").arg("--version").output().unwrap();
     assert!(cargo_version.status.success());
     let version = String::from_utf8(cargo_version.stdout).unwrap();
@@ -375,136 +621,371 @@ async fn cargo_cache_reuses_the_same_tree_and_isolates_parallel_heads() {
         eprintln!("skipped: Cargo 1.91 is needed for separate build and target dirs");
         return;
     }
-    let Some(r) = Rig::start_with(Opts {
-        concurrency: Some(2),
-        ..Opts::default()
-    })
-    .await
-    else {
+    let Some(r) = Rig::start().await else {
         return;
     };
-    // An immutable dependency in each checkout, readable by a confined Cargo
-    // and reusable even when the builder recreates the checkout.
+    // A workspace: `app` uses `leaf` and a vendored registry crate; `other` is apart.
     let seed = r.root.join("seed");
-    let dep = seed.join("vendor/cache-dep");
-    std::fs::create_dir_all(dep.join("src")).unwrap();
-    std::fs::write(
-        dep.join("Cargo.toml"),
+    let write = |path: &str, text: &str| {
+        let path = seed.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "vendor/cache-dep/Cargo.toml",
         "[package]\nname = \"cache-dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        dep.join("src/lib.rs"),
-        "pub fn prefix() -> &'static str { \"head=\" }",
-    )
-    .unwrap();
-    std::fs::write(
-        dep.join(".cargo-checksum.json"),
+    );
+    write(
+        "vendor/cache-dep/src/lib.rs",
+        "pub fn prefix() -> &'static str { \"leaf=\" }",
+    );
+    write(
+        "vendor/cache-dep/.cargo-checksum.json",
         r#"{"files":{},"package":null}"#,
-    )
-    .unwrap();
-    std::fs::create_dir(seed.join(".cargo")).unwrap();
-    std::fs::write(
-        seed.join(".cargo/config.toml"),
+    );
+    write(
+        ".cargo/config.toml",
         "[source.crates-io]\nreplace-with='fixture'\n[source.fixture]\ndirectory='vendor'\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(seed.join("src")).unwrap();
-    std::fs::write(
-        seed.join("Cargo.toml"),
-        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
-         [dependencies]\ncache-dep = \"=0.1.0\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        seed.join("src/main.rs"),
-        r#"fn main() {
-    use std::io::Read;
-    let head = include_str!("../f.txt");
-    if head != "base" {
-        let mut peer = std::net::TcpStream::connect(std::env::var("SYNC").unwrap()).unwrap();
-        peer.read_exact(&mut [0]).unwrap();
-    }
-    print!("{}{}", cache_dep::prefix(), head);
-}"#,
-    )
-    .unwrap();
-    let mut heads = Vec::new();
-    for name in ["base", "first", "second"] {
-        std::fs::write(seed.join("f.txt"), name).unwrap();
-        std::fs::write(seed.join("src/lib.rs"), format!("#[test] fn {name}() {{}}")).unwrap();
+    );
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"leaf\", \"other\"]\nresolver = \"2\"\n",
+    );
+    let package = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\n{deps}"
+        )
+    };
+    write(
+        "app/Cargo.toml",
+        &package(
+            "app",
+            "leaf = { path = \"../leaf\" }\ncache-dep = \"=0.1.0\"\n",
+        ),
+    );
+    write(
+        "app/src/main.rs",
+        "fn main() { print!(\"{}{}\", cache_dep::prefix(), leaf::value()); }",
+    );
+    write("leaf/Cargo.toml", &package("leaf", ""));
+    write("other/Cargo.toml", &package("other", ""));
+    write("other/src/lib.rs", "pub fn other() -> u32 { 2 }");
+    let commit = |branch: &str, value: &str| {
+        write(
+            "leaf/src/lib.rs",
+            &format!("pub fn value() -> u32 {{ {value} }}"),
+        );
+        write("expect.txt", &format!("leaf={value}"));
+        git(&seed, &["checkout", "-qB", branch]);
         git(&seed, &["add", "."]);
-        git(&seed, &["commit", "-qm", name]);
-        heads.push(git(&seed, &["rev-parse", "HEAD"]));
-    }
-    git(&seed, &["push", "-q", "origin", "main"]);
+        git(&seed, &["commit", "-qm", branch]);
+        git(&seed, &["push", "-qf", "origin", branch]);
+        git(&seed, &["rev-parse", "HEAD"])
+    };
+    commit("main", "0");
+    let first = commit("change-1", "1");
+    let broken = commit("change-1", "\"one\"");
+    let second = commit("change-1", "11");
+    git(&seed, &["checkout", "-q", "main"]);
+    let other = commit("change-2", "2");
 
-    // Hold both leases until both binaries run, without sharing a writable directory.
-    let sync = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let recipe = format!(
-        r#"
+    let recipe = r#"
 repo = "demo"
-env = {{ SYNC = "{}" }}
 [[step]]
 name = "compile"
-run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
+run = 'CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
-name = "test"
-run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)" && CARGO_HOME="$TMPDIR/cargo-home" cargo test --offline --lib'
-parser = "cargo"
+name = "run"
+run = 'test "$("$CARGO_TARGET_DIR/debug/app")" = "$(cat expect.txt)"'
 time = "30s"
-"#,
-        sync.local_addr().unwrap()
-    );
-    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
-    let submit = |head: &str| r.job(&hgl_ai_proto::build::new_build_id(), head);
-    let base = submit(&heads[0]);
-    r.send(&base).await;
-    let receipt = r.receipt(&base.id).await;
-    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let logs = r.root.join("work/builder/logs/lab1");
-    let repeat = submit(&heads[0]);
-    r.send(&repeat).await;
-    let receipt = r.receipt(&repeat.id).await;
-    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-    let log = std::fs::read_to_string(logs.join(&repeat.id).join("compile.log")).unwrap();
-    assert!(log.contains("Fresh cache-dep"));
-
-    let first = submit(&heads[1]);
-    let second = submit(&heads[2]);
-    r.send(&first).await;
-    r.send(&second).await;
-    let barrier = tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt;
-        let (mut a, _) = sync.accept().await.unwrap();
-        let (mut b, _) = sync.accept().await.unwrap();
-        a.write_all(&[1]).await.unwrap();
-        b.write_all(&[1]).await.unwrap();
-    });
-    // Receipts carry portable summaries. The fixture owns the builder's local logs.
-    for (job, name) in [(first, "first"), (second, "second")] {
+    let build_as = async |head: &str, pr: u64, status: BuildStatus, slot: SlotUse| {
+        let mut job = r.job(&hgl_ai_proto::build::new_build_id(), head);
+        job.base = Some("main".into());
+        job.issue = pr;
+        send_pr(&r, &job).await;
         let receipt = r.receipt(&job.id).await;
-        assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
-        let log = std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap();
-        assert!(
-            !log.contains("Fresh cache-dep"),
-            "reused another tree's intermediates"
-        );
-        let log = std::fs::read_to_string(logs.join(&job.id).join("test.log")).unwrap();
-        assert!(log.contains(&format!("test {name} ... ok")), "{log}");
-        assert_eq!(receipt.tests.passed, 1);
+        assert_eq!(receipt.status, status, "{receipt:?}");
+        assert_eq!(receipt.slot, Some(slot), "{receipt:?}");
+        std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap()
+    };
+    let build = async |head: &str, pr: u64, slot: SlotUse| {
+        build_as(head, pr, BuildStatus::Pass, slot).await
+    };
+    let slots = r
+        .root
+        .join("work/builder/cargo-cache")
+        .join(hgl_ai_proto::build::Platform::current().unwrap().as_str());
+    let checkouts = || -> Vec<PathBuf> {
+        let mut dirs: Vec<_> = std::fs::read_dir(&slots)
+            .unwrap()
+            .map(|e| e.unwrap().path().join("src"))
+            .collect();
+        dirs.sort();
+        dirs
+    };
+    let mtime = |src: &Path| {
+        std::fs::metadata(src.join("other/src/lib.rs"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+
+    let log = build(&first, 1, SlotUse::Cold).await;
+    assert!(log.contains("Compiling cache-dep"), "{log}");
+    let [src] = &checkouts()[..] else {
+        panic!("one slot: {:?}", checkouts())
+    };
+    let untouched = mtime(src);
+    // A step can write the checkout: a repository planted in place of its `.git` is
+    // never used.
+    std::fs::remove_file(src.join(".git")).unwrap();
+    git(src, &["init", "-q", "--bare", ".git"]);
+    let planted = r.root.join("planted");
+    let hook = r.root.join("fsmonitor.sh");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", planted.display())).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(30), barrier)
-        .await
-        .expect("both heads must reach the barrier")
-        .unwrap();
+    let planted_git = src.join(".git");
+    git(&planted_git, &["config", "core.bare", "false"]);
+    git(
+        &planted_git,
+        &["config", "core.fsmonitor", hook.to_str().unwrap()],
+    );
+
+    // A head that does not compile: the build fails and the change keeps its slot.
+    let log = build_as(&broken, 1, BuildStatus::Fail, SlotUse::Warm).await;
+    assert!(log.contains("Compiling leaf"), "{log}");
+    assert_eq!(
+        checkouts(),
+        std::slice::from_ref(src),
+        "a failed build kept its slot"
+    );
+
+    // The change's next head: only `leaf` and what depends on it compile.
+    let log = build(&second, 1, SlotUse::Warm).await;
+    for fresh in ["Fresh cache-dep", "Fresh other"] {
+        assert!(log.contains(fresh), "{fresh}: {log}");
+    }
+    for compiled in ["Compiling leaf", "Compiling app"] {
+        assert!(log.contains(compiled), "{compiled}: {log}");
+    }
+    assert_eq!(
+        checkouts(),
+        std::slice::from_ref(src),
+        "the change kept its slot"
+    );
+    assert_eq!(mtime(src), untouched, "an unchanged file kept its time");
+    assert!(
+        !planted.exists(),
+        "ran the planted repository's configuration"
+    );
+
+    // Another change starts from nothing of the first's.
+    let log = build(&other, 2, SlotUse::Cold).await;
+    assert!(
+        !log.contains("Fresh"),
+        "reused another change's intermediates: {log}"
+    );
+    assert_eq!(checkouts().len(), 2);
+
+    // The hub knows which builder holds each change's slot.
+    let watchdog = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let held = r
+                .bus
+                .builders()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|b| b.label == "lab1")
+                .map(|b| b.change_slots)
+                .unwrap_or_default();
+            let mut changes: Vec<_> = held.iter().map(|s| s.change.as_str()).collect();
+            changes.sort();
+            if changes == ["pr/1", "pr/2"] {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    watchdog.await.expect("the builder record lists both slots");
     let jobs = r.root.join("work/builder/jobs");
-    assert_eq!(std::fs::read_dir(jobs).unwrap().count(), 0);
+    assert!(
+        std::fs::read_dir(jobs).is_err(),
+        "a slot's job checks out in the slot"
+    );
     r.stop().await;
+}
+
+/// An origin whose `main` tracks `lib/a.txt`, and a local executor with a build slot.
+struct SlotWorld {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    url: String,
+    seed: PathBuf,
+    ex: hgl_ai_build::exec::local::Local,
+    slot: PathBuf,
+    main: String,
+}
+
+impl SlotWorld {
+    fn new() -> SlotWorld {
+        let tmp = tempfile::Builder::new().prefix("hsl").tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let bare = root.join("origin.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+        git(&root, &["clone", "--quiet", bare.to_str().unwrap(), "seed"]);
+        let seed = root.join("seed");
+        git(&seed, &["checkout", "--quiet", "-b", "main"]);
+        std::fs::create_dir_all(seed.join("lib")).unwrap();
+        std::fs::write(seed.join("lib/a.txt"), "a\n").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "--quiet", "-m", "main"]);
+        git(&seed, &["push", "--quiet", "origin", "main"]);
+        let main = git(&seed, &["rev-parse", "HEAD"]);
+        let ex = hgl_ai_build::exec::local::Local::new(
+            root.join("builder"),
+            Default::default(),
+            hgl_ai_tree::Git::default(),
+        );
+        let slot = root.join("builder/cargo-cache/linux/cache-test-1");
+        SlotWorld {
+            url: bare.display().to_string(),
+            _tmp: tmp,
+            root,
+            seed,
+            ex,
+            slot,
+            main,
+        }
+    }
+
+    fn prepare(
+        &self,
+        head: &str,
+    ) -> Result<hgl_ai_build::exec::Workspace, hgl_ai_build::exec::Prep> {
+        use hgl_ai_build::exec::Executor;
+        let ws = self.ex.prepare(&hgl_ai_build::exec::Checkout {
+            train_base: Vec::new(),
+            id: hgl_ai_proto::build::new_build_id(),
+            repo: "demo".into(),
+            url: self.url.clone(),
+            head: head.into(),
+            base: Some("main".into()),
+            issue: 1,
+            shell: false,
+            slot: Some(self.slot.display().to_string()),
+        })?;
+        self.ex.cleanup(&ws).unwrap();
+        Ok(ws)
+    }
+
+    /// A repository at `dir` whose configuration would touch the returned marker if
+    /// the builder ran git in it.
+    fn plant(&self, dir: &Path) -> PathBuf {
+        let marker = self.root.join("planted");
+        let hook = self.root.join("fsmonitor.sh");
+        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "core.fsmonitor", hook.to_str().unwrap()]);
+        marker
+    }
+}
+
+/// r16's P1 on #1153: a `.git` a step leaves in a tracked directory survives `clean`,
+/// and a later head can make that directory a submodule, which git would then run in.
+/// A slot whose next commits have submodules is checked out again.
+#[test]
+fn a_slot_whose_next_head_has_submodules_is_checked_out_again() {
+    let w = SlotWorld::new();
+    w.prepare(&w.main).unwrap();
+    let planted = w.slot.join("src/lib");
+    let marker = w.plant(&planted);
+
+    // The change's next head turns `lib` into a submodule.
+    let sub = w.root.join("sub.git");
+    git(
+        &w.root,
+        &["init", "--quiet", "--bare", "-b", "main", "sub.git"],
+    );
+    git(&w.root, &["clone", "--quiet", sub.to_str().unwrap(), "sub"]);
+    let sub_seed = w.root.join("sub");
+    std::fs::write(sub_seed.join("b.txt"), "b\n").unwrap();
+    git(&sub_seed, &["add", "."]);
+    git(&sub_seed, &["commit", "--quiet", "-m", "sub"]);
+    git(&sub_seed, &["push", "--quiet", "origin", "HEAD:main"]);
+    git(&w.seed, &["checkout", "--quiet", "-b", "change"]);
+    git(&w.seed, &["rm", "-r", "--quiet", "lib"]);
+    git(
+        &w.seed,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            sub.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(&w.seed, &["commit", "--quiet", "-m", "submodule"]);
+    git(&w.seed, &["push", "--quiet", "origin", "change"]);
+    let head = git(&w.seed, &["rev-parse", "HEAD"]);
+    // The submodule's own fetch may be refused (`protocol.file.allow`): what matters
+    // is that the planted repository is gone before any git could run in it.
+    let _ = w.prepare(&head);
+    let config = std::fs::read_to_string(planted.join(".git/config")).unwrap_or_default();
+    assert!(
+        !config.contains("fsmonitor"),
+        "the planted repository stayed"
+    );
+    assert!(
+        !marker.exists(),
+        "ran the planted repository's configuration"
+    );
+}
+
+/// r16's P2 on #1153: a step can replace the slot's checkout with a link to another
+/// work tree. The builder never updates through the link: it checks out again.
+#[test]
+fn a_slot_checkout_replaced_by_a_link_is_checked_out_again() {
+    let w = SlotWorld::new();
+    w.prepare(&w.main).unwrap();
+    let victim = w.root.join("victim");
+    git(&w.root, &["clone", "--quiet", &w.url, "victim"]);
+    std::fs::write(victim.join("keep.txt"), "mine\n").unwrap();
+    std::fs::write(victim.join("lib/a.txt"), "edited\n").unwrap();
+    let src = w.slot.join("src");
+    std::fs::remove_dir_all(&src).unwrap();
+    std::os::unix::fs::symlink(&victim, &src).unwrap();
+
+    w.prepare(&w.main).unwrap();
+    assert!(
+        victim.join(".git").is_dir(),
+        "the victim's repository is kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(victim.join("lib/a.txt")).unwrap(),
+        "edited\n"
+    );
+    assert!(victim.join("keep.txt").is_file());
+    assert!(
+        std::fs::symlink_metadata(&src).unwrap().is_dir(),
+        "the slot has its own checkout again"
+    );
+    assert!(src.join("lib/a.txt").is_file());
 }
 
 /// A gate build of `head` merged onto `main` for pull request 7. As the gate dispatches
@@ -770,6 +1251,71 @@ time = "2m"
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let v = VerdictValue::parse(&v.unwrap()).unwrap();
     assert_eq!(v.word, VerdictWord::Fail);
+    r.stop().await;
+}
+
+/// hgl-ai#1073: a full gate build runs a step whose paths the change does not touch and
+/// writes its pass, marked `scope=full`, in the full key. The gate build of the same pair
+/// leaves that step out by path, and its pass is not full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_verdict_runs_a_step_the_change_does_not_touch() {
+    use hgl_ai_proto::build::{
+        StepSelection, StepStatus, VerdictValue, VerdictWord, full_verdict_key, new_build_id,
+    };
+
+    let Some(r) = Rig::start().await else { return };
+    // The change from heads[0] to heads[1] touches only f.txt.
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "test -f f.txt"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "integration"
+run = "true"
+paths = ["other/**"]
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let rev = recipe_rev(&r).await;
+
+    let by_path = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    send_pr(&r, &by_path).await;
+    let s = r.receipt(&by_path.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Skipped);
+    assert_eq!(it.selection, Some(StepSelection::Unrelated));
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let v = VerdictValue::parse(&v.unwrap()).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass);
+    assert!(!v.full, "a pass chosen by path is never full: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("skipped: integration"));
+
+    let mut full = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    full.full = true;
+    send_pr(&r, &full).await;
+    let s = r.receipt(&full.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let it = s.steps.iter().find(|x| x.name == "integration").unwrap();
+    assert_eq!(it.status, StepStatus::Pass);
+    assert_eq!(it.selection, Some(StepSelection::Full));
+    let key = full_verdict_key("demo", 7, mine(), &r.heads[1], &r.heads[0], rev);
+    let text = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let v = VerdictValue::parse(&text).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass, "{text}");
+    assert!(v.full && v.reason.is_none(), "{text}");
+    assert_eq!(v.id.as_ref(), Some(&full.id));
+    assert_eq!(r.bus.state_get(&key).await.unwrap().unwrap().value, text);
+    // The path-chosen verdict stays as it was.
+    let (_, kept) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&kept.unwrap()).unwrap().id.as_ref(),
+        Some(&by_path.id)
+    );
     r.stop().await;
 }
 
@@ -1282,6 +1828,74 @@ async fn one_builder_per_label() {
     r.stop().await;
 }
 
+/// hgl-ai#1136, the jobs abandoned on hgl-ai#810 (2026-12-03): a builder whose binary is
+/// replaced mid-job finishes and publishes that job, takes no new one, then stops on its
+/// own; the next builder (the new binary) takes the job that waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_binary_restarts_the_builder_between_jobs() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "check"
+run = 'echo started >> "$HGL_AI_BUILD_DIR/trace"; while [ ! -e "$HGL_AI_BUILD_DIR/release" ]; do sleep 0.05; done; test -f f.txt'
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let running = r.job("20261205-160000-aaaaaa", &r.heads[0]);
+    let waiting = r.job("20261205-160001-bbbbbb", &r.heads[1]);
+    r.send(&running).await;
+    // The job checks out in its build slot.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
+    let build = || {
+        std::fs::read_dir(&slots)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join("build"))
+            .find(|b| b.join("trace").exists())
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while build().is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the step did not start");
+    // One slot: the second job waits in the inbox while the first runs.
+    r.send(&waiting).await;
+    r.drain.send(true).unwrap();
+    let svc = r.svc.take().unwrap();
+    assert!(!svc.is_finished(), "the builder stopped mid-job");
+    std::fs::write(build().unwrap().join("release"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .expect("the drained builder did not stop")
+        .unwrap()
+        .unwrap();
+    let receipt = r.receipt(&running.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    assert!(
+        store::run_get(&r.bus, &waiting.id).await.unwrap().is_none(),
+        "the draining builder took a new job"
+    );
+    // The waiting job needs no release.
+    let plain = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"test -f f.txt\"\nmemcap_gb = 1\ntime = \"2m\"\n";
+    store::recipe_put(&r.bus, plain, None).await.unwrap();
+    let (tx, next) = r.second();
+    assert_eq!(r.receipt(&waiting.id).await.status, BuildStatus::Pass);
+    let _ = tx.send(true);
+    tokio::time::timeout(Duration::from_secs(60), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    // The first job ran once, under the first builder.
+    let summary = store::run_get(&r.bus, &running.id).await.unwrap().unwrap();
+    assert_eq!(summary.status, BuildStatus::Pass);
+}
+
 /// Finding 5 across hosts: a lease another host holds keeps this one out; one a gone
 /// builder of this host left is taken over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1688,7 +2302,8 @@ async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
         return;
     };
     // A confined step writes only inside its job: keep the trace and the release
-    // signal in the job's build directory, which the job removes when it ends.
+    // signal in the job's build directory, which the job removes when it ends. The job
+    // checks out in its build slot.
     let recipe = r#"repo = "demo"
 [[step]]
 name = "first"
@@ -1707,9 +2322,9 @@ time = "2m"
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let j = r.job("20261127-140000-aaaabc", &r.heads[0]);
     r.send(&j).await;
-    let jobs = r.root.join("work/builder/jobs");
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
     let build = || {
-        std::fs::read_dir(&jobs)
+        std::fs::read_dir(&slots)
             .ok()?
             .flatten()
             .next()
@@ -1772,4 +2387,538 @@ time = "2m"
     );
     assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
     r.stop().await;
+}
+
+/// Wait for `cond` with a generous watchdog (no timing assertion).
+async fn until<F: std::future::Future<Output = bool>>(what: &str, mut cond: impl FnMut() -> F) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cond().await {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The recipe of the handover tests: `long` waits for a file, `quick` does not; both
+/// log the SDK prefix the builder gives them and the build id, one line per run.
+fn handover_recipe(root: &Path) -> String {
+    let marks = root.join("marks");
+    let go = root.join("go");
+    format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nneeds = [\"sdk:demo\"]\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID $HGL_SDK_DEMO\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nneeds = [\"sdk:demo\"]\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID $HGL_SDK_DEMO\\\" >> {m} && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    )
+}
+
+fn marks(r: &Rig) -> Vec<String> {
+    std::fs::read_to_string(r.root.join("marks"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The job directories run `id` holds, from this host's run registry.
+fn job_dirs(r: &Rig, id: &str) -> Vec<String> {
+    let path = r.root.join("work/builder/logs/lab1.live").join(id);
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// hgl-ai#1122, the issue's proof: with a long build running, the builder's configuration
+/// changes (`[builder.sdk]`) and it hands over. The running build finishes and passes in
+/// the outgoing process; a build queued during the handover runs on the incoming one with
+/// the new configuration, beside it (both within `concurrency` 2); the label is `active`
+/// throughout and its record names the outgoing builder while it finishes; no job runs
+/// twice, and the two, builds of one change, use different build slots (hgl-ai#1064):
+/// the incoming builder never takes the slot the outgoing one holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handover_keeps_the_label_active_and_each_job_on_one_process() {
+    let Some(mut r) = Rig::start_with(Opts {
+        concurrency: Some(2),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (old, new) = (r.root.join("sdk-old"), r.root.join("sdk-new"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    // The outgoing builder was started with the old prefix; restart it so it has one.
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder
+        .sdk
+        .insert("demo".into(), old.display().to_string());
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &handover_recipe(&r.root), None)
+        .await
+        .unwrap();
+
+    let mut long = r.job("20261205-090000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    long.issue = 7;
+    send_pr(&r, &long).await;
+    until("the long build did not start", || async {
+        marks(&r).iter().any(|m| m.starts_with("long "))
+    })
+    .await;
+    // It checks out in a build slot, not under `jobs/`: the slot's lock keeps it.
+    assert_eq!(job_dirs(&r, &long.id), Vec::<String>::new());
+
+    // The new configuration, in the incoming builder, which waits for the label.
+    let mut next = r.cfg.clone();
+    next.builder
+        .sdk
+        .insert("demo".into(), new.display().to_string());
+    let (in_stop, _in_hup, incoming) = r.incoming(&next, None);
+    let _ = r.hup.send(true);
+    until("the incoming builder did not take the label", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.outgoing.as_ref().is_some_and(|o| o.jobs == 1))
+    })
+    .await;
+
+    let mut quick = r.job("20261205-090001-bbbbbb", &r.heads[1]);
+    quick.steps = Some(vec!["quick".into()]);
+    quick.issue = 7;
+    send_pr(&r, &quick).await;
+    let mut states = Vec::new();
+    let quick_done = r.receipt(&quick.id).await;
+    assert_eq!(quick_done.status, BuildStatus::Pass, "{quick_done:?}");
+    for b in r.bus.builders().await.unwrap() {
+        states.push(b.state.clone());
+        assert!(b.busy <= b.slots, "{b:?}");
+    }
+    // Queued during the handover: the incoming builder ran it, beside the long one.
+    let m = marks(&r);
+    assert!(
+        m.contains(&format!("quick {} {}", quick.id, new.display())),
+        "{m:?}"
+    );
+    assert!(
+        !m.iter()
+            .any(|l| l.starts_with("long ") && l.ends_with(&*new.display().to_string())),
+        "{m:?}"
+    );
+    assert!(
+        r.svc.as_ref().is_some_and(|h| !h.is_finished()),
+        "the outgoing builder still runs"
+    );
+    // The same change: the incoming build neither reused nor removed the slot the
+    // outgoing one holds, which still has the first head checked out.
+    let slots = r.root.join("work/builder/cargo-cache").join(mine());
+    let mut heads: Vec<String> = std::fs::read_dir(&slots)
+        .unwrap()
+        .map(|e| std::fs::read_to_string(e.unwrap().path().join("src/f.txt")).unwrap())
+        .collect();
+    heads.sort();
+    assert_eq!(heads, ["one\n", "two\n"]);
+
+    std::fs::write(r.root.join("go"), "").unwrap();
+    let long_done = r.receipt(&long.id).await;
+    assert_eq!(long_done.status, BuildStatus::Pass, "{long_done:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .expect("the outgoing builder ends once its builds are done");
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    until(
+        "the incoming builder still names an outgoing one",
+        || async {
+            r.bus
+                .builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "lab1" && b.outgoing.is_none())
+        },
+    )
+    .await;
+    for b in r.bus.builders().await.unwrap() {
+        states.push(b.state.clone());
+    }
+    assert!(states.iter().all(|s| s == "active"), "{states:?}");
+
+    // Each job ran once, in one process, in its own slot.
+    let m = marks(&r);
+    assert_eq!(
+        m.iter().filter(|l| l.contains(&long.id)).count(),
+        1,
+        "{m:?}"
+    );
+    assert_eq!(
+        m.iter().filter(|l| l.contains(&quick.id)).count(),
+        1,
+        "{m:?}"
+    );
+    assert!(
+        m.contains(&format!("long {} {}", long.id, old.display())),
+        "{m:?}"
+    );
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}
+
+/// hgl-ai#1122 item 7: at the handover deadline the outgoing builder stops its running
+/// build, which ends `stopped` (the sender may run it again), and the builder ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_handover_deadline_stops_the_outgoing_builds() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    let sdk = r.root.join("sdk-old");
+    std::fs::create_dir_all(&sdk).unwrap();
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder
+        .sdk
+        .insert("demo".into(), sdk.display().to_string());
+    let (stop, hup, outgoing) = r.incoming(&cfg, Some(Duration::from_secs(1)));
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &handover_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let mut long = r.job("20261205-091000-cccccc", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send(&long).await;
+    until("the long build did not start", || async {
+        marks(&r).iter().any(|m| m.starts_with("long "))
+    })
+    .await;
+    let _ = r.hup.send(true);
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Stopped, "{s:?}");
+    assert!(
+        s.reason
+            .as_deref()
+            .is_some_and(|w| w.contains("handover deadline")),
+        "{s:?}"
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|b| b.label == "lab1")
+            .map(|b| b.state.as_str())
+            .collect::<Vec<_>>(),
+        ["active"],
+        "the label stays active for the incoming builder"
+    );
+}
+
+/// hgl-ai#1122 review r6: a remote lane hands over too. Each process runs its own SSH
+/// master: the incoming builder's connection neither closes the outgoing one's master
+/// (its remote build goes on and passes) nor is closed when the outgoing builder ends
+/// (a remote build after that still runs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_remote_lane_hands_over_with_its_own_ssh_master() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let go = r.root.join("go");
+    let marks = r.root.join("marks");
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"quick $HGL_AI_BUILD_ID\\\" >> {m} && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    // The outgoing builder, managed: restart the rig's service as one. Two slots on the
+    // remote: one for the outgoing build, one for the incoming builder.
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.remote[0].concurrency = 2;
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let remote_ready = || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && b.reachable)
+    };
+    until("the remote lane did not connect", remote_ready).await;
+
+    let mut long = r.job("20261205-120000-aaaaaa", &r.heads[0]);
+    long.steps = Some(vec!["long".into()]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote long build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until(
+        "the incoming builder did not take the remote lane",
+        || async {
+            r.bus
+                .builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "win1" && b.outgoing.is_some() && b.reachable)
+        },
+    )
+    .await;
+    let mut quick = r.job("20261205-120001-bbbbbb", &r.heads[1]);
+    quick.steps = Some(vec!["quick".into()]);
+    r.send_to(&quick, "builder-win1").await;
+    let s = r.receipt(&quick.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    // The incoming builder's master left the outgoing one's session alone.
+    std::fs::write(&go, "").unwrap();
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+
+    // The outgoing builder closed its own master only.
+    let mut after = r.job("20261205-120002-cccccc", &r.heads[1]);
+    after.steps = Some(vec!["quick".into()]);
+    r.send_to(&after, "builder-win1").await;
+    let s = r.receipt(&after.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let m = std::fs::read_to_string(&marks).unwrap();
+    for id in [&long.id, &quick.id, &after.id] {
+        assert_eq!(m.matches(id.as_str()).count(), 1, "{m}");
+    }
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+}
+
+/// hgl-ai#1122 review r6: a remote build whose connection drops waits for the remote; when
+/// the handover deadline comes first, it ends `stopped` with the steps it ran, and is not
+/// returned to the inbox for the incoming builder to run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_deadline_stops_a_remote_build_waiting_to_reconnect() {
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    r.halt().await;
+    let cfg = r.cfg.clone();
+    let (stop, hup, outgoing) = r.incoming(&cfg, Some(Duration::from_secs(1)));
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let long = r.job("20261205-121000-dddddd", &r.heads[0]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    // The remote goes away mid-step; the build waits to reconnect.
+    std::fs::write(r.root.join("winbox/down"), "").unwrap();
+    until("the build did not lose its remote", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && !b.reachable)
+    })
+    .await;
+    let _ = r.hup.send(true);
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Stopped, "{s:?}");
+    assert!(
+        s.reason
+            .as_deref()
+            .is_some_and(|w| w.contains("handover deadline")),
+        "{s:?}"
+    );
+    assert_eq!(s.steps.len(), 1, "the steps it ran: {s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(
+        std::fs::read_to_string(&marks)
+            .unwrap()
+            .matches(long.id.as_str())
+            .count(),
+        1
+    );
+}
+
+/// hgl-ai#1122 review r6: `build shell` borrows the master `<label>.sock` links to. After
+/// a handover the link names the incoming builder's master; an outage that makes both
+/// builders reconnect, and the outgoing builder's end, leave it there; a borrower connects
+/// through it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_borrowers_link_follows_the_lane_owner() {
+    use hgl_ai_build::exec::ssh::{Conn, Dialect};
+    let Some(mut r) = Rig::start_with(Opts {
+        remote: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (go, marks) = (r.root.join("go"), r.root.join("marks"));
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"echo \\\"long $HGL_AI_BUILD_ID\\\" >> {m} && while [ ! -e {g} ]; do sleep 0.1; done && test -f f.txt\"\n",
+        m = marks.display(),
+        g = go.display(),
+    );
+    r.halt().await;
+    let mut cfg = r.cfg.clone();
+    cfg.builder.remote[0].concurrency = 2;
+    let (stop, hup, outgoing) = r.incoming(&cfg, None);
+    r.stop = stop;
+    r.hup = hup;
+    r.svc = Some(outgoing);
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let state = r.root.join("winbox");
+    // What `build shell` borrows: the link, wherever the socket directory puts it.
+    let shell = Conn::borrowed(
+        "win1",
+        &state.display().to_string(),
+        fake_ssh(),
+        &r.socket_path,
+        Dialect::Posix,
+    )
+    .unwrap();
+    let link = shell.socket().to_path_buf();
+    assert!(!link.as_os_str().is_empty(), "a borrower has a link to use");
+    let win1 = |reachable: bool| {
+        let bus = r.bus.clone();
+        async move {
+            bus.builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "win1" && b.reachable == reachable)
+        }
+    };
+    until("the outgoing master is not linked", || async {
+        std::fs::read_link(&link).is_ok_and(|t| t.exists())
+    })
+    .await;
+    let outgoing_socket = std::fs::read_link(&link).unwrap();
+
+    let long = r.job("20261205-130000-aaaaaa", &r.heads[0]);
+    r.send_to(&long, "builder-win1").await;
+    until("the remote build did not start", || async {
+        std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
+    })
+    .await;
+    let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
+    let _ = r.hup.send(true);
+    until("the link does not name the incoming master", || async {
+        std::fs::read_link(&link).is_ok_and(|t| t != outgoing_socket && t.exists())
+    })
+    .await;
+    let incoming_socket = std::fs::read_link(&link).unwrap();
+
+    // An outage: both masters end; both builders reconnect, each on its own socket, in
+    // whatever order.
+    let master = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+    let (old_out, old_in) = (master(&outgoing_socket), master(&incoming_socket));
+    std::fs::write(state.join("down"), "").unwrap();
+    until("the masters did not end", || async {
+        !outgoing_socket.exists() && !incoming_socket.exists()
+    })
+    .await;
+    std::fs::remove_file(state.join("down")).unwrap();
+    until("both builders did not reconnect", || async {
+        let (out, inc) = (master(&outgoing_socket), master(&incoming_socket));
+        !out.is_empty() && out != old_out && !inc.is_empty() && inc != old_in
+    })
+    .await;
+    until("the incoming builder is not reachable again", || win1(true)).await;
+    assert_eq!(std::fs::read_link(&link).unwrap(), incoming_socket);
+
+    std::fs::write(&go, "").unwrap();
+    let s = r.receipt(&long.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let ended = tokio::time::timeout(Duration::from_secs(60), r.svc.take().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    assert_eq!(std::fs::read_link(&link).unwrap(), incoming_socket);
+    assert!(incoming_socket.exists(), "the incoming master still runs");
+
+    // A borrower (`build shell`) uses the incoming master.
+    assert!(
+        shell
+            .opts()
+            .iter()
+            .any(|o| *o == *format!("ControlPath={}", link.display())),
+        "{:?}",
+        shell.opts()
+    );
+    shell.connect().unwrap();
+
+    let _ = in_stop.send(true);
+    let stopped = tokio::time::timeout(Duration::from_secs(60), incoming)
+        .await
+        .unwrap();
+    assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    // The link itself, not what it names (that goes with the master either way).
+    assert_eq!(
+        std::fs::symlink_metadata(&link).map_err(|e| e.kind()).err(),
+        Some(std::io::ErrorKind::NotFound),
+        "the owner removed its link at its end"
+    );
 }

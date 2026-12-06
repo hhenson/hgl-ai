@@ -688,10 +688,12 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 0,
         free_gb: None,
         toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        outgoing: None,
     };
     b.builder_put(&builder).await.unwrap();
 
@@ -735,6 +737,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
                 recipe_rev: None,
                 keep_going: false,
                 verdict: Some("linux".into()),
+                full: false,
                 reply_to: hgl_ai_proto::build::reply_seat(&id).unwrap(),
                 notify: None,
                 requester: "test".into(),

@@ -7,11 +7,14 @@ use std::collections::BTreeMap;
 use hgl_ai_proto::Seat;
 use serde::{Deserialize, Serialize};
 
-/// Seats considered by the read-only implementation assignment picker.
+/// Seats considered by the read-only implementation assignment picker and the
+/// coordinator's idle-seat alert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImplementorPool {
     pub seats: Vec<Seat>,
+    /// Seats excluded from implementation dispatch: the picker never recommends them,
+    /// and the coordinator raises no idle-seat alert for them.
     pub exclude: Vec<Seat>,
     /// A seat is free below this many active tasks. Zero disables recommendations.
     pub max_active: usize,

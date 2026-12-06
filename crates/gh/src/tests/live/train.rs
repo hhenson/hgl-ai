@@ -393,10 +393,12 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         reason: None,
         state: "active".into(),
         slots: 1,
+        change_slots: Vec::new(),
         busy: 1,
         free_gb: None,
         toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        outgoing: None,
     };
     r.b.builder_put(&builder).await.unwrap();
     builder
@@ -999,6 +1001,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
             recipe_rev: None,
             keep_going: false,
             verdict: Some(r.name.into()),
+            full: false,
             reply_to: reply_seat(&id).unwrap(),
             notify: None,
             requester: "controller".into(),
@@ -1497,6 +1500,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         train_base: job.train_base.clone(),
         issue: job.issue,
         shell: false,
+        slot: None,
     };
     let ws = exec.prepare(&checkout).unwrap();
     assert_eq!(ws.base_sha, job.base);

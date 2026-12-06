@@ -5,6 +5,7 @@
 mod cache;
 pub mod driver;
 pub mod exec;
+pub mod live;
 pub mod lock;
 pub mod log;
 pub mod parse;

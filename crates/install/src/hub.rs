@@ -46,6 +46,16 @@ pub trait Hub {
         cfg: &Config,
         sys: &dyn System,
     ) -> impl Future<Output = Result<(), BusError>>;
+    /// [`provision`](Self::provision) with an explicitly supplied credential, ignoring
+    /// ambient overrides (`HGL_AI_HUB_CREDENTIAL`).
+    fn provision_credential(
+        &self,
+        cfg: &Config,
+        sys: &dyn System,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<(), BusError>> {
+        async { provision_as(cfg, sys, Some(credential)).await }
+    }
     /// TIMER-20: make `HGL_TIMER`, `req-intake`, one `timer-<user>` consumer per
     /// `call_users`, and `KV_HGL_TIMERS`, idempotently, as the configured admin. A
     /// reloaded hub's `server user add` passes the new user here; a restarted hub
@@ -58,6 +68,15 @@ pub trait Hub {
     /// Doctor: `Err` when unreachable, else the streams and buckets that are missing, of
     /// those the credential's role may look up by the access table.
     fn health(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
+    /// [`health`](Self::health) with an explicitly supplied credential, ignoring ambient
+    /// overrides (`HGL_AI_HUB_CREDENTIAL`).
+    fn health_credential(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<Vec<String>, String>> {
+        async { health_as(cfg, Some(credential)).await }
+    }
     /// Slack startup status: `None` if unrecorded, `ok` on success, otherwise the error.
     fn slack_startup(&self, cfg: &Config) -> impl Future<Output = Result<Option<String>, String>>;
     /// Latest sample stored by the controller inbox watchdog.
@@ -70,6 +89,15 @@ pub trait Hub {
     /// refuses. `None`: cannot tell (unreachable, no answer in time, the shared token, or a
     /// credential that is or may be the admin's).
     fn shared_inbox(&self, cfg: &Config) -> impl Future<Output = Option<bool>>;
+    /// [`shared_inbox`](Self::shared_inbox) with an explicitly supplied credential,
+    /// ignoring ambient overrides (`HGL_AI_HUB_CREDENTIAL`).
+    fn shared_inbox_credential(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Option<bool>> {
+        async { shared_inbox_as(cfg, Some(credential)).await }
+    }
     /// Doctor, on the hub's host: the consumers on the telemetry streams that outlive a
     /// page ([`lasting_consumers`]), as `<stream>/<name>`.
     fn durables(&self, cfg: &Config) -> impl Future<Output = Result<Vec<String>, String>>;
@@ -87,6 +115,15 @@ pub trait Hub {
     }
     /// Doctor, on the hub's host (`hub clients`): the live hosts' records.
     fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
+    /// [`hosts`](Self::hosts) with an explicitly supplied credential, ignoring ambient
+    /// overrides (`HGL_AI_HUB_CREDENTIAL`).
+    fn hosts_credential(
+        &self,
+        cfg: &Config,
+        credential: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<Vec<HostRecord>, String>> {
+        async { hosts_as(cfg, Some(credential)).await }
+    }
     /// Doctor: every active recipe in the build bucket.
     fn active_recipes(
         &self,
@@ -208,8 +245,17 @@ pub async fn retire_viewer_consumers(
 /// buckets it no longer reads. A failure is returned, for the caller to fail on; running it
 /// again finishes it. Returns what it did, a line each.
 pub async fn upgrade_cleanup(cfg: &Config) -> Result<Vec<String>, String> {
+    upgrade_cleanup_as(cfg, config_credential(cfg).map_err(|e| e.to_string())?).await
+}
+
+/// [`upgrade_cleanup`] as `cred`: the configuration's own in [`upgrade_cleanup`], an
+/// explicitly supplied credential elsewhere (`HGL_AI_HUB_CREDENTIAL` is not read).
+async fn upgrade_cleanup_as(
+    cfg: &Config,
+    cred: Option<hgl_ai_bus::Credential>,
+) -> Result<Vec<String>, String> {
     let mut did = Vec::new();
-    let gone = retire_viewer_consumers_as(cfg)
+    let gone = retire_viewer_consumers(&connect_as(cfg, cred).await?.js)
         .await
         .map_err(|e| format!("retiring the viewer's consumers: {e}"))?;
     if !gone.is_empty() {
@@ -248,13 +294,17 @@ enum Who {
     Unknown,
 }
 
+/// The credential `cfg` selects for this process: `HGL_AI_HUB_CREDENTIAL` when set, else
+/// `hub.token_file` ([`Config::token_file`]).
+fn config_credential(cfg: &Config) -> Result<Option<hgl_ai_bus::Credential>, BusError> {
+    hgl_ai_bus::read_credential(&cfg.token_file()?)
+}
+
 /// Connect as `cfg`'s credential and find the JetStream API as the bus does: under
 /// [`HUB_API_PREFIX`] when the hub answers there, else `$JS.API`. A user in one account
 /// is refused the probe; the refusal, not the timeout, ends the wait.
 async fn connect(cfg: &Config) -> Result<Plain, String> {
-    let path = cfg.token_file().map_err(|e| e.to_string())?;
-    let cred = hgl_ai_bus::read_credential(&path).map_err(|e| e.to_string())?;
-    connect_as(cfg, cred).await
+    connect_as(cfg, config_credential(cfg).map_err(|e| e.to_string())?).await
 }
 
 async fn connect_as(cfg: &Config, cred: Option<hgl_ai_bus::Credential>) -> Result<Plain, String> {
@@ -380,6 +430,39 @@ fn health_scope(who: Who) -> (Vec<&'static str>, Vec<&'static str>) {
             .filter(|b| reads.contains(&format!("KV_{b}")))
             .collect(),
     )
+}
+
+/// The event durables `who` may look up (hgl-ai#1006): its own feeds, per the access
+/// table; the shared token and the admin every responder's; an unknown role the ones
+/// every doctor role may look up.
+fn durable_scope(who: Who) -> Vec<String> {
+    let feeds = |r: Role| -> Vec<String> {
+        crate::users::access_table()
+            .into_iter()
+            .filter_map(|row| match row.target {
+                crate::users::Target::ProvisionedFeed { stream, consumer }
+                    if stream == hgl_ai_proto::STREAM_EVENTS && row.of(r).reads() =>
+                {
+                    Some(consumer)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    match who {
+        Who::Token | Who::Role(Role::Admin) => hgl_ai_proto::EVENT_RESPONDERS
+            .iter()
+            .map(|r| hgl_ai_proto::responder_consumer(r))
+            .collect(),
+        Who::Role(Role::Viewer) => Vec::new(),
+        Who::Role(r) => feeds(r),
+        Who::Unknown => {
+            let mut all = crate::users::DOCTOR_ROLES.map(feeds);
+            let mut common = std::mem::take(&mut all[0]);
+            common.retain(|d| all[1..].iter().all(|r| r.contains(d)));
+            common
+        }
+    }
 }
 
 /// What `hub boundary`'s live probe found (hgl-ai#146). It detects a breach and proves
@@ -527,6 +610,134 @@ async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
     read_boundary(c.accounts, &tries, read).await.map(Some)
 }
 
+/// [`Hub::provision`] as `cred` (the configuration's own when called from the trait's
+/// plain method): create the streams and buckets, then [`upgrade_cleanup_as`].
+async fn provision_as(
+    cfg: &Config,
+    sys: &dyn System,
+    cred: Option<hgl_ai_bus::Credential>,
+) -> Result<(), BusError> {
+    let timer_call_users =
+        crate::users::call_users(sys, cfg).map_err(|e| BusError::Nats(e.to_string()))?;
+    let bus = Bus::connect_configured(cfg, cred.clone()).await?;
+    bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
+        .await?;
+    bus.provision_timer(&timer_call_users, &mut |_| {}).await?;
+    for line in upgrade_cleanup_as(cfg, cred)
+        .await
+        .map_err(BusError::Nats)?
+    {
+        eprintln!("{line}");
+    }
+    Ok(())
+}
+
+/// [`Hub::health`] as `cred`.
+async fn health_as(
+    cfg: &Config,
+    cred: Option<hgl_ai_bus::Credential>,
+) -> Result<Vec<String>, String> {
+    let c = connect_as(cfg, cred).await?;
+    let (streams, buckets) = health_scope(c.who);
+    let durables = durable_scope(c.who);
+    let mut missing = Vec::new();
+    // The event responders' durables (hgl-ai#1006) are checked through the handle
+    // of the scoped stream lookup itself: a role whose scope has no `HGL_EVENTS`
+    // (the viewer) makes no request for it, a failed lookup is the one missing
+    // report, and a successful one cannot be followed by a silent skip.
+    let mut events = None;
+    for s in streams {
+        if s == hgl_ai_proto::STREAM_EVENTS {
+            match c.js.get_stream(s).await {
+                Ok(stream) => events = Some(stream),
+                Err(_) => missing.push(s.to_string()),
+            }
+        } else if c.js.get_stream(s).await.is_err() {
+            missing.push(s.to_string());
+        }
+    }
+    for b in buckets {
+        if c.js.get_key_value(b).await.is_err() {
+            missing.push(b.to_string());
+        }
+    }
+    if let Some(events) = events {
+        for d in durables {
+            if events.consumer_info(&d).await.is_err() {
+                missing.push(format!("{}/{d}", hgl_ai_proto::STREAM_EVENTS));
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// [`Hub::shared_inbox`] as `cred`.
+async fn shared_inbox_as(cfg: &Config, credential: Option<hgl_ai_bus::Credential>) -> Option<bool> {
+    let cred = credential?;
+    let inbox = cred.inbox_prefix()?;
+    let hgl_ai_bus::Credential::Nkey { seed, role, .. } = cred else {
+        return None;
+    };
+    // The admin may subscribe to anything; a bare seed's role is unknown.
+    let role = role.filter(|r| r != "admin")?;
+    // A lookup each role may make; the Slack adapter's is its own bucket's.
+    let ask = if role == "slack" {
+        format!("$JS.API.STREAM.INFO.KV_{KV_SLACK}")
+    } else {
+        "$JS.API.INFO".to_string()
+    };
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let canary = format!("_INBOX.hgl-ai-doctor.{}{n}", std::process::id());
+    let (tx, mut refused) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let quoted = format!("\"{}\"", canary.to_ascii_lowercase());
+    let client = async_nats::ConnectOptions::with_nkey(seed)
+        .custom_inbox_prefix(inbox)
+        .connection_timeout(Duration::from_secs(5))
+        .event_callback(move |e| {
+            let (tx, quoted) = (tx.clone(), quoted.clone());
+            async move {
+                let s = e.to_string().to_ascii_lowercase();
+                if s.contains("permissions violation") && s.contains(&quoted) {
+                    let _ = tx.send(());
+                }
+            }
+        })
+        .connect(cfg.hub.url.as_str())
+        .await
+        .ok()?;
+    let mut sub = client.subscribe(canary.clone()).await.ok()?;
+    client.flush().await.ok()?;
+    client
+        .publish_with_reply(ask, canary, "".into())
+        .await
+        .ok()?;
+    client.flush().await.ok()?;
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            Some(()) = refused.recv() => Some(false),
+            Some(_) = sub.next() => Some(true),
+            else => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// [`Hub::hosts`] as `cred`.
+async fn hosts_as(
+    cfg: &Config,
+    cred: Option<hgl_ai_bus::Credential>,
+) -> Result<Vec<HostRecord>, String> {
+    let bus = Bus::connect_configured(cfg, cred)
+        .await
+        .map_err(|e| e.to_string())?;
+    bus.hosts().await.map_err(|e| e.to_string())
+}
+
 impl Hub for BusHub {
     async fn check(&self, cfg: &Config) -> Result<(), BusError> {
         Bus::connect(cfg).await.map(drop)
@@ -541,16 +752,7 @@ impl Hub for BusHub {
 
     /// Then [`upgrade_cleanup`]; a failure there fails the provisioning.
     async fn provision(&self, cfg: &Config, sys: &dyn System) -> Result<(), BusError> {
-        let timer_call_users =
-            crate::users::call_users(sys, cfg).map_err(|e| BusError::Nats(e.to_string()))?;
-        let bus = Bus::connect(cfg).await?;
-        bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
-            .await?;
-        bus.provision_timer(&timer_call_users, &mut |_| {}).await?;
-        for line in upgrade_cleanup(cfg).await.map_err(BusError::Nats)? {
-            eprintln!("{line}");
-        }
-        Ok(())
+        provision_as(cfg, sys, config_credential(cfg)?).await
     }
 
     async fn provision_timer(&self, cfg: &Config, call_users: &[String]) -> Result<(), BusError> {
@@ -605,20 +807,7 @@ impl Hub for BusHub {
     /// the streams and buckets up directly, those the credential's role may look up only:
     /// a lookup the hub refuses is not a missing bucket (r1 on hgl-ai#152).
     async fn health(&self, cfg: &Config) -> Result<Vec<String>, String> {
-        let c = connect(cfg).await?;
-        let (streams, buckets) = health_scope(c.who);
-        let mut missing = Vec::new();
-        for s in streams {
-            if c.js.get_stream(s).await.is_err() {
-                missing.push(s.to_string());
-            }
-        }
-        for b in buckets {
-            if c.js.get_key_value(b).await.is_err() {
-                missing.push(b.to_string());
-            }
-        }
-        Ok(missing)
+        health_as(cfg, config_credential(cfg).map_err(|e| e.to_string())?).await
     }
 
     /// Subscribes to a canary, `_INBOX.hgl-ai-doctor.<n>`: outside this user's own prefix,
@@ -629,57 +818,7 @@ impl Hub for BusHub {
     async fn shared_inbox(&self, cfg: &Config) -> Option<bool> {
         let path = cfg.token_file().ok()?;
         let cred = hgl_ai_bus::read_credential(&path).ok()??;
-        let inbox = cred.inbox_prefix()?;
-        let hgl_ai_bus::Credential::Nkey { seed, role, .. } = cred else {
-            return None;
-        };
-        // The admin may subscribe to anything; a bare seed's role is unknown.
-        let role = role.filter(|r| r != "admin")?;
-        // A lookup each role may make; the Slack adapter's is its own bucket's.
-        let ask = if role == "slack" {
-            format!("$JS.API.STREAM.INFO.KV_{KV_SLACK}")
-        } else {
-            "$JS.API.INFO".to_string()
-        };
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let canary = format!("_INBOX.hgl-ai-doctor.{}{n}", std::process::id());
-        let (tx, mut refused) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let quoted = format!("\"{}\"", canary.to_ascii_lowercase());
-        let client = async_nats::ConnectOptions::with_nkey(seed)
-            .custom_inbox_prefix(inbox)
-            .connection_timeout(Duration::from_secs(5))
-            .event_callback(move |e| {
-                let (tx, quoted) = (tx.clone(), quoted.clone());
-                async move {
-                    let s = e.to_string().to_ascii_lowercase();
-                    if s.contains("permissions violation") && s.contains(&quoted) {
-                        let _ = tx.send(());
-                    }
-                }
-            })
-            .connect(cfg.hub.url.as_str())
-            .await
-            .ok()?;
-        let mut sub = client.subscribe(canary.clone()).await.ok()?;
-        client.flush().await.ok()?;
-        client
-            .publish_with_reply(ask, canary, "".into())
-            .await
-            .ok()?;
-        client.flush().await.ok()?;
-        use futures::StreamExt;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::select! {
-                Some(()) = refused.recv() => Some(false),
-                Some(_) = sub.next() => Some(true),
-                else => None,
-            }
-        })
-        .await
-        .ok()
-        .flatten()
+        shared_inbox_as(cfg, Some(cred)).await
     }
 
     async fn durables(&self, cfg: &Config) -> Result<Vec<String>, String> {
@@ -691,8 +830,7 @@ impl Hub for BusHub {
     }
 
     async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
-        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
-        bus.hosts().await.map_err(|e| e.to_string())
+        hosts_as(cfg, config_credential(cfg).map_err(|e| e.to_string())?).await
     }
 
     async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
@@ -1053,21 +1191,24 @@ mod live {
             .dir(d.path())
             .start();
 
-        let tok_file = d.path().join("hub.token");
-        std::fs::write(&tok_file, format!("{token}\n")).unwrap();
         let mut cfg = Config::new("t");
         cfg.hub.url = _hub.url().to_string();
-        cfg.hub.token_file = tok_file.display().to_string();
+        // The fixture's own credential, supplied explicitly: a caller's
+        // `HGL_AI_HUB_CREDENTIAL` must not select another (hgl-ai#739).
+        let cred = hgl_ai_bus::Credential::Token(token.clone());
 
         // A shared token is every role: every stream and bucket.
-        let missing = BusHub.health(&cfg).await.unwrap();
+        let missing = BusHub.health_credential(&cfg, cred.clone()).await.unwrap();
         assert_eq!(missing, [&STREAMS[..], &BUCKETS[..]].concat());
 
         // A provisioned hub has every one, and `doctor` looks for every stream it has
         // (HGL_VERDICTS and HGL_SCREEN were missed, r6 on #192). TIMER-20: the timer
         // primitives come with provisioning, on a token hub without per-user consumers.
         let sys = crate::sys::fake::Fake::new(d.path(), crate::env::Os::Linux);
-        BusHub.provision(&cfg, &sys).await.unwrap();
+        BusHub
+            .provision_credential(&cfg, &sys, cred.clone())
+            .await
+            .unwrap();
         let client = async_nats::ConnectOptions::with_token(token.clone())
             .connect(cfg.hub.url.as_str())
             .await
@@ -1084,19 +1225,53 @@ mod live {
             .collect();
         want.sort();
         assert_eq!(names, want);
-        assert!(BusHub.health(&cfg).await.unwrap().is_empty());
+        assert!(
+            BusHub
+                .health_credential(&cfg, cred.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // `doctor` checks the event responders' durables too (hgl-ai#1006): a removed
+        // one is reported, and the provisioning puts it back.
+        let events = js.get_stream(hgl_ai_proto::STREAM_EVENTS).await.unwrap();
+        events
+            .delete_consumer(&hgl_ai_proto::responder_consumer("console"))
+            .await
+            .unwrap();
+        assert_eq!(
+            BusHub.health_credential(&cfg, cred.clone()).await.unwrap(),
+            vec![format!(
+                "{}/{}",
+                hgl_ai_proto::STREAM_EVENTS,
+                hgl_ai_proto::responder_consumer("console")
+            )]
+        );
+        BusHub
+            .provision_credential(&cfg, &sys, cred.clone())
+            .await
+            .unwrap();
+        assert!(
+            BusHub
+                .health_credential(&cfg, cred.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // A shared token writes anything, the canary too, by either route.
         assert_eq!(
-            BusHub.boundary(&cfg).await.unwrap(),
+            BusHub.boundary_credential(&cfg, cred).await.unwrap(),
             Some(Boundary {
                 accounts: false,
                 wrote: vec!["directly", "by the reply route"],
             })
         );
 
-        std::fs::write(&tok_file, "wrong\n").unwrap();
         assert!(
-            BusHub.health(&cfg).await.is_err(),
+            BusHub
+                .health_credential(&cfg, hgl_ai_bus::Credential::Token("wrong".into()))
+                .await
+                .is_err(),
             "a wrong token is refused"
         );
     }
@@ -1121,11 +1296,11 @@ mod live {
         let _hub = hgl_ai_test_hub::HubOptions::conf(conf)
             .dir(d.path())
             .start();
-        let tok_file = d.path().join("hub.token");
-        std::fs::write(&tok_file, format!("{token}\n")).unwrap();
         let mut cfg = Config::new("t");
         cfg.hub.url = _hub.url().to_string();
-        cfg.hub.token_file = tok_file.display().to_string();
+        // The fixture's own credential, supplied explicitly: a caller's
+        // `HGL_AI_HUB_CREDENTIAL` must not select another (hgl-ai#739).
+        let cred = hgl_ai_bus::Credential::Token(token.clone());
 
         // The registry on the hub host's disk: two call users and one that is not.
         let f = crate::sys::fake::Fake::new(d.path(), crate::env::Os::Linux);
@@ -1142,7 +1317,10 @@ mod live {
         }
         reg.save(&f, &data_dir).unwrap();
 
-        BusHub.provision(&cfg, &f).await.unwrap();
+        BusHub
+            .provision_credential(&cfg, &f, cred.clone())
+            .await
+            .unwrap();
 
         let client = async_nats::ConnectOptions::with_token(token)
             .connect(cfg.hub.url.as_str())
@@ -1190,7 +1368,7 @@ mod live {
         // A second provision changes nothing: same creation times, no new consumers.
         let stream_created = info.created;
         let intake_created = intake.created;
-        BusHub.provision(&cfg, &f).await.unwrap();
+        BusHub.provision_credential(&cfg, &f, cred).await.unwrap();
         let info = js
             .get_stream("HGL_TIMER")
             .await

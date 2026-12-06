@@ -8,6 +8,7 @@
 
 mod transport;
 
+pub(crate) use transport::split_included;
 pub use transport::{Boxed, Http, JSON, Method, Reply, Request, TEXT, Transport};
 
 #[cfg(test)]
@@ -138,12 +139,48 @@ pub(crate) fn parse_next_links(header: &str) -> Result<Vec<String>> {
     Ok(targets)
 }
 
-/// The first `next` target of `reply`'s `Link` header, if any.
+/// The first `next` target of `reply`'s first `Link` field, if any (the Forgejo provider's
+/// reading, kept under its API base by [`continuation_in_scope`]).
 pub(crate) fn next_link(reply: &Reply) -> Result<Option<String>> {
     match reply.header("link") {
         Some(link) => Ok(parse_next_links(link)?.into_iter().next()),
         None => Ok(None),
     }
+}
+
+/// The first `next` target among every `Link` field of `reply`, in wire order (the `gh`
+/// runner's reading). A field that is not text is malformed.
+fn first_next_link(reply: &Reply) -> Result<Option<String>> {
+    for field in reply.header_values("link") {
+        let field = field.ok_or_else(|| invalid("malformed Link header"))?;
+        if let Some(next) = parse_next_links(field)?.into_iter().next() {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
+/// The one `next` target of every `Link` field of `reply` (release-back's reading): each
+/// target is checked by [`check_same_api_base`] against `api_base`, a field that is not text
+/// is an error, and two different targets are an error.
+pub(crate) fn next_link_checked(reply: &Reply, api_base: &str) -> Result<Option<String>> {
+    let mut next_url: Option<String> = None;
+    for field in reply.header_values("link") {
+        let field = field.ok_or_else(|| invalid("forge returned non-UTF-8 Link header"))?;
+        for candidate in parse_next_links(field)? {
+            let checked = check_same_api_base(api_base, &candidate)?;
+            if let Some(existing) = &next_url {
+                if existing != &checked {
+                    return Err(invalid(
+                        "forge returned conflicting pagination continuation Link headers",
+                    ));
+                }
+            } else {
+                next_url = Some(checked);
+            }
+        }
+    }
+    Ok(next_url)
 }
 
 /// Check whether a pagination continuation URL stays within `api_base`'s exact origin and path
@@ -179,17 +216,84 @@ pub(crate) fn continuation_in_scope(api_base: &str, next: &str) -> bool {
     }
 }
 
+/// Validate that a URL (a request's or a pagination continuation's) stays on the exact same
+/// scheme, host, port and API path prefix as `api_base`, with no embedded credentials; the
+/// URL as parsed (release-back's check).
+pub(crate) fn check_same_api_base(api_base: &str, candidate: &str) -> Result<String> {
+    let base = reqwest::Url::parse(api_base)
+        .map_err(|_| invalid("configured forge api_base is not a valid URL"))?;
+    let next = reqwest::Url::parse(candidate)
+        .map_err(|_| invalid("forge returned an invalid pagination continuation URL"))?;
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err(invalid(
+            "refused pagination continuation URL with embedded credentials",
+        ));
+    }
+    if next.scheme() != base.scheme()
+        || next.host_str() != base.host_str()
+        || next.port_or_known_default() != base.port_or_known_default()
+    {
+        return Err(invalid("refused foreign pagination continuation URL"));
+    }
+    let base_prefix = base.path().trim_end_matches('/');
+    let next_path = next.path();
+    let prefix_ok = base_prefix.is_empty()
+        || next_path == base_prefix
+        || next_path
+            .strip_prefix(base_prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !prefix_ok {
+        return Err(invalid(
+            "refused pagination continuation URL outside configured API prefix",
+        ));
+    }
+    Ok(next.to_string())
+}
+
+/// How a paged read finds its next page in a reply's `Link` header.
+#[derive(Clone, Copy)]
+pub(crate) enum Links<'a> {
+    /// [`next_link`], kept under this API base by [`continuation_in_scope`]; read after the
+    /// page is taken, its errors named for the read (the Forgejo provider).
+    Scoped(&'a str),
+    /// [`next_link_checked`] against this API base; read before the page is taken, its own
+    /// errors returned (release-back).
+    Checked(&'a str),
+    /// [`first_next_link`], read after the page is taken, its parse errors returned; the
+    /// guard refuses a target with the caller's own error (the `gh` runner's reads).
+    Guarded(&'a (dyn Fn(&str) -> Result<()> + Send + Sync)),
+}
+
+impl std::fmt::Debug for Links<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scoped(base) => f.debug_tuple("Scoped").field(base).finish(),
+            Self::Checked(base) => f.debug_tuple("Checked").field(base).finish(),
+            Self::Guarded(_) => f.write_str("Guarded(..)"),
+        }
+    }
+}
+
 /// The bounds of one paged read.
-#[derive(Debug, Clone, Copy)]
 pub(crate) struct Paging<'a> {
     /// What is read, for errors.
     pub what: &'a str,
-    /// The API base every next link must stay under.
-    pub scope: &'a str,
+    pub links: Links<'a>,
     /// Most pages followed; one more is an error, never a short list.
     pub max_pages: usize,
     /// Largest total of the pages' bodies.
     pub max_total: usize,
+    /// The error for a page beyond `max_pages`; `None` names the read: "too many pages".
+    pub over_cap: Option<&'a (dyn Fn() -> Error + Send + Sync)>,
+}
+
+/// What a paged read does after a page is taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// Follow the next link; without one the read is complete.
+    Follow,
+    /// Follow the next link; without one, read this URL next.
+    FollowOr(String),
 }
 
 fn paging_error(what: &str, msg: &str) -> Error {
@@ -199,50 +303,119 @@ fn paging_error(what: &str, msg: &str) -> Error {
     }
 }
 
-/// Read every page from `first`, following each reply's `Link` next target. `found` reads a
-/// reply's status: `Ok(true)` is a page, `Ok(false)` is absent (the whole read on the first
-/// page, an error on a later one). `take` reads each page's body. `Ok(false)` when the first
-/// page is absent.
+/// The one page loop's state (CRATE-2): the page cap, the bound on the pages' total, the
+/// next link read and checked, and what comes next. A paged read drives it:
 ///
-/// A page beyond `max_pages`, a total over `max_total`, a malformed `Link` header and a
-/// next link outside `scope` are errors.
-pub(crate) async fn read_pages(
-    transport: &dyn Transport,
-    first: Request<'_>,
-    paging: Paging<'_>,
-    mut found: impl FnMut(&Reply) -> Result<bool>,
-    mut take: impl FnMut(&Reply) -> Result<()>,
-) -> Result<bool> {
-    let what = paging.what;
-    let mut next = Some(first.url.to_owned());
-    let mut bytes = 0usize;
-    let mut pages = 0usize;
-    while let Some(url) = next.take() {
-        pages += 1;
-        if pages > paging.max_pages {
-            return Err(paging_error(what, "too many pages"));
-        }
-        let reply = transport.send(first.at(&url)).await?;
-        if !found(&reply)? {
-            if pages == 1 {
-                return Ok(false);
-            }
-            return Err(paging_error(what, "a continuation page is missing"));
-        }
-        bytes = bytes.saturating_add(reply.body.len());
-        if bytes > paging.max_total {
-            return Err(Error::ResponseTooLarge);
-        }
-        take(&reply)?;
-        next = next_link(&reply).map_err(|_| paging_error(what, "malformed Link header"))?;
-        if let Some(n) = &next
-            && !continuation_in_scope(paging.scope, n)
-        {
-            return Err(paging_error(
-                what,
-                "the next page is outside the configured API base; not followed",
-            ));
+/// ```text
+/// let mut pages = Pages::new(first, paging);
+/// while let Some(url) = pages.next_url()? {
+///     let reply = /* ask for url */;
+///     if /* reply is absent */ { pages.absent()?; return Ok(None); }
+///     pages.receive(&reply)?;
+///     let flow = /* take the page */;
+///     pages.advance(&reply, flow)?;
+/// }
+/// ```
+///
+/// A page beyond `max_pages`, a later page absent, a total over `max_total`, a malformed
+/// `Link` header and a next link outside the API base are errors: a paged read is the whole
+/// list or an error.
+pub(crate) struct Pages<'a> {
+    paging: Paging<'a>,
+    next: Option<String>,
+    link: Option<String>,
+    pages: usize,
+    bytes: usize,
+}
+
+impl<'a> Pages<'a> {
+    pub(crate) fn new(first: String, paging: Paging<'a>) -> Self {
+        Self {
+            paging,
+            next: Some(first),
+            link: None,
+            pages: 0,
+            bytes: 0,
         }
     }
-    Ok(true)
+
+    /// The next URL to ask for, or `None` when the read is complete.
+    pub(crate) fn next_url(&mut self) -> Result<Option<String>> {
+        let Some(url) = self.next.take() else {
+            return Ok(None);
+        };
+        self.pages += 1;
+        if self.pages > self.paging.max_pages {
+            return Err(match self.paging.over_cap {
+                Some(over_cap) => over_cap(),
+                None => paging_error(self.paging.what, "too many pages"),
+            });
+        }
+        Ok(Some(url))
+    }
+
+    /// The number of the page last asked for, from 1.
+    pub(crate) fn number(&self) -> usize {
+        self.pages
+    }
+
+    /// The page last asked for is absent: `Ok` on the first page (the whole read is
+    /// absent), an error on a later one.
+    pub(crate) fn absent(&self) -> Result<()> {
+        if self.pages <= 1 {
+            return Ok(());
+        }
+        Err(paging_error(
+            self.paging.what,
+            "a continuation page is missing",
+        ))
+    }
+
+    /// Count a page's body against the total, and, for [`Links::Checked`], read its next
+    /// link before the page is taken.
+    pub(crate) fn receive(&mut self, reply: &Reply) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(reply.body.len());
+        if self.bytes > self.paging.max_total {
+            return Err(Error::ResponseTooLarge);
+        }
+        self.link = match self.paging.links {
+            Links::Checked(api_base) => next_link_checked(reply, api_base)?,
+            Links::Scoped(_) | Links::Guarded(_) => None,
+        };
+        Ok(())
+    }
+
+    /// After the page is taken: for [`Links::Scoped`], read and check its next link; then
+    /// set the next URL by `flow`.
+    pub(crate) fn advance(&mut self, reply: &Reply, flow: Flow) -> Result<()> {
+        let what = self.paging.what;
+        let link = match self.paging.links {
+            Links::Checked(_) => self.link.take(),
+            Links::Scoped(scope) => {
+                let link =
+                    next_link(reply).map_err(|_| paging_error(what, "malformed Link header"))?;
+                if let Some(n) = &link
+                    && !continuation_in_scope(scope, n)
+                {
+                    return Err(paging_error(
+                        what,
+                        "the next page is outside the configured API base; not followed",
+                    ));
+                }
+                link
+            }
+            Links::Guarded(guard) => {
+                let link = first_next_link(reply)?;
+                if let Some(n) = &link {
+                    guard(n)?;
+                }
+                link
+            }
+        };
+        self.next = match flow {
+            Flow::Follow => link,
+            Flow::FollowOr(otherwise) => Some(link.unwrap_or(otherwise)),
+        };
+        Ok(())
+    }
 }
