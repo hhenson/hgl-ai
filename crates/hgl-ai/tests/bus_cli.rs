@@ -3163,6 +3163,11 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         kind,
         repo: Some("hgl-ai".into()),
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        task: None,
+        note: None,
+        ending: None,
+        progress: None,
+        retry: None,
     };
     bus.publish_hub_event(&event("one", hgl_ai_proto::EventKind::Ready))
         .await

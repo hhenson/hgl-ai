@@ -15,7 +15,6 @@ crates/bridge/src/completion.rs
 crates/bridge/src/disk.rs
 crates/bridge/src/dispatch.rs
 crates/bridge/src/ended.rs
-crates/bridge/src/failures.rs
 crates/bridge/src/fake.rs
 crates/bridge/src/holder.rs
 crates/bridge/src/lib.rs

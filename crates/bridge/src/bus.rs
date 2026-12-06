@@ -108,7 +108,22 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     }
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn send_with_id(&self, note: &Note, id: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Publish one hub event on its kind's subject (hub.md 2, 6); the id is the message
+    /// id, so a retried publish is dropped.
+    fn publish_event(&self, event: &hgl_ai_proto::Event)
+    -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+    /// Write one `HGL_STATE` key (the controller's failed-event cursor).
+    fn state_put(&self, key: &str, value: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Events of `filter` published since `since`, oldest first, with their stream
+    /// sequence and publish time; used to put failed runs in the controller's batch.
+    fn history_events(
+        &self,
+        filter: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        max: usize,
+    ) -> impl Future<Output = Result<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>>
+    + Send;
     fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     fn main_event(
@@ -317,10 +332,34 @@ impl BusApi for hgl_ai_bus::Bus {
             .await
             .map(|_| ())
     }
+    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
+        self.publish_hub_event(event).await.map(drop)
+    }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
         Ok(hgl_ai_bus::Bus::state_get(self, key)
             .await?
             .map(|e| e.value))
+    }
+    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
+        hgl_ai_bus::Bus::state_put(self, key, value).await.map(drop)
+    }
+    async fn history_events(
+        &self,
+        filter: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        max: usize,
+    ) -> Result<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
+        let rows = self
+            .history(hgl_ai_proto::STREAM_EVENTS, filter, since, max)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|m| {
+                serde_json::from_slice::<hgl_ai_proto::Event>(&m.payload)
+                    .ok()
+                    .map(|event| (m.seq, m.time, event))
+            })
+            .collect())
     }
     async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
         hgl_ai_bus::Bus::precheck_rules_get(self).await

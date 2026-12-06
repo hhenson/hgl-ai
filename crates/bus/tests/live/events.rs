@@ -6,6 +6,11 @@ use super::*;
 use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS};
 
 fn event(id: &str, kind: EventKind) -> Event {
+    let ending = match kind {
+        EventKind::Failed => Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        EventKind::AllowanceSpent => Some(hgl_ai_proto::EventEnding::AllowanceSpent),
+        _ => None,
+    };
     Event {
         v: 1,
         id: id.to_string(),
@@ -14,6 +19,11 @@ fn event(id: &str, kind: EventKind) -> Event {
         kind,
         repo: Some("hgl-ai".into()),
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        task: None,
+        note: None,
+        ending,
+        progress: None,
+        retry: None,
     }
 }
 
@@ -391,6 +401,64 @@ async fn an_away_event_survives_a_hub_restart(layout: Layout) {
     assert!(feed.next(SHORT).await.unwrap().is_none());
 }
 
+/// A seat publishes how its run ended (hgl-ai#1023, R2): the `failed` event names the
+/// task, the note, the ending and the progress, and a final event without an ending is
+/// refused before it reaches the hub.
+async fn a_failed_run_event_carries_its_task_note_and_progress(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let want = Event {
+        id: "w5-failed-42".into(),
+        kind: EventKind::Failed,
+        task: Some(hgl_ai_proto::EventTask {
+            repo: "hgl-ai".into(),
+            issue: 1023,
+        }),
+        note: Some(hgl_ai_proto::EventNoteRef {
+            seq: 42,
+            kind: Kind::Assign,
+            from: Seat::new("claude").unwrap(),
+        }),
+        ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        progress: Some("turn 3: two files edited, nothing pushed".into()),
+        retry: Some(hgl_ai_proto::EventRetry {
+            cause: "network".into(),
+            attempt: 1,
+            count: 2,
+            wait_secs: 30,
+        }),
+        ..event("w5-failed-42", EventKind::Failed)
+    };
+    bus.publish_hub_event(&want).await.unwrap();
+    assert_eq!(
+        admin.event_find("w5-failed-42").await.unwrap(),
+        Some(want.clone())
+    );
+    let rows = admin
+        .history(
+            STREAM_EVENTS,
+            &EventKind::Failed.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Event>(&rows[0].payload).unwrap(),
+        want
+    );
+    // A failed run that does not say how it ended never reaches the hub.
+    let mut bare = event("w5-failed-bare", EventKind::Failed);
+    bare.ending = None;
+    let err = bus.publish_hub_event(&bare).await.unwrap_err();
+    assert!(err.to_string().contains("how the run ended"), "{err}");
+    assert_eq!(admin.event_find("w5-failed-bare").await.unwrap(), None);
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     provision_makes_the_events_stream,
     provision_makes_the_responders_durables,
@@ -400,4 +468,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     an_invalid_event_is_refused,
     an_event_waits_for_an_away_responder_and_is_delivered_once,
     an_away_event_survives_a_hub_restart,
+    a_failed_run_event_carries_its_task_note_and_progress,
 } }

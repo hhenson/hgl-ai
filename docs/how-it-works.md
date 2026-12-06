@@ -80,8 +80,9 @@ one host. The bridge is the daemon that serves a host's seats.
    time limit.
 4. The agent works, uses the `hgl-ai` command (taught by an installed skill), and
    replies.
-5. A clean exit acknowledges the notes. A failure retries them; after five, the
-   controller gets a dead letter.
+5. A clean exit acknowledges the notes. A crash or a stop at a limit publishes a
+   `failed` event with the task, the note and the progress, and settles the notes;
+   only a passing cause written in `[[bridge.retry]]` is retried.
 6. Later notes on the task resume the same session. Reviews always start fresh.
 7. On `landed` or `closed` the bridge saves any unpushed work as a patch and
    removes the worktree.

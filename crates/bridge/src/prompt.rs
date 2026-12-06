@@ -39,6 +39,9 @@ pub struct Context<'a> {
     /// The runbook and fleet policy of a headless controller turn
     /// ([`load_controller_runbook`]).
     pub controller_runbook: Option<&'a str>,
+    /// Failed runs since the controller's last batch, with their stream sequence and
+    /// publish time (hgl-ai#1023).
+    pub failed_events: &'a [(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)],
     /// The periodic status cadence of that runbook, in seconds; absent: every tick.
     pub status_post_secs: Option<u64>,
     /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
@@ -368,6 +371,7 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             if let Some(runbook) = c.controller_runbook {
                 s.push_str(runbook);
             }
+            s.push_str(&crate::failure::batch_lines(c.failed_events));
             s.push_str(&tick_lines(notes, c.status_post_secs));
         }
         Role::Triage => s.push_str(
@@ -581,6 +585,7 @@ mod tests {
             work: None,
             controller_runbook: None,
             status_post_secs: None,
+            failed_events: &[],
         }
     }
 

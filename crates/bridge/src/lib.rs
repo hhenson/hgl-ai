@@ -15,7 +15,7 @@ pub mod disk;
 mod disk_alert;
 mod dispatch_hold;
 mod ended;
-mod failures;
+mod failure;
 pub mod holder;
 pub mod lock;
 pub mod precheck;
@@ -38,7 +38,7 @@ use std::time::Duration;
 use futures::FutureExt;
 use hgl_ai_bus::BusError;
 use hgl_ai_config::{Binding, Config, SeatConfig};
-use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
+use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
 use hgl_ai_tree::{Create, IsClosed, Trees};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -51,7 +51,6 @@ pub use hgl_ai_cap::Method as CapMethod;
 use crate::assign_drops::AssignDrops;
 use crate::cleanup::Cleanup;
 use crate::ended::EndedTasks;
-use crate::failures::Failures;
 use crate::lock::FileLock;
 use crate::proc::{Stop, TreeSlot};
 use crate::turn::{Outcome, Target, TurnOut};
@@ -84,10 +83,12 @@ pub enum RunState {
 pub struct Options {
     pub fetch_max: usize,
     pub fetch_wait: Duration,
-    /// PROTO-8: the delay of a nak after a real failure (a crash, a memory or time limit).
+    /// Delay of a nak after a run the bridge will not retry itself (a crash, a memory or
+    /// time limit), and of the held deliveries returned on shutdown.
     pub nak_delay: Duration,
-    /// Real failures of a note before it is dead-lettered to the controller (PROTO-8).
-    pub max_failures: u32,
+    /// The passing causes a failed run is retried for (hgl-ai#1023): nothing else is
+    /// retried. An empty table fails a run at once with its `failed` event.
+    pub retry: Vec<hgl_ai_config::RetryRule>,
     /// First retry of a tree that could not be prepared; it doubles, to 16 times this.
     pub prep_retry: Duration,
     /// Retry of a seat refused for quota with no binding left to move to.
@@ -140,7 +141,7 @@ impl Options {
             fetch_max: 8,
             fetch_wait: Duration::from_secs(30),
             nak_delay: Duration::from_secs(15),
-            max_failures: 5,
+            retry: cfg.bridge.retry.clone(),
             prep_retry: Duration::from_secs(60),
             quota_retry: Duration::from_secs(600),
             hub_retry: Duration::from_secs(15),
@@ -328,7 +329,6 @@ struct SeatRt {
     lost_why: Mutex<String>,
     ended: Mutex<EndedTasks>,
     assign_drops: Mutex<AssignDrops>,
-    failures: Mutex<Failures>,
     /// Tree removals that failed, tried again until they work.
     cleanup: Mutex<Cleanup>,
     /// No turn starts before this: a quota refusal with no binding left (PROTO-17).
@@ -411,7 +411,6 @@ impl SeatRt {
             lost: watch::Sender::new(false),
             ended: Mutex::default(),
             assign_drops: Mutex::default(),
-            failures: Mutex::default(),
             quota_until: Mutex::new(None),
             failed_over_at: Mutex::new(None),
             turn: Mutex::new(None),
@@ -424,7 +423,6 @@ impl SeatRt {
         let file = format!("{}.json", self.name());
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
         *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
-        *lock(&self.failures) = Failures::load(bridge.join("failures").join(&file));
         *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
     }
     fn name(&self) -> &Seat {
@@ -593,7 +591,7 @@ impl<B: BusApi> Bridge<B> {
     ) -> Result<()> {
         let seats = self.select(only)?;
         // hgl-ai#942: without [usage.kimi] the bridge reports a Kimi seat not
-        // signed in and every one of its turns dead-letters. Refuse to start
+        // signed in and every one of its turns fails. Refuse to start
         // so the missing deployment value is fixed, not discovered by turns.
         let kimi_seats: Vec<String> = seats
             .iter()
@@ -604,7 +602,7 @@ impl<B: BusApi> Bridge<B> {
             return Err(BridgeError::Invalid(format!(
                 "seat {} uses Kimi but the configuration has no [usage.kimi]; \
                  without it the bridge reports the seat not signed in and its \
-                 turns dead-letter; add [usage.kimi] (managed, default_region \
+                 turns fail; add [usage.kimi] (managed, default_region \
                  and regions) from examples/hgl-host.toml",
                 kimi_seats.join(", ")
             )));
@@ -1207,30 +1205,6 @@ async fn fetch_inbox<I: InboxApi>(
             }
         }
     }
-}
-
-/// A note as `note wait` prints it: a header line, then the body.
-fn describe_note(seq: u64, n: &Note) -> String {
-    let mut h = format!(
-        "--- seq={seq} from={} to={} kind={}",
-        n.sender, n.recipient, n.kind
-    );
-    if let Some(t) = n.task() {
-        h.push_str(&format!(" {}#{}", t.repo, t.issue));
-    }
-    if let Some(x) = &n.head {
-        h.push_str(&format!(" head={x}"));
-    }
-    if let Some(x) = &n.base {
-        h.push_str(&format!(" base={x}"));
-    }
-    if let Some(x) = n.class {
-        h.push_str(&format!(" class={x}"));
-    }
-    if n.priority != hgl_ai_proto::NotePriority::Normal {
-        h.push_str(&format!(" priority={}", n.priority));
-    }
-    format!("{h} at {}\n{}", n.created_at, n.body)
 }
 
 /// Resolves once `shutdown` is true (the guard of `wait_for` is not held past it).

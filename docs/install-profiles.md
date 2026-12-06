@@ -604,8 +604,8 @@ console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
 It lists held deliveries and owed ones (queued, deferred or running). The watchdog
 record only dates watchdog alerts and never authorizes discarding a delivery.
-Durable release decisions and pending dead-letter or cannot-start notices live
-separately in `HGL_STATE/inbox.release.>`, writable only by the dedicated
+Durable release decisions and pending cannot-start notices live separately in
+`HGL_STATE/inbox.release.>`, writable only by the dedicated
 `controller-bridge` hub role (`[controller] credential_file`) in both NKey hub layouts
 and always authenticated with an isolated Ed25519 NKey signature (including on legacy
 shared-token hubs). Only bridge processes serving a headless controller seat load
@@ -613,16 +613,17 @@ shared-token hubs). Only bridge processes serving a headless controller seat loa
 credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
 generation and updated with JetStream compare-and-set so a paused predecessor cannot
 overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
-in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so large dead-letter
-batches stay within the KV value limit and completed slots are purged via subject rollup
+in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so a large notice batch
+stays within the KV value limit and completed slots are purged via subject rollup
 to reclaim stream storage. Before a handled delivery leaves the watchdog record or
 is acknowledged or terminated, the bridge persists its release decision (and any pending
 notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
 delivery waits where no turn can start it. Both acknowledgements and terminations wait
 for consumer confirmation before clearing their decision; a failed or unconfirmed
 settlement keeps its decision pending for redelivery, restart, or ongoing consumer
-`ack_floor` reconciliation without running the note again. Dead-letter and cannot-start
-reasons stay distinct; each pending notice stays persisted across termination and
+`ack_floor` reconciliation without running the note again. A release record written before hgl-ai#1023
+may still name its former dead-letter reason: it is settled and its notice sent once.
+Cannot-start notices stay distinct; each pending notice stays persisted across termination and
 restart until publication is confirmed, reconciling prior publication against
 `HGL_NOTES` retention beyond the 24-hour duplicate window.
 Before a tick's acks, the record moves the batch to settling,

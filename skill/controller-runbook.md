@@ -2,6 +2,7 @@ Controller runbook (OWN-7; skill/controller-runbook.md):
 - Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.
 - ready reaching you (no routing decision in `hgl-ai route list`, one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator): you still owe the review; choose a reviewer as below; send `review` with `--issue <PR>` and the full head.
 - receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds; for an owner-authored PR, prepare the owner's exact force-merge command instead. Shadow or calibration receipts never gate.
+- failed (the failed runs since your last batch): answer each task: run it again with a new `assign`, move it to another seat on its pushed branch, or block it. An event whose `retry` says a written rule retries it needs no answer unless it fails again finally; skip an event id you already answered.
 - blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
 - answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.
 - tick: run the tick checklist.

@@ -46,6 +46,7 @@ pub(super) fn event(v: &Value, p: &mut Parsed, quota_retry: &mut bool) {
             p.result_ok = Some(false);
             p.quota = str_at(v, "code") == Some("provider.rate_limit")
                 || v["status_code"].as_u64() == Some(429);
+            p.rate_limit = p.quota;
             // The CLI's error payloads can echo provider credentials or tool output.
             p.error = Some(
                 if p.quota {
@@ -80,6 +81,7 @@ pub(super) fn finish(p: &mut Parsed, exited_ok: bool, stderr: &str, quota_retry:
         && !exited_ok
     {
         p.quota = true;
+        p.rate_limit = true;
         p.error = Some("Kimi quota refusal".into());
     }
 }
