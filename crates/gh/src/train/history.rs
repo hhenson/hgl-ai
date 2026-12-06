@@ -1,6 +1,6 @@
 //! Isolated Git history checks for train branch building.
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use crate::{Error, Result};
@@ -12,15 +12,14 @@ pub enum Prediction {
     Conflict(Vec<String>),
 }
 
-/// How a Git read authenticates to its remote (hgl-ai#1220).
-#[derive(Clone, Copy)]
-pub(crate) enum GitRead<'a> {
-    /// A GitHub remote: `gh`'s credential helper, with this token if any.
-    Github(Option<&'a str>),
-    /// Another forge: this `Authorization` header value for the remote's origin, carried in
-    /// the environment and never through `gh`.
-    Header(&'a str),
-}
+pub(crate) use crate::forge::git::GitRead;
+#[cfg(test)]
+use crate::forge::git::header_config;
+#[allow(unused_imports)]
+pub(crate) use crate::forge::git::{
+    configure_git_auth, is_github_https, run, run_as, run_authenticated, success,
+    success_authenticated, success_authenticated_for,
+};
 
 pub(crate) async fn fetch_commits(
     url: &str,
@@ -794,45 +793,6 @@ pub(crate) fn classify_push_stderr(stderr: &[u8]) -> PushFailure {
     PushFailure::PushFailed
 }
 
-fn is_github_https(url: &str) -> bool {
-    url.starts_with("https://github.com/")
-}
-
-fn configure_git_auth(
-    cmd: &mut tokio::process::Command,
-    remote_url: Option<&str>,
-    use_gh_helper: bool,
-    token: Option<&str>,
-) {
-    if let Some(token) = token {
-        cmd.env_remove("GH_TOKEN")
-            .env_remove("GH_ENTERPRISE_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("GITHUB_ENTERPRISE_TOKEN");
-        let is_public_github = remote_url
-            .and_then(crate::exec::url_host)
-            .is_none_or(|h| h.eq_ignore_ascii_case(crate::exec::GITHUB_HOST));
-        if is_public_github {
-            cmd.env("GH_TOKEN", token);
-        } else {
-            cmd.env("GH_ENTERPRISE_TOKEN", token);
-        }
-        cmd.args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-        ]);
-    } else if use_gh_helper {
-        cmd.args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-        ]);
-    }
-}
-
 pub(super) async fn fetch_and_prove_reset(
     url: &str,
     own: &str,
@@ -1152,162 +1112,6 @@ pub(crate) async fn push_with_lease_in(
     } else {
         Err(classify_push_stderr(&result.stderr))
     }
-}
-
-pub(crate) async fn success(path: &Path, args: &[&str], source: Option<&str>) -> Result<()> {
-    if run(path, args, source).await?.status.success() {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!("git {} failed", args[0])))
-    }
-}
-
-pub(crate) async fn success_authenticated(
-    path: &Path,
-    args: &[&str],
-    source: Option<&str>,
-    token: Option<&str>,
-) -> Result<()> {
-    if run_authenticated_for(path, None, args, source, token)
-        .await?
-        .status
-        .success()
-    {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!("git {} failed", args[0])))
-    }
-}
-
-pub(crate) async fn success_authenticated_for(
-    path: &Path,
-    remote_url: &str,
-    args: &[&str],
-    source: Option<&str>,
-    token: Option<&str>,
-) -> Result<()> {
-    if run_authenticated_for(path, Some(remote_url), args, source, token)
-        .await?
-        .status
-        .success()
-    {
-        Ok(())
-    } else {
-        Err(Error::Invalid(format!("git {} failed", args[0])))
-    }
-}
-
-pub(crate) async fn run(path: &Path, args: &[&str], source: Option<&str>) -> Result<Output> {
-    run_authenticated_for(path, None, args, source, None).await
-}
-
-pub(crate) async fn run_authenticated(
-    path: &Path,
-    args: &[&str],
-    source: Option<&str>,
-    token: Option<&str>,
-) -> Result<Output> {
-    run_authenticated_for(path, None, args, source, token).await
-}
-
-async fn run_authenticated_for(
-    path: &Path,
-    remote_url: Option<&str>,
-    args: &[&str],
-    source: Option<&str>,
-    token: Option<&str>,
-) -> Result<Output> {
-    run_as(path, remote_url, args, source, GitRead::Github(token)).await
-}
-
-/// The configuration of a forge Git read (hgl-ai#1220): `Authorization: <header>` for the
-/// HTTP remote's origin, as `GIT_CONFIG_*` environment (never in the arguments). Redirects
-/// are not followed: Git would send the header on to any redirect target.
-fn header_config(remote_url: Option<&str>, header: &str) -> Result<[(&'static str, String); 5]> {
-    let origin = remote_url
-        .and_then(crate::exec::origin_of)
-        .ok_or_else(|| Error::Invalid("a forge Git read needs an HTTP remote".into()))?;
-    Ok([
-        ("GIT_CONFIG_COUNT", "2".into()),
-        ("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader")),
-        ("GIT_CONFIG_VALUE_0", format!("Authorization: {header}")),
-        ("GIT_CONFIG_KEY_1", "http.followRedirects".into()),
-        ("GIT_CONFIG_VALUE_1", "false".into()),
-    ])
-}
-
-/// [`header_config`], with no credential helper asked and no GitHub token in reach.
-fn configure_header_auth(
-    cmd: &mut tokio::process::Command,
-    remote_url: Option<&str>,
-    header: &str,
-) -> Result<()> {
-    let config = header_config(remote_url, header)?;
-    cmd.env_remove("GH_TOKEN")
-        .env_remove("GH_ENTERPRISE_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .env_remove("GITHUB_ENTERPRISE_TOKEN")
-        .args(["-c", "credential.helper="])
-        .envs(config);
-    Ok(())
-}
-
-async fn run_as(
-    path: &Path,
-    remote_url: Option<&str>,
-    args: &[&str],
-    source: Option<&str>,
-    auth: GitRead<'_>,
-) -> Result<Output> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(path)
-        .arg("--git-dir=.")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_GRAFT_FILE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_SHALLOW_FILE")
-        .env_remove("GIT_WORK_TREE")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let inferred_url = remote_url.or_else(|| {
-        args.iter()
-            .copied()
-            .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
-    });
-    let github_remote = matches!(args.first().copied(), Some("fetch" | "ls-remote"))
-        && args.iter().any(|arg| is_github_https(arg));
-    match auth {
-        GitRead::Github(token) => configure_git_auth(&mut cmd, inferred_url, github_remote, token),
-        GitRead::Header(header) => configure_header_auth(&mut cmd, inferred_url, header)?,
-    }
-    if args[0] != "fetch" && args[0] != "ls-remote" {
-        cmd.args(["-c", "core.attributesFile=/dev/null"])
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_ATTR_SOURCE")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", path.join("unused-global-config"))
-            .env("GIT_ATTR_NOSYSTEM", "1");
-    }
-    if let Some(source) = source {
-        cmd.arg(format!("--attr-source={source}"));
-    }
-    if args[0] == "commit-tree" {
-        cmd.env("GIT_AUTHOR_NAME", "hgl-ai")
-            .env("GIT_AUTHOR_EMAIL", "train@example.invalid")
-            .env("GIT_COMMITTER_NAME", "hgl-ai")
-            .env("GIT_COMMITTER_EMAIL", "train@example.invalid")
-            .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
-            .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z");
-    }
-    tokio::time::timeout(Duration::from_secs(60), cmd.args(args).output())
-        .await
-        .map_err(|_| Error::Invalid(format!("git {} timed out", args[0])))?
-        .map_err(|_| Error::Invalid(format!("could not run git {}", args[0])))
 }
 
 /// Test probes shared by the batch and train push tests: a host Git configuration, and the

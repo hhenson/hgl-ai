@@ -182,7 +182,7 @@ impl<G: Gh> GithubForge<'_, G> {
         let mut resolved = self.resolved.clone();
         resolved.repo = repo.to_owned();
         resolved.clone_url = String::new();
-        crate::bump::resolved_git_url(&resolved)
+        super::git::resolved_git_url(&resolved)
     }
 
     /// Whether the temporary branch `temp` is this operation's: it holds the expected head

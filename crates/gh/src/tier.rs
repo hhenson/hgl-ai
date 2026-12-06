@@ -651,19 +651,7 @@ pub(crate) async fn for_landing_with_forge<F: Forge>(
     })
 }
 
-pub(crate) fn landing_read_error(error: Error) -> Error {
-    // GitHub diagnostics can include arbitrary response text or paths. The gate only
-    // needs to distinguish a rate limit or the landing guard from a failed tier read.
-    match error {
-        Error::RateLimited(_) => Error::RateLimited("reading the landing tier".into()),
-        Error::Held { .. }
-        | Error::LeaseLost(_)
-        | Error::Bus(_)
-        | Error::TierComparisonLimit
-        | Error::Unsupported(_) => error,
-        _ => invalid("could not verify the landing tier at the current head and main"),
-    }
-}
+pub(crate) use crate::forge::landing_read_error;
 
 #[cfg(test)]
 mod tests {

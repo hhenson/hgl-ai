@@ -32,113 +32,8 @@ pub fn until(now: Instant, deadline: Option<Instant>, lease: Option<Duration>) -
     }
 }
 
-/// What a merge request came to (the intent's rows 2 to 7, hgl-ai#123). Only an answer
-/// GitHub gave and was read says the request is not in: a 4xx to the request, or `failed`
-/// for its id. Everything else (no exit, EOF, a timeout, 5xx, an answer that cannot be
-/// read) may have left with the request in, so the intent is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Merge {
-    /// GitHub reported the merge done.
-    Merged { uuid: Option<String> },
-    /// GitHub answered the request itself with HTTP 4xx (another request pending that is
-    /// not this one included): this request is not in. It says nothing about an earlier
-    /// request of the same intent (row 2a). `stop`: refused credentials or a rate limit,
-    /// the caller's once the intent is settled.
-    Refused { why: String, stop: Option<Stop> },
-    /// Accepted as `uuid`, then reported `failed` for that id: nothing of this request is
-    /// pending (row 6).
-    Failed {
-        uuid: String,
-        why: String,
-        /// Said by a poll of `uuid` (row 6), not by the merge request's own answer.
-        polled: bool,
-    },
-    /// No answer of GitHub's read: the request may be in (row 3).
-    NoAnswer { why: String, stop: Option<Stop> },
-    /// Accepted, and not reported done by the deadline, queued, or its result unreadable:
-    /// GitHub may still merge it (rows 4, 7). `stop`: the poll was refused credentials or
-    /// rate limited, the caller's once the intent is kept.
-    Pending {
-        uuid: Option<String>,
-        why: String,
-        stop: Option<Stop>,
-    },
-    /// Accepted as `uuid`; the hold began before it was polled (row 13): not asked about.
-    Held { uuid: String, until: String },
-}
-
-/// A failure the caller handles itself: waiting in this attempt does not cure it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stop {
-    Auth(String),
-    RateLimited(String),
-    Unsupported(String),
-}
-
-impl Stop {
-    /// The stop an error is, its text bounded (GitHub's text, shown in an error line).
-    fn of(e: &Error) -> Option<Stop> {
-        match e {
-            Error::Auth(_) => Some(Stop::Auth("landing credentials refused".into())),
-            Error::RateLimited(_) => Some(Stop::RateLimited("landing request".into())),
-            Error::Unsupported(op) => Some(Stop::Unsupported(op.clone())),
-            _ => None,
-        }
-    }
-    pub fn into_error(self) -> Error {
-        match self {
-            Stop::Auth(m) => Error::Auth(m),
-            Stop::RateLimited(m) => Error::RateLimited(m),
-            Stop::Unsupported(op) => Error::Unsupported(op),
-        }
-    }
-}
-
-impl Merge {
-    /// The request's id, when GitHub gave one.
-    pub fn uuid(&self) -> Option<&str> {
-        match self {
-            Merge::Merged { uuid } | Merge::Pending { uuid, .. } => uuid.as_deref(),
-            Merge::Failed { uuid, .. } | Merge::Held { uuid, .. } => Some(uuid),
-            Merge::Refused { .. } | Merge::NoAnswer { .. } => None,
-        }
-    }
-    /// Whether the request may be in, or is: it got no answer or was accepted (the intent
-    /// is `sent` from now on, row 3, 4).
-    pub fn may_be_in(&self) -> bool {
-        matches!(
-            self,
-            Merge::Merged { .. }
-                | Merge::NoAnswer { .. }
-                | Merge::Pending { .. }
-                | Merge::Held { .. }
-        )
-    }
-}
-
-/// What the merge request itself came to: an end, or accepted as `uuid`, to
-/// be recorded before it is polled ([`poll`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Asked {
-    Done(Merge),
-    Accepted { uuid: String, last: String },
-}
-
-/// The merge request's answer and any failure it reported before polling.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Submission {
-    pub asked: Asked,
-    pub failure: Option<String>,
-}
-
-impl Submission {
-    pub(crate) fn new(asked: Asked) -> Self {
-        Self {
-            asked,
-            failure: None,
-        }
-    }
-}
+pub(crate) use crate::forge::FAILED;
+pub use crate::forge::{Asked, Merge, Stop, Submission};
 
 /// At most [`SHOWN`] characters of a text the forge sent, for a line.
 fn bounded(t: &str) -> String {
@@ -150,8 +45,6 @@ fn bounded(t: &str) -> String {
 
 /// Characters of an answer shown in a line.
 const SHOWN: usize = 200;
-
-pub(crate) const FAILED: &str = "asynchronous merge failed";
 
 /// Saved reasons are already escaped. Check before displaying one read from the hub.
 pub(crate) fn is_displayable_failure(text: &str) -> bool {
@@ -267,7 +160,7 @@ pub(crate) async fn approved_request<F: Forge>(
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
 ) -> Result<(Submission, LandingAttempt)> {
-    let guard = Guard::new(bus, lock);
+    let guard = Guard::new(bus, lock.map(|l| l as _));
     let checks = GateLandingChecks {
         forge,
         target,
@@ -288,7 +181,12 @@ pub(crate) async fn retire_stale_approval<F: Forge>(
     result: &Merge,
 ) -> Result<()> {
     forge
-        .finish_landing(target, Guard::new(bus, lock), attempt, result)
+        .finish_landing(
+            target,
+            Guard::new(bus, lock.map(|l| l as _)),
+            attempt,
+            result,
+        )
         .await
 }
 

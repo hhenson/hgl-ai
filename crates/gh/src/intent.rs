@@ -45,8 +45,7 @@ use crate::gate::{Kind, Outcome};
 use crate::landing::{Found, LandedMerge, Verdict};
 use crate::lock::LandLock;
 use crate::merge::Merge;
-use crate::table::hold_active;
-use crate::{Result, short, state};
+use crate::{Result, short};
 use progress::Progress;
 
 /// Who lands: the owner a record names.
@@ -109,13 +108,7 @@ pub enum Change {
 /// Row 13: the hold, read now. `Some(until)` while it holds. Called under the lock right
 /// before each GitHub call that starts a transition: the entry read, the merge request
 /// and the read after it.
-pub async fn hold_now(bus: &Bus) -> Result<Option<String>> {
-    Ok(bus
-        .state_get(state::KEY_HOLD)
-        .await?
-        .filter(|h| hold_active(&h.value, chrono::Utc::now()))
-        .map(|h| bounded(h.value.trim())))
-}
+pub use crate::guard::hold_now;
 
 /// Whether any landing record exists for `repo` #`number`: an intent, a merged record or
 /// one that cannot be read. Reads that key only and changes nothing; a train refuses to
@@ -133,11 +126,6 @@ pub fn held(repo: &str, number: u64, head: &str, until: &str) -> Outcome {
         true,
         head,
     )
-}
-
-/// A hub value shown in a line, bounded.
-fn bounded(t: &str) -> String {
-    t.chars().take(80).collect()
 }
 
 /// Row 16, before any GitHub call: a record merged, the landing of another lander, is

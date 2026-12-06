@@ -1232,15 +1232,13 @@ async fn a_pin_pull_request_opened_at_another_head_is_not_landed() {
     let mut s = settings();
     s.pins.truncate(1);
     let pin = "c".repeat(40);
+    let old = "b".repeat(40);
     let main = "a".repeat(40);
     use serde_json::json;
     let git_ref = |sha: &str| json!({"object": {"sha": sha}}).to_string();
     let gh = FakeGh::default()
         .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
-        .fail(
-            &format!("contents/hgl-compiler?ref={main}"),
-            "gh: Not Found (HTTP 404)",
-        )
+        .on(&format!("contents/hgl-compiler?ref={main}"), &sub(&old))
         .on("hgl-project/pulls?head=", "[]")
         .on("hgl-project/git/ref/heads/main", &git_ref(&main))
         .fail("git/ref/heads/codex/", "gh: Not Found (HTTP 404)")
@@ -1279,6 +1277,7 @@ async fn f7_r3_a_rename_from_an_unrelated_path_refuses_branch_reuse() {
     let mut s = settings();
     s.pins.truncate(1);
     let pin = "c".repeat(40);
+    let old = "b".repeat(40);
     let tip = "e".repeat(40);
     let main = "a".repeat(40);
     use serde_json::json;
@@ -1288,10 +1287,7 @@ async fn f7_r3_a_rename_from_an_unrelated_path_refuses_branch_reuse() {
     }]});
     let gh = FakeGh::default()
         .on("hgl-compiler/git/ref/heads/main", &git_ref(&pin))
-        .fail(
-            &format!("contents/hgl-compiler?ref={main}"),
-            "gh: Not Found (HTTP 404)",
-        )
+        .on(&format!("contents/hgl-compiler?ref={main}"), &sub(&old))
         .on("hgl-project/pulls?head=", "[]")
         .on("hgl-project/git/ref/heads/main", &git_ref(&main))
         .on("git/ref/heads/codex/", &git_ref(&tip))

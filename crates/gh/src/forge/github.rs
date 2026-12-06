@@ -11,25 +11,23 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::http::{Flow, Links, Pages, Paging, Reply, continuation_in_scope};
-use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
-use crate::gate::FileList;
 use crate::guard::Guard;
-use crate::merge::{Asked, FAILED, Merge, Stop, Submission};
 use crate::{Error, Result, invalid, redacted_gh_error};
 
 use super::{
-    ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef, LabelAction,
-    LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
-    ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
-    TierPullSnapshot,
+    Asked, ChangedPath, CheckRun, Comment, CommitMeta, DiffFileStat, FAILED, FileList, Forge,
+    ForgeProvider, IssueRef, LabelAction, LabelHistoryEntry, LandingAttempt, LandingChecks,
+    LandingPullSnapshot, LandingTarget, Merge, MergePoll, OpenPrHead, PrFile, PullRequest,
+    PullReview, ResolvedRepo, ReviewActivity, ReviewEvent, ReviewState, ReviewThread,
+    ReviewThreadComment, RoleCredential, Stop, Submission, TierIssue, TierPullSnapshot,
 };
 
 mod backlog;
+pub(crate) mod git;
 mod intake;
 mod reads;
-pub(crate) use reads::{FILE_MAX, gitlink_of, main_head_at, repo_file_of};
+pub(crate) use reads::{FILE_MAX, gitlink_of, main_head_at, repo_file_of, review_list};
 pub(crate) mod release_back;
 pub(crate) mod round;
 mod write;
@@ -242,10 +240,8 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         title: s(&["title"]).unwrap_or_default(),
         merge_commit,
         url: s(&["html_url"]).unwrap_or_default(),
-        review_tier: crate::review_record::label_tier(v),
-        merged_at: s(&["merged_at"])
-            .as_deref()
-            .and_then(crate::table::parse_time),
+        review_tier: super::label_tier(v),
+        merged_at: s(&["merged_at"]).as_deref().and_then(super::parse_time),
     })
 }
 
@@ -910,11 +906,11 @@ impl<G: Gh> super::FleetReads for GithubFleet<'_, G> {
         round::parse_round(&batch, &self.settings.repos)
     }
 
-    async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
+    async fn backlog(&self, now: DateTime<Utc>) -> Result<super::backlog::Reading> {
         backlog::read(&self.scoped(), &self.settings, now).await
     }
 
-    async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
+    async fn changed_since(&self, from: DateTime<Utc>) -> Result<super::intake::Reading> {
         intake::read(&self.scoped(), &self.settings, from).await
     }
 
@@ -2005,7 +2001,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         let pages = self
             .get_pages(&endpoint)
             .await
-            .map_err(crate::tier::landing_read_error)?;
+            .map_err(super::landing_read_error)?;
         if pages.is_empty() {
             return Err(invalid("missing GitHub issue events page"));
         }
@@ -2086,7 +2082,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     ) -> Result<bool> {
         let api = self.endpoint(&format!("repos/{}", self.full(repo)));
         let scoped = self.scoped_gh();
-        crate::bump::version_only_at(&scoped, &api, repo, base, head, branch).await
+        super::version_only::version_only_at(&scoped, &api, repo, base, head, branch).await
     }
 
     async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
@@ -2123,10 +2119,10 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         let comments = format!("repos/{full}/issues/{number}/comments?per_page=100");
         let review_path = format!("repos/{full}/pulls/{number}/reviews?per_page=100");
         let (comments, reviews) = tokio::try_join!(
-            crate::review_record::list(self.gh, &comments, "PR comments"),
+            reads::review_list(self.gh, &comments, "PR comments"),
             async {
                 if reviews {
-                    crate::review_record::list(self.gh, &review_path, "PR reviews").await
+                    reads::review_list(self.gh, &review_path, "PR reviews").await
                 } else {
                     Ok(Vec::new())
                 }

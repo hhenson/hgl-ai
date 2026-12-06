@@ -8,12 +8,11 @@ use std::collections::HashSet;
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 
-use crate::bot::{Comment, Review};
 use crate::exec::{self, Gh};
 use crate::forge::{
-    CheckSummary, Conversation, ConversationGap, HeadCommit, OpenPullEvidence, RepoRound, Round,
+    CheckSummary, Checks, Comment, Conversation, ConversationGap, HeadCommit, OpenPullEvidence,
+    RateLimit, RepoRound, Review, Round,
 };
-use crate::table::{Checks, RateLimit};
 use crate::{Error, Result, Settings};
 
 /// The head commit fields the train recognises its own merges by.

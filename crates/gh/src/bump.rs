@@ -3,18 +3,18 @@
 mod config;
 mod execute;
 mod files;
+#[cfg(test)]
 mod git;
 mod preflight;
-pub(crate) use git::resolved_git_url;
-pub(crate) use git::{push_owner_tag, update_branch_if};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use git::{push_owner_tag, resolved_git_url};
 mod publish;
 mod version_port;
 pub(crate) use execute::allowed_bump_author;
 pub use execute::{Execution, Report, execute};
 #[cfg(test)]
 pub(crate) use files::version_only;
-pub(crate) use files::version_only_at;
-pub(crate) use files::{Node as TreeNode, VersionReader, version_only_with};
 pub use version_port::GhVersionPort;
 mod version;
 
