@@ -203,6 +203,7 @@ fn seat_add_rejects_invalid_profiles_without_writing_config() {
             family: Some("vendor".parse().unwrap()),
             env_file: Some("/missing.env".into()),
             config_dir: None,
+            oauth_token_file: None,
         },
     );
     cfg.save(&path).unwrap();

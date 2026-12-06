@@ -1066,8 +1066,19 @@ impl<B: BusApi> Bridge<B> {
         };
         let mut provider_file = None;
         let mut login_dir = None;
+        let mut oauth_token = None;
         let provider_env = if let Some(profile) = r.profile.as_ref().map(|p| &self.cfg.profile[p]) {
-            if let Some(env_file) = &profile.env_file {
+            if let Some(token_file) = &profile.oauth_token_file {
+                let path = match hgl_ai_config::expand(token_file) {
+                    Ok(path) => path,
+                    Err(_) => return Outcome::PrepFailed("invalid OAuth token path".into()),
+                };
+                match hgl_ai_config::provider::load_oauth_token(&path, &writable) {
+                    Ok(token) => oauth_token = Some(token),
+                    Err(e) => return Outcome::PrepFailed(format!("profile: {e}")),
+                }
+                None
+            } else if let Some(env_file) = &profile.env_file {
                 let path = match hgl_ai_config::expand(env_file) {
                     Ok(path) => path,
                     Err(_) => return Outcome::PrepFailed("invalid provider env path".into()),
@@ -1265,6 +1276,12 @@ impl<B: BusApi> Bridge<B> {
             spec.env
                 .extend(env.entries().map(|(k, v)| (k.into(), v.into())));
         }
+        if let Some(token) = &oauth_token {
+            spec.env.push((
+                hgl_ai_config::provider::OauthToken::ENV.into(),
+                token.value().into(),
+            ));
+        }
 
         let env: [(&str, OsString); 5] = [
             ("TMPDIR", dir.join("tmp").into()),
@@ -1352,9 +1369,10 @@ impl<B: BusApi> Bridge<B> {
             r.runtime,
             match &provider_env {
                 Some(env) => proc::Auth::Provider(env),
-                None => match &login_credentials {
-                    Some(credentials) => proc::Auth::Login(credentials),
-                    None => proc::Auth::Native(&self.opts.usage_sources.credentials),
+                None => match (&login_credentials, &oauth_token) {
+                    (Some(credentials), _) => proc::Auth::Login(credentials),
+                    (None, Some(token)) => proc::Auth::Token(token),
+                    (None, None) => proc::Auth::Native(&self.opts.usage_sources.credentials),
                 },
             },
             &spec,
@@ -1522,7 +1540,9 @@ impl<B: BusApi> Bridge<B> {
                 at: hgl_ai_proto::utc_now_stamp(),
                 id: marker.clone(),
             });
-            if provider_env.is_none() && (login_dir.is_none() || refusal.is_some()) {
+            if provider_env.is_none()
+                && ((login_dir.is_none() && oauth_token.is_none()) || refusal.is_some())
+            {
                 seat.usage[&r.runtime].after_turn(r.runtime, refusal);
             }
         }
