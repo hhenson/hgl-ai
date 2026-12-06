@@ -1121,7 +1121,7 @@ fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
 }
 
 #[cfg(feature = "integration-tests")]
-fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+fn bridge_command_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Command {
     // PATH only prepends `dir/bin`: without the fake runtime there, a host `codex` stands
     // in for it, and a host without one alerts the controller at startup (hgl-ai#1098).
     assert!(
@@ -1140,16 +1140,18 @@ fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon
     bridge.env("CODEX_HOME", codex_home(dir));
     isolate(&mut bridge, root);
     let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
-    Daemon(
-        bridge
-            .env("PATH", &path)
-            .env("HGL_AI_LOG", "info")
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    )
+    bridge
+        .env("PATH", &path)
+        .env("HGL_AI_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::null())
+        .stderr(log);
+    bridge
+}
+
+#[cfg(feature = "integration-tests")]
+fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    Daemon(bridge_command_with(root, dir, p, args).spawn().unwrap())
 }
 
 /// SIGTERM the bridge and wait for its clean exit.

@@ -50,6 +50,24 @@ fn deploy_paths(root: &Path, hub: &Hub, old_body: &str) -> (PathBuf, PathBuf, Pa
     (a, b, cfg)
 }
 
+fn isolate_runtime(c: &mut Command, dir: &Path) {
+    // An empty runtime directory avoids shared host systemd-run / user.control contention
+    // across concurrent Linux integration builds (hgl-ai#1301).
+    let runtime = dir.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    c.env("XDG_RUNTIME_DIR", runtime);
+}
+
+fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
+    start_bridge_with(root, dir, p, &["--seat", "w1"])
+}
+
+fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    let mut bridge = super::bridge_command_with(root, dir, p, args);
+    isolate_runtime(&mut bridge, dir);
+    Daemon(bridge.spawn().unwrap())
+}
+
 fn log(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default()
 }
@@ -212,6 +230,13 @@ fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     // Restart after A has returned the note and released its seat. No B was needed
     // to finish A's shutdown, and the durable inbox still carries the note.
     let new = start_bridge_with(&d.0, &b, &cfg, &[]);
+    let new_pid = new.0.id();
+    until("B owns w1", 20, &logs, || {
+        status(&cfg).iter().any(|h| {
+            h.bridge.as_ref().is_some_and(|b| b.pid == new_pid)
+                && h.seats.iter().any(|s| s.seat.as_str() == "w1")
+        })
+    });
     until("B finishes the redelivered note", 30, &logs, || {
         call_count(&b) == 1 && log(&b).contains("outcome=Clean")
     });
@@ -287,6 +312,7 @@ fn systemd_readiness_environment_does_not_reach_turns_or_notify_manual_bridges()
     let socket = format!("@{name}");
     let mut managed = hgl(&cfg, &["bridge", "run", "--systemd-notify"]);
     isolate(&mut managed, &d.0);
+    isolate_runtime(&mut managed, &a);
     for name in variables {
         managed.env(
             name,
@@ -329,13 +355,14 @@ fn systemd_readiness_environment_does_not_reach_turns_or_notify_manual_bridges()
     empty.save(&cfg).unwrap();
     // A manual child may be launched from another service that still exports
     // a notification socket. Only the managed bridge performs the handshake.
-    let mut manual = Daemon(
-        hgl(&cfg, &["bridge", "run"])
-            .env("NOTIFY_SOCKET", &socket)
+    let mut manual = Daemon({
+        let mut cmd = hgl(&cfg, &["bridge", "run"]);
+        isolate_runtime(&mut cmd, &a);
+        cmd.env("NOTIFY_SOCKET", &socket)
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap(),
-    );
+            .unwrap()
+    });
     until("manual bridge without seats exits", 10, &logs, || {
         manual.0.try_wait().unwrap().is_some()
     });
@@ -507,6 +534,7 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     let mut cmd = hgl(&cfg, &["bridge", "run", "--daemon"]);
     cmd.env("CODEX_HOME", codex_home(&a));
     isolate(&mut cmd, &d.0);
+    isolate_runtime(&mut cmd, &a);
     let mut daemon = Daemon(
         cmd.env("PATH", &path)
             .env("NO_COLOR", "1")
@@ -549,6 +577,7 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     let mut cmd = hgl(&cfg, &["bridge", "run", "--daemon"]);
     cmd.env("CODEX_HOME", codex_home(&a));
     isolate(&mut cmd, &d.0);
+    isolate_runtime(&mut cmd, &a);
     let mut daemon = Daemon(
         cmd.env("PATH", &path)
             .env("NO_COLOR", "1")
@@ -596,6 +625,7 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
         cmd.env("NOTIFY_SOCKET", format!("@{name}"));
         cmd.env("CODEX_HOME", codex_home(&a));
         isolate(&mut cmd, &d.0);
+        isolate_runtime(&mut cmd, &a);
         let mut daemon = Daemon(
             cmd.env("PATH", &path)
                 .env("NO_COLOR", "1")
