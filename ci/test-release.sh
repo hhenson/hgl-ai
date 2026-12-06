@@ -491,9 +491,10 @@ for bad in 'ghs_0123456789 abcdef' $'ghs_0123456789\nabcdefghij' ''; do
   stub_curl "$bad"
   TAP_APP_ID=1234 TAP_APP_PRIVATE_KEY=$(cat "$root/app.pem") run tap-app-token.sh 1
   grep -Fxq '::error::Unexpected installation token.' <<< "$out" || die "error line: $out"
+  [[ -z $bad || $out != *"$bad"* ]] || die 'the rejected token was echoed'
   [[ ! -s $GITHUB_OUTPUT ]] || die 'a rejected token was written'
 done
-pass 'a token with whitespace, over several lines, or empty is rejected and not echoed in the error'
+pass 'a token with whitespace, over several lines, or empty is rejected with no echo of it anywhere'
 reset
 TAP_APP_ID='' TAP_APP_PRIVATE_KEY=x run tap-app-token.sh 1
 has 'Set the TAP_APP_ID repository variable'
