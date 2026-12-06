@@ -78,20 +78,10 @@ async fn check_repo(
         .into_iter()
         .filter(|head| !cache.heads.contains_key(*head))
         .collect();
-    // A repository another forge serves is read with its own profile token, never the
-    // GitHub token and never through `gh` (hgl-ai#1220). A token that cannot be read skips
-    // this repository only: it is not the GitHub sign-in the survey stops for.
-    let header = if settings.github_serves(repo) {
-        None
-    } else {
-        Some(
-            forge::git_read_header(settings, repo)
-                .map_err(|_| invalid("the forge profile's token cannot be read"))?,
-        )
-    };
-    let auth = match &header {
-        Some(header) => history::GitRead::Header(header),
-        None => history::GitRead::Github(gh.git_read_token()),
+    let auth = fetch_auth(gh.git_read_token(), settings, repo)?;
+    let auth = match &auth {
+        FetchAuth::Github(token) => history::GitRead::Github(token.as_deref()),
+        FetchAuth::Header(header) => history::GitRead::Header(header),
     };
     let conflicts = tokio::time::timeout(
         std::time::Duration::from_secs(90),
@@ -108,6 +98,34 @@ async fn check_repo(
         prs.values().filter(|head| cache.heads[*head]).count(),
         prs.len(),
     ))
+}
+
+/// The credential of a repository's conflict fetch (hgl-ai#1220).
+#[derive(Debug, PartialEq, Eq)]
+enum FetchAuth {
+    /// GitHub, through `gh`'s credential helper, with this token if any.
+    Github(Option<String>),
+    /// Another forge: this `Authorization` header, never through `gh`.
+    Header(String),
+}
+
+/// The same credential as the repository's API read: another forge's profile token, never
+/// GitHub's; a GitHub repository's own profile token when it has one, else `fleet` (the
+/// token `gh` runs with). A token that cannot be read skips this repository only: it is
+/// not the GitHub sign-in the survey stops for.
+fn fetch_auth(fleet: Option<&str>, settings: &Settings, repo: &str) -> Result<FetchAuth> {
+    let unreadable = |_| invalid("the repository's profile token cannot be read");
+    if !settings.github_serves(repo) {
+        return forge::git_read_header(settings, repo)
+            .map(FetchAuth::Header)
+            .map_err(unreadable);
+    }
+    if settings.has_own_credential(repo) {
+        return forge::read_token(settings, repo)
+            .map(|token| FetchAuth::Github(Some(token)))
+            .map_err(unreadable);
+    }
+    Ok(FetchAuth::Github(fleet.map(str::to_owned)))
 }
 
 fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, reading: &RepoRound) -> Result<()> {
@@ -160,5 +178,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(counts, Some((0, 0)), "beta is still counted");
+    }
+
+    #[test]
+    fn each_repository_fetches_with_its_api_credential() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = testutil::settings();
+        s.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        testutil::on_forgejo(&mut s, "alpha", dir.path());
+        testutil::with_own_github_token(&mut s, "beta", dir.path());
+        let fleet = Some("fleet-token");
+        let basic = base64::engine::general_purpose::STANDARD
+            .encode(format!("x-access-token:{}", testutil::PROFILE_TOKEN));
+        assert_eq!(
+            fetch_auth(fleet, &s, "alpha").unwrap(),
+            FetchAuth::Header(format!("Basic {basic}"))
+        );
+        assert_eq!(
+            fetch_auth(fleet, &s, "beta").unwrap(),
+            FetchAuth::Github(Some(testutil::PROFILE_TOKEN.into())),
+            "a GitHub repository's own profile token, as its API read"
+        );
+        assert_eq!(
+            fetch_auth(fleet, &s, "gamma").unwrap(),
+            FetchAuth::Github(Some("fleet-token".into()))
+        );
     }
 }

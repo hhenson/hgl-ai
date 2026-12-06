@@ -609,6 +609,12 @@ impl Settings {
             .unwrap_or_else(|| self.role_credential.clone())
     }
 
+    /// Whether `repo` has a credential of its own profile (`[github.profile_tokens]`),
+    /// rather than the fleet's default (hgl-ai#1220).
+    pub(crate) fn has_own_credential(&self, repo: &str) -> bool {
+        self.repo_credentials.contains_key(&self.repo_name(repo))
+    }
+
     /// The repository argument as a key for records, locks, pins and gate rules.
     pub fn repo_name(&self, repo: &str) -> String {
         hgl_ai_proto::repo_key(repo)
@@ -706,6 +712,11 @@ pub(crate) mod testutil {
                 landing_token_file: None,
             },
         );
+    }
+
+    /// `repo` on the default GitHub profile with a token of its own profile.
+    pub fn with_own_github_token(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        profile_credential(s, repo, dir);
     }
 
     /// `repo` resolved to a second GitHub profile (another origin, API and credential).

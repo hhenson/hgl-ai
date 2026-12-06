@@ -520,6 +520,19 @@ async fn each_forge_profile_reads_with_its_own_token_and_github_is_asked_only_fo
     );
     fleet.github_down(false);
 
+    // The Forgejo repository's commands open no GitHub credential: a missing GitHub token
+    // file changes nothing for them, and no `gh` runs.
+    let github_token = fleet.dir.path().join("github.token");
+    let moved = fleet.dir.path().join("github.token.away");
+    std::fs::rename(&github_token, &moved).unwrap();
+    let without = [fleet.run(&tier), fleet.run(&merge)];
+    assert!(fleet.launches().is_empty(), "no gh launch");
+    for (up, without) in up.iter().zip(&without) {
+        assert_eq!(up.status.code(), without.status.code(), "{}", text(without));
+        assert_eq!(up.stdout, without.stdout, "{}", text(without));
+    }
+    std::fs::rename(&moved, &github_token).unwrap();
+
     // A Forgejo profile with no token file is refused at start, naming the key to add.
     fleet.edit(|cfg| {
         cfg.github.profile_tokens.clear();
