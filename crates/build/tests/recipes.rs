@@ -1182,3 +1182,92 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
         ]
     );
 }
+
+/// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
+/// through the script `release.yml`'s `build` job calls, with the release's target,
+/// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
+/// The workflow and the recipe therefore cannot drift: neither holds its own copy of
+/// the build, check or package commands, and a moved pin fails this test.
+#[test]
+fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let r =
+        Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let s = step_of(&r, "package-x86_64-unknown-linux-musl");
+    assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(
+        s.run_for(Platform::Linux).unwrap(),
+        "bash ci/release-package.sh x86_64-unknown-linux-musl"
+    );
+    assert!(
+        s.needs().contains(&Need::Tool("musl-gcc".into())),
+        "the step names tool:musl-gcc, so a builder without it reports not run"
+    );
+    assert_eq!(
+        s.env
+            .get("CC_x86_64_unknown_linux_musl")
+            .map(String::as_str),
+        Some("musl-gcc")
+    );
+    let pin = release_toolchain();
+    assert_eq!(
+        s.env.get("RUSTUP_TOOLCHAIN").map(String::as_str),
+        Some(pin.as_str()),
+        "the recipe builds with the release's pinned toolchain"
+    );
+    for name in [
+        "hgl-ai-*-x86_64-unknown-linux-musl.tar.gz",
+        "hgl-ai-*-x86_64-unknown-linux-musl.tar.gz.sha256",
+    ] {
+        assert!(
+            s.artifacts.iter().any(|a| a.ends_with(name)),
+            "the step keeps {name} as an artifact: {:?}",
+            s.artifacts
+        );
+    }
+
+    // Both callers run the one script; neither keeps its own copy of the commands.
+    let workflow = std::fs::read_to_string(dir.join(".github/workflows/release.yml")).unwrap();
+    assert!(
+        workflow.contains(r#"bash ci/release-package.sh "$TARGET""#),
+        "the release build job calls the script"
+    );
+    assert!(
+        workflow.contains("CC_x86_64_unknown_linux_musl: musl-gcc"),
+        "the release job sets the musl C toolchain the script requires"
+    );
+    for stale in [
+        "cargo build --release --locked -p hgl-ai --target",
+        "tar -czf",
+        r#"sha256sum "$name.tar.gz""#,
+    ] {
+        assert!(
+            !workflow.contains(stale),
+            "release.yml keeps its own {stale:?}; the script holds it"
+        );
+    }
+    let script = std::fs::read_to_string(dir.join("ci/release-package.sh")).unwrap();
+    for command in [
+        r#"cargo build --release --locked -p hgl-ai --target "$target""#,
+        "file \"$bin\"",
+        "\"$bin\" --version",
+        "tar -czf \"$name.tar.gz\" \"$name\"",
+        "sha256sum \"$name.tar.gz\"",
+    ] {
+        assert!(script.contains(command), "release-package.sh: {command}");
+    }
+}
+
+/// `RUST_TOOLCHAIN` of release.yml's job environment: the release's Rust pin.
+fn release_toolchain() -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(p).unwrap();
+    workflow
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("RUST_TOOLCHAIN:"))
+        .map(|v| v.trim().to_owned())
+        .expect("release.yml names RUST_TOOLCHAIN")
+}

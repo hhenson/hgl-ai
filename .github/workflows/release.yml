@@ -124,30 +124,11 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-      - run: cargo build --release --locked -p hgl-ai --target "$TARGET"
-      - name: Check the binary
+      # The build, check and package commands live in the script the recipe step also
+      # calls (hgl-ai#1109), so what the forge builds cannot drift from the release.
+      - name: Build, check and package
         shell: bash
-        run: |
-          bin="target/$TARGET/release/hgl-ai"
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            file "$bin"
-            file "$bin" | grep -Eq 'statically linked|static-pie linked' || { echo "::error::$bin is not static"; exit 1; }
-          else
-            # Ad hoc signature: arm64 macOS runs no unsigned code.
-            codesign --force --sign - "$bin"
-            [[ "$(lipo -archs "$bin")" == arm64 ]] || { echo "::error::$bin is not built for $TARGET"; exit 1; }
-          fi
-          "$bin" --version | grep -Fqx "hgl-ai $VERSION" || { echo "::error::$bin --version is not hgl-ai $VERSION"; exit 1; }
-      - name: Package
-        shell: bash
-        run: |
-          name="hgl-ai-$VERSION-$TARGET"
-          mkdir -p "dist/$name"
-          cp "target/$TARGET/release/hgl-ai" LICENSE README.md "dist/$name/"
-          cd dist
-          tar -czf "$name.tar.gz" "$name"
-          if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
-          cat "$name.tar.gz.sha256"
+        run: bash ci/release-package.sh "$TARGET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hgl-ai-${{ matrix.target }}
