@@ -628,9 +628,10 @@ pub(super) fn configured_gh(
 }
 
 /// The `gh` executor of a command on `repo` (hgl-ai#1220). A GitHub-served repository's
-/// carries that repository's credential: its profile token, else `[github] token_file`. A
-/// repository another forge serves asks GitHub nothing: its executor opens no GitHub
-/// credential file and, unattended and without a token, refuses every `gh` run.
+/// carries that repository's credential (its profile token, else `[github] token_file`),
+/// bound to the host of its profile's API. A repository another forge serves asks GitHub
+/// nothing: its executor opens no GitHub credential file and refuses every `gh` run,
+/// before any ambient credential is looked for.
 fn repo_gh(
     cfg: &hgl_ai_config::Config,
     s: &Settings,
@@ -639,10 +640,11 @@ fn repo_gh(
 ) -> anyhow::Result<GhCli> {
     if !s.github_serves(repo) {
         return Ok(GhCli {
-            launch: GhLaunch::Unattended,
+            launch: GhLaunch::NoGithub,
             ..GhCli::default()
         });
     }
+    let host = github_host(s, repo)?;
     let gh = GhCli {
         launch,
         merge_token_file: cfg.github.merge_token_file.clone(),
@@ -653,11 +655,22 @@ fn repo_gh(
             let p = p
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("token file path is not UTF-8"))?;
-            gh.with_token_file(&hgl_ai_config::expand(p)?)
-                .map_err(lift)?
+            let gh = gh
+                .with_token_file(&hgl_ai_config::expand(p)?)
+                .map_err(lift)?;
+            let token = gh.token.clone().unwrap_or_default();
+            gh.with_host_token(host, token)
         }
         None => gh,
     })
+}
+
+/// The `gh` host of a GitHub-served repository: its profile's API host (the public host for
+/// the public API).
+fn github_host(s: &Settings, repo: &str) -> anyhow::Result<String> {
+    Ok(hgl_ai_gh::exec::host_for_resolved(&s.resolved_repo(repo))
+        .map_err(lift)?
+        .to_owned())
 }
 
 /// The gate builds a landing asks for (BUILD-15), sent as this seat (the controller), else
@@ -1191,7 +1204,10 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             Some(repo) => {
                 let gh = repo_gh(&cfg, &s, repo, GhLaunch::Operator)?;
                 if s.github_serves(repo) {
-                    hgl_ai_gh::exec::check_auth(&gh).await.map_err(lift)?;
+                    let host = github_host(&s, repo)?;
+                    hgl_ai_gh::exec::check_auth_on(&gh, &host)
+                        .await
+                        .map_err(lift)?;
                 }
                 gh
             }
@@ -1920,7 +1936,7 @@ local = "/nonexistent/local.token"
         let s = Settings::from_config(&cfg).unwrap();
         let alpha = repo_gh(&cfg, &s, "alpha", GhLaunch::Operator).unwrap();
         assert!(alpha.token.is_none() && alpha.merge_token_file.is_none());
-        assert!(matches!(alpha.launch, GhLaunch::Unattended));
+        assert!(matches!(alpha.launch, GhLaunch::NoGithub));
         assert!(repo_gh(&cfg, &s, "beta", GhLaunch::Operator).is_err());
 
         // A GitHub repository: its profile token, else `[github] token_file`.
@@ -1934,7 +1950,41 @@ local = "/nonexistent/local.token"
         let s = Settings::from_config(&cfg).unwrap();
         let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
         assert_eq!(beta.token.as_deref(), Some("profile-gh"));
+        assert_eq!(beta.token_host.as_deref(), Some("github.com"));
         assert!(matches!(beta.launch, GhLaunch::Operator));
+    }
+
+    #[test]
+    fn a_second_github_host_binds_the_profile_token_and_its_sign_in_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = secret(dir.path(), "ghe.token", "ghe-token");
+        let mut cfg: hgl_ai_config::Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "ghe"
+[forge.profiles.ghe]
+provider = "github"
+owner = "acme"
+web_base = "https://ghe.example"
+api_base = "https://ghe.example/api/v3"
+clone_url = "https://ghe.example/{owner}/{repo}.git"
+[github]
+repos = ["beta"]
+branch_prefix = "codex/"
+wrapper = "beta"
+"#,
+        )
+        .unwrap();
+        cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        cfg.github
+            .profile_tokens
+            .insert("ghe".into(), own.display().to_string());
+        let s = Settings::from_config(&cfg).unwrap();
+        assert_eq!(github_host(&s, "beta").unwrap(), "ghe.example");
+        let beta = repo_gh(&cfg, &s, "beta", GhLaunch::Operator).unwrap();
+        assert_eq!(beta.token.as_deref(), Some("ghe-token"));
+        assert_eq!(beta.token_host.as_deref(), Some("ghe.example"));
     }
 
     #[test]

@@ -354,6 +354,9 @@ pub enum GhLaunch {
     /// Release operations address the same host as their authenticated identity checks.
     Release,
     Unattended,
+    /// For a repository GitHub does not serve (hgl-ai#1220): every run is refused before
+    /// any credential is looked for, ambient ones included.
+    NoGithub,
 }
 
 impl GhLaunch {
@@ -363,6 +366,9 @@ impl GhLaunch {
         has_probe_credential: impl FnOnce() -> bool,
     ) -> Result<std::process::Command> {
         match self {
+            Self::NoGithub => Err(Error::Auth(
+                "GitHub does not serve this repository; `gh` is not run for it".into(),
+            )),
             Self::Operator | Self::Release => {
                 let mut cmd = std::process::Command::new(program);
                 cmd.stdin(Stdio::null());
@@ -1290,8 +1296,16 @@ struct RestCore {
 
 /// Ask the free `rate_limit` endpoint for the REST core allowance. It answers even when
 /// the allowance is spent, so it tells a quota failure from a refused token.
-async fn rest_core<G: Gh>(gh: &G) -> Result<RestCore> {
-    let v: Value = get(gh, "rate_limit").await?;
+async fn rest_core<G: Gh>(gh: &G, host: &str) -> Result<RestCore> {
+    let v: Value = if host.eq_ignore_ascii_case(GITHUB_HOST) {
+        get(gh, "rate_limit").await?
+    } else {
+        let t = text(gh, s(&["api", "--hostname", host, "rate_limit"])).await?;
+        serde_json::from_str(&t).map_err(|e| Error::Response {
+            what: "rate_limit".into(),
+            msg: e.to_string(),
+        })?
+    };
     let core = v
         .pointer("/resources/core")
         .filter(|c| c.is_object())
@@ -1324,7 +1338,13 @@ fn rest_quota_error(core: Option<&RestCore>) -> Error {
 
 /// Fail clearly unless `gh` runs and is signed in to github.com.
 pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
-    let args = s(&["auth", "status", "--hostname", "github.com"]);
+    check_auth_on(gh, GITHUB_HOST).await
+}
+
+/// Fail clearly unless `gh` runs and is signed in to `host` (a GitHub Enterprise host for a
+/// repository its profile serves there; hgl-ai#1220).
+pub async fn check_auth_on<G: Gh>(gh: &G, host: &str) -> Result<()> {
+    let args = s(&["auth", "status", "--hostname", host]);
     let out = match gh.exec(args, None).await {
         Ok(o) => o,
         Err(e) => {
@@ -1337,10 +1357,9 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
         return Ok(());
     }
     let not_signed_in = || {
-        Error::Auth(
-            "`gh` is not signed in to github.com for this user; run `gh auth login` or set GH_TOKEN"
-                .into(),
-        )
+        Error::Auth(format!(
+            "`gh` is not signed in to {host} for this user; run `gh auth login` or set GH_TOKEN"
+        ))
     };
     let diagnostics = format!("{}\n{}", out.stderr, out.stdout);
     // `gh auth status` proves the token with a REST request. A spent REST quota makes
@@ -1348,7 +1367,7 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     // text (older releases) or with it (later ones). Preserve a rate limit it names and
     // add the reset time from the free quota endpoint.
     if is_rate_limit_text(&diagnostics) {
-        let core = rest_core(gh).await;
+        let core = rest_core(gh, host).await;
         return Err(rest_quota_error(core.as_ref().ok()));
     }
     // The output itself refuses the credentials or names no sign-in: no quota question to
@@ -1359,7 +1378,7 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     }
     // Otherwise ask the free quota endpoint which failure it was: a spent REST quota is
     // the common way a valid token's check fails with no sign-in wording in the output.
-    let core = rest_core(gh).await;
+    let core = rest_core(gh, host).await;
     match &core {
         Ok(core) if core.remaining == 0 => Err(rest_quota_error(Some(core))),
         Err(Error::RateLimited(_)) => Err(rest_quota_error(None)),
@@ -2555,6 +2574,67 @@ mod tests {
                 .is_err()
         );
         assert!(get(&ro, "repos/o/r").await.is_ok());
+    }
+
+    /// A repository's sign-in is checked on its own GitHub host, and so is the quota probe
+    /// that tells a spent allowance from a refused token (hgl-ai#1220).
+    #[tokio::test]
+    async fn check_auth_on_asks_the_repositorys_own_github_host() {
+        let ghe = fake::FakeGh::default().on("auth status --hostname ghe.example", "");
+        check_auth_on(&ghe, "ghe.example").await.unwrap();
+        assert_eq!(ghe.calls(), ["auth status --hostname ghe.example"]);
+        let quota = serde_json::json!({
+            "resources": {"core": {"limit": 5000, "used": 5000, "remaining": 0, "reset": 1796234989i64}}
+        })
+        .to_string();
+        let limited = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "ghe.example\n  X Failed to log in to ghe.example using token\n",
+            )
+            .on("api --hostname ghe.example rate_limit", &quota);
+        let e = check_auth_on(&limited, "ghe.example").await.unwrap_err();
+        assert!(matches!(&e, Error::RateLimited(_)), "{e}");
+        assert!(
+            limited
+                .calls()
+                .iter()
+                .all(|c| c.contains("--hostname ghe.example")),
+            "{:?}",
+            limited.calls()
+        );
+        let refused = fake::FakeGh::default().fail("auth status", "HTTP 401: Bad credentials");
+        let e = check_auth_on(&refused, "ghe.example").await.unwrap_err();
+        assert!(
+            e.to_string().contains("not signed in to ghe.example"),
+            "{e}"
+        );
+    }
+
+    /// The executor of a repository GitHub does not serve refuses every run before any
+    /// credential is looked for: an ambient one found changes nothing (hgl-ai#1220).
+    #[tokio::test]
+    async fn a_no_github_executor_refuses_before_credential_discovery() {
+        let mut discovered = false;
+        let refused = GhLaunch::NoGithub.command("gh", || {
+            discovered = true;
+            true
+        });
+        assert!(matches!(refused, Err(Error::Auth(_))));
+        assert!(!discovered, "no credential discovery");
+        let gh = GhCli {
+            launch: GhLaunch::NoGithub,
+            token: Some("synthetic-ambient".into()),
+            ..GhCli::default()
+        };
+        let e = gh
+            .exec(s(&["auth", "status", "--hostname", "github.com"]), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, Error::Auth(m) if !m.contains("synthetic")),
+            "{e:?}"
+        );
     }
 
     /// `gh auth status` reflects a spent REST quota as a bad token. The free quota endpoint

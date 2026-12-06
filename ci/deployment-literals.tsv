@@ -138,7 +138,7 @@ crates/gh/src/coord/alerts.rs	1024	1	protocol	1024 is the privileged-port bounda
 crates/gh/src/coord/harvest.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/coord/harvest.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/exec.rs	github.com	6	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/gh/src/exec.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/forge/github/backlog.rs	r0	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
 crates/gh/src/forge/github/backlog.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
