@@ -700,6 +700,24 @@ name = "package-x86_64-unknown-linux-musl"
 # musl-gcc the step is not run.
 run = "bash ci/release-package.sh x86_64-unknown-linux-musl"
 platforms = ["linux"]
+# Build only what changes the package: the binary's sources and Cargo inputs, the files
+# it embeds from outside `crates/` (the Homebrew template, the skill and runbook, the
+# roles doc), the archive's LICENSE and README, the script that builds and packages it,
+# the recipe and the release's build definition. A docs-only change skips it.
+paths = [
+    "crates/**",
+    "Cargo.*",
+    ".cargo/**",
+    "ci/release-package.sh",
+    "packaging/**",
+    "skill/**",
+    "docs/roles.md",
+    "LICENSE",
+    "README.md",
+    "recipes/hgl-ai.toml",
+    "release.toml",
+    ".github/workflows/release.yml",
+]
 env = { CC_x86_64_unknown_linux_musl = "musl-gcc", DIST_DIR = "$HGL_AI_BUILD_DIR/release", RUSTUP_TOOLCHAIN = "1.98.1" }
 memcap_gb = 64
 time = "40m"

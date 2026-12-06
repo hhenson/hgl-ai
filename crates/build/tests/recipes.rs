@@ -1228,6 +1228,33 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         );
     }
 
+    // The step follows what the package is made of: a docs-only change skips it, and
+    // every input that can change the binary or the archive selects it.
+    let docs_only = selected(&r, Platform::Linux, &["docs/guide.md"]);
+    assert!(
+        !docs_only.iter().any(|n| n == &s.name),
+        "a docs-only change skips the package step: {docs_only:?}"
+    );
+    for path in [
+        "crates/hgl-ai/src/main.rs",
+        "Cargo.lock",
+        "ci/release-package.sh",
+        "packaging/hgl-ai.rb.tmpl",
+        "skill/SKILL.md",
+        "docs/roles.md",
+        "LICENSE",
+        "README.md",
+        "recipes/hgl-ai.toml",
+        "release.toml",
+        ".github/workflows/release.yml",
+    ] {
+        let picked = selected(&r, Platform::Linux, &[path]);
+        assert!(
+            picked.iter().any(|n| n == &s.name),
+            "{path} selects the package step: {picked:?}"
+        );
+    }
+
     // Both callers run the one script; neither keeps its own copy of the commands.
     let workflow = std::fs::read_to_string(dir.join(".github/workflows/release.yml")).unwrap();
     assert!(
