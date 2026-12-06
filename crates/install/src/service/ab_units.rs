@@ -2,6 +2,8 @@
 //! builder's (hgl-ai#1122): the incoming unit signals readiness, the outgoing one drains
 //! on SIGHUP and exits.
 
+use std::time::Duration;
+
 use super::*;
 
 const RETIREMENT: &str = "90-hgl-ai-retirement.conf";
@@ -12,7 +14,7 @@ pub(super) fn paired(s: Service) -> bool {
 }
 
 /// Where `hgl-ai <short> ...` reports a handover in progress.
-fn status_hint(s: Service) -> &'static str {
+pub(super) fn status_hint(s: Service) -> &'static str {
     match s {
         Service::Builder => "`hgl-ai builder list`",
         _ => "`hgl-ai bridge status`",
@@ -209,6 +211,100 @@ pub(super) fn recover(sys: &dyn System, s: Service) -> Result<bool> {
     in_progress(sys, s)
 }
 
+/// How often a wait looks again at the outgoing unit.
+const WAIT_POLL: Duration = Duration::from_secs(2);
+
+/// Under the install lock, after [`recover`]: while the outgoing unit of `s` drains,
+/// report its PID and the host's open turns (`work_root`; the builder has none) and
+/// wait; at `deadline`, fail, having changed nothing (hgl-ai#1194).
+pub(super) async fn wait_drained(
+    sys: &dyn System,
+    s: Service,
+    deadline: tokio::time::Instant,
+    work_root: Option<&Path>,
+) -> Result<()> {
+    let mut seen: Option<(Option<u32>, usize)> = None;
+    loop {
+        if !in_progress(sys, s)? {
+            sys.say(&format!("the outgoing {} exited", s.short()));
+            return Ok(());
+        }
+        let outgoing = Selection::read(sys, s)?.slot().other();
+        let pid = main_pid(sys, s, outgoing);
+        let who = match pid {
+            Some(pid) => format!("{} (PID {pid})", outgoing.name(s)),
+            None => outgoing.name(s),
+        };
+        let turns = work_root.map(open_turns).unwrap_or(0);
+        if seen != Some((pid, turns)) {
+            seen = Some((pid, turns));
+            let open = if work_root.is_some() {
+                format!("; {turns} open turn{}", if turns == 1 { "" } else { "s" })
+            } else {
+                String::new()
+            };
+            sys.say(&format!("waiting for {who} to exit{open} (--wait)"));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(other(format!(
+                "timed out waiting for {who} to exit; nothing was installed \
+                 (rerun with a longer `--wait=DURATION`)",
+            )));
+        }
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
+/// The host's open turns: the held `turn.lock` files under `<work_root>/<seat>/<task>`.
+/// Read-only: nothing is created or followed through a link; an error (a missing
+/// directory, a replacement) counts as free.
+#[cfg(not(unix))]
+fn open_turns(_work_root: &Path) -> usize {
+    0
+}
+
+#[cfg(unix)]
+fn open_turns(work_root: &Path) -> usize {
+    turn_locks(work_root)
+        .into_iter()
+        .filter(|p| held(p))
+        .count()
+}
+
+/// The `turn.lock` paths under `<work_root>/<seat>/<task>`; nothing is created, and a
+/// missing directory has none.
+#[cfg(unix)]
+fn turn_locks(work_root: &Path) -> Vec<PathBuf> {
+    let mut locks = Vec::new();
+    if let Ok(seats) = std::fs::read_dir(work_root) {
+        for seat in seats.flatten() {
+            let Ok(tasks) = std::fs::read_dir(seat.path()) else {
+                continue;
+            };
+            for task in tasks.flatten() {
+                locks.push(task.path().join("turn.lock"));
+            }
+        }
+    }
+    locks
+}
+
+/// Whether another process holds an exclusive lock on `path`. Read-only: nothing is
+/// created or followed through a link; an error (a missing file, a replacement) counts
+/// as free.
+#[cfg(unix)]
+fn held(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
     match Selection::read(sys, s)? {
         Selection::Starting(slot) | Selection::Switching(slot) => {
@@ -223,7 +319,7 @@ pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
                 complete_switch(sys, s, slot)?;
             }
             Err(other(format!(
-                "previous {short} installation was interrupted during handover; check {} and retry the install once the outgoing {short} exits",
+                "previous {short} installation was interrupted during handover; check {} and retry the install once the outgoing {short} exits, or rerun the install with `--wait[=DURATION]` to wait for it",
                 status_hint(s),
                 short = s.short(),
             )))
@@ -235,7 +331,7 @@ pub(super) fn prepare(sys: &dyn System, s: Service) -> Result<Selection> {
                 "active" | "reloading" | "deactivating" | "refreshing"
             ) {
                 return Err(other(format!(
-                    "{short} handover is in progress; retry the install once the outgoing {short} exits ({})",
+                    "{short} handover is in progress; retry the install once the outgoing {short} exits ({}), or rerun the install with `--wait[=DURATION]` to wait for it",
                     status_hint(s),
                     short = s.short(),
                 )));
@@ -1095,6 +1191,46 @@ mod tests {
         drop(held);
         assert!(lock(&sys, S).is_ok());
         drop(fork_copy);
+    }
+
+    /// hgl-ai#1194: the wait's progress counts the held turn locks under the work root,
+    /// read-only: other files count nothing, a missing or free lock is free, and a held
+    /// lock is counted.
+    #[cfg(unix)]
+    #[test]
+    fn open_turns_counts_held_turn_locks_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        assert!(turn_locks(work).is_empty(), "no work root");
+        let task = |seat: &str, name: &str| work.join(seat).join(name);
+        std::fs::create_dir_all(task("w1", "demo-7")).unwrap();
+        std::fs::create_dir_all(task("w2", "demo-8")).unwrap();
+        std::fs::write(task("w2", "demo-8").join("prompts"), b"other").unwrap();
+        let locked = task("w1", "demo-7").join("turn.lock");
+        std::fs::File::create(&locked).unwrap();
+        // The walk names every task's lock, present or not; other files count nothing.
+        let mut locks = turn_locks(work);
+        locks.sort();
+        assert_eq!(
+            locks,
+            [
+                task("w1", "demo-7").join("turn.lock"),
+                task("w2", "demo-8").join("turn.lock")
+            ],
+            "one lock path per task"
+        );
+        assert!(!held(&locked), "a free lock");
+        assert_eq!(open_turns(work), 0, "a missing and a free lock");
+        let held_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&locked)
+            .unwrap();
+        held_file.try_lock().unwrap();
+        assert!(held(&locked), "our own lock");
+        assert_eq!(open_turns(work), 1, "the held lock only");
     }
 
     #[test]

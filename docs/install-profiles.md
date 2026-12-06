@@ -1039,8 +1039,10 @@ hands back unacknowledged notes and releases each seat as soon as that seat's
 turn finishes. Once all seats are released, the old service exits cleanly.
 `hgl-ai bridge status`, `hgl-ai hosts`, `hgl-ai doctor`, and telemetry show the
 bridge PID for each seat and how many turns the outgoing bridge is waiting for.
-Doctor also reports the selected service unit. If an install is attempted during
-handover, retry it after the outgoing bridge exits.
+Doctor also reports the selected service unit. An install attempted during a handover
+refuses, naming the flag: rerun it with `client install --wait[=DURATION]` to wait for
+the outgoing bridge to exit (reporting its PID and the open turns), or retry it after
+the outgoing bridge exits. On timeout the install exits non-zero and changes nothing.
 
 Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
 are copied from the running unit to the incoming one at each handover, replacing
@@ -1098,7 +1100,9 @@ the active recipes for the builder's platforms). At the deadline the remaining b
 end `stopped`; the sender may run them again. `hgl-ai builder list` shows a handover in
 progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the selected
 unit and its PID, and both units of a separate builder account. An install during a
-handover leaves the builder as it is; rerun it once the outgoing builder exits.
+handover refuses, naming the flag: rerun it with `--wait[=DURATION]` to wait for the
+outgoing builder (reporting its PID), or rerun it once the outgoing builder exits. On
+timeout the install exits non-zero and changes nothing.
 Windows builders behind the ssh proxy run in its process and hand over with it; each
 process runs its own SSH master (`<label>.<tag>.sock`, or `<tag>` where that is too
 long), so neither closes the other's connection. `<label>.sock` links `build shell` to

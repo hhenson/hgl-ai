@@ -6,6 +6,7 @@ use hgl_ai_install::{
     train,
 };
 
+use super::note::duration;
 use super::server::{lift, real_system};
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
 
@@ -132,6 +133,18 @@ struct InstallArgs {
     /// over to the new one.
     #[arg(long, conflicts_with_all = ["single_user", "client_user", "builder_runtime", "builder_token_file", "no_builder", "builder_user", "print_root_steps"])]
     builder_only: bool,
+    /// Wait for a handover that is still draining instead of refusing, up to DURATION
+    /// (a bare --wait waits up to the configured turn timeout), then hand over
+    /// (hgl-ai#1194). The wait reports the outgoing unit's PID and open turns.
+    #[arg(
+        long,
+        value_name = "DURATION",
+        num_args = 0..=1,
+        require_equals = true,
+        value_parser = duration,
+        conflicts_with_all = ["single_user", "client_user", "builder_runtime", "print_root_steps"]
+    )]
+    wait: Option<Option<std::time::Duration>>,
     /// Print what would change; change nothing.
     #[arg(long)]
     dry_run: bool,
@@ -197,6 +210,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         linger: a.linger,
         builder: !a.no_builder,
         builder_user: a.builder_user,
+        wait: a.wait,
     };
     if a.single_user {
         anyhow::ensure!(daemon.is_none(), "--single-user requires client install");
