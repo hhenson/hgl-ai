@@ -770,6 +770,82 @@ mod tests {
         );
     }
 
+    /// The doctor entry reads the workflows at main through the concrete runner
+    /// (hgl-ai#1198): a scripted `gh` answers the preflight's endpoints.
+    #[tokio::test]
+    async fn the_release_host_check_reads_the_workflows_at_main() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workflow_json = dir.path().join("workflow.json");
+        std::fs::write(&workflow_json, file(WORKFLOW)).unwrap();
+        let program = dir.path().join("gh");
+        let draft = dir.path().join("gh.draft");
+        std::fs::write(
+            &draft,
+            format!(
+                r#"#!/bin/sh
+set -eu
+case "$*" in
+  *"/actions/workflows?per_page=100")
+    printf '{{"workflows":[{{"id":4,"name":"Release","state":"active","path":".github/workflows/release.yml"}}]}}'
+    ;;
+  *"/actions/variables?per_page=100")
+    printf '{{"total_count":1,"variables":[{{"name":"TAP_APP_ID"}}]}}'
+    ;;
+  *"/actions/secrets?per_page=100")
+    printf '{{"total_count":1,"secrets":[{{"name":"TAP_APP_PRIVATE_KEY"}}]}}'
+    ;;
+  *"/contents/.github/workflows/release.yml?ref="*)
+    cat "{workflow_json}"
+    ;;
+  *"/git/ref/heads/main")
+    printf '{{"object":{{"sha":"{main}"}}}}'
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+                main = MAIN,
+                workflow_json = workflow_json.display(),
+            ),
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("cp")
+                .args([&draft, &program])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let config = crate::release::Config::parse("hgl-ai", CONFIG).unwrap();
+        let crate::release::Entry::Sources(release) = config.select("hgl-ai", None).unwrap() else {
+            panic!("expected explicit version sources")
+        };
+        let mut s = settings();
+        s.repos.push("hgl-ai".into());
+        let gh = GhCli {
+            launch: crate::exec::GhLaunch::Release,
+            program: program.display().to_string(),
+            timeout: std::time::Duration::from_secs(10),
+            scrub_env: vec![
+                "GH_TOKEN".into(),
+                "GH_ENTERPRISE_TOKEN".into(),
+                "GITHUB_TOKEN".into(),
+                "GITHUB_ENTERPRISE_TOKEN".into(),
+                "GH_HOST".into(),
+            ],
+            ..GhCli::default()
+        };
+        release_variables_at_main(&gh, &s, "hgl-ai", release)
+            .await
+            .unwrap();
+    }
+
     /// F1 of review r16 (#837): the release workflow opens the tap pull request with the tap
     /// App's token, so its author is the App's bot. It verifies when `[github.tap] pr_author`
     /// names that login, and not otherwise; an owner-authored one is then refused.
