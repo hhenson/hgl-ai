@@ -249,6 +249,38 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
     })
 }
 
+/// The fields of GitHub REST `pulls/N` a task lookup uses, each present and well formed.
+/// `head.repo` is `null` when the source repository is gone: no source, not a bad read.
+fn parse_pull_source(v: &Value) -> Result<super::PullSource> {
+    let bad = |what: &str| resp("pull request", what);
+    let at = |path: &[&str]| {
+        let mut x = v;
+        for p in path {
+            x = x.get(p)?;
+        }
+        x.as_str().map(String::from)
+    };
+    let state = at(&["state"])
+        .filter(|s| s == "open" || s == "closed")
+        .ok_or_else(|| bad("no state of open or closed"))?;
+    let head = at(&["head", "sha"])
+        .filter(|h| hgl_ai_proto::check_head(h).is_ok())
+        .ok_or_else(|| bad("no head.sha of 40 hex"))?;
+    let branch = at(&["head", "ref"])
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| bad("no head.ref"))?;
+    Ok(super::PullSource {
+        number: v
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad("no number"))?,
+        state,
+        branch,
+        head,
+        head_repo: at(&["head", "repo", "full_name"]),
+    })
+}
+
 fn parse_commit_status_entry(s: &Value) -> Result<CheckRun> {
     let id = s
         .get("id")
@@ -1421,6 +1453,23 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             ));
         }
         Ok(pr)
+    }
+
+    /// Without `mergeable_state` and the other merge fields: a forge behind a GitHub-shaped
+    /// API (Forgejo, through the fleet's `gh` stand-in) does not send them (hgl-ai#1215).
+    async fn pull_source(&self, repo: &str, number: u64) -> Result<super::PullSource> {
+        let source = parse_pull_source(
+            &self
+                .get(&format!("repos/{}/pulls/{number}", self.full(repo)))
+                .await?,
+        )?;
+        if source.number != number {
+            return Err(resp(
+                "pull request",
+                &format!("read #{number}, got #{}", source.number),
+            ));
+        }
+        Ok(source)
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {

@@ -45,6 +45,12 @@ fn named_prs(notes: &[(u64, u64, Note)], repo: &str) -> Vec<u64> {
     numbers
 }
 
+/// The prep-failed text for a task-PR lookup that failed: the step and its error, as the
+/// lookup reported them (hgl-ai#1215).
+fn task_pr_error(why: &str) -> String {
+    format!("could not check whether the task is a PR: {why}")
+}
+
 fn candidate_head(
     lookup: &dyn IssueTitle,
     repo: &str,
@@ -271,6 +277,16 @@ fn handoffs(notes: &[(u64, u64, Note)]) -> impl Iterator<Item = u64> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#1215: the prep-failed note carries the step and its error.
+    #[test]
+    fn a_failed_task_pr_lookup_reports_its_step_and_error() {
+        assert_eq!(
+            task_pr_error("PR lookup: unexpected response from pull request: no head.sha"),
+            "could not check whether the task is a PR: PR lookup: unexpected response from \
+             pull request: no head.sha"
+        );
+    }
 
     #[test]
     fn the_newest_handoff_is_an_assign_or_sendback() {
@@ -835,7 +851,7 @@ impl<B: BusApi> Bridge<B> {
                         let lookup = job.hold.is_none().then(|| self.deps.title.clone());
                         match tokio::task::spawn_blocking(move || {
                             let c = if let (Create::Implement { base, .. }, Some(lookup)) = (&c, lookup.as_ref()) {
-                                match lookup.task_pr(&t.repo, t.issue).map_err(|_| hgl_ai_tree::TreeError::Invalid("could not check whether the task is a PR".into()))? {
+                                match lookup.task_pr(&t.repo, t.issue).map_err(|e| hgl_ai_tree::TreeError::Invalid(task_pr_error(&e)))? {
                                     Some((branch, head)) => Create::PullRequest { branch, verdict_heads: vec![head], base: base.clone() },
                                     None => c,
                                 }
