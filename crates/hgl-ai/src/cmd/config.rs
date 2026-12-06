@@ -54,3 +54,53 @@ fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<i32> {
         EXIT_FAIL
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_check_rejects_unknown_complexity_or_risk_label_and_accepts_known_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx {
+            config_path: None,
+            json: false,
+        };
+
+        let base = r##"
+host = "test"
+[forge]
+default_profile = "local"
+[forge.profiles.local]
+provider = "forgejo"
+owner = "acme"
+web_base = "http://127.0.0.1:3000"
+api_base = "http://127.0.0.1:3000/api/v1"
+clone_url = "http://127.0.0.1:3000/{owner}/{repo}.git"
+"##;
+
+        let valid = dir.path().join("valid.toml");
+        std::fs::write(
+            &valid,
+            format!(
+                "{base}\n[forge.labels.\"complexity:simple\"]\ncolor = \"#c2e0c6\"\n[forge.labels.\"risk:ordinary\"]\ncolor = \"#eb6420\"\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(check(&ctx, &valid).unwrap(), EXIT_OK);
+
+        for bad in ["complexity:huge", "risk:low-risk", "complexity:any"] {
+            let path = dir.path().join(format!("{}.toml", bad.replace(':', "_")));
+            std::fs::write(
+                &path,
+                format!("{base}\n[forge.labels.\"{bad}\"]\ncolor = \"#c2e0c6\"\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                check(&ctx, &path).unwrap(),
+                EXIT_FAIL,
+                "expected `config check` to reject {bad:?}"
+            );
+        }
+    }
+}

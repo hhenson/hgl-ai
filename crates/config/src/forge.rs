@@ -325,6 +325,73 @@ impl ForgeTeam {
     }
 }
 
+fn validate_scoped_label<T>(
+    field: &str,
+    prefix: &str,
+    expected_prefix: &str,
+    value: &str,
+    all: &[T],
+    wildcard: T,
+    as_str: fn(T) -> &'static str,
+) -> std::result::Result<(), String>
+where
+    T: std::str::FromStr + Copy + PartialEq,
+{
+    if prefix != expected_prefix {
+        return Err(format!(
+            "{field}: {expected_prefix} label prefix must be lowercase \"{expected_prefix}:\""
+        ));
+    }
+    let allowed = || {
+        all.iter()
+            .copied()
+            .filter(|v| *v != wildcard)
+            .map(as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match value.parse::<T>() {
+        Ok(v) if v == wildcard => Err(format!(
+            "{field}: {expected_prefix} label cannot use capability wildcard \"any\" (expected one of {})",
+            allowed()
+        )),
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!(
+            "{field}: unknown {expected_prefix} {value:?} (expected one of {})",
+            allowed()
+        )),
+    }
+}
+
+fn validate_label_name(field: &str, name: &str) -> std::result::Result<(), String> {
+    let Some((prefix, value)) = name.split_once(':') else {
+        return Ok(());
+    };
+    if prefix.eq_ignore_ascii_case("complexity") {
+        validate_scoped_label(
+            field,
+            prefix,
+            "complexity",
+            value,
+            hgl_ai_proto::Complexity::ALL,
+            hgl_ai_proto::Complexity::Any,
+            hgl_ai_proto::Complexity::as_str,
+        )
+    } else if prefix.eq_ignore_ascii_case("risk") {
+        validate_scoped_label(
+            field,
+            prefix,
+            "risk",
+            value,
+            hgl_ai_proto::Risk::ALL,
+            hgl_ai_proto::Risk::Any,
+            hgl_ai_proto::Risk::as_str,
+        )
+    } else {
+        Ok(())
+    }
+}
+
 impl ForgeLabel {
     fn validate(&self, field: &str) -> std::result::Result<(), String> {
         let valid = self
@@ -446,6 +513,7 @@ impl Forge {
         for (name, label) in &self.labels {
             let field = format!("forge.labels.{name}");
             validate_name(&field, name)?;
+            validate_label_name(&field, name)?;
             label.validate(&field)?;
         }
         for (name, webhook) in &self.webhooks {
@@ -777,6 +845,28 @@ required_approvals = 1
             forge.repositories["hgl_spec"].protection.required_approvals,
             1
         );
+        let expected_class_labels = [
+            "complexity:simple",
+            "complexity:standard",
+            "complexity:complex",
+            "risk:low",
+            "risk:ordinary",
+            "risk:sensitive",
+        ];
+        for label in expected_class_labels {
+            assert!(
+                forge.labels.contains_key(label),
+                "missing [forge.labels.{label:?}] in examples/hgl-github.toml"
+            );
+        }
+        for (repo_name, repo) in &forge.repositories {
+            for label in expected_class_labels {
+                assert!(
+                    repo.labels.iter().any(|l| l == label),
+                    "repo {repo_name} missing {label:?} in examples/hgl-github.toml"
+                );
+            }
+        }
 
         let loopback: Config = toml::from_str(LOOPBACK).unwrap();
         loopback.validate().unwrap();
@@ -845,6 +935,63 @@ required_approvals = 1
         let error = cfg.validate().unwrap_err().to_string();
         assert!(error.contains("forge.repositories.demo.labels"), "{error}");
         assert!(error.contains("unknown label"), "{error}");
+    }
+
+    #[test]
+    fn complexity_and_risk_labels_must_match_capability_enums() {
+        let cfg: Config = toml::from_str(LOOPBACK).unwrap();
+        let valid_label = ForgeLabel {
+            color: "#0e8a16".into(),
+            description: String::new(),
+        };
+        for good in [
+            "complexity:simple",
+            "complexity:standard",
+            "complexity:complex",
+            "risk:low",
+            "risk:ordinary",
+            "risk:sensitive",
+            "ready",
+            "risk-high",
+        ] {
+            let mut candidate = cfg.clone();
+            candidate
+                .forge
+                .as_mut()
+                .unwrap()
+                .labels
+                .insert(good.into(), valid_label.clone());
+            candidate
+                .validate()
+                .unwrap_or_else(|e| panic!("expected {good:?} to validate: {e}"));
+        }
+
+        for (bad, needle) in [
+            ("complexity:huge", "unknown complexity"),
+            ("complexity:", "unknown complexity"),
+            ("complexity:any", "cannot use capability wildcard"),
+            ("Complexity:simple", "must be lowercase"),
+            ("risk:low-risk", "unknown risk"),
+            ("risk:high", "unknown risk"),
+            ("risk:", "unknown risk"),
+            ("risk:any", "cannot use capability wildcard"),
+            ("Risk:low", "must be lowercase"),
+        ] {
+            let mut candidate = cfg.clone();
+            candidate
+                .forge
+                .as_mut()
+                .unwrap()
+                .labels
+                .insert(bad.into(), valid_label.clone());
+            let error = candidate
+                .validate()
+                .expect_err(&format!("expected {bad:?} to be rejected"))
+                .to_string();
+            assert!(error.contains(&format!("forge.labels.{bad}")), "{error}");
+            assert!(error.contains(needle), "{bad:?}: {error}");
+        }
+        cfg.validate().unwrap();
     }
 
     #[test]
