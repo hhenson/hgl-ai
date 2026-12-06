@@ -55,6 +55,38 @@ fn assert_lost<T: std::fmt::Debug>(result: Result<T, BusError>) {
     );
 }
 
+async fn a_resume_survives_a_stale_reregistration(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let bus = hub.as_role(HubRole::Builder).await;
+    let record: hgl_ai_proto::build::BuilderRecord = serde_json::from_value(serde_json::json!({
+        "label": "resume",
+        "inbox": "builder-resume",
+        "platform": "linux",
+        "executor": "local",
+        "reachable": true,
+        "state": "draining",
+        "slots": 1,
+        "busy": 0,
+        "updated_at": "20261206T120000Z"
+    }))
+    .unwrap();
+
+    admin.state_put("builder.resume", "drain").await.unwrap();
+    bus.builder_put(&record).await.unwrap();
+    assert_eq!(bus.builders().await.unwrap()[0].state, "draining");
+
+    bus.builder_del("resume").await.unwrap();
+    admin.state_del("builder.resume").await.unwrap();
+    bus.builder_put(&record).await.unwrap();
+
+    assert_eq!(bus.builders().await.unwrap()[0].state, "active");
+    assert!(admin.state_get("builder.resume").await.unwrap().is_none());
+}
+
 async fn builder_epochs_fence_former_writes_and_deletes(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -511,6 +543,7 @@ async fn an_unanswered_publish_preserves_recovery_read_unreachable(layout: Layou
 }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
+    a_resume_survives_a_stale_reregistration,
     builder_epochs_fence_former_writes_and_deletes,
     an_unrelated_bucket_write_refuses_one_attempt,
     cancel_against_fenced_start_has_one_winner,
