@@ -176,9 +176,16 @@ fn read_log(p: &Path) -> Vec<u8> {
 }
 
 /// The repository a checkout belongs to, from its `origin` remote's URL (the last path
-/// segment, without `.git`). `None` when the checkout has no origin, or it does not name
-/// a repository: a plain directory, a fixture, or a remote Git cannot read.
+/// segment, without `.git`). `None` when the checkout is not a repository's top level,
+/// has no origin, or its origin does not name a repository: a plain directory, a
+/// fixture, or a remote Git cannot read. A plain directory inside another repository's
+/// tree is not that repository's checkout (hgl-ai#1196).
 fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
+    // An empty prefix is the top level. Git reports it relative to `ws.src`, so no path
+    // spelling (a symlinked temp dir, a remote host's) has to match.
+    exec.git(&ws.src, &["rev-parse", "--show-prefix"])
+        .ok()
+        .filter(|o| o.ok && o.stdout.trim().is_empty())?;
     let out = exec
         .git(&ws.src, &["remote", "get-url", "origin"])
         .ok()
