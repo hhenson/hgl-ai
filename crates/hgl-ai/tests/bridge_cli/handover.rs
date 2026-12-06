@@ -487,3 +487,134 @@ fn late_wake_stops_the_bridge_and_salvages_the_running_tree_before_restart() {
     );
     assert_eq!(call_count(&a), 1);
 }
+
+#[test]
+fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() {
+    let d = Scratch::new("daemon-empty");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (a, _, cfg) = deploy_paths(&d.0, &hub, ":");
+    let mut conf = Config::load(&cfg).unwrap();
+    let seat = conf.seats.pop().unwrap();
+    conf.save(&cfg).unwrap();
+
+    fake_gh(&a.join("bin"));
+    let path = format!(
+        "{}:{}",
+        a.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let log_path = a.join("bridge.log");
+    let mut cmd = hgl(&cfg, &["bridge", "run", "--daemon"]);
+    cmd.env("CODEX_HOME", codex_home(&a));
+    isolate(&mut cmd, &d.0);
+    let mut daemon = Daemon(
+        cmd.env("PATH", &path)
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let logs = || log(&a);
+    until("daemon logs once while idle", 15, &logs, || {
+        logs().contains("no seats configured")
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        daemon.0.try_wait().unwrap().is_none(),
+        "daemon exited while idle:\n{}",
+        logs()
+    );
+    assert_eq!(logs().matches("no seats configured").count(), 1);
+    assert!(!logs().contains("no seats to serve"));
+
+    // Adding a seat reloads the daemon automatically and serves turns.
+    conf.seats.push(seat);
+    conf.save(&cfg).unwrap();
+    until("daemon serves added seat", 15, &logs, || {
+        status(&cfg)
+            .iter()
+            .any(|h| h.seats.iter().any(|s| s.seat.as_str() == "w1"))
+    });
+    send(&cfg, "w1", "Turn after idle reload");
+    until("turn finishes after reload", 20, &logs, || {
+        call_count(&a) == 1
+    });
+    stop_bridge(daemon, &logs);
+
+    // SIGHUP while idle reloads immediately when seats were added.
+    let mut conf = Config::load(&cfg).unwrap();
+    let seat = conf.seats.pop().unwrap();
+    conf.save(&cfg).unwrap();
+    let mut cmd = hgl(&cfg, &["bridge", "run", "--daemon"]);
+    cmd.env("CODEX_HOME", codex_home(&a));
+    isolate(&mut cmd, &d.0);
+    let mut daemon = Daemon(
+        cmd.env("PATH", &path)
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    until("second daemon logs once while idle", 15, &logs, || {
+        logs().contains("no seats configured")
+    });
+    conf.seats.push(seat);
+    conf.save(&cfg).unwrap();
+    signal(&daemon, "-HUP");
+    until(
+        "daemon reloads on SIGHUP and serves seat",
+        15,
+        &logs,
+        || {
+            status(&cfg)
+                .iter()
+                .any(|h| h.seats.iter().any(|s| s.seat.as_str() == "w1"))
+        },
+    );
+    assert!(daemon.0.try_wait().unwrap().is_none());
+    stop_bridge(daemon, &logs);
+
+    // Under --systemd-notify, empty seats notify READY=1, stay idle, and exit 0 on SIGHUP handover.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let mut conf = Config::load(&cfg).unwrap();
+        conf.seats.clear();
+        conf.save(&cfg).unwrap();
+        let name = format!("hgl-bridge-empty-notify-{}", std::process::id());
+        let receiver =
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+                .unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut cmd = hgl(&cfg, &["bridge", "run", "--systemd-notify"]);
+        cmd.env("NOTIFY_SOCKET", format!("@{name}"));
+        cmd.env("CODEX_HOME", codex_home(&a));
+        isolate(&mut cmd, &d.0);
+        let mut daemon = Daemon(
+            cmd.env("PATH", &path)
+                .env("NO_COLOR", "1")
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let mut msg = [0; 32];
+        let len = receiver.recv(&mut msg).unwrap();
+        assert_eq!(&msg[..len], b"READY=1");
+        until(
+            "systemd-notify daemon logs once while idle",
+            15,
+            &logs,
+            || logs().contains("no seats configured"),
+        );
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        signal(&daemon, "-HUP");
+        passed(&mut daemon, &logs);
+    }
+}
