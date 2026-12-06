@@ -129,16 +129,22 @@ async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
         "w1",
         note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
     );
-    eventually("two attempts", || {
-        h.calls("codex").len() >= 2 && h.bus.events(a).len() >= 2
+    eventually("the first turn failed and settled", || {
+        h.bus.events(a) == [Ev::Ack] && h.bus.failed_events().len() == 1
+    })
+    .await;
+    // A second turn on the same task starts only after the first one (and every helper
+    // whose pid it recorded) is gone.
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("the second turn failed and settled", || {
+        h.bus.events(q) == [Ev::Ack] && h.bus.failed_events().len() == 2
     })
     .await;
     stop(tx, j).await;
-    assert!(
-        h.bus.events(a).iter().all(|e| matches!(e, Ev::Nak(_))),
-        "{:?}",
-        h.bus.events(a)
-    );
+    assert_eq!(h.calls("codex").len(), 2, "one turn each, no blind retry");
     assert!(
         !h.calls.join("overlap").exists(),
         "a turn started while an earlier one lived"
@@ -464,58 +470,331 @@ async fn the_bridges_notes_go_to_the_configured_controller() {
     stop(tx, j).await;
 }
 
-/// A note whose turns fail for real (a crash) is naked until the fifth failure, then
-/// dead-lettered: terminated and sent, with the reason and the note, to the controller. The
-/// count is kept across bridges of the host (PROTO-8).
+/// hgl-ai#1023 (R2, seats.md 6): a crash publishes one `failed` event with the task, the
+/// note and the progress so far, and the note is settled at once: no written rule, no
+/// second run.
 #[tokio::test(start_paused = true)]
-async fn a_note_that_fails_five_times_is_dead_lettered() {
+async fn a_crash_publishes_one_failed_event_with_its_task_and_no_second_run() {
     let h = harness();
     h.script("codex", "echo boom >&2; exit 2");
     let (tx, j) = h.start(&["w1"]);
-    let body = "[claude] Assign: demo#5 Five\n\nThe details that must not be lost.";
-    let a = h.bus.push("w1", note(Kind::Assign, "w1", 5, body));
-    let nak = Ev::Nak(Duration::from_millis(50));
-    paused_until("two real failures", || h.bus.events(a).len() == 2).await;
-    stop_paused(tx, j).await;
-    // A restarted bridge goes on counting.
-    let (tx, j) = h.start(&["w1"]);
-    paused_until("terminated at the fifth", || {
-        h.bus.events(a).last() == Some(&Ev::Term)
-    })
-    .await;
-    let events = h.bus.events(a);
-    // Shutdown can catch the next redelivery in an in-flight fetch. Handing it
-    // back adds one NAK without adding a failed turn or changing the threshold.
-    let naks = events.iter().filter(|e| **e == nak).count();
-    assert!((4..=5).contains(&naks), "{events:?}");
-    assert_eq!(h.calls("codex").len(), 5);
-    // The note is terminated first, then the dead letter is sent: wait for it.
-    paused_until("the dead letter", || {
-        !h.bus.sent_containing("[bridge] Dead letter:").is_empty()
-    })
-    .await;
-    let dead = h.bus.sent_containing("[bridge] Dead letter:");
-    assert_eq!(dead.len(), 1);
-    let d = &dead[0];
-    assert_eq!((d.kind, d.recipient.as_str()), (Kind::Note, "claude"));
-    assert_eq!((d.repo.as_deref(), d.issue), (Some("demo"), 5));
-    assert!(d.body.contains("failed 5 times"), "{}", d.body);
-    assert!(d.body.contains("exit 2"), "{}", d.body);
-    assert!(
-        d.body
-            .contains(&format!("--- seq={a} from=claude to=w1 kind=assign demo#5")),
-        "{}",
-        d.body
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 5, "[claude] Assign: demo#5 Five"),
     );
-    assert!(d.body.contains("The details that must not be lost."));
-    // `hgl-ai note resend` finds the note again from the notice (hgl-ai#1084).
-    assert_eq!(crate::dead_letter_of(&d.body), Some((seat("w1"), a)));
-    settle(Duration::from_millis(300)).await;
+    paused_until("the failed event and the settled note", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    })
+    .await;
+    let events = h.bus.failed_events();
+    let e = &events[0];
+    assert_eq!(
+        (e.by.as_str(), e.kind),
+        ("w1", hgl_ai_proto::EventKind::Failed)
+    );
+    assert_eq!(
+        e.task.as_ref().map(|t| (t.repo.as_str(), t.issue)),
+        Some(("demo", 5))
+    );
+    assert_eq!(
+        e.note.as_ref().map(|n| (n.seq, n.kind, n.from.as_str())),
+        Some((a, Kind::Assign, "claude"))
+    );
+    assert_eq!(
+        e.ending,
+        Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) })
+    );
+    assert!(
+        e.progress.as_deref().is_some_and(|p| !p.trim().is_empty()),
+        "{e:?}"
+    );
+    assert!(e.retry.is_none(), "only a written rule retries");
+    // Settled means no redelivery; a redelivery would be a second run.
+    settle(Duration::from_secs(20)).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023: a listed network error is retried by its rule (its count and wait), then
+/// failed. Both attempts are published; the note runs exactly twice.
+#[tokio::test(start_paused = true)]
+async fn a_listed_network_error_is_retried_by_its_rule_then_failed() {
+    let mut h = harness();
+    h.opts.retry = vec![hgl_ai_config::RetryRule {
+        cause: hgl_ai_config::RetryCause::Network,
+        count: 1,
+        wait: "5s".into(),
+    }];
+    h.script(
+        "codex",
+        r#"printf '%s\n' '{"type":"turn.failed","error":{"message":"network error: connection reset by peer"}}'; exit 1"#,
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
+    );
+    paused_until("the retrying event and the naked note", || {
+        h.bus.failed_events().len() == 1
+            && h.bus.events(a).contains(&Ev::Nak(Duration::from_secs(5)))
+    })
+    .await;
+    let first = &h.bus.failed_events()[0];
+    assert_eq!(
+        first
+            .retry
+            .as_ref()
+            .map(|r| (r.cause.as_str(), r.attempt, r.count, r.wait_secs)),
+        Some(("network", 1, 1, 5))
+    );
+    paused_until("the final event after the retry", || {
+        h.bus.failed_events().len() == 2 && h.bus.events(a).last() == Some(&Ev::Ack)
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 2, "one retry by the rule");
+    let second = &h.bus.failed_events()[1];
+    assert!(second.retry.is_none(), "the retries are spent");
+    assert_eq!(
+        second.ending,
+        Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(1) })
+    );
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023: a stop at the run's hard time limit is published as a `failed` event that
+/// names the limit, and it is not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_at_the_time_limit_is_published_and_not_run_again() {
+    let mut h = harness();
+    h.opts.turn_timeout = Duration::from_secs(2);
+    h.opts.kill_grace = Duration::from_millis(500);
+    h.script("codex", "exec sleep 60");
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("the time-limit event and the settled note", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    })
+    .await;
+    let e = &h.bus.failed_events()[0];
+    assert_eq!(
+        e.ending,
+        Some(hgl_ai_proto::EventEnding::Limit {
+            limit: hgl_ai_proto::EventLimit::Time
+        })
+    );
+    assert!(e.retry.is_none(), "a limit is not a passing cause");
+    assert_eq!(h.calls("codex").len(), 1);
+    stop(tx, j).await;
+}
+
+/// hgl-ai#1023 (roles.md 8): a controller turn carries the failed runs since its last
+/// clean turn, with the task and the note, and leaves a cursor for the next batch.
+#[tokio::test(start_paused = true)]
+async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
+    let mut h = harness();
+    let mut controller = h.cfg.seats[0].clone();
+    controller.name = seat("claude");
+    controller.role = Role::Controller;
+    controller.headless = true;
+    h.cfg.seats.push(controller);
+    h.cfg.validate().unwrap();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let failed = hgl_ai_proto::Event {
+        v: hgl_ai_proto::EVENT_VERSION,
+        id: "w5-failed-41".into(),
+        at: "20261206T120000Z".into(),
+        by: "w5".into(),
+        kind: hgl_ai_proto::EventKind::Failed,
+        repo: Some("demo".into()),
+        commit: None,
+        task: Some(hgl_ai_proto::EventTask {
+            repo: "demo".into(),
+            issue: 40,
+        }),
+        note: Some(hgl_ai_proto::EventNoteRef {
+            seq: 12,
+            kind: Kind::Assign,
+            from: seat("claude"),
+        }),
+        ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        progress: Some("two files edited, nothing pushed".into()),
+        retry: None,
+        tick: None,
+    };
+    h.bus.push_event(failed);
+    let (tx, j) = h.start(&["claude"]);
+    let q = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: why?"),
+    );
+    paused_until("the controller turn acked", || h.bus.events(q) == [Ev::Ack]).await;
+    let prompt = &h.calls("codex")[0].stdin;
+    for part in [
+        "Failed runs since your last batch",
+        "`w5-failed-41`",
+        "demo#40",
+        "note seq 12 (assign from claude)",
+        "crashed (exit 2)",
+        "two files edited, nothing pushed",
+        "; final",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    let cursor = h
+        .bus
+        .state("failed.seen.claude")
+        .expect("the controller's cursor");
+    assert!(cursor.contains("\"seq\":1"), "{cursor}");
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023 r14 7038 P1: the final `failed` event is published before the notes are
+/// settled. A transient publish failure leaves them unacknowledged; the event is retried
+/// with the same id, and only its confirmation settles the run (which is not rerun).
+#[tokio::test(start_paused = true)]
+async fn a_transient_failed_event_publish_failure_holds_the_note_until_confirmed() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(50);
+    h.script("codex", "echo boom >&2; exit 2");
+    h.bus.fail_event_publishes(1);
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 8, "[claude] Assign: demo#8 Eight"),
+    );
+    paused_until("the turn failed without a published event", || {
+        h.calls("codex").len() == 1 && h.bus.failed_events().is_empty()
+    })
+    .await;
+    settle(Duration::from_millis(20)).await;
+    assert!(
+        h.bus.events(a).is_empty(),
+        "the note is not settled before its failed event is confirmed"
+    );
+    paused_until("the event published and the note settled", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
+    })
+    .await;
     assert_eq!(
         h.calls("codex").len(),
-        5,
-        "not retried after the dead letter"
+        1,
+        "the run is not repeated to publish"
     );
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023 r14 7038 P1: when the publish commits but its reply is lost, the bridge
+/// holds the note; after a restart the note redelivers, the rerun publishes the same
+/// final event id (the hub drops it), and then settles.
+#[tokio::test(start_paused = true)]
+async fn a_lost_failed_event_publish_reply_is_deduped_across_a_restart() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_secs(3600);
+    h.opts.nak_delay = Duration::from_millis(10);
+    h.script("codex", "echo boom >&2; exit 2");
+    h.bus.lose_event_publish_replies(1);
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 9, "[claude] Assign: demo#9 Nine"),
+    );
+    paused_until("the event committed and its reply was lost", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a).is_empty()
+    })
+    .await;
+    stop_paused(tx, j).await;
+
+    // The held note is handed back; the rerun's publish is the same id and is dropped.
+    h.opts.hub_retry = Duration::from_millis(50);
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("the rerun settled after the deduplicated publish", || {
+        h.calls("codex").len() == 2 && h.bus.events(a).last() == Some(&Ev::Ack)
+    })
+    .await;
+    assert_eq!(
+        h.bus.failed_events().len(),
+        1,
+        "one report stands by its stable id"
+    );
+    stop_paused(tx, j).await;
+}
+
+/// hgl-ai#1023 r14 7038 P3: a controller batch carries the oldest failed events first,
+/// pages the rest into the next batch, and says when more follow.
+#[tokio::test(start_paused = true)]
+async fn a_controller_batch_pages_failed_events_oldest_first() {
+    let mut h = harness();
+    let mut controller = h.cfg.seats[0].clone();
+    controller.name = seat("claude");
+    controller.role = Role::Controller;
+    controller.headless = true;
+    h.cfg.seats.push(controller);
+    h.cfg.validate().unwrap();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.opts.controller_failed_max = 2;
+    h.bus.set_state(
+        "failed.seen.claude",
+        "{\"seq\":0,\"at\":\"2026-01-01T00:00:00Z\"}",
+    );
+    for (id, issue) in [
+        ("w5-failed-a", 40),
+        ("w5-failed-b", 41),
+        ("w5-failed-c", 42),
+    ] {
+        h.bus.push_event(hgl_ai_proto::Event {
+            v: hgl_ai_proto::EVENT_VERSION,
+            id: id.into(),
+            at: "20261206T120000Z".into(),
+            by: "w5".into(),
+            kind: hgl_ai_proto::EventKind::Failed,
+            repo: Some("demo".into()),
+            commit: None,
+            task: Some(hgl_ai_proto::EventTask {
+                repo: "demo".into(),
+                issue,
+            }),
+            note: None,
+            ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+            progress: Some("two files edited".into()),
+            retry: None,
+            tick: None,
+        });
+    }
+    let (tx, j) = h.start(&["claude"]);
+    let q1 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 6, "[claude] Question: first"),
+    );
+    paused_until("the first controller turn acked", || {
+        h.bus.events(q1) == [Ev::Ack]
+    })
+    .await;
+    let first = &h.calls("codex")[0].stdin;
+    for part in ["`w5-failed-a`", "`w5-failed-b`"] {
+        assert!(first.contains(part), "{part}: {first}");
+    }
+    assert!(!first.contains("w5-failed-c"), "the third waits: {first}");
+    assert!(
+        first.contains("more failed events follow in the next batch"),
+        "{first}"
+    );
+    let cursor = h.bus.state("failed.seen.claude").unwrap();
+    assert!(cursor.contains("\"seq\":2"), "{cursor}");
+
+    let q2 = h.bus.push(
+        "claude",
+        note(Kind::Question, "claude", 7, "[claude] Question: second"),
+    );
+    paused_until("the second controller turn acked", || {
+        h.bus.events(q2) == [Ev::Ack]
+    })
+    .await;
+    let second = &h.calls("codex")[1].stdin;
+    assert!(second.contains("`w5-failed-c`"), "{second}");
+    assert!(!second.contains("w5-failed-a"), "{second}");
     stop_paused(tx, j).await;
 }
 

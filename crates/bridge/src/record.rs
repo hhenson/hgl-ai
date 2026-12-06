@@ -35,6 +35,9 @@ pub(crate) struct Draft {
     pub(crate) capture: bool,
     /// The revision the prompt was built under; absent on other roles and before it.
     pub runbook: Option<TurnRunbook>,
+    /// A controller turn: the newest failed event it carried, to record once the turn
+    /// completes cleanly (hgl-ai#1023).
+    pub failed_cursor: Option<(u64, chrono::DateTime<chrono::Utc>)>,
     /// The turn's directory, replaced with `$TASK` in every field.
     pub task_dir: Option<String>,
     /// CLI audit actions, merged at the end.
@@ -116,6 +119,7 @@ impl Draft {
             started: Instant::now(),
             capture: cfg.turns.captures(&seat.name, seat.role),
             runbook: None,
+            failed_cursor: None,
             task_dir: None,
             audit: Vec::new(),
             captured: Captured::default(),
@@ -198,7 +202,7 @@ fn outcome_parts(outcome: &Outcome) -> (&'static str, Option<String>) {
     match outcome {
         Outcome::Clean => ("clean", None),
         Outcome::Quota(e) => ("quota", Some(e.clone())),
-        Outcome::Failed(e) => ("failed", Some(e.clone())),
+        Outcome::Failed(e) => ("failed", Some(format!("{}: {}", e.ending.text(), e.why))),
         Outcome::Stopped => ("stopped", None),
         Outcome::Shutdown => ("shutdown", None),
         Outcome::Blocked(e) => ("blocked", Some(e.clone())),

@@ -39,8 +39,9 @@ enum Cmd {
     /// Print the notes SEAT's inbox has not acknowledged, without taking or acknowledging
     /// them (a peek spends no delivery).
     Peek(PeekArgs),
-    /// Send dead-lettered notes again to their seats, as they were: those named with
-    /// `--seat` and `--seq`, or every one a dead letter sent since `--since` names. Each
+    /// Send notes again to their seats, as they were: those named with `--seat` and
+    /// `--seq`, or every one a dead letter sent since `--since` names (notices written
+    /// before hgl-ai#1023; a failed run now publishes a `failed` event instead). Each
     /// goes once; ticks, dead letters, broadcasts, notes from build addresses and notes of
     /// a task ended since are skipped.
     Resend(resend::ResendArgs),

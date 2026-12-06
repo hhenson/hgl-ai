@@ -49,6 +49,11 @@ impl PendingTick {
             kind: EventKind::Tick,
             repo: None,
             commit: None,
+            task: None,
+            note: None,
+            ending: None,
+            progress: None,
+            retry: None,
             tick: Some(TickEvent {
                 schedule: schedule.as_str().to_string(),
                 seq: self.seq,

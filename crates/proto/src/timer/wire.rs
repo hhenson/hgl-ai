@@ -322,6 +322,11 @@ mod tests {
                 kind: crate::EventKind::Tick,
                 repo: None,
                 commit: None,
+                task: None,
+                note: None,
+                ending: None,
+                progress: None,
+                retry: None,
                 tick: Some(crate::TickEvent {
                     schedule: "watch".into(),
                     seq: 1,

@@ -207,6 +207,9 @@ pub struct Bridge {
     pub work: WorkMode,
     /// The largest file a bridge commit takes, in bytes; a bigger one refuses the commit.
     pub max_file_bytes: u64,
+    /// Passing causes a failed run is retried for (hgl-ai#1023, seats.md 6). Nothing
+    /// outside this table is retried.
+    pub retry: Vec<RetryRule>,
 }
 
 impl Default for Bridge {
@@ -214,6 +217,7 @@ impl Default for Bridge {
         Bridge {
             work: WorkMode::default(),
             max_file_bytes: 5_000_000,
+            retry: Vec::new(),
         }
     }
 }
@@ -221,6 +225,41 @@ impl Default for Bridge {
 impl Bridge {
     fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// The rule for `cause`, if the table writes one.
+    pub fn retry_rule(&self, cause: RetryCause) -> Option<&RetryRule> {
+        self.retry.iter().find(|rule| rule.cause == cause)
+    }
+}
+
+/// A passing cause of a failed run that the bridge retries by written rule
+/// (hgl-ai#1023, seats.md 6): a network error, a vendor's short rate limit, or a runtime
+/// that could not be started this time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryCause {
+    Network,
+    RateLimit,
+    Spawn,
+}
+
+/// One `[[bridge.retry]]` row: its cause, the retries it allows after the first attempt,
+/// and the wait before each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryRule {
+    pub cause: RetryCause,
+    /// Retries after the first attempt: 1 to 10.
+    pub count: u32,
+    /// A duration such as `30s`, `5m`; more than zero, at most 1h.
+    pub wait: String,
+}
+
+impl RetryRule {
+    /// The rule's wait, validated by [`Config::validate`].
+    pub fn wait(&self) -> Duration {
+        parse_duration(&self.wait).expect("validated")
     }
 }
 
@@ -1270,6 +1309,29 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
         self.power.grace()?;
+        for (i, rule) in self.bridge.retry.iter().enumerate() {
+            if !(1..=10).contains(&rule.count) {
+                return Err(ConfigError::Invalid(format!(
+                    "bridge.retry[{i}].count: 1 to 10 retries"
+                )));
+            }
+            match parse_duration(&rule.wait) {
+                Some(wait) if !wait.is_zero() && wait <= Duration::from_secs(3600) => {}
+                _ => {
+                    return Err(ConfigError::Invalid(format!(
+                        "bridge.retry[{i}].wait: a duration above zero and at most 1h"
+                    )));
+                }
+            }
+        }
+        let mut causes = std::collections::BTreeSet::new();
+        for rule in &self.bridge.retry {
+            if !causes.insert(rule.cause) {
+                return Err(ConfigError::Invalid(
+                    "bridge.retry: one rule per cause".into(),
+                ));
+            }
+        }
         if self.node_policy().main_node && self.power.can_sleep {
             return Err(ConfigError::Invalid(
                 "main node cannot declare power.can_sleep".into(),
@@ -1844,6 +1906,66 @@ role = "reviewer"
 runtime = "agy"
 model = "claude-test-frontier-high"
 "#;
+
+    /// hgl-ai#1023 (R2, seats.md 6): the only retries are the written passing causes,
+    /// each with its count and wait.
+    #[test]
+    fn bridge_retry_rules_are_written_per_cause_and_bounded() {
+        let cfg: Config = toml::from_str(
+            r#"
+host = "build-1"
+[[bridge.retry]]
+cause = "network"
+count = 2
+wait = "30s"
+[[bridge.retry]]
+cause = "rate-limit"
+count = 1
+wait = "5m"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let network = cfg.bridge.retry_rule(RetryCause::Network).unwrap();
+        assert_eq!(
+            (network.count, network.wait()),
+            (2, Duration::from_secs(30))
+        );
+        let rate = cfg.bridge.retry_rule(RetryCause::RateLimit).unwrap();
+        assert_eq!((rate.count, rate.wait()), (1, Duration::from_secs(300)));
+        assert!(cfg.bridge.retry_rule(RetryCause::Spawn).is_none());
+
+        for (cause, count, wait) in [
+            ("network", 0, "30s"),
+            ("network", 11, "30s"),
+            ("network", 1, "0s"),
+            ("network", 1, "2h"),
+            ("network", 1, "soon"),
+            ("crash", 1, "30s"),
+        ] {
+            let text = format!(
+                "host = \"build-1\"\n[[bridge.retry]]\ncause = \"{cause}\"\ncount = {count}\nwait = \"{wait}\"\n"
+            );
+            let parsed: std::result::Result<Config, _> = toml::from_str(&text);
+            let ok = parsed.is_ok_and(|c| c.validate().is_ok());
+            assert!(!ok, "{cause} {count} {wait}");
+        }
+        let duplicate: Config = toml::from_str(
+            r#"
+host = "build-1"
+[[bridge.retry]]
+cause = "network"
+count = 1
+wait = "30s"
+[[bridge.retry]]
+cause = "network"
+count = 2
+wait = "60s"
+"#,
+        )
+        .unwrap();
+        assert!(duplicate.validate().is_err(), "one rule per cause");
+    }
 
     #[test]
     fn provider_binding_uses_profile_family() {
