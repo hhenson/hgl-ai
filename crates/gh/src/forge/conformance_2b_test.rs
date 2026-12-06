@@ -135,6 +135,25 @@ pub(crate) mod cases {
         );
     }
 
+    /// Scenario H1 (hgl-ai#1224): [`HEAD`] is the final head of merged #8; #9, closed
+    /// unmerged, also ends at [`HEAD`]. Only #8 holds it; a short commit id is refused.
+    pub(crate) async fn merged_pulls_holding_keep_the_merged(forge: &impl Forge) {
+        let pulls = forge.merged_pulls_holding("alpha", HEAD).await.unwrap();
+        assert_eq!(
+            pulls,
+            [forge::MergedPull {
+                number: 8,
+                head: HEAD.into()
+            }]
+        );
+        assert!(forge.merged_pulls_holding("alpha", "1111").await.is_err());
+    }
+
+    /// Scenario H2: the second page of the list fails; no partial answer.
+    pub(crate) async fn merged_pulls_holding_refuse_a_failed_page(forge: &impl Forge) {
+        assert!(forge.merged_pulls_holding("alpha", HEAD).await.is_err());
+    }
+
     /// Scenario O1: `alpha` has open #3 (branch `b`, head [`HEAD`], this repository, ready)
     /// and open draft #4.
     pub(crate) async fn open_pulls_list_every_open_pull(forge: &impl Forge) {
@@ -760,6 +779,8 @@ fn slice_2b_modules_read_only_through_the_port() {
         "src/routing/watchdog.rs",
         "src/routing/worker.rs",
         "../hgl-ai/src/cmd/bridge.rs",
+        "../hgl-ai/src/cmd/tree.rs",
+        "src/tree_state.rs",
     ];
     // Their remaining `repos/` paths are writes, moved by #831.
     let reads_only = [
@@ -894,6 +915,30 @@ async fn github_branch_pulls_read_every_page_or_none() {
         .fail("pulls?page=2", "gh: Server Error (HTTP 502)")
         .on("state=open", &first);
     cases::branch_pulls_refuse_a_failed_page(&GithubForge::new(&gh, "org-alpha")).await;
+}
+
+fn commit_pull(number: u64, merged_at: Option<&str>) -> serde_json::Value {
+    json!({"number": number, "state": "closed", "merged_at": merged_at,
+        "head": {"ref": "b", "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}}})
+}
+
+#[tokio::test]
+async fn github_merged_pulls_holding_read_every_page_or_none() {
+    let first = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repositories/1/commits/{HEAD}/pulls?page=2>; rel=\"next\"\r\n\r\n{}",
+        json!([commit_pull(9, None)])
+    );
+    let path = format!("repos/org-alpha/alpha/commits/{HEAD}/pulls?per_page=100");
+    let second = json!([commit_pull(8, Some("2026-12-01T08:00:00Z"))]);
+    let gh = FakeGh::default()
+        .on("pulls?page=2", &included(&second))
+        .on(&path, &first);
+    cases::merged_pulls_holding_keep_the_merged(&GithubForge::new(&gh, "org-alpha")).await;
+    assert!(gh.calls().iter().all(|c| !c.contains("commits/1111/")));
+    let gh = FakeGh::default()
+        .fail("pulls?page=2", "gh: Server Error (HTTP 502)")
+        .on(&path, &first);
+    cases::merged_pulls_holding_refuse_a_failed_page(&GithubForge::new(&gh, "org-alpha")).await;
 }
 
 #[tokio::test]

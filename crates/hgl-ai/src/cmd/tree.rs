@@ -1,7 +1,9 @@
 //! `hgl-ai tree list [--stale] [--local]` and `hgl-ai tree remove SEAT REPO ISSUE
 //! [--review]` and `hgl-ai tree set-branch TREE BRANCH` (docs/protocol.md §5).
 
-use hgl_ai_gh::exec::{Gh, GhCli, GhLaunch};
+use hgl_ai_gh::Settings;
+use hgl_ai_gh::exec::{GhCli, GhLaunch};
+use hgl_ai_gh::tree_state::{self, PullState};
 use std::sync::Arc;
 
 use anyhow::bail;
@@ -46,7 +48,7 @@ struct SetBranchArgs {
 #[derive(clap::Args)]
 struct ListArgs {
     /// Only trees older than `stale_after` or whose issue (pull request, for a review
-    /// tree) is closed; closed-ness is asked of `gh`.
+    /// tree) is closed; closed-ness is asked of the forge serving it.
     #[arg(long)]
     stale: bool,
     /// Scan this host's `work_root` instead of reading `HGL_TREES`.
@@ -247,95 +249,102 @@ async fn set_branch(ctx: &Ctx, a: SetBranchArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
-/// Closed state from the REST issue or pull request. `None` when GitHub cannot tell.
+/// Closed state and pull requests from the forge serving each repository, through the port
+/// (hgl-ai#1224): a GitHub-served repository on its own credential, another forge's asking
+/// GitHub nothing. `None` when the forge cannot tell: the tree is kept.
 pub struct GhClosed {
-    owner: String,
-    gh: Option<GhCli>,
+    cfg: Config,
+    settings: Option<Settings>,
+    launch: GhLaunch,
     rt: tokio::runtime::Handle,
 }
 
 impl GhClosed {
     pub fn new(cfg: &Config, launch: GhLaunch) -> Self {
         GhClosed {
-            gh: super::gh::configured_gh(cfg, launch).ok(),
+            cfg: cfg.clone(),
+            settings: Settings::from_config(cfg).ok(),
+            launch,
             rt: tokio::runtime::Handle::current(),
-            owner: cfg.github.owner.clone(),
         }
+    }
+
+    /// `f` on `repo`'s executor, on a blocking thread of the runtime.
+    fn ask<T>(
+        &self,
+        repo: &str,
+        f: impl AsyncFnOnce(&GhCli, &Settings) -> hgl_ai_gh::Result<T>,
+    ) -> Option<T> {
+        let s = self.settings.as_ref()?;
+        let gh = super::gh::repo_gh(&self.cfg, s, repo, self.launch).ok()?;
+        self.rt
+            .block_on(f(&gh, s))
+            .map_err(|e| tracing::debug!(repo, error = %e, "the forge cannot tell"))
+            .ok()
     }
 }
 
 impl IsClosed for GhClosed {
     fn is_closed(&self, repo: &str, number: u64, pull_request: bool) -> Option<bool> {
-        let resource = if pull_request { "pulls" } else { "issues" };
-        let path = format!("repos/{}/{repo}/{resource}/{number}", self.owner);
-        let v = self
-            .rt
-            .block_on(hgl_ai_gh::exec::get(self.gh.as_ref()?, &path))
-            .ok()?;
-        match v["state"].as_str()? {
-            "open" => Some(false),
-            "closed" => Some(true),
-            _ => None,
-        }
+        self.ask(repo, async |gh, s| {
+            tree_state::is_closed(gh, s, repo, number, pull_request).await
+        })
     }
 }
 
-/// GitHub's pull requests, for the clean-only removal (hgl-ai#538). `None` when `gh` cannot
-/// tell: the tree is kept.
+/// The forge's pull requests, for the clean-only removal (hgl-ai#538).
 impl hgl_ai_tree::clean::GitHubPulls for GhClosed {
     fn pulls_with(&self, repo: &str, sha: &str) -> Option<Vec<hgl_ai_tree::clean::Pull>> {
-        // A full commit id only: it goes into the request path.
-        hgl_ai_proto::check_head(sha).ok()?;
-        let args = [
-            "api".to_string(),
-            format!(
-                "repos/{}/{repo}/commits/{sha}/pulls?per_page=100",
-                self.owner
-            ),
-        ]
-        .to_vec();
-        let out = self.rt.block_on(self.gh.as_ref()?.exec(args, None)).ok()?;
-        if !out.ok {
-            return None;
-        }
-        let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
-        v.as_array()?
-            .iter()
-            .map(|p| {
-                Some(hgl_ai_tree::clean::Pull {
-                    number: p.get("number")?.as_u64()?,
-                    merged: p.get("merged_at").is_some_and(|m| !m.is_null()),
-                    head: p.pointer("/head/sha")?.as_str()?.to_string(),
+        let pulls = self.ask(repo, async |gh, s| {
+            tree_state::merged_pulls_holding(gh, s, repo, sha).await
+        })?;
+        Some(
+            pulls
+                .into_iter()
+                .map(|p| hgl_ai_tree::clean::Pull {
+                    number: p.number,
+                    merged: true,
+                    head: p.head,
                 })
-            })
-            .collect()
+                .collect(),
+        )
     }
 
     fn pr_state(&self, repo: &str, pr: u64) -> Option<hgl_ai_tree::clean::PrState> {
         use hgl_ai_tree::clean::PrState;
-        let args = [
-            "pr",
-            "view",
-            &pr.to_string(),
-            "--repo",
-            &format!("{}/{repo}", self.owner),
-            "--json",
-            "state,headRefOid",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let out = self.rt.block_on(self.gh.as_ref()?.exec(args, None)).ok()?;
-        if !out.ok {
-            return None;
-        }
-        let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
-        match v.get("state")?.as_str()? {
-            "MERGED" => Some(PrState::Merged {
-                head: v.get("headRefOid")?.as_str()?.to_string(),
-            }),
-            "CLOSED" => Some(PrState::Closed),
-            "OPEN" => Some(PrState::Open),
-            _ => None,
-        }
+        let state = self.ask(repo, async |gh, s| {
+            tree_state::pull_state(gh, s, repo, pr).await
+        })?;
+        Some(match state {
+            PullState::Open => PrState::Open,
+            PullState::Merged { head } => PrState::Merged { head },
+            PullState::Closed => PrState::Closed,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_tree::clean::GitHubPulls;
+
+    /// A repository whose credential cannot be read has no answer, and nothing is run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_credential_cannot_tell() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new("h");
+        cfg.github.token_file = Some(d.path().join("missing.token").display().to_string());
+        let closed = GhClosed::new(&cfg, GhLaunch::Unattended);
+        let head = "1".repeat(40);
+        let got = tokio::task::spawn_blocking(move || {
+            (
+                closed.is_closed("r", 1, false),
+                closed.pulls_with("r", &head),
+                closed.pr_state("r", 1),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, (None, None, None));
     }
 }

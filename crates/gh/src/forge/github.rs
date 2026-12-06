@@ -2365,6 +2365,10 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         reads::pull_identity(self, repo, number).await
     }
 
+    async fn merged_pulls_holding(&self, repo: &str, sha: &str) -> Result<Vec<super::MergedPull>> {
+        reads::merged_pulls_holding(self, repo, sha).await
+    }
+
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         reads::gitlink(self, repo, path, rev).await
     }

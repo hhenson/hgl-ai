@@ -1557,6 +1557,13 @@ impl Forge for Split<'_> {
     async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
         self.real.pull_identity(repo, number).await
     }
+    async fn merged_pulls_holding(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> Result<Vec<crate::forge::MergedPull>> {
+        self.real.merged_pulls_holding(repo, sha).await
+    }
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         self.real.gitlink(repo, path, rev).await
     }

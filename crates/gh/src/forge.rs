@@ -654,6 +654,13 @@ pub struct BranchPull {
     pub body: String,
 }
 
+/// A merged pull request holding a commit, with its final head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedPull {
+    pub number: u64,
+    pub head: String,
+}
+
 /// An open pull request as a listing reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPull {
@@ -1340,6 +1347,15 @@ pub trait Forge: Sync {
 
     /// Every open pull request of `repo`, complete.
     fn open_pulls(&self, repo: &str) -> impl Future<Output = Result<Vec<OpenPull>>> + Send;
+
+    /// The merged pull requests of `repo` holding commit `sha` (a full commit id), complete
+    /// (hgl-ai#1224). GitHub: those it associates with the commit. Forgejo keeps no such
+    /// association: those whose final head is `sha`.
+    fn merged_pulls_holding(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> impl Future<Output = Result<Vec<MergedPull>>> + Send;
 
     /// Every conversation comment on issue or pull request `number` with its id, complete.
     fn comment_records(
@@ -2181,6 +2197,13 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn merged_pulls_holding(&self, repo: &str, sha: &str) -> Result<Vec<MergedPull>> {
+        match self {
+            Self::Github(f) => f.merged_pulls_holding(repo, sha).await,
+            Self::Forgejo(f) => f.merged_pulls_holding(repo, sha).await,
+        }
+    }
+
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
         match self {
             Self::Github(f) => f.gitlink(repo, path, rev).await,
@@ -2544,6 +2567,11 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn pull_identity(&self, repo: &str, number: u64) -> Result<PullIdentity> {
         self.guard.check("reading pull request").await?;
         self.forge.pull_identity(repo, number).await
+    }
+
+    async fn merged_pulls_holding(&self, repo: &str, sha: &str) -> Result<Vec<MergedPull>> {
+        self.guard.check("reading pull requests").await?;
+        self.forge.merged_pulls_holding(repo, sha).await
     }
 
     async fn gitlink(&self, repo: &str, path: &str, rev: &str) -> Result<Option<String>> {
