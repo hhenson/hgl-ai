@@ -367,6 +367,7 @@ impl ReleaseLeaseGuard for BusLeaseGuard {
 
 struct MemoryLeaseGuard {
     leases: Arc<Mutex<BTreeMap<String, (String, u64)>>>,
+    lease_clock: Arc<VirtualLeaseClock>,
     key: String,
     holder: String,
     token: u64,
@@ -391,13 +392,16 @@ impl MemoryLeaseGuard {
         if self.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut guard) = self.leases.lock()
-            && guard
-                .get(&self.key)
-                .is_some_and(|(h, t)| h == &self.holder && *t == self.token)
         {
-            guard.remove(&self.key);
+            if let Ok(mut guard) = self.leases.lock()
+                && guard
+                    .get(&self.key)
+                    .is_some_and(|(h, t)| h == &self.holder && *t == self.token)
+            {
+                guard.remove(&self.key);
+            }
         }
+        self.lease_clock.notify();
     }
 }
 
@@ -493,6 +497,12 @@ pub trait ReleaseStore: Send + Sync {
 
     fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>>;
 
+    /// Virtual lease clock when the store uses virtual lease time instead of wall-clock sleeps.
+    #[doc(hidden)]
+    fn lease_clock(&self) -> Option<&VirtualLeaseClock> {
+        None
+    }
+
     /// `HGL_BUILD/bump.<repo>` as FORGE-17's version record, with its revision (#837).
     fn load_version<'a>(
         &'a self,
@@ -512,6 +522,39 @@ pub trait ReleaseStore: Send + Sync {
     }
 }
 
+/// Virtual lease clock for deterministic `acquire_release_lease_waiting` in `MemoryReleaseStore`.
+///
+/// Advances only on explicit `advance` calls rather than wall-clock time, so in-memory lease
+/// contention waits on active holders running real `git` subprocesses never spuriously time out
+/// under host load (hgl-ai#1281).
+#[derive(Default)]
+pub struct VirtualLeaseClock {
+    now: Mutex<Duration>,
+    changed: tokio::sync::Notify,
+}
+
+impl VirtualLeaseClock {
+    pub fn now(&self) -> Duration {
+        *self.now.lock().expect("lock poisoned")
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        {
+            let mut guard = self.now.lock().expect("lock poisoned");
+            *guard = guard.saturating_add(delta);
+        }
+        self.changed.notify_waiters();
+    }
+
+    fn notify(&self) {
+        self.changed.notify_waiters();
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.changed.notified()
+    }
+}
+
 /// Acquire the per-repository release lease, waiting briefly when another caller holds it (§12.8).
 pub async fn acquire_release_lease_waiting(
     store: &dyn ReleaseStore,
@@ -520,6 +563,22 @@ pub async fn acquire_release_lease_waiting(
     fork_ep: Option<&GitEndpoint>,
     timeout: Duration,
 ) -> Result<ReleaseLease> {
+    if let Some(clock) = store.lease_clock() {
+        let deadline = clock.now().saturating_add(timeout);
+        loop {
+            let notified = clock.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match store.acquire_release_lease(repo, holder, fork_ep).await {
+                Ok(lease) => return Ok(lease),
+                Err(err @ Error::Bus(BusError::Held { .. })) if clock.now() < deadline => {
+                    drop(err);
+                    notified.await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     let deadline = Instant::now() + timeout;
     loop {
         match store.acquire_release_lease(repo, holder, fork_ep).await {
@@ -1036,6 +1095,7 @@ pub struct MemoryReleaseStore {
     records: Mutex<BTreeMap<String, (ReleaseBackRecord, u64)>>,
     write_counts: Mutex<BTreeMap<String, usize>>,
     leases: Arc<Mutex<BTreeMap<String, (String, u64)>>>,
+    lease_clock: Arc<VirtualLeaseClock>,
     bound_forks: Mutex<BTreeMap<String, String>>,
     claim_mu: tokio::sync::Mutex<()>,
     next_lease_token: AtomicU64,
@@ -1052,6 +1112,7 @@ impl Default for MemoryReleaseStore {
             records: Mutex::default(),
             write_counts: Mutex::default(),
             leases: Arc::default(),
+            lease_clock: Arc::default(),
             bound_forks: Mutex::default(),
             claim_mu: tokio::sync::Mutex::new(()),
             next_lease_token: AtomicU64::new(0),
@@ -1084,23 +1145,34 @@ impl MemoryReleaseStore {
         Ok(())
     }
 
+    /// Advance the virtual lease clock used by `acquire_release_lease_waiting`.
+    pub fn advance_lease_time(&self, delta: Duration) {
+        self.lease_clock.advance(delta);
+    }
+
     /// Test helper: simulate lease expiration and transfer to `new_holder` while an earlier
     /// guard is still in scope.
     pub fn transfer_lease(&self, repo: &str, new_holder: &str) {
         let token = self.next_lease_token.fetch_add(1, Ordering::SeqCst) + 1;
-        self.leases
-            .lock()
-            .expect("lock poisoned")
-            .insert(lease_key(repo), (new_holder.to_string(), token));
+        {
+            self.leases
+                .lock()
+                .expect("lock poisoned")
+                .insert(lease_key(repo), (new_holder.to_string(), token));
+        }
+        self.lease_clock.notify();
     }
 
     /// Test helper: the current holder's lease expires with no guard to release it (a
     /// successor that stopped), so the next caller can acquire it.
     pub fn expire_lease(&self, repo: &str) {
-        self.leases
-            .lock()
-            .expect("lock poisoned")
-            .remove(&lease_key(repo));
+        {
+            self.leases
+                .lock()
+                .expect("lock poisoned")
+                .remove(&lease_key(repo));
+        }
+        self.lease_clock.notify();
     }
 
     /// Take over an in-memory lease using the same fence-before-transfer order as
@@ -1146,13 +1218,17 @@ impl MemoryReleaseStore {
         } else {
             None
         };
-        self.leases
-            .lock()
-            .expect("lock poisoned")
-            .insert(key.clone(), (holder.to_string(), next_epoch));
+        {
+            self.leases
+                .lock()
+                .expect("lock poisoned")
+                .insert(key.clone(), (holder.to_string(), next_epoch));
+        }
+        self.lease_clock.notify();
         Ok(ReleaseLease {
             inner: Some(Box::new(MemoryLeaseGuard {
                 leases: Arc::clone(&self.leases),
+                lease_clock: Arc::clone(&self.lease_clock),
                 key,
                 holder: holder.to_string(),
                 token: next_epoch,
@@ -1210,6 +1286,10 @@ impl MemoryReleaseStore {
 }
 
 impl ReleaseStore for MemoryReleaseStore {
+    fn lease_clock(&self) -> Option<&VirtualLeaseClock> {
+        Some(&self.lease_clock)
+    }
+
     fn load_record<'a>(
         &'a self,
         repo: &'a str,
@@ -1344,6 +1424,7 @@ impl ReleaseStore for MemoryReleaseStore {
             Ok(ReleaseLease {
                 inner: Some(Box::new(MemoryLeaseGuard {
                     leases: Arc::clone(&self.leases),
+                    lease_clock: Arc::clone(&self.lease_clock),
                     key,
                     holder: holder.to_string(),
                     token,

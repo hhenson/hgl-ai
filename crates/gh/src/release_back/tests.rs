@@ -3112,6 +3112,10 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             ReleaseStore::save_record_fenced(&self.inner, repo, record, expected_revision, lease)
         }
 
+        fn lease_clock(&self) -> Option<&super::store::VirtualLeaseClock> {
+            self.inner.lease_clock()
+        }
+
         fn acquire_release_lease<'a>(
             &'a self,
             repo: &'a str,
@@ -3168,6 +3172,9 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             ) -> BoxFuture<'a, Result<u64>> {
                 self.0
                     .save_record_fenced(repo, record, expected_revision, lease)
+            }
+            fn lease_clock(&self) -> Option<&super::store::VirtualLeaseClock> {
+                self.0.lease_clock()
             }
             fn acquire_release_lease<'a>(
                 &'a self,
@@ -3336,6 +3343,10 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             lease: &'a ReleaseLease,
         ) -> BoxFuture<'a, Result<u64>> {
             ReleaseStore::save_record_fenced(&self.inner, repo, record, expected_revision, lease)
+        }
+
+        fn lease_clock(&self) -> Option<&super::store::VirtualLeaseClock> {
+            self.inner.lease_clock()
         }
 
         fn acquire_release_lease<'a>(
@@ -5859,4 +5870,317 @@ async fn forgejo_fallback_after_a_linked_short_page_asks_for_the_next_page_numbe
         ],
         "each page is asked for once, in order"
     );
+}
+
+/// Virtual lease time decouples `acquire_release_lease_waiting` from wall-clock elapsed time on
+/// `MemoryReleaseStore`, while still enforcing `LEASE_WAIT_TIMEOUT` when the virtual lease clock
+/// advances past it (hgl-ai#1281).
+#[tokio::test(start_paused = true)]
+async fn virtual_lease_clock_waits_for_slow_holder_and_times_out_when_lease_clock_expires() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::LEASE_WAIT_TIMEOUT;
+    use super::store::acquire_release_lease_waiting;
+    use crate::Error;
+
+    let store = Arc::new(MemoryReleaseStore::new());
+
+    // 1. Holder `proc-a` holds the lease across a wall-clock jump far exceeding `LEASE_WAIT_TIMEOUT`:
+    //    `proc-b` keeps waiting as long as virtual lease time stays below 5s, and acquires once
+    //    `proc-a` releases.
+    let held_a = store
+        .acquire_release_lease("alpha", "proc-a", None)
+        .await
+        .unwrap();
+    let store_b = Arc::clone(&store);
+    let waiter_b = tokio::spawn(async move {
+        acquire_release_lease_waiting(
+            store_b.as_ref(),
+            "alpha",
+            "proc-b",
+            None,
+            LEASE_WAIT_TIMEOUT,
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiter_b.is_finished());
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter_b.is_finished(),
+        "wall-clock advance must not time out virtual-lease-clock contention"
+    );
+
+    store.advance_lease_time(Duration::from_secs(4));
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter_b.is_finished(),
+        "virtual lease time below LEASE_WAIT_TIMEOUT must keep waiting"
+    );
+
+    held_a.release().await.unwrap();
+    let lease_b = waiter_b.await.unwrap().unwrap();
+    assert_eq!(lease_b.identity().unwrap().holder, "proc-b");
+    lease_b.release().await.unwrap();
+
+    // 2. When virtual lease time reaches `LEASE_WAIT_TIMEOUT` while `attempt-2` still holds the
+    //    lease, `acquire_release_lease_waiting` returns `BusError::Held` with holder `attempt-2`.
+    let held_2 = store
+        .acquire_release_lease("alpha", "attempt-2", None)
+        .await
+        .unwrap();
+    let store_c = Arc::clone(&store);
+    let waiter_c = tokio::spawn(async move {
+        acquire_release_lease_waiting(
+            store_c.as_ref(),
+            "alpha",
+            "contending-release",
+            None,
+            LEASE_WAIT_TIMEOUT,
+        )
+        .await
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiter_c.is_finished());
+
+    store.advance_lease_time(LEASE_WAIT_TIMEOUT);
+    let err = match waiter_c.await.unwrap() {
+        Ok(_) => panic!("expired virtual lease wait must fail with Held"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(
+            err,
+            Error::Bus(hgl_ai_bus::BusError::Held { ref holder, .. }) if holder == "attempt-2"
+        ),
+        "expected Held(attempt-2), got {err:?}"
+    );
+    held_2.release().await.unwrap();
+}
+
+/// Reproduces the contention failure mechanism for both `ensure_baseline` (`proc-a`) and
+/// `write_baseline`/`ensure_baseline` (`attempt-2`): pausing the active holder after lease
+/// acquisition while advancing virtual lease time up to (but under) `LEASE_WAIT_TIMEOUT`, then
+/// letting it finish and release so the waiting caller succeeds cleanly (hgl-ai#1281).
+#[tokio::test]
+async fn lease_contention_survives_slow_active_holder_in_baseline_and_cutover() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
+
+    use super::store::{ReleaseLease, VirtualLeaseClock};
+
+    struct SlowHolderStore {
+        inner: Arc<MemoryReleaseStore>,
+        pause_load: AtomicBool,
+        holder_is_paused: AtomicBool,
+        holder_paused: Notify,
+        release_holder: Notify,
+        saw_contender: Notify,
+        contender_waiting: AtomicBool,
+    }
+
+    impl SlowHolderStore {
+        fn new(inner: Arc<MemoryReleaseStore>) -> Self {
+            Self {
+                inner,
+                pause_load: AtomicBool::new(true),
+                holder_is_paused: AtomicBool::new(false),
+                holder_paused: Notify::new(),
+                release_holder: Notify::new(),
+                saw_contender: Notify::new(),
+                contender_waiting: AtomicBool::new(false),
+            }
+        }
+
+        async fn wait_until_paused_and_contended(&self, mem: &MemoryReleaseStore) {
+            loop {
+                let paused = self.holder_paused.notified();
+                tokio::pin!(paused);
+                paused.as_mut().enable();
+                if self.holder_is_paused.load(Ordering::SeqCst) {
+                    break;
+                }
+                paused.await;
+            }
+            loop {
+                let saw = self.saw_contender.notified();
+                tokio::pin!(saw);
+                saw.as_mut().enable();
+                if self.contender_waiting.load(Ordering::SeqCst) {
+                    break;
+                }
+                saw.await;
+            }
+            mem.advance_lease_time(Duration::from_secs(4));
+            tokio::task::yield_now().await;
+            self.release_holder.notify_waiters();
+        }
+    }
+
+    impl ReleaseStore for SlowHolderStore {
+        fn lease_clock(&self) -> Option<&VirtualLeaseClock> {
+            self.inner.lease_clock()
+        }
+
+        fn load_record<'a>(
+            &'a self,
+            repo: &'a str,
+        ) -> BoxFuture<'a, Result<Option<(ReleaseBackRecord, u64)>>> {
+            Box::pin(async move {
+                if self.pause_load.swap(false, Ordering::SeqCst) {
+                    let release = self.release_holder.notified();
+                    tokio::pin!(release);
+                    release.as_mut().enable();
+                    self.holder_is_paused.store(true, Ordering::SeqCst);
+                    self.holder_paused.notify_waiters();
+                    release.await;
+                }
+                self.inner.load_record(repo).await
+            })
+        }
+
+        fn save_record<'a>(
+            &'a self,
+            repo: &'a str,
+            record: &'a ReleaseBackRecord,
+            expected_revision: u64,
+        ) -> BoxFuture<'a, Result<u64>> {
+            ReleaseStore::save_record(self.inner.as_ref(), repo, record, expected_revision)
+        }
+
+        fn save_record_fenced<'a>(
+            &'a self,
+            repo: &'a str,
+            record: &'a ReleaseBackRecord,
+            expected_revision: u64,
+            lease: &'a ReleaseLease,
+        ) -> BoxFuture<'a, Result<u64>> {
+            ReleaseStore::save_record_fenced(
+                self.inner.as_ref(),
+                repo,
+                record,
+                expected_revision,
+                lease,
+            )
+        }
+
+        fn acquire_release_lease<'a>(
+            &'a self,
+            repo: &'a str,
+            holder: &'a str,
+            fork_ep: Option<&'a GitEndpoint>,
+        ) -> BoxFuture<'a, Result<ReleaseLease>> {
+            Box::pin(async move {
+                let res = self
+                    .inner
+                    .acquire_release_lease(repo, holder, fork_ep)
+                    .await;
+                if matches!(
+                    res,
+                    Err(crate::Error::Bus(hgl_ai_bus::BusError::Held { .. }))
+                ) {
+                    self.contender_waiting.store(true, Ordering::SeqCst);
+                    self.saw_contender.notify_waiters();
+                }
+                res
+            })
+        }
+
+        fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
+            self.inner.load_bump(repo)
+        }
+
+        fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>> {
+            self.inner.load_intake(repo)
+        }
+    }
+
+    // 1. `ensure_baseline` contention (`proc-a` paused while holding the lease, `proc-b` waits).
+    let fork = GitFixture::new("slow-race-fork");
+    let public = GitFixture::new("slow-race-pub");
+    let archive = GitFixture::new("slow-race-archive");
+    let c0 = fork.commit_file("a.txt", "0\n", "import");
+    public.seed_from(&fork);
+    archive.seed_from(&fork);
+    fork.merge_feature("f1", &[("a.txt", "1\n", "one")], "Merge pull request #1");
+
+    let fork_port = Arc::new(ScriptedPort::new([("alpha", fork.url())]));
+    let pub_port = Arc::new(ScriptedPort::new([("alpha", public.url())]));
+    let mem = Arc::new(MemoryReleaseStore::new());
+    let store = Arc::new(SlowHolderStore::new(Arc::clone(&mem)));
+    let arch_url = archive.url();
+
+    let (r_a, r_b, ()) = tokio::join!(
+        ensure_baseline(
+            fork_port.as_ref(),
+            pub_port.as_ref(),
+            store.as_ref(),
+            "alpha",
+            "main",
+            Some(&arch_url),
+            "proc-a",
+        ),
+        ensure_baseline(
+            fork_port.as_ref(),
+            pub_port.as_ref(),
+            store.as_ref(),
+            "alpha",
+            "main",
+            Some(&arch_url),
+            "proc-b",
+        ),
+        store.wait_until_paused_and_contended(mem.as_ref())
+    );
+    assert_eq!(r_a.unwrap().base_release, c0);
+    assert_eq!(r_b.unwrap().base_release, c0);
+    assert_eq!(mem.write_count("alpha"), 1);
+
+    // 2. Second cutover contention (`attempt-2` paused while holding the lease, `contending-release` waits).
+    let fork2 = GitFixture::new("slow-cutover-fork");
+    let pub2 = GitFixture::new("slow-cutover-pub");
+    let old_pub = fork2.commit_file("f.txt", "0\n", "went back commit G");
+    let new_b = fork2.commit_file("f.txt", "1\n", "new cut-over baseline B");
+    pub2.seed_from(&fork2);
+    fork2.set_public(&old_pub);
+    let fork_port2 = Arc::new(ScriptedPort::new([("alpha", fork2.url())]));
+    let pub_port2 = Arc::new(ScriptedPort::new([("alpha", pub2.url())]));
+    let mem2 = Arc::new(MemoryReleaseStore::new());
+    let mut pending_rec = ReleaseBackRecord::from_baseline(&new_b);
+    pending_rec.pending_public_move = Some(super::PendingPublicMove {
+        from: Some(old_pub),
+        to: new_b.clone(),
+    });
+    mem2.set_record("alpha", pending_rec);
+    let store2 = Arc::new(SlowHolderStore::new(Arc::clone(&mem2)));
+
+    let (res_step3, res_ensure, ()) = tokio::join!(
+        write_baseline(
+            fork_port2.as_ref(),
+            pub_port2.as_ref(),
+            store2.as_ref(),
+            "alpha",
+            "main",
+            &new_b,
+            "attempt-2",
+        ),
+        ensure_baseline(
+            fork_port2.as_ref(),
+            pub_port2.as_ref(),
+            store2.as_ref(),
+            "alpha",
+            "main",
+            None,
+            "contending-release",
+        ),
+        store2.wait_until_paused_and_contended(mem2.as_ref())
+    );
+    assert!(res_step3.unwrap().pending_public_move.is_none());
+    assert_eq!(res_ensure.unwrap().base_release, new_b);
+    assert_eq!(fork2.public_ref().as_deref(), Some(new_b.as_str()));
 }
