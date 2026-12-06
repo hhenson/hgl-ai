@@ -777,12 +777,14 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
         ),
     );
     let release = h.root.join("release");
+    let done = h.root.join("codex-done");
     h.script(
         "codex",
         &format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; exit 1",
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; touch '{}'; exit 1",
             release.display(),
-            fixture("codex-quota.synthetic.jsonl")
+            fixture("codex-quota.synthetic.jsonl"),
+            done.display(),
         ),
     );
     let (tx, j) = h.start(&["w1"]);
@@ -817,6 +819,21 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
     settle(Duration::from_millis(450)).await;
     assert_eq!(counts(), at);
     std::fs::write(release, "").unwrap();
+    // The scripted turn ends in real time (it reads the refusal and exits), while the
+    // handover deadline is virtual: wait for the script's marker in real time, without
+    // advancing the clock. Advancing first lets the deadline beat the real process under
+    // parallel load; the turn is then killed and its note naked with the ordinary delay
+    // instead of immediately (hgl-ai#1184).
+    let mut polls = 0;
+    while !done.exists() {
+        assert!(
+            polls < 4000,
+            "timed out waiting for: the codex script to finish (real time)"
+        );
+        polls += 1;
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
     join_paused("the handover returns the quota work and stops", j).await;
     let events = h.bus.events(seq);
     assert!(events.contains(&Ev::Nak(Duration::ZERO)), "{events:?}");
