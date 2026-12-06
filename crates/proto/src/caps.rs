@@ -44,96 +44,85 @@ pub fn cap_key_parts(key: &str) -> Option<(Seat, Role)> {
     Some((seat.parse().ok()?, role.parse().ok()?))
 }
 
-/// The prefix of one capability cell's pending-decision keys:
-/// `pending.<seat>.<role>.<token>`.
-pub const PENDING_PREFIX: &str = "pending.";
-
-/// `pending.<seat>.<role>.<token>`: the durable record of one interrupted decision
-/// on the cell, its exact `decisions.log` line. The token is the decision's stable
-/// operation identity ([`pending_identity`]), so a retry of the same command finds
-/// the same record, and an intervening writer's own decision never collides with it.
-pub fn pending_key(seat: &Seat, role: Role, token: &str) -> String {
-    format!("{PENDING_PREFIX}{seat}.{role}.{token}")
-}
-
-/// `pending.<seat>.<role>.` with `token` appended: the prefix one cell's pending
-/// keys share.
-pub fn pending_cell_prefix(seat: &Seat, role: Role) -> String {
-    format!("{PENDING_PREFIX}{seat}.{role}.")
-}
-
-/// The seat and role a pending-decision key names, when it is well formed.
-pub fn pending_key_parts(key: &str) -> Option<(Seat, Role)> {
-    let rest = key.strip_prefix(PENDING_PREFIX)?;
-    let (seat, rest) = rest.split_once('.')?;
-    let (role, token) = rest.split_once('.')?;
-    if role.contains('.') || token.is_empty() || token.contains('.') {
-        return None;
-    }
-    Some((seat.parse().ok()?, role.parse().ok()?))
-}
-
-/// The stable operation identity of one capability decision: the verb, the seat,
-/// the role, the reason and, for a set, the wanted cell. Every retry of the same
-/// command hashes to the same identity; a different decision does not.
-pub fn pending_identity(verb: &str, seat: &Seat, role: Role, reason: &str, want: &str) -> String {
-    // FNV-1a, fixed and deterministic, never a seeded hasher: every process
-    // retrying the same command must hash to the same identity.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [verb, seat.as_str(), role.as_str(), reason, want] {
-        for b in part.bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        // The separator byte is no UTF-8 byte, so parts cannot run together.
-        h ^= 0xff;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{h:016x}")
-}
-
-/// Current pending-intent version.
-pub const PENDING_VERSION: u32 = 1;
-
-/// The durable record of one interrupted capability decision: its exact
-/// `decisions.log` line and the cell revision the intent read (the mutation's
-/// compare-and-set base). Written before the mutation, so a crash at any point
-/// leaves the record a retry needs.
+/// The decision a capability change carries on its message: the stamp of the
+/// decision and the reason. The `decisions.log` line is built from the message
+/// alone, so it is the same line whoever writes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingIntent {
-    pub v: u32,
-    pub line: String,
-    pub base: u64,
+pub struct CapsDecision {
+    pub stamp: String,
+    pub reason: String,
 }
 
-impl PendingIntent {
+impl CapsDecision {
     pub fn check(&self) -> Result<(), ProtoError> {
-        if self.v != PENDING_VERSION {
-            return Err(ProtoError::Note(format!(
-                "pending intent: unsupported version {}",
-                self.v
-            )));
-        }
-        if self.line.trim() != self.line
-            || self.line.is_empty()
-            || self.line.chars().any(char::is_control)
-        {
-            return Err(ProtoError::Note(
-                "pending intent: the line is not one line".to_string(),
-            ));
-        }
+        crate::check_stamp(&self.stamp)?;
+        check_reason(&self.reason)?;
         Ok(())
     }
+}
 
-    pub fn parse(s: &str) -> Result<Self, ProtoError> {
-        let intent: Self = serde_json::from_str(s).map_err(|e| ProtoError::Note(e.to_string()))?;
-        intent.check()?;
-        Ok(intent)
-    }
+/// The `decisions.log` line of one marked capability message, built from the
+/// message alone: `<stamp> capability <verb> <seat> <role> (revision N): <reason>`.
+pub fn decision_line(
+    verb: &str,
+    seat: &Seat,
+    role: Role,
+    revision: u64,
+    decision: &CapsDecision,
+) -> String {
+    format!(
+        "{} capability {verb} {seat} {role} (revision {revision}): {}",
+        decision.stamp, decision.reason
+    )
+}
 
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("a pending intent serializes")
+/// The reason as an ASCII message header value: every byte outside letters,
+/// digits and ` -_.` percent-encoded, so any reason [`check_reason`] accepts,
+/// non-ASCII included, round-trips.
+pub fn reason_encode(reason: &str) -> String {
+    let mut out = String::with_capacity(reason.len());
+    for b in reason.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'.') {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
     }
+    out
+}
+
+/// [`reason_encode`]'s inverse; only encoded bytes and ASCII pass through.
+pub fn reason_decode(enc: &str) -> Result<String, ProtoError> {
+    let mut out = Vec::with_capacity(enc.len());
+    let bytes = enc.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |b: u8| -> Option<u8> { (b as char).to_digit(16).map(|d| d as u8) };
+            if i + 2 > bytes.len() {
+                return Err(ProtoError::Note(format!(
+                    "capability reason: a broken escape in {enc:?}"
+                )));
+            }
+            let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) else {
+                return Err(ProtoError::Note(format!(
+                    "capability reason: a broken escape in {enc:?}"
+                )));
+            };
+            out.push(hi * 16 + lo);
+            i += 3;
+        } else if bytes[i].is_ascii() {
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            return Err(ProtoError::Note(format!(
+                "capability reason: {enc:?} is not an encoded header value"
+            )));
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| ProtoError::Note(format!("capability reason: {enc:?} is not UTF-8")))
 }
 
 /// Validate the reason of one capability change.
@@ -236,24 +225,6 @@ mod tests {
         ] {
             assert_eq!(cap_key_parts(bad), None, "{bad:?}");
         }
-        let pending = pending_key(&Seat::new("w5").unwrap(), Role::Reviewer, "t-1");
-        assert_eq!(pending, "pending.w5.reviewer.t-1");
-        assert_eq!(
-            pending_key_parts(&pending),
-            Some((Seat::new("w5").unwrap(), Role::Reviewer))
-        );
-        assert_eq!(
-            pending_cell_prefix(&Seat::new("w5").unwrap(), Role::Reviewer),
-            "pending.w5.reviewer."
-        );
-        for bad in [
-            "",
-            "pending.w5",
-            "pending.w5.reviewer",
-            "pending.w5.x.y.z.q",
-        ] {
-            assert_eq!(pending_key_parts(bad), None, "{bad:?}");
-        }
     }
 
     #[test]
@@ -281,54 +252,41 @@ mod tests {
     }
 
     #[test]
-    fn identities_are_stable_per_operation_and_intents_round_trip() {
+    fn decisions_lines_and_reason_headers_round_trip() {
         let seat = Seat::new("w5").unwrap();
-        let one = pending_identity("set", &seat, Role::Implementor, "scarcity", r#"{"v":1}"#);
-        // The same command hashes to the same identity, however many retries.
-        assert_eq!(
-            one,
-            pending_identity("set", &seat, Role::Implementor, "scarcity", r#"{"v":1}"#)
-        );
-        // A different wanted cell, reason, verb, seat or role is a different operation.
-        assert_ne!(
-            one,
-            pending_identity("set", &seat, Role::Implementor, "scarcity", r#"{"v":2}"#)
-        );
-        assert_ne!(
-            one,
-            pending_identity("set", &seat, Role::Implementor, "other", r#"{"v":1}"#)
-        );
-        assert_ne!(
-            one,
-            pending_identity("unset", &seat, Role::Implementor, "scarcity", "")
-        );
-        assert_ne!(
-            one,
-            pending_identity(
-                "set",
-                &Seat::new("r13").unwrap(),
-                Role::Implementor,
-                "scarcity",
-                r#"{"v":1}"#
-            )
-        );
-        // The token fits a pending key.
-        assert_eq!(
-            pending_key_parts(&pending_key(&seat, Role::Reviewer, &one)),
-            Some((seat.clone(), Role::Reviewer))
-        );
-
-        let intent = PendingIntent {
-            v: PENDING_VERSION,
-            line: "20261206T041100Z capability set w5 implementor (revision 0): scarcity".into(),
-            base: 0,
+        let decision = CapsDecision {
+            stamp: "20261206T041100Z".into(),
+            reason: "pööl chànge 日本語 ✓".into(),
         };
-        intent.check().unwrap();
-        assert_eq!(PendingIntent::parse(&intent.to_json()).unwrap(), intent);
-        let mut bad = intent.clone();
-        bad.line = "two\nlines".into();
+        decision.check().unwrap();
+        assert_eq!(
+            decision_line("set", &seat, Role::Implementor, 7, &decision),
+            "20261206T041100Z capability set w5 implementor (revision 7): pööl chànge 日本語 ✓"
+        );
+        assert_eq!(
+            decision_line("unset", &seat, Role::Reviewer, 9, &decision),
+            "20261206T041100Z capability unset w5 reviewer (revision 9): pööl chànge 日本語 ✓"
+        );
+        // The reason round-trips through the ASCII header encoding, whatever its
+        // bytes; the encoded form is ASCII.
+        let enc = reason_encode(&decision.reason);
+        assert!(enc.is_ascii(), "{enc}");
+        assert_eq!(reason_decode(&enc).unwrap(), decision.reason);
+        assert_eq!(reason_decode("plain text").unwrap(), "plain text");
+        assert_eq!(reason_decode("100%25").unwrap(), "100%");
+        assert!(reason_decode("100%").is_err());
+        assert!(reason_decode("100%zz").is_err());
+        assert!(reason_decode("naïve").is_err());
+        // The longest reason round-trips too.
+        let long = "r".repeat(CAP_REASON_MAX);
+        assert_eq!(reason_decode(&reason_encode(&long)).unwrap(), long);
+        // A decision checks its stamp and its reason.
+        let mut bad = decision.clone();
+        bad.stamp = "not a stamp".into();
         assert!(bad.check().is_err());
-        assert!(PendingIntent::parse("not json").is_err());
+        let mut bad = decision.clone();
+        bad.reason = String::new();
+        assert!(bad.check().is_err());
     }
 
     #[test]

@@ -412,10 +412,18 @@ impl ScopedKv<'_> {
     /// stream via NATS subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`),
     /// asserting `expected_last_subject_sequence == revision` so a displaced writer cannot
     /// purge a reused slot.
-    pub(crate) async fn purge_at(&self, key: &str, revision: u64) -> Result<u64> {
+    pub(crate) async fn purge_at(
+        &self,
+        key: &str,
+        revision: u64,
+        extra: &[(&str, &str)],
+    ) -> Result<u64> {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("KV-Operation", "PURGE");
         headers.insert("Nats-Rollup", "sub");
+        for (name, value) in extra {
+            headers.insert(*name, *value);
+        }
         self.update(key, Publish::build().headers(headers), revision)
             .await
     }
