@@ -222,6 +222,18 @@ pub struct ChangedPath {
     pub status: String,
 }
 
+/// One changed file's unified patch with its line counts, as evidence a reader quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePatch {
+    pub path: String,
+    pub previous_path: Option<String>,
+    /// Its hunks, from the first `@@` line; `None` when the forge shows none (a binary
+    /// file, or a rename or mode change alone).
+    pub patch: Option<String>,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
 /// One changed file with line counts for review-tier classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffFileStat {
@@ -670,6 +682,8 @@ pub struct PullSource {
 pub struct PullIdentity {
     pub pr: PullRequest,
     pub author: Option<String>,
+    /// The description, empty when it has none.
+    pub body: String,
     /// `owner/repo` of the base branch.
     pub base_repo: Option<String>,
 }
@@ -757,12 +771,7 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
     } else {
         let repos = forgejo_repos
             .into_iter()
-            .map(|(repo, resolved, credential)| {
-                Ok((
-                    repo,
-                    forgejo::ForgejoForge::from_resolved(resolved, credential)?,
-                ))
-            })
+            .map(|(repo, resolved, credential)| Ok((repo, forgejo_provider(resolved, credential)?)))
             .collect::<Result<Vec<_>>>()?;
         Some(Box::new(forgejo::ForgejoFleet::new(
             settings.clone(),
@@ -1083,6 +1092,17 @@ pub trait Forge: Sync {
         base: &str,
         head: &str,
     ) -> impl Future<Output = Result<Vec<DiffFileStat>>> + Send;
+
+    /// Every changed file of pull request `number` at exactly `head` against `base` (their
+    /// three-dot comparison) with its patch, for evidence a reader quotes (the judgement
+    /// pre-check). Complete, or [`Error::IncompleteComparison`].
+    fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<Vec<FilePatch>>> + Send;
 
     /// Changed files of pull request `number`.
     fn pr_files(&self, repo: &str, number: u64)
@@ -1411,18 +1431,21 @@ pub fn for_resolved<'a, G: Gh>(
                 gh, resolved, credential,
             )?))
         }
-        ForgeProvider::Forgejo => {
-            #[cfg(test)]
-            if let Ok(scripted) = test_transport::CURRENT.try_with(std::sync::Arc::clone) {
-                return Ok(Adapter::Forgejo(forgejo::ForgejoForge::with_transport(
-                    scripted, resolved, credential,
-                )?));
-            }
-            Ok(Adapter::Forgejo(forgejo::ForgejoForge::from_resolved(
-                resolved, credential,
-            )?))
-        }
+        ForgeProvider::Forgejo => Ok(Adapter::Forgejo(forgejo_provider(resolved, credential)?)),
     }
+}
+
+/// The Forgejo provider of a resolved repository; in tests, over the scripted transport in
+/// [`test_transport::CURRENT`] while it is set.
+fn forgejo_provider(
+    resolved: ResolvedRepo,
+    credential: RoleCredential,
+) -> Result<forgejo::ForgejoForge<'static>> {
+    #[cfg(test)]
+    if let Ok(scripted) = test_transport::CURRENT.try_with(std::sync::Arc::clone) {
+        return forgejo::ForgejoForge::with_transport(scripted, resolved, credential);
+    }
+    forgejo::ForgejoForge::from_resolved(resolved, credential)
 }
 
 /// Tests: a Forgejo repository resolved from settings ([`for_repo`]) is served over the
@@ -1875,6 +1898,19 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<FilePatch>> {
+        match self {
+            Self::Github(f) => f.pull_patches(repo, number, base, head).await,
+            Self::Forgejo(f) => f.pull_patches(repo, number, base, head).await,
+        }
+    }
+
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
         match self {
             Self::Github(f) => f.pr_files(repo, number).await,
@@ -2289,6 +2325,17 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     ) -> Result<Vec<DiffFileStat>> {
         self.guard.check("comparing diff stats").await?;
         self.forge.pull_diff_stats(repo, number, base, head).await
+    }
+
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<FilePatch>> {
+        self.guard.check("reading pull request patches").await?;
+        self.forge.pull_patches(repo, number, base, head).await
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {

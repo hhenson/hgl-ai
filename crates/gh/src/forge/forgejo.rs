@@ -54,7 +54,7 @@ use crate::{Error, Result, invalid};
 
 use super::http::{self, Reply, Request, Transport};
 use super::{
-    ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, IssueRef, LabelAction,
+    ChangedPath, CheckRun, CommitMeta, DiffFileStat, FilePatch, Forge, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
     MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewActivity,
     ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
@@ -109,6 +109,186 @@ fn read_status(what: &str, reply: &Reply) -> Result<bool> {
 
 fn incomplete(msg: &str) -> Error {
     Error::IncompleteComparison(msg.into())
+}
+
+/// `name` as Git writes a path that needs quoting (`quote_c_style`): in double quotes, with
+/// `"`, `\` and control characters escaped, and bytes past ASCII as octal escapes when
+/// `octal` (`core.quotePath`, Git's default) or kept as they are. `None` when Git writes
+/// it plain.
+fn git_quoted(name: &str, octal: bool) -> Option<String> {
+    let needs = |c: char| {
+        matches!(c, '"' | '\\' | '\u{7f}') || (c as u32) < 0x20 || (octal && !c.is_ascii())
+    };
+    if !name.chars().any(needs) {
+        return None;
+    }
+    let mut out = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '\u{7}' => out.push_str("\\a"),
+            '\u{8}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{b}' => out.push_str("\\v"),
+            '\u{c}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if needs(c) => {
+                let mut buf = [0u8; 4];
+                for b in c.encode_utf8(&mut buf).bytes() {
+                    out.push_str(&format!("\\{b:03o}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// The ways a diff header can name `prefix` + `path`: plain, or quoted as Git quotes it with
+/// `core.quotePath` on or off.
+fn header_names(prefix: &str, path: &str) -> Vec<String> {
+    let name = format!("{prefix}{path}");
+    let mut names = vec![name.clone()];
+    for octal in [true, false] {
+        if let Some(q) = git_quoted(&name, octal)
+            && !names.contains(&q)
+        {
+            names.push(q);
+        }
+    }
+    names
+}
+
+/// The old and new line counts a hunk header (`@@ -a,b +c,d @@ ...`) declares.
+fn hunk_counts(header: &str) -> Option<(u64, u64)> {
+    let mut fields = header.split(' ');
+    if fields.next()? != "@@" {
+        return None;
+    }
+    let count = |field: &str, sign: char| -> Option<u64> {
+        let range = field.strip_prefix(sign)?;
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        start.parse::<u64>().ok()?;
+        count.parse().ok()
+    };
+    let old = count(fields.next()?, '-')?;
+    let new = count(fields.next()?, '+')?;
+    (fields.next()? == "@@").then_some((old, new))
+}
+
+/// The added and removed lines of a section's hunks, each hunk holding exactly the lines its
+/// header declares; `None` when a hunk is cut short, runs long or holds a line no hunk has.
+fn hunk_lines(hunks: &[&str]) -> Option<(u64, u64)> {
+    let (mut added, mut removed) = (0, 0);
+    let mut i = 0;
+    while i < hunks.len() {
+        let (old, new) = hunk_counts(hunks[i])?;
+        let (mut seen_old, mut seen_new) = (0, 0);
+        i += 1;
+        while i < hunks.len() && !hunks[i].starts_with("@@ ") {
+            match hunks[i].as_bytes().first() {
+                Some(b' ') => {
+                    seen_old += 1;
+                    seen_new += 1;
+                }
+                Some(b'-') => {
+                    seen_old += 1;
+                    removed += 1;
+                }
+                Some(b'+') => {
+                    seen_new += 1;
+                    added += 1;
+                }
+                Some(b'\\') => {} // No newline at end of file.
+                _ => return None,
+            }
+            i += 1;
+        }
+        if (seen_old, seen_new) != (old, new) {
+            return None;
+        }
+    }
+    Some((added, removed))
+}
+
+/// A pull request's diff split by file: each `diff --git` section matched to one listed
+/// file by its paths, plain or quoted as Git quotes them, its hunks (from the first `@@`
+/// line) its patch. Every hunk must hold the lines its header declares, and a text file's
+/// added and removed lines must be the counts the files endpoint gave for it, which come
+/// from the same (histogram) diff as the patch; the pull request's totals are Git's default
+/// diff and need not agree with them (see `numstat`). A section without hunks that marks a
+/// binary file has no counts to compare. A diff that does not end with a line feed, a
+/// section or a listed file without its match, or text before the first section, is an
+/// incomplete comparison.
+fn split_patches(diff: &str, files: Vec<DiffFileStat>) -> Result<Vec<FilePatch>> {
+    // Git ends every line of a patch with LF (a source without a final newline gets a
+    // marker line of its own): a diff ending otherwise was cut inside its last line.
+    if !diff.is_empty() && !diff.ends_with('\n') {
+        return Err(incomplete("the diff ends inside a line"));
+    }
+    let mut sections: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut current: Option<&str> = None;
+    for line in diff.split('\n') {
+        if line.starts_with("diff --git ") {
+            if sections.insert(line, Vec::new()).is_some() {
+                return Err(incomplete("a file repeats in the diff"));
+            }
+            current = Some(line);
+        } else if let Some(header) = current {
+            sections.get_mut(header).expect("section").push(line);
+        } else if !line.is_empty() {
+            return Err(incomplete("text before the first file of the diff"));
+        }
+    }
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        let old = f.previous_path.as_deref().unwrap_or(&f.path);
+        let header = header_names("a/", old)
+            .iter()
+            .flat_map(|a| {
+                header_names("b/", &f.path)
+                    .into_iter()
+                    .map(move |b| format!("diff --git {a} {b}"))
+            })
+            .find(|h| sections.contains_key(h.as_str()))
+            .ok_or_else(|| incomplete("a changed file has no section in the diff"))?;
+        let mut lines = sections.remove(header.as_str()).expect("found");
+        while lines.last() == Some(&"") {
+            lines.pop();
+        }
+        let first = lines.iter().position(|l| l.starts_with("@@ "));
+        let hunks = first.map(|i| &lines[i..]);
+        let binary = first.is_none()
+            && lines
+                .iter()
+                .any(|l| l.starts_with("Binary files ") || *l == "GIT binary patch");
+        let (additions, deletions) = match hunks {
+            Some(h) => hunk_lines(h)
+                .ok_or_else(|| incomplete("a hunk does not hold the lines it declares"))?,
+            None => (0, 0),
+        };
+        if !binary && (additions, deletions) != (f.additions, f.deletions) {
+            return Err(incomplete(
+                "a file's patch does not hold the lines the forge counts for it",
+            ));
+        }
+        out.push(FilePatch {
+            additions,
+            deletions,
+            patch: hunks.map(|h| h.join("\n")),
+            path: f.path,
+            previous_path: f.previous_path,
+        });
+    }
+    if !sections.is_empty() {
+        return Err(incomplete(
+            "the diff has a file the pull request does not list",
+        ));
+    }
+    Ok(out)
 }
 
 fn sha_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -1719,6 +1899,40 @@ impl Forge for ForgejoForge<'_> {
         let totals = totals.ok_or_else(|| resp("comparison", "no line count totals"))?;
         self.default_counts(&api, &merge_base, head, files, totals)
             .await
+    }
+
+    /// Forgejo has patches only in a pull request's own diff: answered from pull request
+    /// `number` at exactly `head` when `base` and `head` have its merge base (the same
+    /// comparison), each file's section matched to its listed file; otherwise the
+    /// comparison is incomplete.
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<FilePatch>> {
+        let what = "pull request patches";
+        check_sha(what, base)?;
+        check_sha(what, head)?;
+        let api = self.repo_api(repo)?;
+        // With each file's counts, which its patch must hold (`split_patches`).
+        let ([at, _, from], files, _) = self.pr_file_list(repo, number, true).await?;
+        if !at.eq_ignore_ascii_case(head) {
+            return Err(resp(what, "the pull request is not at the requested head"));
+        }
+        if self.merge_base(&api, base, head).await? != from {
+            return Err(incomplete(
+                "Forgejo has patches only for the pull request's own comparison",
+            ));
+        }
+        let diff = self.pr_diff(repo, number).await?;
+        let after = self.pr_value(repo, number, MAX_JSON).await?;
+        let [now, _, merge_base] = Self::pr_commits(what, &after)?;
+        if now != at || merge_base != from {
+            return Err(resp(what, "the pull request moved while its diff was read"));
+        }
+        split_patches(&diff, files)
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {

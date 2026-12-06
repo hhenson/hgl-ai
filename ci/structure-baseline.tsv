@@ -103,7 +103,7 @@ gh-bound	crates/gh/src/verdict.rs	2	gate group's runner use; reads move to the p
 gh-bound	crates/hgl-ai/src/cmd/gh.rs	1	command layer holds the runner it hands to hgl-ai-gh
 gh-bound	crates/hgl-ai/src/cmd/note.rs	1	command layer holds the runner it hands to hgl-ai-gh
 gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/coordinator.rs	4	command layer holds the runner it hands to hgl-ai-gh
-gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/evaluate.rs	6	command layer holds the runner it hands to hgl-ai-gh
+gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/evaluate.rs	3	command layer holds the runner it hands to hgl-ai-gh
 edge	coord>forge	9	a flow on the port; allowed down the crate map (CRATE-4)
 edge	coord>gate	14	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	coord>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)

@@ -690,6 +690,8 @@ mod carried;
 mod disk;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
+#[path = "tests/live/forge_routing.rs"]
+mod forge_routing;
 #[path = "tests/live/forge_write.rs"]
 mod forge_write;
 #[path = "tests/live/gate.rs"]

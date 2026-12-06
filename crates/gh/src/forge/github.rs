@@ -1619,6 +1619,72 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(files)
     }
 
+    /// GitHub's comparison with its patches: complete when the pull request's own base is
+    /// `base` and the files are its `changed_files`, or, against a newer `base`, below the
+    /// comparison's 300-file limit. Whether each patch is whole is the reader's check.
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<super::FilePatch>> {
+        #[derive(Deserialize)]
+        struct Comparison {
+            files: Vec<File>,
+        }
+        #[derive(Deserialize)]
+        struct File {
+            filename: String,
+            previous_filename: Option<String>,
+            patch: Option<String>,
+            additions: u64,
+            deletions: u64,
+        }
+        const MAX: usize = 512 * 1024;
+        let full = self.full(repo);
+        let pull = self
+            .read_bounded(&format!("repos/{full}/pulls/{number}"), MAX)
+            .await?;
+        let pull: Value =
+            serde_json::from_str(&pull).map_err(|_| resp("pull request", "invalid JSON"))?;
+        let at = |p: &str| pull.pointer(p).and_then(Value::as_str);
+        if !at("/head/sha").is_some_and(|h| h.eq_ignore_ascii_case(head)) {
+            return Err(resp(
+                "comparison",
+                "the pull request is not at the requested head",
+            ));
+        }
+        let changed = pull
+            .get("changed_files")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| resp("pull request", "no changed_files"))?;
+        let own_base = at("/base/sha").is_some_and(|b| b.eq_ignore_ascii_case(base));
+        let compare = format!("repos/{full}/compare/{base}...{head}?per_page=1");
+        let Comparison { files } = serde_json::from_str(&self.read_bounded(&compare, MAX).await?)
+            .map_err(|_| resp("comparison", "invalid JSON"))?;
+        let whole = if own_base {
+            files.len() as u64 == changed
+        } else {
+            files.len() < COMPARE_FILE_LIMIT
+        };
+        if !whole {
+            return Err(Error::IncompleteComparison(
+                "the comparison does not list every changed file".into(),
+            ));
+        }
+        Ok(files
+            .into_iter()
+            .map(|f| super::FilePatch {
+                path: f.filename,
+                previous_path: f.previous_filename,
+                patch: f.patch,
+                additions: f.additions,
+                deletions: f.deletions,
+            })
+            .collect())
+    }
+
     async fn pull_diff_stats(
         &self,
         repo: &str,

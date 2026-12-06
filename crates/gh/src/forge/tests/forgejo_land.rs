@@ -1406,6 +1406,15 @@ impl Forge for Split<'_> {
     ) -> Result<Vec<DiffFileStat>> {
         self.stub.pull_diff_stats(repo, number, base, head).await
     }
+    async fn pull_patches(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<crate::forge::FilePatch>> {
+        self.real.pull_patches(repo, number, base, head).await
+    }
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
         self.stub.pr_files(repo, number).await
     }

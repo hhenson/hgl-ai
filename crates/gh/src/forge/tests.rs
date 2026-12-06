@@ -632,6 +632,16 @@ impl Forge for StubForge {
         }
     }
 
+    async fn pull_patches(
+        &self,
+        _repo: &str,
+        _number: u64,
+        _base: &str,
+        _head: &str,
+    ) -> Result<Vec<forge::FilePatch>> {
+        Err(Error::Unsupported("pull_patches".into()))
+    }
+
     async fn pull_diff_stats(
         &self,
         _repo: &str,

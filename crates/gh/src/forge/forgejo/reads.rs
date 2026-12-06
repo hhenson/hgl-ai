@@ -214,6 +214,7 @@ impl ForgejoForge<'_> {
         Ok(PullIdentity {
             pr,
             author: raw["user"]["login"].as_str().map(String::from),
+            body: raw["body"].as_str().unwrap_or_default().to_owned(),
             base_repo: raw["base"]["repo"]["full_name"].as_str().map(String::from),
         })
     }
