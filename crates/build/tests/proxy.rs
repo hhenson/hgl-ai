@@ -962,13 +962,15 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
         // Permissions do not hold (root): nothing to test.
         return;
     }
-    // Each build notes its id, then waits for the leftover to go: the first holds the
-    // lane's one slot until a cleanup pass removes it.
+    // Each build notes its id once its checkout is in place, then waits for the release
+    // marker: the first holds the lane's one slot, and its checkout, across the whole
+    // cleanup pass that removes the leftover (r6 on #1251).
     let order = w.root.join("order");
+    let release = w.root.join("release");
     let recipe = format!(
-        "repo = \"demo\"\n[[step]]\nname = \"build\"\nrun = 'echo \"$HGL_AI_BUILD_ID\" >> {}; while [ -e {} ]; do sleep 0.1; done; test -f main.c'\ntime = \"2m\"\n",
+        "repo = \"demo\"\n[[step]]\nname = \"build\"\nrun = 'echo \"$HGL_AI_BUILD_ID\" >> {}; while [ ! -e {} ]; do sleep 0.1; done; test -f main.c'\ntime = \"2m\"\n",
         order.display(),
-        leftover.display()
+        release.display()
     );
     store::recipe_put(&bus, &recipe, None).await.unwrap();
 
@@ -1014,16 +1016,18 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let mut svc = tokio::spawn(service::serve(bus.clone(), lanes, settings, stop_rx));
 
-    // The first job runs although the leftover is still there, and the record says why
-    // the lane is not clean.
-    until("the first build to run beside the leftover", 60, || {
-        let bus = bus.clone();
-        async move {
-            store::run_get(&bus, ids[0])
-                .await
-                .unwrap()
-                .is_some_and(|s| s.status == BuildStatus::Running)
-        }
+    // The first build's step runs although the leftover is still there, and the record
+    // says why the lane is not clean.
+    let ran = || -> Vec<String> {
+        std::fs::read_to_string(&order)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    until("the first build's step beside the leftover", 60, || {
+        let started = ran() == [ids[0]];
+        async move { started }
     })
     .await;
     until("the leftover in the record", 15, || {
@@ -1041,21 +1045,9 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     .await;
     assert!(leftover.exists());
 
-    // Removable now: a later pass removes it, not the running build's checkout.
+    // Removable now: a whole pass succeeds while the first build holds its checkout.
     mode(0o755);
-    for (id, reply) in ids.iter().zip(&replies) {
-        let r = receipt(&bus, reply, id, &w, Duration::from_secs(60), &mut svc).await;
-        let s = store::parse_receipt(&r, id).unwrap();
-        assert_eq!(s.status, BuildStatus::Pass, "{id}: {s:?}");
-    }
-    assert!(!leftover.exists());
-    let ran: Vec<String> = std::fs::read_to_string(&order)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    assert_eq!(ran, ids, "the lane takes its jobs in the order they came");
-    until("a record without the leftover", 15, || {
+    until("a record without the leftover", 30, || {
         let bus = bus.clone();
         async move {
             bus.builders()
@@ -1066,6 +1058,23 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
         }
     })
     .await;
+    assert!(!leftover.exists());
+    assert_eq!(ran(), [ids[0]], "the first build still holds the slot");
+    assert!(
+        w.remote
+            .join("jobs")
+            .join(ids[0])
+            .join("src/main.c")
+            .is_file(),
+        "the pass kept the running build's checkout"
+    );
+    std::fs::write(&release, "").unwrap();
+    for (id, reply) in ids.iter().zip(&replies) {
+        let r = receipt(&bus, reply, id, &w, Duration::from_secs(60), &mut svc).await;
+        let s = store::parse_receipt(&r, id).unwrap();
+        assert_eq!(s.status, BuildStatus::Pass, "{id}: {s:?}");
+    }
+    assert_eq!(ran(), ids, "the lane takes its jobs in the order they came");
     stop_tx.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(60), svc)
         .await

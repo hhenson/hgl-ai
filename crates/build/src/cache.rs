@@ -101,7 +101,7 @@ impl Cache {
         change: &str,
         ex: &dyn Executor,
     ) -> io::Result<Option<Lease>> {
-        if self.limit == 0 || self.needs_retry() || self.unreconciled.load(Ordering::Relaxed) {
+        if !self.lends() {
             return Ok(None);
         }
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,8 +161,19 @@ impl Cache {
         FileLock::try_lock(&self.slot_lock_path(id))
     }
 
-    /// The slots that can be reused, most recently used first, for the builder record.
+    /// Whether a slot is lent now: caching on, no cleanup pending, the executor
+    /// reconciled. The record advertises slots only then: a requester picks a builder for
+    /// its warm slot, which a builder that lends none would build cold (hgl-ai#1250).
+    fn lends(&self) -> bool {
+        self.limit > 0 && !self.needs_retry() && !self.unreconciled.load(Ordering::Relaxed)
+    }
+
+    /// The slots that can be reused, most recently used first, for the builder record;
+    /// none while no slot is lent.
     pub fn change_slots(&self) -> Vec<ChangeSlot> {
+        if !self.lends() {
+            return Vec::new();
+        }
         let entries = match self.entries() {
             Ok(entries) => entries,
             Err(e) => {
@@ -993,10 +1004,25 @@ mod tests {
             "the prune ran although the reconciliation failed"
         );
         assert!(cache.reserve("demo", "pr/1", &ex).unwrap().is_none());
+        // A warm slot stays indexed but is not advertised while none is lent (r6 on #1251).
+        let warm = ChangeSlot {
+            repo: "demo".into(),
+            change: "pr/2".into(),
+        };
+        let id = "20261127-090000-000002";
+        cache
+            .write(id, &warm.repo, &warm.change, Some(1), false)
+            .unwrap();
+        assert!(cache.change_slots().is_empty(), "advertised while not lent");
 
         mode(0o755);
         cache.clean(&ex).unwrap();
         assert!(!orphan.exists());
+        assert_eq!(
+            cache.change_slots(),
+            [warm],
+            "advertised again once reconciled"
+        );
         let lent = cache.reserve("demo", "pr/1", &ex).unwrap();
         assert!(lent.is_some(), "lent again once reconciled");
     }
