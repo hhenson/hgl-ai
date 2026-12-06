@@ -1,0 +1,221 @@
+# hgl_core (draft): rule-head check, core body audit, conformance rejections,
+# and C++ conformance/core_conformance runs on Linux.
+# Import: hgl-ai build recipe import recipes/hgl_core.toml
+#
+# Compiler pin: hgl-compiler main at 3b7dcc9c64417d731ae67d1c4683b4b0fe1baf22
+# (2026.12.1, HGRAPH_TAG 0.9.34). The newest release (0.2.13, HGRAPH_TAG 0.9.32)
+# predates native and compiler support that hgl_core main already relies on
+# (including cmp_outcome_number, OPS-13 duration remainder, and FMT-5 text
+# conversions).
+#
+# The compiler step caches the built hgl binary, HGRAPH_TAG, and
+# unsupported_cases.toml by pinned SHA under $XDG_CACHE_HOME/hgl-ai/hgl_core
+# (with flock) and verifies the matching hgraph SDK under $HGL_SDK_HGRAPH_SDKS.
+# Doc-only changes to spec/ run only rule-heads; changes to READMEs or
+# explanations/ skip all steps.
+repo = "hgl_core"
+env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+
+[[step]]
+name = "rule-heads"
+run = """
+python3 -B scripts/test_check_rule_heads.py &&
+python3 -B scripts/check_rule_heads.py
+"""
+platforms = ["linux"]
+paths = ["spec/**", "scripts/check_rule_heads.py", "scripts/test_check_rule_heads.py"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3"]
+
+[[step]]
+name = "compiler"
+run = '''
+set -eu
+PIN="3b7dcc9c64417d731ae67d1c4683b4b0fe1baf22"
+cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgl_core"
+t="$cache/compiler-$PIN"
+mkdir -p "$cache"
+exec 9>"$t.lock"
+flock -w 1800 9
+if [ ! -f "$t/.complete" ]; then
+  rm -rf "$t"
+  src="$HGL_AI_BUILD_DIR/hgl-compiler-src"
+  rm -rf "$src"
+  git clone --quiet --filter=blob:none https://github.com/hhenson/hgl-compiler.git "$src"
+  git -C "$src" fetch --quiet origin "$PIN"
+  git -C "$src" checkout --quiet --detach "$PIN"
+  git -C "$src" submodule update --init --depth 1 --quiet spec/hgl_core
+  mkdir -p "$t/bin"
+  (
+    cd "$src"
+    CARGO_TARGET_DIR="$HGL_AI_BUILD_DIR/hgl-compiler-target" cargo build --locked --bin hgl
+  )
+  cp "$HGL_AI_BUILD_DIR/hgl-compiler-target/debug/hgl" "$t/bin/hgl"
+  cp "$src/HGRAPH_TAG" "$t/HGRAPH_TAG"
+  cp "$src/crates/hgl_cpp/ci/unsupported_cases.toml" "$t/unsupported_cases.toml"
+  rm -rf "$src" "$HGL_AI_BUILD_DIR/hgl-compiler-target"
+  touch "$t/.complete"
+fi
+tag=$(cat -- "$t/HGRAPH_TAG")
+sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
+[ -f "$sdk/hgl-sdk.txt" ] || { echo "no hgraph SDK $tag under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }
+{
+  printf 'HGL_BIN=%s\n' "$t/bin/hgl"
+  printf 'HGL_HGRAPH_SDK=%s\n' "$sdk"
+  printf 'HGL_UNSUPPORTED_CASES=%s\n' "$t/unsupported_cases.toml"
+} > "$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "native/**", "tests/**/*.hgl", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
+memcap_gb = 64
+time = "30m"
+parser = "lines"
+patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^cargo: error: .+$'], warning = ['^warning: .+$'] }
+needs = ["tool:cargo", "tool:git", "sdk:hgraph-sdks", "sdk:hgraph-deps"]
+
+[[step]]
+name = "core-bodies"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "core-bodies: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "core-bodies: missing hgl at $hgl" >&2; exit 1; }
+python3 -B scripts/check_core_bodies.py --hgl "$hgl"
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "scripts/check_core_bodies.py", "scripts/known_redirectable_calls.json", "recipes/**"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "step:compiler"]
+
+[[step]]
+name = "conformance-rejections"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "conformance-rejections: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "conformance-rejections: missing hgl at $hgl" >&2; exit 1; }
+"$hgl" test hgl tests/conformance --rejections-only
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "tests/conformance/rejections/**/*.hgl", "recipes/**"]
+memcap_gb = 32
+time = "20m"
+parser = "hgl-test"
+needs = ["step:compiler"]
+
+[[step]]
+name = "core-conformance-rejections"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "core-conformance-rejections: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "core-conformance-rejections: missing hgl at $hgl" >&2; exit 1; }
+"$hgl" test hgl tests/core_conformance --rejections-only
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
+memcap_gb = 32
+time = "20m"
+parser = "hgl-test"
+needs = ["step:compiler"]
+
+[[step]]
+name = "conformance-cpp"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "conformance-cpp: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+sdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "conformance-cpp: missing hgl at $hgl" >&2; exit 1; }
+[ -f "$sdk/hgl-sdk.txt" ] || { echo "conformance-cpp: missing SDK at $sdk" >&2; exit 1; }
+export HGL_HGRAPH_SDK="$sdk"
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+"$hgl" test hgl tests/conformance --target cpp
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "native/**", "tests/conformance/*.hgl", "recipes/**"]
+env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+memcap_gb = 64
+time = "40m"
+parser = "hgl-test"
+needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
+
+[[step]]
+name = "core-conformance-cpp"
+run = '''
+set -eu
+env_file="$HGL_AI_BUILD_DIR/hgl-core-compiler.env"
+[ -f "$env_file" ] || { echo "core-conformance-cpp: $env_file missing" >&2; exit 1; }
+hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
+sdk=$(sed -n 's/^HGL_HGRAPH_SDK=//p' "$env_file" | head -n 1)
+gaps=$(sed -n 's/^HGL_UNSUPPORTED_CASES=//p' "$env_file" | head -n 1)
+[ -x "$hgl" ] || { echo "core-conformance-cpp: missing hgl at $hgl" >&2; exit 1; }
+[ -f "$sdk/hgl-sdk.txt" ] || { echo "core-conformance-cpp: missing SDK at $sdk" >&2; exit 1; }
+[ -f "$gaps" ] || { echo "core-conformance-cpp: missing unsupported list at $gaps" >&2; exit 1; }
+export HGL_HGRAPH_SDK="$sdk"
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+out="$HGL_AI_BUILD_DIR/core-conformance-cpp.out"
+set +e
+"$hgl" test hgl tests/core_conformance --target cpp >"$out" 2>&1
+rc=$?
+set -e
+cat "$out"
+python3 -B - "$rc" "$out" "$gaps" <<'PY'
+import re
+import sys
+import tomllib
+
+rc = int(sys.argv[1])
+out_path, gaps_path = sys.argv[2], sys.argv[3]
+text = open(out_path, encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+
+if rc == 0:
+    sys.exit(0)
+if rc != 2:
+    sys.exit(rc)
+
+with open(gaps_path, "rb") as f:
+    data = tomllib.load(f)
+expected = {}
+for reason, names in data.items():
+    if reason == "rejections":
+        continue
+    for name in names:
+        expected[name] = reason
+
+if not re.search(r"(?m)^executable cases: \d+ passed, 0 failed, \d+ not run$", text):
+    print("core-conformance-cpp: missing passing executable summary on exit 2", file=sys.stderr)
+    sys.exit(1)
+if re.search(r"(?m)^FAILED\s+", text):
+    print("core-conformance-cpp: test case failed", file=sys.stderr)
+    sys.exit(1)
+
+case_re = re.compile(r"(?m)^not run +executable +([^\n]+)\n    (.+)$")
+gap_re = re.compile(r"^.+\.hgl:\d+:\d+: the cpp target does not write (.+) yet$")
+not_run = re.findall(r"(?m)^not run +", text)
+matched = case_re.findall(text)
+if len(matched) != len(not_run):
+    print("core-conformance-cpp: unrecognized not-run row", file=sys.stderr)
+    sys.exit(1)
+for name, detail in matched:
+    m = gap_re.match(detail)
+    if not m or expected.get(name) != m.group(1):
+        print(f"core-conformance-cpp: unexpected not-run case {name}: {detail}", file=sys.stderr)
+        sys.exit(1)
+PY
+'''
+platforms = ["linux"]
+paths = ["hgl/**", "native/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
+env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+memcap_gb = 64
+time = "40m"
+parser = "hgl-test"
+needs = ["tool:python3", "step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
