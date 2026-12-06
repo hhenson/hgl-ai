@@ -332,6 +332,14 @@ async fn a_note_at_the_bus_limit_reaches_each_cli_whole_on_stdin() {
             "{rt}: no argument carries the prompt"
         );
         let prompt = if rt == "agy" {
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    c.env
+                        .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                        .map(String::as_str),
+                    Some("1")
+                );
+            }
             assert_eq!(c.stdin.lines().count(), 1, "one stream-json line");
             let v: serde_json::Value = serde_json::from_str(&c.stdin).unwrap();
             assert_eq!(v["event"], "user");

@@ -131,7 +131,9 @@ fn profile(
         work,
         Some(&state),
     )?;
-    if runtime != Runtime::Agy {
+    if runtime == Runtime::Agy {
+        run.set_env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    } else {
         run.set_env(key, state.canonicalize()?);
     }
     run.toolchain(&home)?;

@@ -760,7 +760,7 @@ pub async fn run_with(
                 Some(_) if !saved.present(runtime) => Check::fail(
                     name,
                     "no saved login for the bridge user",
-                    sign_in_fix(runtime),
+                    sign_in_fix(env.os, runtime),
                 ),
                 Some(_) => Check::ok(name, "saved login present"),
             });
@@ -817,7 +817,11 @@ pub async fn run_with(
                     }
                     Check::ok(name, format!("{} (signed in)", bin.display()))
                 }
-                Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
+                Some(false) => Check::fail(
+                    name,
+                    "not signed in; a seat uses it",
+                    sign_in_fix(env.os, rt),
+                ),
                 None => Check::new(
                     name,
                     Level::Warn,
@@ -3002,6 +3006,99 @@ Max locked memory         8388608              8388608              bytes
             c.program.as_str(),
             "/usr/bin/agy" | "/usr/bin/claude" | "/usr/bin/codex" | "/usr/bin/gh"
         )));
+    }
+
+    #[tokio::test]
+    async fn macos_doctor_fails_keychain_only_agy_login_and_forces_file_token_storage() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.os = Os::MacOs;
+        f.tool("agy");
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.seats[0].binding = hgl_ai_config::Binding {
+            profile: None,
+            runtime: Runtime::Agy,
+            family: Some(hgl_ai_proto::Family::Gemini),
+            tier: Some(hgl_ai_proto::Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        skill::install(&f, Runtime::Agy).unwrap();
+
+        // Keychain-only login: no antigravity-oauth-token file on disk, even if
+        // agy's directory exists and `agy models` would succeed via the Keychain.
+        std::fs::create_dir_all(f.env.home.join(".gemini/antigravity-cli")).unwrap();
+        f.write(
+            &f.env.home.join(".gemini/antigravity-cli/settings.json"),
+            br#"{"modelProvider":"antigravity"}"#,
+            0o600,
+        )
+        .unwrap();
+        f.on(|c| match (c.program.as_str(), c.args.as_slice()) {
+            ("/usr/bin/agy", [arg]) if arg == "models" => {
+                if c.env
+                    .iter()
+                    .any(|(k, v)| k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && v == "1")
+                {
+                    Output::failure(1, "not signed in")
+                } else {
+                    Output::success("gemini-test-frontier\n")
+                }
+            }
+            _ => Output::success(""),
+        });
+
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Fail, "{agy:?}");
+        assert!(agy.detail.contains("not signed in"), "{agy:?}");
+        assert!(
+            agy.fix
+                .as_deref()
+                .unwrap()
+                .contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy"),
+            "{agy:?}"
+        );
+        assert!(
+            !f.cmds
+                .borrow()
+                .iter()
+                .any(|(_, c)| c.program == "/usr/bin/agy"),
+            "must not invoke agy without a file or env credential"
+        );
+
+        // With the file token present, doctor probes `agy models` with
+        // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
+        f.write(
+            &f.env
+                .home
+                .join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            b"fixture-oauth-token",
+            0o600,
+        )
+        .unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Fail, "{agy:?}");
+
+        f.on(|c| match (c.program.as_str(), c.args.as_slice()) {
+            ("/usr/bin/agy", [arg]) if arg == "models" => {
+                if c.env
+                    .iter()
+                    .any(|(k, v)| k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && v == "1")
+                {
+                    Output::success("gemini-test-frontier\n")
+                } else {
+                    Output::failure(1, "missing env")
+                }
+            }
+            _ => Output::success(""),
+        });
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Ok, "{agy:?}");
     }
 
     #[tokio::test]

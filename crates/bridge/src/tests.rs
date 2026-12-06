@@ -299,7 +299,8 @@ printf '%s\n' "$@" > "$d/args"
 pwd > "$d/cwd"
 printf '%s\n' "TMPDIR=$TMPDIR" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
     "HGL_AI_TASK_DIR=$HGL_AI_TASK_DIR" "HGL_AI_SEAT=$HGL_AI_SEAT" \
-    "HGL_AI_ROLE=$HGL_AI_ROLE" "HGL_AI_RUNBOOK_REVISION=${{HGL_AI_RUNBOOK_REVISION-}}" > "$d/env"
+    "HGL_AI_ROLE=$HGL_AI_ROLE" "HGL_AI_RUNBOOK_REVISION=${{HGL_AI_RUNBOOK_REVISION-}}" \
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=${{AGY_CLI_FORCE_FILE_TOKEN_STORAGE-}}" > "$d/env"
 cat > "$d/stdin" && touch "$d/ready" || exit 1
 {body}
 "#,
