@@ -628,10 +628,27 @@ mod live_tests;
 pub(crate) mod testutil {
     use super::*;
 
-    /// Settings from the default configuration of a host named `test`.
+    /// Settings of a host named `test`, with explicit submodule pins for the pin fixtures.
     pub fn settings() -> Settings {
         let mut cfg = Config::new("test");
         cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        let follow = |path: &str| Pin {
+            path: path.into(),
+            repo: Some(path.into()),
+            from: None,
+            submodule: None,
+        };
+        let via = |path: &str, sub: &str| Pin {
+            path: path.into(),
+            repo: None,
+            from: Some("hgl-compiler".into()),
+            submodule: Some(sub.into()),
+        };
+        cfg.github.pins = vec![
+            follow("hgl-compiler"),
+            via("hgl_spec", "spec/hgl_spec"),
+            via("hgl_core", "spec/hgl_core"),
+        ];
         let mut s = Settings::from_config(&cfg).unwrap();
         s.api_retry = Duration::from_millis(5);
         // The fleet account of the fixtures.
@@ -833,7 +850,7 @@ mod tests {
 
     #[test]
     fn settings_from_defaults() {
-        let s = testutil::settings();
+        let s = Settings::from_config(&Config::new("test")).unwrap();
         assert_eq!(s.controller.as_str(), "controller");
         assert_eq!(s.coord_interval, Duration::from_secs(300));
         let g = s.gate_rules("hgl-compiler");
@@ -851,7 +868,7 @@ mod tests {
                 .iter()
                 .any(|path| path == "crates/gh/src/land.rs")
         );
-        assert_eq!(s.pin_sources(), ["hgl-compiler"]);
+        assert!(s.pin_sources().is_empty());
         assert_eq!(short("0123456789abcdef"), "01234567");
     }
 

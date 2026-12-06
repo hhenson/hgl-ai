@@ -181,12 +181,7 @@ repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 spec_repos = ["hgl_spec", "hgl_core"]
-pin_branch = "pins-compiler-{sha8}"
-pins = [
-  { path = "hgl-compiler", repo = "hgl-compiler" },
-  { path = "hgl_spec", from = "hgl-compiler", submodule = "spec/hgl_spec" },
-  { path = "hgl_core", from = "hgl-compiler", submodule = "spec/hgl_core" },
-]
+# hgl-project tracks project main branches in projects.toml, so submodule pins stay unset.
 
 [github.gate.hgl-compiler]
 global_paths = ["spec/hgl_spec", "spec/hgl_core"]
