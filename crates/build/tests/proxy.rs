@@ -648,19 +648,13 @@ time = "2m"
         wait_for_outgoing: false,
         handover_timeout: None,
     };
-    // A leftover job directory that cannot be removed yet: no job may start before the
-    // startup cleanup is done.
+    // A leftover job directory and an old proxy's cache slot, removed by the startup
+    // cleanup (one that cannot be removed: `leftovers_that_cannot_be_removed_hold_no_job`).
     let jobs = w.remote.join("jobs");
     std::fs::create_dir_all(jobs.join("20261126-000000-000000/src")).unwrap();
     let cache = w.remote.join("cargo-cache/windows");
     let orphan = cache.join("cache-old-label.windows-20261126-000000-aaaaaa");
     std::fs::create_dir_all(&orphan).unwrap();
-    let mode = |path: &Path, m: u32| {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
-    };
-    mode(&jobs, 0o500);
-    mode(&cache, 0o500);
     // Unreachable from the start.
     w.down(true);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -696,41 +690,8 @@ time = "2m"
             .is_none()
     );
 
-    // Back up: the proxy reconnects, but the cleanup fails, so the job still waits.
+    // Back up: the proxy reconnects, cleans up, and takes the job.
     w.down(false);
-    until("a reachable record", 30, || {
-        let bus = bus.clone();
-        async move {
-            bus.builders()
-                .await
-                .unwrap()
-                .iter()
-                .any(|b| b.label == "win1" && b.reachable)
-        }
-    })
-    .await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        store::run_get(&bus, "20261127-090000-aaaaaa")
-            .await
-            .unwrap()
-            .is_none(),
-        "not taken before the startup cleanup"
-    );
-    // Checkout cleanup can succeed while the old cache's removal still fails.
-    mode(&jobs, 0o755);
-    until("checkout cleanup", 15, || async { !jobs.exists() }).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(orphan.exists());
-    assert!(
-        store::run_get(&bus, "20261127-090000-aaaaaa")
-            .await
-            .unwrap()
-            .is_none(),
-        "not taken before cache reconciliation"
-    );
-    // A later heartbeat retries cache cleanup before admitting the job.
-    mode(&cache, 0o755);
     let r = receipt(
         &bus,
         &reply,
@@ -970,6 +931,147 @@ time = "2m"
         "requeued although a step before failed: {s:?}"
     );
     assert_eq!(s.status, BuildStatus::Queued, "not the partial aggregate");
+}
+
+/// hgl-ai#1250: a leftover job directory the proxy cannot remove (on Windows, a file a
+/// stray process holds open) held every job of the lane while its record said it was
+/// ready. The lane takes its jobs after the first cleanup pass, in the order they came;
+/// the record names the leftover; a later pass removes it beside the running build,
+/// keeping that build's checkout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leftovers_that_cannot_be_removed_hold_no_job() {
+    let n = nats();
+    let bus = Arc::new(
+        Bus::connect_url(n.url(), Some(n.token().to_string()))
+            .await
+            .unwrap(),
+    );
+    bus.provision().await.unwrap();
+    let w = World::new();
+    if w.conn().is_none() {
+        return;
+    }
+    let leftover = w.remote.join("jobs/20261126-000000-000000");
+    std::fs::create_dir_all(leftover.join("src")).unwrap();
+    let mode = |m: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o500);
+    if std::fs::remove_dir(leftover.join("src")).is_ok() {
+        // Permissions do not hold (root): nothing to test.
+        return;
+    }
+    // Each build notes its id, then waits for the leftover to go: the first holds the
+    // lane's one slot until a cleanup pass removes it.
+    let order = w.root.join("order");
+    let recipe = format!(
+        "repo = \"demo\"\n[[step]]\nname = \"build\"\nrun = 'echo \"$HGL_AI_BUILD_ID\" >> {}; while [ -e {} ]; do sleep 0.1; done; test -f main.c'\ntime = \"2m\"\n",
+        order.display(),
+        leftover.display()
+    );
+    store::recipe_put(&bus, &recipe, None).await.unwrap();
+
+    let mut cfg = hgl_ai_config::Config::new("lab1");
+    cfg.paths.work_root = w.root.join("work").display().to_string();
+    cfg.paths.data_dir = w.root.join("data").display().to_string();
+    cfg.builder.local = false;
+    // No cache slots: each build checks out under `jobs/`, beside the leftover.
+    cfg.builder.remote.push(
+        toml::from_str(&format!(
+            "platform = \"windows\"\nssh = \"{}\"\nwork_dir = \"{}\"\nshell = \"sh\"\nlabel = \"win1\"\ncargo_cache_gib = 0\n",
+            w.state.display(),
+            w.remote.display()
+        ))
+        .unwrap(),
+    );
+    cfg.validate().unwrap();
+    let lanes = service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
+        Conn::new(label, alias, program, &w.socket_path, dialect)
+    })
+    .unwrap();
+    let origin = w.origin.clone();
+    let settings = Settings {
+        clone_url: Arc::new(move |_| origin.clone()),
+        toolchains: vec!["git".into()],
+        heartbeat: Duration::from_secs(1),
+        verdict_write_denial: None,
+        pr_ended: None,
+        wait_for_outgoing: false,
+        handover_timeout: None,
+    };
+    let ids = [
+        "20261206-115234-000001",
+        "20261206-115234-000002",
+        "20261206-115234-000003",
+    ];
+    let mut replies = Vec::new();
+    for id in ids {
+        let (note, reply) = job(id, &w.head);
+        bus.send(&note).await.unwrap();
+        replies.push(reply);
+    }
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut svc = tokio::spawn(service::serve(bus.clone(), lanes, settings, stop_rx));
+
+    // The first job runs although the leftover is still there, and the record says why
+    // the lane is not clean.
+    until("the first build to run beside the leftover", 60, || {
+        let bus = bus.clone();
+        async move {
+            store::run_get(&bus, ids[0])
+                .await
+                .unwrap()
+                .is_some_and(|s| s.status == BuildStatus::Running)
+        }
+    })
+    .await;
+    until("the leftover in the record", 15, || {
+        let bus = bus.clone();
+        async move {
+            bus.builders().await.unwrap().iter().any(|b| {
+                b.label == "win1"
+                    && b.reachable
+                    && b.reason
+                        .as_deref()
+                        .is_some_and(|r| r.contains("leftovers not cleaned up"))
+            })
+        }
+    })
+    .await;
+    assert!(leftover.exists());
+
+    // Removable now: a later pass removes it, not the running build's checkout.
+    mode(0o755);
+    for (id, reply) in ids.iter().zip(&replies) {
+        let r = receipt(&bus, reply, id, &w, Duration::from_secs(60), &mut svc).await;
+        let s = store::parse_receipt(&r, id).unwrap();
+        assert_eq!(s.status, BuildStatus::Pass, "{id}: {s:?}");
+    }
+    assert!(!leftover.exists());
+    let ran: Vec<String> = std::fs::read_to_string(&order)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(ran, ids, "the lane takes its jobs in the order they came");
+    until("a record without the leftover", 15, || {
+        let bus = bus.clone();
+        async move {
+            bus.builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "win1" && b.reachable && b.reason.is_none())
+        }
+    })
+    .await;
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), svc)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// Carbon's second review of #12, finding 6: a session that dies with its master is a

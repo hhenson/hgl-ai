@@ -86,8 +86,13 @@ pub struct Lane {
     /// Local directory of this lane's build logs.
     pub logs: PathBuf,
     busy: AtomicU32,
-    /// The startup cleanup of leftover job directories is done; no job is taken before.
+    /// The cleanup of leftover job directories and cache slots ran once; no job is taken
+    /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
+    swept: AtomicBool,
+    /// The leftovers are gone: no more cleanup passes.
     cleaned: AtomicBool,
+    /// Why the last cleanup pass failed, for the record.
+    leftovers: Mutex<Option<String>>,
     gate: Mutex<Gate>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
@@ -133,7 +138,9 @@ impl Lane {
             conn: None,
             kick: None,
             busy: AtomicU32::new(0),
+            swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
+            leftovers: Mutex::new(None),
             gate: Mutex::new(Gate::Active),
             probe: Mutex::new(Probe::default()),
             stale: Mutex::new(Vec::new()),
@@ -314,7 +321,10 @@ impl Lane {
             proxy: self.proxy.clone(),
             reachable: self.reachable(),
             reason: if self.reachable() {
-                None
+                self.leftovers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
             } else {
                 self.conn.as_ref().and_then(|c| c.reason())
             },
@@ -752,31 +762,34 @@ async fn lane_loop(
                     }
                 }
                 if recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
-                    // Leftovers of an earlier run of this builder, before any job is taken.
+                    // Leftovers of an earlier run of this builder. Jobs wait for the first
+                    // pass only: a leftover that cannot be removed (a file a stray process
+                    // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
                     let l = lane.clone();
-                    match blocking(move || -> Result<(), crate::exec::HostError> {
-                        // An outgoing builder's job directories are live (hgl-ai#1122); it
-                        // adds none while this holds the gate.
-                        let io = |e: std::io::Error| {
-                            crate::exec::HostError::Failed(format!(
-                                "this host's running builds: {e}"
-                            ))
-                        };
-                        let _gate = l.runs.gate().map_err(io)?;
-                        let keep = l.runs.others().map_err(io)?.dirs;
-                        l.exec.clean_all(&keep)?;
-                        if let Some(cache) = &l.cargo_cache {
-                            cache.clean(l.exec.as_ref())?;
+                    let done = blocking(move || clean_leftovers(&l)).await;
+                    let why = done.as_ref().err().map(|e| {
+                        hgl_ai_proto::redact::single_line(
+                            &format!("leftovers not cleaned up: {e:?}"),
+                            200,
+                        )
+                    });
+                    let was = std::mem::replace(
+                        &mut *lane.leftovers.lock().unwrap_or_else(|e| e.into_inner()),
+                        why.clone(),
+                    );
+                    match why {
+                        None => {
+                            lane.cleaned.store(true, Ordering::SeqCst);
+                            if was.is_some() {
+                                tracing::info!(builder = %lane.label, "leftovers cleaned up");
+                            }
                         }
-                        Ok(())
-                    })
-                    .await
-                    {
-                        Ok(()) => lane.cleaned.store(true, Ordering::SeqCst),
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "startup cleanup: {e:?}; no job is taken until it is done")
+                        Some(why) if was.as_ref() != Some(&why) => {
+                            tracing::warn!(builder = %lane.label, "{why}; jobs are taken meanwhile and the cleanup retried each heartbeat")
                         }
+                        Some(_) => {}
                     }
+                    lane.swept.store(true, Ordering::SeqCst);
                 } else if reachable
                     && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
                 {
@@ -868,7 +881,7 @@ async fn lane_loop(
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes.
         let open = lane.power_awake.load(Ordering::SeqCst)
-            && lane.cleaned.load(Ordering::SeqCst)
+            && lane.swept.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
             && lane.reachable()
             && lane.load() < lane.slots;
@@ -1345,6 +1358,23 @@ async fn retry_stale(lane: &Arc<Lane>) {
                 .push((ws, lease, keep));
         }
     }
+}
+
+/// One pass over the leftovers of an earlier run of this builder: the job directories no
+/// process of the lane uses, then the cache slots ([`Cache::clean`]). A pass may run beside
+/// this process's builds: it keeps every job directory recorded in use, and holds the
+/// registry's gate so none is added meanwhile (an outgoing builder's too, hgl-ai#1122).
+fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
+    let io = |e: std::io::Error| HostError::Failed(format!("this host's running builds: {e}"));
+    let jobs = lane.runs.gate().map_err(io).and_then(|_gate| {
+        let keep = lane.runs.in_use().map_err(io)?;
+        lane.exec.clean_all(&keep)
+    });
+    let cache = match &lane.cargo_cache {
+        Some(cache) => cache.clean(lane.exec.as_ref()),
+        None => Ok(()),
+    };
+    jobs.and(cache)
 }
 
 /// Until the lane's remote is reachable; `false` when cancelled first.

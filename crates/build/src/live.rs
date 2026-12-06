@@ -19,7 +19,8 @@ const GATE: &str = ".gate";
 
 pub struct Live {
     dir: PathBuf,
-    own: Mutex<BTreeSet<String>>,
+    /// This process's runs and the job directories each uses.
+    own: Mutex<BTreeMap<String, Vec<String>>>,
 }
 
 /// One run of this process, registered until dropped.
@@ -87,7 +88,7 @@ impl Live {
         self.own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string());
+            .insert(id.to_string(), Vec::new());
         Ok(Run {
             live: self.clone(),
             id: id.to_string(),
@@ -108,7 +109,21 @@ impl Live {
         }
         let _gate = self.gate()?;
         run.dirs.push(name.to_string());
+        self.own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(run.id.clone(), run.dirs.clone());
         run.lock.rewrite(&self.content(&run.dirs))
+    }
+
+    /// The job directories every process of the lane uses now, this one's included: what
+    /// a cleanup beside this process's own builds keeps (hgl-ai#1250). Call it under
+    /// [`Self::gate`], which orders it with [`Self::add_dir`].
+    pub fn in_use(&self) -> io::Result<BTreeSet<String>> {
+        let mut dirs = self.others()?.dirs;
+        let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        dirs.extend(own.values().flatten().cloned());
+        Ok(dirs)
     }
 
     /// The runs other processes hold. Files no process holds are removed.
@@ -119,7 +134,13 @@ impl Live {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(e),
         };
-        let own = self.own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let own: BTreeSet<String> = self
+            .own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
         for entry in entries {
             let entry = entry?;
             let Ok(id) = entry.file_name().into_string() else {
@@ -216,6 +237,27 @@ mod tests {
                 .flatten()
                 .all(|e| e.file_name() == GATE)
         );
+    }
+
+    /// hgl-ai#1250: a cleanup retried beside this process's builds keeps their job
+    /// directories as well as the other process's; a released run's are no longer kept.
+    #[test]
+    fn in_use_holds_this_process_s_directories_too() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("lab1");
+        let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
+        let mut a = outgoing.register(A).unwrap();
+        outgoing.add_dir(&mut a, A).unwrap();
+        let mut b = incoming.register(B).unwrap();
+        incoming.add_dir(&mut b, B).unwrap();
+        incoming.add_dir(&mut b, &format!("{B}-r1")).unwrap();
+        let both = BTreeSet::from([A.to_string(), B.to_string(), format!("{B}-r1")]);
+        assert_eq!(incoming.in_use().unwrap(), both);
+        assert_eq!(outgoing.in_use().unwrap(), both);
+        drop(b);
+        assert_eq!(incoming.in_use().unwrap(), BTreeSet::from([A.to_string()]));
+        drop(a);
+        assert!(incoming.in_use().unwrap().is_empty());
     }
 
     /// A file left by a process that is gone (no lock on it) is not a live run.

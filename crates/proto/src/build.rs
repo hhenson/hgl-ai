@@ -462,7 +462,7 @@ pub struct BuilderRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     pub reachable: bool,
-    /// Why it is not reachable.
+    /// Why it is not reachable; for a reachable one, what it could not clean up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// `active`, `comparison` (explicit label only), `draining` or `retired`.
