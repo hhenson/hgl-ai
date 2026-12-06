@@ -606,6 +606,12 @@ pub struct IssueSummary {
     pub state: String,
     pub is_pull_request: bool,
     pub labels: Vec<String>,
+    /// The body as the forge holds it now (an edit after filing replaces it).
+    pub body: Option<String>,
+    /// The author's login.
+    pub author: Option<String>,
+    /// When the issue was filed, as the forge reports it.
+    pub created_at: Option<String>,
 }
 
 /// A comment with the forge's stable id.

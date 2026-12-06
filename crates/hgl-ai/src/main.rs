@@ -135,6 +135,8 @@ enum Command {
     Build(cmd::build::Args),
     /// Manage pre-check rules, record judgement runs and report results.
     Precheck(cmd::precheck::Args),
+    /// Back-tests: replay recorded history to a model binding and score its answers.
+    Backtest(cmd::backtest::Args),
     /// The builder service and the fleet's builders.
     Builder(cmd::builder::Args),
     /// Direct LAN paths to peers: resolve, and the ssh ProxyCommand.
@@ -371,6 +373,7 @@ fn dispatch(
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
         Command::Build(a) => Box::pin(cmd::build::run(ctx, a)),
         Command::Precheck(a) => Box::pin(cmd::precheck::run(ctx, a)),
+        Command::Backtest(a) => Box::pin(cmd::backtest::run(ctx, a)),
         Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a, notify_socket)),
         Command::Lan(a) => Box::pin(cmd::lan::run(ctx, a)),
     }

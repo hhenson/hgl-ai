@@ -640,6 +640,16 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "backtest-archive-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --bin hgl-ai -- cmd::backtest::live_tests::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/cmd/backtest.rs", "crates/hgl-ai/src/cmd/backtest/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "build_cli"
 # GitHub CI's target-dir layout on the builder (hgl-ai#1202): the runs above keep
 # CARGO_TARGET_DIR in the build workspace, but GitHub runs build_cli with it inside the
