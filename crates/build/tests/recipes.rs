@@ -511,6 +511,30 @@ fn hgraph_deps_bounds_uv_installs_before_installing() {
     assert!(bound < install, "the bound follows the first install");
 }
 
+/// hgl-ai#862: unbounded tokio/rayon worker threads on a many-CPU host can abort
+/// inside `DeltaTable.__init__` under the Linux `wheel-test` 32 GiB cap.
+#[test]
+fn hgraph_wheel_test_bounds_worker_threads() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let step = step_of(&r, "wheel-test");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.memcap_bytes(), 32u64 << 30);
+    for key in ["TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS"] {
+        let val = step
+            .env
+            .get(key)
+            .unwrap_or_else(|| panic!("wheel-test missing {key}"));
+        let n: usize = val
+            .parse()
+            .unwrap_or_else(|e| panic!("wheel-test {key}={val:?}: {e}"));
+        assert!(
+            (1..=8).contains(&n),
+            "wheel-test {key}={n} must be bounded in 1..=8"
+        );
+    }
+}
+
 /// hgl-ai#1101: macOS builds the release's core wheel (release-platform-wheel.yml,
 /// macos-26) offline. fmt, spdlog and simdjson, which a wheel build always fetches,
 /// and date come from staged sources at the directory each archive unpacks to; the
