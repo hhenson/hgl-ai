@@ -651,7 +651,12 @@ mod tests {
     /// adopts it and starts nothing.
     #[tokio::test]
     async fn install_and_start_from_a_mismatched_slot_leave_exactly_one_bridge() {
-        for builder in [false, true] {
+        for (builder, stale) in [
+            (false, "inactive"),
+            (true, "inactive"),
+            (false, "deactivating"),
+            (true, "deactivating"),
+        ] {
             let d = tempfile::tempdir().unwrap();
             let f = fake(d.path());
             let hub = FakeHub::up();
@@ -671,10 +676,13 @@ mod tests {
                 format!("hgl-ai-{short}-next.service"),
             );
             let running = first.clone();
+            let stopping = next.clone();
             f.on(move |cmd| {
                 let line = cmd.line();
                 Output::success(if line == format!("systemctl --user is-active {running}") {
                     "active"
+                } else if line == format!("systemctl --user is-active {stopping}") {
+                    stale
                 } else if line.contains("is-active") {
                     "inactive"
                 } else if line.starts_with("systemctl --user show --property=Restart") {
@@ -698,6 +706,31 @@ mod tests {
 
             f.write(&slot, b"b\n", 0o600).unwrap();
             f.cmds.borrow_mut().clear();
+            if stale == "deactivating" {
+                // The passed-over slot is still stopping: the install keeps the adopted
+                // selection, starts nothing, and says so; retried once it stopped, it
+                // hands over.
+                let e = install(&f, &hub, &o).await.unwrap_err().to_string();
+                assert!(e.contains("still stopping"), "{e}");
+                assert_eq!(f.read_to_string(&slot).unwrap(), "a\n");
+                assert!(start_cmds(&f).is_empty(), "{:?}", f.runs());
+                assert!(!f.runs().iter().any(|c| c.contains("--signal=HUP")));
+                let stopped = format!("systemctl --user is-active {next}");
+                let running = first.clone();
+                f.on(move |cmd| {
+                    let line = cmd.line();
+                    Output::success(if line == format!("systemctl --user is-active {running}") {
+                        "active"
+                    } else if line.contains("is-active") || line == stopped {
+                        "inactive"
+                    } else if line.starts_with("systemctl --user show --property=Restart") {
+                        "no"
+                    } else {
+                        ""
+                    })
+                });
+                f.cmds.borrow_mut().clear();
+            }
             install(&f, &hub, &o).await.unwrap();
             assert!(!f.output().contains("handover is in progress"));
             assert_eq!(f.read_to_string(&slot).unwrap(), "b\n");
@@ -706,6 +739,61 @@ mod tests {
                 "systemctl --user kill --kill-whom=main --signal=HUP {first}"
             )));
         }
+    }
+
+    /// hgl-ai#1195: a dry run re-reads no selection it did not persist: `start` names the
+    /// adopted unit, and `install` says nothing about a handover in progress.
+    #[tokio::test]
+    async fn a_dry_run_from_a_mismatched_slot_uses_the_adopted_selection() {
+        let d = tempfile::tempdir().unwrap();
+        let f = fake(d.path());
+        let hub = FakeHub::up();
+        install(&f, &hub, &opts()).await.unwrap();
+        for short in ["bridge", "builder"] {
+            let slot = service::unit_path(&f.env, Service::Bridge)
+                .with_file_name(format!("hgl-ai-{short}.slot"));
+            f.write(&slot, b"b\n", 0o600).unwrap();
+        }
+        f.on(|cmd| {
+            let line = cmd.line();
+            Output::success(
+                if line.ends_with("-next.service") && line.contains("is-active") {
+                    "inactive"
+                } else if line.contains("is-active") {
+                    "active"
+                } else {
+                    ""
+                },
+            )
+        });
+        let before = files(d.path());
+        f.cmds.borrow_mut().clear();
+        start(&DryRun::new(&f)).unwrap();
+        let out = f.output();
+        for short in ["bridge", "builder"] {
+            assert!(
+                out.contains(&format!(
+                    "would run: systemctl --user start hgl-ai-{short}.service"
+                )),
+                "{out}"
+            );
+            assert!(
+                !out.contains(&format!("start hgl-ai-{short}-next.service")),
+                "{out}"
+            );
+        }
+        install(&DryRun::new(&f), &hub, &opts()).await.unwrap();
+        assert!(
+            !f.output().contains("handover is in progress"),
+            "{}",
+            f.output()
+        );
+        assert!(
+            f.runs().iter().all(|c| !c.contains(" start ")),
+            "{:?}",
+            f.runs()
+        );
+        assert_eq!(files(d.path()), before, "a dry run writes nothing");
     }
 
     #[tokio::test]

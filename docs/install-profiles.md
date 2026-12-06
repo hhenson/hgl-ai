@@ -1065,7 +1065,8 @@ scripts use it, not unit names. When the unselected unit is the one running (a s
 started it by hand) and the selected one is idle, `doctor` warns instead of failing and
 names `client start`, and `client start` and `client install` (also `--builder-only`)
 select the running unit; the install then hands over from it as usual. Neither starts a
-second unit beside a running one. The same holds for the builder.
+second unit beside a running one; a selected unit that is stopping counts as idle, and an
+install then waits for it to stop. The same holds for the builder.
 
 Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
 are copied from the running unit to the incoming one at each handover, replacing

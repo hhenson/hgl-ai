@@ -3551,7 +3551,18 @@ base = "https://api.kimi.example.test/coding/v1"
     async fn doctor_never_fixes_a_slot_mismatch_by_starting_a_second_unit() {
         let (first, next) = ("hgl-ai-bridge.service", "hgl-ai-bridge-next.service");
         for selected in ["a", "b"] {
-            for (a_up, b_up) in [(false, false), (true, false), (false, true), (true, true)] {
+            // A unit stopping is not a unit to start beside the serving one.
+            for (a_state, b_state) in [
+                ("inactive", "inactive"),
+                ("active", "inactive"),
+                ("inactive", "active"),
+                ("active", "active"),
+                ("deactivating", "active"),
+                ("active", "deactivating"),
+                ("deactivating", "inactive"),
+                ("deactivating", "deactivating"),
+            ] {
+                let (a_up, b_up) = (a_state == "active", b_state == "active");
                 let d = tempfile::tempdir().unwrap();
                 let f = healthy(d.path());
                 let unit = service::unit_path(&f.env, Service::Bridge);
@@ -3573,11 +3584,11 @@ base = "https://api.kimi.example.test/coding/v1"
                         ("id", _) => Output::success("1000\n"),
                         ("loginctl", _) => Output::success("yes\n"),
                         ("systemctl", [_, "is-active", u]) => {
-                            let up = if *u == first { a_up } else { b_up };
+                            let state = if *u == first { a_state } else { b_state };
                             // systemctl prints the state, and exits 3 when not active.
                             Output {
-                                code: Some(if up { 0 } else { 3 }),
-                                stdout: if up { "active\n" } else { "inactive\n" }.into(),
+                                code: Some(if state == "active" { 0 } else { 3 }),
+                                stdout: format!("{state}\n"),
                                 ..Output::default()
                             }
                         }
