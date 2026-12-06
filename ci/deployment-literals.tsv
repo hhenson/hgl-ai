@@ -575,7 +575,7 @@ release.toml	homebrew-hgraph	1	deployment	Release destination, package target or
 skill/SKILL.md	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 skill/SKILL.md	GitHub	7	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-skill/SKILL.md	controller	1	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
+skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

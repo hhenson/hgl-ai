@@ -451,7 +451,7 @@ impl ScopedKv<'_> {
             .await
     }
 
-    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+    pub(crate) async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
         let stream = self.stream().await?;
         let prefix = format!("$KV.{}.{prefix}", self.bucket);
         let info = format!("{}.STREAM.INFO.KV_{}", self.api, self.bucket);
