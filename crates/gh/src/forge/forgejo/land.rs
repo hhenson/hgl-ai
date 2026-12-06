@@ -128,14 +128,15 @@ impl ForgejoForge<'_> {
 
     /// The second host failed `step` of the landing of `target`: the controller is told once
     /// (a hub-less run, such as a dry run, has no one to tell), and the answer names the
-    /// host and the step, never a URL, user or Git's output (PC-4). `moved`: the forge's
-    /// `main` holds the landing.
+    /// host and the step, never a URL, user or Git's output (PC-4). `moved`: whether the forge's
+    /// `main` holds the landing (`None`: not known, a resumed landing whose staged ref could not
+    /// be read).
     async fn second_host_failed(
         &self,
         target: &LandingTarget,
         guard: Guard<'_>,
         step: &str,
-        moved: bool,
+        moved: Option<bool>,
     ) -> Error {
         if let (Some(route), Some(bus)) = (&self.landing_alert, guard.bus()) {
             crate::forge::alert_second_host_once(
@@ -294,7 +295,9 @@ impl ForgejoForge<'_> {
             Ok(staged) => staged,
             Err(_) => {
                 let step = format!("could not be read for `{staged_ref}`; nothing moved");
-                return Err(self.second_host_failed(target, guard, &step, false).await);
+                return Err(self
+                    .second_host_failed(target, guard, &step, Some(false))
+                    .await);
             }
         };
         // An earlier attempt's merge of this base and head is this landing's (PC-10).
@@ -346,7 +349,9 @@ impl ForgejoForge<'_> {
                 )
             {
                 let step = format!("did not take `{staged_ref}`; nothing moved");
-                return Err(self.second_host_failed(target, guard, &step, false).await);
+                return Err(self
+                    .second_host_failed(target, guard, &step, Some(false))
+                    .await);
             }
         }
         // 2. The exact head, then `main` from exactly the base the gate saw (PC-1, PC-11).
@@ -389,7 +394,9 @@ impl ForgejoForge<'_> {
             Ok(shown) => shown,
             Err(_) => {
                 let step = "could not be read for `main`";
-                return Err(self.second_host_failed(target, guard, step, true).await);
+                return Err(self
+                    .second_host_failed(target, guard, step, Some(true))
+                    .await);
             }
         };
         let old = match &shown {
@@ -401,7 +408,7 @@ impl ForgejoForge<'_> {
                         target,
                         guard,
                         "has a `main` that is not behind the landing; reconcile it (FORGE-15)",
-                        true,
+                        Some(true),
                     )
                     .await);
             }
@@ -419,7 +426,7 @@ impl ForgejoForge<'_> {
                 )
             {
                 return Err(self
-                    .second_host_failed(target, guard, NOT_TAKEN, true)
+                    .second_host_failed(target, guard, NOT_TAKEN, Some(true))
                     .await);
             }
         }
@@ -493,11 +500,20 @@ impl ForgejoForge<'_> {
             return Ok(false);
         }
         let r = self.remotes().await?;
-        let Some(staged) =
-            r.ws.fetch_ref_history(&r.mirror, &landing_ref(target.number), "refs/hgl/staged")
-                .await?
-        else {
-            return Ok(false);
+        let staged_ref = landing_ref(target.number);
+        let staged = match r
+            .ws
+            .fetch_ref_history(&r.mirror, &staged_ref, "refs/hgl/staged")
+            .await
+        {
+            Ok(Some(staged)) => staged,
+            Ok(None) => return Ok(false),
+            // Not known whether `main` moved: the staged merge is what it is compared with.
+            Err(_) => {
+                let step =
+                    format!("could not be read for `{staged_ref}`; the landing is not finished");
+                return Err(self.second_host_failed(target, guard, &step, None).await);
+            }
         };
         let parents = r.ws.parents_of(&staged).await?;
         if parents.len() != 2 || parents[1] != head {

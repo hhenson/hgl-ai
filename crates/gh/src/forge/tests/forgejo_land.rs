@@ -1106,6 +1106,27 @@ async fn an_unreadable_second_host_before_staging_stops_with_nothing_moved() {
     assert_eq!(fx.repos.main(), base);
 }
 
+/// hgl-ai#1225: a resumed landing whose second host cannot be read names the host and the
+/// step, not Git's `ls-remote failed`.
+#[tokio::test]
+async fn a_resumed_landing_with_an_unreadable_second_host_names_it() {
+    let fx = Fx::new();
+    std::fs::remove_dir_all(&fx.repos.mirror).unwrap();
+    let err = fx
+        .forge()
+        .resume_landing(&fx.target(7), Guard::new(None, None))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(
+            "the second host could not be read for `refs/landing/7`; the landing is not finished"
+        ),
+        "{err}"
+    );
+    assert_names_the_second_host_only(&fx, &err);
+    assert!(!err.to_string().contains("ls-remote"), "{err}");
+}
+
 /// The alert says the host failed, the step and whether `main` moved; one id for each
 /// repository, pull request and head, whichever step failed; no URL (PC-4).
 #[test]
@@ -1116,20 +1137,29 @@ fn the_second_host_alert_is_one_per_head_and_names_what_moved() {
         7,
         head,
         "did not take `refs/landing/7`; nothing moved",
-        false,
+        Some(false),
     );
-    let (again, after) = route.second_host(7, &head.to_lowercase(), "did not take `main`", true);
+    let (again, after) =
+        route.second_host(7, &head.to_lowercase(), "did not take `main`", Some(true));
     assert_eq!(id, again, "one alert whichever step failed");
     assert!(id.ends_with(&head.to_lowercase()), "{id}");
     assert!(before.contains("Alert: the second host failed"), "{before}");
     assert!(before.contains("main did not move"), "{before}");
     assert!(after.contains("main moved to the landing"), "{after}");
+    let (_, unknown) = route.second_host(7, head, "could not be read", None);
+    assert!(
+        unknown.contains("whether the forge's main moved is not known"),
+        "{unknown}"
+    );
     for text in [&before, &after] {
         assert!(text.contains("nothing is acknowledged"), "{text}");
         assert!(!text.contains("://"), "{text}");
     }
-    assert_ne!(id, route.second_host(8, head, "x", false).0);
-    assert_ne!(id, route.second_host(7, &"2".repeat(40), "x", false).0);
+    assert_ne!(id, route.second_host(8, head, "x", Some(false)).0);
+    assert_ne!(
+        id,
+        route.second_host(7, &"2".repeat(40), "x", Some(false)).0
+    );
 }
 
 /// Nothing staged, or a staged merge `main` does not hold: nothing to finish.

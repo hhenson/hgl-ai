@@ -1658,17 +1658,18 @@ impl AlertRoute {
         number: u64,
         head: &str,
         step: &str,
-        moved: bool,
+        moved: Option<bool>,
     ) -> (String, String) {
         let id = format!(
             "forge-second-host/{}/{number}/{}",
             self.repo,
             head.to_ascii_lowercase()
         );
-        let main = if moved {
-            "the forge's main moved to the landing"
-        } else {
-            "the forge's main did not move"
+        let main = match moved {
+            Some(true) => "the forge's main moved to the landing",
+            Some(false) => "the forge's main did not move",
+            // A resumed landing: the staged merge could not be read to compare with it.
+            None => "whether the forge's main moved is not known",
         };
         let text = format!(
             "[{}] Alert: the second host failed for {}#{number} at {}: {step}; {main}; nothing is acknowledged.",
@@ -1688,7 +1689,7 @@ pub(crate) async fn alert_second_host_once(
     number: u64,
     head: &str,
     step: &str,
-    moved: bool,
+    moved: Option<bool>,
 ) {
     let (id, text) = route.second_host(number, head, step, moved);
     send_alert_once(bus, &route.controller, &id, text, &route.repo, number, head).await;
