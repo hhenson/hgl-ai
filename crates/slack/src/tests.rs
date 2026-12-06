@@ -1216,19 +1216,68 @@ async fn socket_startup_failure_is_recorded_until_connection_succeeds() {
 }
 
 #[cfg(feature = "integration-tests")]
+thread_local! {
+    static LOGS: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "integration-tests")]
+struct ThreadLog;
+
+#[cfg(feature = "integration-tests")]
+impl std::io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOGS.with(|logs| {
+            if let Some(buf) = &mut *logs.borrow_mut() {
+                buf.extend_from_slice(bytes);
+            }
+        });
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Captures this `current_thread` test's tracing events behind a single global
+/// subscriber so callsites first hit by another test thread cannot cache
+/// `Interest::never()`.
+#[cfg(feature = "integration-tests")]
+struct LogCapture;
+
+#[cfg(feature = "integration-tests")]
+impl LogCapture {
+    fn start() -> Self {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(|| ThreadLog)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        tracing::callsite::rebuild_interest_cache();
+        LOGS.with(|logs| *logs.borrow_mut() = Some(Vec::new()));
+        Self
+    }
+
+    fn text(&self) -> String {
+        LOGS.with(|logs| {
+            String::from_utf8(logs.borrow().as_deref().unwrap_or_default().to_vec()).unwrap()
+        })
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+impl Drop for LogCapture {
+    fn drop(&mut self) {
+        LOGS.with(|logs| *logs.borrow_mut() = None);
+    }
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "current_thread")]
 async fn startup_retry_logs_and_persists_error_then_clears_it() {
-    #[derive(Clone)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let Some(hub) = Hub::start() else {
         return;
     };
@@ -1259,16 +1308,9 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     .await
     .err()
     .expect("design channel must be readable at startup");
-    let output = Capture(Arc::default());
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .without_time()
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let logs = LogCapture::start();
     startup_failure(&slack, &mut Backoff::default(), &error).await;
-    let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let logged = logs.text();
     assert!(logged.contains("Slack adapter startup: checking [slack] design_channel: checking access to the private Slack channel: conversations.history: missing_scope"), "{logged}");
     assert!(!logged.contains("xoxb-") && !logged.contains("xapp-"));
     let key = hgl_ai_proto::SLACK_STARTUP_KEY;
@@ -1287,7 +1329,7 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     assert_eq!(seat.state_get(key).await.unwrap().unwrap().value, "ok");
     let denied = hub.bus("console").await;
     assert!(!record_startup(&denied, None).await);
-    let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let logged = logs.text();
     assert!(
         logged.contains("could not write Slack startup status to the hub:"),
         "{logged}"
@@ -1306,6 +1348,51 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     assert!(
         progressed,
         "a refused status write must not block adapter work"
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "current_thread")]
+async fn record_startup_logs_denial_after_concurrent_unscoped_failure() {
+    let Some(hub) = Hub::start() else {
+        return;
+    };
+    hub.bus("admin").await.provision().await.unwrap();
+    let denied = hub.bus("console").await;
+    let other_denied = hub.bus("console").await;
+
+    let logs = LogCapture::start();
+
+    // Synchronize deterministically so another thread without a thread-local subscriber
+    // hits `record_startup`'s warning callsite before this thread emits and asserts it.
+    let ready = Arc::new(std::sync::Barrier::new(2));
+    let done = Arc::new(std::sync::Barrier::new(2));
+    let ready_worker = ready.clone();
+    let done_worker = done.clone();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            ready_worker.wait();
+            assert!(!record_startup(&other_denied, None).await);
+            done_worker.wait();
+        });
+    });
+
+    ready.wait();
+    done.wait();
+    worker.join().unwrap();
+
+    assert!(!record_startup(&denied, None).await);
+    let logged = logs.text();
+    assert_eq!(
+        logged
+            .matches("could not write Slack startup status to the hub:")
+            .count(),
+        1,
+        "{logged}"
     );
 }
 
