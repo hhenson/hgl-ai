@@ -943,6 +943,14 @@ impl Forge for StubForge {
         Err(Error::Unsupported("pull_identity".into()))
     }
 
+    async fn merged_pulls_holding(
+        &self,
+        _repo: &str,
+        _sha: &str,
+    ) -> Result<Vec<forge::MergedPull>> {
+        Err(Error::Unsupported("merged_pulls_holding".into()))
+    }
+
     async fn gitlink(&self, _repo: &str, _path: &str, _rev: &str) -> Result<Option<String>> {
         Err(Error::Unsupported("gitlink".into()))
     }

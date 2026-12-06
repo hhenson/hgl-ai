@@ -13,10 +13,11 @@
 //! 2. The checkout's `HEAD` and state: no merge, rebase, cherry-pick, revert or bisect in
 //!    progress; `start` a full commit id. An implementor tree's `HEAD` differs from `start`
 //!    (the task made commits); a review tree's is `start` (the commit it was made at).
-//! 3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
-//!    (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor
-//!    (after fetching `refs/pull/N/head`). No branch name and no recorded pull request is
-//!    consulted. A review tree's pull request (its task's number) is merged or closed.
+//! 3. The forge: an implementor tree's `HEAD` is in a merged pull request of its repository
+//!    (the forge port's pulls holding a commit) whose final head is `HEAD`, or has `HEAD`
+//!    as an ancestor (after fetching `refs/pull/N/head`). No branch name and no recorded
+//!    pull request is consulted. A review tree's pull request (its task's number) is merged
+//!    or closed.
 //! 4. The checkout, read with pinned flags and no warning: no `skip-worktree` or
 //!    `assume-unchanged` bit; `git status` shows nothing staged, unstaged or untracked; an
 //!    ignored path only build output at its real root ([`is_build_output`]);
@@ -59,7 +60,7 @@ pub struct Pull {
 
 /// GitHub's word on pull requests; `None` when it cannot tell (the tree is kept).
 pub trait GitHubPulls {
-    /// The pull requests of `repo` that contain commit `sha` (`commits/{sha}/pulls`).
+    /// The pull requests of `repo` that contain commit `sha`.
     fn pulls_with(&self, repo: &str, sha: &str) -> Option<Vec<Pull>>;
     /// The state of pull request `pr` of `repo`.
     fn pr_state(&self, repo: &str, pr: u64) -> Option<PrState>;
