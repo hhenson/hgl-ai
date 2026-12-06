@@ -878,7 +878,18 @@ pub async fn run_with(
             }
             let name = format!("profile {profile_name}");
             let profile = &cfg.profile[profile_name];
-            let check = if let Some(file) = &profile.env_file {
+            let check = if let Some(file) = &profile.oauth_token_file {
+                let path = env.expand(file);
+                let writable = [env.expand(&cfg.paths.work_root)];
+                match hgl_ai_config::provider::load_oauth_token(&path, &writable) {
+                    Ok(_) => Check::ok(&name, "private OAuth token file present"),
+                    Err(why) => Check::fail(
+                        &name,
+                        why,
+                        "write the token to a mode 600 file owned by the bridge user, outside the work root",
+                    ),
+                }
+            } else if let Some(file) = &profile.env_file {
                 let path = env.expand(file);
                 let writable = [env.expand(&cfg.paths.work_root)];
                 match (
@@ -2230,6 +2241,7 @@ Max locked memory         8388608              8388608              bytes
                 family: Some("vendor".parse().unwrap()),
                 env_file: Some(d.path().join("missing.env").display().to_string()),
                 config_dir: None,
+                oauth_token_file: None,
             },
         );
         let binding = hgl_ai_config::Binding {
@@ -2262,6 +2274,52 @@ Max locked memory         8388608              8388608              bytes
             && c.detail.contains("signed in")));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_token_profile_doctor_checks_the_file_without_printing_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        let secret = "sk-fixture-oauth-0123456789";
+        let token = f.env.home.join(".config/hgl-ai/seat.token");
+        cfg.profile.insert(
+            "tok".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: None,
+                oauth_token_file: Some(token.display().to_string()),
+            },
+        );
+        cfg.seats[0].binding = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("tok".into()),
+            family: None,
+            tier: None,
+            model: Some("model".into()),
+            effort: None,
+        };
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        for (mode, level) in [
+            (None, Level::Fail),
+            (Some(0o644), Level::Fail),
+            (Some(0o600), Level::Ok),
+        ] {
+            if let Some(mode) = mode {
+                f.write(&token, secret.as_bytes(), mode).unwrap();
+                std::fs::set_permissions(&token, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let checks = run(&f, &FakeHub::up()).await;
+            let c = check(&checks, "profile tok").unwrap();
+            assert_eq!(c.level, level, "{c:?}");
+            assert!(!c.line().contains("fixture"), "{c:?}");
+            assert!(!format!("{c:?}").contains("fixture"), "{c:?}");
+        }
+    }
+
     #[tokio::test]
     async fn login_doctor_gives_sign_in_commands() {
         use std::os::unix::fs::PermissionsExt;
@@ -2278,6 +2336,7 @@ Max locked memory         8388608              8388608              bytes
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {
@@ -2316,6 +2375,7 @@ Max locked memory         8388608              8388608              bytes
                 family: Some("vendor".parse().unwrap()),
                 env_file: Some(file.display().to_string()),
                 config_dir: None,
+                oauth_token_file: None,
             },
         );
         cfg.profile.insert(
@@ -2325,6 +2385,7 @@ Max locked memory         8388608              8388608              bytes
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
         let endpoint = hgl_ai_config::Binding {
@@ -2358,6 +2419,7 @@ Max locked memory         8388608              8388608              bytes
                 family: None,
                 env_file: None,
                 config_dir: Some("relative".into()),
+                oauth_token_file: None,
             },
         );
         cfg.seats[0].binding = cfg.seats[0].fallback.remove(0);
@@ -4827,6 +4889,7 @@ mod provider_probe_tests {
                 family: Some("vendor".parse().unwrap()),
                 env_file: Some(file.display().to_string()),
                 config_dir: None,
+                oauth_token_file: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {

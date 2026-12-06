@@ -1214,6 +1214,25 @@ mod tests {
         }
     }
 
+    /// hgl-ai#1260: a daemon seat's OAuth token lives in a private file named by the
+    /// config's `oauth_token_file`; the install never copies it into a unit or plist.
+    #[test]
+    fn rendered_services_carry_no_claude_token() {
+        let d = tempfile::tempdir().unwrap();
+        for os in [Os::Linux, Os::MacOs] {
+            let f = Fake::new(&d.path().join(format!("{os:?}")), os);
+            for service in [Service::Bridge, Service::Coord, Service::Console] {
+                let spec = Spec::hgl_ai(service, &f, &f.env.home.join("data"));
+                for text in [render_launchd(&spec), render_systemd(&spec)] {
+                    assert!(!text.contains("OAUTH"), "{text}");
+                    assert!(!text.contains("oauth_token"), "{text}");
+                }
+                let keys: Vec<_> = spec.env.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, ["PATH", "HGL_AI_CONFIG"]);
+            }
+        }
+    }
+
     #[test]
     fn names() {
         assert_eq!(Service::Hub.unit(), "hgl-ai-hub.service");

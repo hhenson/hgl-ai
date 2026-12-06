@@ -17,6 +17,7 @@ async fn provider_turn_gets_private_environment_and_session() {
             family: Some("provider-vendor".parse().unwrap()),
             env_file: Some(env_path.display().to_string()),
             config_dir: None,
+            oauth_token_file: None,
         },
     );
     h.cfg.profile.insert(
@@ -26,6 +27,7 @@ async fn provider_turn_gets_private_environment_and_session() {
             family: Some("vendor".parse().unwrap()),
             env_file: Some(h.root.join("absent.env").display().to_string()),
             config_dir: None,
+            oauth_token_file: None,
         },
     );
     h.cfg.profile.insert(
@@ -35,6 +37,7 @@ async fn provider_turn_gets_private_environment_and_session() {
             family: None,
             env_file: None,
             config_dir: Some(h.root.join("absent-login").display().to_string()),
+            oauth_token_file: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -99,6 +102,7 @@ async fn login_profile_turn_uses_private_directory() {
             family: None,
             env_file: None,
             config_dir: Some(state.display().to_string()),
+            oauth_token_file: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -156,6 +160,7 @@ async fn login_refusal_and_failover_use_each_account() {
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
     }
@@ -244,6 +249,7 @@ async fn login_failover_skips_same_account() {
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
     }
@@ -311,6 +317,7 @@ async fn invalid_login_refusal_does_not_probe_native_account() {
             family: None,
             env_file: None,
             config_dir: Some(state.display().to_string()),
+            oauth_token_file: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -355,6 +362,7 @@ fn login_profile_is_refused_on_non_linux() {
             family: None,
             env_file: None,
             config_dir: Some(state.display().to_string()),
+            oauth_token_file: None,
         },
     );
     assert_eq!(
@@ -378,6 +386,7 @@ fn invalid_login_profiles_are_not_used_for_account_probes() {
             family: None,
             env_file: None,
             config_dir: Some(state.display().to_string()),
+            oauth_token_file: None,
         },
     );
     assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_ok());
@@ -396,6 +405,7 @@ fn invalid_login_profiles_are_not_used_for_account_probes() {
             family: None,
             env_file: None,
             config_dir: Some(state.join("child").display().to_string()),
+            oauth_token_file: None,
         },
     );
     assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_err());
@@ -423,6 +433,7 @@ async fn invalid_fallback_is_never_probed_by_failover_or_collector() {
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
     }
@@ -471,4 +482,58 @@ esac
     stop(tx, j).await;
     assert!(!marker.exists());
     assert_eq!(h.calls("claude").len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_token_profile_turn_masks_the_token_and_rejects_bad_files() {
+    let mut h = harness();
+    let token_path = h.root.join("seat.token");
+    std::fs::write(&token_path, "sk-fixture-oauth-0123456789\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    h.cfg.profile.insert(
+        "tok".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: None,
+            oauth_token_file: Some(token_path.display().to_string()),
+        },
+    );
+    h.cfg.seats[0].binding = Binding {
+        runtime: Runtime::Claude,
+        profile: Some("tok".into()),
+        family: None,
+        model: Some("claude-sonnet".into()),
+        tier: None,
+        effort: None,
+    };
+    h.cfg.seats[0].fallback.clear();
+    h.script(
+        "claude",
+        r#"
+test "$CLAUDE_CODE_OAUTH_TOKEN" = 'sk-fixture-oauth-0123456789' || exit 8
+test -z "${ANTHROPIC_API_KEY+x}" || exit 8
+test -z "${ANTHROPIC_AUTH_TOKEN+x}" || exit 8
+test -z "${ANTHROPIC_BASE_URL+x}" || exit 8
+printf '%s\n' '{"type":"result","is_error":false,"result":"sk-fixture-oauth-0123456789","session_id":"token-session"}'
+printf 'sk-fixture-' >&2; printf 'oauth-0123456789\n' >&2
+"#,
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 14, "[claude] Assign: demo#14 Fourteen"),
+    );
+    eventually("token assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let task_dir = h.work().join("w1/demo-14");
+    let saved = hgl_ai_tree::read_task(&task_dir).unwrap();
+    assert_eq!(saved.sessions["claude@tok"], "token-session");
+    assert!(h.bus.provider_turns().is_empty());
+    for entry in std::fs::read_dir(task_dir.join("log")).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("sk-fixture-oauth-0123456789"));
+    }
 }

@@ -224,6 +224,8 @@ pub enum Auth<'a> {
     Native(&'a ProbeCredentials),
     Provider(&'a hgl_ai_config::provider::ProviderEnv),
     Login(&'a ProbeCredentials),
+    /// A `CLAUDE_CODE_OAUTH_TOKEN` from a profile's `oauth_token_file` (hgl-ai#1260).
+    Token(&'a hgl_ai_config::provider::OauthToken),
 }
 
 /// Start a headless model only after its noninteractive login check succeeds.
@@ -245,7 +247,9 @@ pub async fn run_agent(
 ) -> Run {
     let (sandbox, env) = match launch {
         AgentLaunch::Host => (None, AgentEnv::Host),
-        AgentLaunch::Seat(sandbox) if matches!(auth, Auth::Provider(_) | Auth::Login(_)) => {
+        AgentLaunch::Seat(sandbox)
+            if matches!(auth, Auth::Provider(_) | Auth::Login(_) | Auth::Token(_)) =>
+        {
             (sandbox, AgentEnv::Provider)
         }
         AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
@@ -256,6 +260,9 @@ pub async fn run_agent(
         for secret in provider.secrets() {
             masker.add(secret.as_bytes());
         }
+    }
+    if let Auth::Token(token) = &auth {
+        masker.add(token.value().as_bytes());
     }
     for secret in &extra_masker.secrets {
         masker.add(secret);
@@ -278,10 +285,15 @@ pub async fn run_agent(
                 Err(why) => return not_started(Ended::SpawnFailed(why.into())),
             }
         }
-        Auth::Provider(_)
+        Auth::Provider(_) | Auth::Token(_)
             if runtime == Runtime::Claude && matches!(launch, AgentLaunch::Seat(_)) =>
         {
             None
+        }
+        Auth::Token(_) => {
+            return not_started(Ended::CannotStart(
+                "OAuth token requires a Claude seat".into(),
+            ));
         }
         Auth::Provider(_) => {
             return not_started(Ended::CannotStart("provider requires a Claude seat".into()));

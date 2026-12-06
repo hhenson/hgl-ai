@@ -1731,4 +1731,10 @@ and sends a one-token request to the configured provider; it does not print the
 provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
 its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
 checks its private directory and prints sign-in commands. Login profiles require
-Linux. See the profile examples in `docs/design.md`.
+Linux. A daemon without access to the login keychain can instead use a native
+Claude profile with `oauth_token_file`. Run `claude setup-token` as the bridge
+user and store only the token in a mode `0600` regular file owned by that user,
+outside task and clone writable roots. The bridge loads it per turn and `doctor`
+checks it without printing it. Client installation leaves the file in place and
+does not put its value in a service definition. See the profile examples in
+`docs/design.md`.

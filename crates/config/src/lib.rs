@@ -785,6 +785,10 @@ pub struct Profile {
     pub env_file: Option<String>,
     #[serde(default)]
     pub config_dir: Option<String>,
+    /// A private file holding one `CLAUDE_CODE_OAUTH_TOKEN` for a native-family seat
+    /// whose host has no login keychain (a macOS daemon, hgl-ai#1260).
+    #[serde(default)]
+    pub oauth_token_file: Option<String>,
 }
 
 /// A runtime and model choice: either a pinned `model` or a `family` + `tier`.
@@ -1292,10 +1296,10 @@ impl Config {
                     "invalid profile name or runtime".into(),
                 ));
             }
-            match (&profile.env_file, &profile.config_dir) {
-                (Some(path), None) if !path.trim().is_empty() && profile.family.is_some() => {},
-                (None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
-                _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file or config_dir and a matching family".into())),
+            match (&profile.env_file, &profile.config_dir, &profile.oauth_token_file) {
+                (Some(path), None, None) if !path.trim().is_empty() && profile.family.is_some() => {},
+                (None, Some(path), None) | (None, None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
+                _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file, config_dir or oauth_token_file and a matching family".into())),
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
@@ -1868,6 +1872,10 @@ model = "deepseek-flash[1m]"
             "runtime = \"claude\"",
             "runtime = \"claude\"\nconfig_dir = \"/state\"\nfamily = \"gpt\"",
             "runtime = \"claude\"\nconfig_dir = \"/state\"\nenv_file = \"/env\"",
+            "runtime = \"claude\"\noauth_token_file = \"/t\"\nconfig_dir = \"/state\"",
+            "runtime = \"claude\"\noauth_token_file = \"/t\"\nenv_file = \"/env\"\nfamily = \"vendor\"",
+            "runtime = \"claude\"\noauth_token_file = \"/t\"\nfamily = \"gpt\"",
+            "runtime = \"claude\"\noauth_token_file = \" \"",
             "runtime = \"codex\"\nconfig_dir = \"/state\"",
         ] {
             let cfg: Config =

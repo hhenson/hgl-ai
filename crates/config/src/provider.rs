@@ -239,6 +239,86 @@ pub fn load(path: &Path, writable: &[PathBuf]) -> Result<ProviderEnv, &'static s
     Ok(ProviderEnv { values })
 }
 
+/// One Claude OAuth token read from a private file (hgl-ai#1260). The value is never
+/// formatted: `Debug` prints a placeholder and errors carry fixed text.
+#[derive(Clone)]
+pub struct OauthToken(String);
+
+impl OauthToken {
+    pub const ENV: &'static str = "CLAUDE_CODE_OAUTH_TOKEN";
+    pub fn value(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OauthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OauthToken(..)")
+    }
+}
+
+/// Open a private regular file without following symlinks and read one OAuth token
+/// from it: owned by the bridge user, mode 0600, outside every writable grant. The
+/// file holds the token alone, with an optional trailing newline.
+#[cfg(unix)]
+pub fn load_oauth_token(path: &Path, writable: &[PathBuf]) -> Result<OauthToken, &'static str> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "cannot open OAuth token file")?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "cannot inspect OAuth token file")?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o7777 != 0o600
+    {
+        return Err(
+            "OAuth token file must be a regular file owned by the bridge user with mode 0600",
+        );
+    }
+    let actual = std::fs::canonicalize(path).map_err(|_| "cannot inspect OAuth token path")?;
+    let actual_meta = std::fs::metadata(&actual).map_err(|_| "cannot inspect OAuth token path")?;
+    if actual_meta.dev() != meta.dev() || actual_meta.ino() != meta.ino() {
+        return Err("OAuth token path changed while opening");
+    }
+    for root in writable {
+        if std::fs::canonicalize(root).is_ok_and(|r| actual.starts_with(r)) {
+            return Err("OAuth token file is inside a writable grant");
+        }
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read OAuth token file")?;
+    if bytes.len() > 4096 {
+        return Err("OAuth token file is too large");
+    }
+    let content = std::str::from_utf8(&bytes).map_err(|_| "OAuth token file is not UTF-8")?;
+    let token = content
+        .strip_suffix("\r\n")
+        .or_else(|| content.strip_suffix('\n'))
+        .unwrap_or(content);
+    if token.len() < MIN_OAUTH_TOKEN_BYTES
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._~+=-".contains(&b))
+    {
+        return Err("OAuth token has invalid format");
+    }
+    Ok(OauthToken(token.to_owned()))
+}
+
+#[cfg(not(unix))]
+pub fn load_oauth_token(_path: &Path, _writable: &[PathBuf]) -> Result<OauthToken, &'static str> {
+    Err("OAuth token file checks are unsupported on this platform")
+}
+
+/// The shortest accepted OAuth token; real ones are far longer.
+const MIN_OAUTH_TOKEN_BYTES: usize = 16;
+
 #[cfg(unix)]
 fn private_directory(meta: &std::fs::Metadata, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -416,5 +496,76 @@ mod tests {
         assert!(load(&link, &[]).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load(&path, &[]).is_err());
+    }
+
+    fn token_file(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
+        let path = dir.join(name);
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    #[test]
+    fn oauth_token_file_accepts_a_private_file_and_trims_one_newline() {
+        let root = tempfile::tempdir().unwrap();
+        for body in [
+            "sk-fixture-oauth-0123456789",
+            "sk-fixture-oauth-0123456789\n",
+        ] {
+            let path = token_file(root.path(), "t", body, 0o600);
+            let token = load_oauth_token(&path, &[]).unwrap();
+            assert_eq!(token.value(), "sk-fixture-oauth-0123456789");
+            assert_eq!(format!("{token:?}"), "OauthToken(..)");
+        }
+    }
+
+    #[test]
+    fn oauth_token_file_rejects_bad_modes_links_grants_and_contents() {
+        let root = tempfile::tempdir().unwrap();
+        let good = "sk-fixture-oauth-0123456789";
+        for mode in [0o644, 0o640, 0o400, 0o700] {
+            let path = token_file(root.path(), "m", good, mode);
+            assert!(load_oauth_token(&path, &[]).is_err(), "mode {mode:o}");
+        }
+        let path = token_file(root.path(), "ok", good, 0o600);
+        let link = root.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(load_oauth_token(&link, &[]).is_err());
+        assert!(load_oauth_token(&root.path().join("absent"), &[]).is_err());
+        assert_eq!(
+            load_oauth_token(&path, &[root.path().to_owned()]).unwrap_err(),
+            "OAuth token file is inside a writable grant"
+        );
+        for body in [
+            "",
+            "\n",
+            "short",
+            "sk-fixture-oauth-0123456789\nsecond-line-0123456789",
+            "sk-fixture oauth-0123456789",
+            "sk-fixture-oauth-0123456789\n\n",
+        ] {
+            let path = token_file(root.path(), "b", body, 0o600);
+            assert!(load_oauth_token(&path, &[]).is_err(), "{body:?}");
+        }
+        let path = token_file(root.path(), "big", &"a".repeat(5000), 0o600);
+        assert!(load_oauth_token(&path, &[]).is_err());
+    }
+
+    #[test]
+    fn oauth_token_errors_never_carry_the_value() {
+        let root = tempfile::tempdir().unwrap();
+        let secret = "sk-fixture oauth-0123456789";
+        let path = token_file(root.path(), "b", secret, 0o600);
+        let why = load_oauth_token(&path, &[]).unwrap_err();
+        assert!(!why.contains("fixture"));
+        let path = token_file(root.path(), "w", secret, 0o644);
+        assert!(
+            !load_oauth_token(&path, &[])
+                .unwrap_err()
+                .contains("fixture")
+        );
     }
 }

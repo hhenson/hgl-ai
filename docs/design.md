@@ -653,6 +653,24 @@ variables unset. `hgl-ai doctor` prints the sign-in commands when needed. Login
 profiles currently run on Linux only. Usage and quota refusals use the login's
 account fingerprint; a fallback to the same account is skipped.
 
+A native Claude seat whose daemon cannot use the login keychain uses
+`oauth_token_file` instead:
+
+```toml
+[profile.claude-daemon]
+runtime = "claude"
+oauth_token_file = "~/.config/hgl-ai/logins/claude-daemon.token"
+```
+
+Run `claude setup-token` as the bridge user and write only the resulting token
+to that file, with an optional trailing newline. The file must be a regular
+file owned by the bridge user, mode `0600`, outside the writable task and clone
+grants. The bridge reads it per turn, removes inherited Claude credentials, and
+passes `CLAUDE_CODE_OAUTH_TOKEN` only to that seat. Output masking covers the
+token, and macOS Seatbelt denies the turn access to the file. `hgl-ai doctor`
+checks the file without printing its value. Client installation neither copies
+the file nor writes the token into a launchd plist or systemd unit.
+
 Upgrade all hosts before advertising a new family: older binaries reject names
 they do not know. On Linux, same-user processes can read the env file; on macOS,
 Seatbelt denies it to the turn. The runtime holds the token in its environment,
