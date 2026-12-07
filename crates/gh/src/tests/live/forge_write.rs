@@ -140,18 +140,8 @@ async fn a_hold_stops_every_write_entry_before_it_reaches_the_forge() {
             .all(|r| !matches!(r, Err(Error::Held { .. }))),
         "{results:?}"
     );
-    // Each entry reached the forge, but the two thread mutations, which GitHub refuses
-    // before any request (it cannot hold the head there).
-    let refused = results
-        .iter()
-        .filter(|r| matches!(r, Err(Error::Unsupported(_))))
-        .count();
-    assert_eq!(refused, 2, "{results:?}");
-    assert!(
-        gh.calls().len() >= results.len() - refused,
-        "{:?}",
-        gh.calls()
-    );
+    // Each entry reached the forge, including both GitHub thread mutations.
+    assert!(gh.calls().len() >= results.len(), "{:?}", gh.calls());
 }
 
 /// The guard is checked right before each write of an entry that reads first or writes more

@@ -82,6 +82,12 @@ pub enum Error {
     /// A configured forge provider or operation cannot be satisfied (FORGE-2).
     #[error("forge cannot satisfy {0}")]
     Unsupported(String),
+    /// The pull request moved after a thread write. The write was made; the check is not atomic.
+    #[error("{operation} was written, but the pull request head moved to {head}")]
+    ThreadWriteHeadMoved {
+        operation: &'static str,
+        head: String,
+    },
     /// A forge comparison could not be established as complete.
     #[error("forge comparison incomplete: {0}")]
     IncompleteComparison(String),
