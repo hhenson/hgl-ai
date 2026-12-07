@@ -260,6 +260,12 @@ impl Bus {
         Ok(records)
     }
 
+    /// Pending (undelivered) notes waiting in `inbox`'s durable consumer, if provisioned.
+    pub async fn builder_pending(&self, inbox: &Seat) -> Result<Option<u64>> {
+        let (_, info) = self.inbox_consumer(inbox).await?;
+        Ok(info.map(|i| i.num_pending))
+    }
+
     /// The last note sent on the ordinary subject `hgl.notes.<address>` (used by log
     /// request/reply and other non-build-receipt replies), waiting up to `wait` for one.
     /// A note that does not parse is an error. Never reads protected builder or
@@ -1052,6 +1058,7 @@ mod tests {
             executor: "local".into(),
             proxy: None,
             requester: Some(job.requester.clone()),
+            issue: None,
             status,
             reason: None,
             not_run_cause: None,
@@ -1061,6 +1068,7 @@ mod tests {
             wall_ms: 500,
             log_dir: "logs".into(),
             steps: vec![],
+            total_steps: None,
             errors: vec![],
             errors_total: 0,
             tests: Tests::default(),

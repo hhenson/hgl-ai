@@ -333,6 +333,9 @@ pub struct Summary {
     pub proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// Pull request or issue number the job builds (`BuildJob::issue`, when nonzero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
     /// This run belongs to a builder inbox (including a native builder).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builder_job: bool,
@@ -364,6 +367,9 @@ pub struct Summary {
     /// Directory of the step logs and `summary.json`, on `host` (or `proxy`).
     pub log_dir: String,
     pub steps: Vec<StepSummary>,
+    /// Planned steps for this build's platform (`planned.len()` in the driver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
     /// The first errors, deduplicated (bounded); `errors_total` counts all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<Diag>,
@@ -2147,6 +2153,7 @@ mod tests {
             executor: "local".into(),
             proxy: None,
             requester: None,
+            issue: None,
             status: BuildStatus::Pass,
             reason: None,
             not_run_cause: None,
@@ -2156,6 +2163,7 @@ mod tests {
             wall_ms: 10,
             log_dir: "logs".into(),
             steps: vec![StepSummary::new("unit", StepStatus::Pass)],
+            total_steps: None,
             errors: vec![],
             errors_total: 0,
             tests: Tests::default(),
@@ -2218,6 +2226,7 @@ mod tests {
             executor: "local".into(),
             proxy: None,
             requester: None,
+            issue: None,
             status: BuildStatus::Fail,
             reason: None,
             not_run_cause: None,
@@ -2227,6 +2236,7 @@ mod tests {
             wall_ms: 10,
             log_dir: "logs".into(),
             steps: vec![StepSummary::new("test", StepStatus::Fail)],
+            total_steps: None,
             errors: vec![],
             errors_total: 0,
             tests: Tests::default(),
@@ -2236,7 +2246,28 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         assert!(!j.contains("dirty"));
         assert!(!j.contains("\"tree\""));
+        assert!(!j.contains("\"issue\""));
+        assert!(!j.contains("\"total_steps\""));
         assert_eq!(serde_json::from_str::<Summary>(&j).unwrap(), s);
+    }
+
+    #[test]
+    fn summary_deserializes_legacy_records_without_issue_or_total_steps() {
+        let legacy = serde_json::json!({
+            "v": 1,
+            "id": "20261127-083000-3fa9c1",
+            "repo": "hgl-ai",
+            "host": "linux192",
+            "platform": "linux",
+            "executor": "local",
+            "status": "running",
+            "started_at": "20261127T083000Z",
+            "log_dir": "",
+            "steps": [{"name": "test", "status": "running"}]
+        });
+        let s: Summary = serde_json::from_value(legacy).unwrap();
+        assert_eq!(s.issue, None);
+        assert_eq!(s.total_steps, None);
     }
 
     #[test]
@@ -2290,6 +2321,7 @@ mod tests {
             executor: "local".into(),
             proxy: None,
             requester: Some(job.requester.clone()),
+            issue: None,
             status,
             reason: None,
             not_run_cause: None,
@@ -2299,6 +2331,7 @@ mod tests {
             wall_ms: 60_000,
             log_dir: "logs".into(),
             steps: vec![],
+            total_steps: None,
             errors: vec![],
             errors_total: 0,
             tests: Tests::default(),

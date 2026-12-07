@@ -877,6 +877,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         host: host_label(cfg.as_ref()),
         proxy: None,
         requester: Some(requester(cfg.as_ref())),
+        issue: (a.issue > 0).then_some(a.issue),
         recipe_rev: rev,
         slot: None,
         worktree: false,

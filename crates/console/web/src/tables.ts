@@ -2,10 +2,10 @@
 // derived from the hub's buckets. A row's `id` is the KV key where one key is one row,
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
-import type { Session } from "./api";
+import type { BuildersSnapshot, RunningBuildInfo, Session } from "./api";
 import type { Row } from "./diff";
 import { forgeLinks, type ForgeLinks } from "./forge";
-import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrain, parseTrees, relative, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
+import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrain, parseTrees, relative, type PipelineBuild, type Scheduled, span, stage, stampMs, type Tree } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
 export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
@@ -92,7 +92,8 @@ export const HOSTS: TableDef = {
   empty: "No live host.",
   columns: [
     c("seat", "Seat"), c("power", "Power"),
-    c("doing", "Doing now", "long", { href: "doing_url", secondary: { field: "doing_pr", href: "doing_pr_url" }, tip: "Idle, or the task of the turn the seat runs now, with its open PR" }),
+    c("state", "State", "text", { tip: "in a turn, waiting, paused, or idle" }),
+    c("doing", "Doing now", "long", { href: "doing_url", secondary: { field: "doing_pr", href: "doing_pr_url" }, tip: "Idle, the task of the turn the seat runs now, or what a task-holding seat waits on" }),
     c("since", "Turn started", "stamp"),
     c("role", "Role"), c("host", "Host"), c("bridge", "Bridge PID", "num"), c("handover", "Handover"),
     c("runtime", "Runtime"), c("model", "Model"), c("effort", "Effort"),
@@ -240,7 +241,9 @@ export const BUILDERS: TableDef = {
   empty: "No live builder.",
   columns: [
     c("builder", "Builder"), c("platform", "Platform"), c("arch", "Arch"), c("executor", "Executor"),
-    c("power", "Power"), c("state", "State"), c("reachable", "Reachable"), c("busy", "Busy", "num"), c("slots", "Slots", "num"),
+    c("power", "Power"), c("state", "State"), c("reachable", "Reachable"),
+    c("busy_slots", "Busy", "text"), c("queue_depth", "Queue", "num"),
+    c("busy", "Busy slots", "num"), c("slots", "Slots", "num"),
     c("free_gb", "Free disk (GB)", "num"), c("toolchains", "Toolchains", "long"), c("updated", "Updated", "stamp"),
   ],
 };
@@ -392,6 +395,9 @@ export interface Context {
   /** When each train key was written, on this page's clock (the hub's, skewed): how old
    *  the train's own view is. */
   trainAt?: Map<string, number>;
+  /** Server-side `Bus::builders()` + `HGL_BUILD` projection (overlaying `HGL_STATE/builder.*`
+   *  and inbox queue depths, which `viewer` does not read). */
+  buildersSnapshot?: BuildersSnapshot | null;
 }
 
 /** Runs and landings shown; burndown days per repository. */
@@ -522,6 +528,41 @@ function buildRemaining(p: Scheduled, builds: PipelineBuild[], typical: Map<stri
   return remaining;
 }
 
+export interface NestedRunningBuild {
+  id: string;
+  short_id: string;
+  repo: string;
+  issue: number | null;
+  pr: number | null;
+  title: string | null;
+  label: string;
+  url: string | null;
+  head_short: string;
+  head_url: string | null;
+  step_text: string;
+  started_at: string;
+  requester: string | null;
+  status: string;
+}
+
+export function shortBuildId(id: string): string {
+  return id.replace(/^\d{8}-/, "");
+}
+
+function formatStepText(step: string | null, index: number | null, total: number | null): string {
+  if (step && index !== null && total !== null) return `${step} ${index}/${total}`;
+  if (step && index !== null) return `${step} #${index}`;
+  if (step) return step;
+  if (total !== null) return `preparing (0/${total})`;
+  return "preparing";
+}
+
+function formatBuildWait(b: { id: string; host: string; status: string }): string {
+  const shortId = shortBuildId(b.id);
+  const note = b.status === "queued" ? ", queued" : b.status === "paused" ? ", paused" : "";
+  return `${shortId} (${b.host}${note})`;
+}
+
 /** Every table's rows, in display order. */
 export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const out: Record<string, Row[]> = {};
@@ -529,14 +570,49 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
 
   const gh = forgeLinks(ctx.forgeLinks);
   const prs = parsePrs(state("prs"));
+  const pipeline = parsePipeline(state("prs"));
   const taskPr = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.issue}`, p.pr]));
   const prTask = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.pr}`, p.issue]));
+  const openPrSet = new Set(prs.rows.map((p) => `${p.repo}#${p.number}`));
+  const prByHead = new Map(prs.rows.map((p) => [`${p.repo}#${p.head}`, p.number]));
+  const carByJob = new Map<string, number>();
+  const carByHead = new Map<string, number>();
+  const carActiveByRepoPr = new Map<string, { id: string; host: string; status: string }[]>();
+  for (const c of pipeline.rows) {
+    carByHead.set(`${c.repo}#${c.head}#${c.base ?? ""}`, c.pr);
+    for (const b of c.builds) {
+      if (b.job) carByJob.set(b.job, c.pr);
+      if ((b.state === "building" || b.state === "queued" || b.state === "paused") && b.builder) {
+        const key = `${c.repo}#${c.pr}`;
+        const list = carActiveByRepoPr.get(key) ?? [];
+        list.push({ id: b.job ?? `${c.repo}-${c.pr}-${b.platform}`, host: b.builder, status: b.state === "building" ? "running" : b.state });
+        carActiveByRepoPr.set(key, list);
+      }
+    }
+  }
+  const trees = parseTrees(state("tasks"));
+  const activeReviewByRepoPr = new Map<string, Tree[]>();
+  const activeTreesByHostSeat = new Map<string, Tree[]>();
+  const activeTreesBySeat = new Map<string, Tree[]>();
+  for (const t of trees) {
+    const st = stage(t.last, !!t.review);
+    if (st === "done") continue;
+    const hs = `${t.host}/${t.seat}`;
+    activeTreesByHostSeat.set(hs, [...(activeTreesByHostSeat.get(hs) ?? []), t]);
+    activeTreesBySeat.set(t.seat, [...(activeTreesBySeat.get(t.seat) ?? []), t]);
+    if (t.review) {
+      const k = `${t.repo}#${t.issue}`;
+      activeReviewByRepoPr.set(k, [...(activeReviewByRepoPr.get(k) ?? []), t]);
+    }
+  }
+
   /** Running turns by `host/seat`. */
   const turns = new Map<string, Json>();
-  const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
+  const seatRecords: { id: string; hostName: string; host: Record<string, unknown>; power: string; seat: Json; revision?: number; written: number }[] = [];
   out.hosts = [];
   out.builders = [];
   const records = new Map<string, Json>();
+  const rawBuilders = new Map<string, Json>();
   const sleepingBuilders = new Set<string>();
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
     const at = ctx.hostsAt?.get(key);
@@ -564,21 +640,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const power = v.power?.state ?? "awake";
     if (key.startsWith("builder.")) {
       if (power !== "awake") sleepingBuilders.add(v.label);
-      const tools = Object.entries((v.toolchains ?? {}) as Record<string, string>).map(([k, t]) => `${k} ${t}`);
-      out.builders.push({
-        id: key,
-        builder: v.label,
-        platform: v.platform,
-        arch: v.arch,
-        executor: v.proxy ? `${v.executor} via ${v.proxy}` : v.executor,
-        state: v.state, power,
-        reachable: v.reachable ? "yes" : v.reason ? `no: ${v.reason}` : "no",
-        busy: v.busy,
-        slots: v.slots,
-        free_gb: opt(v.free_gb),
-        toolchains: tools.join(", "),
-        updated: opt(v.updated_at),
-      });
+      rawBuilders.set(v.label, v);
       continue;
     }
     const seats = (v.seats ?? []) as Json[];
@@ -587,45 +649,275 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       power: v.main_node ? (v.can_sleep ? "invalid: main node claims sleep capability" : v.portable ? "main node (laptop: must stay awake)" : "main node") : power, host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
       handover: bridge?.upgrading ? `Upgrading: ${seats.filter((s) => s.turn).length} turns left` : null,
     };
-    const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null, effort: null };
+    const none = { seat: null, state: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null, effort: null };
     if (!seats.length) out.hosts.push({ id: key, ...host, ...none });
     for (const s of seats) {
-      const id = `${v.host}/${s.seat}`;
-      const written = at ?? stampMs(v.updated_at) ?? 0;
-      const revision = ctx.hostsRevisions?.get(key);
-      const existing = seatRows.get(id);
-      if (existing && (existing.revision !== undefined && revision !== undefined
-        ? existing.revision > revision
-        : existing.written > written)) continue;
-      const t = s.turn as Json;
-      let doing = "idle";
-      let url: string | null = null;
-      let pr: number | undefined;
-      if (t?.task) {
-        const key = `${t.task.repo}#${t.task.issue}`;
-        const reviewIssue = t.review ? prTask.get(key) : undefined;
-        const issue = t.review ? (reviewIssue ?? t.task.issue) : t.task.issue;
-        doing = `${t.task.repo} #${issue}${t.review ? " (review)" : ""}`;
-        url = gh.issue(t.task.repo, issue);
-        pr = t.review ? (reviewIssue === undefined ? undefined : t.task.issue) : taskPr.get(key);
-      } else if (t) {
-        doing = "inbox: notes outside a task";
-      }
-      seatRows.set(id, { revision, written, turn: t, row: {
-        id,
-        ...host,
-        seat: s.seat,
-        doing: t && power !== "awake" ? `paused: ${doing}` : doing,
-        doing_url: url,
-        doing_pr: pr === undefined ? null : `PR #${pr}`,
-        doing_pr_url: pr === undefined ? null : gh.pull(t.task.repo, pr),
-        since: t ? opt(t.started_at) : null,
-        role: s.role,
-        runtime: s.profile ? `${s.runtime}@${s.profile}` : s.runtime,
-        model: s.model,
-        effort: opt(s.effort),
-      } });
+      seatRecords.push({
+        id: `${v.host}/${s.seat}`,
+        hostName: v.host,
+        host,
+        power,
+        seat: s,
+        revision: ctx.hostsRevisions?.get(key),
+        written: at ?? stampMs(v.updated_at) ?? 0,
+      });
     }
+  }
+  if (ctx.buildersSnapshot) {
+    for (const b of ctx.buildersSnapshot.builders) {
+      if (b.power !== "awake") sleepingBuilders.add(b.label);
+    }
+  }
+
+  // Merge active builds from live `HGL_BUILD/run.*` watches and server `buildersSnapshot`.
+  const snapRunsById = new Map<string, RunningBuildInfo>();
+  if (ctx.buildersSnapshot) {
+    for (const b of ctx.buildersSnapshot.builders) {
+      for (const r of b.running) snapRunsById.set(r.id, r);
+    }
+    for (const r of ctx.buildersSnapshot.queued) snapRunsById.set(r.id, r);
+  }
+  const activeRunsById = new Map<string, RunningBuildInfo>();
+  const finishedRunIds = new Set<string>();
+  for (const [key, rawVal] of raw.HGL_BUILD) {
+    if (!key.startsWith("run.")) continue;
+    const s = json(rawVal);
+    if (!s || typeof s.id !== "string") continue;
+    const status = runStatus(s, sleepingBuilders);
+    if (!["running", "paused", "queued"].includes(status)) {
+      finishedRunIds.add(s.id);
+      continue;
+    }
+    const snap = snapRunsById.get(s.id);
+    const steps = Array.isArray(s.steps) ? (s.steps as Json[]) : [];
+    let currentStep: string | null = null;
+    let stepIndex: number | null = null;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i]?.status === "running") {
+        currentStep = typeof steps[i].name === "string" ? steps[i].name : null;
+        stepIndex = i + 1;
+        break;
+      }
+    }
+    const rawIssue = typeof s.issue === "number" && s.issue > 0 ? s.issue : (snap?.issue ?? null);
+    let pr: number | null = carByJob.get(s.id) ?? snap?.pr ?? null;
+    if (pr === null && rawIssue !== null) {
+      pr = taskPr.get(`${s.repo}#${rawIssue}`) ?? (s.base || openPrSet.has(`${s.repo}#${rawIssue}`) ? rawIssue : null);
+    }
+    if (pr === null && typeof s.head === "string") {
+      pr = carByHead.get(`${s.repo}#${s.head}#${s.base ?? ""}`) ?? prByHead.get(`${s.repo}#${s.head}`) ?? null;
+    }
+    let issue = rawIssue;
+    if (issue === null && pr === null && typeof s.requester === "string") {
+      const seatTree = (activeTreesBySeat.get(s.requester) ?? []).find((t) => t.repo === s.repo);
+      if (seatTree) {
+        issue = seatTree.issue;
+        pr = seatTree.review ? seatTree.issue : (taskPr.get(`${s.repo}#${seatTree.issue}`) ?? null);
+      }
+    }
+    activeRunsById.set(s.id, {
+      id: s.id,
+      repo: s.repo,
+      issue,
+      pr,
+      title: snap?.title ?? null,
+      head: typeof s.head === "string" ? s.head : (snap?.head ?? null),
+      base: typeof s.base === "string" ? s.base : (snap?.base ?? null),
+      host: s.host,
+      platform: s.platform,
+      status,
+      started_at: s.started_at ?? snap?.started_at ?? "",
+      requester: typeof s.requester === "string" ? s.requester : (snap?.requester ?? null),
+      current_step: currentStep ?? snap?.current_step ?? null,
+      step_index: stepIndex ?? snap?.step_index ?? null,
+      total_steps: typeof s.total_steps === "number" ? s.total_steps : (snap?.total_steps ?? null),
+    });
+  }
+  for (const [id, snap] of snapRunsById) {
+    if (!activeRunsById.has(id) && !finishedRunIds.has(id)) {
+      const status = sleepingBuilders.has(snap.host) && ["running", "queued"].includes(snap.status) ? "paused" : snap.status;
+      activeRunsById.set(id, { ...snap, status });
+    }
+  }
+
+  const runningByHost = new Map<string, NestedRunningBuild[]>();
+  const queuedCountByHost = new Map<string, number>();
+  const activeBuildsByRequester = new Map<string, RunningBuildInfo[]>();
+  const activeBuildsByRepoPr = new Map<string, RunningBuildInfo[]>();
+  for (const r of activeRunsById.values()) {
+    if (r.requester) {
+      activeBuildsByRequester.set(r.requester, [...(activeBuildsByRequester.get(r.requester) ?? []), r]);
+    }
+    if (r.pr !== null) {
+      const k = `${r.repo}#${r.pr}`;
+      activeBuildsByRepoPr.set(k, [...(activeBuildsByRepoPr.get(k) ?? []), r]);
+    }
+    if (r.status === "queued") {
+      queuedCountByHost.set(r.host, (queuedCountByHost.get(r.host) ?? 0) + 1);
+      continue;
+    }
+    const targetNum = r.pr ?? r.issue;
+    const baseLabel = targetNum !== null ? `${r.repo}#${targetNum}` : r.repo;
+    const label = r.title ? `${baseLabel} ${r.title}` : baseLabel;
+    const url = r.pr !== null ? gh.pull(r.repo, r.pr) : r.issue !== null ? gh.issue(r.repo, r.issue) : null;
+    const headFull = r.head ?? "";
+    const nested: NestedRunningBuild = {
+      id: r.id,
+      short_id: shortBuildId(r.id),
+      repo: r.repo,
+      issue: r.issue,
+      pr: r.pr,
+      title: r.title,
+      label,
+      url,
+      head_short: headFull.slice(0, 8),
+      head_url: headFull ? gh.commit(r.repo, headFull) : null,
+      step_text: formatStepText(r.current_step, r.step_index, r.total_steps),
+      started_at: r.started_at,
+      requester: r.requester,
+      status: r.status,
+    };
+    runningByHost.set(r.host, [...(runningByHost.get(r.host) ?? []), nested]);
+  }
+  for (const list of runningByHost.values()) {
+    list.sort((a, b) => (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : a.id.localeCompare(b.id)));
+  }
+
+  const builderLabels = new Set<string>(rawBuilders.keys());
+  const snapBuildersByLabel = new Map((ctx.buildersSnapshot?.builders ?? []).map((b) => [b.label, b]));
+  for (const label of snapBuildersByLabel.keys()) builderLabels.add(label);
+  for (const label of [...builderLabels].sort()) {
+    const live = rawBuilders.get(label);
+    const snap = snapBuildersByLabel.get(label);
+    const liveStamp = live?.updated_at ? stampMs(String(live.updated_at)) : null;
+    const snapStamp = snap?.updated_at ? stampMs(snap.updated_at) : null;
+    const preferLive = !!live && (!snap || (liveStamp !== null && snapStamp !== null && liveStamp >= snapStamp));
+    const reachable = preferLive ? Boolean(live.reachable) : (snap ? snap.reachable : Boolean(live?.reachable));
+    const reason = preferLive ? opt(live.reason) : (snap ? snap.reason : opt(live?.reason));
+    const power = preferLive ? (live.power?.state ?? "awake") : (snap ? snap.power : (live?.power?.state ?? "awake"));
+    const busy = preferLive ? Number(live.busy ?? 0) : (snap ? snap.busy : Number(live?.busy ?? 0));
+    const slots = preferLive ? Number(live.slots ?? 0) : (snap ? snap.slots : Number(live?.slots ?? 0));
+    const baseState = snap ? (snap.advertised_state || snap.state) : String(live?.state ?? "active");
+    const effectiveState = !reachable ? "unreachable" : (snap?.state && snap.state !== "unreachable" ? snap.state : baseState);
+    const executorRaw = preferLive ? (live.proxy ? `${live.executor} via ${live.proxy}` : live.executor) : (snap ? (snap.proxy ? `${snap.executor} via ${snap.proxy}` : snap.executor) : "");
+    const toolObj = ((preferLive ? live.toolchains : snap?.toolchains ?? live?.toolchains) ?? {}) as Record<string, string>;
+    const tools = Object.entries(toolObj).map(([k, t]) => `${k} ${t}`);
+    const queueDepth = Math.max(snap?.queue_depth ?? 0, queuedCountByHost.get(label) ?? 0);
+    out.builders.push({
+      id: `builder.${label}`,
+      builder: label,
+      platform: preferLive ? live.platform : (snap?.platform ?? live?.platform),
+      arch: preferLive ? live.arch : (snap?.arch ?? live?.arch),
+      executor: executorRaw,
+      power,
+      state: effectiveState,
+      reachable: reachable ? "yes" : reason ? `no: ${reason}` : "no",
+      busy,
+      slots,
+      busy_slots: `${busy}/${slots}`,
+      queue_depth: queueDepth,
+      free_gb: preferLive ? opt(live.free_gb) : opt(snap?.free_gb ?? live?.free_gb),
+      toolchains: tools.join(", "),
+      updated: preferLive ? opt(live.updated_at) : opt(snap?.updated_at ?? live?.updated_at),
+      running: runningByHost.get(label) ?? [],
+    });
+  }
+
+  const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
+  for (const { id, hostName, host, power, seat: s, revision, written } of seatRecords) {
+    const existing = seatRows.get(id);
+    if (existing && (existing.revision !== undefined && revision !== undefined
+      ? existing.revision > revision
+      : existing.written > written)) continue;
+    const t = s.turn as Json;
+    let seatState = "idle";
+    let doing = "idle";
+    let url: string | null = null;
+    let pr: number | undefined;
+    let linkRepo: string | null = null;
+    if (t?.task) {
+      seatState = power !== "awake" ? "paused" : "in a turn";
+      const key = `${t.task.repo}#${t.task.issue}`;
+      const reviewIssue = t.review ? prTask.get(key) : undefined;
+      const issue = t.review ? (reviewIssue ?? t.task.issue) : t.task.issue;
+      doing = `${t.task.repo} #${issue}${t.review ? " (review)" : ""}`;
+      linkRepo = t.task.repo;
+      url = gh.issue(t.task.repo, issue);
+      pr = t.review ? (reviewIssue === undefined ? undefined : t.task.issue) : taskPr.get(key);
+    } else if (t) {
+      seatState = power !== "awake" ? "paused" : "in a turn";
+      doing = "inbox: notes outside a task";
+    } else {
+      const seatTrees = (activeTreesByHostSeat.get(id) ?? activeTreesBySeat.get(s.seat) ?? [])
+        .filter((tr) => tr.last !== undefined)
+        .sort((a, b) => (b.last?.at ?? "").localeCompare(a.last?.at ?? ""));
+      const primaryTree = seatTrees[0];
+      if (primaryTree) {
+        const key = `${primaryTree.repo}#${primaryTree.issue}`;
+        const reviewIssue = primaryTree.review ? prTask.get(key) : undefined;
+        const issue = primaryTree.review ? (reviewIssue ?? primaryTree.issue) : primaryTree.issue;
+        linkRepo = primaryTree.repo;
+        url = gh.issue(primaryTree.repo, issue);
+        pr = primaryTree.review ? (reviewIssue === undefined ? undefined : primaryTree.issue) : taskPr.get(key);
+      }
+      const directBuilds = activeBuildsByRequester.get(s.seat) ?? [];
+      if (directBuilds.length) {
+        seatState = "waiting";
+        doing = `waiting: build ${directBuilds.map(formatBuildWait).join(", ")}`;
+        if (!url && directBuilds[0]) {
+          const b = directBuilds[0];
+          linkRepo = b.repo;
+          if (b.pr !== null) {
+            pr = b.pr;
+            url = gh.pull(b.repo, b.pr);
+          } else if (b.issue !== null) {
+            url = gh.issue(b.repo, b.issue);
+          }
+        }
+      } else if (primaryTree && primaryTree.last) {
+        const st = stage(primaryTree.last, !!primaryTree.review);
+        if (!primaryTree.review) {
+          if (st === "ready" || st === "approved") {
+            const prKey = pr !== undefined ? `${primaryTree.repo}#${pr}` : null;
+            const reviewers = prKey ? (activeReviewByRepoPr.get(prKey) ?? []).filter((r) => r.last?.kind !== "receipt") : [];
+            const prBuilds = prKey ? (activeBuildsByRepoPr.get(prKey) ?? carActiveByRepoPr.get(prKey) ?? []) : [];
+            seatState = "waiting";
+            if (reviewers.length) {
+              doing = `waiting: review ${reviewers.map((r) => r.seat).join(", ")}`;
+            } else if (prBuilds.length) {
+              doing = `waiting: build ${prBuilds.map(formatBuildWait).join(", ")}`;
+            } else {
+              doing = st === "approved" ? "waiting: landing" : "waiting: review";
+            }
+          } else if (st === "blocked") {
+            seatState = "waiting";
+            doing = "waiting: blocked";
+          } else {
+            seatState = "waiting";
+            doing = "waiting: turn";
+          }
+        } else {
+          seatState = "waiting";
+          doing = primaryTree.last.kind === "receipt" ? "waiting: controller" : "waiting: turn";
+        }
+      }
+      void hostName;
+    }
+    seatRows.set(id, { revision, written, turn: t, row: {
+      id,
+      ...host,
+      seat: s.seat,
+      state: seatState,
+      doing: t && power !== "awake" ? `paused: ${doing}` : doing,
+      doing_url: url,
+      doing_pr: pr === undefined ? null : `PR #${pr}`,
+      doing_pr_url: pr === undefined || !linkRepo ? null : gh.pull(linkRepo, pr),
+      since: t ? opt(t.started_at) : null,
+      role: s.role,
+      runtime: s.profile ? `${s.runtime}@${s.profile}` : s.runtime,
+      model: s.model,
+      effort: opt(s.effort),
+    } });
   }
   for (const [id, seat] of seatRows) {
     out.hosts.push(seat.row);
@@ -634,7 +926,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
 
   out.tasks = [];
   let stale = 0;
-  for (const t of parseTrees(state("tasks"))) {
+  for (const t of trees) {
     const key = `${t.repo}#${t.issue}`;
     const reviewIssue = t.review ? prTask.get(key) : undefined;
     const issue = t.review ? (reviewIssue ?? t.issue) : t.issue;
@@ -763,7 +1055,6 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
 
   out.scheduled = [];
   out.admission = [];
-  const pipeline = parsePipeline(state("prs"));
   const snapshotRows = pipeline.rows;
   const snapshotAt = stampMs(pipeline.read);
   const snapshotBy = new Map(snapshotRows.map((r) => [`${r.repo}#${r.pr}`, r]));

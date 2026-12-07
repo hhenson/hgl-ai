@@ -74,6 +74,7 @@ async fn the_page_and_its_files_are_the_consoles_own() {
         "/api/questions",
         "/api/conversations",
         "/api/threads/c-00000001",
+        "/api/telemetry/builders",
     ] {
         let r = anon.get(p).await;
         assert_eq!(r.status(), 401, "{p}");
@@ -283,4 +284,197 @@ async fn the_hub_takes_the_consoles_pages_and_the_viewer_credential_works() {
         viewer.state_put("mode", "drain").await.is_err(),
         "read-only"
     );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn telemetry_builders_reads_bus_builders_and_build_records() {
+    use hgl_ai_proto::Seat;
+    use hgl_ai_proto::build::{
+        BUILD_VERSION, BuildStatus, BuilderRecord, Platform, StepStatus, StepSummary, Summary,
+        Tests, run_key,
+    };
+    use std::collections::BTreeMap;
+
+    let Some(hub) = start_hub_with(Some(ORIGIN)) else {
+        return;
+    };
+    let admin = hgl_ai_bus::Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+
+    let console_bus = hgl_ai_bus::Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+        .await
+        .unwrap();
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let h = Harness::new(&providers, &pem);
+    let app = Arc::new(App::new(h.cfg.clone()).unwrap());
+    app.set_hub(Arc::new(console_bus));
+    let base = serve(app).await;
+    let (mut b, _key) = signed_in(&base).await;
+
+    let builder =
+        |label: &str, platform: Platform, busy: u32, slots: u32, reachable: bool| BuilderRecord {
+            projected_bases: true,
+            power: Default::default(),
+            label: label.into(),
+            inbox: Seat::new(format!("builder-{label}")).unwrap(),
+            platform,
+            arch: "x86_64".into(),
+            image_digest: None,
+            executor: "local".into(),
+            proxy: None,
+            reachable,
+            reason: (!reachable).then(|| "ssh down".into()),
+            state: "active".into(),
+            slots,
+            busy,
+            queue: None,
+            change_slots: vec![],
+            free_gb: Some(500),
+            toolchains: BTreeMap::new(),
+            updated_at: "20261207T180000Z".into(),
+            outgoing: None,
+        };
+    admin
+        .builder_put(&builder("linux192", Platform::Linux, 1, 7, true))
+        .await
+        .unwrap();
+    admin
+        .builder_put(&builder("mac192", Platform::Macos, 0, 4, true))
+        .await
+        .unwrap();
+    admin
+        .builder_put(&builder("win1", Platform::Windows, 0, 2, false))
+        .await
+        .unwrap();
+    admin.state_put("builder.mac192", "drain").await.unwrap();
+    admin
+        .build_put(
+            "recipe.hgl-ai",
+            b"repo = \"hgl-ai\"\n[[step]]\nname = \"fmt\"\nrun = \"cargo fmt\"\n[[step]]\nname = \"test\"\nrun = \"cargo test\"\n",
+        )
+        .await
+        .unwrap();
+
+    // New running build with issue and total_steps.
+    let s_new = Summary {
+        builder_job: true,
+        slot: None,
+        worktree: false,
+        queued_ms: None,
+        checkout_sha: None,
+        tree: None,
+        v: BUILD_VERSION,
+        id: "20261207-180001-aaaaaa".into(),
+        repo: "hgl-ai".into(),
+        head: Some("1111111111111111111111111111111111111111".into()),
+        base: None,
+        base_sha: None,
+        dirty: false,
+        host: "linux192".into(),
+        platform: Platform::Linux,
+        executor: "local".into(),
+        proxy: None,
+        requester: Some("w20".into()),
+        issue: Some(23),
+        status: BuildStatus::Running,
+        reason: None,
+        not_run_cause: None,
+        recipe_rev: None,
+        started_at: "20261207T180001Z".into(),
+        ended_at: None,
+        wall_ms: 0,
+        log_dir: String::new(),
+        steps: vec![
+            StepSummary::new("fmt", StepStatus::Pass),
+            StepSummary::new("test", StepStatus::Running),
+        ],
+        total_steps: Some(59),
+        errors: vec![],
+        errors_total: 0,
+        tests: Tests::default(),
+        warnings_total: 0,
+        warnings: BTreeMap::new(),
+    };
+    admin
+        .build_put(&run_key(&s_new.id), &serde_json::to_vec(&s_new).unwrap())
+        .await
+        .unwrap();
+
+    // Legacy running build without issue/total_steps + queued build on mac192.
+    let legacy_running = serde_json::json!({
+        "v": 1,
+        "id": "20261207-180002-bbbbbb",
+        "repo": "hgl-ai",
+        "head": "2222222222222222222222222222222222222222",
+        "host": "linux192",
+        "platform": "linux",
+        "executor": "local",
+        "requester": "controller",
+        "status": "running",
+        "started_at": "20261207T180002Z",
+        "log_dir": "",
+        "steps": [{"name": "test", "status": "running"}]
+    });
+    admin
+        .build_put(
+            "run.20261207-180002-bbbbbb",
+            &serde_json::to_vec(&legacy_running).unwrap(),
+        )
+        .await
+        .unwrap();
+    let queued = serde_json::json!({
+        "v": 1,
+        "id": "20261207-180003-cccccc",
+        "repo": "hgl-ai",
+        "head": "3333333333333333333333333333333333333333",
+        "host": "mac192",
+        "platform": "macos",
+        "executor": "local",
+        "requester": "w20",
+        "status": "queued",
+        "started_at": "20261207T180003Z",
+        "log_dir": "",
+        "steps": []
+    });
+    admin
+        .build_put(
+            "run.20261207-180003-cccccc",
+            &serde_json::to_vec(&queued).unwrap(),
+        )
+        .await
+        .unwrap();
+    admin
+        .state_put("prs", "# taskpr\thgl-ai\t23\t1389\n")
+        .await
+        .unwrap();
+
+    let resp = b.get("/api/telemetry/builders").await;
+    assert_eq!(resp.status(), 200);
+    let v: Value = resp.json().await.unwrap();
+    let builders = v["builders"].as_array().unwrap();
+    assert_eq!(builders.len(), 3);
+    assert_eq!(builders[0]["label"], "linux192");
+    assert_eq!(builders[0]["state"], "active");
+    assert_eq!(builders[0]["busy"], 1);
+    assert_eq!(builders[0]["slots"], 7);
+    assert_eq!(builders[0]["running"].as_array().unwrap().len(), 2);
+    assert_eq!(builders[0]["running"][0]["pr"], 1389);
+    assert_eq!(builders[0]["running"][0]["current_step"], "test");
+    assert_eq!(builders[0]["running"][0]["step_index"], 2);
+    assert_eq!(builders[0]["running"][0]["total_steps"], 59);
+    // Legacy build derives total_steps from stored recipe.hgl-ai.
+    assert_eq!(builders[0]["running"][1]["current_step"], "test");
+    assert_eq!(builders[0]["running"][1]["step_index"], 1);
+    assert_eq!(builders[0]["running"][1]["total_steps"], 2);
+
+    assert_eq!(builders[1]["label"], "mac192");
+    assert_eq!(builders[1]["state"], "draining");
+    assert_eq!(builders[1]["queue_depth"], 1);
+
+    assert_eq!(builders[2]["label"], "win1");
+    assert_eq!(builders[2]["state"], "unreachable");
 }

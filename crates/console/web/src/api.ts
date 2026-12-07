@@ -305,3 +305,48 @@ export function triggerSchedule(csrf: string, name: string) {
     },
   );
 }
+
+export interface RunningBuildInfo {
+  id: string;
+  repo: string;
+  issue: number | null;
+  pr: number | null;
+  title: string | null;
+  head: string | null;
+  base: string | null;
+  host: string;
+  platform: string;
+  status: string;
+  started_at: string;
+  requester: string | null;
+  current_step: string | null;
+  step_index: number | null;
+  total_steps: number | null;
+}
+
+export interface BuilderTelemetry {
+  label: string;
+  platform: string;
+  arch: string;
+  executor: string;
+  proxy: string | null;
+  state: string;
+  advertised_state: string;
+  reachable: boolean;
+  reason: string | null;
+  power: string;
+  busy: number;
+  slots: number;
+  queue_depth: number;
+  free_gb: number | null;
+  toolchains: Record<string, string>;
+  updated_at: string;
+  running: RunningBuildInfo[];
+}
+
+export interface BuildersSnapshot {
+  builders: BuilderTelemetry[];
+  queued: RunningBuildInfo[];
+}
+
+export const getBuildersTelemetry = () => request<BuildersSnapshot>("/api/telemetry/builders");
