@@ -800,7 +800,15 @@ platforms = ["linux", "macos"]
             ) -> Vec<PathBuf> {
                 Vec::new()
             }
-            fn git(&self, _: &str, _: &[&str]) -> Result<Out, HostError> {
+            fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+                if args.first() == Some(&"show") {
+                    return Ok(Out {
+                        ok: true,
+                        code: Some(0),
+                        stdout: format!("{} {}\n", "a".repeat(40), "c".repeat(40)),
+                        stderr: String::new(),
+                    });
+                }
                 Ok(Out::default())
             }
             fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
