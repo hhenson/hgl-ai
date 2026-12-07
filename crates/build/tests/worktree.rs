@@ -162,12 +162,20 @@ impl Rig {
             .current_dir(&self.seat)
             .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
             .env("GIT_CONFIG_GLOBAL", self.root.join("builder-gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(
             !o.status.success() && err.contains("dubious ownership"),
-            "{err}"
+            "status {:?}, uid {}, stderr {err}",
+            o.status.code(),
+            unsafe { libc::geteuid() }
         );
     }
 
