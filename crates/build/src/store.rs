@@ -853,6 +853,18 @@ pub fn current_receipt(
     }
 }
 
+fn build_event(note: &Note, summary: &Summary, msg_id: &str) -> hgl_ai_proto::Event {
+    let mut event = hgl_ai_proto::Event::for_note(note).expect("a build receipt has an event");
+    event.id = msg_id.into();
+    event.kind = if summary.status == BuildStatus::NotRun {
+        hgl_ai_proto::EventKind::NotRun
+    } else {
+        hgl_ai_proto::EventKind::Verdict
+    };
+    event.progress = Some(summary.id.clone());
+    event
+}
+
 /// A durable receipt identity shared by the executing builder and expiry recovery.
 pub async fn publish_receipt(
     bus: &Bus,
@@ -877,18 +889,20 @@ pub async fn publish_receipt(
     n.head = Some(head);
     n.base = s.base.clone();
     n.issue = issue;
+    let msg_id = generation.map_or_else(|| n.msg_id(), |generation| generation.message_id(to));
     if let Some(generation) = generation {
-        let id = generation.message_id(to);
         if bus
-            .retained_note(Some(to), generation.sequence(), &id)
+            .retained_note(Some(to), generation.sequence(), &msg_id)
             .await?
             .is_none()
         {
-            bus.send_with_id(&n, &id).await?;
+            bus.send_with_id(&n, &msg_id).await?;
         }
     } else {
         bus.send(&n).await?;
     }
+    bus.publish_hub_event_best_effort(&build_event(&n, s, &msg_id))
+        .await;
     Ok(())
 }
 
@@ -968,5 +982,40 @@ mod tests {
         write_builder_final(dir.path(), &s, 12).unwrap();
         assert!(saved_builder_result(dir.path(), &s.id, Some(12)).is_some());
         assert!(saved_builder_result(dir.path(), &s.id, Some(18)).is_none());
+    }
+
+    #[test]
+    fn build_receipts_map_to_verdict_and_not_run_events() {
+        let mut note = Note::new(
+            Seat::new("builder-test").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Receipt,
+            "result",
+        );
+        note.created_at = "20261205T041100Z".into();
+        note.repo = Some("hgl-ai".into());
+        note.issue = 365;
+        note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+        let mut summary: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "build-1", "repo": "hgl-ai", "host": "builder-test",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261205T041000Z", "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        for (status, kind) in [
+            (BuildStatus::Pass, hgl_ai_proto::EventKind::Verdict),
+            (BuildStatus::Fail, hgl_ai_proto::EventKind::Verdict),
+            (BuildStatus::NotRun, hgl_ai_proto::EventKind::NotRun),
+        ] {
+            summary.status = status;
+            let event = build_event(&note, &summary, "build-receipt-12-controller");
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.id, "build-receipt-12-controller");
+            assert_eq!(event.commit, note.head);
+            assert_eq!(event.pr, Some(365));
+            assert_eq!(event.task.as_ref().unwrap().issue, 365);
+            assert_eq!(event.progress.as_deref(), Some("build-1"));
+            event.check().unwrap();
+        }
     }
 }

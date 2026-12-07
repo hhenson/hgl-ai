@@ -4,10 +4,10 @@ use super::{Access, Row, Target, row, subj};
 
 /// Reading and publishing `HGL_EVENTS` (hgl-ai#1006, hub.md's events table): one publish
 /// row per kind per hub role. The rows bind once the hub's per-role accounts are cut
-/// over (#147); the producers publish beside their notes with E2 (#1007). `tick` is
-/// published by the scheduler (S1, hgl-ai#1018). `merged` and the forge's own kinds
-/// (`issue`, `comment`, `review`, `push`) have no row yet: their publisher (the forge
-/// adaptor, A1) comes later, so for now every role is refused for them.
+/// over (#147); E2's producers publish beside their notes (#1007). `tick` is
+/// published by the scheduler (S1, hgl-ai#1018). The lander publishes `merged` until the
+/// forge adaptor (A1) takes over. The forge's own kinds (`issue`, `comment`, `review`,
+/// `push`) have no row yet, so for now every role is refused for them.
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
@@ -66,6 +66,10 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             lander: W,
             ..row(subj(EventKind::Gate.subject()), [No; 9])
+        },
+        Row {
+            lander: W,
+            ..row(subj(EventKind::Merged.subject()), [No; 9])
         },
         Row {
             controller: W,

@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -134,6 +135,25 @@ impl Feed {
             None => Ok(None),
         }
     }
+}
+
+static EVENT_PUBLISH_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Number of sidecar event publishes this process could not confirm.
+pub fn event_publish_failure_count() -> u64 {
+    EVENT_PUBLISH_FAILURES.load(Ordering::Relaxed)
+}
+
+/// Count and alert on a failed sidecar publish without changing the note's outcome.
+pub fn event_publish_failed(event: &hgl_ai_proto::Event, error: &BusError) {
+    let failures = EVENT_PUBLISH_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::error!(
+        target: "hgl_ai_bus",
+        event = %event.id,
+        kind = %event.kind,
+        failures,
+        "ALERT: event publication failed beside its confirmed note or record: {error}"
+    );
 }
 
 impl Bus {
@@ -414,6 +434,14 @@ impl Bus {
             seq: ack.sequence,
             duplicate: ack.duplicate,
         })
+    }
+
+    /// Publish the event beside an already-confirmed note or record. The original path
+    /// stays authoritative: a failed sidecar is counted and alerted, never returned.
+    pub async fn publish_hub_event_best_effort(&self, event: &hgl_ai_proto::Event) {
+        if let Err(e) = self.publish_hub_event(event).await {
+            event_publish_failed(event, &e);
+        }
     }
 
     /// Publish one hub event on its kind's one subject, with the event's `id` as the

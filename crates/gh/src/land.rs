@@ -1694,6 +1694,8 @@ async fn send_landed(
             n.base = Some(merge.to_string());
             // Not held: the notes record what GitHub did; their fixed ids drop a copy.
             bus.send(&n).await?;
+            let event = hgl_ai_proto::Event::for_note(&n).expect("a landed note has an event");
+            bus.publish_hub_event_best_effort(&event).await;
             sent.push(format!("sent landed for {repo}-{task} to {seat}"));
         }
     }

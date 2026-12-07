@@ -1049,12 +1049,15 @@ mod tests {
                 "$KV.HGL_STATE.forge.findings.>".into(),
             ],
         );
-        // And the one gate answer (design/components/landing.md §4).
+        // And its gate answer and interim merged event (design/components/landing.md §4).
         let at = lander
             .iter()
             .position(|s| s == "hgl.events.question")
             .unwrap();
-        lander.insert(at, "hgl.events.gate".into());
+        lander.splice(
+            at..at,
+            ["hgl.events.gate".into(), "hgl.events.merged".into()],
+        );
         assert_eq!(writes(Role::Lander), lander);
         // The controller's account is a seat's plus review imports (hgl-ai#866); unlike the
         // controller bridge it holds no release authority, and no active recipe write.
@@ -1774,6 +1777,7 @@ mod tests {
                 (EventKind::Stall, Role::Coord),
                 (EventKind::DecisionRouting, Role::Coord),
                 (EventKind::Gate, Role::Lander),
+                (EventKind::Merged, Role::Lander),
                 (EventKind::DecisionController, Role::Controller),
                 (EventKind::DecisionOwner, Role::Console),
                 (EventKind::Tick, Role::Scheduler),
@@ -1793,7 +1797,6 @@ mod tests {
         }
         // Kinds whose publisher's service does not exist yet are refused for every role.
         for kind in [
-            EventKind::Merged,
             EventKind::Issue,
             EventKind::Comment,
             EventKind::Review,

@@ -1,6 +1,6 @@
 //! Subscription usage (PROTO-23, PROTO-24): `HGL_USAGE` keeps the newest record per login,
 //! compared on `observed_at`; each record that wins its key also goes to `hgl.usage.<key>`
-//! on `HGL_USAGE_LOG`, the history.
+//! on `HGL_USAGE_LOG`, the history, with an E2 sidecar on `HGL_EVENTS`.
 
 use std::collections::BTreeMap;
 
@@ -58,10 +58,16 @@ impl Bus {
                         && let Some(old_at) = parse_stamp(&old.observed_at)
                         && Some(old_at) >= new_at
                     {
-                        if Some(old_at) == new_at && !self.usage_in_history(&old).await? {
-                            // The history missed it (a stop between the two writes):
-                            // send the held record now.
-                            self.usage_history(&old, e.value.to_vec()).await?;
+                        if Some(old_at) == new_at {
+                            if !self.usage_in_history(&old).await? {
+                                // The history missed it (a stop between the two writes):
+                                // send the held record now.
+                                self.usage_history(&old, e.value.to_vec()).await?;
+                            }
+                            self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(
+                                &old,
+                            ))
+                            .await;
                         }
                         return Ok(UsagePut::Stale {
                             host: old.host,
@@ -105,9 +111,12 @@ impl Bus {
         let Some(revision) = revision else {
             return Err(conflict(&key, 0));
         };
+        let history_seq = self.usage_history(rec, value).await?;
+        self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(rec))
+            .await;
         Ok(UsagePut::Written {
             revision,
-            history_seq: self.usage_history(rec, value).await?,
+            history_seq,
         })
     }
 
@@ -223,7 +232,14 @@ impl Bus {
                 .expected_last_subject_sequence(expected);
             match self.publish_usage(&subject, publish, Some(expected)).await {
                 Err(BusError::Conflict { .. }) => tokio::time::sleep(backoff(attempt)).await,
-                r => return r,
+                Ok(seq) => {
+                    self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_refusal(
+                        turn_id, event,
+                    ))
+                    .await;
+                    return Ok(seq);
+                }
+                Err(e) => return Err(e),
             }
         }
         Err(conflict(&subject, 0))

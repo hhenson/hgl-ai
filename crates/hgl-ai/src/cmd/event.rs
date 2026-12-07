@@ -1,5 +1,5 @@
 //! Read hub events (design/components/hub.md §2, §6): one subject per kind on
-//! `HGL_EVENTS`, no receiver. The producers come with E2 (hgl-ai#1007).
+//! `HGL_EVENTS`, no receiver. E2 (hgl-ai#1007) publishes beside today's notes and records.
 use super::{Ctx, EXIT_OK};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS};
