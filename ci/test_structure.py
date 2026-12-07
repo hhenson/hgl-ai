@@ -276,6 +276,16 @@ class StructureTest(unittest.TestCase):
             self.assertEqual(found, paths, text)
             self.assertGreater(end, 0, text)
 
+    def test_an_edge_from_forge_is_refused_once_none_is_baselined(self):
+        self.write("crates/gh/src/forge/a.rs", PARSER + "pub fn bad() { crate::gate::gate(); }\n")
+        self.assertFails("forge>gate: edge counted 1 with no baseline entry (crates/gh/src/forge->crates/gh/src/gate)")
+        self.baseline({
+            ("link-header", "crates/gh/src/forge/a.rs"): (1, "parser a"),
+            ("link-header", "crates/gh/src/forge/b.rs"): (1, "parser b"),
+            ("edge", "forge>gate"): (1, "back edge"),
+        })
+        self.assertFails("edge: total 1 rises above 0 at the merge base")
+
     def test_a_module_without_a_group_fails(self):
         self.write("crates/gh/src/lib.rs", "pub mod forge;\npub mod gate;\npub mod coord;\npub mod bump;\npub mod new;\n")
         self.write("crates/gh/src/new.rs", "pub fn new() {}\n")
@@ -327,6 +337,20 @@ class StructureTest(unittest.TestCase):
         self.move("crates/gh/src/gate.rs", "crates/forge/src/gate.rs")
         self.write("crates/gh/src/lib.rs", "pub mod forge;\npub mod coord;\npub mod bump;\n")
         self.assertFails("entry crates/gh/src/gate.rs is left for a path this change removed")
+
+    def test_forge_crate_providers_and_gh_bounds_follow_crate1(self):
+        self.write("crates/forge/src/lib.rs", "pub mod forge;\n")
+        self.write(
+            "crates/forge/src/forge.rs",
+            "pub mod github;\n#[cfg(any(test, feature = \"test-util\"))]\npub mod fake;\n"
+            "pub fn run<G: Gh>(_g: &G) {}\n",
+        )
+        self.write(
+            "crates/forge/src/forge/github.rs",
+            "pub fn f<G: Gh>(_g: &G) { let _ = ForgeProvider::Github; }\n",
+        )
+        self.write("crates/forge/src/forge/fake.rs", PARSER)
+        self.assertPasses()
 
 
 

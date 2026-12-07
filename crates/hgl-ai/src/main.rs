@@ -42,6 +42,10 @@ enum Command {
     },
     /// Read hub events (`HGL_EVENTS`).
     Event(cmd::event::Args),
+    /// Run the ticks-only scheduler service on the hub host.
+    Scheduler(cmd::scheduler::Args),
+    /// Manage and trigger registered schedules.
+    Schedule(cmd::schedule::Args),
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltProbe {
@@ -97,6 +101,8 @@ enum Command {
     Note(cmd::note::Args),
     /// Read and write shared state.
     State(cmd::state::Args),
+    /// Capability rows on the hub: set, unset and list them.
+    Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,
     /// The dispatch hold: seats that get no notes and start no turns until it clears.
@@ -109,6 +115,8 @@ enum Command {
     Cap(cmd::cap::Args),
     /// GitHub services and gates.
     Gh(cmd::gh::Args),
+    /// The operator's open landing requests.
+    Land(cmd::land::Args),
     /// Ask the owner a question; prints its id.
     Ask(Box<cmd::owner::AskArgs>),
     /// Owner threads: list, show, reply, withdraw.
@@ -133,6 +141,8 @@ enum Command {
     Build(cmd::build::Args),
     /// Manage pre-check rules, record judgement runs and report results.
     Precheck(cmd::precheck::Args),
+    /// Back-tests: replay recorded history to a model binding and score its answers.
+    Backtest(cmd::backtest::Args),
     /// The builder service and the fleet's builders.
     Builder(cmd::builder::Args),
     /// Direct LAN paths to peers: resolve, and the ssh ProxyCommand.
@@ -345,17 +355,21 @@ fn dispatch(
             Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some()))
         }
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
+        Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
+        Command::Schedule(a) => Box::pin(cmd::schedule::run(ctx, a)),
         Command::Seat(a) => Box::pin(cmd::seat::run(ctx, a)),
         Command::Agent(a) => Box::pin(cmd::agent::run(ctx, a)),
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),
         Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
+        Command::Fleet(a) => Box::pin(cmd::fleet::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),
         Command::Work(a) => Box::pin(cmd::work::run(ctx, a)),
         Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),
         Command::Gh(a) => cmd::gh::run(ctx, a),
+        Command::Land(a) => Box::pin(cmd::land::run(ctx, a)),
         Command::Ask(a) => Box::pin(cmd::owner::ask(ctx, *a)),
         Command::Thread(a) => Box::pin(cmd::owner::thread(ctx, a)),
         Command::Status(a) => Box::pin(cmd::owner::status(ctx, a)),
@@ -368,6 +382,7 @@ fn dispatch(
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
         Command::Build(a) => Box::pin(cmd::build::run(ctx, a)),
         Command::Precheck(a) => Box::pin(cmd::precheck::run(ctx, a)),
+        Command::Backtest(a) => Box::pin(cmd::backtest::run(ctx, a)),
         Command::Builder(a) => Box::pin(cmd::builder::run(ctx, a, notify_socket)),
         Command::Lan(a) => Box::pin(cmd::lan::run(ctx, a)),
     }

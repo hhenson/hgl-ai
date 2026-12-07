@@ -60,6 +60,7 @@ async fn roles_hold_and_seats_cannot_speak_as_the_owner() {
         buckets: vec![],
         limit_reached: None,
         unparsed: vec![],
+        replaced_by: None,
     };
     assert!(matches!(
         seat_bus.usage_put(&usage).await.unwrap(),

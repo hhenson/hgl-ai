@@ -596,6 +596,9 @@ async fn confirming_a_lease_during_a_hub_outage_is_unreachable() {
         .await
         .unwrap();
     h.kill();
+    // The dead hub answers nothing: the request waits out the client's own 10s timeout,
+    // here on virtual time (hgl-ai#1257, #305).
+    tokio::time::pause();
     let r = lock.confirm("recording the merge").await;
     assert!(
         matches!(r, Err(Error::Bus(hgl_ai_bus::BusError::Unreachable { .. }))),
@@ -615,6 +618,9 @@ async fn an_unanswered_fenced_write_is_the_hub_unreachable() {
         .unwrap();
     let p = crate::progress::Progress::intent(HEAD);
     h.kill();
+    // Each request to the dead hub waits out the client's own 10s timeout: virtual time
+    // runs those out at once (hgl-ai#1257, #305).
+    tokio::time::pause();
     let r = crate::progress::write(&b, &lock, "alpha", 7, &p).await;
     assert!(
         matches!(r, Err(Error::Bus(hgl_ai_bus::BusError::Unreachable { .. }))),

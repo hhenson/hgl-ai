@@ -86,8 +86,13 @@ pub struct Lane {
     /// Local directory of this lane's build logs.
     pub logs: PathBuf,
     busy: AtomicU32,
-    /// The startup cleanup of leftover job directories is done; no job is taken before.
+    /// The cleanup of leftover job directories and cache slots ran once; no job is taken
+    /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
+    swept: AtomicBool,
+    /// The leftovers are gone: no more cleanup passes.
     cleaned: AtomicBool,
+    /// Why the last cleanup pass failed, for the record.
+    leftovers: Mutex<Option<String>>,
     gate: Mutex<Gate>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
@@ -133,7 +138,9 @@ impl Lane {
             conn: None,
             kick: None,
             busy: AtomicU32::new(0),
+            swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
+            leftovers: Mutex::new(None),
             gate: Mutex::new(Gate::Active),
             probe: Mutex::new(Probe::default()),
             stale: Mutex::new(Vec::new()),
@@ -314,7 +321,10 @@ impl Lane {
             proxy: self.proxy.clone(),
             reachable: self.reachable(),
             reason: if self.reachable() {
-                None
+                self.leftovers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
             } else {
                 self.conn.as_ref().and_then(|c| c.reason())
             },
@@ -348,7 +358,8 @@ pub struct Settings {
     pub clone_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
     pub toolchains: Vec<String>,
     pub heartbeat: Duration,
-    /// Why the startup probe was denied. Gate builds stop before the recipe (BUILD-15).
+    /// Why the startup probe was denied (BUILD-15). With a denial no lane starts
+    /// ([`require_builder_role`], BUILD-16).
     pub verdict_write_denial: Option<String>,
     /// Asks GitHub whether a pull request is merged or closed, so its verdict keys may go;
     /// `None`: they go only by age.
@@ -414,6 +425,8 @@ pub async fn serve_with(
     mut handover: watch::Receiver<bool>,
     drain: watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
+    // Before any lease, executor or write (BUILD-16).
+    require_builder_role(settings.verdict_write_denial.as_deref())?;
     let (deadline_tx, deadline) = watch::channel(Handing::No);
     let announce = {
         let (bus, timeout) = (bus.clone(), settings.handover_timeout);
@@ -515,8 +528,20 @@ pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platf
 pub enum ServiceError {
     #[error(transparent)]
     Bus(#[from] hgl_ai_bus::BusError),
+    /// The hub user may not write `HGL_VERDICTS` (docs/build.md BUILD-16).
+    #[error("no lane starts without the `builder` hub role: {0}")]
+    NoBuilderRole(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// BUILD-16: a lane serves only with a hub user that may write `HGL_VERDICTS`, the probe
+/// of BUILD-15 (`denial`, `None` when it passed). A hub with one shared token passes.
+pub fn require_builder_role(denial: Option<&str>) -> Result<(), ServiceError> {
+    match denial {
+        Some(reason) => Err(ServiceError::NoBuilderRole(reason.to_string())),
+        None => Ok(()),
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -737,31 +762,34 @@ async fn lane_loop(
                     }
                 }
                 if recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
-                    // Leftovers of an earlier run of this builder, before any job is taken.
+                    // Leftovers of an earlier run of this builder. Jobs wait for the first
+                    // pass only: a leftover that cannot be removed (a file a stray process
+                    // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
                     let l = lane.clone();
-                    match blocking(move || -> Result<(), crate::exec::HostError> {
-                        // An outgoing builder's job directories are live (hgl-ai#1122); it
-                        // adds none while this holds the gate.
-                        let io = |e: std::io::Error| {
-                            crate::exec::HostError::Failed(format!(
-                                "this host's running builds: {e}"
-                            ))
-                        };
-                        let _gate = l.runs.gate().map_err(io)?;
-                        let keep = l.runs.others().map_err(io)?.dirs;
-                        l.exec.clean_all(&keep)?;
-                        if let Some(cache) = &l.cargo_cache {
-                            cache.clean(l.exec.as_ref())?;
+                    let done = blocking(move || clean_leftovers(&l)).await;
+                    let why = done.as_ref().err().map(|e| {
+                        hgl_ai_proto::redact::single_line(
+                            &format!("leftovers not cleaned up: {e:?}"),
+                            200,
+                        )
+                    });
+                    let was = std::mem::replace(
+                        &mut *lane.leftovers.lock().unwrap_or_else(|e| e.into_inner()),
+                        why.clone(),
+                    );
+                    match why {
+                        None => {
+                            lane.cleaned.store(true, Ordering::SeqCst);
+                            if was.is_some() {
+                                tracing::info!(builder = %lane.label, "leftovers cleaned up");
+                            }
                         }
-                        Ok(())
-                    })
-                    .await
-                    {
-                        Ok(()) => lane.cleaned.store(true, Ordering::SeqCst),
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "startup cleanup: {e:?}; no job is taken until it is done")
+                        Some(why) if was.as_ref() != Some(&why) => {
+                            tracing::warn!(builder = %lane.label, "{why}; jobs are taken meanwhile and the cleanup retried each heartbeat")
                         }
+                        Some(_) => {}
                     }
+                    lane.swept.store(true, Ordering::SeqCst);
                 } else if reachable
                     && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
                 {
@@ -779,9 +807,7 @@ async fn lane_loop(
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                     }
                 }
-                if settings.verdict_write_denial.is_none()
-                    && beat.is_multiple_of(VERDICT_SWEEP_EVERY)
-                {
+                if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
                     let now = chrono::Utc::now().timestamp();
                     let age = VERDICT_KEEP_DAYS * 86_400;
                     match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
@@ -855,7 +881,7 @@ async fn lane_loop(
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes.
         let open = lane.power_awake.load(Ordering::SeqCst)
-            && lane.cleaned.load(Ordering::SeqCst)
+            && lane.swept.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
             && lane.reachable()
             && lane.load() < lane.slots;
@@ -886,7 +912,6 @@ async fn lane_loop(
                 // `landed` or `closed`: a hint, never proof (notes are not authenticated,
                 // hgl-ai#16). Cleanup requires GitHub to confirm the pull request ended.
                 if d.note.kind.ends_task()
-                    && settings.verdict_write_denial.is_none()
                     && let (Some(ended), Some(repo)) = (&settings.pr_ended, d.note.repo.as_deref())
                     && d.note.issue > 0
                 {
@@ -1017,18 +1042,7 @@ async fn lane_loop(
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
                 let published = match &out {
-                    JobOutcome::Publish(s) => {
-                        finish(
-                            &bus,
-                            &lane,
-                            &job,
-                            s,
-                            &cancel,
-                            d.seq,
-                            settings.verdict_write_denial.is_none(),
-                        )
-                        .await
-                    }
+                    JobOutcome::Publish(s) => finish(&bus, &lane, &job, s, &cancel, d.seq).await,
                     JobOutcome::Done => true,
                     JobOutcome::Retry => false,
                 };
@@ -1346,6 +1360,23 @@ async fn retry_stale(lane: &Arc<Lane>) {
     }
 }
 
+/// One pass over the leftovers of an earlier run of this builder: the job directories no
+/// process of the lane uses, then the cache slots ([`Cache::clean`]). A pass may run beside
+/// this process's builds: it keeps every job directory recorded in use, and holds the
+/// registry's gate so none is added meanwhile (an outgoing builder's too, hgl-ai#1122).
+fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
+    let io = |e: std::io::Error| HostError::Failed(format!("this host's running builds: {e}"));
+    let jobs = lane.runs.gate().map_err(io).and_then(|_gate| {
+        let keep = lane.runs.in_use().map_err(io)?;
+        lane.exec.clean_all(&keep)
+    });
+    let cache = match &lane.cargo_cache {
+        Some(cache) => cache.clean(lane.exec.as_ref()),
+        None => Ok(()),
+    };
+    jobs.and(cache)
+}
+
 /// Until the lane's remote is reachable; `false` when cancelled first.
 async fn wait_reachable(lane: &Lane, cancel: &Cancel) -> bool {
     let Some(conn) = &lane.conn else { return true };
@@ -1475,11 +1506,6 @@ async fn execute_job(
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
     let expected_recipe = s0.recipe_rev.take();
-    if job.verdict.is_some()
-        && let Some(reason) = &settings.verdict_write_denial
-    {
-        return Some(driver::not_run(s0, reason));
-    }
     let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -1541,7 +1567,7 @@ async fn execute_job(
             c.id = format!("{}-r1", job.id);
         }
         let ex = lane.exec.clone();
-        let cache = lane.cargo_cache.clone().filter(|_| !retried);
+        let cache = lane.cargo_cache.clone().filter(|_| !retried && !job.cold);
         let (live, run) = (lane.runs.clone(), run.clone());
         let change = hgl_ai_proto::build::change_key(job.issue, &job.head);
         let (prepared, lease) = blocking(move || {
@@ -1865,7 +1891,6 @@ async fn finish(
     s: &Summary,
     cancel: &Cancel,
     seq: u64,
-    verdicts: bool,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
     if let Err(e) = store::write_builder_final(&dir, s, seq) {
@@ -1878,8 +1903,7 @@ async fn finish(
             s.reason.as_deref(),
             Some(store::CANCELLED | store::ABANDONED)
         );
-    // A hub user that may not write verdicts does not try (the run says why).
-    let mut verdict_kept = job.verdict.is_none() || !verdicts;
+    let mut verdict_kept = job.verdict.is_none();
     let mut to = vec![job.reply_to.clone()];
     to.extend(job.notify.clone());
     let mut pause = Duration::from_secs(1);

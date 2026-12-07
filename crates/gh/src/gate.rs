@@ -40,19 +40,13 @@ use serde_json::Value;
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::Gh;
-use crate::forge::{self, Forge, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
+use crate::forge::{self, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
 pub use crate::forge::{
-    CheckRun, PrFile, PullRequest as Pr,
+    ChangedPath, CheckRun, FileList, PrFile, PullRequest as Pr,
     github::{commit_statuses, compare_files, latest_checks, pr_files},
 };
-
-/// Files of a comparison for gate overlap checks; `whole == false` when the provider
-/// reported the comparison incomplete.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FileList {
-    pub files: Vec<String>,
-    pub whole: bool,
-}
+/// The provider that serves a repository, for the gate group's own reads (the pre-check).
+pub(crate) use crate::forge::{Forge, for_repo as provider};
 use crate::guard::Guard;
 use crate::intent::{self, Change, Lander};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -234,7 +228,7 @@ pub enum Need {
     ReceiptCarry,
 }
 
-pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
+pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
 
 /// The controller's options for the requested head.
 #[derive(Debug, Clone, Copy, Default)]
@@ -2007,9 +2001,60 @@ pub async fn evaluate_with_forge<F: Forge>(
     if let Err(Error::Unsupported(ref op)) = result
         && let Some(b) = bus
     {
-        forge::alert_unsupported_once(s, b, repo, number, asked, op).await;
+        alert_unsupported_once(s, b, repo, number, asked, op).await;
     }
     result
+}
+
+/// Emit one deduplicated controller alert when a provider cannot satisfy a required
+/// operation (FORGE-2). Best-effort: bus errors are logged and never mask the refusal.
+pub(crate) async fn alert_unsupported_once(
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    op: &str,
+) {
+    let op_clean = hgl_ai_proto::redact::single_line(op.trim(), 120);
+    let op_id: String = op_clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let repo_key = s.repo_name(repo);
+    let head_key = head.to_ascii_lowercase();
+    let id = format!("forge-unsupported/{repo_key}/{number}/{head_key}/{op_id}");
+    match bus.retained_note(Some(&s.controller), 1, &id).await {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking retained alert: {e}");
+            return;
+        }
+    }
+    let mut note = hgl_ai_proto::Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{}] Alert: forge cannot satisfy {op_clean} for {repo_key}#{number} at {}; landing stopped.",
+            s.controller_runtime,
+            short(head),
+        ),
+    );
+    note.repo = Some(repo_key);
+    note.issue = number;
+    note.head = Some(head.to_owned());
+    if let Err(e) = bus.send_with_id(&note, &id).await {
+        tracing::warn!("sending alert: {e}");
+    }
 }
 
 /// Evaluate a train car or candidate without changing the forge. Reviews and checks
@@ -2275,7 +2320,7 @@ async fn evaluate_with<F: Forge>(
                 if let Some(outcome) = recheck_tier(forge, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
                 }
-                let g = Guard::new(bus, lock);
+                let g = Guard::new(bus, lock.map(|l| l as _));
                 let res = match g
                     .check(&format!("updating branch for {repo}#{number}"))
                     .await
@@ -2403,7 +2448,7 @@ async fn merge_step<F: Forge>(
     lock: Option<&LandLock>,
 ) -> Result<Outcome> {
     let head = pr.head.as_str();
-    let g = Guard::new(bus, lock);
+    let g = Guard::new(bus, lock.map(|l| l as _));
     let held = |until: &str| Ok(intent::held(repo, number, head, until));
     let change = async |c: &Change| -> Result<()> {
         match (bus, lock) {

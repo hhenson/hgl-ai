@@ -15,6 +15,7 @@ pub mod forge_install;
 pub mod github;
 pub mod lan;
 pub mod release;
+pub mod scheduler;
 pub mod turns;
 mod work_labels;
 pub use work_labels::{WorkLabel, WorkLabels};
@@ -40,6 +41,7 @@ pub use forge_install::{
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};
+pub use scheduler::{ScheduleEntry, Scheduler};
 pub use turns::Turns;
 
 #[derive(Debug, thiserror::Error)]
@@ -179,6 +181,9 @@ pub struct Config {
     /// Direct LAN paths to peers (hgl-ai#1159); read alone by `hgl-ai lan`.
     #[serde(default, skip_serializing_if = "lan::Lan::is_default")]
     pub lan: lan::Lan,
+    /// Configured schedules owned by the scheduler service (hgl-ai#1018).
+    #[serde(default, skip_serializing_if = "Scheduler::is_default")]
+    pub scheduler: Scheduler,
 }
 
 /// One deployment value the configuration file does not set, found by
@@ -202,6 +207,9 @@ pub struct Bridge {
     pub work: WorkMode,
     /// The largest file a bridge commit takes, in bytes; a bigger one refuses the commit.
     pub max_file_bytes: u64,
+    /// Passing causes a failed run is retried for (hgl-ai#1023, seats.md 6). Nothing
+    /// outside this table is retried.
+    pub retry: Vec<RetryRule>,
 }
 
 impl Default for Bridge {
@@ -209,6 +217,7 @@ impl Default for Bridge {
         Bridge {
             work: WorkMode::default(),
             max_file_bytes: 5_000_000,
+            retry: Vec::new(),
         }
     }
 }
@@ -216,6 +225,41 @@ impl Default for Bridge {
 impl Bridge {
     fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// The rule for `cause`, if the table writes one.
+    pub fn retry_rule(&self, cause: RetryCause) -> Option<&RetryRule> {
+        self.retry.iter().find(|rule| rule.cause == cause)
+    }
+}
+
+/// A passing cause of a failed run that the bridge retries by written rule
+/// (hgl-ai#1023, seats.md 6): a network error, a vendor's short rate limit, or a runtime
+/// that could not be started this time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RetryCause {
+    Network,
+    RateLimit,
+    Spawn,
+}
+
+/// One `[[bridge.retry]]` row: its cause, the retries it allows after the first attempt,
+/// and the wait before each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryRule {
+    pub cause: RetryCause,
+    /// Retries after the first attempt: 1 to 10.
+    pub count: u32,
+    /// A duration such as `30s`, `5m`; more than zero, at most 1h.
+    pub wait: String,
+}
+
+impl RetryRule {
+    /// The rule's wait, validated by [`Config::validate`].
+    pub fn wait(&self) -> Duration {
+        parse_duration(&self.wait).expect("validated")
     }
 }
 
@@ -552,6 +596,8 @@ pub struct Github {
     pub hygiene_lines: Vec<String>,
     #[serde(default = "github::gates")]
     pub gate: BTreeMap<String, RepoGate>,
+    /// Submodule pins to automate. Empty by default, so an omitted configuration opens no
+    /// pin pull requests.
     #[serde(default = "github::pins")]
     pub pins: Vec<Pin>,
     /// Title and branch (after `branch_prefix`) of a pin pull request; `{sha8}` is replaced.
@@ -585,6 +631,12 @@ pub struct Github {
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_token_file: Option<String>,
+    /// The read token file of each forge profile, keyed by `[forge.profiles.<id>]` id,
+    /// mode 0600 (`[github.profile_tokens]`, hgl-ai#1220). Kept out of `[forge]`, which
+    /// stays free of credentials. A GitHub profile without an entry uses `token_file`; a
+    /// Forgejo profile serving a repository needs one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile_tokens: BTreeMap<String, String>,
     /// Delegate agent-initiated landings to the fixed, separately installed sudo helper.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landing_via_sudo: bool,
@@ -742,6 +794,7 @@ impl Default for Github {
             web_url: String::new(),
             token_file: None,
             merge_token_file: None,
+            profile_tokens: BTreeMap::new(),
             landing_via_sudo: false,
             legacy_presence: LegacyGithubPresence::default(),
         }
@@ -778,6 +831,10 @@ pub struct Profile {
     pub env_file: Option<String>,
     #[serde(default)]
     pub config_dir: Option<String>,
+    /// A private file holding one `CLAUDE_CODE_OAUTH_TOKEN` for a native-family seat
+    /// whose host has no login keychain (a macOS daemon, hgl-ai#1260).
+    #[serde(default)]
+    pub oauth_token_file: Option<String>,
 }
 
 /// A runtime and model choice: either a pinned `model` or a `family` + `tier`.
@@ -1169,6 +1226,7 @@ impl Config {
             builder: Builder::default(),
             bridge: Bridge::default(),
             lan: lan::Lan::default(),
+            scheduler: Scheduler::default(),
         }
     }
 
@@ -1251,6 +1309,29 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
         self.power.grace()?;
+        for (i, rule) in self.bridge.retry.iter().enumerate() {
+            if !(1..=10).contains(&rule.count) {
+                return Err(ConfigError::Invalid(format!(
+                    "bridge.retry[{i}].count: 1 to 10 retries"
+                )));
+            }
+            match parse_duration(&rule.wait) {
+                Some(wait) if !wait.is_zero() && wait <= Duration::from_secs(3600) => {}
+                _ => {
+                    return Err(ConfigError::Invalid(format!(
+                        "bridge.retry[{i}].wait: a duration above zero and at most 1h"
+                    )));
+                }
+            }
+        }
+        let mut causes = std::collections::BTreeSet::new();
+        for rule in &self.bridge.retry {
+            if !causes.insert(rule.cause) {
+                return Err(ConfigError::Invalid(
+                    "bridge.retry: one rule per cause".into(),
+                ));
+            }
+        }
         if self.node_policy().main_node && self.power.can_sleep {
             return Err(ConfigError::Invalid(
                 "main node cannot declare power.can_sleep".into(),
@@ -1285,10 +1366,10 @@ impl Config {
                     "invalid profile name or runtime".into(),
                 ));
             }
-            match (&profile.env_file, &profile.config_dir) {
-                (Some(path), None) if !path.trim().is_empty() && profile.family.is_some() => {},
-                (None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
-                _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file or config_dir and a matching family".into())),
+            match (&profile.env_file, &profile.config_dir, &profile.oauth_token_file) {
+                (Some(path), None, None) if !path.trim().is_empty() && profile.family.is_some() => {},
+                (None, Some(path), None) | (None, None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
+                _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file, config_dir or oauth_token_file and a matching family".into())),
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
@@ -1316,6 +1397,7 @@ impl Config {
             }
         }
         self.turns.validate().map_err(ConfigError::Invalid)?;
+        self.scheduler.validate()?;
         fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {
@@ -1825,6 +1907,66 @@ runtime = "agy"
 model = "claude-test-frontier-high"
 "#;
 
+    /// hgl-ai#1023 (R2, seats.md 6): the only retries are the written passing causes,
+    /// each with its count and wait.
+    #[test]
+    fn bridge_retry_rules_are_written_per_cause_and_bounded() {
+        let cfg: Config = toml::from_str(
+            r#"
+host = "build-1"
+[[bridge.retry]]
+cause = "network"
+count = 2
+wait = "30s"
+[[bridge.retry]]
+cause = "rate-limit"
+count = 1
+wait = "5m"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let network = cfg.bridge.retry_rule(RetryCause::Network).unwrap();
+        assert_eq!(
+            (network.count, network.wait()),
+            (2, Duration::from_secs(30))
+        );
+        let rate = cfg.bridge.retry_rule(RetryCause::RateLimit).unwrap();
+        assert_eq!((rate.count, rate.wait()), (1, Duration::from_secs(300)));
+        assert!(cfg.bridge.retry_rule(RetryCause::Spawn).is_none());
+
+        for (cause, count, wait) in [
+            ("network", 0, "30s"),
+            ("network", 11, "30s"),
+            ("network", 1, "0s"),
+            ("network", 1, "2h"),
+            ("network", 1, "soon"),
+            ("crash", 1, "30s"),
+        ] {
+            let text = format!(
+                "host = \"build-1\"\n[[bridge.retry]]\ncause = \"{cause}\"\ncount = {count}\nwait = \"{wait}\"\n"
+            );
+            let parsed: std::result::Result<Config, _> = toml::from_str(&text);
+            let ok = parsed.is_ok_and(|c| c.validate().is_ok());
+            assert!(!ok, "{cause} {count} {wait}");
+        }
+        let duplicate: Config = toml::from_str(
+            r#"
+host = "build-1"
+[[bridge.retry]]
+cause = "network"
+count = 1
+wait = "30s"
+[[bridge.retry]]
+cause = "network"
+count = 2
+wait = "60s"
+"#,
+        )
+        .unwrap();
+        assert!(duplicate.validate().is_err(), "one rule per cause");
+    }
+
     #[test]
     fn provider_binding_uses_profile_family() {
         let cfg: Config = toml::from_str(
@@ -1861,6 +2003,10 @@ model = "deepseek-flash[1m]"
             "runtime = \"claude\"",
             "runtime = \"claude\"\nconfig_dir = \"/state\"\nfamily = \"gpt\"",
             "runtime = \"claude\"\nconfig_dir = \"/state\"\nenv_file = \"/env\"",
+            "runtime = \"claude\"\noauth_token_file = \"/t\"\nconfig_dir = \"/state\"",
+            "runtime = \"claude\"\noauth_token_file = \"/t\"\nenv_file = \"/env\"\nfamily = \"vendor\"",
+            "runtime = \"claude\"\noauth_token_file = \"/t\"\nfamily = \"gpt\"",
+            "runtime = \"claude\"\noauth_token_file = \" \"",
             "runtime = \"codex\"\nconfig_dir = \"/state\"",
         ] {
             let cfg: Config =
@@ -2399,7 +2545,14 @@ model = "gpt-6.2-sol"
             |g| {
                 g.gate.entry("Alpha".into()).or_default();
             },
-            |g| g.pins[0].repo = Some("Alpha".into()),
+            |g| {
+                g.pins.push(Pin {
+                    path: "a".into(),
+                    repo: Some("Alpha".into()),
+                    from: None,
+                    submodule: None,
+                });
+            },
             |g| g.release.repo = "Alpha".into(),
             |g| g.tap.repo = "Alpha".into(),
             |g| g.tap.source_repo = "Alpha".into(),
@@ -2442,6 +2595,7 @@ model = "gpt-6.2-sol"
         assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
         assert_eq!(c.github.review_bot, "chatgpt-codex-connector");
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
+        assert!(c.github.pins.is_empty());
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(
             !text.contains("review_bot") && text.contains("pins"),
@@ -2538,7 +2692,9 @@ anchor = "x"
         let reloaded: Config = toml::from_str(&saved).unwrap();
         assert_eq!(reloaded.github, cfg.github);
         assert!(
-            saved.contains("pin_branch") && saved.contains("pins") && saved.contains("tier3_paths")
+            saved.contains("pin_branch")
+                && saved.contains("pins = []")
+                && saved.contains("tier3_paths")
         );
     }
 

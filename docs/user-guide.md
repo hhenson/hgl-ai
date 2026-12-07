@@ -342,7 +342,7 @@ flowchart LR
 | Implementation | Implementor | A `codex/` branch and a pull request. |
 | Ready | Implementor | A `Ready` comment with the exact commit, and `pr-ready`. |
 | Review | Review bot, then a reviewer | A `tier-N` label and review comments. Findings come back as `Sent back`. |
-| Landing | Controller and the gate | The merge and a `Landed` comment. Wrapper pins are updated where needed. The task's directory is removed. |
+| Landing | Controller and the gate | The merge and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |
 
 What you decide: priorities, `needs-owner` questions, and release tags. On
@@ -420,14 +420,15 @@ Never run `gh release create` by hand. If a run fails, see
 | Mac client reinstall fails at `launchctl bootstrap` | Reported in #372 (open) | Preview with `--print-root-steps`; see the issue. |
 | Command exits 10 | Hub unreachable | Check the network and hub service (`hgl-ai server status`). Retry. |
 | New seat does nothing | Bridge not restarted | Restart the bridge, see [Seats](#4-seats). |
-| `FAIL cli ...` | CLI missing or not signed in | `claude auth login`, `codex login`, or run `agy` once, as the seat user. |
+| `FAIL cli ...` | CLI missing or not signed in | `claude auth login`, `codex login`, or run `agy` once (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` on macOS), as the seat user. |
 | A Mac CLI shows "not signed in" but works for you | Sign-in is only in a keychain | Give that account a file or environment sign-in, or do not use that runtime there. |
 | `warn skill ... outdated` | Program upgraded | Rerun `hgl-ai client install`. |
 | `FAIL codex profile` or `codex config` | Codex CLI cannot apply the turn's permissions | Update the CLI or fix its `config.toml`. |
 | Services stop at logout (Linux) | Lingering off | `loginctl enable-linger`. |
 | Assigned work does not start | Low disk, `drain` mode, or no such seat live | Check `hgl-ai hosts` and `hgl-ai state get mode`. The bridge tells the controller about low disk and drain. |
 | `blocked` note naming a task directory | Its branch diverged or has conflicting local changes | Sort out the named files; the notes are retried. |
-| `[bridge] Dead letter:` | A note failed five times | Fix the stated cause, then `hgl-ai note resend --seat SEAT --seq N` (or `--since STAMP` for every dead letter since then). Under `single_user` intake, run it on the original sender's host: a resend signed with another host's key prints as sent, but the receiving bridge refuses it. |
+| A `failed` event | A run crashed or hit its memory or time limit | Read its task, note, ending and progress in the controller's batch, then answer: run the task again, move it to another seat, or block it. Only a passing cause listed in `[[bridge.retry]]` is retried. |
+| A note was dropped at once | The turn could never start (missing CLI, command line too long) | Fix the stated cause; the controller's notice names the notes. |
 | Seat switched model | Quota used up; fallback binding | `hgl-ai usage show`. It returns after the cooldown (1 h by default). |
 | Build reports `not-run` | Missing recipe, tool or SDK | Add the tool, set `[builder.sdk]`, or import the recipe. |
 | A landed recipe change has no effect | The recipe is for another repository (#702) | An admin imports it. |

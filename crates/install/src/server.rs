@@ -368,6 +368,13 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
                     &users::cred_path(&cdir, SLACK_USER),
                 )?;
             }
+            creds.scheduler = Some(ensure_user(
+                sys,
+                &mut reg,
+                SCHEDULER_USER,
+                Role::Scheduler,
+                &users::cred_path(&cdir, SCHEDULER_USER),
+            )?);
             reg.save(sys, &data_dir)?;
             sys.say(&format!(
                 "auth: {} hub users ({})",
@@ -445,6 +452,15 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
         done(
             sys,
             &format!("service: {} started", service_name(sys, Service::Coord)),
+        );
+    }
+    {
+        let spec = Spec::hgl_ai(Service::Scheduler, sys, &data_dir)
+            .with_credential(creds.scheduler.as_deref());
+        service::install(sys, &spec)?;
+        done(
+            sys,
+            &format!("service: {} started", service_name(sys, Service::Scheduler)),
         );
     }
     if o.console {
@@ -525,12 +541,15 @@ pub const CONSOLE_USER: &str = "console";
 /// The hub user name the console's page reads the telemetry as.
 pub const VIEWER_USER: &str = "viewer";
 pub const SLACK_USER: &str = "slack";
+/// The hub user name of the scheduler service (hgl-ai#1018).
+pub const SCHEDULER_USER: &str = "scheduler";
 
 #[derive(Default)]
 struct ServiceCreds {
     admin: Option<PathBuf>,
     coord: Option<PathBuf>,
     console: Option<PathBuf>,
+    scheduler: Option<PathBuf>,
     client_changed: bool,
 }
 
@@ -766,24 +785,17 @@ pub async fn user_add(
                     "copy {shown} to the controller host, readable only by the bridge service; there set [controller] credential_file = <copied file>"
                 ));
             }
+            if role == Role::Scheduler {
+                sys.say(&format!(
+                    "set HGL_AI_HUB_CREDENTIAL={shown} for the scheduler service (`hgl-ai scheduler run`)"
+                ));
+            }
             Some(cred)
         }
     };
     reg.save(sys, &data_dir)?;
     let applied = apply_users(sys, &cfg, &srv, &reg)?;
-    // TIMER-20: a new `call` user's `timer-<user>` consumer. A restarted hub provisions
-    // every consumer from the registry at start; a reload keeps the hub running, so make
-    // this user's now, as the hub's admin user (the one user who may create a consumer).
-    if role.is_call() && applied == UsersApplied::Reloaded {
-        let mut admin_cfg = cfg.clone();
-        let admin = format!("{}-admin", cfg.host);
-        admin_cfg.hub.token_file = users::cred_path(&env.config_dir(), &admin)
-            .display()
-            .to_string();
-        hub.provision_timer(&admin_cfg, &[name.to_string()])
-            .await
-            .map_err(Error::Bus)?;
-    }
+    let _ = hub;
     Ok(UserAdded {
         cred,
         hub_restarted: applied != UsersApplied::NotApplied,
@@ -823,10 +835,15 @@ fn service_name(sys: &dyn System, s: Service) -> String {
 
 /// The hub's services that are installed on this host, hub first.
 fn installed(sys: &dyn System) -> Vec<Service> {
-    [Service::Hub, Service::Coord, Service::Console]
-        .into_iter()
-        .filter(|&s| sys.exists(&service::unit_path(sys.env(), s)))
-        .collect()
+    [
+        Service::Hub,
+        Service::Scheduler,
+        Service::Coord,
+        Service::Console,
+    ]
+    .into_iter()
+    .filter(|&s| sys.exists(&service::unit_path(sys.env(), s)))
+    .collect()
 }
 
 pub fn start(sys: &dyn System) -> Result<()> {
@@ -859,7 +876,12 @@ pub fn status(sys: &dyn System) -> Result<bool> {
         return Ok(false);
     };
     let mut up = true;
-    for s in [Service::Hub, Service::Coord, Service::Console] {
+    for s in [
+        Service::Hub,
+        Service::Scheduler,
+        Service::Coord,
+        Service::Console,
+    ] {
         let st = service::state(sys, s);
         let text = match st {
             State::Running => "running",
@@ -890,7 +912,12 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         cfg.as_ref()
             .map_or("~/.local/share/hgl-ai", |c| c.paths.data_dir.as_str()),
     );
-    for s in [Service::Console, Service::Coord, Service::Hub] {
+    for s in [
+        Service::Console,
+        Service::Coord,
+        Service::Scheduler,
+        Service::Hub,
+    ] {
         if sys.exists(&service::unit_path(env, s)) {
             service::uninstall(sys, s)?;
             sys.say(&format!("{}: removed", s.short()));
@@ -990,7 +1017,7 @@ mod tests {
         assert_eq!(c.describe(), "hub user hub (seat)");
         assert_eq!(f.mode(&tok_path).unwrap(), 0o600);
         let creds = home.join(".config/hgl-ai/hub-users");
-        for n in ["hub-admin", "hub-coord", "console", "viewer"] {
+        for n in ["hub-admin", "hub-coord", "console", "scheduler", "viewer"] {
             assert_eq!(
                 f.mode(&creds.join(format!("{n}.cred"))).unwrap(),
                 0o600,
@@ -1012,6 +1039,7 @@ mod tests {
                 ("hub", Role::Seat),
                 ("hub-admin", Role::Admin),
                 ("hub-coord", Role::Coord),
+                ("scheduler", Role::Scheduler),
                 ("viewer", Role::Viewer)
             ]
         );
@@ -1337,20 +1365,11 @@ mod tests {
                 f.queries()
             );
 
-            // TIMER-20: a reloaded hub keeps running, so `user add` makes the new
-            // `call` user's consumer itself, as the admin user; a `seat` user is not a
-            // call registrant and gets nothing.
+            // Adding a coordinator or scheduler user reloads the hub with no per-user
+            // timer consumers (retired in hgl-ai#1018).
             user_add(&f, &hub, "coord", Role::Coord, None, false)
                 .await
                 .unwrap();
-            assert_eq!(&*hub.timer_users.borrow(), &["coord".to_string()]);
-            {
-                let creds = hub.creds.borrow();
-                assert!(
-                    creds.last().unwrap().ends_with("hub-users/hub-admin.cred"),
-                    "{creds:?}"
-                );
-            }
 
             // Signalled, but the hub does not serve the new file: not applied, and no
             // restart that would take it down.
@@ -1396,7 +1415,6 @@ mod tests {
                     .hub_restarted
             );
             assert_eq!(f.runs().last().unwrap(), restart, "{os:?}");
-            assert_eq!(&*hub.timer_users.borrow(), &["coord".to_string()]);
             f.serves.set(false);
             let err = user_add(&f, &hub, "e", Role::Seat, None, false)
                 .await

@@ -477,10 +477,10 @@ hgl-ai server user ...`).
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
-| `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
+| `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*` and the capability table `HGL_CAPS`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
-| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
-| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
+| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15); a builder starts only as this role (BUILD-16) |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS`; reads `HGL_TURNS` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
@@ -604,8 +604,8 @@ console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
 It lists held deliveries and owed ones (queued, deferred or running). The watchdog
 record only dates watchdog alerts and never authorizes discarding a delivery.
-Durable release decisions and pending dead-letter or cannot-start notices live
-separately in `HGL_STATE/inbox.release.>`, writable only by the dedicated
+Durable release decisions and pending cannot-start notices live separately in
+`HGL_STATE/inbox.release.>`, writable only by the dedicated
 `controller-bridge` hub role (`[controller] credential_file`) in both NKey hub layouts
 and always authenticated with an isolated Ed25519 NKey signature (including on legacy
 shared-token hubs). Only bridge processes serving a headless controller seat load
@@ -613,16 +613,17 @@ shared-token hubs). Only bridge processes serving a headless controller seat loa
 credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
 generation and updated with JetStream compare-and-set so a paused predecessor cannot
 overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
-in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so large dead-letter
-batches stay within the KV value limit and completed slots are purged via subject rollup
+in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so a large notice batch
+stays within the KV value limit and completed slots are purged via subject rollup
 to reclaim stream storage. Before a handled delivery leaves the watchdog record or
 is acknowledged or terminated, the bridge persists its release decision (and any pending
 notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
 delivery waits where no turn can start it. Both acknowledgements and terminations wait
 for consumer confirmation before clearing their decision; a failed or unconfirmed
 settlement keeps its decision pending for redelivery, restart, or ongoing consumer
-`ack_floor` reconciliation without running the note again. Dead-letter and cannot-start
-reasons stay distinct; each pending notice stays persisted across termination and
+`ack_floor` reconciliation without running the note again. A release record written before hgl-ai#1023
+may still name its former dead-letter reason: it is settled and its notice sent once.
+Cannot-start notices stay distinct; each pending notice stays persisted across termination and
 restart until publication is confirmed, reconciling prior publication against
 `HGL_NOTES` retention beyond the 24-hour duplicate window.
 Before a tick's acks, the record moves the batch to settling,
@@ -689,6 +690,24 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
 
 ## Multi-host and builders: clients
+
+### Builder credential
+
+A builder starts only with a hub user that may write `HGL_VERDICTS`: a `builder`
+user, or any client of a hub with one shared token (`docs/build.md` BUILD-16). With a
+seat's credential it exits at start and logs why; earlier versions served ordinary
+jobs and reported gate builds not run. `hgl-ai doctor`, as the builder's OS user,
+probes the credential `builder run` uses (`[builder] credential`, else `hub.token`)
+and fails `builder role` when the hub refuses it. Before upgrading a builder:
+
+```sh
+hgl-ai server user add <label>-builder --role builder   # on the hub
+```
+
+Copy the credential to the builder's OS user (mode 0600), set `[builder] credential`
+to it, restart the builder and check that `builder role` is `ok`. `client install
+--token-file` refuses a builder credential: it would let every seat of the host
+write verdicts. A host that builds nothing installs with `--no-builder`.
 
 ### Renaming a host
 
@@ -871,7 +890,10 @@ creates each role's configured work directory as that user, and prepares each
 job's log file (owned by its role, mode 0600) in a root-owned directory.
 It then loads root-owned plists with explicit `UserName` and private `HOME`.
 For existing accounts, the installer uses the registered home directory.
-New role homes are `/Library/NAME`, mode 0700. A reinstall can reuse the
+New role homes are `/Library/NAME`, mode 0700. A new account takes the first
+free UID in 450-499 (`sysadminctl -roleAccount` requires one), and the script
+registers its `/Library/NAME` home itself: `-roleAccount` would leave the
+account at `/var/empty`. A reinstall can reuse the
 builder's installed credential. For a seats-only host use `--no-builder` in
 place of both builder flags. This also retires an installed builder daemon.
 
@@ -890,12 +912,14 @@ For seats using `agy`, run the macOS CLI installer in this bridge-account
 shell. It installs `$HOME/.local/bin/agy`. Verify it there with
 `"$HOME/.local/bin/agy" --version`. [Google Antigravity CLI installation](https://antigravity.google/docs/getting-started?tab=cli)
 
-Sign in to the runtimes the seats use in the same shell.
+Sign in to the runtimes the seats use in the same shell. On macOS, `agy` needs
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` so it writes its OAuth login to a file
+instead of the Keychain (which the LaunchDaemon cannot unlock).
 
 ```sh
 claude auth login
 codex login
-agy
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy
 gh auth login
 gh api user --jq .login
 ```
@@ -1026,7 +1050,7 @@ hgl-ai doctor
 4. Installs and starts the bridge user service, with the `PATH` of the install, and
    the builder service (`hgl-ai builder run`; `--no-builder` skips it), which builds
    this host's platform for the fleet (`docs/build.md`). SDK prefixes for recipes go in
-   `[builder.sdk]`.
+   `[builder.sdk]`. The builder needs its own `builder` hub user (below).
 
 On Linux, the first install over a bridge without handover support restarts it
 normally. Later installs alternate between `hgl-ai-bridge.service` and
@@ -1039,8 +1063,18 @@ hands back unacknowledged notes and releases each seat as soon as that seat's
 turn finishes. Once all seats are released, the old service exits cleanly.
 `hgl-ai bridge status`, `hgl-ai hosts`, `hgl-ai doctor`, and telemetry show the
 bridge PID for each seat and how many turns the outgoing bridge is waiting for.
-Doctor also reports the selected service unit. If an install is attempted during
-handover, retry it after the outgoing bridge exits.
+Doctor also reports the selected service unit. An install attempted during a handover
+refuses, naming the flag: rerun it with `client install --wait[=DURATION]` to wait for
+the outgoing bridge to exit (reporting its PID and the open turns), or retry it after
+the outgoing bridge exits. On timeout the install exits non-zero and changes nothing.
+
+`hgl-ai client start` starts the selected unit of the bridge and the builder; restore
+scripts use it, not unit names. When the unselected unit is the one running (a script
+started it by hand) and the selected one is idle, `doctor` warns instead of failing and
+names `client start`, and `client start` and `client install` (also `--builder-only`)
+select the running unit; the install then hands over from it as usual. Neither starts a
+second unit beside a running one; a selected unit that is stopping counts as idle, and an
+install then waits for it to stop. The same holds for the builder.
 
 Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
 are copied from the running unit to the incoming one at each handover, replacing
@@ -1098,7 +1132,9 @@ the active recipes for the builder's platforms). At the deadline the remaining b
 end `stopped`; the sender may run them again. `hgl-ai builder list` shows a handover in
 progress (`handover: outgoing PID <pid> has <n> jobs left`); `doctor` names the selected
 unit and its PID, and both units of a separate builder account. An install during a
-handover leaves the builder as it is; rerun it once the outgoing builder exits.
+handover refuses, naming the flag: rerun it with `--wait[=DURATION]` to wait for the
+outgoing builder (reporting its PID), or rerun it once the outgoing builder exits. On
+timeout the install exits non-zero and changes nothing.
 Windows builders behind the ssh proxy run in its process and hand over with it; each
 process runs its own SSH master (`<label>.<tag>.sock`, or `<tag>` where that is too
 long), so neither closes the other's connection. `<label>.sock` links `build shell` to
@@ -1590,8 +1626,11 @@ the client user, checks that it (and so its agents) cannot read them. It finds t
 server user and its home from the hub's system unit (`User=`, `HOME`). With
 `--client-user NAME`, `doctor` as you checks the server side only and points at
 `sudo -u NAME env HOME=<its home> hgl-ai doctor`; there it finds the bridge without a
-login session (`/run/user/<uid>`) and the CLIs on the bridge unit's `PATH` or in
-`~/.local/bin`.
+login session (`/run/user/<uid>`) and the CLIs.
+
+`client install` and `doctor` find each agent CLI the same way: the bridge unit's
+recorded `PATH`, the CLIs' native directories, `~/.local/bin`, then the caller's `PATH`. `install` prints a `skill:` line for every
+runtime, written or skipped with the reason.
 
 ## Agents
 
@@ -1611,7 +1650,8 @@ The session starts the seat's runtime with its model and effort in
 `<work_root>/<seat>/_interactive` (`--cwd` overrides), with `HGL_AI_SEAT`,
 `HGL_AI_ROLE`, `HGL_AI_TASK_DIR` and `TMPDIR` set.
 
-Each CLI must be signed in once by its user (`claude`, `codex login`, `agy`, `kimi login`).
+Each CLI must be signed in once by its user (`claude`, `codex login`, `agy` — with
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy` on macOS —, `kimi login`).
 `doctor` reports a CLI that is installed but not signed in, and for `codex`
 whether it applies the turns' permission profile (`codex profile`) and loads its
 `config.toml` under `--strict-config` (`codex config`).
@@ -1629,7 +1669,8 @@ environment credential. On such a Mac, leave that runtime out of the seat's
 primary and fallback bindings. Unattended CLIs run without a controlling terminal
 and read a finite pipe. Browser helpers are disabled. Before an agy turn or
 quota probe, the launcher runs `agy models` to check the login. Both commands
-use noninteractive headless mode.
+use noninteractive headless mode, and on macOS set
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` (as does `doctor`).
 
 ## Proxy builders
 
@@ -1695,4 +1736,10 @@ and sends a one-token request to the configured provider; it does not print the
 provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
 its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
 checks its private directory and prints sign-in commands. Login profiles require
-Linux. See the profile examples in `docs/design.md`.
+Linux. A daemon without access to the login keychain can instead use a native
+Claude profile with `oauth_token_file`. Run `claude setup-token` as the bridge
+user and store only the token in a mode `0600` regular file owned by that user,
+outside task and clone writable roots. The bridge loads it per turn and `doctor`
+checks it without printing it. Client installation leaves the file in place and
+does not put its value in a service definition. See the profile examples in
+`docs/design.md`.

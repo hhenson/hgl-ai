@@ -14,7 +14,7 @@ name = "hgl-ai"
 path = "src/main.rs"
 
 [features]
-integration-tests = []
+integration-tests = ["hgl-ai-bus/integration-tests"]
 
 [dependencies]
 hgl-ai-seatbelt.workspace = true

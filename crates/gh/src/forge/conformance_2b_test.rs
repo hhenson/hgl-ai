@@ -75,13 +75,16 @@ pub(crate) mod cases {
         assert_eq!(commit.signed_by_forge, Some(true));
     }
 
-    /// Scenario I1: issue #5 is open with label `ready`; #6 is a pull request; #7 does not
-    /// exist.
+    /// Scenario I1: issue #5 is open with label `ready`, body `b`, filed by `filer` at
+    /// 2026-12-01T08:00:00Z; #6 is a pull request; #7 does not exist.
     pub(crate) async fn issue_reads_an_item_or_none(forge: &impl Forge) {
         let five = forge.issue("alpha", 5).await.unwrap().unwrap();
         assert_eq!((five.number, five.state.as_str()), (5, "open"));
         assert!(!five.is_pull_request);
         assert_eq!(five.labels, ["ready"]);
+        assert_eq!(five.body.as_deref(), Some("b"));
+        assert_eq!(five.author.as_deref(), Some("filer"));
+        assert_eq!(five.created_at.as_deref(), Some("2026-12-01T08:00:00Z"));
         assert!(
             forge
                 .issue("alpha", 6)
@@ -130,6 +133,25 @@ pub(crate) mod cases {
                 .await
                 .is_err()
         );
+    }
+
+    /// Scenario H1 (hgl-ai#1224): [`HEAD`] is the final head of merged #8; #9, closed
+    /// unmerged, also ends at [`HEAD`]. Only #8 holds it; a short commit id is refused.
+    pub(crate) async fn merged_pulls_holding_keep_the_merged(forge: &impl Forge) {
+        let pulls = forge.merged_pulls_holding("alpha", HEAD).await.unwrap();
+        assert_eq!(
+            pulls,
+            [forge::MergedPull {
+                number: 8,
+                head: HEAD.into()
+            }]
+        );
+        assert!(forge.merged_pulls_holding("alpha", "1111").await.is_err());
+    }
+
+    /// Scenario H2: the second page of the list fails; no partial answer.
+    pub(crate) async fn merged_pulls_holding_refuse_a_failed_page(forge: &impl Forge) {
+        assert!(forge.merged_pulls_holding("alpha", HEAD).await.is_err());
     }
 
     /// Scenario O1: `alpha` has open #3 (branch `b`, head [`HEAD`], this repository, ready)
@@ -508,8 +530,10 @@ async fn github_issue_reads_an_item_or_none() {
     let gh = FakeGh::default()
         .on(
             "issues/5",
-            &json!({"number": 5, "state": "open", "title": "t", "labels": [{"name": "ready"}]})
-                .to_string(),
+            &json!({"number": 5, "state": "open", "title": "t", "labels": [{"name": "ready"}],
+                    "body": "b", "user": {"login": "filer"},
+                    "created_at": "2026-12-01T08:00:00Z"})
+            .to_string(),
         )
         .on(
             "issues/6",
@@ -755,6 +779,8 @@ fn slice_2b_modules_read_only_through_the_port() {
         "src/routing/watchdog.rs",
         "src/routing/worker.rs",
         "../hgl-ai/src/cmd/bridge.rs",
+        "../hgl-ai/src/cmd/tree.rs",
+        "../forge/src/forge/tree_state.rs",
     ];
     // Their remaining `repos/` paths are writes, moved by #831.
     let reads_only = [
@@ -795,7 +821,7 @@ fn slice_2b_modules_read_only_through_the_port() {
 fn slice_2d_writers_dispatch_to_each_repositorys_provider() {
     let mut violations = Vec::new();
     let guarded = [
-        "src/forge.rs",
+        "../forge/src/forge.rs",
         "src/batch.rs",
         "src/batch/github.rs",
         "src/pins.rs",
@@ -809,7 +835,7 @@ fn slice_2d_writers_dispatch_to_each_repositorys_provider() {
             if line.contains("require_default_profile") {
                 violations.push(format!("{file}:{}: a default-profile guard", n + 1));
             }
-            if file != "src/forge.rs" && line.contains("git_write_token()") {
+            if file != "../forge/src/forge.rs" && line.contains("git_write_token()") {
                 violations.push(format!("{file}:{}: the executor's push credential", n + 1));
             }
         }
@@ -889,6 +915,30 @@ async fn github_branch_pulls_read_every_page_or_none() {
         .fail("pulls?page=2", "gh: Server Error (HTTP 502)")
         .on("state=open", &first);
     cases::branch_pulls_refuse_a_failed_page(&GithubForge::new(&gh, "org-alpha")).await;
+}
+
+fn commit_pull(number: u64, merged_at: Option<&str>) -> serde_json::Value {
+    json!({"number": number, "state": "closed", "merged_at": merged_at,
+        "head": {"ref": "b", "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}}})
+}
+
+#[tokio::test]
+async fn github_merged_pulls_holding_read_every_page_or_none() {
+    let first = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repositories/1/commits/{HEAD}/pulls?page=2>; rel=\"next\"\r\n\r\n{}",
+        json!([commit_pull(9, None)])
+    );
+    let path = format!("repos/org-alpha/alpha/commits/{HEAD}/pulls?per_page=100");
+    let second = json!([commit_pull(8, Some("2026-12-01T08:00:00Z"))]);
+    let gh = FakeGh::default()
+        .on("pulls?page=2", &included(&second))
+        .on(&path, &first);
+    cases::merged_pulls_holding_keep_the_merged(&GithubForge::new(&gh, "org-alpha")).await;
+    assert!(gh.calls().iter().all(|c| !c.contains("commits/1111/")));
+    let gh = FakeGh::default()
+        .fail("pulls?page=2", "gh: Server Error (HTTP 502)")
+        .on(&path, &first);
+    cases::merged_pulls_holding_refuse_a_failed_page(&GithubForge::new(&gh, "org-alpha")).await;
 }
 
 #[tokio::test]

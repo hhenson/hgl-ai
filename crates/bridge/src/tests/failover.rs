@@ -107,8 +107,7 @@ async fn an_agy_third_party_quota_refusal_moves_the_seat_to_its_fallback() {
     h.cfg.seats[0].binding.family = Some(Family::Claude);
     h.cfg.seats[0].binding.effort = None;
     h.cfg.seats[0].fallback[0].family = Some(Family::Gemini);
-    // One failure short of a dead letter: a refusal counted as a failure would show.
-    h.opts.max_failures = 1;
+    // A refusal counted as a failure would publish a `failed` event (hgl-ai#1023).
     let agy_home = h.opts.usage_sources.agy_home.as_ref().unwrap();
     std::fs::create_dir_all(agy_home.join("log")).unwrap();
     std::fs::write(
@@ -156,7 +155,10 @@ async fn an_agy_third_party_quota_refusal_moves_the_seat_to_its_fallback() {
         moved[0].body
     );
     assert_eq!(moved[0].recipient.as_str(), "claude");
-    assert!(h.bus.sent_containing("Dead letter").is_empty());
+    assert!(
+        h.bus.failed_events().is_empty(),
+        "a refusal is not a failure"
+    );
     stop(tx, j).await;
 }
 
@@ -277,7 +279,7 @@ async fn a_slow_probe_cannot_hold_turns_or_refusals_and_a_claude_refusal_reuses_
     }));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
     let mut h = harness();
     h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
@@ -291,45 +293,42 @@ async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
             fixture("claude-quota.synthetic.jsonl"),
         ),
     );
-    let (tx, mut j) = h.start(&["r1", "w1"]);
+    let (tx, j) = h.start(&["r1", "w1"]);
     let first = h.bus.push("r1", note(Kind::Note, "r1", 1, "start a probe"));
-    eventually("first turn settled and its probe is blocked", || {
+    paused_until("first turn settled and its probe is blocked", || {
         h.bus.events(first) == [Ev::Ack] && h.claude_usage_calls(["-p", "/usage"]) == 1
     })
     .await;
     let hold_auth = h.root.join("hold-auth");
     std::fs::write(&hold_auth, "").unwrap();
     h.bus.push("r1", note(Kind::Note, "r1", 1, "first refusal"));
-    eventually(
+    paused_until(
         "the refusal worker is waiting on auth during the probe",
         || h.claude_usage_calls(["auth", "status"]) == 2,
     )
     .await;
     h.bus
         .push("w1", note(Kind::Note, "w1", 1, "second refusal"));
-    eventually("both seats handled their quota outcomes", || {
+    paused_until("both seats handled their quota outcomes", || {
         h.bus.sent_containing("has no fallback left").len() == 2
     })
     .await;
 
     tx.send(RunState::Shutdown).unwrap();
-    eventually("the bridge shut down its seats", || {
+    paused_until("the bridge shut down its seats", || {
         !h.bus.deleted_hosts().is_empty()
     })
     .await;
+    // The drain is blocked on the real auth probe (its child loops on the hold file), so
+    // the bridge cannot finish however far the virtual clock runs.
+    settle(Duration::from_millis(2200)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(2200), &mut j)
-            .await
-            .is_err(),
+        !j.is_finished(),
         "the started and queued refusals still need draining"
     );
     assert!(h.bus.quota_refusals().is_empty());
     std::fs::remove_file(hold_auth).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), j)
-        .await
-        .expect("draining refusals finishes while the probe is blocked")
-        .unwrap()
-        .unwrap();
+    join_paused("draining refusals finishes while the probe is blocked", j).await;
     let refused: Vec<Seat> = h.bus.quota_refusals().into_iter().map(|r| r.seat).collect();
     assert_eq!(refused, [seat("r1"), seat("w1")]);
     assert_eq!(h.claude_usage_calls(["-p", "/usage"]), 1);
@@ -337,8 +336,10 @@ async fn shutdown_cancels_a_slow_probe_and_drains_queued_refusals() {
     assert!(h.bus.usage().is_empty());
 }
 
+/// hgl-ai#1023: a crash is published as a `failed` event and settled; it neither moves
+/// the seat nor keeps the note naked for a blind retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_crash_naks_without_failover() {
+async fn a_crash_fails_without_failover() {
     let h = harness();
     h.script("codex", "echo boom >&2; exit 2");
     let (tx, j) = h.start(&["w1"]);
@@ -346,8 +347,8 @@ async fn a_crash_naks_without_failover() {
         "w1",
         note(Kind::Assign, "w1", 4, "[claude] Assign: demo#4 Four"),
     );
-    eventually("nak", || {
-        h.bus.events(a).first() == Some(&Ev::Nak(Duration::from_millis(50)))
+    eventually("the failed event and the settled note", || {
+        h.bus.failed_events().len() == 1 && h.bus.events(a) == [Ev::Ack]
     })
     .await;
     assert!(h.bus.sent_containing("Failover").is_empty());
@@ -777,12 +778,14 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
         ),
     );
     let release = h.root.join("release");
+    let done = h.root.join("codex-done");
     h.script(
         "codex",
         &format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; exit 1",
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'; touch '{}'; exit 1",
             release.display(),
-            fixture("codex-quota.synthetic.jsonl")
+            fixture("codex-quota.synthetic.jsonl"),
+            done.display(),
         ),
     );
     let (tx, j) = h.start(&["w1"]);
@@ -817,6 +820,21 @@ async fn handover_stops_periodic_probes_and_returns_quota_work_without_failover(
     settle(Duration::from_millis(450)).await;
     assert_eq!(counts(), at);
     std::fs::write(release, "").unwrap();
+    // The scripted turn ends in real time (it reads the refusal and exits), while the
+    // handover deadline is virtual: wait for the script's marker in real time, without
+    // advancing the clock. Advancing first lets the deadline beat the real process under
+    // parallel load; the turn is then killed and its note naked with the ordinary delay
+    // instead of immediately (hgl-ai#1184).
+    let mut polls = 0;
+    while !done.exists() {
+        assert!(
+            polls < 4000,
+            "timed out waiting for: the codex script to finish (real time)"
+        );
+        polls += 1;
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(5));
+    }
     join_paused("the handover returns the quota work and stops", j).await;
     let events = h.bus.events(seq);
     assert!(events.contains(&Ev::Nak(Duration::ZERO)), "{events:?}");

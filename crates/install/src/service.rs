@@ -20,16 +20,18 @@ pub enum Service {
     Console,
     Slack,
     Builder,
+    Scheduler,
 }
 
 impl Service {
-    pub const ALL: [Service; 6] = [
+    pub const ALL: [Service; 7] = [
         Service::Hub,
         Service::Bridge,
         Service::Coord,
         Service::Console,
         Service::Slack,
         Service::Builder,
+        Service::Scheduler,
     ];
 
     pub fn short(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Service {
             Service::Console => "console",
             Service::Slack => "slack",
             Service::Builder => "builder",
+            Service::Scheduler => "scheduler",
         }
     }
     /// `hgl-ai-<short>.service`
@@ -58,6 +61,7 @@ impl Service {
             Service::Console => "hgl-ai owner console",
             Service::Slack => "hgl-ai Slack Q&A adapter",
             Service::Builder => "hgl-ai builder",
+            Service::Scheduler => "hgl-ai scheduler",
         }
     }
 }
@@ -109,6 +113,7 @@ impl Spec {
             Service::Console => vec!["console", "run"],
             Service::Slack => vec!["slack", "run"],
             Service::Builder => vec!["builder", "run"],
+            Service::Scheduler => vec!["scheduler", "run"],
             _ => vec!["bridge", "run"],
         };
         Spec {
@@ -780,6 +785,45 @@ pub fn recover_handover(sys: &dyn System, s: Service) -> Result<bool> {
     ab_units::recover(sys, s)
 }
 
+/// Under the install lock of `s` (held by the caller): finish or undo an interrupted
+/// handover, then either wait for a draining outgoing unit up to `wait`'s deadline
+/// (hgl-ai#1194) or refuse, naming the flag. The wait reports the outgoing unit's PID
+/// and, for the bridge, the host's open turns under `work_root`; the builder's jobs are
+/// on the hub, so it reports the PID only.
+pub async fn settle_handover(
+    sys: &dyn System,
+    s: Service,
+    wait: Option<tokio::time::Instant>,
+    work_root: Option<&Path>,
+) -> Result<()> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return Ok(());
+    }
+    if !ab_units::recover(sys, s)? {
+        return Ok(());
+    }
+    if sys.dry_run() {
+        // A dry run waits for nothing and changes nothing: refuse at once, the same
+        // as without --wait (hgl-ai#1194).
+        return Err(other(format!(
+            "a {short} handover is in progress and a dry run cannot wait for it; \
+             rerun without --dry-run — with `--wait[=DURATION]` to wait for the \
+             outgoing {short}, or once it exits ({})",
+            ab_units::status_hint(s),
+            short = s.short(),
+        )));
+    }
+    match wait {
+        Some(deadline) => ab_units::wait_drained(sys, s, deadline, work_root).await,
+        None => Err(other(format!(
+            "{short} handover is in progress; rerun the install once the outgoing {short} \
+             exits ({}), or rerun it with `--wait[=DURATION]` to wait for it",
+            ab_units::status_hint(s),
+            short = s.short(),
+        ))),
+    }
+}
+
 /// Start the other unit of `s` with the selected unit's file and drop-ins and hand over
 /// to it: a configuration change with no new unit (Linux; hgl-ai#1122).
 pub fn handover(sys: &dyn System, s: Service) -> Result<()> {
@@ -823,6 +867,26 @@ pub(crate) fn running_pid(sys: &dyn System, s: Service) -> Option<u32> {
     ab_units::running_pid(sys, s).ok().flatten()
 }
 
+/// A unit of `s` running while the selection names the other, idle one (hgl-ai#1195).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SlotMismatch {
+    /// The running unit and its process: `<unit>, PID <pid>`.
+    pub running: String,
+    pub running_pid: Option<u32>,
+    pub selected: String,
+}
+
+/// Whether `s` (Linux A/B units) is served by the slot the selection does not name.
+pub(crate) fn slot_mismatch(sys: &dyn System, s: Service) -> Option<SlotMismatch> {
+    if sys.env().os != Os::Linux || !ab_units::paired(s) {
+        return None;
+    }
+    ab_units::running_mismatch(sys, s)
+        .ok()
+        .flatten()
+        .map(|running| ab_units::slot_mismatch(sys, s, running))
+}
+
 /// The selected unit of `s` and its process, for doctor (Linux A/B units).
 pub(crate) fn service_detail(sys: &dyn System, s: Service) -> Option<String> {
     if sys.env().os == Os::Linux && ab_units::paired(s) {
@@ -852,20 +916,16 @@ fn selected_unit(sys: &dyn System, s: Service) -> Result<String> {
     Ok(s.unit())
 }
 
+/// Start `s`. For the Linux A/B units, the selected unit only: a running unselected slot is
+/// adopted as selected and no second unit starts beside it (hgl-ai#1195).
 pub fn start(sys: &dyn System, s: Service) -> Result<()> {
     match sys.env().os {
-        Os::Linux => {
-            let _lock = if ab_units::paired(s) {
-                ab_units::lock(sys, s)?
-            } else {
-                None
-            };
-            run_ok(
-                sys,
-                &user_systemctl(sys, &["start", &selected_unit(sys, s)?]),
-            )
-            .map(drop)
-        }
+        Os::Linux if ab_units::paired(s) => ab_units::start(sys, s),
+        Os::Linux => run_ok(
+            sys,
+            &user_systemctl(sys, &["start", &selected_unit(sys, s)?]),
+        )
+        .map(drop),
         Os::MacOs => {
             let (domain, target) = launchd_target(sys, s)?;
             if !loaded(sys, &target) {
@@ -1156,6 +1216,25 @@ mod tests {
                 ),
             ],
             log: Some(PathBuf::from("/home/u/.local/share/hgl-ai/logs/bridge.log")),
+        }
+    }
+
+    /// hgl-ai#1260: a daemon seat's OAuth token lives in a private file named by the
+    /// config's `oauth_token_file`; the install never copies it into a unit or plist.
+    #[test]
+    fn rendered_services_carry_no_claude_token() {
+        let d = tempfile::tempdir().unwrap();
+        for os in [Os::Linux, Os::MacOs] {
+            let f = Fake::new(&d.path().join(format!("{os:?}")), os);
+            for service in [Service::Bridge, Service::Coord, Service::Console] {
+                let spec = Spec::hgl_ai(service, &f, &f.env.home.join("data"));
+                for text in [render_launchd(&spec), render_systemd(&spec)] {
+                    assert!(!text.contains("OAUTH"), "{text}");
+                    assert!(!text.contains("oauth_token"), "{text}");
+                }
+                let keys: Vec<_> = spec.env.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, ["PATH", "HGL_AI_CONFIG"]);
+            }
         }
     }
 

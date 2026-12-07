@@ -88,11 +88,11 @@ crates/config/src/github.rs	chatgpt-codex-connector	1	deployment	Review-bot iden
 crates/config/src/github.rs	controller	1	deployment	Configured controller recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/config/src/github.rs	coord	1	deployment	Configured coord recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/config/src/github.rs	hgl-ai	2	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-crates/config/src/github.rs	hgl-compiler	5	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
+crates/config/src/github.rs	hgl-compiler	3	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl-project	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl-runtime	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
-crates/config/src/github.rs	hgl_core	5	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
-crates/config/src/github.rs	hgl_spec	5	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
+crates/config/src/github.rs	hgl_core	3	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
+crates/config/src/github.rs	hgl_spec	3	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgl_std	1	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	hgraph	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
 crates/config/src/github.rs	homebrew-hgraph	2	deployment	Legacy fleet/profile default is replaced by the shared named-profile resolver (#847)
@@ -131,24 +131,24 @@ crates/console/web/dist/	www.w3.org	39	provenance	W3C XML/SVG namespace identifi
 crates/console/web/src/Decisions.tsx	controller	3	protocol	controller is a protocol role or documentation label in crates/console/web/src/Decisions.tsx; only routing identities are deployment settings
 crates/console/web/src/Turns.tsx	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/Turns.tsx; only routing identities are deployment settings
 crates/console/web/src/api.ts	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/api.ts; only routing identities are deployment settings
+crates/forge/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/forge/src/exec.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/forge/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/forge/src/forge/github/backlog.rs	r0	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/forge/src/forge/github/backlog.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/forge/src/forge/github/round.rs	r0	7	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/forge/src/forge/github/round.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
+crates/forge/src/lib.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+crates/forge/src/meter.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/bot.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/gh/src/buildwatch.rs	triage	2	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/coord/alerts.rs	1024	1	protocol	1024 is the privileged-port boundary used by coordinator alert policy, not a configured endpoint
 crates/gh/src/coord/harvest.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/coord/harvest.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-crates/gh/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/exec.rs	github.com	6	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/forge/github/backlog.rs	r0	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
-crates/gh/src/forge/github/backlog.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
-crates/gh/src/forge/github/round.rs	r0	7	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
-crates/gh/src/forge/github/round.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
-crates/gh/src/gate.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/intake.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/intent.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/gh/src/intent.rs; only routing identities are deployment settings
 crates/gh/src/lib.rs	coord	1	protocol	coord is a protocol role or documentation label in crates/gh/src/lib.rs; only routing identities are deployment settings
-crates/gh/src/meter.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/precheck.rs	0.0.0.0	1	protocol	0.0.0.0 is an address-class validation constant, not a listener default
 crates/gh/src/precheck.rs	127.0.0.1	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/precheck.rs	localhost	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
@@ -158,7 +158,6 @@ crates/gh/src/table.rs	claude-sonnet-5-5	1	deployment	Working/public forge URL, 
 crates/gh/src/table.rs	gpt-6.1-terra	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tier.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-crates/gh/src/train/history.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/hgl-ai/src/cmd/build/cargo_home.rs	~/.cargo	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
@@ -181,6 +180,7 @@ crates/hgl-ai/src/cmd/slack.rs	.config/hgl-ai	1	deployment	Install/service/netwo
 crates/hgl-ai/src/cmd/slack.rs	~/.config/hgl-ai	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/hgl-ai/src/cmd/state.rs	.config/hgl-ai	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/hgl-ai/src/cmd/state.rs	~/.config/hgl-ai/hub-users/	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
+crates/hgl-ai/src/cmd/fleet.rs	controller	2	protocol	controller is the hub role label of the controller's credential (a protocol identity, with the console's for the owner), not a deployment seat
 crates/hgl-ai/src/main.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
@@ -202,7 +202,6 @@ crates/install/src/client/single_user/credentials.rs	github.com	1	deployment	Ins
 crates/install/src/client/single_user/files.rs	.codex	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/doctor.rs	hgl-lander	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
-crates/install/src/doctor/host.rs	~/.local/bin	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/doctor/podman-probe.py	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor/podman-probe.py	.codex	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/doctor/podman-probe.py	.config/gh	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
@@ -230,6 +229,7 @@ crates/install/src/skill.rs	.claude/skills	1	deployment	Per-runtime skill/config
 crates/install/src/skill.rs	.codex/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/skill.rs	.gemini/config/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/skill.rs	.kimi-code/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
+crates/install/src/skill.rs	.claude	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 crates/install/src/sys.rs	/Library/LaunchDaemons	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	.config/hgl-ai	7	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/system.rs	.local/share/hgl-ai	2	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
@@ -551,12 +551,15 @@ packaging/hgl-approve-and-merge	hgl-lander	1	deployment	OS role account identity
 recipes/hgl-ai.toml	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl-compiler.toml	codeload.github.com	1	provenance	Upstream archive host of the doctest v2.5.3 source tarball, pinned by its sha256 in a [[source]] entry (#636, #1104)
 recipes/hgl-compiler.toml	doctest	1	provenance	Upstream owner of the doctest v2.5.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS runtime steps stage it (#636, #1104)
-recipes/hgl-compiler.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgl-compiler	4	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_core	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_spec	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-recipes/hgl-compiler.toml	hgraph	13	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl-compiler.toml	hgraph	30	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_core.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_core.toml	hgl_core	9	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+recipes/hgl_core.toml	hgraph	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgraph.toml	HowardHinnant	1	provenance	Upstream owner of the date v3.0.4 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS wheel stages it (#636, #1101)
 recipes/hgraph.toml	astral-sh	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgraph.toml	boostorg	2	provenance	Upstream owner of the Boost 1.87.0 release archive and the Boost.Math boost-1.91.0 source archive, each pinned by its sha256 in a [[source]] entry; the macOS extension wheels stage them (#1101)
@@ -575,7 +578,7 @@ release.toml	homebrew-hgraph	1	deployment	Release destination, package target or
 skill/SKILL.md	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 skill/SKILL.md	GitHub	7	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	claude-opus-5-5	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-skill/SKILL.md	controller	1	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
+skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentation label in skill/SKILL.md; only routing identities are deployment settings
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)

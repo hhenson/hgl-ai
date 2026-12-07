@@ -19,12 +19,12 @@ async fn pc7_keeps_signed_request_until_sendback_even_after_ready() {
         ("fleet", true, "pass"),
     ] {
         let mut comments = vec![
-            serde_json::json!({"user":{"login":author},"created_at":"2026-01-01T00:00:00Z","body":"[codex] (worker 5) @codex review"}),
+            serde_json::json!({"id":1,"user":{"login":author},"created_at":"2026-01-01T00:00:00Z","body":"[codex] (worker 5) @codex review"}),
         ];
         if sendback {
-            comments.push(serde_json::json!({"user":{"login":"fleet"},"created_at":"2026-01-02T00:00:00Z","body":"[codex] Sent back: fix"}));
+            comments.push(serde_json::json!({"id":2,"user":{"login":"fleet"},"created_at":"2026-01-02T00:00:00Z","body":"[codex] Sent back: fix"}));
         }
-        comments.push(serde_json::json!({"user":{"login":"fleet"},"created_at":"2026-01-03T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {HEAD}")}));
+        comments.push(serde_json::json!({"id":3,"user":{"login":"fleet"},"created_at":"2026-01-03T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {HEAD}")}));
         let gh = FakeGh::default()
             .on(
                 "issues/7/comments",
@@ -99,7 +99,7 @@ async fn pc5_accepts_a_standing_short_ready_when_pc1_is_absent() {
     s.owner = "owner".into();
     s.repos = vec!["alpha".into()];
     s.note_authors = vec!["fleet".into()];
-    let comments = serde_json::json!([{"user":{"login":"fleet"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {}\nmodel: gpt-6.1-terra; docs-only validation", &HEAD[..8])}]).to_string();
+    let comments = serde_json::json!([{"id":1,"user":{"login":"fleet"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {}\nmodel: gpt-6.1-terra; docs-only validation", &HEAD[..8])}]).to_string();
     let gh = FakeGh::default()
         .on("issues/7/comments", &comments)
         .on(
@@ -161,7 +161,7 @@ async fn pc3_alone_reads_short_ready_and_configured_clone_url() {
     s.clone_url = dir.path().to_string_lossy().into_owned();
     let mut pull: serde_json::Value = serde_json::from_str(&fixture("pr-open.json")).unwrap();
     pull["head"]["sha"] = head.as_str().into();
-    let comments = serde_json::json!([{"user":{"login":"fleet"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {}\nconflict.txt resolved", &head[..8])}]).to_string();
+    let comments = serde_json::json!([{"id":1,"user":{"login":"fleet"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {}\nconflict.txt resolved", &head[..8])}]).to_string();
     let gh = FakeGh::default()
         .on("issues/7/comments", &comments)
         .on(
@@ -240,7 +240,7 @@ async fn intervening_push_is_refused_and_foreign_ready_is_ignored() {
     let pull = fixture("pr-open.json");
     let mut changed: serde_json::Value = serde_json::from_str(&pull).unwrap();
     changed["head"]["sha"] = "2f461fa77bba922fe81383df4c475feb58b7c233".into();
-    let comments = serde_json::json!([{"user":{"login":"foreign"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {HEAD}")}]).to_string();
+    let comments = serde_json::json!([{"id":1,"user":{"login":"foreign"},"created_at":"2026-01-01T00:00:00Z","body":format!("[codex] Ready: alpha#7 at {HEAD}")}]).to_string();
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let gh = FakeGh::default()
         .on("issues/7/comments", &comments)

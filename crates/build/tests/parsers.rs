@@ -384,6 +384,116 @@ fn ctest_reasons_and_signal_prefixes_keep_their_tests() {
     assert_eq!(p.tests[7].message, "Timeout");
 }
 
+/// hgl-ai#639: a complete CTest run (captured from ctest 4.2.3 with
+/// `--output-on-failure`, so it exits 8) keeps every result, not the first word of its
+/// name: single-word and multiword names, punctuation and an ellipsis inside a name,
+/// genuine failures with their output, and genuine skips. The native footer says
+/// `80% tests passed, 2 tests failed out of 10`; CTest counts a skip as passed in that
+/// percentage, so the parsed counts are 6 passed + 2 skipped and 2 failed out of 10,
+/// with each byte range on its result line (and a failure's output inside its range).
+///
+/// The fixture is the captured log with its one host path replaced by `/work/probe`.
+#[test]
+fn ctest_complete_capture_agrees_with_its_native_total() {
+    let (p, log) = run(ParserKind::Ctest, "ctest-complete.txt");
+    let t: Vec<_> = p
+        .tests
+        .iter()
+        .map(|t| (t.name.as_str(), t.outcome))
+        .collect();
+    assert_eq!(
+        t,
+        [
+            ("hglrt_values", Outcome::Pass),
+            (
+                "CHECK_OUTPUT also compares against an existing vector",
+                Outcome::Pass
+            ),
+            ("hgraph.arrow_dependencies.pyarrow.all", Outcome::Pass),
+            (
+                "punctuation: [brackets], (parens), semi;colon, quote's, hyphen-ated, 100% & more!",
+                Outcome::Pass
+            ),
+            (
+                "spawn recovery: a configured component that no stage hosts is still reported as not wired",
+                Outcome::Pass
+            ),
+            ("ellipsis ... inside a multiword name", Outcome::Pass),
+            ("a failing multiword test", Outcome::Fail),
+            (
+                "another failing test, with punctuation [x] & 100%!",
+                Outcome::Fail
+            ),
+            ("a skipped multiword test", Outcome::Skip),
+            ("a skipped test with punctuation: [y]", Outcome::Skip),
+        ]
+    );
+    let text = String::from_utf8_lossy(&log);
+    assert!(
+        text.contains("80% tests passed, 2 tests failed out of 10"),
+        "the fixture carries CTest's native total"
+    );
+    let count = |o| p.tests.iter().filter(|t| t.outcome == o).count();
+    assert_eq!(p.tests.len(), 10, "one result per native test");
+    assert_eq!(
+        (
+            count(Outcome::Pass),
+            count(Outcome::Fail),
+            count(Outcome::Skip)
+        ),
+        (6, 2, 2),
+        "CTest's percentage counts a skipped test as passed: 6 + 2 of 10"
+    );
+
+    // Each range starts on its own result line and names that test; a pass or skip
+    // has no output, so its range is exactly the line.
+    for (i, test) in p.tests.iter().enumerate() {
+        let found = at(&log, test.start, test.end);
+        let first = found.lines().next().unwrap_or_default();
+        assert!(
+            first
+                .trim_start()
+                .starts_with(&format!("{}/10 Test", i + 1)),
+            "{i}: {first:?}"
+        );
+        assert!(
+            first.contains(&format!("#{}: {}", i + 1, test.name)),
+            "{i}: {first:?}"
+        );
+        let status = match test.outcome {
+            Outcome::Pass => "Passed",
+            Outcome::Fail => "Failed",
+            Outcome::Skip => "Skipped",
+        };
+        assert!(first.contains(status), "{i}: {first:?}");
+        if test.outcome != Outcome::Fail {
+            assert!(!found.contains('\n'), "{i} has no output: {found:?}");
+        }
+    }
+    for pair in p.tests.windows(2) {
+        assert!(
+            pair[0].end <= pair[1].start,
+            "ranges stay in order: {:?} then {:?}",
+            pair[0].end,
+            pair[1].start
+        );
+    }
+    // A failure's message is its first telling output line and its range covers every
+    // line that output printed before the next test.
+    let failed = at(&log, p.tests[6].start, p.tests[6].end);
+    assert_eq!(failed.lines().count(), 3, "{failed:?}");
+    assert!(failed.trim_end().ends_with("expected: 4"), "{failed:?}");
+    assert_eq!(p.tests[6].message, "Failed: assertion failed: 3 == 4");
+    let punctuation = at(&log, p.tests[7].start, p.tests[7].end);
+    assert_eq!(punctuation.lines().count(), 2, "{punctuation:?}");
+    assert!(
+        punctuation
+            .trim_end()
+            .ends_with("output mismatch (2 elements)"),
+        "{punctuation:?}"
+    );
+}
+
 /// hgl-ai#861: collecting the captured steps as the driver does keeps the passing and
 /// skipped counts; only the false failures go. `pytest-excerpt.xml` is the first three
 /// cases of the wheel-test step's captured pytest.xml report.
@@ -575,5 +685,5 @@ fn repository_recipes_validate() {
             n += 1;
         }
     }
-    assert_eq!(n, 4);
+    assert_eq!(n, 5);
 }

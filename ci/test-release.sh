@@ -454,12 +454,15 @@ curl() {
   case "$method $url" in
     "GET $GITHUB_API_URL/repos/$TAP_REPO/installation") echo '{"id":42}' ;;
     "POST $GITHUB_API_URL/app/installations/42/access_tokens")
-      jq -nc --arg repo "$TAP_REPO" '{token: "ghs_0123456789abcdefghij", repositories: [{full_name: $repo}]}' ;;
+      jq -nc --arg repo "$TAP_REPO" --arg token "${STUB_TOKEN-}" '{token: $token, repositories: [{full_name: $repo}]}' ;;
     *) return 22 ;;
   esac
 }
 export -f curl
+# stub_curl TOKEN: the installation token endpoint returns TOKEN.
+stub_curl() { STUB_TOKEN=$1 export STUB_TOKEN; }
 reset
+stub_curl 'ghs_0123456789abcdefghij'
 TAP_APP_ID=1234 TAP_APP_PRIVATE_KEY=$(cat "$root/app.pem") run tap-app-token.sh
 [[ $(cat "$GITHUB_OUTPUT") == token=ghs_0123456789abcdefghij ]] || die "token output: $(cat "$GITHUB_OUTPUT")"
 has '::add-mask::ghs_0123456789abcdefghij'
@@ -474,6 +477,24 @@ printf '%s' "${jwt%.*}" | openssl dgst -sha256 -verify "$root/app.pub" -signatur
 jwt=${jwt#*.}
 b64d "${jwt%%.*}" | jq -e '.iss == "1234" and .exp > .iat' >/dev/null || die 'JWT claims'
 pass 'the tap token is minted by the App (RS256 JWT) for the tap alone with contents and pull requests write, and masked'
+
+stateless="ghs_stateless.$(printf 'ab.%.0s' {1..90})9"
+reset
+stub_curl "$stateless"
+TAP_APP_ID=1234 TAP_APP_PRIVATE_KEY=$(cat "$root/app.pem") run tap-app-token.sh
+[[ $(cat "$GITHUB_OUTPUT") == "token=$stateless" ]] || die "token output: $(cat "$GITHUB_OUTPUT")"
+has "::add-mask::$stateless"
+pass 'a dotted stateless token past the classic bound is accepted, written and masked'
+
+for bad in 'ghs_0123456789 abcdef' $'ghs_0123456789\nabcdefghij' ''; do
+  reset
+  stub_curl "$bad"
+  TAP_APP_ID=1234 TAP_APP_PRIVATE_KEY=$(cat "$root/app.pem") run tap-app-token.sh 1
+  grep -Fxq '::error::Unexpected installation token.' <<< "$out" || die "error line: $out"
+  [[ -z $bad || $out != *"$bad"* ]] || die 'the rejected token was echoed'
+  [[ ! -s $GITHUB_OUTPUT ]] || die 'a rejected token was written'
+done
+pass 'a token with whitespace, over several lines, or empty is rejected with no echo of it anywhere'
 reset
 TAP_APP_ID='' TAP_APP_PRIVATE_KEY=x run tap-app-token.sh 1
 has 'Set the TAP_APP_ID repository variable'

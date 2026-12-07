@@ -18,8 +18,10 @@ pub mod screen;
 pub mod timer;
 pub mod usage;
 pub use events::{
-    EVENT_ID_MAX, EVENT_RESPONDERS, EVENT_VERSION, EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE,
-    EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, check_publisher, responder_consumer,
+    EVENT_ID_MAX, EVENT_PROGRESS_MAX, EVENT_RESPONDERS, EVENT_VERSION, EVENT_WHY_MAX,
+    EVENTS_DUPLICATE_WINDOW, EVENTS_MAX_AGE, EVENTS_PREFIX, Event, EventEnding, EventKind,
+    EventLimit, EventNoteRef, EventRetry, EventTask, STREAM_EVENTS, TickEvent, check_publisher,
+    responder_consumer,
 };
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,
@@ -90,6 +92,10 @@ impl NotePriority {
 
 /// Build recipes, jobs, summaries and builder records (docs/build.md).
 pub mod build;
+
+/// Capability rows on the hub (hgl-ai#1069).
+pub mod caps;
+pub use caps::*;
 
 #[cfg(test)]
 mod tests {

@@ -75,7 +75,7 @@ pub(crate) fn seat(
             }
         }
         for profile in cfg.profile.values() {
-            if let Some(path) = &profile.env_file {
+            for path in profile.env_file.iter().chain(&profile.oauth_token_file) {
                 let path = hgl_ai_config::expand(path).map_err(io::Error::other)?;
                 if path.exists() {
                     run.deny_file(&path)?;
@@ -131,7 +131,9 @@ fn profile(
         work,
         Some(&state),
     )?;
-    if runtime != Runtime::Agy {
+    if runtime == Runtime::Agy {
+        run.set_env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    } else {
         run.set_env(key, state.canonicalize()?);
     }
     run.toolchain(&home)?;

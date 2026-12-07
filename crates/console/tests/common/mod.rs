@@ -534,6 +534,7 @@ pub fn start_hub_with(ws_origin: Option<&str>) -> Option<Hub> {
         ("hub", Role::Seat),
         ("console", Role::Console),
         ("viewer", Role::Viewer),
+        ("scheduler", Role::Scheduler),
         ("hub-admin", Role::Admin),
     ] {
         let t = reg.issue(n, r, false).unwrap();

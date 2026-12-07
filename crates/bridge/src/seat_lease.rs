@@ -287,6 +287,11 @@ impl<B: BusApi> Bridge<B> {
         let mut all: Vec<Arc<B::Delivery>> = st.pending.to_vec();
         all.extend(st.tick_batch.values().cloned());
         all.extend(st.releasing.iter().map(|r| r.delivery.clone()));
+        all.extend(
+            st.failed_reports
+                .iter()
+                .flat_map(|r| r.deliveries.iter().cloned()),
+        );
         all.extend(st.deferred.iter().map(|(d, _)| d.clone()));
         if let Some(r) = &st.running {
             all.extend(lock(&r.deliveries).iter().cloned());

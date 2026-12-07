@@ -1271,7 +1271,7 @@ fn moved_writers_build_no_write_requests_outside_the_provider() {
 /// The write half names no transport, node id or capability flag (FORGE-2).
 #[test]
 fn the_write_port_carries_no_provider_notions() {
-    let src = production("src/forge/write.rs");
+    let src = production("../forge/src/forge/write.rs");
     for needle in [
         "graphql", "GraphQL", "node_id", "REST", "gh api", "-X ", "Value", "flag", "capab",
         "repos/",

@@ -18,55 +18,34 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use hgl_ai_proto::Family;
 use regex::Regex;
 
 use crate::bot::{BotState, BotView, NoteState, by_note_authors, note_state, ready_mark_across};
 use hgl_ai_proto::TreeRecord;
 
+pub use crate::forge::{Checks, RateLimit, hold_active, parse_time};
 use crate::forge::{Forge, HeadCommit, OpenPullEvidence, Round};
-use crate::{Error, Result, short, state};
+use crate::{Result, short, state};
 
 #[cfg(test)]
-pub(crate) use crate::forge::github::round::{batch_query, parse_batch, parse_rate};
+pub(crate) use crate::forge::github::round::batch_query;
 
-/// `CHECKS` of a row: the head commit's status check rollup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Checks {
-    Pass,
-    Fail,
-    Pending,
-    None,
-}
-
-impl Checks {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Checks::Pass => "pass",
-            Checks::Fail => "fail",
-            Checks::Pending => "pending",
-            Checks::None => "none",
-        }
-    }
-    pub fn parse(s: &str) -> Option<Checks> {
-        Some(match s {
-            "pass" => Checks::Pass,
-            "fail" => Checks::Fail,
-            "pending" => Checks::Pending,
-            "none" => Checks::None,
-            _ => return None,
-        })
-    }
-    /// From GraphQL's `StatusCheckRollup.state`; no rollup is `none`.
-    pub fn from_rollup(state: Option<&str>) -> Checks {
-        match state {
-            None => Checks::None,
-            Some("SUCCESS") => Checks::Pass,
-            Some("FAILURE") | Some("ERROR") => Checks::Fail,
-            Some(_) => Checks::Pending,
-        }
-    }
+/// Rows of one batched response, in the order of `repos` then by number, the rate limit,
+/// and the repositories the response had nothing for.
+#[cfg(test)]
+pub fn parse_batch(
+    v: &serde_json::Value,
+    repos: &[String],
+    bot: &str,
+    note_authors: &[String],
+    owner: &str,
+    read: &str,
+) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
+    let round = crate::forge::github::round::parse_round(v, repos)?;
+    let rows = rows(&round, bot, note_authors, owner, read);
+    Ok((rows, round.allowance, round.missing))
 }
 
 /// One row of the table.
@@ -318,38 +297,6 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
         }
     }
     ReadyFamily::None
-}
-
-/// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RateLimit {
-    pub limit: u64,
-    pub cost: u64,
-    pub remaining: u64,
-    pub reset_at: String,
-}
-
-impl RateLimit {
-    /// The allowance a provider without one reports: never low, so no `hold` follows it.
-    pub fn unmetered() -> Self {
-        Self {
-            limit: 0,
-            cost: 0,
-            remaining: u64::MAX,
-            reset_at: String::new(),
-        }
-    }
-
-    pub(crate) fn before_next_page(&self, floor: u64) -> Result<()> {
-        if self.low(floor) {
-            return Err(Error::GraphqlReserve(self.clone()));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn low(&self, floor: u64) -> bool {
-        self.remaining <= floor.max(self.limit / 5)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -673,33 +620,6 @@ pub(crate) fn pr_info(
         comment_gap: gap.is_some(),
         url: p.url.clone(),
         review_url: view.review_url(&head).map(String::from),
-    }
-}
-
-/// A time as the protocol writes it: RFC 3339 (`2026-11-27T08:55:49Z`) or the compact
-/// `20261127T085549Z`; minutes-only forms (`2026-11-27T08:55Z`) are read too.
-pub fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    let s = s.trim();
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Some(t.with_timezone(&Utc));
-    }
-    for f in ["%Y%m%dT%H%M%SZ", "%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ"] {
-        if let Ok(t) = NaiveDateTime::parse_from_str(s, f) {
-            return Some(Utc.from_utc_datetime(&t));
-        }
-    }
-    None
-}
-
-/// Whether a `hold` value still holds at `now`. A value that names no time holds.
-pub fn hold_active(value: &str, now: DateTime<Utc>) -> bool {
-    let v = value.trim();
-    if v.is_empty() {
-        return false;
-    }
-    match parse_time(v.split_whitespace().next().unwrap_or(v)) {
-        Some(t) => now < t,
-        None => true,
     }
 }
 
@@ -1496,14 +1416,6 @@ mod tests {
         );
         assert!(!q.contains("$r3"));
         assert!(q.contains("rateLimit { cost remaining resetAt limit }"));
-    }
-
-    #[test]
-    fn rollup_states() {
-        assert_eq!(Checks::from_rollup(None), Checks::None);
-        assert_eq!(Checks::from_rollup(Some("SUCCESS")), Checks::Pass);
-        assert_eq!(Checks::from_rollup(Some("ERROR")), Checks::Fail);
-        assert_eq!(Checks::from_rollup(Some("EXPECTED")), Checks::Pending);
     }
 
     fn at(s: &str) -> DateTime<Utc> {

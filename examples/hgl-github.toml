@@ -36,6 +36,24 @@ description = "Ready for review"
 [forge.labels.needs-owner]
 color = "#5319e7"
 description = "Waiting on an owner decision"
+[forge.labels."complexity:simple"]
+color = "#c2e0c6"
+description = "Simple task complexity"
+[forge.labels."complexity:standard"]
+color = "#bfd4f2"
+description = "Standard task complexity"
+[forge.labels."complexity:complex"]
+color = "#d4c5f9"
+description = "Complex task complexity"
+[forge.labels."risk:low"]
+color = "#2cbe4e"
+description = "Low task risk"
+[forge.labels."risk:ordinary"]
+color = "#eb6420"
+description = "Ordinary task risk"
+[forge.labels."risk:sensitive"]
+color = "#e11d21"
+description = "Sensitive task risk"
 
 # Configuration only until the adaptor provisions delivery (hgl-ai#1010).
 [forge.webhooks.adaptor]
@@ -47,7 +65,7 @@ secret_file = "~/.config/hgl-ai/forge-webhook.secret"
 [forge.repositories.hgl-compiler]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl-compiler.protection]
 merge_users = ["hgl-lander"]
@@ -57,7 +75,7 @@ require_up_to_date = true
 [forge.repositories.hgl_spec]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl_spec.protection]
 merge_users = ["hgl-lander"]
@@ -68,7 +86,7 @@ required_approvals = 1
 [forge.repositories.hgl_core]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl_core.protection]
 merge_users = ["hgl-lander"]
@@ -79,7 +97,7 @@ required_approvals = 1
 [forge.repositories.hgl-project]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl-project.protection]
 merge_users = ["hgl-lander"]
@@ -89,7 +107,7 @@ require_up_to_date = true
 [forge.repositories.homebrew-hgraph]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.homebrew-hgraph.protection]
 merge_users = ["hgl-lander"]
@@ -99,7 +117,7 @@ require_up_to_date = true
 [forge.repositories.hgl-ai]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl-ai.protection]
 merge_users = ["hgl-lander"]
@@ -109,7 +127,7 @@ require_up_to_date = true
 [forge.repositories.hgraph]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgraph.protection]
 merge_users = ["hgl-lander"]
@@ -119,7 +137,7 @@ require_up_to_date = true
 [forge.repositories.hgraph_spec]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgraph_spec.protection]
 merge_users = ["hgl-lander"]
@@ -129,7 +147,7 @@ require_up_to_date = true
 [forge.repositories.hgl-runtime]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl-runtime.protection]
 merge_users = ["hgl-lander"]
@@ -139,7 +157,7 @@ require_up_to_date = true
 [forge.repositories.hgl_std]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl_std.protection]
 merge_users = ["hgl-lander"]
@@ -149,7 +167,7 @@ require_up_to_date = true
 [forge.repositories.hgl_jetbrains_plugin]
 adopt = true
 teams = ["owners"]
-labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner"]
+labels = ["ready", "priority", "claimed", "blocked", "pr-ready", "needs-owner", "complexity:simple", "complexity:standard", "complexity:complex", "risk:low", "risk:ordinary", "risk:sensitive"]
 webhooks = ["adaptor"]
 [forge.repositories.hgl_jetbrains_plugin.protection]
 merge_users = ["hgl-lander"]
@@ -163,12 +181,7 @@ repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 spec_repos = ["hgl_spec", "hgl_core"]
-pin_branch = "pins-compiler-{sha8}"
-pins = [
-  { path = "hgl-compiler", repo = "hgl-compiler" },
-  { path = "hgl_spec", from = "hgl-compiler", submodule = "spec/hgl_spec" },
-  { path = "hgl_core", from = "hgl-compiler", submodule = "spec/hgl_core" },
-]
+# hgl-project tracks project main branches in projects.toml, so submodule pins stay unset.
 
 [github.gate.hgl-compiler]
 global_paths = ["spec/hgl_spec", "spec/hgl_core"]

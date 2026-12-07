@@ -169,7 +169,6 @@ impl<B: BusApi> Bridge<B> {
                         return;
                     }
                     self.ack_direct(seat, st, &d).await;
-                    lock(&seat.failures).clear(seq);
                     return;
                 }
                 Ok(Some(end)) if seq == end && d.note().kind.ends_task() => {
@@ -356,7 +355,6 @@ impl<B: BusApi> Bridge<B> {
                             "reporting dropped assign: {e}"
                         );
                         self.ack_direct(seat, st, &d).await;
-                        lock(&seat.failures).clear(seq);
                         return;
                     }
                 }
@@ -395,7 +393,6 @@ impl<B: BusApi> Bridge<B> {
             lock(&seat.assign_drops).record(seq);
         }
         self.ack_direct(seat, st, &d).await;
-        lock(&seat.failures).clear(seq);
     }
 
     /// The end of `task` for the seat that rules on its note at stream sequence `seq`: this
@@ -483,7 +480,6 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             self.ack_direct(seat, st, &d).await;
-            lock(&seat.failures).clear(d.seq());
             return;
         }
         let mut protected = [false, true].into_iter().any(|review| {
@@ -556,7 +552,6 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             self.ack_direct(seat, st, &d).await;
-            lock(&seat.failures).clear(d.seq());
             return;
         }
         if !protected {
@@ -576,7 +571,6 @@ impl<B: BusApi> Bridge<B> {
         st.pending = rest;
         for p in &moot {
             tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
-            lock(&seat.failures).clear(p.seq());
         }
         // Acked once the release decision is persisted and the watchdog record drops them;
         // until then no turn can start them.
@@ -693,7 +687,6 @@ impl<B: BusApi> Bridge<B> {
         match recorded {
             Ok(()) => {
                 self.ack_direct(seat, st, &d).await;
-                lock(&seat.failures).clear(d.seq());
             }
             Err(e) => {
                 // Done again later, the note finds nothing left to remove and records the end.
@@ -869,58 +862,6 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
-    }
-
-    /// Build the durable dead-letter notice for a note that failed `n` times, or `None`
-    /// for a dead letter of a dead letter (never recursed).
-    pub(super) fn dead_letter_notice(
-        &self,
-        seat: &Arc<SeatRt>,
-        d: &Arc<B::Delivery>,
-        n: u32,
-        why: &str,
-    ) -> Option<Arc<hgl_ai_bus::PendingNotice>> {
-        let note = d.note();
-        let seq = d.seq();
-        tracing::error!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
-        if note.kind == Kind::Note && note.body.starts_with(DEAD_LETTER) {
-            // Never a dead letter of a dead letter.
-            return None;
-        }
-        let task_label = note
-            .task()
-            .map(|t| format!(", {}#{}", t.repo, t.issue))
-            .unwrap_or_default();
-        let why: String = why.chars().take(500).collect();
-        let head = format!(
-            "{DEAD_LETTER} {}/{}: note seq {seq} ({} from {}{task_label}) failed {n} times and is dropped, not retried. Last failure: {why}. Fix the cause and send it again. The note:\n\n",
-            self.cfg.host,
-            seat.name(),
-            note.kind,
-            note.sender
-        );
-        // Bound the quoted note so each signed notice KV record stays well under the KV
-        // value limit and the published notice fits comfortably inside `MAX_NOTE_BYTES`.
-        let room = (64usize << 10).saturating_sub(head.len());
-        let mut quoted = describe_note(seq, note);
-        if quoted.len() > room {
-            let mut cut = room;
-            while !quoted.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            quoted.truncate(cut);
-            quoted.push_str("\n(cut off)\n");
-        }
-        Some(Arc::new(hgl_ai_bus::PendingNotice {
-            id: hgl_ai_proto::dead_letter_notice_id(seat.name(), seq),
-            reason: hgl_ai_bus::NoticeReason::DeadLetter,
-            wait_for: [seq].into(),
-            after_seq: seq,
-            from: seat.name().clone(),
-            task: note.task(),
-            body: head + &quoted,
-            created_at: chrono::Utc::now(),
-        }))
     }
 
     /// `runtime family/model`.

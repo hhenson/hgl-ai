@@ -6,15 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use hgl_ai_config::CommitIdentity;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 
 use super::store::LeaseIdentity;
+pub use crate::forge::git::{GitAuth, GitEndpoint};
+use crate::forge::git::{GitWorkspace, parse_ls_remote_head};
 use crate::{Error, Result, invalid};
 
 /// Fork-side ownership epoch ref used to atomically fence `refs/heads/public` pushes via
@@ -38,33 +37,7 @@ fn epoch_commit_identity() -> CommitIdentity {
     }
 }
 
-const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_GITMODULES_BYTES: usize = 256 * 1024;
-
-/// Provider-owned Git HTTP authentication. Credentials are passed only via scoped
-/// `GIT_CONFIG_*` environment variables, never in command arguments or error text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GitAuth {
-    None,
-    /// Value for the HTTP `Authorization` header (for example `Basic ...` or `token ...`).
-    HttpAuthHeader(String),
-}
-
-/// Configured Git remote endpoint returned by a forge provider.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitEndpoint {
-    pub url: String,
-    pub auth: GitAuth,
-}
-
-impl GitEndpoint {
-    pub fn unauthenticated(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            auth: GitAuth::None,
-        }
-    }
-}
 
 /// Metadata for a first-parent merge commit in `M-prev..M`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,22 +50,19 @@ pub struct MergeCommitInfo {
 
 /// Isolated bare Git workspace used to fetch fork/public histories and build commit `R`.
 pub struct ReleaseWorkspace {
-    dir: tempfile::TempDir,
+    inner: GitWorkspace,
 }
 
 impl ReleaseWorkspace {
     /// Create and initialize a fresh bare repository inside `$TMPDIR`.
     pub async fn new() -> Result<Self> {
-        let dir =
-            tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git workspace"))?;
-        let ws = Self { dir };
-        ws.run_checked(&["init", "--bare", "--quiet", "--template="], None, None)
-            .await?;
-        Ok(ws)
+        Ok(Self {
+            inner: GitWorkspace::new().await?,
+        })
     }
 
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        self.inner.path()
     }
 
     /// Fetch `refs/heads/<remote_branch>` into `<local_ref>` if the branch exists.
@@ -155,79 +125,27 @@ impl ReleaseWorkspace {
 
     /// Resolve a rev to a 40-character lowercase commit SHA.
     pub async fn resolve_commit(&self, rev: &str) -> Result<String> {
-        let out = self
-            .run_checked(
-                &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
-                None,
-                None,
-            )
-            .await?;
-        let sha = out.trim().to_string();
-        hgl_ai_proto::check_head(&sha)?;
-        Ok(sha)
+        self.inner.resolve_commit(rev).await
     }
 
     /// Return whether `rev` exists as a commit object in this workspace.
     pub async fn commit_exists(&self, rev: &str) -> Result<bool> {
-        let status = self
-            .run_raw(
-                &["cat-file", "-e", &format!("{rev}^{{commit}}")],
-                None,
-                None,
-            )
-            .await?;
-        Ok(status.status.success())
+        self.inner.commit_exists(rev).await
     }
 
     /// Return the tree SHA of `commit`.
     pub async fn tree_of(&self, commit: &str) -> Result<String> {
-        let out = self
-            .run_checked(
-                &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
-                None,
-                None,
-            )
-            .await?;
-        let sha = out.trim().to_string();
-        hgl_ai_proto::check_head(&sha)?;
-        Ok(sha)
+        self.inner.tree_of(commit).await
     }
 
     /// Return the ordered parent commit SHAs of `commit`.
     pub async fn parents_of(&self, commit: &str) -> Result<Vec<String>> {
-        let out = self
-            .run_checked(&["rev-list", "--parents", "-n", "1", commit], None, None)
-            .await?;
-        let mut parts = out.split_whitespace();
-        let Some(self_sha) = parts.next() else {
-            return Err(invalid("git rev-list returned empty parent list"));
-        };
-        hgl_ai_proto::check_head(self_sha)?;
-        let mut parents = Vec::new();
-        for p in parts {
-            hgl_ai_proto::check_head(p)?;
-            parents.push(p.to_string());
-        }
-        Ok(parents)
+        self.inner.parents_of(commit).await
     }
 
     /// Return true iff `ancestor` exists in the workspace and is an ancestor of `descendant`.
     pub async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        if !self.commit_exists(ancestor).await? || !self.commit_exists(descendant).await? {
-            return Ok(false);
-        }
-        let out = self
-            .run_raw(
-                &["merge-base", "--is-ancestor", ancestor, descendant],
-                None,
-                None,
-            )
-            .await?;
-        match out.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(invalid("git merge-base --is-ancestor failed")),
-        }
+        self.inner.is_ancestor(ancestor, descendant).await
     }
 
     /// First-parent merge commits in `from_exclusive..to_inclusive`, oldest first.
@@ -379,21 +297,9 @@ impl ReleaseWorkspace {
         identity: &CommitIdentity,
         timestamp: DateTime<Utc>,
     ) -> Result<String> {
-        identity.validate("release identity").map_err(invalid)?;
-        hgl_ai_proto::check_head(tree)?;
-        let mut args = vec!["commit-tree", tree];
-        for p in parents {
-            hgl_ai_proto::check_head(p)?;
-            args.push("-p");
-            args.push(p);
-        }
-        let stamp = timestamp.to_rfc3339_opts(SecondsFormat::Secs, true);
-        let out = self
-            .run_commit_tree(&args, message, identity, &stamp)
-            .await?;
-        let sha = out.trim().to_string();
-        hgl_ai_proto::check_head(&sha)?;
-        Ok(sha)
+        self.inner
+            .commit_tree(tree, parents, message, identity, timestamp)
+            .await
     }
 
     /// Fetch an arbitrary ref (for example `refs/release/epoch`) into `local_ref`, returning
@@ -444,49 +350,15 @@ impl ReleaseWorkspace {
         remote_ref: &str,
         local_ref: &str,
     ) -> Result<Option<String>> {
-        if self.remote_ref(endpoint, remote_ref).await?.is_none() {
-            return Ok(None);
-        }
-        let refspec = format!("+{remote_ref}:{local_ref}");
-        self.run_checked(
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--",
-                &endpoint.url,
-                &refspec,
-            ],
-            Some(endpoint),
-            None,
-        )
-        .await?;
-        self.resolve_commit(local_ref).await.map(Some)
+        self.inner
+            .fetch_ref_history(endpoint, remote_ref, local_ref)
+            .await
     }
 
     /// The tree of merging `theirs` into `ours` (Git's `merge-tree --write-tree`), or
     /// `Ok(None)` when the two conflict.
     pub async fn merge_tree(&self, ours: &str, theirs: &str) -> Result<Option<String>> {
-        hgl_ai_proto::check_head(ours)?;
-        hgl_ai_proto::check_head(theirs)?;
-        let out = self
-            .run_raw(
-                &["merge-tree", "--write-tree", "--no-messages", ours, theirs],
-                None,
-                None,
-            )
-            .await?;
-        match out.status.code() {
-            Some(0) => {
-                let text = String::from_utf8(out.stdout)
-                    .map_err(|_| invalid("git merge-tree produced non-UTF-8"))?;
-                let tree = text.lines().next().unwrap_or_default().trim().to_owned();
-                hgl_ai_proto::check_head(&tree)?;
-                Ok(Some(tree))
-            }
-            Some(1) => Ok(None),
-            _ => Err(invalid("git merge-tree failed")),
-        }
+        self.inner.merge_tree(ours, theirs).await
     }
 
     /// Return the raw commit message of `commit`.
@@ -830,22 +702,9 @@ impl ReleaseWorkspace {
         target_ref: &str,
         expected_old: Option<&str>,
     ) -> Result<()> {
-        hgl_ai_proto::check_head(commit)?;
-        let refspec = format!("{commit}:{target_ref}");
-        let mut args = vec!["push", "--quiet"];
-        let lease;
-        if let Some(old) = expected_old {
-            if !old.is_empty() {
-                hgl_ai_proto::check_head(old)?;
-            }
-            lease = format!("--force-with-lease={target_ref}:{old}");
-            args.push(&lease);
-        }
-        args.push("--");
-        args.push(&endpoint.url);
-        args.push(&refspec);
-        self.run_checked(&args, Some(endpoint), None).await?;
-        Ok(())
+        self.inner
+            .push_ref(endpoint, commit, target_ref, expected_old)
+            .await
     }
 
     /// Read `full_ref` (for example `refs/heads/main`) on `endpoint` without fetching.
@@ -854,14 +713,7 @@ impl ReleaseWorkspace {
         endpoint: &GitEndpoint,
         full_ref: &str,
     ) -> Result<Option<String>> {
-        let ls = self
-            .run_checked(
-                &["ls-remote", "--", &endpoint.url, full_ref],
-                Some(endpoint),
-                None,
-            )
-            .await?;
-        parse_ls_remote_head(&ls, full_ref)
+        self.inner.remote_ref(endpoint, full_ref).await
     }
 
     /// Every ref on `endpoint` matching `pattern` (an `ls-remote` pattern such as
@@ -871,22 +723,7 @@ impl ReleaseWorkspace {
         endpoint: &GitEndpoint,
         pattern: &str,
     ) -> Result<Vec<(String, String)>> {
-        let ls = self
-            .run_checked(
-                &["ls-remote", "--", &endpoint.url, pattern],
-                Some(endpoint),
-                None,
-            )
-            .await?;
-        let mut out = Vec::new();
-        for line in ls.lines() {
-            let Some((sha, name)) = line.trim().split_once('\t') else {
-                continue;
-            };
-            hgl_ai_proto::check_head(sha.trim())?;
-            out.push((name.trim().to_string(), sha.trim().to_string()));
-        }
-        Ok(out)
+        self.inner.remote_refs(endpoint, pattern).await
     }
 
     /// Fetch `full_ref` from `endpoint` into `local_ref` when it exists (slice 4b's
@@ -897,24 +734,9 @@ impl ReleaseWorkspace {
         full_ref: &str,
         local_ref: &str,
     ) -> Result<Option<String>> {
-        if self.remote_ref(endpoint, full_ref).await?.is_none() {
-            return Ok(None);
-        }
-        let refspec = format!("+{full_ref}:{local_ref}");
-        self.run_checked(
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--",
-                &endpoint.url,
-                &refspec,
-            ],
-            Some(endpoint),
-            None,
-        )
-        .await?;
-        Ok(Some(self.resolve_commit(local_ref).await?))
+        self.inner
+            .fetch_ref_history(endpoint, full_ref, local_ref)
+            .await
     }
 
     /// Delete `target_ref` on `endpoint` if it still names `expected_old`.
@@ -924,16 +746,9 @@ impl ReleaseWorkspace {
         target_ref: &str,
         expected_old: &str,
     ) -> Result<()> {
-        hgl_ai_proto::check_head(expected_old)?;
-        let lease = format!("--force-with-lease={target_ref}:{expected_old}");
-        let refspec = format!(":{target_ref}");
-        self.run_checked(
-            &["push", "--quiet", &lease, "--", &endpoint.url, &refspec],
-            Some(endpoint),
-            None,
-        )
-        .await?;
-        Ok(())
+        self.inner
+            .delete_ref(endpoint, target_ref, expected_old)
+            .await
     }
 
     async fn run_checked(
@@ -942,14 +757,7 @@ impl ReleaseWorkspace {
         endpoint: Option<&GitEndpoint>,
         stdin: Option<&[u8]>,
     ) -> Result<String> {
-        let out = self.run_raw(args, endpoint, stdin).await?;
-        if !out.status.success() {
-            return Err(invalid(format!(
-                "git {} failed",
-                args.first().copied().unwrap_or("command")
-            )));
-        }
-        String::from_utf8(out.stdout).map_err(|_| invalid("git produced non-UTF-8 output"))
+        self.inner.run_checked(args, endpoint, stdin).await
     }
 
     async fn run_raw(
@@ -958,143 +766,8 @@ impl ReleaseWorkspace {
         endpoint: Option<&GitEndpoint>,
         stdin: Option<&[u8]>,
     ) -> Result<std::process::Output> {
-        let mut cmd = self.base_command(endpoint)?;
-        cmd.args(args);
-        exec_with_timeout(cmd, stdin, args.first().copied().unwrap_or("command")).await
+        self.inner.run_raw(args, endpoint, stdin).await
     }
-
-    async fn run_commit_tree(
-        &self,
-        args: &[&str],
-        message: &str,
-        identity: &CommitIdentity,
-        stamp: &str,
-    ) -> Result<String> {
-        let mut cmd = self.base_command(None)?;
-        cmd.env("GIT_AUTHOR_NAME", &identity.name)
-            .env("GIT_AUTHOR_EMAIL", &identity.email)
-            .env("GIT_COMMITTER_NAME", &identity.name)
-            .env("GIT_COMMITTER_EMAIL", &identity.email)
-            .env("GIT_AUTHOR_DATE", stamp)
-            .env("GIT_COMMITTER_DATE", stamp)
-            .args(args);
-        let out = exec_with_timeout(cmd, Some(message.as_bytes()), "commit-tree").await?;
-        if !out.status.success() {
-            return Err(invalid("git commit-tree failed"));
-        }
-        String::from_utf8(out.stdout).map_err(|_| invalid("git commit-tree produced non-UTF-8"))
-    }
-
-    fn base_command(&self, endpoint: Option<&GitEndpoint>) -> Result<tokio::process::Command> {
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.current_dir(self.dir.path())
-            .arg("--git-dir=.")
-            .args([
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "core.attributesFile=/dev/null",
-                "-c",
-                "credential.helper=",
-                "-c",
-                "commit.gpgSign=false",
-            ])
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .env_remove("GIT_GRAFT_FILE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_SHALLOW_FILE")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_ATTR_SOURCE")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                self.dir.path().join("unused-global-config"),
-            )
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(ep) = endpoint
-            && let GitAuth::HttpAuthHeader(header) = &ep.auth
-            && let Some(origin) = http_origin(&ep.url)?
-        {
-            cmd.env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", format!("http.{origin}/.extraHeader"))
-                .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));
-        }
-        Ok(cmd)
-    }
-}
-
-async fn exec_with_timeout(
-    mut cmd: tokio::process::Command,
-    stdin: Option<&[u8]>,
-    subcmd: &str,
-) -> Result<std::process::Output> {
-    if let Some(input) = stdin {
-        cmd.stdin(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| Error::Invalid(format!("could not run git {subcmd}")))?;
-        if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(input)
-                .await
-                .map_err(|_| Error::Invalid(format!("writing stdin for git {subcmd} failed")))?;
-        }
-        tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| Error::Invalid(format!("git {subcmd} timed out")))?
-            .map_err(|_| Error::Invalid(format!("git {subcmd} failed")))
-    } else {
-        cmd.stdin(Stdio::null());
-        tokio::time::timeout(GIT_TIMEOUT, cmd.output())
-            .await
-            .map_err(|_| Error::Invalid(format!("git {subcmd} timed out")))?
-            .map_err(|_| Error::Invalid(format!("could not run git {subcmd}")))
-    }
-}
-
-fn http_origin(url: &str) -> Result<Option<String>> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Ok(None);
-    }
-    let parsed = reqwest::Url::parse(url).map_err(|_| invalid("invalid HTTP Git endpoint URL"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| invalid("Git endpoint URL has no host"))?;
-    let origin = match parsed.port() {
-        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
-        None => format!("{}://{host}", parsed.scheme()),
-    };
-    Ok(Some(origin))
-}
-
-fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<String>> {
-    let mut found = None;
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((sha, reference)) = trimmed.split_once('\t') else {
-            continue;
-        };
-        if reference.trim() == expected_ref {
-            hgl_ai_proto::check_head(sha.trim())?;
-            found = Some(sha.trim().to_string());
-            break;
-        }
-    }
-    Ok(found)
 }
 
 /// Parse NUL-delimited output of `git config --null --get-regexp '^submodule\..*\.(path|url)$'`

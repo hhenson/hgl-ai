@@ -375,8 +375,14 @@ mod tests {
 
     const OLD: Duration = Duration::from_secs(3 * 86_400 + 3600);
 
+    /// The observed time every judgment and fixture age hangs off, so the tests make no
+    /// wall-clock reads (hgl-ai#305): a fixed instant past the Unix epoch.
+    fn observed() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
     fn set_age(p: &Path, age: Duration) {
-        let t = SystemTime::now() - age;
+        let t = observed() - age;
         let f = if p.is_dir() {
             std::fs::File::open(p)
         } else {
@@ -447,7 +453,7 @@ mod tests {
     fn the_dry_run_selects_what_on_removes() {
         let d = tempfile::tempdir().unwrap();
         let l = layout(&d);
-        let now = SystemTime::now();
+        let now = observed();
         let mut trees = vec![
             tree(&l, "w1", 1, OLD),
             tree(&l, "w1", 2, OLD),
@@ -530,13 +536,7 @@ mod tests {
         std::fs::write(elsewhere.join("f"), vec![0u8; 9000]).unwrap();
         std::fs::remove_dir_all(dir.join("build")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, dir.join("build")).unwrap();
-        let on = reclaim(
-            &l,
-            &[(dir.clone(), f.clone())],
-            0,
-            Reclaim::On,
-            SystemTime::now(),
-        );
+        let on = reclaim(&l, &[(dir.clone(), f.clone())], 0, Reclaim::On, observed());
         assert_eq!(
             on.lines,
             [Line::Skip {
@@ -548,7 +548,7 @@ mod tests {
         // `build` pointing into the checkout: the same.
         std::fs::remove_file(dir.join("build")).unwrap();
         std::os::unix::fs::symlink(dir.join("src"), dir.join("build")).unwrap();
-        let on = reclaim(&l, &[(dir.clone(), f)], 0, Reclaim::On, SystemTime::now());
+        let on = reclaim(&l, &[(dir.clone(), f)], 0, Reclaim::On, observed());
         assert_eq!(on.removed().len(), 0);
         assert!(dir.join("src/lib.rs").exists());
     }
@@ -564,7 +564,7 @@ mod tests {
         let held = FileLock::try_exclusive(&dir.join(TURN_LOCK))
             .unwrap()
             .unwrap();
-        let on = reclaim(&l, &trees, 0, Reclaim::On, SystemTime::now());
+        let on = reclaim(&l, &trees, 0, Reclaim::On, observed());
         assert_eq!(
             on.lines,
             [Line::Skip {
@@ -574,7 +574,7 @@ mod tests {
         );
         drop(held);
         // A turn with an up-to-date build (no build output rewritten) just before the lock.
-        let on = reclaim_with(&l, &trees, 0, Reclaim::On, SystemTime::now(), |task| {
+        let on = reclaim_with(&l, &trees, 0, Reclaim::On, observed(), |task| {
             let held = FileLock::try_exclusive(&task.join(TURN_LOCK))
                 .unwrap()
                 .unwrap();
@@ -633,7 +633,7 @@ mod tests {
             (root.join("w2/demo-1"), None),
         ];
         for mode in [Reclaim::DryRun, Reclaim::On] {
-            let r = reclaim(&l, &trees, 0, mode, SystemTime::now());
+            let r = reclaim(&l, &trees, 0, mode, observed());
             assert_eq!(r.removed().len(), 0, "{}", r.render());
             let reason = "a symlink or not a directory";
             assert_eq!(
@@ -671,7 +671,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("src/lib.rs"), dir.join(TURN_LOCK)).unwrap();
         let trees = [(dir.clone(), f)];
         for mode in [Reclaim::DryRun, Reclaim::On] {
-            let r = reclaim(&l, &trees, 0, mode, SystemTime::now());
+            let r = reclaim(&l, &trees, 0, mode, observed());
             assert!(
                 r.render()
                     .contains("skip w1/demo-1 its turn lock is a symlink or unreadable\n"),
@@ -681,7 +681,7 @@ mod tests {
         }
         untouched(&dir);
         std::fs::remove_file(dir.join(TURN_LOCK)).unwrap();
-        let r = reclaim(&l, &trees, 0, Reclaim::DryRun, SystemTime::now());
+        let r = reclaim(&l, &trees, 0, Reclaim::DryRun, observed());
         assert!(
             r.render().contains("skip w1/demo-1 no turn lock\n"),
             "{}",
@@ -690,7 +690,7 @@ mod tests {
         assert!(!dir.join(TURN_LOCK).exists(), "not created");
         // A task directory gone just before the lock stays gone.
         std::fs::write(dir.join(TURN_LOCK), "").unwrap();
-        let r = reclaim_with(&l, &trees, 0, Reclaim::DryRun, SystemTime::now(), |task| {
+        let r = reclaim_with(&l, &trees, 0, Reclaim::DryRun, observed(), |task| {
             std::fs::remove_dir_all(task).unwrap();
         });
         assert_eq!(r.removed().len(), 0);
@@ -722,14 +722,9 @@ mod tests {
                 let l = layout(&d);
                 let (dir, f) = tree(&l, "w1", 1, OLD);
                 let outside = outside_tree(&d.path().join("x"), "w1");
-                let r = reclaim_with(
-                    &l,
-                    &[(dir.clone(), f)],
-                    0,
-                    mode,
-                    SystemTime::now(),
-                    |task| swap(task, &outside),
-                );
+                let r = reclaim_with(&l, &[(dir.clone(), f)], 0, mode, observed(), |task| {
+                    swap(task, &outside)
+                });
                 assert_eq!(r.removed().len(), 0, "swap {i} {mode:?}: {}", r.render());
                 assert!(r.render().contains(why), "swap {i}: {}", r.render());
                 untouched(&outside);
@@ -763,7 +758,7 @@ mod tests {
         let root = d.path().to_path_buf();
         std::thread::spawn(move || {
             let l = Layout::new(root.display().to_string()).unwrap();
-            let _ = tx.send(reclaim(&l, &trees, 0, Reclaim::DryRun, SystemTime::now()));
+            let _ = tx.send(reclaim(&l, &trees, 0, Reclaim::DryRun, observed()));
         });
         let r = rx
             .recv_timeout(Duration::from_secs(10))
@@ -787,7 +782,7 @@ mod tests {
         let (dir, f) = tree(&l, "w1", 1, OLD);
         let trees = [(dir.clone(), f)];
         std::fs::set_permissions(dir.join("log"), std::fs::Permissions::from_mode(0o000)).unwrap();
-        let r = reclaim(&l, &trees, 0, Reclaim::On, SystemTime::now());
+        let r = reclaim(&l, &trees, 0, Reclaim::On, observed());
         std::fs::set_permissions(dir.join("log"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             r.render()
@@ -798,7 +793,7 @@ mod tests {
         untouched(&dir);
         // No `log` at all: no evidence, judged on the rest.
         std::fs::remove_dir_all(dir.join("log")).unwrap();
-        let r = reclaim(&l, &trees, 0, Reclaim::DryRun, SystemTime::now());
+        let r = reclaim(&l, &trees, 0, Reclaim::DryRun, observed());
         assert_eq!(r.removed(), ["w1/demo-1/build"], "{}", r.render());
     }
 }

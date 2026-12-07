@@ -381,6 +381,29 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
     ])
 }
 
+/// Recorded pre-move origins of relocated repository paths (docs/design.md §13, CRATE-6).
+///
+/// A fleet's configured `tier3_paths` replaces the built-in list and may still name a
+/// path's origin from before a move or split; the classifier matches `tier3_paths`
+/// against every recorded origin as well.
+pub fn recorded_path_origins(path: &str) -> Vec<&'static str> {
+    let mut origins = Vec::new();
+    let mut current = path;
+    while let Some(origin) = include_str!("tier3-origins.tsv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(dest, src)| (dest == current).then_some(src))
+    {
+        if origins.contains(&origin) || origin == path {
+            break;
+        }
+        origins.push(origin);
+        current = origin;
+    }
+    origins
+}
+
 /// A path in a sensitive hgl-ai crate stays tier 3 until it is explicitly cleared.
 ///
 /// `crates/forge/` and `crates/release/` take files from `crates/gh` (docs/design.md §13,
@@ -420,7 +443,7 @@ default_fns! {
     // Written so that the patterns do not match their own text.
     hygiene_lines, is_hygiene_lines: Vec<String> = strings(&["/home/[a-z]", "/tmp/claude[-]", "/Users/[A-Za-z]"]);
     gates, is_gates: BTreeMap<String, RepoGate> = default_gates();
-    pins, is_pins: Vec<Pin> = default_pins();
+    pins, is_pins: Vec<Pin> = Vec::new();
     pin_title, is_pin_title: String = "Pin the compiler at {sha8}".into();
     pin_branch, is_pin_branch: String = "pins-compiler-{sha8}".into();
     release, is_release: ReleaseWatch = ReleaseWatch::default();
@@ -493,26 +516,6 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
         ("hgl-runtime".to_string(), RepoGate::default()),
         ("homebrew-hgraph".to_string(), checks(&["linux-formula"])),
     ])
-}
-
-fn default_pins() -> Vec<Pin> {
-    let follow = |path: &str| Pin {
-        path: path.into(),
-        repo: Some(path.into()),
-        from: None,
-        submodule: None,
-    };
-    let via = |path: &str, sub: &str| Pin {
-        path: path.into(),
-        repo: None,
-        from: Some("hgl-compiler".into()),
-        submodule: Some(sub.into()),
-    };
-    vec![
-        follow("hgl-compiler"),
-        via("hgl_spec", "spec/hgl_spec"),
-        via("hgl_core", "spec/hgl_core"),
-    ]
 }
 
 /// Require the owner bar before enabling coordinator or train landing for a spec repo.

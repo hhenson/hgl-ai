@@ -1,6 +1,7 @@
 # Builds
 
-Status: proposed. §1, §2, §2a and BUILD-15 are implemented (`crates/build`, `crates/gh`);
+Status: proposed. §1, §2, §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
+(`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller lands with `hgl-ai gh land`
 (`docs/protocol.md` §8). The
 current rules are in `docs/protocol.md`, `docs/roles.md` and `docs/design.md`.
@@ -163,7 +164,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `checkout_sha` after any merge and before the steps run. For dirty local builds,
   it identifies the committed tree. Older summaries and runs without a checkout
   may omit it. A builder job's summary has `slot`: `warm` when it built in a slot
-  its change kept on that builder, `cold` otherwise; the text says which (hgl-ai#1065).
+  its change kept on that builder, `cold` when it started from scratch; the text says
+  which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
   A local run compares the checkout's `origin` repository with the repository the
   build is for and the one its recipe names. A checkout of another repository is
@@ -195,7 +197,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     one, the one holding the change's build slot first, then the least busy
     (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
     one holds the job until it is back. A job no ready builder holds the slot of builds
-    cold, and its summary says so.
+    cold, and its summary says so. `--cold` explicitly requests a fresh checkout and outputs,
+  preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
+  jobs carry job format version 2, which an older builder rejects rather than silently
+  building warm (hgl-ai#1066).
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
     to merge onto). The builder checks it out in the change's build slot (below), or under
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
@@ -222,7 +227,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     lets the running ones finish and publish, then exits 75 and the service manager
     starts the new binary (hgl-ai#1136); a Linux builder with two units hands over to
     the other one instead (hgl-ai#1122). On restart a builder marks its abandoned running jobs
-    `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
+    `not-run` before accepting deliveries. It also makes one pass over the leftover job
+    directories and cache slots before taking jobs. A leftover it cannot remove does not
+    hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
+    beside them, keeping every job directory in use, and lends no slot until the cache
+    is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
+    says what is left. `hgl-ai build cancel ID` cancels a queued
     build atomically. A builder reports the cancellation when it receives that job.
   - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
     `head/<sha>` for a job without a pull request. It is a directory in
@@ -326,17 +336,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     each verdict for the head on the present `main` and asks for the missing or lost ones.
     `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
     1 one failed or did not run, 3 still building or missing.
+  - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
+    DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
+    asks for either the warm or cold gate build that is missing or expired, follows one
+    already running within its bound, and compares the two judged verdicts. The cold key
+    is separate from the warm (and either full) key, so neither overwrites the other. It prints both verdicts and
+    `MATCH` or `DIFFERENT`; exit 0 means they agree, 1 that they differ, and 3 that a
+    judged pair is unavailable. Schedule it after the warm gate build of the change.
     After fixing a builder fault that produced `not-run`, start a fresh
     `hgl-ai build gate REPO PR --wait`. Verify exit 0 and a `pass` for each required
     platform with the PR head, current `main` SHA and current `r<rev>` in its verdict.
     For a follower with a different proposed base, let the cars ahead land first. Run
     the command when the PR is evaluated against current `main`, then rerun the train.
   - Only a `builder` hub user writes verdicts; seat, coordinator and console users are
-    refused. `builder run` connects with `[builder] credential` and asks the hub whether
-    its user may write verdicts (a probe write), so a bare NKey seed works. A builder
-    whose user may not reports gate builds not run. `client install --token-file`
-    refuses a builder credential, as it does the console's: it would let every seat of
-    the host write verdicts.
+    refused. `builder run` connects with `[builder] credential` (else `hub.token`) and
+    asks the hub whether its user may write verdicts (a probe write), so a bare NKey
+    seed works. A builder whose user may not starts no lane and says why (BUILD-16);
+    `hgl-ai doctor` fails it as `builder role`. `client install --token-file` refuses a
+    builder credential, as it does the console's: it would let every seat of the host
+    write verdicts.
   - Limitation: the hub knows a user, not a process. While a builder's OS user is also
     the agents' (they share a host account today), an agent can read the builder's
     credential and write a verdict. Keep that file readable only by an OS user no agent
@@ -378,7 +396,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
 ## 2b. Builder ownership (hgl-ai#766)
 
-Status: proposed, not implemented. Rules BUILD-16 to BUILD-20.
+Status: proposed. Rules BUILD-16 to BUILD-20. Implemented: BUILD-16's `builder` role
+prerequisite (slice 2, hgl-ai#775).
 
 **What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
 serving process (BUILD-6). A job moved to another builder is fenced by its delivery
@@ -400,9 +419,8 @@ label, which holds the same label and the same delivery sequence:
 - **BUILD-16 — Storage epoch.** A builder owns its storage from the write of an epoch,
   not from the lease.
   - **Prerequisite: the `builder` hub role.** A lane serves only with a hub user that
-    may write `HGL_VERDICTS` (the probe of BUILD-15). Today a lane with a seat's
-    credential serves ordinary jobs and refuses gate builds; under this rule it does
-    not start, and `hgl-ai doctor` fails it first. Without that one credential a
+    may write `HGL_VERDICTS` (the probe of BUILD-15). A lane with a seat's credential
+    does not start and says why, and `hgl-ai doctor` fails it (`builder role`). Without that one credential a
     run-only successor could not fence a former holder's verdicts, and would have no
     store a seat cannot write for BUILD-17's owed receipts. A hub with one shared token
     passes the probe and is unchanged.

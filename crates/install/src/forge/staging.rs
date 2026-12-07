@@ -19,7 +19,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::forge::api::{Http, Req};
+use crate::forge::api::{Client, Req};
 use crate::forge::backup::restore_marker_path;
 use crate::sys::{Cmd, System};
 use crate::{Error, Result, other};
@@ -271,7 +271,7 @@ pub async fn assert_reconciled(bus: &Bus, repo: &str) -> Result<()> {
 /// Shared restore admission check on the forge: refuses any repository left archived by restore
 /// until `forge reconcile` establishes the hub fence and unarchives it.
 pub async fn check_forge_admission(
-    http: &dyn Http,
+    http: &Client,
     owner: &str,
     repo: &str,
     token: &str,
@@ -460,7 +460,7 @@ pub fn push_forge_main(
 /// Step 2b: Mark `pr` as landed in the forge database at `merge_sha` (using `manually-merged`).
 /// Idempotent when `pr` is already closed and merged.
 pub async fn mark_pr_landed(
-    http: &dyn Http,
+    http: &Client,
     owner: &str,
     repo: &str,
     pr: u64,
@@ -608,7 +608,7 @@ pub struct StageTarget<'a> {
 pub async fn stage_and_land<F, Fut>(
     sys: &dyn System,
     bus: &Bus,
-    http: &dyn Http,
+    http: &Client,
     t: &StageTarget<'_>,
     acknowledge: F,
 ) -> Result<()>
@@ -669,9 +669,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::api::fake::{Scripted, reply};
+    use crate::forge::api::testutil::{api_path, reply, scripted, token};
     use crate::sys::Output;
     use crate::sys::fake::Fake;
+    use hgl_ai_forge::http::Method;
 
     #[test]
     fn landing_ref_and_change_pr_parsing() {
@@ -709,8 +710,8 @@ mod tests {
     #[tokio::test]
     async fn mark_pr_landed_enables_manual_merge_on_405_and_is_idempotent() {
         let attempts = std::sync::Mutex::new(0u32);
-        let http = Scripted::new(move |r| match (r.method, &r.target) {
-            ("POST", crate::forge::api::Target::Api(p)) if p.ends_with("/pulls/7/merge") => {
+        let (http, _) = scripted(move |r| match (r.method, api_path(r.url)) {
+            (Method::Post, Some(p)) if p.ends_with("/pulls/7/merge") => {
                 let mut n = attempts.lock().unwrap();
                 *n += 1;
                 if *n == 1 {
@@ -719,11 +720,11 @@ mod tests {
                     reply(200, "")
                 }
             }
-            ("PATCH", crate::forge::api::Target::Api(p)) if p == "/repos/fleet/one" => {
-                assert_eq!(r.token.as_deref(), Some("admtok"));
+            (Method::Patch, Some("/repos/fleet/one")) => {
+                assert_eq!(token(r.authorization), Some("admtok"));
                 reply(200, "{}")
             }
-            other => panic!("unexpected {} {r:?}", other.0),
+            other => panic!("unexpected {:?} {r:?}", other.0),
         });
         mark_pr_landed(
             &http,

@@ -324,6 +324,10 @@ impl ReleaseStore for CrashStore {
         })
     }
 
+    fn lease_clock(&self) -> Option<&super::super::store::VirtualLeaseClock> {
+        self.inner.lease_clock()
+    }
+
     fn acquire_release_lease<'a>(
         &'a self,
         repo: &'a str,

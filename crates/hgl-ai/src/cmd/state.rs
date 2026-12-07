@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
-    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
+    HostRecord, KV_CAPS, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
     KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
     KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
 };
@@ -129,23 +129,13 @@ fn grant_warning(created: &[&str]) -> Option<String> {
 
 pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
-    // TIMER-20: one `timer-<user>` consumer per hub user of a `call` role, from the
-    // registry on the hub host's disk (an empty list away from it, or before users).
-    let timer_call_users =
-        hgl_ai_install::users::call_users(&super::server::real_system(ctx)?, &cfg)
-            .with_context(|| "reading the hub user registry")?;
     let bus = connect(ctx).await?;
     let who = bus.who().to_string();
     let screen = cfg.screen_controller()?;
     let mut created = Vec::new();
-    let provision = async {
-        bus.provision_reporting(Default::default(), screen.as_ref(), |bucket| {
-            created.push(bucket)
-        })
-        .await?;
-        bus.provision_timer(&timer_call_users, &mut |bucket| created.push(bucket))
-            .await
-    };
+    let provision = bus.provision_reporting(Default::default(), screen.as_ref(), |bucket| {
+        created.push(bucket)
+    });
     let result: Result<(), BusError> = provision.await;
     if let Some(warning) = grant_warning(&created) {
         eprintln!("{warning}");
@@ -173,7 +163,6 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         hgl_ai_proto::STREAM_ROUTING,
         STREAM_OWNER,
         STREAM_USAGE,
-        hgl_ai_proto::STREAM_TIMER,
         KV_STATE,
         KV_HOSTS,
         KV_TREES,
@@ -184,6 +173,7 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         KV_CONSOLE,
         KV_SLACK,
         KV_SCREEN,
+        KV_CAPS,
         KV_PRECHECK,
         KV_PRECHECK_REQUESTS,
         KV_PRECHECK_RUNS,

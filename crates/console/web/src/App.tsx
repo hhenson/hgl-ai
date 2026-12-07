@@ -5,6 +5,7 @@ import { Decisions } from "./Decisions";
 import { Conversations, Questions, Status, ThreadPage } from "./OwnerPages";
 import { Overview } from "./Overview";
 import { Runbook } from "./Runbook";
+import { Schedules } from "./Schedules";
 import { TurnDetail, Turns } from "./Turns";
 import { OwnerDrafts } from "./OwnerDrafts";
 import { OwnerTimeZone } from "./OwnerTime";
@@ -60,6 +61,9 @@ export function App({ store }: { store: Store }) {
         break;
       case "/runbook":
         content = <Runbook />;
+        break;
+      case "/schedules":
+        content = <Schedules csrf={signedIn.csrf} />;
         break;
       case "/turns":
         content = <Turns search={search} session={signedIn} />;

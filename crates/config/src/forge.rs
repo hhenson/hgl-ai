@@ -325,6 +325,73 @@ impl ForgeTeam {
     }
 }
 
+fn validate_scoped_label<T>(
+    field: &str,
+    prefix: &str,
+    expected_prefix: &str,
+    value: &str,
+    all: &[T],
+    wildcard: T,
+    as_str: fn(T) -> &'static str,
+) -> std::result::Result<(), String>
+where
+    T: std::str::FromStr + Copy + PartialEq,
+{
+    if prefix != expected_prefix {
+        return Err(format!(
+            "{field}: {expected_prefix} label prefix must be lowercase \"{expected_prefix}:\""
+        ));
+    }
+    let allowed = || {
+        all.iter()
+            .copied()
+            .filter(|v| *v != wildcard)
+            .map(as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match value.parse::<T>() {
+        Ok(v) if v == wildcard => Err(format!(
+            "{field}: {expected_prefix} label cannot use capability wildcard \"any\" (expected one of {})",
+            allowed()
+        )),
+        Ok(_) => Ok(()),
+        Err(_) => Err(format!(
+            "{field}: unknown {expected_prefix} {value:?} (expected one of {})",
+            allowed()
+        )),
+    }
+}
+
+fn validate_label_name(field: &str, name: &str) -> std::result::Result<(), String> {
+    let Some((prefix, value)) = name.split_once(':') else {
+        return Ok(());
+    };
+    if prefix.eq_ignore_ascii_case("complexity") {
+        validate_scoped_label(
+            field,
+            prefix,
+            "complexity",
+            value,
+            hgl_ai_proto::Complexity::ALL,
+            hgl_ai_proto::Complexity::Any,
+            hgl_ai_proto::Complexity::as_str,
+        )
+    } else if prefix.eq_ignore_ascii_case("risk") {
+        validate_scoped_label(
+            field,
+            prefix,
+            "risk",
+            value,
+            hgl_ai_proto::Risk::ALL,
+            hgl_ai_proto::Risk::Any,
+            hgl_ai_proto::Risk::as_str,
+        )
+    } else {
+        Ok(())
+    }
+}
+
 impl ForgeLabel {
     fn validate(&self, field: &str) -> std::result::Result<(), String> {
         let valid = self
@@ -446,6 +513,7 @@ impl Forge {
         for (name, label) in &self.labels {
             let field = format!("forge.labels.{name}");
             validate_name(&field, name)?;
+            validate_label_name(&field, name)?;
             label.validate(&field)?;
         }
         for (name, webhook) in &self.webhooks {
@@ -569,6 +637,7 @@ impl Config {
     }
 
     pub(crate) fn validate_forge(&self) -> Result<()> {
+        self.validate_profile_tokens()?;
         let Some(forge) = &self.forge else {
             legacy_profile(&self.github).map_err(ConfigError::Invalid)?;
             return Ok(());
@@ -596,6 +665,40 @@ impl Config {
         }
         self.validate_legacy_forge_migration()?;
         self.resolve_forge_repos().map(|_| ())
+    }
+
+    /// `[github.profile_tokens]`: each key names a forge profile, each value a file path.
+    fn validate_profile_tokens(&self) -> Result<()> {
+        for (id, file) in &self.github.profile_tokens {
+            if !self
+                .forge
+                .as_ref()
+                .is_some_and(|f| f.profiles.contains_key(id))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "github.profile_tokens.{id} references unknown forge profile {id:?}"
+                )));
+            }
+            if file.trim().is_empty() || file.chars().any(char::is_control) {
+                return Err(ConfigError::Invalid(format!(
+                    "github.profile_tokens.{id}: token file path must be non-empty without control characters"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The token file of the profile serving `resolved`: its `[github.profile_tokens]`
+    /// entry, else `[github] token_file` for a GitHub profile. A Forgejo profile is never
+    /// given the GitHub token (hgl-ai#1220).
+    pub fn profile_token_file(&self, resolved: &ResolvedRepo) -> Option<&str> {
+        if let Some(file) = self.github.profile_tokens.get(&resolved.profile_id) {
+            return Some(file);
+        }
+        match resolved.provider {
+            ForgeProvider::Github => self.github.token_file.as_deref(),
+            ForgeProvider::Forgejo => None,
+        }
     }
 
     fn validate_legacy_forge_migration(&self) -> Result<()> {
@@ -777,6 +880,28 @@ required_approvals = 1
             forge.repositories["hgl_spec"].protection.required_approvals,
             1
         );
+        let expected_class_labels = [
+            "complexity:simple",
+            "complexity:standard",
+            "complexity:complex",
+            "risk:low",
+            "risk:ordinary",
+            "risk:sensitive",
+        ];
+        for label in expected_class_labels {
+            assert!(
+                forge.labels.contains_key(label),
+                "missing [forge.labels.{label:?}] in examples/hgl-github.toml"
+            );
+        }
+        for (repo_name, repo) in &forge.repositories {
+            for label in expected_class_labels {
+                assert!(
+                    repo.labels.iter().any(|l| l == label),
+                    "repo {repo_name} missing {label:?} in examples/hgl-github.toml"
+                );
+            }
+        }
 
         let loopback: Config = toml::from_str(LOOPBACK).unwrap();
         loopback.validate().unwrap();
@@ -845,6 +970,63 @@ required_approvals = 1
         let error = cfg.validate().unwrap_err().to_string();
         assert!(error.contains("forge.repositories.demo.labels"), "{error}");
         assert!(error.contains("unknown label"), "{error}");
+    }
+
+    #[test]
+    fn complexity_and_risk_labels_must_match_capability_enums() {
+        let cfg: Config = toml::from_str(LOOPBACK).unwrap();
+        let valid_label = ForgeLabel {
+            color: "#0e8a16".into(),
+            description: String::new(),
+        };
+        for good in [
+            "complexity:simple",
+            "complexity:standard",
+            "complexity:complex",
+            "risk:low",
+            "risk:ordinary",
+            "risk:sensitive",
+            "ready",
+            "risk-high",
+        ] {
+            let mut candidate = cfg.clone();
+            candidate
+                .forge
+                .as_mut()
+                .unwrap()
+                .labels
+                .insert(good.into(), valid_label.clone());
+            candidate
+                .validate()
+                .unwrap_or_else(|e| panic!("expected {good:?} to validate: {e}"));
+        }
+
+        for (bad, needle) in [
+            ("complexity:huge", "unknown complexity"),
+            ("complexity:", "unknown complexity"),
+            ("complexity:any", "cannot use capability wildcard"),
+            ("Complexity:simple", "must be lowercase"),
+            ("risk:low-risk", "unknown risk"),
+            ("risk:high", "unknown risk"),
+            ("risk:", "unknown risk"),
+            ("risk:any", "cannot use capability wildcard"),
+            ("Risk:low", "must be lowercase"),
+        ] {
+            let mut candidate = cfg.clone();
+            candidate
+                .forge
+                .as_mut()
+                .unwrap()
+                .labels
+                .insert(bad.into(), valid_label.clone());
+            let error = candidate
+                .validate()
+                .expect_err(&format!("expected {bad:?} to be rejected"))
+                .to_string();
+            assert!(error.contains(&format!("forge.labels.{bad}")), "{error}");
+            assert!(error.contains(needle), "{bad:?}: {error}");
+        }
+        cfg.validate().unwrap();
     }
 
     #[test]
@@ -1012,6 +1194,50 @@ wrapper = "w"
         );
         assert_eq!(resolved.api_base, "https://api.github.com");
         assert!(!resolved.legacy_github);
+    }
+
+    #[test]
+    fn profile_tokens_name_known_profiles_and_never_give_forgejo_the_github_token() {
+        let mut cfg: Config = toml::from_str(&format!(
+            "{LOOPBACK}\n[github]\nrepos = [\"demo\"]\nbranch_prefix = \"codex/\"\n\
+             wrapper = \"demo\"\ntoken_file = \"/private/github.token\"\n\
+             [github.profile_tokens]\nlocal = \"/private/local.token\"\n"
+        ))
+        .unwrap();
+        cfg.validate().unwrap();
+        let demo = cfg.resolve_forge_repo("demo").unwrap();
+        assert_eq!(cfg.profile_token_file(&demo), Some("/private/local.token"));
+        // The credential stays out of `[forge]` when saved.
+        let saved = cfg.to_toml().unwrap();
+        let reloaded: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.github.profile_tokens, cfg.github.profile_tokens);
+        assert!(!toml::to_string(&cfg.forge).unwrap().contains("local.token"));
+
+        cfg.github.profile_tokens.clear();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.profile_token_file(&demo),
+            None,
+            "never the GitHub token"
+        );
+        let mut github = demo.clone();
+        github.provider = ForgeProvider::Github;
+        assert_eq!(
+            cfg.profile_token_file(&github),
+            Some("/private/github.token")
+        );
+
+        cfg.github
+            .profile_tokens
+            .insert("missing".into(), "/private/x.token".into());
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("github.profile_tokens.missing"), "{error}");
+        cfg.github.profile_tokens = [("local".to_owned(), " ".to_owned())].into();
+        let error = cfg.validate().unwrap_err().to_string();
+        assert!(error.contains("github.profile_tokens.local"), "{error}");
+        cfg.forge = None;
+        cfg.github.profile_tokens = [("local".to_owned(), "/x".to_owned())].into();
+        assert!(cfg.validate().is_err(), "a profile token needs [forge]");
     }
 
     #[test]

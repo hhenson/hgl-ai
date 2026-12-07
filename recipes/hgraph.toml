@@ -262,6 +262,9 @@ uv run --no-sync --no-build python tests/python_extension_consumer/check.py
 uv run --no-sync --no-build python tests/install_consumer/check.py
 '''
 platforms = ["linux"]
+# Bound Rust/Arrow worker pools (deltalake/tokio, polars/rayon) on many-CPU hosts
+# under the 32 GiB cap so DeltaTable.__init__ does not abort (hgl-ai#862).
+env = { TOKIO_WORKER_THREADS = "2", RAYON_NUM_THREADS = "2" }
 memcap_gb = 32
 time = "60m"
 parser = "junit"

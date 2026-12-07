@@ -190,6 +190,7 @@ impl GateBuilds {
             // A gate build keeps going (hgl-ai#992): a failure still fails the verdict,
             // and the independent steps after it still report why they passed or broke.
             keep_going: true,
+            cold: false,
             verdict: Some(w.name.to_string()),
             full: false,
             reply_to: reply_seat(id)?,
@@ -805,8 +806,10 @@ async fn pending_legacy(
                 let Ok(job) = serde_json::from_str::<BuildJob>(&n.body) else {
                     continue;
                 };
+                let warm_key = verdict_key(w.repo, job.issue, w.name, w.head, w.main, w.recipe);
                 if job.check(&n).is_err()
                     || job.verdict.as_deref().and_then(verdict_platform) != Some(builder.platform)
+                    || job.verdict_key(w.recipe) != Some(warm_key)
                 {
                     continue;
                 }

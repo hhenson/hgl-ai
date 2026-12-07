@@ -1000,6 +1000,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
             steps: None,
             recipe_rev: None,
             keep_going: false,
+            cold: false,
             verdict: Some(r.name.into()),
             full: false,
             reply_to: reply_seat(&id).unwrap(),

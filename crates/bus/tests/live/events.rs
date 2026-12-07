@@ -3,17 +3,39 @@
 //! persistence.
 
 use super::*;
-use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS};
+use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, TickEvent};
 
 fn event(id: &str, kind: EventKind) -> Event {
+    let ending = match kind {
+        EventKind::Failed => Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        EventKind::AllowanceSpent => Some(hgl_ai_proto::EventEnding::AllowanceSpent),
+        _ => None,
+    };
     Event {
         v: 1,
         id: id.to_string(),
         at: "20261205T041100Z".to_string(),
-        by: "w5".to_string(),
+        by: if kind == EventKind::Tick {
+            "scheduler".to_string()
+        } else {
+            "w5".to_string()
+        },
         kind,
-        repo: Some("hgl-ai".into()),
-        commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        repo: (kind != EventKind::Tick).then(|| "hgl-ai".into()),
+        commit: (kind != EventKind::Tick)
+            .then(|| "f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        task: None,
+        note: None,
+        ending,
+        progress: None,
+        retry: None,
+        tick: (kind == EventKind::Tick).then(|| TickEvent {
+            schedule: "watch".into(),
+            seq: 1,
+            due: "20261205T041000Z".into(),
+            not_after: "20261205T041500Z".into(),
+            manual: false,
+        }),
     }
 }
 
@@ -285,11 +307,22 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
 
+    let scheduler = hub.as_role(HubRole::Scheduler).await;
+    scheduler
+        .publish_hub_event(&event("s1", EventKind::Tick))
+        .await
+        .unwrap();
+    let err = scheduler
+        .publish_hub_event(&event("s2", EventKind::Ready))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("may not publish"), "{err}");
+
     // Each published event reached the stream exactly once.
-    for id in ["b1", "b2", "c1", "l1", "k1", "k2"] {
+    for id in ["b1", "b2", "c1", "l1", "k1", "k2", "s1"] {
         assert!(admin.event_find(id).await.unwrap().is_some(), "{id}");
     }
-    for id in ["b3", "c2", "l2", "k3"] {
+    for id in ["b3", "c2", "l2", "k3", "s2"] {
         assert_eq!(admin.event_find(id).await.unwrap(), None, "{id}");
     }
 }
@@ -391,6 +424,100 @@ async fn an_away_event_survives_a_hub_restart(layout: Layout) {
     assert!(feed.next(SHORT).await.unwrap().is_none());
 }
 
+/// A seat publishes how its run ended (hgl-ai#1023, R2): the `failed` event names the
+/// task, the note, the ending and the progress, and a final event without an ending is
+/// refused before it reaches the hub.
+async fn a_failed_run_event_carries_its_task_note_and_progress(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let want = Event {
+        id: "w5-failed-42".into(),
+        kind: EventKind::Failed,
+        task: Some(hgl_ai_proto::EventTask {
+            repo: "hgl-ai".into(),
+            issue: 1023,
+        }),
+        note: Some(hgl_ai_proto::EventNoteRef {
+            seq: 42,
+            kind: Kind::Assign,
+            from: Seat::new("claude").unwrap(),
+        }),
+        ending: Some(hgl_ai_proto::EventEnding::Crashed { exit: Some(2) }),
+        progress: Some("turn 3: two files edited, nothing pushed".into()),
+        retry: Some(hgl_ai_proto::EventRetry {
+            cause: "network".into(),
+            attempt: 1,
+            count: 2,
+            wait_secs: 30,
+        }),
+        ..event("w5-failed-42", EventKind::Failed)
+    };
+    bus.publish_hub_event(&want).await.unwrap();
+    assert_eq!(
+        admin.event_find("w5-failed-42").await.unwrap(),
+        Some(want.clone())
+    );
+    let rows = admin
+        .history(
+            STREAM_EVENTS,
+            &EventKind::Failed.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Event>(&rows[0].payload).unwrap(),
+        want
+    );
+    // A failed run that does not say how it ended never reaches the hub.
+    let mut bare = event("w5-failed-bare", EventKind::Failed);
+    bare.ending = None;
+    let err = bus.publish_hub_event(&bare).await.unwrap_err();
+    assert!(err.to_string().contains("how the run ended"), "{err}");
+    assert_eq!(admin.event_find("w5-failed-bare").await.unwrap(), None);
+}
+
+/// A reader pages events forward by sequence (`event_next`, hgl-ai#1023): the first
+/// event of a subject after a sequence, in order, with no event skipped or re-read.
+async fn an_event_is_read_forward_by_sequence(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let admin = hub.as_role(HubRole::Admin).await;
+    let subject = EventKind::Failed.subject();
+    let mut seqs = Vec::new();
+    for id in ["w5-page-1", "w5-page-2", "w5-page-3"] {
+        seqs.push(
+            admin
+                .publish_hub_event(&event(id, EventKind::Failed))
+                .await
+                .unwrap()
+                .seq,
+        );
+    }
+    let mut from = 0;
+    let mut read = Vec::new();
+    while let Some(row) = admin.event_next(&subject, from).await.unwrap() {
+        from = row.seq;
+        read.push(row.seq);
+        assert!(
+            serde_json::from_slice::<Event>(&row.payload).is_ok(),
+            "a read row is an event"
+        );
+    }
+    assert_eq!(read, seqs, "oldest first, once each");
+    assert!(
+        admin.event_next(&subject, seqs[2]).await.unwrap().is_none(),
+        "nothing after the last event"
+    );
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     provision_makes_the_events_stream,
     provision_makes_the_responders_durables,
@@ -400,4 +527,6 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     an_invalid_event_is_refused,
     an_event_waits_for_an_away_responder_and_is_delivered_once,
     an_away_event_survives_a_hub_restart,
+    a_failed_run_event_carries_its_task_note_and_progress,
+    an_event_is_read_forward_by_sequence,
 } }

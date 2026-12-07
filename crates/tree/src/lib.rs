@@ -1672,6 +1672,17 @@ impl Trees {
             mkdir(&clone)?;
             self.git.run(&clone, ["init", "--quiet", "--bare"])?;
         }
+        // A shared clone whose `core.bare` is not a boolean (hgl-ai#1078) is refused
+        // before any use: git would read its working tree from the wrong place.
+        let bare = self
+            .git
+            .output(&clone, ["config", "--type=bool", "--get", "core.bare"])?;
+        if !bare.ok || bare.stdout.trim() != "true" {
+            return Err(TreeError::Invalid(format!(
+                "clone {} is not a bare repository: core.bare is not the boolean true",
+                clone.display()
+            )));
+        }
         if self.git.check(&clone, ["remote", "get-url", "origin"])? {
             self.git
                 .run(&clone, ["remote", "set-url", "origin", &url])?;

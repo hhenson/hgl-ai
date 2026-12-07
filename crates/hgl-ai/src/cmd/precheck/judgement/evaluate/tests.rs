@@ -52,12 +52,15 @@ fn selects_active_and_trial_judgement_rules_on_matching_paths() {
 }
 
 fn comment(id: u64, author: Option<&str>, body: &str) -> Comment {
-    serde_json::from_value(json!({
-        "id": id, "user": author.map(|login| json!({ "login": login })),
-        "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
-        "body": body,
-    }))
-    .unwrap()
+    Comment {
+        id,
+        user: author.map(|login| User {
+            login: login.into(),
+        }),
+        created_at: "2026-11-01T00:00:00Z".into(),
+        updated_at: "2026-11-01T00:00:00Z".into(),
+        body: Some(body.into()),
+    }
 }
 
 #[test]

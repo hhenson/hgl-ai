@@ -224,6 +224,8 @@ pub enum Auth<'a> {
     Native(&'a ProbeCredentials),
     Provider(&'a hgl_ai_config::provider::ProviderEnv),
     Login(&'a ProbeCredentials),
+    /// A `CLAUDE_CODE_OAUTH_TOKEN` from a profile's `oauth_token_file` (hgl-ai#1260).
+    Token(&'a hgl_ai_config::provider::OauthToken),
 }
 
 /// Start a headless model only after its noninteractive login check succeeds.
@@ -245,7 +247,9 @@ pub async fn run_agent(
 ) -> Run {
     let (sandbox, env) = match launch {
         AgentLaunch::Host => (None, AgentEnv::Host),
-        AgentLaunch::Seat(sandbox) if matches!(auth, Auth::Provider(_) | Auth::Login(_)) => {
+        AgentLaunch::Seat(sandbox)
+            if matches!(auth, Auth::Provider(_) | Auth::Login(_) | Auth::Token(_)) =>
+        {
             (sandbox, AgentEnv::Provider)
         }
         AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
@@ -256,6 +260,9 @@ pub async fn run_agent(
         for secret in provider.secrets() {
             masker.add(secret.as_bytes());
         }
+    }
+    if let Auth::Token(token) = &auth {
+        masker.add(token.value().as_bytes());
     }
     for secret in &extra_masker.secrets {
         masker.add(secret);
@@ -278,10 +285,15 @@ pub async fn run_agent(
                 Err(why) => return not_started(Ended::SpawnFailed(why.into())),
             }
         }
-        Auth::Provider(_)
+        Auth::Provider(_) | Auth::Token(_)
             if runtime == Runtime::Claude && matches!(launch, AgentLaunch::Seat(_)) =>
         {
             None
+        }
+        Auth::Token(_) => {
+            return not_started(Ended::CannotStart(
+                "OAuth token requires a Claude seat".into(),
+            ));
         }
         Auth::Provider(_) => {
             return not_started(Ended::CannotStart("provider requires a Claude seat".into()));
@@ -429,7 +441,9 @@ impl AgentEnv {
                     | "ANTHROPIC_AUTH_TOKEN"
             ),
             Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
-            Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
+            Self::Seat(Runtime::Agy) => {
+                matches!(key, "GEMINI_API_KEY" | "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            }
             Self::Seat(Runtime::Kimi) => {
                 // On macOS the Seatbelt profile supplies its own tool paths.
                 matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG")
@@ -1348,6 +1362,10 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
                 *rt == Runtime::Kimi
             );
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".as_ref()),
+                *rt == Runtime::Agy
+            );
         }
         let kimi = AgentEnv::Seat(Runtime::Kimi);
         assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
@@ -1402,6 +1420,33 @@ mod tests {
         assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
         assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
         assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
+
+        let mut agy_spec = sh("", std::path::Path::new("."));
+        agy_spec.env = vec![("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())];
+        let mut agy_cmd = unattended::command(&agy_spec.program).unwrap();
+        configure_child_env(
+            &mut agy_cmd,
+            AgentEnv::Seat(Runtime::Agy),
+            &agy_spec,
+            Some(
+                ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "HGL_AI_HUB_CREDENTIAL"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+        );
+        let agy_edits: std::collections::BTreeMap<_, _> = agy_cmd.get_envs().collect();
+        assert_eq!(
+            agy_edits
+                .get(std::ffi::OsStr::new("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"))
+                .copied(),
+            Some(Some("1".as_ref()))
+        );
+        assert_eq!(
+            agy_edits
+                .get(std::ffi::OsStr::new("HGL_AI_HUB_CREDENTIAL"))
+                .copied(),
+            Some(None)
+        );
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_turn_id`
@@ -1581,22 +1626,21 @@ mod tests {
     async fn time_limit_and_leftovers_die_before_run_returns() {
         for m in methods() {
             let d = tempfile::tempdir().unwrap();
-            let f = d.path().join("pids");
-            // A helper in its own session, one that ignores TERM, and the command itself.
-            let script = format!(
-                "setsid sleep 60 </dev/null & echo $! >> {p}; (trap '' TERM; exec sleep 60) & echo $! >> {p}; echo $$ >> {p}; sleep 60",
-                p = f.display()
-            );
             let lock = FileLock::turn(&d.path().join("turn.lock"))
                 .unwrap()
                 .unwrap();
+
+            // 1. Time limit: a stuck command ends as `TimedOut` within the existing bounds.
+            //    Does not require the child to finish spawning helpers before the 400 ms cap
+            //    fires (a loaded builder can start a systemd scope slower than 400 ms;
+            //    hgl-ai#928).
             let t = std::time::Instant::now();
             let r = run(
-                &sh(&script, d.path()),
+                &sh("trap '' TERM; exec sleep 60", d.path()),
                 limits(400, m),
                 no_stop(),
                 Some(&lock),
-                &marker(&format!("t3-{m:?}")),
+                &marker(&format!("t3-timeout-{m:?}")),
                 None,
                 |_| {},
                 None,
@@ -1605,9 +1649,70 @@ mod tests {
             .await;
             assert_eq!(r.ended, Ended::TimedOut, "{m:?}");
             assert!(r.reaped, "{m:?}");
-            assert!(t.elapsed() < Duration::from_secs(8));
+            assert!(t.elapsed() < Duration::from_secs(8), "{m:?}");
+
+            // 2. Leftovers: a helper in its own session, one that ignores TERM, and the
+            //    command itself all record their PIDs and signal `ready` before the run is
+            //    stopped, so termination never races startup or `trap '' TERM` setup.
+            let f = d.path().join("pids");
+            let script = "\
+set -e
+mkfifo r1 r2
+if command -v setsid >/dev/null 2>&1; then
+  setsid sh -c 'echo $$ > p1; echo ok > r1; exec sleep 60' </dev/null >/dev/null 2>&1 &
+else
+  sh -c 'echo $$ > p1; echo ok > r1; exec sleep 60' </dev/null >/dev/null 2>&1 &
+fi
+sh -c 'trap \"\" TERM; echo $$ > p2; echo ok > r2; exec sleep 60' </dev/null >/dev/null 2>&1 &
+read _ < r1
+read _ < r2
+cat p1 p2 > pids
+echo $$ >> pids
+echo ready
+exec sleep 60
+";
+            let (tx, rx) = watch::channel(Stop::None);
+            let mut stopped_at = None;
+            let mut ready_pids = Vec::new();
+            let r = run(
+                &sh(script, d.path()),
+                limits(60_000, m),
+                rx,
+                Some(&lock),
+                &marker(&format!("t3-reap-{m:?}")),
+                None,
+                |line| {
+                    if line == "ready" {
+                        ready_pids = pids(&f);
+                        let distinct: std::collections::BTreeSet<i32> =
+                            ready_pids.iter().copied().collect();
+                        assert_eq!(
+                            (ready_pids.len(), distinct.len()),
+                            (3, 3),
+                            "{m:?}: expected 3 distinct ready pids, got {ready_pids:?}"
+                        );
+                        for &p in &ready_pids {
+                            assert!(alive(p), "{m:?}: {p} was not alive at ready");
+                        }
+                        stopped_at = Some(std::time::Instant::now());
+                        let _ = tx.send(Stop::Now);
+                    }
+                },
+                None,
+                None,
+            )
+            .await;
+            let stopped_at = stopped_at.unwrap_or_else(|| {
+                panic!(
+                    "{m:?}: command never reported ready (ended: {:?}, stderr: {})",
+                    r.ended, r.stderr_tail
+                )
+            });
+            assert_eq!(r.ended, Ended::Stopped, "{m:?}");
+            assert!(r.reaped, "{m:?}");
+            assert!(stopped_at.elapsed() < Duration::from_secs(8), "{m:?}");
             let ps = pids(&f);
-            assert_eq!(ps.len(), 3);
+            assert_eq!(ps, ready_pids, "{m:?}");
             for p in ps {
                 assert!(!alive(p), "{m:?}: {p} outlived the turn");
             }

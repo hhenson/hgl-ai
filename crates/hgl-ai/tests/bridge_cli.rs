@@ -15,7 +15,7 @@ use hgl_ai_config::Config;
 #[cfg(feature = "integration-tests")]
 use hgl_ai_config::{Binding, SeatConfig};
 #[cfg(feature = "integration-tests")]
-use hgl_ai_proto::{Role, Tier};
+use hgl_ai_proto::{Kind, Note, Role, Tier};
 use hgl_ai_proto::{Runtime, Seat, TaskKey};
 use hgl_ai_tree::testing::{git, remote};
 use hgl_ai_tree::{Create, Trees};
@@ -203,6 +203,7 @@ fn seat_add_rejects_invalid_profiles_without_writing_config() {
             family: Some("vendor".parse().unwrap()),
             env_file: Some("/missing.env".into()),
             config_dir: None,
+            oauth_token_file: None,
         },
     );
     cfg.save(&path).unwrap();
@@ -803,7 +804,9 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         20,
         &bridge_log,
         || {
-            let o = hgl(&p, &["--json", "usage", "show"]).output().unwrap();
+            let o = hgl(&p, &["--json", "usage", "show", "--all"])
+                .output()
+                .unwrap();
             serde_json::from_slice::<hgl_ai_proto::UsageRecord>(&o.stdout).is_ok_and(|rec| {
                 rec.runtime == Runtime::Codex && rec.host == "test-host" && !rec.buckets.is_empty()
             })
@@ -1118,7 +1121,7 @@ fn start_bridge(root: &Path, dir: &Path, p: &Path) -> Daemon {
 }
 
 #[cfg(feature = "integration-tests")]
-fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+fn bridge_command_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Command {
     // PATH only prepends `dir/bin`: without the fake runtime there, a host `codex` stands
     // in for it, and a host without one alerts the controller at startup (hgl-ai#1098).
     assert!(
@@ -1137,16 +1140,18 @@ fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon
     bridge.env("CODEX_HOME", codex_home(dir));
     isolate(&mut bridge, root);
     let log = std::fs::File::create(dir.join("bridge.log")).unwrap();
-    Daemon(
-        bridge
-            .env("PATH", &path)
-            .env("HGL_AI_LOG", "info")
-            .env("NO_COLOR", "1")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    )
+    bridge
+        .env("PATH", &path)
+        .env("HGL_AI_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::null())
+        .stderr(log);
+    bridge
+}
+
+#[cfg(feature = "integration-tests")]
+fn start_bridge_with(root: &Path, dir: &Path, p: &Path, args: &[&str]) -> Daemon {
+    Daemon(bridge_command_with(root, dir, p, args).spawn().unwrap())
 }
 
 /// SIGTERM the bridge and wait for its clean exit.
@@ -1191,7 +1196,9 @@ fn call_count(host: &Path) -> usize {
 }
 
 /// The seat moves from host-a to host-b after its task ended there: host-b's bridge finds
-/// the end in `HGL_ENDED` and acks the redelivered assignment without a turn (PROTO-14).
+/// the end in `HGL_ENDED` and acks the assignment sent before it without a turn
+/// (PROTO-14). Host-a's cleanup recorded the end; hgl-ai#1023 settles a failed run, so
+/// the end is seeded here as that cleanup wrote it and neither note was settled.
 #[cfg(feature = "integration-tests")]
 #[test]
 fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
@@ -1201,30 +1208,42 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     remote(&g, &d.0, "demo");
     let token = d.0.join("hub.token");
     std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
-    // host-a's agent fails, so the assignment is naked for redelivery (PROTO-8).
-    let (a_dir, a_cfg) = seat_host(&d.0, &hub, &token, "host-a", "exit 1");
     let (b_dir, b_cfg) = seat_host(&d.0, &hub, &token, "host-b", "");
-    assert!(hgl(&a_cfg, &["init"]).output().unwrap().status.success());
     let log_of = |dir: &Path| std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
-    let logs = || format!("host-a:\n{}\nhost-b:\n{}", log_of(&a_dir), log_of(&b_dir));
+    let logs = || format!("host-b:\n{}", log_of(&b_dir));
 
-    let a = start_bridge(&d.0, &a_dir, &a_cfg);
-    send_w1(&a_cfg, "assign", "5", "[claude] Assign: demo#5 Five");
-    until("host-a ran and failed the turn", 30, &logs, || {
-        call_count(&a_dir) == 1 && log_of(&a_dir).contains("turn ended")
-    });
-    send_w1(&a_cfg, "closed", "5", "[claude] Closed: demo#5");
-    let mut seen = String::new();
-    until("host-a's cleanup receipt reaches claude", 30, &logs, || {
-        let o = hgl(&a_cfg, &["note", "wait", "claude", "--timeout", "2s"])
-            .output()
+    // The assignment and the closed note wait in the inbox; the end is recorded in
+    // `HGL_ENDED` at the closed note's sequence, so the assignment is before it.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let bus = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
             .unwrap();
-        seen.push_str(&out(&o));
-        seen.contains("Cleanup: demo#5 on host-a/w1")
+        bus.provision().await.unwrap();
+        bus
     });
-    stop_bridge(a, &logs);
+    let from = Seat::new("claude").unwrap();
+    let w1 = Seat::new("w1").unwrap();
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 5,
+    };
+    let mut assign = Note::new(
+        from.clone(),
+        w1.clone(),
+        Kind::Assign,
+        "[claude] Assign: demo#5 Five",
+    );
+    assign.repo = Some("demo".into());
+    assign.issue = 5;
+    let a = rt.block_on(bus.send(&assign)).unwrap().seq;
+    let mut closed = Note::new(from, w1.clone(), Kind::Closed, "[claude] Closed: demo#5");
+    closed.repo = Some("demo".into());
+    closed.issue = 5;
+    let c = rt.block_on(bus.send(&closed)).unwrap().seq;
+    assert!(a < c, "the assignment was sent before the end");
+    rt.block_on(bus.ended_put(&w1, &task, c)).unwrap();
 
-    // host-b has no local record of the end; the redelivery comes after the nak delay.
     let b = start_bridge(&d.0, &b_dir, &b_cfg);
     until("host-b acks the redelivered assignment", 60, &logs, || {
         log_of(&b_dir).contains("a note of an ended task sent before its end; acked")

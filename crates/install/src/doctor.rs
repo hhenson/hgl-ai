@@ -59,17 +59,17 @@ impl Check {
             fix,
         }
     }
-    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    pub(crate) fn warn(
+    pub fn warn(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
     ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    pub(crate) fn fail(
+    pub fn fail(
         name: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
@@ -331,6 +331,7 @@ pub async fn run_with(
         .as_ref()
         .is_some_and(|c| c.seats.is_empty() && c.server.is_none() && client_user.is_none());
     let mut live_hosts = Err("the hub is unreachable".into());
+    let mut hub_reached = false;
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
         let shown = if builder_only {
             c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
@@ -395,6 +396,7 @@ pub async fn run_with(
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
         let health = hub.health(&health_cfg).await;
         let reached = health.is_ok();
+        hub_reached = reached;
         out.push(match health {
             Err(e) => Check::fail(
                 "hub",
@@ -495,6 +497,14 @@ pub async fn run_with(
                 }
                 Ok(None) => Check::warn(name, "no result recorded", fix),
                 Err(_) => Check::warn(name, "cannot read last result", fix),
+            });
+            out.push(match hub.scheduler_health(&health_cfg).await {
+                Ok(h) => scheduler_check_at(&h, chrono::Utc::now().timestamp()),
+                Err(e) => Check::fail(
+                    "scheduler",
+                    format!("cannot read HGL_TIMERS: {e}"),
+                    "check hub connectivity and role grants",
+                ),
             });
         }
         let dir = env.expand(&c.paths.data_dir);
@@ -718,7 +728,7 @@ pub async fn run_with(
             .is_some_and(|s| s.units == hgl_ai_config::Units::System)
     });
     let no_client = server_side || client_user.is_some() || no_seats;
-    let path = client_path(sys);
+    let path = skill::search_path(sys);
     if let Some(cfg) = &cfg
         && let Some(credential_file) = &cfg.precheck.credential_file
     {
@@ -758,7 +768,7 @@ pub async fn run_with(
                 Some(_) if !saved.present(runtime) => Check::fail(
                     name,
                     "no saved login for the bridge user",
-                    sign_in_fix(runtime),
+                    sign_in_fix(env.os, runtime),
                 ),
                 Some(_) => Check::ok(name, "saved login present"),
             });
@@ -771,7 +781,7 @@ pub async fn run_with(
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
+        let Some(bin) = skill::discover(sys, rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",
@@ -815,7 +825,11 @@ pub async fn run_with(
                     }
                     Check::ok(name, format!("{} (signed in)", bin.display()))
                 }
-                Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
+                Some(false) => Check::fail(
+                    name,
+                    "not signed in; a seat uses it",
+                    sign_in_fix(env.os, rt),
+                ),
                 None => Check::new(
                     name,
                     Level::Warn,
@@ -876,7 +890,18 @@ pub async fn run_with(
             }
             let name = format!("profile {profile_name}");
             let profile = &cfg.profile[profile_name];
-            let check = if let Some(file) = &profile.env_file {
+            let check = if let Some(file) = &profile.oauth_token_file {
+                let path = env.expand(file);
+                let writable = [env.expand(&cfg.paths.work_root)];
+                match hgl_ai_config::provider::load_oauth_token(&path, &writable) {
+                    Ok(_) => Check::ok(&name, "private OAuth token file present"),
+                    Err(why) => Check::fail(
+                        &name,
+                        why,
+                        "write the token to a mode 600 file owned by the bridge user, outside the work root",
+                    ),
+                }
+            } else if let Some(file) = &profile.env_file {
                 let path = env.expand(file);
                 let writable = [env.expand(&cfg.paths.work_root)];
                 match (
@@ -976,6 +1001,7 @@ pub async fn run_with(
         }
         if c.server.is_some() || su.is_some() {
             svcs.push((Service::Hub, "`hgl-ai server install`".into()));
+            svcs.push((Service::Scheduler, "`hgl-ai server install`".into()));
             svcs.push((Service::Coord, "`hgl-ai server install`".into()));
             svcs.push((
                 Service::Console,
@@ -988,6 +1014,8 @@ pub async fn run_with(
         // The client's own services (bridge, builder) are never the server user's.
         let client = |s: Service| matches!(s, Service::Bridge | Service::Builder);
         let system = |s: Service| system_units || (!client(s) && su.is_some());
+        // This user's builder service, where it has one (BUILD-16's role check below).
+        let mut builder_state = None;
         for (s, install) in svcs {
             let name = format!("service {}", s.short());
             // launchctl print only knows loaded jobs. A daemon plist can still
@@ -995,6 +1023,9 @@ pub async fn run_with(
             // outlive migration.
             if env.os == crate::Os::MacOs && client(s) {
                 let state = service::system_state(sys, s);
+                if s == Service::Builder {
+                    builder_state = Some(state);
+                }
                 let account = service::system_account(sys, s);
                 // The builder's selected daemon of its two (hgl-ai#1122).
                 let plist = service::daemon_plist(sys, s);
@@ -1176,6 +1207,9 @@ pub async fn run_with(
             } else {
                 local
             };
+            if s == Service::Builder {
+                builder_state = Some(st);
+            }
             let hint = if use_system {
                 let start = match env.os {
                     crate::Os::Linux => format!("`sudo systemctl start {}`", s.unit()),
@@ -1185,7 +1219,23 @@ pub async fn run_with(
             } else {
                 format!("`{}`", service::start_hint(sys, s))
             };
+            // hgl-ai#1195: the other unit of the pair serves; the fix adopts it, never
+            // starts the selected one beside it.
+            let mismatch = (!use_system && st == State::Stopped)
+                .then(|| service::slot_mismatch(sys, s))
+                .flatten();
             out.push(match st {
+                State::Stopped if mismatch.is_some() => {
+                    let m = mismatch.as_ref().expect("checked");
+                    Check::warn(
+                        name,
+                        format!(
+                            "running ({}); the selection names {}, which is not running",
+                            m.running, m.selected
+                        ),
+                        "`hgl-ai client start` selects the running unit and starts no second one",
+                    )
+                }
                 State::Running => Check::ok(
                     name,
                     if use_system {
@@ -1222,6 +1272,9 @@ pub async fn run_with(
                 State::NotInstalled if s == Service::Coord => {
                     Check::new(name, Level::Warn, "not installed on this hub host", None)
                 }
+                State::NotInstalled if s == Service::Scheduler => {
+                    Check::warn(name, "not installed on this hub host", install)
+                }
                 State::NotInstalled if s == Service::Console => Check::warn(
                     name,
                     "not installed on this hub host; the owner has no console",
@@ -1245,8 +1298,12 @@ pub async fn run_with(
                     crate::system::LOG_UPGRADE,
                 ));
             }
-            if st == State::Running && matches!(s, Service::Bridge | Service::Builder) {
-                let pid = if use_system {
+            if (st == State::Running || mismatch.is_some())
+                && matches!(s, Service::Bridge | Service::Builder)
+            {
+                let pid = if let Some(m) = &mismatch {
+                    m.running_pid
+                } else if use_system {
                     systemd_main_pid(sys, &s.unit())
                 } else {
                     service::running_pid(sys, s)
@@ -1255,6 +1312,16 @@ pub async fn run_with(
                     out.push(check);
                 }
             }
+        }
+        // Another account's builder is checked by that account's doctor.
+        if hub_reached
+            && builder_state.is_some_and(|st| st != State::NotInstalled)
+            && c.builder
+                .user
+                .as_deref()
+                .is_none_or(|u| Some(u) == me.as_deref())
+        {
+            out.push(builder_role_check(sys, hub, c).await);
         }
         if let Some(con) = &c.console {
             out.extend(console_checks(sys, con));
@@ -1345,21 +1412,14 @@ pub async fn run_with(
             .ok()
             .filter(|o| o.ok())
             .and_then(|o| o.stdout.trim().parse::<u32>().ok());
-        out.push(match (std::fs::symlink_metadata(&path), uid) {
-            (Ok(meta), Some(me))
-                if meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.uid() == me =>
-            {
-                Check::ok(
-                    "builder credential",
-                    format!("{credential} (mode 600, own)"),
-                )
-            }
-            _ => Check::fail(
-                "builder credential",
-                format!("{credential} must be owned by this user with mode 600"),
-                format!("check ownership and `chmod 600 {credential}`"),
-            ),
-        });
+        let meta = std::fs::symlink_metadata(&path)
+            .ok()
+            .map(|meta| CredentialMeta {
+                is_file: meta.is_file(),
+                mode: meta.mode(),
+                uid: meta.uid(),
+            });
+        out.push(builder_credential_check(credential, meta, uid));
     }
     if let Some(c) = cfg.as_ref()
         && let Some(check) = deps::dependency_cache(sys, c)
@@ -1400,14 +1460,20 @@ pub async fn run_with(
     if builder_only || (client_user.is_some() && token_file.is_none()) {
         return out;
     }
-    let gh = authenticated_gh(
-        sys,
-        tool("gh"),
-        token_file.is_some(),
-        gh_token.as_deref(),
-        env.probe_credentials.github(),
-        &mut out,
-    );
+    // A fleet whose every repository another forge serves asks GitHub nothing, so `gh`
+    // needs no credential (hgl-ai#1262).
+    let gh = if github_served(cfg.as_ref()) {
+        authenticated_gh(
+            sys,
+            tool("gh"),
+            token_file.is_some(),
+            gh_token.as_deref(),
+            env.probe_credentials.github(),
+            &mut out,
+        )
+    } else {
+        None
+    };
     // Each recipe source is read through the forge port, wherever it resolves (#839).
     if let (Some(cfg), Some(files)) = (&cfg, files) {
         out.extend(recipe_checks(hub, cfg, files).await);
@@ -1431,6 +1497,17 @@ pub async fn run_with(
     out
 }
 
+/// Whether GitHub serves a repository of this configuration, or it names none to say.
+fn github_served(cfg: Option<&hgl_ai_config::Config>) -> bool {
+    cfg.is_none_or(|c| {
+        c.github.repos.is_empty()
+            || c.github.repos.iter().any(|r| {
+                c.resolve_forge_repo(r)
+                    .is_ok_and(|r| r.provider.is_github())
+            })
+    })
+}
+
 /// Checks `gh` on PATH and its authentication; the path when it is ready for unattended use.
 fn authenticated_gh(
     sys: &dyn System,
@@ -1447,8 +1524,8 @@ fn authenticated_gh(
     if gh_token.is_none() && (token_file || !keyring_allowed) {
         out.push(Check::fail(
             "gh",
-            "no credential for unattended gh (operator commands can use the keyring)",
-            "configure the fleet bot credential",
+            "no GitHub credential for unattended gh (GH_TOKEN, `[github] token_file` or gh's own sign-in; operator commands can use the keyring)",
+            "give each forge-served repository a `[forge]` profile; else configure the fleet bot's GitHub credential",
         ));
         return None;
     }
@@ -1473,6 +1550,71 @@ fn authenticated_gh(
     let authenticated = check.level == Level::Ok;
     out.push(check);
     authenticated.then_some(gh)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CredentialMeta {
+    is_file: bool,
+    mode: u32,
+    uid: u32,
+}
+
+/// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
+fn builder_credential_check(
+    credential: &str,
+    meta: Option<CredentialMeta>,
+    uid: Option<u32>,
+) -> Check {
+    match (meta, uid) {
+        (Some(meta), Some(me)) if meta.is_file && meta.mode & 0o7777 == 0o600 && meta.uid == me => {
+            Check::ok(
+                "builder credential",
+                format!("{credential} (mode 600, own)"),
+            )
+        }
+        _ => Check::fail(
+            "builder credential",
+            format!("{credential} must be owned by this user with mode 600"),
+            format!("check ownership and `chmod 600 {credential}`"),
+        ),
+    }
+}
+
+/// BUILD-16: the builder serves only as a hub user that may write `HGL_VERDICTS` (the
+/// probe of BUILD-15), with the credential `builder run` connects with. A hub with one
+/// shared token passes.
+async fn builder_role_check(sys: &dyn System, hub: &impl Hub, c: &Config) -> Check {
+    let name = "builder role";
+    let shown = c.builder.credential.as_ref().unwrap_or(&c.hub.token_file);
+    let path = sys.env().expand(shown);
+    let credential = match token::read_credential(sys, &path) {
+        Ok(Some(credential)) => credential,
+        _ => {
+            return Check::fail(
+                name,
+                format!("cannot read {shown}"),
+                "install the builder's hub credential there, mode 600",
+            );
+        }
+    };
+    if credential.is_token() {
+        return Check::ok(name, "shared token: any client may write verdicts");
+    }
+    let mut probe = c.clone();
+    probe.hub.token_file = path.display().to_string();
+    match hub.builder_role(&probe, credential).await {
+        Ok(None) => Check::ok(name, format!("{shown} may write HGL_VERDICTS")),
+        Ok(Some(reason)) => Check::fail(
+            name,
+            format!("{shown}: the builder starts no lane (docs/build.md BUILD-16): {reason}"),
+            "give the builder a `builder` hub user in [builder] credential, then restart it",
+        ),
+        Err(e) => Check::warn(
+            name,
+            format!("cannot probe {shown}: {e}"),
+            "check the link to the hub and the credential",
+        ),
+    }
 }
 
 // The lander's private config is readable by the installed helper.
@@ -1516,7 +1658,7 @@ fn github_defaults_check(text: &str, cfg: &Config) -> Check {
         .as_ref()
         .is_some_and(|forge| forge.default_profile.is_some() || !cfg.github.repos.is_empty())
         && cfg.resolve_forge_repos().is_ok();
-    let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
+    let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate"]
         .into_iter()
         .filter(|key| {
             github.and_then(|g| g.get(key)).is_none() && (*key != "owner" || !forge_supplies_owner)
@@ -1760,8 +1902,132 @@ fn hub_version_check(version: &str) -> Check {
     }
 }
 
+/// Evaluate scheduler heartbeat and schedule overdue status at `now` (hgl-ai#1018).
+pub fn scheduler_check_at(
+    health: &crate::hub::SchedulerHealth,
+    now: hgl_ai_proto::timer::Secs,
+) -> Check {
+    use hgl_ai_proto::timer::HB_STALE;
+    let total = health.schedules.len();
+    let Some(hb) = &health.hb else {
+        return Check::warn(
+            "scheduler",
+            format!("no scheduler heartbeat recorded ({total} schedules)"),
+            "start the scheduler service (`hgl-ai scheduler run` or `hgl-ai server install`)",
+        );
+    };
+    let age = (now - hb.at).max(0);
+    if age > HB_STALE {
+        return Check::fail(
+            "scheduler",
+            format!(
+                "heartbeat stale ({age}s old, last on {}, lease {})",
+                hb.instance, hb.lease
+            ),
+            "check the scheduler service (`hgl-ai server status`)",
+        );
+    }
+    let armed = health.schedules.iter().filter(|s| s.is_armed(now)).count();
+    let overdue: Vec<&str> = health
+        .schedules
+        .iter()
+        .filter(|s| s.is_overdue(now))
+        .map(|s| s.name.as_str())
+        .collect();
+    if !overdue.is_empty() {
+        return Check::warn(
+            "scheduler",
+            format!(
+                "running on {} ({total} schedules, {} overdue: {})",
+                hb.instance,
+                overdue.len(),
+                overdue.join(", ")
+            ),
+            "inspect overdue schedules with `hgl-ai schedule list`",
+        );
+    }
+    Check::ok(
+        "scheduler",
+        format!(
+            "running on {} (lease {}, {total} schedules, {armed} armed)",
+            hb.instance, hb.lease
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduler_check_reports_missing_stale_overdue_and_healthy() {
+        use super::*;
+        use crate::hub::SchedulerHealth;
+        use hgl_ai_proto::timer::{
+            DesiredSchedule, HB_STALE, Hb, Schedule, ScheduleSource, ScheduleSpec, TimerName,
+            reconcile_schedule,
+        };
+
+        let missing = scheduler_check_at(&SchedulerHealth::default(), 1000);
+        assert_eq!(missing.level, Level::Warn);
+        assert!(missing.detail.contains("no scheduler heartbeat"));
+
+        let desired = DesiredSchedule {
+            name: TimerName::new("watch").unwrap(),
+            source: ScheduleSource::Config,
+            spec: ScheduleSpec {
+                schedule: Schedule::Every {
+                    period: 300,
+                    offset: 0,
+                },
+                not_after: 60,
+                grace: 60,
+            },
+            registered_at: None,
+        };
+        let (st, _) = reconcile_schedule(None, &desired, 1, 100);
+        let hb = Hb {
+            instance: "hub-1:7".into(),
+            lease: 3,
+            at: 200,
+            created: 1,
+            schedules: 1,
+            armed: 1,
+            overdue: 0,
+        };
+
+        let ok = scheduler_check_at(
+            &SchedulerHealth {
+                hb: Some(hb.clone()),
+                schedules: vec![st.clone()],
+            },
+            250,
+        );
+        assert_eq!(ok.level, Level::Ok);
+        assert!(ok.detail.contains("1 schedules, 1 armed"));
+
+        let overdue = scheduler_check_at(
+            &SchedulerHealth {
+                hb: Some(Hb {
+                    at: 305,
+                    ..hb.clone()
+                }),
+                schedules: vec![st.clone()],
+            },
+            310,
+        );
+        assert_eq!(overdue.level, Level::Warn);
+        assert!(overdue.detail.contains("1 overdue: watch"));
+
+        let stale = scheduler_check_at(
+            &SchedulerHealth {
+                hb: Some(hb),
+                schedules: vec![st],
+            },
+            200 + HB_STALE + 1,
+        );
+        assert_eq!(stale.level, Level::Fail);
+        assert!(stale.detail.contains("heartbeat stale"));
+    }
+
     #[test]
     fn github_defaults_warns_for_omissions_and_accepts_explicit_settings() {
         use super::*;
@@ -1769,7 +2035,7 @@ mod tests {
         let cfg: Config = toml::from_str(minimal).unwrap();
         let check = github_defaults_check(minimal, &cfg);
         assert_eq!(check.level, Level::Warn);
-        assert!(check.detail.contains("owner") && check.detail.contains("pins"));
+        assert!(check.detail.contains("owner") && !check.detail.contains("pins"));
 
         let example = format!(
             "{minimal}{}",
@@ -2136,6 +2402,7 @@ Max locked memory         8388608              8388608              bytes
                 family: Some("vendor".parse().unwrap()),
                 env_file: Some(d.path().join("missing.env").display().to_string()),
                 config_dir: None,
+                oauth_token_file: None,
             },
         );
         let binding = hgl_ai_config::Binding {
@@ -2168,6 +2435,52 @@ Max locked memory         8388608              8388608              bytes
             && c.detail.contains("signed in")));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oauth_token_profile_doctor_checks_the_file_without_printing_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        let secret = "sk-fixture-oauth-0123456789";
+        let token = f.env.home.join(".config/hgl-ai/seat.token");
+        cfg.profile.insert(
+            "tok".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: None,
+                oauth_token_file: Some(token.display().to_string()),
+            },
+        );
+        cfg.seats[0].binding = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("tok".into()),
+            family: None,
+            tier: None,
+            model: Some("model".into()),
+            effort: None,
+        };
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        for (mode, level) in [
+            (None, Level::Fail),
+            (Some(0o644), Level::Fail),
+            (Some(0o600), Level::Ok),
+        ] {
+            if let Some(mode) = mode {
+                f.write(&token, secret.as_bytes(), mode).unwrap();
+                std::fs::set_permissions(&token, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let checks = run(&f, &FakeHub::up()).await;
+            let c = check(&checks, "profile tok").unwrap();
+            assert_eq!(c.level, level, "{c:?}");
+            assert!(!c.line().contains("fixture"), "{c:?}");
+            assert!(!format!("{c:?}").contains("fixture"), "{c:?}");
+        }
+    }
+
     #[tokio::test]
     async fn login_doctor_gives_sign_in_commands() {
         use std::os::unix::fs::PermissionsExt;
@@ -2184,6 +2497,7 @@ Max locked memory         8388608              8388608              bytes
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {
@@ -2222,6 +2536,7 @@ Max locked memory         8388608              8388608              bytes
                 family: Some("vendor".parse().unwrap()),
                 env_file: Some(file.display().to_string()),
                 config_dir: None,
+                oauth_token_file: None,
             },
         );
         cfg.profile.insert(
@@ -2231,6 +2546,7 @@ Max locked memory         8388608              8388608              bytes
                 family: None,
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
+                oauth_token_file: None,
             },
         );
         let endpoint = hgl_ai_config::Binding {
@@ -2264,6 +2580,7 @@ Max locked memory         8388608              8388608              bytes
                 family: None,
                 env_file: None,
                 config_dir: Some("relative".into()),
+                oauth_token_file: None,
             },
         );
         cfg.seats[0].binding = cfg.seats[0].fallback.remove(0);
@@ -2351,6 +2668,78 @@ Max locked memory         8388608              8388608              bytes
         );
     }
 
+    /// BUILD-16 (hgl-ai#775): doctor fails a builder whose hub user may not write
+    /// `HGL_VERDICTS`, probing with the credential `builder run` uses; a `builder` user
+    /// and a shared token pass, and another account's builder is that account's check.
+    #[tokio::test]
+    async fn the_builder_role_is_probed_with_the_builders_credential() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = Config::new("build-1");
+        cfg.builder.credential = Some("~/builder.cred".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
+        f.on(
+            move |c| match (c.program.as_str(), c.args.first().map(String::as_str)) {
+                ("id", Some("-u")) => Output::success(format!("{uid}\n")),
+                ("systemctl", _) => Output::success("active\n"),
+                ("df", _) => Output::success(DF),
+                _ => Output::success(""),
+            },
+        );
+        let cred = f.env.home.join("builder.cred");
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        crate::sys::write_atomic(&cred, seed.as_bytes(), 0o600).unwrap();
+        let role = |cs: &[Check]| cs.iter().find(|c| c.name == "builder role").cloned();
+
+        // A seat's user: the hub refuses the probe.
+        let denied = FakeHub {
+            builder_denial: Some(
+                "verdict write probe denied: missing publish permission for $KV.HGL_VERDICTS.>"
+                    .into(),
+            ),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &denied).await;
+        let c = role(&cs).expect("a builder role check");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(
+            c.detail.contains("~/builder.cred")
+                && c.detail.contains("BUILD-16")
+                && c.detail.contains("$KV.HGL_VERDICTS.>"),
+            "{c:?}"
+        );
+        let at = denied
+            .calls
+            .borrow()
+            .iter()
+            .position(|c| *c == "builder_role")
+            .unwrap();
+        assert_eq!(denied.creds.borrow()[at], cred.display().to_string());
+
+        // A `builder` user.
+        let cs = run(&f, &FakeHub::up()).await;
+        assert_eq!(role(&cs).unwrap().level, Level::Ok);
+        assert!(!any_fail(&cs), "{cs:?}");
+
+        // A hub with one shared token passes without a probe.
+        std::fs::write(&cred, "token").unwrap();
+        let hub = FakeHub {
+            builder_denial: Some("refused".into()),
+            ..FakeHub::up()
+        };
+        let cs = run(&f, &hub).await;
+        assert_eq!(role(&cs).unwrap().level, Level::Ok);
+        assert!(!hub.calls.borrow().contains(&"builder_role"));
+
+        // The builder of another account: that account's doctor probes it.
+        cfg.builder.user = Some("builder".into());
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        crate::sys::write_atomic(&cred, seed.as_bytes(), 0o600).unwrap();
+        let cs = run(&f, &denied).await;
+        assert!(role(&cs).is_none(), "{cs:?}");
+    }
+
     #[tokio::test]
     async fn builder_classification_uses_config_and_checks_regular_credential() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -2374,7 +2763,7 @@ Max locked memory         8388608              8388608              bytes
         crate::save_config(&f, &f.env, &cfg).unwrap();
         let target = f.env.home.join("real.cred");
         let credential = f.env.home.join("builder.cred");
-        // Check the mode took: the macOS Seatbelt drops setuid and setgid without an error.
+        // Portable modes: every sandbox retains 0o777 permission bits.
         let chmod = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, mode);
@@ -2406,9 +2795,138 @@ Max locked memory         8388608              8388608              bytes
         user_is(owner + 1);
         assert_eq!(level().await, Some(Level::Fail), "another user's file");
         user_is(owner);
-        // A special bit that every builder keeps: doctor must compare all of 0o7777.
-        chmod(&credential, 0o1600);
-        assert_eq!(level().await, Some(Level::Fail), "sticky bit");
+        for (mode, label) in [
+            (0o640, "group-readable 0640"),
+            (0o644, "world-readable 0644"),
+        ] {
+            chmod(&credential, mode);
+            assert_eq!(level().await, Some(Level::Fail), "{label}");
+        }
+        // macOS Seatbelt profiles drop some or all special bits without returning an error.
+        // Deterministic special-bit coverage lives in
+        // `builder_credential_check_rejects_special_bits_and_non_regular_files`.
+        for (mode, label) in [
+            (0o4600, "setuid 04600"),
+            (0o2600, "setgid 02600"),
+            (0o1600, "sticky 01600"),
+        ] {
+            chmod(&credential, 0o600);
+            match std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(mode)) {
+                Ok(()) => {
+                    let actual = std::fs::metadata(&credential).unwrap().mode() & 0o7777;
+                    if actual == mode {
+                        assert_eq!(level().await, Some(Level::Fail), "{label}");
+                    } else {
+                        eprintln!(
+                            "skipped filesystem {label} check: sandbox changed mode {mode:#o} to {actual:#o}"
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    eprintln!("skipped filesystem {label} check: {e}");
+                }
+                Err(e) => panic!("set_permissions({mode:#o}) failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn builder_credential_check_rejects_special_bits_and_non_regular_files() {
+        const ME: u32 = 1000;
+        let check = |meta: Option<CredentialMeta>, uid: Option<u32>| {
+            builder_credential_check("~/builder.cred", meta, uid)
+        };
+
+        let ok = check(
+            Some(CredentialMeta {
+                is_file: true,
+                mode: 0o100600,
+                uid: ME,
+            }),
+            Some(ME),
+        );
+        assert_eq!(ok.name, "builder credential");
+        assert_eq!(ok.level, Level::Ok);
+
+        for (case, meta, uid) in [
+            (
+                "setuid 04600",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o104600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "setgid 02600",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o102600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "sticky 01600",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o101600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "group-readable 0640",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100640,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "world-readable 0644",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100644,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "symlink",
+                Some(CredentialMeta {
+                    is_file: false,
+                    mode: 0o120600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "another uid",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100600,
+                    uid: ME + 1,
+                }),
+                Some(ME),
+            ),
+            ("missing file", None, Some(ME)),
+            (
+                "unknown current uid",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100600,
+                    uid: ME,
+                }),
+                None,
+            ),
+        ] {
+            let res = check(meta, uid);
+            assert_eq!(res.name, "builder credential", "{case}");
+            assert_eq!(res.level, Level::Fail, "{case}: {res:?}");
+        }
     }
 
     #[tokio::test]
@@ -2848,11 +3366,107 @@ Max locked memory         8388608              8388608              bytes
         let gh = check(&checks, "gh").unwrap();
         assert_eq!(gh.level, Level::Fail);
         assert!(gh.detail.contains("unattended") && gh.detail.contains("keyring"));
+        // hgl-ai#1262: it names the credential it needs and the forge route around it.
+        assert!(gh.detail.contains("GitHub credential"), "{}", gh.detail);
+        assert!(gh.fix.as_deref().unwrap().contains("[forge]"), "{gh:?}");
         assert!(check(&checks, "cli agy").is_none());
         assert!(!f.cmds.borrow().iter().any(|(_, c)| matches!(
             c.program.as_str(),
             "/usr/bin/agy" | "/usr/bin/claude" | "/usr/bin/codex" | "/usr/bin/gh"
         )));
+    }
+
+    #[tokio::test]
+    async fn macos_doctor_fails_keychain_only_agy_login_and_forces_file_token_storage() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        f.env.os = Os::MacOs;
+        f.tool("agy");
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.seats[0].binding = hgl_ai_config::Binding {
+            profile: None,
+            runtime: Runtime::Agy,
+            family: Some(hgl_ai_proto::Family::Gemini),
+            tier: Some(hgl_ai_proto::Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        skill::install(&f, Runtime::Agy).unwrap();
+
+        // Keychain-only login: no antigravity-oauth-token file on disk, even if
+        // agy's directory exists and `agy models` would succeed via the Keychain.
+        std::fs::create_dir_all(f.env.home.join(".gemini/antigravity-cli")).unwrap();
+        f.write(
+            &f.env.home.join(".gemini/antigravity-cli/settings.json"),
+            br#"{"modelProvider":"antigravity"}"#,
+            0o600,
+        )
+        .unwrap();
+        f.on(|c| match (c.program.as_str(), c.args.as_slice()) {
+            ("/usr/bin/agy", [arg]) if arg == "models" => {
+                if c.env
+                    .iter()
+                    .any(|(k, v)| k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && v == "1")
+                {
+                    Output::failure(1, "not signed in")
+                } else {
+                    Output::success("gemini-test-frontier\n")
+                }
+            }
+            _ => Output::success(""),
+        });
+
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Fail, "{agy:?}");
+        assert!(agy.detail.contains("not signed in"), "{agy:?}");
+        assert!(
+            agy.fix
+                .as_deref()
+                .unwrap()
+                .contains("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy"),
+            "{agy:?}"
+        );
+        assert!(
+            !f.cmds
+                .borrow()
+                .iter()
+                .any(|(_, c)| c.program == "/usr/bin/agy"),
+            "must not invoke agy without a file or env credential"
+        );
+
+        // With the file token present, doctor probes `agy models` with
+        // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1.
+        f.write(
+            &f.env
+                .home
+                .join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            b"fixture-oauth-token",
+            0o600,
+        )
+        .unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Fail, "{agy:?}");
+
+        f.on(|c| match (c.program.as_str(), c.args.as_slice()) {
+            ("/usr/bin/agy", [arg]) if arg == "models" => {
+                if c.env
+                    .iter()
+                    .any(|(k, v)| k == "AGY_CLI_FORCE_FILE_TOKEN_STORAGE" && v == "1")
+                {
+                    Output::success("gemini-test-frontier\n")
+                } else {
+                    Output::failure(1, "missing env")
+                }
+            }
+            _ => Output::success(""),
+        });
+        let checks = run(&f, &FakeHub::up()).await;
+        let agy = check(&checks, "cli agy").unwrap();
+        assert_eq!(agy.level, Level::Ok, "{agy:?}");
     }
 
     #[tokio::test]
@@ -3395,6 +4009,93 @@ base = "https://api.kimi.example.test/coding/v1"
         assert!(cs.iter().any(|c| c.name == "console credential"));
     }
 
+    /// hgl-ai#1195: with the unselected unit serving and the selected one idle, doctor
+    /// warns and its fix adopts the running unit; it never suggests starting a second one
+    /// while one runs. Selected x running, for the bridge's pair.
+    #[tokio::test]
+    async fn doctor_never_fixes_a_slot_mismatch_by_starting_a_second_unit() {
+        let (first, next) = ("hgl-ai-bridge.service", "hgl-ai-bridge-next.service");
+        for selected in ["a", "b"] {
+            // A unit stopping is not a unit to start beside the serving one.
+            for (a_state, b_state) in [
+                ("inactive", "inactive"),
+                ("active", "inactive"),
+                ("inactive", "active"),
+                ("active", "active"),
+                ("deactivating", "active"),
+                ("active", "deactivating"),
+                ("deactivating", "inactive"),
+                ("deactivating", "deactivating"),
+            ] {
+                let (a_up, b_up) = (a_state == "active", b_state == "active");
+                let d = tempfile::tempdir().unwrap();
+                let f = healthy(d.path());
+                let unit = service::unit_path(&f.env, Service::Bridge);
+                f.write(&unit.with_file_name(next), b"", 0o644).unwrap();
+                f.write(
+                    &unit.with_file_name("hgl-ai-bridge.slot"),
+                    format!("{selected}\n").as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+                f.on(move |c| {
+                    let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
+                    match (c.program.as_str(), a.as_slice()) {
+                        (_, ["auth", "status", "--json"]) => {
+                            Output::success(r#"{"loggedIn": true}"#)
+                        }
+                        (_, ["sandbox", ..] | ["exec", "resume", ..]) => codex_ok(&a),
+                        ("/usr/bin/git", ["--version"]) => Output::success("git version 2.43.0\n"),
+                        ("id", _) => Output::success("1000\n"),
+                        ("loginctl", _) => Output::success("yes\n"),
+                        ("systemctl", [_, "is-active", u]) => {
+                            let state = if *u == first { a_state } else { b_state };
+                            // systemctl prints the state, and exits 3 when not active.
+                            Output {
+                                code: Some(if state == "active" { 0 } else { 3 }),
+                                stdout: format!("{state}\n"),
+                                ..Output::default()
+                            }
+                        }
+                        ("df", _) => Output::success(DF),
+                        _ => Output::success(""),
+                    }
+                });
+                let cs = run(&f, &FakeHub::up()).await;
+                let c = cs
+                    .iter()
+                    .find(|c| c.name == "service bridge")
+                    .unwrap_or_else(|| panic!("no service bridge: {cs:?}"));
+                let (sel_unit, sel_up, other_unit, other_up) = if selected == "a" {
+                    (first, a_up, next, b_up)
+                } else {
+                    (next, b_up, first, a_up)
+                };
+                let fix = c.fix.clone().unwrap_or_default();
+                match (sel_up, other_up) {
+                    (true, _) => assert_eq!(c.level, Level::Ok, "{c:?}"),
+                    (false, true) => {
+                        assert_eq!(c.level, Level::Warn, "{c:?}");
+                        assert!(
+                            c.detail.contains(&format!("running ({other_unit}")),
+                            "{c:?}"
+                        );
+                        assert!(c.detail.contains(sel_unit), "{c:?}");
+                        assert_eq!(
+                            fix,
+                            "`hgl-ai client start` selects the running unit and starts no second one"
+                        );
+                        assert!(!fix.contains("systemctl") && !fix.contains(".service"));
+                    }
+                    (false, false) => {
+                        assert_eq!(c.level, Level::Fail, "{c:?}");
+                        assert_eq!(fix, format!("`systemctl --user start {sel_unit}`"));
+                    }
+                }
+            }
+        }
+    }
+
     /// The client user of a hub host: its configuration (`client install`) names no
     /// server user, so doctor finds it from the installed hub unit and checks the
     /// separation.
@@ -3763,13 +4464,53 @@ base = "https://api.kimi.example.test/coding/v1"
         };
 
         let checks = run_with(&f, &hub, Some(&Files)).await;
-        assert_eq!(check(&checks, "gh").unwrap().level, Level::Fail);
+        // Every repository is forge-served: GitHub is asked nothing, so `gh` is not
+        // required, absent from PATH or without a credential (hgl-ai#1262).
+        assert!(check(&checks, "gh").is_none(), "{checks:?}");
         let recipe = check(&checks, "recipe hgl-ai").unwrap();
         assert_eq!(recipe.level, Level::Ok, "{}", recipe.line());
         assert!(recipe.detail.contains("revision 3 matches hgl-ai main"));
         // Without a port the check is not made.
         let checks = run(&f, &hub).await;
         assert!(check(&checks, "recipe hgl-ai").is_none());
+    }
+
+    /// hgl-ai#1262: `gh` needs a GitHub credential only where GitHub serves a repository.
+    #[test]
+    fn github_is_served_only_where_a_repository_says_so() {
+        use hgl_ai_config::{ForgeProfile, ForgeProvider, ForgeRepoOverride};
+        let profile = |provider, host: &str| ForgeProfile {
+            provider,
+            owner: "o".into(),
+            web_base: format!("https://{host}"),
+            api_base: format!("https://{host}/api"),
+            clone_url: format!("https://{host}/{{owner}}/{{repo}}.git"),
+        };
+        let mut cfg = Config::new("h");
+        assert!(github_served(None), "no configuration says nothing");
+        assert!(github_served(Some(&cfg)), "no repository says nothing");
+        cfg.github.repos = vec!["hgl-ai".into(), "tap".into()];
+        assert!(github_served(Some(&cfg)), "no `[forge]` table is GitHub");
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("forge".into()),
+            profiles: std::collections::BTreeMap::from([
+                (
+                    "forge".into(),
+                    profile(ForgeProvider::Forgejo, "forge.test"),
+                ),
+                ("gh".into(), profile(ForgeProvider::Github, "github.com")),
+            ]),
+            ..Default::default()
+        });
+        assert!(!github_served(Some(&cfg)), "every repository on the forge");
+        cfg.forge.as_mut().unwrap().repos.insert(
+            "tap".into(),
+            ForgeRepoOverride {
+                profile: Some("gh".into()),
+                owner: None,
+            },
+        );
+        assert!(github_served(Some(&cfg)), "one repository on GitHub");
     }
 
     /// A hub whose `nats.conf` still lets every user subscribe to `_INBOX.>` (hgl-ai#111).
@@ -4531,6 +5272,7 @@ mod provider_probe_tests {
                 family: Some("vendor".parse().unwrap()),
                 env_file: Some(file.display().to_string()),
                 config_dir: None,
+                oauth_token_file: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {

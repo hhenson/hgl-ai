@@ -14,11 +14,13 @@
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hgl_ai_config::{Forge, ForgeCredential, ForgeInstall, ForgeRole};
+use hgl_ai_forge::http::{Boxed, Method, Reply, Request, Transport};
 use hgl_ai_install::doctor::{Check, Level, forge_checks, forge_checks_with_inventory};
-use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
+use hgl_ai_install::forge::api::{Client, Req};
 use hgl_ai_install::forge::{adopt, attest, install, product_cmd, provision, render, scopes};
 use hgl_ai_install::{Env, RealSystem, System};
 
@@ -46,29 +48,54 @@ fn free_port() -> u16 {
 
 /// The real transport for the forge's own paths, a canned listing for the releases URL.
 struct Wrapped {
-    inner: Client,
+    base: String,
+    inner: Arc<dyn Transport>,
     listing: String,
 }
 
-impl Http for Wrapped {
-    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
-        if matches!(req.target, Target::Absolute(_)) {
+impl Transport for Wrapped {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, hgl_ai_forge::Result<Reply>> {
+        if !request.url.starts_with(&self.base) {
             let body = self.listing.clone();
-            return Box::pin(async move { Ok(Reply { status: 200, body }) });
+            return Box::pin(async move { Ok(Reply::new(200, body)) });
         }
-        self.inner.send(req)
+        self.inner.send(request)
     }
 }
 
-struct RejectWrites(Client);
+fn wrapped(url: &str, listing: String) -> Client {
+    let inner = Client::new(url).unwrap();
+    let base = inner.base().to_string();
+    let transport = Arc::new(Wrapped {
+        base: base.clone(),
+        inner: inner.transport().clone(),
+        listing,
+    });
+    Client::with_transport(base, transport)
+}
 
-impl Http for RejectWrites {
-    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
-        if req.method != "GET" {
-            return Box::pin(async move { Err(format!("a no-op provision attempted {req:?}")) });
+struct RejectWrites(Arc<dyn Transport>);
+
+impl Transport for RejectWrites {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, hgl_ai_forge::Result<Reply>> {
+        if request.method != Method::Get {
+            let msg = format!("a no-op provision attempted {request:?}");
+            return Box::pin(async move {
+                Err(hgl_ai_forge::Error::Response {
+                    what: "forge request".into(),
+                    msg,
+                })
+            });
         }
-        self.0.send(req)
+        self.0.send(request)
     }
+}
+
+fn reject_writes(url: &str) -> Client {
+    let inner = Client::new(url).unwrap();
+    let base = inner.base().to_string();
+    let transport = Arc::new(RejectWrites(inner.transport().clone()));
+    Client::with_transport(base, transport)
 }
 
 fn git(dir: &Path, home: &Path, token: Option<&str>, args: &[&str]) -> (bool, String) {
@@ -339,14 +366,9 @@ required_approvals = 1
     // The repository omits owners: Forgejo keeps the includes-all Owners team attached, and a
     // second run is reads only rather than repeatedly trying to detach it. Every other resource,
     // permission and protection is already exact too.
-    provision::provision_with_inventory(
-        &sys,
-        &f,
-        &inventory,
-        &RejectWrites(Client::new(&f.url).unwrap()),
-    )
-    .await
-    .unwrap();
+    provision::provision_with_inventory(&sys, &f, &inventory, &reject_writes(&f.url))
+        .await
+        .unwrap();
     let teams = client
         .send(Req::get("/orgs/fleet/teams?limit=50&page=1", &admin))
         .await
@@ -421,18 +443,12 @@ required_approvals = 1
         .unwrap()
         .to_string();
     let latest = |v: &str| format!(r#"[{{"tag_name":"v{v}"}}]"#);
-    let http = Wrapped {
-        inner: Client::new(&f.url).unwrap(),
-        listing: latest(running.split('+').next().unwrap()),
-    };
+    let http = wrapped(&f.url, latest(running.split('+').next().unwrap()));
     let ok = forge_checks_with_inventory(&sys, &f, &inventory, &http).await;
     assert!(failures(&ok).is_empty(), "a fresh forge is clean: {ok:#?}");
 
     // A version behind.
-    let behind = Wrapped {
-        inner: Client::new(&f.url).unwrap(),
-        listing: latest("15.99.0"),
-    };
+    let behind = wrapped(&f.url, latest("15.99.0"));
     let behind = forge_checks_with_inventory(&sys, &f, &inventory, &behind).await;
     assert!(
         failures(&behind)

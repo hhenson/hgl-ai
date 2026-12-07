@@ -133,14 +133,27 @@ in numeric order.
     `HGL_ENDED` that cannot be read or written (every 15 s), the gates
     (ROLE-18, ROLE-19), a turn lock another process holds, the dispatch hold
     (`dispatch.hold`, §8; a turn that fails or is killed under it is held too).
-  - *Real failure* (a crash, a memory or time limit, a turn that could not be
-    started this time): counted per note in `<data_dir>/bridge/failures/<seat>.json`
-    and naked with a 15 s delay. At the fifth the bridge sends `term` and a
-    *dead letter* to the controller: a `note` whose body starts
-    `[bridge] Dead letter:`, gives the reason and quotes the note.
-    `hgl-ai note resend` sends such notes again, unchanged, with `Nats-Msg-Id`
-    `resend/<seat>/<seq>`, so each goes once; it skips ticks, dead letters,
-    broadcasts, notes from build addresses and notes of a task ended since.
+  - *Failed run* (a crash, a stop at the memory or time limit, or a start that
+    failed this time): the bridge publishes one `failed` event at once
+    (hgl-ai#1023, `design/components/seats.md` 6): the seat, its task, the note,
+    how it ended (`crashed` with the exit status, or the `limit` that stopped
+    it) and the progress so far. The event is published *before* the run's notes
+    are settled; while the hub does not confirm the publish they stay held
+    unacknowledged, and the publish is retried with the same event id (a
+    restart redelivers the notes, and the rerun's report carries the same final
+    id, which the hub drops). Once confirmed, the notes are settled, not
+    retried. The controller reads the event in its batch and answers for the
+    task: run it again, move it to another seat, or block it. The batch carries
+    the oldest events first; when it is full the rest follow in the next batch.
+  - *Written retry*: a failed run is retried only for a passing cause the
+    configuration writes in a `[[bridge.retry]]` row (`network`, `rate-limit` or
+    `spawn`), at most the rule's `count` times after the first attempt and after
+    its `wait`. The batch's greatest hub delivery count bounds the retries,
+    across a restart too; any redelivery spends that budget, including a
+    shutdown hand-back, a restart or a held preparation, not only a classified
+    failure. Every attempt publishes its `failed` event; only the last one has
+    no `retry` field. A crash, a limit or any cause no row names is never
+    retried.
   - A turn that can never start (the CLI is missing, or the command line is over
     the system's limit) is not retried: the bridge sends `term` and tells the
     controller which notes it dropped.
@@ -204,6 +217,16 @@ in numeric order.
 | `note` | any → any | Operational fact: an alert, a `hold`, a `drain`. |
 | `build` | any → `builder-<label>` | Build `repo` at `head` (optionally merged onto `base`); the body is the job JSON (`docs/build.md`). The builder answers with a `receipt`. |
 | `tick` | console → controller | A status report is due (`[console] status_every`). |
+
+A controller's `note` to `operator` beginning `Land: REPO#PR head SHA` is a landing request;
+its body carries the receipts and other evidence. `hgl-ai land pending` folds these retained
+notes oldest first, without consuming the operator's inbox. Exact duplicates keep their first
+ask time, a different head replaces the prior ask, and a controller `Land update:` naming the
+same pull request and `withdrawn` clears it. A `landed` note at the asked head also clears it;
+the command reads each remaining pull request through its configured forge and drops one that
+is merged, closed or no longer at that head. `--json` includes the ask sequence, exact head,
+age, redacted body and 30-minute overdue flag. The controller's status report names every
+overdue ask.
 
 The coordinator records routing decisions in `HGL_ROUTING`, on
 `hgl.routing.event.<repo>.<number>`, before their effects. The repository token
@@ -384,10 +407,11 @@ standing Ready while it is retained.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
      commits); a review tree's is `start` (the commit it was made at).
-  3. GitHub: an implementor tree's `HEAD` is in a merged pull request of its repository
-     (`commits/{sha}/pulls`) whose final head is `HEAD`, or has `HEAD` as an ancestor (after
-     fetching `refs/pull/N/head`); no branch name and no recorded pull request is
-     consulted. A review tree's own pull request is merged or closed. No answer is no
+  3. The forge serving the repository, through the forge port: an implementor tree's
+     `HEAD` is in a merged pull request of its repository (GitHub: those it associates with
+     the commit; Forgejo: those whose final head is `HEAD`) whose final head is `HEAD`, or
+     has `HEAD` as an ancestor (after fetching `refs/pull/N/head`); no branch name and no
+     recorded pull request is consulted. A review tree's own pull request is merged or closed. No answer is no
      removal.
   4. The checkout, read with pinned flags and no git warning: no `skip-worktree` or
      `assume-unchanged` bit; `git status --porcelain=v2 --untracked-files=all
@@ -472,7 +496,11 @@ standing Ready while it is retained.
      <reason>` per refusal, then the totals; paths are relative to `work_root`.
 - **PROTO-28 — The bridge commits and pushes the task branch (hgl-ai#497, #498).**
   `[bridge] work`: `agent` (the default: the agent commits and pushes, as before),
-  `assist` or `bridge`. In `assist` and `bridge`, for an implementor tree:
+  `assist` or `bridge`. `[[bridge.retry]]` rows name the only failed-run causes the
+  bridge retries (PROTO-8): `cause` is `network`, `rate-limit` or `spawn`, one row per
+  cause; `count` is 1 to 10 retries after the first attempt; `wait` is above zero and at
+  most `1h`. With no row, a failed run is published and settled at once.
+  In `assist` and `bridge`, for an implementor tree:
   1. At turn start the bridge writes the turn's seat, family and model to `work.json`.
      A prompt opens with what the last step held, if anything.
   2. `hgl-ai work checkpoint --message-file F`, run in the turn, commits every change in
@@ -735,7 +763,7 @@ standing Ready while it is retained.
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
-| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
 The coordinator records every stamped Ready directly into its addressed number and stamped
 task ledger before routing filters or cursor advancement, without a head or PR lookup. Each
@@ -926,7 +954,9 @@ GitHub: the wrapper's `main` pins the repository at the record's merge or a desc
 A record is retired only when it says it may go: a valid Merged record (a head and a merge
 of 40 hex digits), every step done, and `PINS` when it owes the pins. Configuration
 requires lower-case repository names. Commands use the lower-case name for records,
-locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
+locks and pins. With no pins configured, or none of their paths present as submodules on the
+wrapper's `main`, `gh pins sync` reports success and opens no pull request.
+`gh land --no-pins` and `gh merge-if-clean` on a pin source
 keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
 current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
 the evidence and retires the record; `gh land` does the same through it. It marks or
@@ -1082,7 +1112,7 @@ selected runtime of the host's agent user without a model turn:
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
-| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the `applyAuthResult: email=` line of its newest log |
+| `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last `applyAuthResult: email=<address>` line of its newest logs holding a whole address; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
@@ -1090,12 +1120,21 @@ selected runtime of the host's agent user without a model turn:
   or token is published.
   A record: `runtime`, `account`, `label`, `host` (the reporter), `plan`,
   `observed_at` (when the numbers were true: the probe, or Codex's last turn),
-  `collected_at`, `source_age_s`, `buckets` `[{scope, window, used_pct, resets_at}]`
+  `collected_at`, `source_age_s`, `replaced_by`, `buckets` `[{scope, window, used_pct, resets_at}]`
   (`scope` `all`, a model, `gemini`, `claude+gpt`, `code`; `window` `5h`, `week`, `month` or
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
   `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `replaced_by` is the account fingerprint the record's host reported later as its
+  current login of the runtime (a record with a `profile` is one of several the host holds
+  and replaces nothing); `usage collect` and the bridge mark the host's other records
+  when they write the current one, and a newer observation of a marked login clears it.
+  A record is *replaced* so, or *not seen* when observed longer ago than its shortest
+  window; `usage show` and the console's meters leave both out and the console's table
+  greys them (`usage show --all` lists them with their state). `usage forget ACCOUNT`
+  deletes the account's records (not its label or history); a host still signed in writes
+  the record again.
 - **PROTO-24 — Newest observation wins.** Every host holding a login may report it. A
   record replaces its key only if its `observed_at` is newer (compare-and-set), so the
   record stays fresh while any of those hosts is up. Each record that replaces its key
@@ -1259,11 +1298,53 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
   travels without its repository, and a code-scoped kind (`ready`, `receipt`,
   `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
   `push`) requires both. No field names a receiver.
+- A `failed` event says how the run ended and carries its role's task and progress
+  (hgl-ai#1023, `design/components/roles.md` 8):
+  `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with
+  its `exit`, or `limit` = `time`|`memory`; `start-failed` with its `why`), `progress`
+  (redacted, at most 4 KiB) and, when a written rule retries it, `retry` (`cause`,
+  `attempt`, `count`, `wait_secs`). An `allowance-spent` event carries
+  `ending: {"kind":"allowance-spent"}` and the same task, note and progress fields.
+  A `failed` or `allowance-spent` event without its ending is refused. A note's final
+  report has the stable id `<seat>-<seq>-failed`, so republishing it after a lost
+  reply is dropped; a retried attempt's report adds `-r<attempt>`.
+
+  ```json
+  {
+    "v": 1, "id": "example-seat-41-failed-r1",
+    "at": "20261206T120000Z", "by": "example-seat", "kind": "failed", "repo": "demo",
+    "task": {"repo": "demo", "issue": 40},
+    "note": {"seq": 41, "kind": "assign", "from": "example-controller"},
+    "ending": {"kind": "crashed", "exit": 2},
+    "progress": "summary: ...; branch demo-40 at 4f2a9c1; last stderr: ...",
+    "retry": {"cause": "network", "attempt": 1, "count": 2, "wait_secs": 30}
+  }
+  ```
+- A `tick` event (`kind: "tick"`, `hgl.events.tick`, published only by hub role
+  `scheduler`; hgl-ai#1018, `design/components/scheduler.md`) carries
+  `tick: { schedule, seq, due, not_after, manual }`. Its deterministic `id`
+  (`tick-<escaped-name>-<bucket-created>-g<gen>-<seq>`, at most 160 bytes) is sent as
+  `Nats-Msg-Id` so crash-recovery retries of a persisted `pending_tick` deduplicate in
+  JetStream while recreating a schedule under the same name gets a strictly higher
+  per-registration generation `gen` and never collides. Dynamic schedule definitions live
+  at `HGL_STATE/schedule.def.<name>` and manual trigger requests at
+  `HGL_STATE/schedule.trigger.<name>` (writable only by the controller, console or admin;
+  read by `scheduler` via `STREAM.INFO` + `DIRECT.GET` without consumers).
+  `schedule.trigger.<name>` is a single coalescing slot per schedule (last-writer-wins:
+  concurrent triggers before the scheduler's next step overwrite each other and emit one
+  manual tick); requests older than 5 min (`TRIGGER_MAX_AGE`) or predating the schedule's
+  current registration (`created_at`) are ignored as stale. Per-schedule state
+  `HGL_TIMERS/st.<name>` (`name`, `source`, `spec`, `schedule_text`, `generation`,
+  `created_at`, `last_ran`, `last_due`, `last_manual`, `next`, `seq`, `misses`,
+  `last_trigger_id`, `pending_tick`) and the scheduler heartbeat `HGL_TIMERS/hb` (`instance`, `lease`, `at`,
+  `created`, `schedules`, `armed`, `overdue`, every 30 s) are written solely by
+  `scheduler` under the fenced `HGL_LOCKS/timer.generator` lease and read without
+  consumers by `schedule list`, the console `/schedules` tab, `doctor` and the watcher.
 - Who may publish each kind is a row per kind per hub role in the access table: a
   seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
   `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
   `verdict` and `not-run`; the coordinator `stall` and `decision-routing`; the
-  controller `decision-controller`; the lander `gate`; only the console or the operator
-  an owner's `decision-owner`. `merged`, `tick` and the forge's own kinds have no
-  publisher yet (the forge adaptor, A1; the scheduler, S1). The rows bind once the
-  hub's per-role accounts are cut over.
+  controller `decision-controller`; the lander `gate`; only the scheduler `tick`; only
+  the console or the operator an owner's `decision-owner`. `merged` and the forge's own
+  kinds have no publisher yet (the forge adaptor, A1). The rows bind once the hub's
+  per-role accounts are cut over.

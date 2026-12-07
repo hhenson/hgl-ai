@@ -3,6 +3,7 @@
 
 pub mod agent;
 mod audit;
+pub mod backtest;
 pub mod bridge;
 pub mod build;
 pub mod builder;
@@ -12,15 +13,19 @@ pub mod config;
 pub mod console;
 pub mod doctor;
 pub mod event;
+pub mod fleet;
 pub mod forge;
 pub mod gh;
 pub mod hold;
 pub mod lan;
+pub mod land;
 pub mod note;
 pub mod owner;
 pub mod precheck;
 pub mod route;
 pub mod runbook;
+pub mod schedule;
+pub mod scheduler;
 pub mod screen;
 pub mod seat;
 pub mod server;

@@ -227,6 +227,13 @@ impl Bus {
                 Duration::ZERO,
             ),
             (
+                KV_CAPS,
+                "hgl-ai capability rows",
+                stream::StorageType::File,
+                STATE_HISTORY,
+                Duration::ZERO,
+            ),
+            (
                 KV_USAGE,
                 "hgl-ai subscription usage per login",
                 stream::StorageType::File,
@@ -301,6 +308,7 @@ impl Bus {
                 created(bucket);
             }
         }
+        self.provision_timer(&mut created).await?;
         self.provision_canary().await?;
         Ok(())
     }

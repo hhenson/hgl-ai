@@ -10,7 +10,7 @@ use hgl_ai_config::{
 use serde_json::Value;
 
 use super::Check;
-use crate::forge::api::{Http, Req};
+use crate::forge::api::{Client, Req};
 use crate::forge::probe::{self, Outcome};
 use crate::forge::rights::row;
 use crate::forge::verify::{short, verify_token};
@@ -21,7 +21,7 @@ use hgl_ai_config::SeatAccess;
 /// Every forge check this host can make: the hub's (with the owner's token), this host's own
 /// token, and the contexts that consume it (FORGE-19). A host that configures the forge and has
 /// neither a service nor a credential fails: it checks nothing and uses nothing.
-pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<Check> {
+pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &Client) -> Vec<Check> {
     checks_inner(sys, f, http, None, chrono::Utc::now(), None).await
 }
 
@@ -30,7 +30,7 @@ pub async fn checks_with_inventory(
     sys: &dyn System,
     f: &ForgeInstall,
     inventory: &Forge,
-    http: &dyn Http,
+    http: &Client,
 ) -> Vec<Check> {
     checks_inner(sys, f, http, None, chrono::Utc::now(), Some(inventory)).await
 }
@@ -39,7 +39,7 @@ pub async fn checks_with_inventory(
 pub async fn checks_for(
     sys: &dyn System,
     f: &ForgeInstall,
-    http: &dyn Http,
+    http: &Client,
     configured_hub_store: Option<&Path>,
 ) -> Vec<Check> {
     checks_inner(sys, f, http, configured_hub_store, chrono::Utc::now(), None).await
@@ -50,7 +50,7 @@ pub async fn checks_for_inventory(
     sys: &dyn System,
     f: &ForgeInstall,
     inventory: &Forge,
-    http: &dyn Http,
+    http: &Client,
     configured_hub_store: Option<&Path>,
 ) -> Vec<Check> {
     checks_inner(
@@ -68,7 +68,7 @@ pub async fn checks_for_inventory(
 pub async fn checks_at(
     sys: &dyn System,
     f: &ForgeInstall,
-    http: &dyn Http,
+    http: &Client,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
     checks_inner(sys, f, http, None, now, None).await
@@ -78,7 +78,7 @@ pub async fn checks_at(
 pub async fn checks_for_at(
     sys: &dyn System,
     f: &ForgeInstall,
-    http: &dyn Http,
+    http: &Client,
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
@@ -88,7 +88,7 @@ pub async fn checks_for_at(
 async fn checks_inner(
     sys: &dyn System,
     f: &ForgeInstall,
-    http: &dyn Http,
+    http: &Client,
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
     inventory: Option<&Forge>,
@@ -302,7 +302,7 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
 async fn hub_checks(
     sys: &dyn System,
     f: &ForgeInstall,
-    http: &dyn Http,
+    http: &Client,
     configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
     inventory: Option<&Forge>,
@@ -437,7 +437,7 @@ async fn hub_checks(
 /// The configured repository exists on the forge. A `make` one the provision creates; an
 /// `adopt` one the import makes, and the provision skips it until then.
 async fn repository_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     repo: &str,
@@ -480,7 +480,7 @@ async fn repository_check(
 /// organization prerequisite holds. Teams the forge has beyond the inventory are not managed
 /// and are left alone.
 async fn teams_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     inventory: &Forge,
@@ -597,7 +597,7 @@ async fn teams_check(
 /// Each configured team is attached to the repository, and no attached team this install
 /// manages is left over from an earlier configuration.
 async fn repository_teams_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     repo: &str,
@@ -644,7 +644,7 @@ async fn repository_teams_check(
 
 /// Each configured label exists on the repository with its configured color and description.
 async fn labels_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     repo: &str,
@@ -697,7 +697,7 @@ async fn labels_check(
 }
 
 async fn version_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     releases_url: &str,
     running: (u32, u32, u32),
@@ -806,7 +806,7 @@ fn configured_protection_problems(
 }
 
 async fn protection_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     repo: &str,
@@ -871,7 +871,7 @@ async fn protection_check(
 
 /// The repository's configured code owner administers it.
 async fn code_owner_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     repo: &str,
@@ -910,7 +910,7 @@ async fn code_owner_check(
 /// The user exists, is an administrator only when its row says so, and holds its row's
 /// permission on each repository.
 async fn user_check(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     admin: &str,
     user: &str,
@@ -987,7 +987,7 @@ async fn user_check(
 /// One token: it belongs to `user`, and the probes show its row's rights and no others.
 async fn token_check(
     sys: &dyn System,
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     user: &str,
     role: ForgeRole,
@@ -1023,16 +1023,15 @@ async fn token_check(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
+    use hgl_ai_forge::http::Method;
+    use hgl_ai_forge::http::scripted::Scripted;
     use serde_json::json;
 
     use super::*;
     use crate::doctor::Level;
-    use crate::forge::api::{
-        Target,
-        fake::{Scripted, reply},
-    };
+    use crate::forge::api::testutil::{api_path, reply, scripted, token};
     use crate::forge::provision::protection_body;
     use crate::forge::rights::PROBES;
     use crate::sys::fake::Fake;
@@ -1145,24 +1144,21 @@ role = "builder"
     }
 
     impl World {
-        fn http(&self) -> Scripted {
+        fn http_with_log(&self) -> (Client, Arc<Scripted>) {
             let w = self.clone();
-            Scripted::new(move |r| {
-                let path = match &r.target {
-                    Target::Api(p) => p.clone(),
-                    Target::Absolute(_) => {
-                        return reply(
-                            200,
-                            &format!(
-                                r#"[{{"tag_name":"{}"}},{{"tag_name":"v17.0.2"}}]"#,
-                                w.latest
-                            ),
-                        );
-                    }
+            scripted(move |r| {
+                let Some(path) = api_path(r.url) else {
+                    return reply(
+                        200,
+                        &format!(
+                            r#"[{{"tag_name":"{}"}},{{"tag_name":"v17.0.2"}}]"#,
+                            w.latest
+                        ),
+                    );
                 };
-                let token = r.token.as_deref().unwrap_or_default();
-                if token == "admintoken" {
-                    return match path.as_str() {
+                let tok = token(r.authorization).unwrap_or_default();
+                if tok == "admintoken" {
+                    return match path {
                         "/version" => reply(200, &json!({"version": w.version}).to_string()),
                         p if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
                         p if p.contains("/collaborators/builder-a/permission") => {
@@ -1189,24 +1185,28 @@ role = "builder"
                         other => panic!("unscripted {other}"),
                     };
                 }
-                let (login, role) = (w.owner_of)(token);
+                let (login, role) = (w.owner_of)(tok);
                 if path == "/user" {
                     return reply(200, &json!({"login": login, "is_admin": false}).to_string());
                 }
                 let probe = PROBES
                     .iter()
-                    .find(|p| p.method == r.method && p.path_for("fleet", "one") == path)
+                    .find(|p| p.method == r.method.as_str() && p.path_for("fleet", "one") == path)
                     .unwrap_or_else(|| panic!("unscripted probe {path}"));
                 let mut granted = row(role).grants(probe.scope);
                 if w.flip
                     .lock()
                     .unwrap()
-                    .contains(&(token_name(token), probe.scope))
+                    .contains(&(token_name(tok), probe.scope))
                 {
                     granted = !granted;
                 }
                 reply(if granted { probe.allowed[0] } else { 403 }, "{}")
             })
+        }
+
+        fn http(&self) -> Client {
+            self.http_with_log().0
         }
     }
 
@@ -1319,11 +1319,11 @@ required_approvals = 1
         w
     }
 
-    async fn inventory_checks(dir: &std::path::Path, w: &World) -> (Vec<Check>, Scripted) {
+    async fn inventory_checks(dir: &std::path::Path, w: &World) -> (Vec<Check>, Arc<Scripted>) {
         let sys = setup(dir);
-        let http = w.http();
+        let (http, transport) = w.http_with_log();
         let out = checks_with_inventory(&sys, &forge(dir), &inventory(), &http).await;
-        (out, http)
+        (out, transport)
     }
 
     #[tokio::test]
@@ -1360,14 +1360,12 @@ required_approvals = 1
         // The inventory comparison acts as the owner and reads only: the doctor changes
         // nothing (the fix is I1d). The user-token probes are a separate check.
         assert!(
-            http.seen
-                .lock()
-                .unwrap()
+            http.seen()
                 .iter()
-                .filter(|r| r.token.as_deref() == Some("admintoken"))
-                .all(|r| r.method == "GET"),
+                .filter(|r| token(r.authorization.as_deref()) == Some("admintoken"))
+                .all(|r| r.method == Method::Get),
             "an inventory check sent a write as the owner: {:?}",
-            http.seen.lock().unwrap()
+            http.seen()
         );
     }
 
@@ -1520,9 +1518,9 @@ required_approvals = 1
                 .detail
                 .contains("not on the LTS line")
         );
-        let down = Scripted::new(|r| match &r.target {
-            Target::Absolute(_) => Err("connection failed".into()),
-            Target::Api(p) if p == "/version" => reply(200, r#"{"version":"15.0.12"}"#),
+        let (down, _) = scripted(|r| match api_path(r.url) {
+            None => Err("connection failed".into()),
+            Some("/version") => reply(200, r#"{"version":"15.0.12"}"#),
             _ => reply(500, ""),
         });
         let out = checks(&sys, &forge(dir.path()), &down).await;
@@ -1533,7 +1531,7 @@ required_approvals = 1
     async fn a_service_that_does_not_answer_is_one_failure_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
-        let down = Scripted::new(|_| Err("connection failed".into()));
+        let (down, _) = scripted(|_| Err("connection failed".into()));
         let out = checks(&sys, &forge(dir.path()), &down).await;
         assert_eq!(out.len(), 1, "{out:#?}");
         assert_eq!(out[0].level, Level::Fail);
@@ -1585,29 +1583,23 @@ required_approvals = 1
     async fn a_probe_the_forge_accepts_is_reported_as_a_possible_change() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
-        let http = Scripted::new(|r| {
-            let t = r.token.as_deref().unwrap_or_default();
+        let (http, _) = scripted(|r| {
+            let t = token(r.authorization).unwrap_or_default();
             if t == "admintoken" {
-                return match &r.target {
-                    Target::Api(p) if p == "/version" => reply(200, r#"{"version":"15.0.12"}"#),
-                    Target::Api(p) if p.starts_with("/users/") => {
-                        reply(200, r#"{"is_admin":false}"#)
-                    }
-                    Target::Api(p) if p.contains("permission") => {
-                        reply(200, r#"{"permission":"read"}"#)
-                    }
-                    Target::Api(p) if p.contains("branch_protections") => {
+                return match api_path(r.url) {
+                    Some("/version") => reply(200, r#"{"version":"15.0.12"}"#),
+                    Some(p) if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
+                    Some(p) if p.contains("permission") => reply(200, r#"{"permission":"read"}"#),
+                    Some(p) if p.contains("branch_protections") => {
                         reply(200, &protection_body("main", "lander").to_string())
                     }
-                    Target::Absolute(_) => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
+                    None => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
                     _ => reply(404, ""),
                 };
             }
-            match &r.target {
-                Target::Api(p) if p == "/user" => {
-                    reply(200, r#"{"login":"builder-a","is_admin":false}"#)
-                }
-                _ if r.method == "POST" => reply(201, "{}"),
+            match api_path(r.url) {
+                Some("/user") => reply(200, r#"{"login":"builder-a","is_admin":false}"#),
+                _ if r.method == Method::Post => reply(201, "{}"),
                 _ => reply(200, "{}"),
             }
         });
@@ -1624,29 +1616,20 @@ required_approvals = 1
     async fn the_owners_token_is_never_the_probe_and_no_token_leaks_into_a_line() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
-        let http = world().http();
+        let (http, transport) = world().http_with_log();
         let out = checks(&sys, &forge(dir.path()), &http).await;
         let lines: Vec<String> = out.iter().map(Check::line).collect();
         for l in &lines {
             assert!(!l.contains("admintoken") && !l.contains("tbuilder"), "{l}");
         }
-        let probes = http
-            .seen
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.method == "POST")
-            .count();
+        let seen = transport.seen();
+        let probes = seen.iter().filter(|r| r.method == Method::Post).count();
         assert!(probes > 0);
         assert!(
-            http.seen
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|r| r.method == "POST")
-                .all(
-                    |r| r.token.as_deref() != Some("admintoken") && r.body.as_deref() == Some("{}")
-                ),
+            seen.iter().filter(|r| r.method == Method::Post).all(|r| {
+                token(r.authorization.as_deref()) != Some("admintoken")
+                    && r.body.as_ref() == Some(&json!({}))
+            }),
             "the probes are empty-bodied and not the owner's"
         );
     }
@@ -1903,12 +1886,12 @@ required_approvals = 1
     async fn a_missing_permission_record_for_an_existing_repository_fails_the_user() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
-        let http = Scripted::new(|r| match &r.target {
-            Target::Absolute(_) => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
-            Target::Api(p) if p == "/version" => reply(200, r#"{"version":"15.0.12"}"#),
-            Target::Api(p) if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
-            Target::Api(p) if p.contains("/permission") => reply(404, "{}"),
-            Target::Api(p) if p.contains("branch_protections") => {
+        let (http, _) = scripted(|r| match api_path(r.url) {
+            None => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
+            Some("/version") => reply(200, r#"{"version":"15.0.12"}"#),
+            Some(p) if p.starts_with("/users/") => reply(200, r#"{"is_admin":false}"#),
+            Some(p) if p.contains("/permission") => reply(404, "{}"),
+            Some(p) if p.contains("branch_protections") => {
                 reply(200, &protection_body("main", "lander").to_string())
             }
             _ => reply(404, ""),
@@ -1924,15 +1907,15 @@ required_approvals = 1
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
         // The forge throttles every read probe: 429 says nothing about the token's rights.
-        let http = Scripted::new(|r| {
-            let t = r.token.as_deref().unwrap_or_default();
-            match &r.target {
-                Target::Api(p) if t == "tbridge" && p == "/user" => {
+        let (http, _) = scripted(|r| {
+            let t = token(r.authorization).unwrap_or_default();
+            match api_path(r.url) {
+                Some("/user") if t == "tbridge" => {
                     reply(200, r#"{"login":"bridge-a","is_admin":false}"#)
                 }
-                Target::Api(_) if t == "tbridge" && r.method == "GET" => reply(429, ""),
-                Target::Api(_) if t == "tbridge" => reply(403, ""),
-                Target::Absolute(_) => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
+                Some(_) if t == "tbridge" && r.method == Method::Get => reply(429, ""),
+                Some(_) if t == "tbridge" => reply(403, ""),
+                None => reply(200, r#"[{"tag_name":"v15.0.12"}]"#),
                 _ => reply(404, ""),
             }
         });

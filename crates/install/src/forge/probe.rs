@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hgl_ai_config::ForgeInstall;
 
-use super::api::{Http, Req};
+use super::api::{Client, Req};
 use super::read_token;
 use crate::sys::{Cmd, System};
 
@@ -208,7 +208,7 @@ fn effective_git_url(sys: &dyn System, url: &str) -> Option<String> {
 }
 
 /// The probe's output for this process's own context.
-pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String {
+pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &Client) -> String {
     let file = f.credential.as_ref().map(|c| sys.env().expand(&c.file));
     // Reachability first, with no token and below HTTP: can a connection be made to the forge's
     // address at all. A TLS or protocol failure after the connection is a different failure and
@@ -400,7 +400,7 @@ binary = "/usr/local/bin/forgejo"
 
     #[tokio::test]
     async fn the_route_is_a_connection_and_a_failure_above_it_does_not_unmake_it() {
-        use crate::forge::api::fake::Scripted;
+        use crate::forge::api::testutil::scripted;
         let dir = tempfile::tempdir().unwrap();
         let sys = crate::sys::fake::Fake::new(dir.path(), crate::Os::Linux);
         // Git expands a URL to itself unless the host rewrites it, and ssh connects where the
@@ -424,7 +424,7 @@ binary = "/usr/local/bin/forgejo"
             }
         });
         // The address accepts a connection; TLS and the HTTP exchange then fail.
-        let broken = Scripted::new(|_| Err("request failed".into()));
+        let (broken, _) = scripted(|_| Err("request failed".into()));
         sys.ports_open.set(true);
         let out = run(&sys, &forge(), &broken).await;
         assert!(out.contains("route ok"), "{out}");

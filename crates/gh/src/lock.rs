@@ -535,6 +535,15 @@ impl LandLock {
     }
 }
 
+impl crate::guard::LeaseCheck for LandLock {
+    fn confirm<'a>(
+        &'a self,
+        before: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(LandLock::confirm(self, before))
+    }
+}
+
 /// [`epoch_key`] of a `landing.<repo>.` prefix.
 fn epoch_key_of(prefix: &str) -> String {
     format!("{prefix}{EPOCH}")

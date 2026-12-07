@@ -143,3 +143,42 @@ Opus implements where it was strong: cross-cutting refactors (t3: 4/4 at high an
 and tooling (most of hgl-ai was written by Opus agents and held up under Carbon's and the GPT
 bot's reviews). Its high effort matched xhigh, so high is the default. It does not review a gate
 alone: its verdicts were lenient.
+
+## Back-tests (hgl-ai#1212)
+
+Replays recorded history to a model binding without letting it act, and scores each answer
+against what the fleet decided. Slice 1 covers triage. Controller, pre-review, delta review,
+conflict merge and implementor follow (the issue lists the slices).
+
+Only the local GLM seat runs. Each answer is scored against the recorded outcome, never against
+another model's answer (owner, 2026-12-06: "For now we compare to the actual result, I don't
+want to spend tokens with other models for now", #1212). The harness takes any binding, but
+no other binding is run.
+
+```
+hgl-ai backtest archive DIR                          # hub notes and turn records (kept 14 days)
+hgl-ai backtest corpus triage DIR OUT [--since DATE] # first classed assign per issue, with the issue
+hgl-ai backtest run CORPUS ANSWERS --model B [--limit N] [--dry-run]
+hgl-ai backtest score CORPUS ANSWERS                 # markdown tables; --json for the data
+```
+
+- `archive` keeps every note subject (seat, owner and screen notes) and every turn record.
+  `archive` only reads the hub and `corpus` only reads the forge. Each output file is replaced
+  whole, and a rerun adds only what is new. Reading `HGL_TURNS` needs the controller's or the
+  console's credential. With a seat credential, `notes.jsonl` is written and the command then
+  fails on turns.
+- `run` uses the pre-check model runner: a fresh empty directory, no tools and no shell. `B` is
+  a seat or a `[precheck.bindings]` name. A binding that no local seat runs goes through the
+  pre-check mailbox of the host that configures it. Kimi is refused because its print mode
+  enables tools. The prompt is the live triage turn's, followed by a replay section that
+  asks for one JSON answer instead of commands.
+- Answers are appended one line at a time under a lock, so a rerun resumes. They are keyed by
+  binding, so another seat can be scored later without a change.
+- Agree means the answer's class equals the class on the first `assign`. Final is the highest
+  class a later `assign` or ROLE-15 `sendback` set. Invented facts are SHAs, `#N` and file paths
+  that are not in the item's input. Turn time is the nearest-rank median and p90.
+- Limits: the issue body is the forge's current one, and a sendback is matched to its issue
+  only through the task's `landed` note.
+- Corpus and answer files hold forge text, so keep them out of tracked trees.
+
+Results: none yet. The GLM run waits for the operator (w32 is under dispatch hold #3).

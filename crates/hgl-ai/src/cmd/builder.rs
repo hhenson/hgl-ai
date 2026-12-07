@@ -61,6 +61,12 @@ enum Cmd {
     Resume { label: String },
 }
 
+fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
+    cfg.resolve_forge_repo(repo)
+        .map(|resolved| resolved.clone_url)
+        .unwrap_or_else(|_| cfg.github.clone_url_for(repo))
+}
+
 /// GitHub's word on whether a pull request is merged or closed, which alone lets a builder
 /// purge its verdict keys (BUILD-15). `None` (keys go by age only) where `gh` cannot read
 /// GitHub here. Not asked while `HGL_STATE/hold` holds: it can wait.
@@ -335,9 +341,11 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             launchd_slot: _,
             ready_file,
         } => {
-            // A `builder` hub user writes verdicts; so does any client of a hub with one
-            // shared token. A seat's user does not (docs/build.md BUILD-15). The hub, not
-            // the file, says which: a bare NKey seed names no role.
+            // A lane serves only as a `builder` hub user, or as any client of a hub with
+            // one shared token; with a seat's user none starts (docs/build.md BUILD-16).
+            // The hub, not the file, says which: a bare NKey seed names no role. This
+            // comes before the lanes and the readiness a handover waits for, so the
+            // outgoing builder keeps its labels.
             let token = match &builder_cred {
                 Some(c) => c.is_token(),
                 None => {
@@ -349,9 +357,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             } else {
                 hgl_ai_build::store::verdict_write_denial(&bus, &cfg.host).await?
             };
-            if let Some(reason) = &verdict_write_denial {
-                tracing::warn!("gate builds will be reported not run: {reason}");
-            }
+            service::require_builder_role(verdict_write_denial.as_deref())?;
             // A refused entry is skipped, not fatal: the others serve (hgl-ai#555).
             let lanes = lanes_after_alerts(
                 &cfg,
@@ -378,15 +384,15 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             for conn in lanes.iter().filter_map(|l| l.conn.as_ref()) {
                 conn.route_via(router.clone());
             }
-            let github = cfg.github.clone();
+            let config = cfg.clone();
             let bus = Arc::new(bus);
-            let pr_ended = if verdict_write_denial.is_none() && cfg.builder.image_digest.is_none() {
+            let pr_ended = if cfg.builder.image_digest.is_none() {
                 pr_ended(&cfg, bus.clone()).await
             } else {
                 None
             };
             let settings = Settings {
-                clone_url: Arc::new(move |r: &str| github.clone_url_for(r)),
+                clone_url: Arc::new(move |r: &str| configured_clone_url(&config, r)),
                 toolchains: cfg.builder.toolchains.clone(),
                 heartbeat: service::HEARTBEAT,
                 verdict_write_denial,
@@ -475,7 +481,11 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .map(|p| format!(" {p}"))
                     .unwrap_or_default();
                 let health = if b.reachable {
-                    "reachable".to_string()
+                    // A reachable builder's reason: leftovers it cannot remove (hgl-ai#1250).
+                    match &b.reason {
+                        Some(why) => format!("reachable ({why})"),
+                        None => "reachable".to_string(),
+                    }
                 } else {
                     format!("unreachable ({})", b.reason.as_deref().unwrap_or("?"))
                 };
@@ -591,6 +601,29 @@ mod tests {
         );
         let e = sdk_check(&sdk).unwrap_err().to_string();
         assert!(e.contains("[builder.sdk] missing"), "{e}");
+    }
+
+    #[test]
+    fn checkout_urls_come_from_the_resolved_forge_profile() {
+        let mut cfg: hgl_ai_config::Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "main"
+[forge.profiles.main]
+provider = "forgejo"
+owner = "acme"
+web_base = "https://forge.example.test/root"
+api_base = "https://forge.example.test/root/api/v1"
+clone_url = "https://forge.example.test/root/{owner}/{repo}.git"
+"#,
+        )
+        .unwrap();
+        cfg.github.repos.push("demo".into());
+        assert_eq!(
+            configured_clone_url(&cfg, "demo"),
+            "https://forge.example.test/root/acme/demo.git"
+        );
     }
 
     /// hgl-ai#559 review (r5 4): with no local builder and every remote refused, the

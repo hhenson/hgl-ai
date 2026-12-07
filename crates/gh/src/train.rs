@@ -85,33 +85,7 @@ pub enum MergeKind {
 /// (and, for a pending reset, asking the author seat to reset with a lease) (hgl-ai#762).
 pub const PENDING_ALERT_THRESHOLD: u32 = 3;
 
-/// Classified, safe train failure (hgl-ai#762). Every text field is a static string so
-/// untrusted GitHub bodies, branch names, URLs, or Git stderr can never be echoed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassifiedError {
-    pub op: &'static str,
-    pub pr: Option<u64>,
-    pub reason: &'static str,
-}
-
-impl ClassifiedError {
-    pub const fn for_pr(op: &'static str, pr: u64, reason: &'static str) -> Self {
-        Self {
-            op,
-            pr: Some(pr),
-            reason,
-        }
-    }
-}
-
-impl std::fmt::Display for ClassifiedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.pr {
-            Some(pr) => write!(f, "{} of #{pr} refused: {}", self.op, self.reason),
-            None => write!(f, "{} refused: {}", self.op, self.reason),
-        }
-    }
-}
+pub use hgl_ai_forge::ClassifiedError;
 
 fn is_zero(n: &u32) -> bool {
     *n == 0

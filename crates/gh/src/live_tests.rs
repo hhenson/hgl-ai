@@ -21,6 +21,10 @@ pub(crate) struct Hub {
     inner: TestHub,
     _dir: Option<tempfile::TempDir>,
     url: String,
+    /// The port of a killed hub, held so no other hub started by a parallel test can take
+    /// it: the client reconnects to whatever listens there, and a different server id
+    /// makes the outcome depend on the other test's timing (hgl-ai#1257, hgl-ai#196).
+    dead_port: Option<std::net::TcpListener>,
 }
 
 impl Hub {
@@ -28,8 +32,14 @@ impl Hub {
         &self.url
     }
 
+    /// Stop the server for good and keep its port silent: connections wait in the
+    /// backlog and are never answered, as a hub that is down.
     fn kill(&mut self) {
         self.inner.stop();
+        self.dead_port = Some(
+            std::net::TcpListener::bind(("127.0.0.1", self.inner.port()))
+                .expect("the killed hub's port is still free to hold"),
+        );
     }
 }
 
@@ -42,6 +52,7 @@ pub(crate) fn hub() -> Option<Hub> {
         inner,
         _dir: None,
         url,
+        dead_port: None,
     })
 }
 
@@ -60,6 +71,7 @@ fn hub_with_auth(auth: &hgl_ai_install::nats::Auth<'_>) -> Option<Hub> {
         inner,
         _dir: Some(dir),
         url,
+        dead_port: None,
     })
 }
 
@@ -690,6 +702,8 @@ mod carried;
 mod disk;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
+#[path = "tests/live/forge_routing.rs"]
+mod forge_routing;
 #[path = "tests/live/forge_write.rs"]
 mod forge_write;
 #[path = "tests/live/gate.rs"]

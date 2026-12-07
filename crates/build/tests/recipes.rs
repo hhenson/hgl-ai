@@ -422,14 +422,18 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     assert!(doctest.url.contains("/refs/tags/v2.5.3"), "{}", doctest.url);
     assert!(plain.needs().contains(&Need::Source("doctest".into())));
 
-    // The SDK tests (--test cpp -- --ignored --test-threads=4) and core's
-    // cases, plain and sanitized; the sanitized run has its own native cache.
+    // The SDK tests (--test hgraph, before hgl-compiler#1262 --test cpp;
+    // -- --ignored --test-threads=4) and core's cases, plain and sanitized;
+    // the sanitized run has its own native cache.
     let sdk_plain = mac.iter().find(|s| s.name == "macos-sdk-plain").unwrap();
     let sdk_san = mac.iter().find(|s| s.name == "macos-sdk-sanitize").unwrap();
     for (s, sanitized) in [(sdk_plain, false), (sdk_san, true)] {
         let run = s.run_for(Platform::Macos).unwrap();
         assert!(
-            run.contains("--test cpp --message-format=json -- --ignored --test-threads=4"),
+            run.contains(
+                "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
+                 --message-format=json -- --ignored --test-threads=4"
+            ),
             "{run}"
         );
         assert!(
@@ -505,6 +509,30 @@ fn hgraph_deps_bounds_uv_installs_before_installing() {
         .expect("bound exported");
     let install = run.find("uv\" pip install").expect("an install");
     assert!(bound < install, "the bound follows the first install");
+}
+
+/// hgl-ai#862: unbounded tokio/rayon worker threads on a many-CPU host can abort
+/// inside `DeltaTable.__init__` under the Linux `wheel-test` 32 GiB cap.
+#[test]
+fn hgraph_wheel_test_bounds_worker_threads() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let step = step_of(&r, "wheel-test");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.memcap_bytes(), 32u64 << 30);
+    for key in ["TOKIO_WORKER_THREADS", "RAYON_NUM_THREADS"] {
+        let val = step
+            .env
+            .get(key)
+            .unwrap_or_else(|| panic!("wheel-test missing {key}"));
+        let n: usize = val
+            .parse()
+            .unwrap_or_else(|e| panic!("wheel-test {key}={val:?}: {e}"));
+        assert!(
+            (1..=8).contains(&n),
+            "wheel-test {key}={n} must be bounded in 1..=8"
+        );
+    }
 }
 
 /// hgl-ai#1101: macOS builds the release's core wheel (release-platform-wheel.yml,
@@ -1048,4 +1076,349 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
         }
     }
     assert_eq!(seen, 12, "the six Linux and six macOS SDK steps");
+}
+
+/// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
+/// --rejections-only suites, and both C++ suites on Linux with a pinned
+/// hgl-compiler checkout, also built on macOS, and uses path filters so
+/// doc-only changes run only what they need.
+#[test]
+fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
+    use hgl_ai_build::recipe::{Need, ParserKind};
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    assert_eq!(r.repo, "hgl_core");
+    assert_eq!(
+        r.plan(Platform::Macos, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        ["compiler"]
+    );
+    assert!(r.plan(Platform::Windows, None).unwrap().is_empty());
+
+    let linux = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        linux.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        [
+            "rule-heads",
+            "conformance-map",
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+        ]
+    );
+
+    let compiler = step_of(&r, "compiler");
+    let compiler_run = compiler.run_for(Platform::Linux).unwrap();
+    assert!(
+        compiler_run.contains("PIN=\"d92d91d159c84a02343112bb92c667efd7983e41\""),
+        "{compiler_run}"
+    );
+    assert!(
+        compiler_run.contains("git remote get-url origin")
+            && compiler_run.contains("git clone --quiet --filter=blob:none \"$compiler_url\"")
+            && compiler_run.contains("config submodule.spec/hgl_core.url \"$origin_url\"")
+            && !compiler_run.contains("github.com"),
+        "the compiler and pinned core submodule follow the configured forge: {compiler_run}"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Tool("flock".into())),
+        "compiler declares its cache lock"
+    );
+    assert!(
+        compiler_run.contains("crates/hgl_hgraph/ci/unsupported_cases.toml")
+            && !compiler_run.contains("crates/hgl_cpp"),
+        "{compiler_run}"
+    );
+    let conformance_run = step_of(&r, "conformance-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    assert!(
+        conformance_run.contains("--target hgraph") && !conformance_run.contains("--target cpp"),
+        "{conformance_run}"
+    );
+    let core_conformance_run = step_of(&r, "core-conformance-cpp")
+        .run_for(Platform::Linux)
+        .unwrap();
+    assert!(
+        core_conformance_run.contains("--target hgraph")
+            && !core_conformance_run.contains("--target cpp")
+            && core_conformance_run.contains("the hgraph target does not write (.+) yet")
+            && !core_conformance_run.contains("the cpp target"),
+        "{core_conformance_run}"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Sdk("hgraph-sdks".into())),
+        "compiler needs sdk:hgraph-sdks"
+    );
+    assert!(
+        compiler.needs().contains(&Need::Sdk("hgraph-deps".into())),
+        "compiler needs sdk:hgraph-deps"
+    );
+
+    for name in [
+        "conformance-rejections",
+        "core-conformance-rejections",
+        "conformance-cpp",
+        "core-conformance-cpp",
+    ] {
+        let s = step_of(&r, name);
+        assert_eq!(s.parser, ParserKind::HglTest, "{name}");
+        assert!(
+            s.needs().contains(&Need::Step("compiler".into())),
+            "{name} needs step:compiler"
+        );
+    }
+
+    assert_eq!(
+        selected(&r, Platform::Linux, &["spec/formatting.md"]),
+        ["rule-heads", "conformance-map"]
+    );
+    assert!(selected(&r, Platform::Linux, &["README.md"]).is_empty());
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/conformance/README.md"]),
+        ["conformance-map"],
+        "conformance README edits run no compiler steps"
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/README.md"]),
+        ["conformance-map"],
+        "core_conformance README edits run no compiler steps"
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["scripts/check_core_bodies.py"]),
+        ["compiler", "core-bodies"]
+    );
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/rejections/formatting.hgl"]
+        ),
+        ["conformance-map", "compiler", "conformance-rejections"]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/conformance/cache.hgl"]),
+        ["conformance-map", "compiler", "conformance-cpp"]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["tests/core_conformance/lists.hgl"]),
+        [
+            "conformance-map",
+            "compiler",
+            "core-conformance-rejections",
+            "core-conformance-cpp",
+        ]
+    );
+    assert_eq!(
+        selected(&r, Platform::Linux, &["hgl/core/core.hgl"]),
+        [
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+        ]
+    );
+}
+
+/// hgl-ai#1289: hgl_core runs the conformance-map regression suite and map check
+/// on Linux without a file guard or compiler prerequisite, selects on Core/pinned
+/// spec, both conformance trees, both checker scripts, .gitmodules, and the recipe,
+/// and keeps real-time test execution opt-in.
+#[test]
+fn hgl_core_conformance_map_step_and_selection() {
+    use hgl_ai_build::recipe::{Need, ParserKind};
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    let step = step_of(&r, "conformance-map");
+    assert_eq!(step.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(step.memcap_gb, Some(4));
+    assert_eq!(step.parser, ParserKind::Lines);
+    assert_eq!(
+        step.needs(),
+        vec![Need::Tool("python3".into()), Need::Tool("git".into())]
+    );
+
+    let run = step.run_for(Platform::Linux).unwrap();
+    assert!(
+        run.contains("python3 -B scripts/test_check_conformance.py")
+            && run.contains("python3 -B scripts/check_conformance.py --check"),
+        "{run}"
+    );
+    assert!(
+        !run.contains("-f scripts/check_conformance.py"),
+        "conformance-map must not guard against a missing script: {run}"
+    );
+    assert!(
+        !run.contains("--target") && !run.contains("integration_test"),
+        "conformance-map must not execute real-time or compiler suites: {run}"
+    );
+
+    assert_eq!(
+        selected(&r, Platform::Linux, &["spec/pinned-spec"]),
+        ["rule-heads", "conformance-map"]
+    );
+    for path in [
+        ".gitmodules",
+        "scripts/check_conformance.py",
+        "scripts/test_check_conformance.py",
+        "tests/conformance/rule-map.json",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["conformance-map"],
+            "{path} selects only conformance-map"
+        );
+    }
+    for path in [
+        "tests/conformance/language/accepted/case.hgl",
+        "tests/conformance/language/rejected/case.hgl",
+        "tests/conformance/runtime/case.hgl",
+        "tests/conformance/runtime/realtime/case.hgl",
+    ] {
+        assert_eq!(
+            selected(&r, Platform::Linux, &[path]),
+            ["conformance-map", "compiler"],
+            "{path} selects conformance-map without real-time execution (pack execution selectors are tracked in #1291)"
+        );
+    }
+    assert_eq!(
+        selected(&r, Platform::Linux, &["recipes/hgl_core.toml"]),
+        [
+            "conformance-map",
+            "compiler",
+            "core-bodies",
+            "conformance-rejections",
+            "core-conformance-rejections",
+            "conformance-cpp",
+            "core-conformance-cpp",
+        ]
+    );
+    assert!(selected(&r, Platform::Linux, &["explanations/overview.md"]).is_empty());
+}
+
+/// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
+/// through the script `release.yml`'s `build` job calls, with the release's target,
+/// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
+/// The workflow and the recipe therefore cannot drift: neither holds its own copy of
+/// the build, check or package commands, and a moved pin fails this test.
+#[test]
+fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let r =
+        Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let s = step_of(&r, "package-x86_64-unknown-linux-musl");
+    assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(
+        s.run_for(Platform::Linux).unwrap(),
+        "bash ci/release-package.sh x86_64-unknown-linux-musl"
+    );
+    assert!(
+        s.needs().contains(&Need::Tool("musl-gcc".into())),
+        "the step names tool:musl-gcc, so a builder without it reports not run"
+    );
+    assert_eq!(
+        s.env
+            .get("CC_x86_64_unknown_linux_musl")
+            .map(String::as_str),
+        Some("musl-gcc")
+    );
+    let pin = release_toolchain();
+    assert_eq!(
+        s.env.get("RUSTUP_TOOLCHAIN").map(String::as_str),
+        Some(pin.as_str()),
+        "the recipe builds with the release's pinned toolchain"
+    );
+    for name in [
+        "hgl-ai-*-x86_64-unknown-linux-musl.tar.gz",
+        "hgl-ai-*-x86_64-unknown-linux-musl.tar.gz.sha256",
+    ] {
+        assert!(
+            s.artifacts.iter().any(|a| a.ends_with(name)),
+            "the step keeps {name} as an artifact: {:?}",
+            s.artifacts
+        );
+    }
+
+    // The step follows what the package is made of: a docs-only change skips it, and
+    // every input that can change the binary or the archive selects it.
+    let docs_only = selected(&r, Platform::Linux, &["docs/guide.md"]);
+    assert!(
+        !docs_only.iter().any(|n| n == &s.name),
+        "a docs-only change skips the package step: {docs_only:?}"
+    );
+    for path in [
+        "crates/hgl-ai/src/main.rs",
+        "Cargo.lock",
+        "ci/release-package.sh",
+        "packaging/hgl-ai.rb.tmpl",
+        "skill/SKILL.md",
+        "docs/roles.md",
+        "LICENSE",
+        "README.md",
+        "recipes/hgl-ai.toml",
+        "release.toml",
+        ".github/workflows/release.yml",
+    ] {
+        let picked = selected(&r, Platform::Linux, &[path]);
+        assert!(
+            picked.iter().any(|n| n == &s.name),
+            "{path} selects the package step: {picked:?}"
+        );
+    }
+
+    // Both callers run the one script; neither keeps its own copy of the commands.
+    let workflow = std::fs::read_to_string(dir.join(".github/workflows/release.yml")).unwrap();
+    assert!(
+        workflow.contains(r#"bash ci/release-package.sh "$TARGET""#),
+        "the release build job calls the script"
+    );
+    assert!(
+        workflow.contains("CC_x86_64_unknown_linux_musl: musl-gcc"),
+        "the release job sets the musl C toolchain the script requires"
+    );
+    for stale in [
+        "cargo build --release --locked -p hgl-ai --target",
+        "tar -czf",
+        r#"sha256sum "$name.tar.gz""#,
+    ] {
+        assert!(
+            !workflow.contains(stale),
+            "release.yml keeps its own {stale:?}; the script holds it"
+        );
+    }
+    let script = std::fs::read_to_string(dir.join("ci/release-package.sh")).unwrap();
+    for command in [
+        r#"cargo build --release --locked -p hgl-ai --target "$target""#,
+        "file \"$bin\"",
+        "\"$bin\" --version",
+        "tar -czf \"$name.tar.gz\" \"$name\"",
+        "sha256sum \"$name.tar.gz\"",
+    ] {
+        assert!(script.contains(command), "release-package.sh: {command}");
+    }
+}
+
+/// `RUST_TOOLCHAIN` of release.yml's job environment: the release's Rust pin.
+fn release_toolchain() -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows/release.yml");
+    let workflow = std::fs::read_to_string(p).unwrap();
+    workflow
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("RUST_TOOLCHAIN:"))
+        .map(|v| v.trim().to_owned())
+        .expect("release.yml names RUST_TOOLCHAIN")
 }

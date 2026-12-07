@@ -465,6 +465,7 @@
 }
 .tgrid .empty { color: var(--ink-2); }
 .tgrid .ag-cell-wrap-text { line-height: 1.4; padding-top: .55rem; padding-bottom: .55rem; word-break: normal; }
+.tgrid .stale { opacity: .55; }
 .tgrid .picked { --ag-background-color: var(--pick); background: var(--pick); }
 .tgrid .ag-header-cell-text { font-weight: 600; }
 .tgrid a { text-decoration: none; }

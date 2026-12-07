@@ -5,10 +5,7 @@
 process	crates/bridge/src/adapter.rs	4	loop tests launch scripted child CLIs (hgl-ai#305 conversion pending)
 sleep	crates/bridge/src/fake.rs	3	the fake bus models redelivery delays with tokio sleeps
 process	crates/bridge/src/holder.rs	1	a loop test starts a holder process and checks its tree
-clock	crates/bridge/src/reclaim.rs	14	reclaim tests pass SystemTime::now as the observed time
 clock	crates/bridge/src/tests/disk.rs	1	a disk test stamps a file with SystemTime::now - age
-sleep	crates/bridge/src/tests/failover.rs	2	the failover tests bound waits with real tokio timeouts
-sleep	crates/bridge/src/tests/registry.rs	3	the registry tests bound waits with real tokio timeouts
 process	crates/build/src/exec/local.rs	1	an inline test launches a scripted child CLI
 sleep	crates/build/src/exec/ssh.rs	2	inline ssh tests sleep while a child connects
 clock	crates/build/src/exec/ssh.rs	2	inline ssh tests measure elapsed wall time
@@ -22,10 +19,11 @@ clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
 sleep	crates/console/tests/tls.rs	1	the TLS binary polls with a real sleep
 sleep	crates/console/tests/common/mod.rs	1	the shared `until` helper sleeps between polls
 hub	crates/console/tests/common/mod.rs	1	`start_hub_with` starts the test hub (skips without nats-server in the unit tier)
+process	crates/forge/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
+process	crates/forge/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
 process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
 process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
-process	crates/gh/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
-process	crates/gh/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
+process	crates/gh/src/bump/publish.rs	1	the doctor-entry test launches a scripted gh CLI (hgl-ai#1198)
 sleep	crates/gh/src/forge/tests.rs	1	a credential test bounds a FIFO open with a real timeout
 process	crates/gh/src/forge/tests.rs	1	a real-process test launches a recording gh CLI
 process	crates/gh/src/forge/tests/forgejo_land.rs	4	land tests run scripted forge CLIs
@@ -44,7 +42,7 @@ clock	crates/hgl-ai/tests/bridge_cli.rs	1	the scratch dir stamp reads SystemTime
 process	crates/hgl-ai/tests/bridge_cli.rs	1	bridge CLI tests run the built binary
 sleep	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests poll output with real sleeps
 clock	crates/hgl-ai/tests/build_cli.rs	11	build CLI tests measure elapsed time and poll deadlines
-process	crates/hgl-ai/tests/build_cli.rs	14	build CLI tests run the built binary and child CLIs
+process	crates/hgl-ai/tests/build_cli.rs	4	build CLI tests run the built binary and child CLIs
 clock	crates/hgl-ai/tests/bus_cli.rs	1	a cap test measures elapsed wall time
 process	crates/hgl-ai/tests/bus_cli.rs	1	bus CLI tests run the built binary
 process	crates/hgl-ai/tests/non_utf8_args.rs	1	the test runs the binary with non-UTF-8 arguments

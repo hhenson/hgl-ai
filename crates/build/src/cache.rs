@@ -33,6 +33,9 @@ pub(crate) struct Cache {
     live: Mutex<BTreeSet<String>>,
     pruning: Mutex<()>,
     retry: AtomicBool,
+    /// The last reconciliation ([`Cache::clean`]) left slot directories no record names:
+    /// no slot is lent until one succeeds.
+    unreconciled: AtomicBool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,6 +89,7 @@ impl Cache {
             live: Mutex::default(),
             pruning: Mutex::default(),
             retry: AtomicBool::default(),
+            unreconciled: AtomicBool::default(),
         }
     }
 
@@ -97,7 +101,7 @@ impl Cache {
         change: &str,
         ex: &dyn Executor,
     ) -> io::Result<Option<Lease>> {
-        if self.limit == 0 || self.needs_retry() {
+        if !self.lends() {
             return Ok(None);
         }
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,8 +161,19 @@ impl Cache {
         FileLock::try_lock(&self.slot_lock_path(id))
     }
 
-    /// The slots that can be reused, most recently used first, for the builder record.
+    /// Whether a slot is lent now: caching on, no cleanup pending, the executor
+    /// reconciled. The record advertises slots only then: a requester picks a builder for
+    /// its warm slot, which a builder that lends none would build cold (hgl-ai#1250).
+    fn lends(&self) -> bool {
+        self.limit > 0 && !self.needs_retry() && !self.unreconciled.load(Ordering::Relaxed)
+    }
+
+    /// The slots that can be reused, most recently used first, for the builder record;
+    /// none while no slot is lent.
     pub fn change_slots(&self) -> Vec<ChangeSlot> {
+        if !self.lends() {
+            return Vec::new();
+        }
         let entries = match self.entries() {
             Ok(entries) => entries,
             Err(e) => {
@@ -244,17 +259,19 @@ impl Cache {
         fs::rename(tmp, path)
     }
 
-    /// Reconcile the executor with the local index before the lane takes jobs.
-    /// The executor's work directory can outlive its proxy or builder label.
+    /// Reconcile the executor with the local index: remove the slot directories no record
+    /// names, then prune. The executor's work directory can outlive its proxy or builder
+    /// label. Until a pass succeeds no slot is lent, and the lane's jobs build cold; the
+    /// lane retries the pass beside them (hgl-ai#1250).
     pub fn clean(&self, ex: &dyn Executor) -> Result<(), HostError> {
-        let indexed: BTreeSet<_> = self
-            .entries()
-            .map_err(index_error)?
-            .into_iter()
-            .map(|e| self.slot_name(&e.id))
-            .collect();
-        self.remove_unindexed(ex, &indexed)?;
-        self.prune(ex)
+        let unindexed = self.entries().map_err(index_error).and_then(|entries| {
+            let indexed: BTreeSet<_> = entries.into_iter().map(|e| self.slot_name(&e.id)).collect();
+            self.remove_unindexed(ex, &indexed)
+        });
+        self.unreconciled
+            .store(unindexed.is_err(), Ordering::Relaxed);
+        let pruned = self.prune(ex);
+        unindexed.and(pruned)
     }
 
     /// Remove the slot directories not in `indexed`, a read of the index from before the
@@ -951,6 +968,63 @@ mod tests {
         incoming.remove_unindexed(&ex, &stale).unwrap();
         assert!(Path::new(&unrecorded).exists(), "a held slot is kept");
         reserved.finish(&ex, true);
+    }
+
+    /// hgl-ai#1250: an unindexed slot that cannot be removed fails the reconciliation, but
+    /// the prune still runs, and no slot is lent until a later pass removes it.
+    #[test]
+    fn a_failed_reconciliation_lends_no_slot_until_a_pass_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let cache = Arc::new(Cache::new(
+            &dir.path().join("index"),
+            format!("lab1.{}", ex.platform()),
+            1,
+        ));
+        let abandoned = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        fill(&abandoned, 1);
+        let abandoned_path = abandoned.path.clone();
+        drop(abandoned);
+        let orphan = PathBuf::from(ex.cargo_cache_path(&format!(
+            "cache-old.{}-20261127-090000-000001",
+            ex.platform()
+        )));
+        fs::create_dir_all(orphan.join("src")).unwrap();
+        let mode = |m| fs::set_permissions(&orphan, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        if fs::remove_dir(orphan.join("src")).is_ok() {
+            // Permissions do not hold (root): nothing to test.
+            return;
+        }
+
+        assert!(cache.clean(&ex).is_err());
+        assert!(
+            !Path::new(&abandoned_path).exists(),
+            "the prune ran although the reconciliation failed"
+        );
+        assert!(cache.reserve("demo", "pr/1", &ex).unwrap().is_none());
+        // A warm slot stays indexed but is not advertised while none is lent (r6 on #1251).
+        let warm = ChangeSlot {
+            repo: "demo".into(),
+            change: "pr/2".into(),
+        };
+        let id = "20261127-090000-000002";
+        cache
+            .write(id, &warm.repo, &warm.change, Some(1), false)
+            .unwrap();
+        assert!(cache.change_slots().is_empty(), "advertised while not lent");
+
+        mode(0o755);
+        cache.clean(&ex).unwrap();
+        assert!(!orphan.exists());
+        assert_eq!(
+            cache.change_slots(),
+            [warm],
+            "advertised again once reconciled"
+        );
+        let lent = cache.reserve("demo", "pr/1", &ex).unwrap();
+        assert!(lent.is_some(), "lent again once reconciled");
     }
 
     #[test]

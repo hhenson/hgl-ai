@@ -254,6 +254,7 @@ export const USAGE: TableDef = {
     c("risk", "Run-out risk", "long", { tip: "The burn rate so far in this window, against the time left before it resets" }),
     c("runtime", "Runtime"), c("host", "Host"), c("plan", "Plan"), c("observed", "Observed", "stamp"),
     c("limit", "Limit reached"),
+    c("state", "State", "text", { tip: "replaced: its host signed in to another login of this runtime; not seen: not observed for longer than its shortest window. Both are greyed and left out of the meters." }),
   ],
 };
 
@@ -283,9 +284,32 @@ export const BOT: Record<string, string> = {
 /** A window's length in minutes: `5h`, `week`, `<n>m`; null for another. */
 export function windowMinutes(w: string): number | null {
   if (w === "week") return 7 * 1440;
+  if (w === "month") return 30 * 1440;
   const m = /^(\d+)([mhd])$/.exec(w);
   if (!m) return null;
   return +m[1] * (m[2] === "d" ? 1440 : m[2] === "h" ? 60 : 1);
+}
+
+/**
+ * Why a usage record no longer describes a login in use (the rule of `hgl-ai usage show`):
+ * `replaced` when its host reported another login of the runtime later, `not seen` when it
+ * was observed longer ago than its shortest window. Null when it is current, or has no window
+ * of a known length to judge by.
+ */
+export function usageState(u: Json, now: number): "replaced" | "not seen" | null {
+  if (typeof u.replaced_by === "string" && u.replaced_by) return "replaced";
+  const minutes = ((u.buckets ?? []) as Json[]).map((b) => windowMinutes(String(b.window))).filter((m): m is number => m !== null);
+  const seen = stampMs(String(u.observed_at ?? ""));
+  if (!minutes.length || seen === null) return null;
+  return now - seen > Math.min(...minutes) * 60_000 ? "not seen" : null;
+}
+
+/**
+ * Whether a table row is greyed as stale. Only the Usage table has such rows: `state` is an
+ * ordinary field of the pull request, train and landing tables (hgl-ai#1230).
+ */
+export function staleRow(tableId: string, row: object | undefined): boolean {
+  return tableId === USAGE.id && (row as { state?: unknown } | undefined)?.state != null;
 }
 
 export interface Risk {
@@ -901,6 +925,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       plan: opt(u.plan),
       observed: opt(u.observed_at),
       limit: opt(u.limit_reached),
+      state: usageState(u, ctx.now),
     };
     const buckets = (u.buckets ?? []) as Json[];
     const none = { scope: null, window: null, used_pct: null, resets: null, risk: null, level: null, severity: null, projected: null, limit_status: null };

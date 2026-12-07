@@ -3,17 +3,18 @@
 mod config;
 mod execute;
 mod files;
+#[cfg(test)]
 mod git;
-pub(crate) use git::resolved_git_url;
-pub(crate) use git::{push_owner_tag, update_branch_if};
+mod preflight;
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use git::{push_owner_tag, resolved_git_url};
 mod publish;
 mod version_port;
 pub(crate) use execute::allowed_bump_author;
 pub use execute::{Execution, Report, execute};
 #[cfg(test)]
 pub(crate) use files::version_only;
-pub(crate) use files::version_only_at;
-pub(crate) use files::{Node as TreeNode, VersionReader, version_only_with};
 pub use version_port::GhVersionPort;
 mod version;
 
@@ -124,11 +125,12 @@ impl BumpRepo {
     }
 }
 
-pub use config::Release;
 pub(crate) use config::check_repo;
+pub use config::{Release, TriggerKind};
+pub use publish::release_variables_at_main;
 pub use version::Part;
 
-use config::{Scheme, Source, Target, Trigger, TriggerKind, component};
+use config::{Scheme, Source, Target, Trigger, component};
 
 pub(crate) fn valid_tag(tag: &str) -> bool {
     component(tag) && !tag.ends_with(".lock")

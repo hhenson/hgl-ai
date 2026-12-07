@@ -25,7 +25,6 @@ struct Hub {
     inner: TestHub,
     _dir: tempfile::TempDir,
     url: String,
-    layout: Layout,
     credentials: BTreeMap<HubRole, String>,
 }
 
@@ -52,9 +51,11 @@ impl Hub {
             (HubRole::Seat, "agent"),
             (HubRole::Coord, "coord"),
             (HubRole::Lander, "lander"),
+            (HubRole::Controller, "controller"),
             (HubRole::Builder, "builder"),
             (HubRole::Console, "console"),
             (HubRole::Slack, "slack"),
+            (HubRole::Scheduler, "scheduler"),
         ]
         .into_iter()
         .map(|(role, user)| {
@@ -92,7 +93,6 @@ impl Hub {
             inner,
             _dir: dir,
             url,
-            layout,
             credentials,
         })
     }
@@ -117,22 +117,13 @@ impl Hub {
         self.url = self.inner.url().to_string();
     }
 
-    /// Gracefully stop the hub and start it again on the same port and store (TIMER-20's
-    /// same-store restart: the file streams and buckets keep their keys; memory streams
-    /// and their consumers are gone).
-    fn restart_graceful_same_port(&mut self) {
-        self.inner.restart_graceful_same_port();
+    /// Gracefully stop the hub and start it again on the same store and a fresh port, for
+    /// a test that connects again after the restart (hgl-ai#196; TIMER-20's same-store
+    /// restart: the file streams and buckets keep their keys; memory streams and their
+    /// consumers are gone).
+    fn restart_graceful(&mut self) {
+        self.inner.restart_graceful();
         self.url = self.inner.url().to_string();
-    }
-
-    /// The hub users of a `call` role on this layout (`docs/design.md` §10.3): what
-    /// `hgl-ai init` and the hub-start provisioning pass to `Bus::provision_timer`. A
-    /// token hub has no users.
-    fn timer_call_users(&self) -> Vec<String> {
-        match self.layout {
-            Layout::Token => Vec::new(),
-            _ => vec!["coord".into(), "lander".into()],
-        }
     }
 
     async fn bus(&self) -> Bus {
@@ -231,6 +222,7 @@ fn usage(host: &str, observed_at: &str) -> hgl_ai_proto::UsageRecord {
         }],
         limit_reached: None,
         unparsed: vec![],
+        replaced_by: None,
     }
 }
 

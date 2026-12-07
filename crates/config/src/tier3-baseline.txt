@@ -15,7 +15,6 @@ crates/bridge/src/completion.rs
 crates/bridge/src/disk.rs
 crates/bridge/src/dispatch.rs
 crates/bridge/src/ended.rs
-crates/bridge/src/failures.rs
 crates/bridge/src/fake.rs
 crates/bridge/src/holder.rs
 crates/bridge/src/lib.rs
@@ -111,12 +110,12 @@ crates/console/web/src/store.ts
 crates/console/web/src/tables.ts
 crates/console/web/tsconfig.json
 crates/console/web/vite.config.ts
+crates/forge/src/exec.rs
 crates/gh/Cargo.toml
 crates/gh/src/backlog.rs
 crates/gh/src/bot.rs
 crates/gh/src/builds.rs
 crates/gh/src/coord.rs
-crates/gh/src/exec.rs
 crates/gh/src/gate.rs
 crates/gh/src/intake.rs
 crates/gh/src/land.rs

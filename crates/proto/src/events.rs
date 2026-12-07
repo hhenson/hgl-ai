@@ -29,6 +29,13 @@ pub const EVENT_VERSION: u32 = 1;
 /// Longest event id (subject-safe tokens only).
 pub const EVENT_ID_MAX: usize = 160;
 
+/// Longest `progress` text an event carries: the run's state, short enough for the
+/// controller's batch and one note-sized record.
+pub const EVENT_PROGRESS_MAX: usize = 4 << 10;
+
+/// Longest `why` text an [`EventEnding::StartFailed`] carries.
+pub const EVENT_WHY_MAX: usize = 512;
+
 string_enum!(
     /// The kinds of hub event (hub.md §2 and the events table). None names a receiver.
     EventKind, "event kind", {
@@ -130,9 +137,85 @@ pub fn check_publisher(p: &str) -> Result<(), ProtoError> {
     }
 }
 
+/// The task a run carried (roles.md 8): `repo#issue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventTask {
+    pub repo: String,
+    pub issue: u64,
+}
+
+/// The note a run handled: its stream sequence, kind and sender.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventNoteRef {
+    pub seq: u64,
+    pub kind: Kind,
+    pub from: Seat,
+}
+
+/// The limit a run was stopped at (seats.md 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EventLimit {
+    Time,
+    Memory,
+}
+
+impl fmt::Display for EventLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EventLimit::Time => f.write_str("time limit"),
+            EventLimit::Memory => f.write_str("memory limit"),
+        }
+    }
+}
+
+/// How a run ended (seats.md 6, roles.md 8): a crash, a stop at a limit, a start that
+/// failed, or a spent allowance. `done` publishes no event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum EventEnding {
+    /// The runtime exited non-zero; the status is absent when the bridge never saw it
+    /// (a turn task that panicked, or a process that could not start).
+    Crashed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<i32>,
+    },
+    /// The hard limit of the run stopped it.
+    Limit { limit: EventLimit },
+    /// The runtime could not be started this time, and this was the last attempt.
+    StartFailed { why: String },
+    /// The vendor refused the run because the account's allowance is spent.
+    AllowanceSpent,
+}
+
+impl EventEnding {
+    /// The `failed` event a run's ending publishes; `allowance-spent` has its own kind.
+    pub fn kind(&self) -> EventKind {
+        match self {
+            EventEnding::AllowanceSpent => EventKind::AllowanceSpent,
+            EventEnding::Crashed { .. }
+            | EventEnding::Limit { .. }
+            | EventEnding::StartFailed { .. } => EventKind::Failed,
+        }
+    }
+}
+
+/// A retry a written rule scheduled (seats.md 6): the rule's cause, the attempt that
+/// just failed, how many retries the rule allows, and the wait before the next one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRetry {
+    pub cause: String,
+    pub attempt: u32,
+    pub count: u32,
+    /// Seconds; the event is about the run, not the transport.
+    pub wait_secs: u64,
+}
+
 /// One hub event: a stable `id`, the publisher's `at` and `by` stamps, one [`EventKind`],
-/// and, for an event about code, the repository and the exact 40-character commit. No
-/// field names a receiver.
+/// and, for an event about code, the repository and the exact 40-character commit.
+/// A run event adds its role's task, the note it handled, how it ended, the progress so
+/// far and, when a rule retries it, that retry. A `tick` event carries its [`TickEvent`]
+/// payload. No field names a receiver.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub v: u32,
@@ -144,6 +227,63 @@ pub struct Event {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<EventTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<EventNoteRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<EventEnding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<EventRetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<TickEvent>,
+}
+
+/// Payload of a [`EventKind::Tick`] event (design/components/scheduler.md, hgl-ai#1018).
+/// A schedule publishes only a tick naming itself; `not_after` lets a reader drop a stale
+/// tick, and `manual` marks a tick started by an explicit trigger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickEvent {
+    /// The registered schedule name (`TimerName`).
+    pub schedule: String,
+    /// Monotonic per-schedule tick sequence number (starts at 1).
+    pub seq: u64,
+    /// The slot instant (`YYYYMMDDTHHMMSSZ`), or the trigger instant when `manual`.
+    pub due: String,
+    /// Expiry instant (`YYYYMMDDTHHMMSSZ`): a reader may drop a stale tick past this.
+    pub not_after: String,
+    /// True when produced by an explicit manual trigger (`hgl-ai schedule trigger` or console).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+}
+
+impl TickEvent {
+    pub fn check(&self) -> Result<(), ProtoError> {
+        crate::timer::TimerName::new(&self.schedule)?;
+        if self.seq == 0 {
+            return Err(ProtoError::Note("tick seq must be at least 1".into()));
+        }
+        let due = parse_stamp(&self.due).ok_or_else(|| {
+            ProtoError::Note(format!(
+                "tick due {:?}: expected YYYYMMDDTHHMMSSZ",
+                self.due
+            ))
+        })?;
+        let not_after = parse_stamp(&self.not_after).ok_or_else(|| {
+            ProtoError::Note(format!(
+                "tick not_after {:?}: expected YYYYMMDDTHHMMSSZ",
+                self.not_after
+            ))
+        })?;
+        if not_after < due {
+            return Err(ProtoError::Note(
+                "tick not_after must not precede due".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Event {
@@ -183,6 +323,89 @@ impl Event {
                 self.kind
             )));
         }
+        match (self.kind == EventKind::Tick, &self.tick) {
+            (true, Some(t)) => t.check()?,
+            (true, None) => {
+                return Err(ProtoError::Note(
+                    "a `tick` event must carry its tick payload".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(ProtoError::Note(format!(
+                    "a `{}` event must not carry a tick payload",
+                    self.kind
+                )));
+            }
+            (false, None) => {}
+        }
+        if let Some(task) = &self.task {
+            crate::build::check_repo(&task.repo)?;
+            if task.issue == 0 {
+                return Err(ProtoError::Note("an event task names an issue".into()));
+            }
+        }
+        if let Some(note) = &self.note
+            && note.seq == 0
+        {
+            return Err(ProtoError::Note(
+                "an event note names a stream sequence".into(),
+            ));
+        }
+        if let Some(progress) = &self.progress {
+            if progress.len() > EVENT_PROGRESS_MAX {
+                return Err(ProtoError::Note(format!(
+                    "event progress is {} bytes; the limit is {EVENT_PROGRESS_MAX}",
+                    progress.len()
+                )));
+            }
+            if progress.contains('\0') {
+                return Err(ProtoError::Note(
+                    "event progress carries a NUL character".into(),
+                ));
+            }
+        }
+        match &self.ending {
+            Some(ending) => {
+                if ending.kind() != self.kind {
+                    return Err(ProtoError::Note(format!(
+                        "a `{}` ending is published as `{}`",
+                        ending.kind(),
+                        self.kind
+                    )));
+                }
+                if let EventEnding::StartFailed { why } = ending
+                    && (why.trim().is_empty() || why.len() > EVENT_WHY_MAX)
+                {
+                    return Err(ProtoError::Note(format!(
+                        "a start failure names 1 to {EVENT_WHY_MAX} bytes of why"
+                    )));
+                }
+            }
+            None => {
+                if matches!(self.kind, EventKind::Failed | EventKind::AllowanceSpent) {
+                    return Err(ProtoError::Note(format!(
+                        "a `{}` event says how the run ended",
+                        self.kind
+                    )));
+                }
+                if self.retry.is_some() {
+                    return Err(ProtoError::Note("only a failed run is retried".into()));
+                }
+            }
+        }
+        if let Some(retry) = &self.retry {
+            if retry.count == 0 || retry.attempt == 0 || retry.attempt > retry.count {
+                return Err(ProtoError::Note(format!(
+                    "retry {}/{}: attempt is 1 to the rule's count, which is at least 1",
+                    retry.attempt, retry.count
+                )));
+            }
+            if retry.cause.is_empty() || retry.cause.len() > 64 {
+                return Err(ProtoError::Note(
+                    "a retry names its rule's cause in 1 to 64 bytes".into(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -191,7 +414,22 @@ impl Event {
 mod tests {
     use super::*;
 
+    fn sample_tick() -> TickEvent {
+        TickEvent {
+            schedule: "watch".into(),
+            seq: 1,
+            due: "20261205T041000Z".into(),
+            not_after: "20261205T041500Z".into(),
+            manual: false,
+        }
+    }
+
     fn event(kind: EventKind) -> Event {
+        let ending = match kind {
+            EventKind::Failed => Some(EventEnding::Crashed { exit: Some(2) }),
+            EventKind::AllowanceSpent => Some(EventEnding::AllowanceSpent),
+            _ => None,
+        };
         Event {
             v: EVENT_VERSION,
             id: "w5-20261205T041100Z-ready-365".into(),
@@ -200,6 +438,12 @@ mod tests {
             kind,
             repo: Some("hgl-ai".into()),
             commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+            task: None,
+            note: None,
+            ending,
+            progress: None,
+            retry: None,
+            tick: (kind == EventKind::Tick).then(sample_tick),
         }
     }
 
@@ -344,6 +588,157 @@ mod tests {
             EVENT_RESPONDERS.len(),
             "one durable per responder"
         );
+    }
+
+    /// A failed run says how it ended, carries its task, the note it handled and the
+    /// progress so far; a retry names its rule and the attempt within the rule's count.
+    #[test]
+    fn run_events_carry_the_task_note_ending_and_retry() {
+        let failed = Event {
+            task: Some(EventTask {
+                repo: "hgl-ai".into(),
+                issue: 40,
+            }),
+            note: Some(EventNoteRef {
+                seq: 12,
+                kind: Kind::Assign,
+                from: Seat::new("claude").unwrap(),
+            }),
+            ending: Some(EventEnding::Crashed { exit: Some(2) }),
+            progress: Some("turn 3: two files edited, nothing pushed".into()),
+            retry: Some(EventRetry {
+                cause: "network".into(),
+                attempt: 1,
+                count: 2,
+                wait_secs: 30,
+            }),
+            ..event(EventKind::Failed)
+        };
+        failed.check().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Event>(&serde_json::to_string(&failed).unwrap()).unwrap(),
+            failed
+        );
+
+        // The ending kind decides the event kind, and both must be present. The
+        // diagnostic names the ending's kind first, then the event's.
+        let mut e = event(EventKind::Failed);
+        e.ending = Some(EventEnding::AllowanceSpent);
+        let err = e.check().unwrap_err().to_string();
+        assert!(
+            err.contains("a `allowance-spent` ending is published as `failed`"),
+            "{err}"
+        );
+        e.ending = None;
+        assert!(
+            e.check()
+                .unwrap_err()
+                .to_string()
+                .contains("how the run ended")
+        );
+        let mut e = event(EventKind::AllowanceSpent);
+        e.ending = Some(EventEnding::Limit {
+            limit: EventLimit::Memory,
+        });
+        assert!(e.check().is_err());
+        let mut e = event(EventKind::Ready);
+        e.retry = Some(EventRetry {
+            cause: "network".into(),
+            attempt: 1,
+            count: 1,
+            wait_secs: 1,
+        });
+        assert!(e.check().is_err(), "a ready is not retried");
+
+        // A retry's attempt lies inside its rule's count; it names the rule.
+        for (attempt, count) in [(0, 1), (2, 1), (1, 0)] {
+            let mut e = event(EventKind::Failed);
+            e.retry = Some(EventRetry {
+                cause: "network".into(),
+                attempt,
+                count,
+                wait_secs: 0,
+            });
+            assert!(e.check().is_err(), "{attempt}/{count}");
+        }
+        let mut e = event(EventKind::Failed);
+        e.retry = Some(EventRetry {
+            cause: String::new(),
+            attempt: 1,
+            count: 1,
+            wait_secs: 0,
+        });
+        assert!(e.check().is_err());
+
+        // The task, note and progress are bounded and shaped.
+        let mut e = event(EventKind::Failed);
+        e.task = Some(EventTask {
+            repo: "no-such/repo..x".into(),
+            issue: 1,
+        });
+        assert!(e.check().is_err());
+        e.task = Some(EventTask {
+            repo: "hgl-ai".into(),
+            issue: 0,
+        });
+        assert!(e.check().is_err());
+        let mut e = event(EventKind::Failed);
+        e.progress = Some("x".repeat(EVENT_PROGRESS_MAX + 1));
+        assert!(e.check().is_err());
+        let mut e = event(EventKind::Failed);
+        e.note = Some(EventNoteRef {
+            seq: 0,
+            kind: Kind::Assign,
+            from: Seat::new("w5").unwrap(),
+        });
+        assert!(e.check().is_err());
+    }
+
+    #[test]
+    fn tick_payload_is_required_only_on_tick_events_and_validated() {
+        let mut tick_event = Event {
+            repo: None,
+            commit: None,
+            ..event(EventKind::Tick)
+        };
+        assert!(tick_event.check().is_ok());
+
+        // Missing tick payload on a tick event is refused.
+        tick_event.tick = None;
+        assert!(tick_event.check().is_err());
+
+        // Tick payload on a non-tick event is refused.
+        let mut non_tick = event(EventKind::Run);
+        non_tick.tick = Some(sample_tick());
+        assert!(non_tick.check().is_err());
+
+        // Bad tick fields are refused.
+        for bad in [
+            TickEvent {
+                schedule: "BadName".into(),
+                ..sample_tick()
+            },
+            TickEvent {
+                seq: 0,
+                ..sample_tick()
+            },
+            TickEvent {
+                due: "not-a-stamp".into(),
+                ..sample_tick()
+            },
+            TickEvent {
+                not_after: "20261205T040900Z".into(),
+                ..sample_tick()
+            },
+        ] {
+            let e = Event {
+                repo: None,
+                commit: None,
+                tick: Some(bad),
+                ..event(EventKind::Tick)
+            };
+            assert!(e.check().is_err());
+        }
     }
 
     #[test]

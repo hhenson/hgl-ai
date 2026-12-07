@@ -7,34 +7,11 @@
 use std::time::Duration;
 
 use hgl_ai_config::ReleaseCheck;
-use serde::{Deserialize, Serialize};
+
+pub use crate::forge::release_back::{JobResult, WorkflowRun};
 
 /// FORGE-9: a required job with no counted run this long after the push ends the attempt.
 pub const ABSENT_AFTER: Duration = Duration::from_secs(30 * 60);
-
-/// One job of a hosted workflow run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JobResult {
-    pub name: String,
-    /// `queued`, `in_progress`, `completed`, ...
-    pub status: String,
-    /// Set once `status` is `completed`: `success`, `failure`, `skipped`, `cancelled`, ...
-    pub conclusion: Option<String>,
-}
-
-/// One hosted workflow run seen at the candidate's commit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkflowRun {
-    pub id: u64,
-    /// Path of the workflow file, for example `.github/workflows/ci.yml`.
-    pub workflow_path: String,
-    /// The event that started the run (`push`, `workflow_dispatch`, ...).
-    pub event: String,
-    /// The branch the run was started for.
-    pub head_branch: String,
-    pub head_sha: String,
-    pub jobs: Vec<JobResult>,
-}
 
 /// The verdict on an attempt's candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]

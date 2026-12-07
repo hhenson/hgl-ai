@@ -1,0 +1,676 @@
+//! The forge port, HTTP and paging layer, and GitHub and Forgejo providers (docs/design.md §12–§13).
+
+pub mod exec;
+pub mod forge;
+pub mod guard;
+pub mod meter;
+
+pub use forge::{Forge, ForgeProvider, ForgeWrite, ResolvedRepo, RoleCredential, http};
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use hgl_ai_config::{
+    Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
+};
+use hgl_ai_proto::Seat;
+use regex::Regex;
+
+/// Repository whose gate carries review receipts across rebases.
+pub const RECEIPT_CARRY_REPO: &str = "hgl-ai";
+
+/// Classified, safe train failure (hgl-ai#762). Every text field is a static string so
+/// untrusted GitHub bodies, branch names, URLs, or Git stderr can never be echoed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedError {
+    pub op: &'static str,
+    pub pr: Option<u64>,
+    pub reason: &'static str,
+}
+
+impl ClassifiedError {
+    pub const fn for_pr(op: &'static str, pr: u64, reason: &'static str) -> Self {
+        Self {
+            op,
+            pr: Some(pr),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for ClassifiedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pr {
+            Some(pr) => write!(f, "{} of #{pr} refused: {}", self.op, self.reason),
+            None => write!(f, "{} refused: {}", self.op, self.reason),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("`gh {args}` failed: {msg}")]
+    Command { args: String, msg: String },
+    #[error("GitHub API rate limit reached: {0}")]
+    RateLimited(String),
+    #[error("GraphQL reserve reached during discovery, retry after {}", .0.reset_at)]
+    GraphqlReserve(forge::RateLimit),
+    /// Another landing holds the repository's landing lock: try again later.
+    #[error("{0}")]
+    Locked(String),
+    /// A delegated landing stopped at its gate (CLI exit 3).
+    #[error("{0}")]
+    LandingStopped(String),
+    /// The landing lock expired or was taken while held; the landing stopped.
+    #[error("{0}")]
+    LeaseLost(String),
+    /// `HGL_STATE/hold` holds (ROLE-19): the write named was not made ([`guard::Guard`]).
+    #[error("hold until {until}; stopped before {before}")]
+    Held { until: String, before: String },
+    /// `gh` is missing or not signed in; waiting does not change it.
+    #[error("{0}")]
+    Auth(String),
+    #[error("GitHub response exceeds the size limit")]
+    ResponseTooLarge,
+    #[error("GitHub resource not found (HTTP 404)")]
+    BoundedReadNotFound,
+    #[error("unexpected GitHub response from {what}: {msg}")]
+    Response { what: String, msg: String },
+    #[error("{0}")]
+    Invalid(String),
+    /// A configured forge provider or operation cannot be satisfied (FORGE-2).
+    #[error("forge cannot satisfy {0}")]
+    Unsupported(String),
+    /// A forge comparison could not be established as complete.
+    #[error("forge comparison incomplete: {0}")]
+    IncompleteComparison(String),
+    /// Classified train failure whose text is static and safe to display (hgl-ai#762).
+    #[error("{0}")]
+    Train(ClassifiedError),
+    #[error("cannot verify the landing tier: comparison reached GitHub's 300-file limit")]
+    TierComparisonLimit,
+    #[error("hgl-ai#{number}: could not write the Ready review tier label")]
+    ReadyTierWrite { number: u64, rate_limited: bool },
+    #[error(transparent)]
+    Bus(#[from] hgl_ai_bus::BusError),
+    #[error(transparent)]
+    Proto(#[from] hgl_ai_proto::ProtoError),
+    #[error(transparent)]
+    Config(#[from] hgl_ai_config::ConfigError),
+    /// The cause follows in the error chain.
+    #[error("{what}")]
+    Io {
+        what: String,
+        source: std::io::Error,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn invalid(msg: impl Into<String>) -> Error {
+    Error::Invalid(msg.into())
+}
+
+// Keep quota and authentication failures actionable without publishing raw diagnostics.
+pub fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
+    move |error| match error {
+        e if guard::not_github(&e)
+            || matches!(
+                e,
+                Error::Locked(_) | Error::Unsupported(_) | Error::IncompleteComparison(_)
+            ) =>
+        {
+            e
+        }
+        Error::RateLimited(_) => Error::RateLimited(context.into()),
+        Error::Auth(_) => Error::Auth(context.into()),
+        _ => invalid(context),
+    }
+}
+
+pub fn io_err(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Error {
+    let what = what.into();
+    move |source| Error::Io { what, source }
+}
+
+/// First eight characters of a commit, as the protocol's examples show them.
+pub fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
+}
+
+/// The gate settings of one repository, compiled.
+#[derive(Debug, Clone)]
+pub struct GateRules {
+    /// A clean review receipt from another family is required (ROLE-11).
+    pub receipt: bool,
+    pub owner_bar: bool,
+    pub owner_question_labels: Vec<String>,
+    pub global_paths: Vec<String>,
+    pub tier3_paths: Vec<String>,
+    pub tier3_new_exceptions: Vec<String>,
+    pub verdicts_skip_paths: Vec<Regex>,
+    /// Resolved for this gate attempt at its exact head and main.
+    pub verdicts_skipped: bool,
+    pub verdicts: Vec<String>,
+    pub hosted: hgl_ai_config::github::HostedChecks,
+    /// Check names that must be present and passed (ROLE-20).
+    pub required_checks: Vec<String>,
+    pub relax_paths: Vec<Regex>,
+    pub relax_required: Vec<String>,
+    pub relax_optional: Vec<Regex>,
+    pub hygiene_files: Vec<Regex>,
+    pub hygiene_lines: Vec<Regex>,
+}
+
+impl GateRules {
+    pub fn hosted_advisory_after_builds(&self) -> bool {
+        self.hosted == hgl_ai_config::github::HostedChecks::Advisory && !self.verdicts.is_empty()
+    }
+
+    pub fn relax_configured(&self) -> bool {
+        !self.relax_paths.is_empty()
+    }
+}
+
+/// What every command needs from the host configuration, checked once.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// This host's label: it names the holder of a landing lock.
+    pub host: String,
+    /// Local installation identity recorded by landing commands for stale recovery.
+    pub landing_host_id: Option<String>,
+    pub owner: String,
+    /// Per-repository resolved working-forge profiles (`#847` contract).
+    /// Populated at startup for every configured repository; swapped to `#847`'s
+    /// shared resolver once `#847` lands.
+    pub resolved_repos: BTreeMap<String, forge::ResolvedRepo>,
+    /// Private fleet-default role credential references.
+    pub role_credential: forge::RoleCredential,
+    /// Optional per-repository private role credential overrides (keyed by lower-case repo).
+    pub repo_credentials: BTreeMap<String, forge::RoleCredential>,
+    /// The second host's mirror of each repository the forge installed here serves
+    /// (`[forge_install.backup] mirror_url`, keyed by lower-case repo): where a landing is
+    /// staged before `main` moves, and whose `main` follows the forge's (FORGE-15).
+    pub landing_mirrors: BTreeMap<String, String>,
+    pub receipt_carry_url: String,
+    pub clone_url: String,
+    pub repos: Vec<String>,
+    pub branch_prefix: String,
+    pub wrapper: String,
+    pub review_bot: String,
+    /// Logins whose comments are read as note comments: `github.note_authors` and `owner`.
+    pub note_authors: Vec<String>,
+    pub controller: Seat,
+    pub screen_intake: bool,
+    pub coord_seat: Seat,
+    pub coord_interval: Duration,
+    pub hold_below: u64,
+    /// `github.queue_priority`: repositories first in the backlog's queue.
+    pub queue_priority: Vec<String>,
+    pub work_labels: BTreeMap<String, WorkLabels>,
+    pub review_pools: BTreeMap<String, ReviewPool>,
+    pub spec_repos: Vec<String>,
+    pub global_paths: Vec<String>,
+    pub hygiene_files: Vec<Regex>,
+    pub hygiene_lines: Vec<Regex>,
+    pub gates: BTreeMap<String, RepoGate>,
+    pub implementor_pool: hgl_ai_config::ImplementorPool,
+    pub models: BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels>,
+    pub pins: Vec<Pin>,
+    pub pin_title: String,
+    pub pin_branch: String,
+    pub release: ReleaseWatch,
+    pub release_timeout: Duration,
+    pub tap: Tap,
+    /// Shared named-profile forge configuration (`[forge]`, #820/#839/#847).
+    pub forge: Option<hgl_ai_config::Forge>,
+    /// Working-repository forge destinations resolved via `#847` (`Config::resolve_forge_repos`).
+    pub forge_repos: BTreeMap<String, hgl_ai_config::ResolvedRepo>,
+    /// Independent public release destination resolved via `#847` (`Config::resolve_forge_profile`).
+    pub release_profile: Option<hgl_ai_config::ResolvedProfile>,
+    /// Release-back settings (`[release]`, #835/#839).
+    pub release_config: Option<hgl_ai_config::ReleaseConfig>,
+    /// Runtime named in the first line of note bodies the controller sends (PROTO-11).
+    pub controller_runtime: String,
+    pub data_dir: PathBuf,
+    /// First pause before a GitHub read that failed for a reason other than a rate limit or
+    /// a missing object is tried again (doubled each time, three tries).
+    pub api_retry: Duration,
+}
+
+fn regexes(what: &str, v: &[String]) -> Result<Vec<Regex>> {
+    v.iter()
+        .map(|p| Regex::new(p).map_err(|e| invalid(format!("{what} pattern {p:?}: {e}"))))
+        .collect()
+}
+
+/// Each repository's credential from its forge profile (hgl-ai#1220): a profile's
+/// `[github.profile_tokens]` entry, else, for GitHub, `[github] token_file` (the default
+/// credential, which is what a repository without an entry here gets). A Forgejo profile
+/// serving a repository without its own token file is refused here, at start, naming the
+/// key to add; the GitHub token never goes to it.
+fn repo_credentials(
+    cfg: &Config,
+    forge_repos: &BTreeMap<String, hgl_ai_config::ResolvedRepo>,
+    controller: &Seat,
+) -> Result<BTreeMap<String, forge::RoleCredential>> {
+    let mut out = BTreeMap::new();
+    for (repo, resolved) in forge_repos {
+        let own = cfg.github.profile_tokens.contains_key(&resolved.profile_id);
+        if resolved.provider.is_github() && !own {
+            continue;
+        }
+        let Some(file) = cfg.profile_token_file(resolved) else {
+            return Err(invalid(format!(
+                "forge profile {id:?} serves {repo} on {provider} and names no token file: add \
+                 [github.profile_tokens] {id} = \"<file of mode 0600>\"",
+                id = resolved.profile_id,
+                provider = resolved.provider.display_name(),
+            )));
+        };
+        out.insert(
+            hgl_ai_proto::repo_key(repo),
+            forge::RoleCredential {
+                role: Some(controller.as_str().to_owned()),
+                token_file: Some(PathBuf::from(file)),
+                // The merge token is GitHub's; landing on another provider is not here yet.
+                landing_token_file: if resolved.provider.is_github() {
+                    cfg.github.merge_token_file.as_deref().map(PathBuf::from)
+                } else {
+                    None
+                },
+            },
+        );
+    }
+    Ok(out)
+}
+
+impl Settings {
+    pub fn from_config(cfg: &Config) -> Result<Settings> {
+        let g = &cfg.github;
+        g.validate_repo_names().map_err(invalid)?;
+        if let Some(release) = &cfg.release {
+            release.validate().map_err(invalid)?;
+        }
+        let forge_repos = cfg
+            .resolve_forge_repos()
+            .map_err(|e| invalid(e.to_string()))?;
+        let release_profile = match cfg.release.as_ref().and_then(|r| r.profile.as_deref()) {
+            Some(id) => Some(
+                cfg.resolve_forge_profile(id)
+                    .map_err(|e| invalid(e.to_string()))?,
+            ),
+            None => None,
+        };
+        hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
+        let dur = |what: &str, s: &str| {
+            parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
+        };
+        if let Some(r) = g.queue_priority.iter().find(|r| !g.repos.contains(r)) {
+            return Err(invalid(format!(
+                "github.queue_priority: {r:?} is not one of github.repos"
+            )));
+        }
+        for (repo, rules) in &g.gate {
+            regexes(
+                &format!("github.gate.{repo}.verdicts_skip_paths"),
+                &rules.verdicts_skip_paths,
+            )?;
+            regexes(
+                &format!("github.gate.{repo}.relax_paths"),
+                &rules.relax_paths,
+            )?;
+            regexes(
+                &format!("github.gate.{repo}.relax_optional"),
+                &rules.relax_optional,
+            )?;
+        }
+        let controller_runtime = cfg
+            .seat(&g.controller)
+            .map(|s| s.binding.runtime.to_string())
+            .unwrap_or_else(|| "claude".to_string());
+        let controller = cfg.controller()?;
+        let coord_seat = Seat::new(g.coord_seat.clone())?;
+        if g.repos.iter().any(|repo| g.routes_notes(repo))
+            && (coord_seat.is_reserved() || coord_seat == controller)
+        {
+            return Err(invalid(
+                "github.coord_seat must be a separate seat for review routing",
+            ));
+        }
+        for (repo, pool) in &g.review_pools {
+            if pool
+                .all_seats()
+                .any(|seat| seat.is_reserved() || *seat == controller || *seat == coord_seat)
+            {
+                return Err(invalid(format!(
+                    "github.review_pools.{repo}: give reviewer seats"
+                )));
+            }
+        }
+        let resolved_repos: BTreeMap<String, forge::ResolvedRepo> = cfg
+            .resolve_forge_repos()
+            .map_err(|e| invalid(e.to_string()))?
+            .into_iter()
+            .map(|(repo, resolved)| {
+                (
+                    hgl_ai_proto::repo_key(&repo),
+                    forge::ResolvedRepo::from_config(resolved),
+                )
+            })
+            .collect();
+        let repo_credentials = repo_credentials(cfg, &forge_repos, &controller)?;
+        let receipt_carry_url = resolved_repos
+            .get(&hgl_ai_proto::repo_key(RECEIPT_CARRY_REPO))
+            .map(|r| r.clone_url.clone())
+            .unwrap_or_else(|| g.clone_url_for(RECEIPT_CARRY_REPO));
+        // A forge installation whose configuration does not resolve stages nothing: its
+        // landings refuse (FORGE-15) rather than this host's other commands.
+        let landing_mirrors: BTreeMap<String, String> = cfg
+            .resolve_forge_install()
+            .ok()
+            .flatten()
+            .and_then(|f| {
+                let backup = f.backup.clone()?;
+                Some(
+                    f.repos
+                        .iter()
+                        .map(|repo| {
+                            (
+                                hgl_ai_proto::repo_key(repo),
+                                backup.mirror_url_for(f.owner(), repo),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        Ok(Settings {
+            host: cfg.host.clone(),
+            landing_host_id: None,
+            owner: g.owner.clone(),
+            resolved_repos,
+            role_credential: forge::RoleCredential {
+                role: Some(controller.as_str().to_owned()),
+                token_file: g.token_file.as_deref().map(PathBuf::from),
+                landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
+            },
+            repo_credentials,
+            landing_mirrors,
+            receipt_carry_url,
+            clone_url: g.clone_url.clone(),
+            repos: g.repos.clone(),
+            branch_prefix: g.branch_prefix.clone(),
+            wrapper: g.wrapper.clone(),
+            review_bot: g.review_bot.clone(),
+            note_authors: g
+                .note_authors
+                .iter()
+                .chain(std::iter::once(&g.owner))
+                .cloned()
+                .collect(),
+            controller,
+            screen_intake: g.screen_intake.is_some(),
+            coord_seat,
+            coord_interval: dur("github.coord_interval", &g.coord_interval)?,
+            hold_below: g.hold_below,
+            queue_priority: g.queue_priority.clone(),
+            work_labels: g.work_labels.clone(),
+            review_pools: g.review_pools.clone(),
+            spec_repos: g.spec_repos.clone(),
+            global_paths: g.global_paths.clone(),
+            hygiene_files: regexes("github.hygiene_files", &g.hygiene_files)?,
+            hygiene_lines: regexes("github.hygiene_lines", &g.hygiene_lines)?,
+            gates: g.gate.clone(),
+            implementor_pool: g.implementor_pool.clone(),
+            models: cfg.models.clone(),
+            pins: g.pins.clone(),
+            pin_title: g.pin_title.clone(),
+            pin_branch: g.pin_branch.clone(),
+            release: g.release.clone(),
+            release_timeout: dur("github.release.timeout", &g.release.timeout)?,
+            tap: g.tap.clone(),
+            forge: cfg.forge.clone(),
+            forge_repos,
+            release_profile,
+            release_config: cfg.release.clone(),
+            controller_runtime,
+            data_dir: cfg.data_dir()?,
+            api_retry: Duration::from_secs(2),
+        })
+    }
+
+    pub fn work_labels(&self, repo: &str) -> &WorkLabels {
+        self.work_labels
+            .get(&self.repo_name(repo))
+            .unwrap_or(WorkLabels::defaults())
+    }
+
+    /// The compiled gate rules of `repo`.
+    pub fn gate_rules(&self, repo: &str) -> GateRules {
+        let repo = &self.repo_name(repo);
+        let r = self.gates.get(repo).cloned().unwrap_or_default();
+        let mut global_paths = self.global_paths.clone();
+        global_paths.extend(r.global_paths.iter().cloned());
+        GateRules {
+            receipt: r.review_receipt,
+            owner_bar: r.owner_bar,
+            owner_question_labels: r.owner_question_labels,
+            global_paths,
+            tier3_paths: r
+                .tier3_paths
+                .unwrap_or_else(|| hgl_ai_config::github::default_tier3_paths(repo)),
+            tier3_new_exceptions: r.tier3_new_exceptions,
+            verdicts_skip_paths: regexes("verdicts_skip_paths", &r.verdicts_skip_paths)
+                .unwrap_or_default(),
+            verdicts_skipped: false,
+            verdicts: r.verdicts.clone(),
+            hosted: r.hosted,
+            required_checks: r.checks.clone(),
+            // Checked in `from_config`.
+            relax_paths: regexes("relax_paths", &r.relax_paths).unwrap_or_default(),
+            relax_required: r.relax_required.clone(),
+            relax_optional: regexes("relax_optional", &r.relax_optional).unwrap_or_default(),
+            hygiene_files: self.hygiene_files.clone(),
+            hygiene_lines: self.hygiene_lines.clone(),
+        }
+    }
+
+    /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
+    /// coordinator_lands`).
+    pub fn coordinator_lands(&self, repo: &str) -> bool {
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|g| g.coordinator_lands)
+    }
+
+    pub fn auto_land_block_labels(&self, repo: &str) -> Vec<String> {
+        self.gates
+            .get(&self.repo_name(repo))
+            .cloned()
+            .unwrap_or_default()
+            .auto_land_block_labels
+    }
+
+    /// Whether the train is allowed to operate on this configured repository.
+    pub fn train_allowed(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
+    }
+
+    pub fn train_wait_minutes(&self, repo: &str) -> u32 {
+        self.gates.get(repo).map_or_else(
+            || RepoGate::default().train_wait_minutes,
+            |gate| gate.train_wait_minutes,
+        )
+    }
+
+    /// Resolve `repo` to its working-forge profile (`#847` contract).
+    ///
+    /// Uses an explicit resolved entry when present, otherwise derives the legacy
+    /// `[github]` profile from `owner` and `clone_url`.
+    pub fn resolved_repo(&self, repo: &str) -> forge::ResolvedRepo {
+        let key = self.repo_name(repo);
+        if let Some(resolved) = self.resolved_repos.get(&key) {
+            return resolved.clone();
+        }
+        let clone_url = self
+            .clone_url
+            .replace("{owner}", &self.owner)
+            .replace("{repo}", repo);
+        forge::ResolvedRepo::from_legacy_github(&self.owner, repo, &clone_url)
+    }
+
+    /// Whether GitHub serves `repo`, so a command on it asks GitHub (hgl-ai#1220).
+    pub fn github_serves(&self, repo: &str) -> bool {
+        self.resolved_repo(repo).provider.is_github()
+    }
+
+    /// The resolved repository owner for `repo`.
+    pub fn owner_for(&self, repo: &str) -> &str {
+        let key = self.repo_name(repo);
+        self.resolved_repos
+            .get(&key)
+            .map(|r| r.owner.as_str())
+            .unwrap_or(&self.owner)
+    }
+
+    /// `owner/name`
+    pub fn full(&self, repo: &str) -> String {
+        format!("{}/{}", self.owner_for(repo), repo)
+    }
+
+    pub fn clone_url_for(&self, repo: &str) -> String {
+        let key = self.repo_name(repo);
+        if let Some(resolved) = self.resolved_repos.get(&key) {
+            return resolved.clone_url.clone();
+        }
+        self.clone_url
+            .replace("{owner}", &self.owner)
+            .replace("{repo}", repo)
+    }
+
+    /// Configured clone URL template (`{owner}` and `{repo}` placeholders).
+    pub fn clone_url_template(&self) -> &str {
+        &self.clone_url
+    }
+
+    /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12),
+    /// each once (two paths may follow one repository).
+    pub fn pin_sources(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for r in self.pins.iter().filter_map(|p| p.repo.as_deref()) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The second host's mirror of `repo`, where its landings are staged (FORGE-15).
+    pub fn landing_mirror(&self, repo: &str) -> Option<&str> {
+        self.landing_mirrors
+            .get(&self.repo_name(repo))
+            .map(String::as_str)
+    }
+
+    /// The private role credential reference for `repo`.
+    pub fn role_credential_for(&self, repo: &str) -> forge::RoleCredential {
+        let key = self.repo_name(repo);
+        self.repo_credentials
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| self.role_credential.clone())
+    }
+
+    /// Whether `repo` has a credential of its own profile (`[github.profile_tokens]`),
+    /// rather than the fleet's default (hgl-ai#1220).
+    pub fn has_own_credential(&self, repo: &str) -> bool {
+        self.repo_credentials.contains_key(&self.repo_name(repo))
+    }
+
+    /// The repository argument as a key for records, locks, pins and gate rules.
+    pub fn repo_name(&self, repo: &str) -> String {
+        hgl_ai_proto::repo_key(repo)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+
+    pub const FORGEJO_API: &str = "https://forge.example.test/api/v1";
+    pub const PROFILE_TOKEN: &str = "profile-writer-token";
+
+    pub fn settings() -> Settings {
+        let mut cfg = Config::new("test");
+        cfg.paths.data_dir = "/nonexistent/hgl-ai-test".into();
+        let follow = |path: &str| Pin {
+            path: path.into(),
+            repo: Some(path.into()),
+            from: None,
+            submodule: None,
+        };
+        let via = |path: &str, sub: &str| Pin {
+            path: path.into(),
+            repo: None,
+            from: Some("hgl-compiler".into()),
+            submodule: Some(sub.into()),
+        };
+        cfg.github.pins = vec![
+            follow("hgl-compiler"),
+            via("hgl_spec", "spec/hgl_spec"),
+            via("hgl_core", "spec/hgl_core"),
+        ];
+        let mut s = Settings::from_config(&cfg).unwrap();
+        s.api_retry = Duration::from_millis(5);
+        s.note_authors.push("octo".into());
+        s
+    }
+
+    fn profile_credential(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let path = dir.join(format!("{repo}.token"));
+        std::fs::write(&path, format!("{PROFILE_TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        s.repo_credentials.insert(
+            s.repo_name(repo),
+            forge::RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(path),
+                landing_token_file: None,
+            },
+        );
+    }
+
+    pub fn on_forgejo(s: &mut Settings, repo: &str, dir: &std::path::Path) {
+        let owner = s.owner_for(repo).to_owned();
+        let web = FORGEJO_API.trim_end_matches("/api/v1");
+        s.resolved_repos.insert(
+            s.repo_name(repo),
+            forge::ResolvedRepo::new(
+                repo,
+                forge::ForgeProvider::Forgejo,
+                owner.clone(),
+                web,
+                FORGEJO_API,
+                format!("{web}/{owner}/{repo}.git"),
+            ),
+        );
+        profile_credential(s, repo, dir);
+    }
+
+    pub fn fixture(name: &str) -> String {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../gh/tests/fixtures")
+            .join(name);
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+
+    pub fn json(name: &str) -> serde_json::Value {
+        serde_json::from_str(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+}

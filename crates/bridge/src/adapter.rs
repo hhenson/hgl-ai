@@ -152,6 +152,9 @@ fn command_with_env(
     if t.resolved.runtime == Runtime::Kimi {
         env.push(("NO_COLOR".into(), "1".into()));
     }
+    if t.resolved.runtime == Runtime::Agy && (seatbelt || cfg!(target_os = "macos")) {
+        env.push(("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()));
+    }
     CmdSpec {
         isolated: false,
         program: program.to_path_buf(),
@@ -213,6 +216,12 @@ pub struct Parsed {
     pub result_ok: Option<bool>,
     /// The turn was refused for quota or rate limits (only when it did not succeed).
     pub quota: bool,
+    /// The refusal was a vendor rate limit, which a written rule may retry
+    /// (hgl-ai#1023); only when the turn did not succeed.
+    pub rate_limit: bool,
+    /// The turn failed with a network error, which a written rule may retry
+    /// (hgl-ai#1023); only when the turn did not succeed.
+    pub network: bool,
     /// Any output beyond the known refusal protocol may represent work.
     pub activity: bool,
     pub error: Option<String>,
@@ -226,6 +235,7 @@ pub struct Parser {
     runtime: Runtime,
     p: Parsed,
     quota_hint: bool,
+    rate_limit_hint: bool,
 }
 
 impl Parser {
@@ -234,6 +244,7 @@ impl Parser {
             runtime,
             p: Parsed::default(),
             quota_hint: false,
+            rate_limit_hint: false,
         }
     }
 
@@ -275,6 +286,7 @@ impl Parser {
                 let status = v.pointer("/rate_limit_info/status").and_then(Value::as_str);
                 if status == Some("rejected") {
                     self.quota_hint = true;
+                    self.rate_limit_hint = true;
                 }
             }
             Some("result") => {
@@ -289,6 +301,7 @@ impl Parser {
                     self.error(msg);
                     if v.get("api_error_status").and_then(Value::as_u64) == Some(429) {
                         self.quota_hint = true;
+                        self.rate_limit_hint = true;
                     }
                 }
             }
@@ -362,6 +375,10 @@ impl Parser {
         if is_quota(msg) {
             self.quota_hint = true;
         }
+        if is_rate_limit(msg) {
+            self.quota_hint = true;
+            self.rate_limit_hint = true;
+        }
         self.set_error(msg);
     }
 
@@ -374,11 +391,18 @@ impl Parser {
     /// The verdict once the process ended (`exited_ok`: exit status 0). A quota refusal is
     /// known from the runtime's error protocol, including Kimi's typed exit diagnostic.
     pub fn finish(mut self, exited_ok: bool, stderr_tail: &str) -> Parsed {
+        let success = exited_ok && self.p.result_ok == Some(true);
+        if !success {
+            // A network error is a passing cause a written rule may retry; it is read
+            // from the structured error and the CLI's own last lines only (hgl-ai#1023).
+            self.p.network =
+                is_network(self.p.error.as_deref().unwrap_or("")) || is_network(stderr_tail);
+        }
         if self.runtime == Runtime::Kimi {
             kimi::finish(&mut self.p, exited_ok, stderr_tail, self.quota_hint);
+            self.p.rate_limit &= !success;
             return self.p;
         }
-        let success = exited_ok && self.p.result_ok == Some(true);
         if !success {
             if self.runtime == Runtime::Agy
                 && let Some(error) = agy_typed_error(stderr_tail)
@@ -396,6 +420,7 @@ impl Parser {
                 }
             }
             self.p.quota = self.quota_hint;
+            self.p.rate_limit = self.rate_limit_hint;
         }
         self.p
     }
@@ -452,6 +477,40 @@ pub fn is_quota(text: &str) -> bool {
         "hit your limit",
         "out of credits",
         "credit balance is too low",
+    ];
+    let t = text.to_lowercase();
+    PATTERNS.iter().any(|p| t.contains(p))
+}
+
+/// Rate-limit wording: a passing cause when a written rule retries it (hgl-ai#1023),
+/// matched in the message of a structured error only, like [`is_quota`].
+pub fn is_rate_limit(text: &str) -> bool {
+    const PATTERNS: [&str; 3] = ["rate limit", "rate_limit", "too many requests"];
+    let t = text.to_lowercase();
+    PATTERNS.iter().any(|p| t.contains(p))
+}
+
+/// Network-failure wording a written rule may retry (hgl-ai#1023): the CLI's structured
+/// error or its own terminal lines. An ordinary error that merely mentions a network
+/// path is not one.
+pub fn is_network(text: &str) -> bool {
+    const PATTERNS: [&str; 16] = [
+        "network error",
+        "network is unreachable",
+        "connection reset",
+        "connection refused",
+        "connection timed out",
+        "connection aborted",
+        "connection closed",
+        "socket hang up",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "could not resolve",
+        "no route to host",
+        "econnreset",
+        "econnrefused",
+        "etimedout",
+        "eai_again",
     ];
     let t = text.to_lowercase();
     PATTERNS.iter().any(|p| t.contains(p))
@@ -596,6 +655,30 @@ mod tests {
         assert!(!parse(Runtime::Codex, "", false, AGY_THIRD_PARTY_ERR).quota);
         // A turn that succeeded is never a refusal, whatever stderr says.
         assert!(!parse(Runtime::Agy, AGY_OK, true, AGY_THIRD_PARTY_ERR).quota);
+    }
+
+    /// hgl-ai#1023: a network error and a rejected rate limit are passing causes the rule
+    /// table may retry; only a failed turn classifies one, and unlisted wording does not.
+    #[test]
+    fn passing_causes_are_read_only_from_a_failed_turn() {
+        let network = r#"{"type":"turn.failed","error":{"message":"network error: connection reset by peer"}}"#;
+        let p = parse(Runtime::Codex, network, false, "");
+        assert!(p.network && !p.rate_limit && !p.quota, "{p:?}");
+        assert!(!parse(Runtime::Codex, CODEX_OK, true, "").network);
+
+        let limited = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#;
+        let p = parse(Runtime::Claude, limited, false, "");
+        assert!(p.rate_limit && p.quota, "{p:?}");
+        assert!(!parse(Runtime::Claude, CLAUDE_OK, true, "").rate_limit);
+
+        let p = parse(
+            Runtime::Codex,
+            "",
+            false,
+            "error: could not resolve host: example.invalid",
+        );
+        assert!(p.network, "{p:?}");
+        assert!(!parse(Runtime::Codex, "", false, "fatal: unable to open file").network);
     }
 
     /// Carbon's false positives (hgl-ai PR 1): "429" or "quota" in ordinary failures.
@@ -1012,5 +1095,21 @@ mod tests {
         assert_eq!(a[4..6], ["--model", "claude-opus-5-5-high"]);
         assert!(!a.iter().any(|x| x.contains("PROMPT")), "never an argument");
         assert!(!a.contains(&"--effort".to_string()));
+        let mac = command_with_policy(Path::new("agy"), &t, true);
+        assert!(
+            mac.env
+                .contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())),
+            "{:?}",
+            mac.env
+        );
+        let non_mac = command_with_policy(Path::new("agy"), &t, false);
+        assert_eq!(
+            non_mac
+                .env
+                .contains(&("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into())),
+            cfg!(target_os = "macos"),
+            "{:?}",
+            non_mac.env
+        );
     }
 }

@@ -43,6 +43,11 @@ struct RunArgs {
     /// Time to let running turns finish after SIGHUP (defaults to the turn timeout).
     #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
     handover_timeout: Option<Duration>,
+    /// Stay idle when no seats are configured instead of exiting 1, and reload when
+    /// seats are added. Implied by `--systemd-notify`, `--require-seatbelt`, and
+    /// `--record-sign-in`.
+    #[arg(long, hide = true)]
+    daemon: bool,
     /// Record the installed macOS bridge's sign-in checks for doctor.
     #[arg(long, hide = true)]
     record_sign_in: bool,
@@ -116,131 +121,190 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     } else {
         None
     };
+    if a.seats.iter().any(Seat::is_screen) {
+        Box::pin(serve_screen(ctx, a)).await
+    } else {
+        Box::pin(serve_seats(ctx, a, notify_socket)).await
+    }
+}
+
+async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
+    anyhow::ensure!(
+        a.seats == [Seat::screen()],
+        "the screen runs as its own bridge service"
+    );
     let cfg = ctx.load_config()?;
     super::client::require_legacy_mode(&cfg)?;
-    let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
-    let control = if a.seats.iter().any(Seat::is_screen) {
-        None
+    let settings = cfg
+        .screen
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing [screen]"))?;
+    let controller = cfg.screen_controller()?.ok_or_else(|| {
+        anyhow::anyhow!("set github.screen_intake to screen and provision the hub")
+    })?;
+    let cred = hgl_ai_bus::read_credential(&hgl_ai_config::expand(&settings.credential_file)?)?;
+    anyhow::ensure!(
+        matches!(&cred, Some(hgl_ai_bus::Credential::Nkey { role, .. })
+            if role.as_deref() == Some("screen")),
+        "the screen needs its own screen-role hub credential"
+    );
+    let screen = Bus::connect_configured(&cfg, cred).await?;
+    let bus = Bus::connect(&cfg).await?;
+    let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
+    let (rx, replaced) = stop_on_signal_or_upgrade();
+    bridge.run_screen(screen, controller, rx).await?;
+    Ok(exit_code(&replaced))
+}
+
+async fn connect_seat_bus(cfg: &Config, seats: &[Seat]) -> anyhow::Result<Bus> {
+    let mut bus = Bus::connect(cfg).await?;
+    let serves_headless = if seats.is_empty() {
+        cfg.default_bridge_seats().any(|s| s.headless)
     } else {
-        // A systemd slot hands over to the other slot when the binary is replaced
-        // (hgl-ai#176, hgl-ai#1136); any other bridge drains and restarts in place.
-        let successor = if a.systemd_notify {
-            let sys = super::server::real_system(ctx)?;
-            let pid = std::process::id();
-            let start: Successor = Box::new(move || {
-                hgl_ai_install::service::hand_over_bridge(&sys, pid).map_err(Into::into)
-            });
-            Some(start)
-        } else {
-            None
-        };
-        Some(bridge_signals(timeout, successor)?)
+        seats
+            .iter()
+            .filter_map(|n| cfg.seat(n.as_str()))
+            .any(|s| s.headless)
     };
-    let screen = if a.seats.iter().any(Seat::is_screen) {
-        anyhow::ensure!(
-            a.seats == [Seat::screen()],
-            "the screen runs as its own bridge service"
-        );
-        let settings = cfg
-            .screen
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing [screen]"))?;
-        let controller = cfg.screen_controller()?.ok_or_else(|| {
-            anyhow::anyhow!("set github.screen_intake to screen and provision the hub")
+    if serves_headless {
+        let path = cfg.controller.credential_file.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "headless controller seat requires an isolated NKey credential in [controller] credential_file"
+            )
         })?;
-        let cred = hgl_ai_bus::read_credential(&hgl_ai_config::expand(&settings.credential_file)?)?;
-        anyhow::ensure!(
-            matches!(&cred, Some(hgl_ai_bus::Credential::Nkey { role, .. })
-                if role.as_deref() == Some("screen")),
-            "the screen needs its own screen-role hub credential"
-        );
-        Some((Bus::connect_configured(&cfg, cred).await?, controller))
-    } else {
-        None
-    };
-    let mut bus = Bus::connect(&cfg).await?;
-    if screen.is_none() {
-        let serves_headless = if a.seats.is_empty() {
-            cfg.default_bridge_seats().any(|s| s.headless)
-        } else {
-            a.seats
-                .iter()
-                .filter_map(|n| cfg.seat(n.as_str()))
-                .any(|s| s.headless)
-        };
-        if serves_headless {
-            let path = cfg.controller.credential_file.as_deref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "headless controller seat requires an isolated NKey credential in [controller] credential_file"
-                )
-            })?;
-            let expanded = hgl_ai_config::expand(path)?;
-            let hub_cred_path = std::env::var_os("HGL_AI_HUB_CREDENTIAL")
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    let p = cfg.hub.token_file.trim();
-                    (!p.is_empty())
-                        .then(|| hgl_ai_config::expand(p).ok())
-                        .flatten()
-                });
-            if let Some(hub_path) = hub_cred_path {
-                let same = match (
-                    std::fs::canonicalize(&expanded),
-                    std::fs::canonicalize(&hub_path),
-                ) {
-                    (Ok(a), Ok(b)) => a == b,
-                    _ => expanded == hub_path,
-                };
-                anyhow::ensure!(
-                    !same,
-                    "controller.credential_file must be isolated from the bridge's hub credential"
-                );
-            }
-            let cred = hgl_ai_bus::read_credential(&expanded)?;
-            bus = bus.with_release_credential(&cfg.hub.url, cred).await?;
+        let expanded = hgl_ai_config::expand(path)?;
+        let hub_cred_path = std::env::var_os("HGL_AI_HUB_CREDENTIAL")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                let p = cfg.hub.token_file.trim();
+                (!p.is_empty())
+                    .then(|| hgl_ai_config::expand(p).ok())
+                    .flatten()
+            });
+        if let Some(hub_path) = hub_cred_path {
+            let same = match (
+                std::fs::canonicalize(&expanded),
+                std::fs::canonicalize(&hub_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => expanded == hub_path,
+            };
+            anyhow::ensure!(
+                !same,
+                "controller.credential_file must be isolated from the bridge's hub credential"
+            );
         }
+        let cred = hgl_ai_bus::read_credential(&expanded)?;
+        bus = bus.with_release_credential(&cfg.hub.url, cred).await?;
     }
-    let trees = Trees::new(&cfg, Git::default())?;
+    Ok(bus)
+}
+
+fn build_bridge(
+    ctx: &Ctx,
+    cfg: &Config,
+    bus: Bus,
+    require_seatbelt: bool,
+) -> anyhow::Result<Arc<Bridge<Bus>>> {
+    let trees = Trees::new(cfg, Git::default())?;
     let deps = Deps {
-        closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
-        pr: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),
-        title: Arc::new(GhTitle::new(&cfg)),
+        closed: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
+        pr: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
+        title: Arc::new(GhTitle::new(cfg)),
         disk: Arc::new(Statvfs),
     };
-    let mut opts = Options::from_config(&cfg);
-    opts.require_seatbelt = a.require_seatbelt;
+    let mut opts = Options::from_config(cfg);
+    opts.require_seatbelt = require_seatbelt;
     opts.config_path = Some(ctx.config_path()?);
-    let bridge = Bridge::new(cfg.clone(), bus, trees, deps, opts);
-    if let Some((screen, controller)) = screen {
-        let (rx, replaced) = stop_on_signal_or_upgrade();
-        bridge.run_screen(screen, controller, rx).await?;
-        Ok(exit_code(&replaced))
+    Ok(Bridge::new(cfg.clone(), bus, trees, deps, opts))
+}
+
+const CONFIG_POLL: Duration = Duration::from_millis(500);
+
+async fn serve_seats(
+    ctx: &Ctx,
+    a: RunArgs,
+    mut notify_socket: Option<OsString>,
+) -> anyhow::Result<i32> {
+    let is_daemon = a.daemon || a.systemd_notify || a.require_seatbelt || a.record_sign_in;
+    let config_path = ctx.config_path()?;
+    // Install signal handlers before any readiness notification so an immediate
+    // SIGHUP or SIGTERM cannot hit the OS default disposition.
+    let mut hup = open_hup()?;
+    let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+    // A systemd slot hands over to the other slot when the binary is replaced
+    // (hgl-ai#176, hgl-ai#1136); any other bridge drains and restarts in place.
+    let mut successor = if a.systemd_notify {
+        let sys = super::server::real_system(ctx)?;
+        let pid = std::process::id();
+        let start: Successor = Box::new(move || {
+            hgl_ai_install::service::hand_over_bridge(&sys, pid).map_err(Into::into)
+        });
+        Some(start)
     } else {
-        let (control, restart) = control.expect("seat bridge signals");
+        None
+    };
+    let mut logged_idle = false;
+    loop {
+        let config_id = hgl_ai_bus::upgrade::BinaryId::of(&config_path).ok();
+        let cfg = ctx.load_config()?;
+        super::client::require_legacy_mode(&cfg)?;
+        let bus = connect_seat_bus(&cfg, &a.seats).await?;
+        let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
+        let seats = bridge.select(&a.seats)?;
         if a.record_sign_in {
             let sys = super::server::real_system(ctx)?;
-            let seats = bridge.select(&a.seats)?;
             if let Err(e) = hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats, &cfg) {
                 tracing::warn!(error = %e, "cannot record bridge sign-in for doctor");
             }
         }
-        if let Some(socket) = notify_socket {
-            let empty = bridge.select(&a.seats)?.is_empty();
+        if let Some(socket) = notify_socket.take() {
             // The manager can hand over only after the replacement has a hub
             // connection and has installed its signal handlers.
             notify_ready(&socket)?;
-            if empty {
-                // Client installation starts the unit before the user adds seats.
-                tracing::info!("no seats configured; waiting for a service restart or handover");
-                let mut control = control;
-                let _ = control.wait_for(|state| *state != RunState::Serving).await;
-                return Ok(exit_code(&restart));
+        }
+        let empty = seats.is_empty() && !cfg.node_policy().main_node;
+        if is_daemon && empty {
+            if !logged_idle {
+                tracing::warn!("no seats configured; waiting for seats to be added");
+                logged_idle = true;
+            }
+            let only = a.seats.clone();
+            match wait_for_seats(
+                &config_path,
+                config_id,
+                CONFIG_POLL,
+                !a.systemd_notify,
+                |path| config_has_work(path, &only),
+                &mut hup,
+                &mut replaced,
+                shutdown_signal(),
+                &mut successor,
+            )
+            .await
+            {
+                IdleOutcome::Reload => continue,
+                IdleOutcome::Exit(code) => return Ok(code),
             }
         }
+        let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
+        let (control, restart) = spawn_control(timeout, hup, replaced, successor);
         bridge.run(&a.seats, control).await?;
-        Ok(exit_code(&restart))
+        return Ok(exit_code(&restart));
     }
+}
+
+fn config_has_work(path: &std::path::Path, only: &[Seat]) -> std::result::Result<bool, String> {
+    let cfg = Config::load(path).map_err(|e| e.to_string())?;
+    super::client::require_legacy_mode(&cfg).map_err(|e| e.to_string())?;
+    if cfg.node_policy().main_node {
+        return Ok(true);
+    }
+    if only.is_empty() {
+        return Ok(cfg.default_bridge_seats().next().is_some());
+    }
+    Ok(only.iter().all(|n| cfg.seat(n.as_str()).is_some()))
 }
 
 /// [`EXIT_RESTART`](hgl_ai_bus::upgrade::EXIT_RESTART) once `restart` is set: the
@@ -294,22 +358,157 @@ pub(super) fn notify_ready(socket: &std::ffi::OsStr) -> std::io::Result<()> {
 /// seats over to it (hgl-ai#176). Blocking.
 type Successor = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
+#[cfg(unix)]
+type HupSignal = tokio::signal::unix::Signal;
+#[cfg(not(unix))]
+type HupSignal = ();
+
+fn open_hup() -> std::io::Result<HupSignal> {
+    #[cfg(unix)]
+    {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(())
+    }
+}
+
+async fn recv_hup(hup: &mut HupSignal) {
+    #[cfg(unix)]
+    {
+        hup.recv().await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = hup;
+        std::future::pending::<()>().await;
+    }
+}
+
+trait HupSource: Send {
+    fn recv(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+impl HupSource for HupSignal {
+    async fn recv(&mut self) {
+        recv_hup(self).await;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleOutcome {
+    Reload,
+    Exit(i32),
+}
+
+/// Wait until seats are configured (config file change or, outside systemd A/B handover,
+/// SIGHUP), or until a stop, handover or binary upgrade ends the idle daemon.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_seats(
+    config_path: &std::path::Path,
+    mut last_id: Option<hgl_ai_bus::upgrade::BinaryId>,
+    poll_every: Duration,
+    hup_reloads: bool,
+    mut load_has_work: impl FnMut(&std::path::Path) -> std::result::Result<bool, String>,
+    hup: &mut impl HupSource,
+    replaced: &mut watch::Receiver<bool>,
+    shutdown: impl Future<Output = ()>,
+    successor: &mut Option<Successor>,
+) -> IdleOutcome {
+    enum Event {
+        Shutdown,
+        Replaced,
+        Hup,
+        Poll,
+    }
+
+    let mut poll = tokio::time::interval(poll_every);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    poll.tick().await;
+    let replaced_fut = hgl_ai_bus::upgrade::fired(replaced);
+    tokio::pin!(replaced_fut);
+    tokio::pin!(shutdown);
+    loop {
+        let now = hgl_ai_bus::upgrade::BinaryId::of(config_path).ok();
+        if now != last_id {
+            last_id = now;
+            match load_has_work(config_path) {
+                Ok(true) => return IdleOutcome::Reload,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "ignoring invalid configuration while idle");
+                }
+            }
+        }
+        let event = {
+            let hup_fut = hup.recv();
+            tokio::pin!(hup_fut);
+            tokio::select! {
+                () = &mut shutdown => Event::Shutdown,
+                () = &mut replaced_fut => Event::Replaced,
+                () = &mut hup_fut => Event::Hup,
+                _ = poll.tick() => Event::Poll,
+            }
+        };
+        match event {
+            Event::Shutdown => return IdleOutcome::Exit(EXIT_OK),
+            Event::Replaced => {
+                if !hand_over_successor(successor.take()).await {
+                    return IdleOutcome::Exit(hgl_ai_bus::upgrade::EXIT_RESTART);
+                }
+                let hup_exit = hup.recv();
+                tokio::select! {
+                    () = &mut shutdown => {}
+                    () = hup_exit => {}
+                }
+                return IdleOutcome::Exit(EXIT_OK);
+            }
+            Event::Hup => {
+                if !hup_reloads {
+                    return IdleOutcome::Exit(EXIT_OK);
+                }
+                last_id = hgl_ai_bus::upgrade::BinaryId::of(config_path).ok();
+                match load_has_work(config_path) {
+                    Ok(true) => return IdleOutcome::Reload,
+                    Ok(false) => {
+                        tracing::info!("received SIGHUP while idle; still no seats configured");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "received SIGHUP while idle, but configuration is invalid");
+                    }
+                }
+            }
+            Event::Poll => {}
+        }
+    }
+}
+
+async fn hand_over_successor(successor: Option<Successor>) -> bool {
+    match successor {
+        None => false,
+        Some(start) => match tokio::task::spawn_blocking(start).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                tracing::warn!("starting the replacement bridge: {e:#}; restarting in place");
+                false
+            }
+            Err(e) => {
+                tracing::warn!("starting the replacement bridge: {e}; restarting in place");
+                false
+            }
+        },
+    }
+}
+
 /// The bridge's run state from its signals and its binary; the flag is set when the
 /// bridge should exit for the service manager to start the new binary.
-fn bridge_signals(
+fn spawn_control(
     timeout: Duration,
+    mut hup: HupSignal,
+    mut replaced: watch::Receiver<bool>,
     successor: Option<Successor>,
-) -> std::io::Result<(watch::Receiver<RunState>, Arc<AtomicBool>)> {
-    #[cfg(unix)]
-    let hup = {
-        let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-        async move {
-            hup.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let hup = std::future::pending::<()>();
-    let mut replaced = hgl_ai_bus::upgrade::watch_binary();
+) -> (watch::Receiver<RunState>, Arc<AtomicBool>) {
     let (tx, rx) = watch::channel(RunState::Serving);
     let restart = Arc::new(AtomicBool::new(false));
     tokio::spawn(control(
@@ -317,11 +516,11 @@ fn bridge_signals(
         restart.clone(),
         timeout,
         shutdown_signal(),
-        hup,
+        async move { recv_hup(&mut hup).await },
         async move { hgl_ai_bus::upgrade::fired(&mut replaced).await },
         successor,
     ));
-    Ok((rx, restart))
+    (rx, restart)
 }
 
 /// SIGHUP (an install's handover) or a replaced binary drains the seats; a replaced
@@ -351,20 +550,7 @@ async fn control(
             shutdown.as_mut().await;
         }
         () = replaced => {
-            let handed = match successor {
-                None => false,
-                Some(start) => match tokio::task::spawn_blocking(start).await {
-                    Ok(Ok(())) => true,
-                    Ok(Err(e)) => {
-                        tracing::warn!("starting the replacement bridge: {e:#}; restarting in place");
-                        false
-                    }
-                    Err(e) => {
-                        tracing::warn!("starting the replacement bridge: {e}; restarting in place");
-                        false
-                    }
-                },
-            };
+            let handed = hand_over_successor(successor).await;
             restart.store(!handed, Ordering::SeqCst);
             drain("the binary was replaced");
             shutdown.as_mut().await;
@@ -437,8 +623,19 @@ impl GhTitle {
         repo: &str,
         f: impl AsyncFnOnce(&forge::Adapter<'_, GhCli>, &str) -> std::result::Result<T, String>,
     ) -> std::result::Result<T, String> {
-        let gh = self.gh.as_ref().map_err(Clone::clone)?;
         let settings = self.settings.as_ref().map_err(Clone::clone)?;
+        // A repository another forge serves is read through that forge's port with its own
+        // credential: GitHub's token file and sign-in play no part, and `gh` is never run
+        // for it (hgl-ai#1262, #1220).
+        let no_github = GhCli {
+            launch: GhLaunch::NoGithub,
+            ..GhCli::default()
+        };
+        let gh = if settings.github_serves(repo) {
+            self.gh.as_ref().map_err(Clone::clone)?
+        } else {
+            &no_github
+        };
         let forge = forge::for_repo(gh, settings, repo).map_err(|e| e.to_string())?;
         self.rt.block_on(f(&forge, settings.owner_for(repo)))
     }
@@ -487,6 +684,9 @@ impl IssueTitle for GhTitle {
     }
 }
 
+/// Head branch and commit of the open same-repository PR that `issue` names, `None` when it
+/// is no PR, not open, or from another repository. An error names the step that failed and
+/// why, for the prep-failed note (hgl-ai#1215).
 async fn task_pr(
     forge: &impl Forge,
     owner: &str,
@@ -496,26 +696,29 @@ async fn task_pr(
     let record = forge
         .issue(repo, issue)
         .await
-        .ok()
-        .flatten()
-        .ok_or("issue lookup failed")?;
+        .map_err(|e| format!("issue lookup: {e}"))?
+        .ok_or("issue lookup: no such issue")?;
     if !record.is_pull_request {
         return Ok(None);
     }
     let pr = forge
-        .fetch_pr(repo, issue)
+        .pull_source(repo, issue)
         .await
-        .map_err(|_| "PR lookup failed".to_string())?;
+        .map_err(|e| format!("PR lookup: {e}"))?;
     if pr.state != "open" {
         return Ok(None);
     }
     // Absence only for a verified other source; an unreadable source is an error.
-    let source = pr.head_repo.as_deref().ok_or("invalid PR response")?;
+    let source = pr
+        .head_repo
+        .as_deref()
+        .ok_or("PR source: the forge does not report the head repository")?;
     if !source.eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
         return Ok(None);
     }
-    hgl_ai_proto::check_branch(&pr.branch).map_err(|_| "invalid PR response")?;
-    hgl_ai_proto::check_head(&pr.head).map_err(|_| "invalid PR response")?;
+    hgl_ai_proto::check_branch(&pr.branch)
+        .map_err(|e| format!("PR source: invalid head branch: {e}"))?;
+    hgl_ai_proto::check_head(&pr.head).map_err(|e| format!("PR source: invalid head: {e}"))?;
     Ok(Some((pr.branch, pr.head)))
 }
 
@@ -945,6 +1148,115 @@ mod tests {
         );
     }
 
+    /// `gh api` answers by path, in process.
+    struct Paths(Vec<(&'static str, hgl_ai_gh::exec::Output)>);
+
+    impl hgl_ai_gh::exec::Gh for Paths {
+        async fn exec(
+            &self,
+            args: Vec<String>,
+            _: Option<Vec<u8>>,
+        ) -> hgl_ai_gh::Result<hgl_ai_gh::exec::Output> {
+            let path = args.last().expect("a path");
+            Ok(self
+                .0
+                .iter()
+                .find(|(p, _)| path.ends_with(p))
+                .map(|(_, out)| out.clone())
+                .unwrap_or_else(|| panic!("unexpected read of {path}")))
+        }
+    }
+
+    fn reply(stdout: &str) -> hgl_ai_gh::exec::Output {
+        hgl_ai_gh::exec::Output {
+            ok: true,
+            stdout: stdout.into(),
+            ..Default::default()
+        }
+    }
+
+    fn refusal(stderr: &str) -> hgl_ai_gh::exec::Output {
+        hgl_ai_gh::exec::Output {
+            ok: false,
+            stderr: stderr.into(),
+            ..Default::default()
+        }
+    }
+
+    fn pr_issue() -> hgl_ai_gh::exec::Output {
+        reply(r#"{"number":41,"state":"open","pull_request":{}}"#)
+    }
+
+    fn pr_reply(head: &str) -> hgl_ai_gh::exec::Output {
+        reply(&format!(r#"{{"number":41,"state":"open","head":{head}}}"#))
+    }
+
+    async fn task_pr_over(gh: Paths) -> std::result::Result<Option<(String, String)>, String> {
+        let forge = forge::for_resolved(
+            Some(&gh),
+            forge::ResolvedRepo::new(
+                "r",
+                forge::ForgeProvider::Github,
+                "o",
+                "https://github.com",
+                "https://api.github.com",
+                "https://github.com/o/r.git",
+            ),
+            forge::RoleCredential::default(),
+        )
+        .unwrap();
+        task_pr(&forge, "o", "r", 41).await
+    }
+
+    /// hgl-ai#1215: the forge behind the fleet's `gh` stand-in answers `pulls/N` without
+    /// `mergeable_state`, which a gate requires and a task lookup does not.
+    #[tokio::test]
+    async fn task_pr_reads_a_pr_the_forge_sends_without_merge_fields() {
+        let sha = "a".repeat(40);
+        let head = format!(r#"{{"ref":"codex/q1-x","sha":"{sha}","repo":{{"full_name":"o/r"}}}}"#);
+        let found = task_pr_over(Paths(vec![
+            ("/issues/41", pr_issue()),
+            ("/pulls/41", pr_reply(&head)),
+        ]))
+        .await;
+        assert_eq!(found, Ok(Some(("codex/q1-x".into(), sha))));
+    }
+
+    /// hgl-ai#1215: each failed step reaches the prep-failed note by name, with its error.
+    #[tokio::test]
+    async fn task_pr_errors_name_the_step_and_the_error() {
+        let sha = "a".repeat(40);
+        let err = async |issue: hgl_ai_gh::exec::Output, pull: hgl_ai_gh::exec::Output| {
+            task_pr_over(Paths(vec![("/issues/41", issue), ("/pulls/41", pull)]))
+                .await
+                .unwrap_err()
+        };
+        let gone = err(refusal("gh: Not Found (HTTP 404)"), pr_reply("{}")).await;
+        assert_eq!(gone, "issue lookup: no such issue");
+        let down = err(refusal("gh: HTTP 500"), pr_reply("{}")).await;
+        assert!(down.starts_with("issue lookup: "), "{down}");
+        assert!(down.contains("could not read"), "{down}");
+        let unreadable = err(pr_issue(), refusal("gh: HTTP 500")).await;
+        assert!(unreadable.starts_with("PR lookup: "), "{unreadable}");
+        let malformed = err(pr_issue(), pr_reply(r#"{"ref":"b","sha":"short"}"#)).await;
+        assert!(malformed.starts_with("PR lookup: "), "{malformed}");
+        assert!(malformed.contains("head.sha"), "{malformed}");
+        let sourceless = err(
+            pr_issue(),
+            pr_reply(&format!(r#"{{"ref":"b","sha":"{sha}"}}"#)),
+        )
+        .await;
+        assert!(sourceless.starts_with("PR source: "), "{sourceless}");
+        let bad_branch = err(
+            pr_issue(),
+            pr_reply(&format!(
+                r#"{{"ref":"-b","sha":"{sha}","repo":{{"full_name":"o/r"}}}}"#
+            )),
+        )
+        .await;
+        assert!(bad_branch.starts_with("PR source: "), "{bad_branch}");
+    }
+
     /// A task PR from a verified other repository is absent; one whose source the forge does
     /// not report is an error, so the bridge never creates the task branch past it.
     #[tokio::test]
@@ -1140,5 +1452,323 @@ mod tests {
             .await
             .unwrap();
         assert!(got.unwrap_err().contains("missing.token"));
+    }
+
+    /// hgl-ai#1262: a repository another forge serves is read through that forge's port
+    /// with its own token. An unreadable GitHub token file, which fails every GitHub-served
+    /// lookup, plays no part, and no `gh` is run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forge_served_lookup_needs_no_github_credential() {
+        use hgl_ai_gh::forge::{ForgeProvider, ResolvedRepo, RoleCredential};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf).into_owned();
+                    log.lock()
+                        .unwrap()
+                        .push(head.split(' ').nth(1).unwrap_or_default().to_owned());
+                    let body = r#"{"number":7,"state":"open","title":"Forge title"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        let d = tempfile::tempdir().unwrap();
+        let token = d.path().join("forge.token");
+        std::fs::write(&token, "loopback-token\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut cfg = Config::new("h");
+        cfg.github.owner = "o".into();
+        let mut settings = Settings::from_config(&cfg).unwrap();
+        settings.resolved_repos.insert(
+            settings.repo_name("alpha"),
+            ResolvedRepo::new(
+                "alpha",
+                ForgeProvider::Forgejo,
+                "o",
+                base.clone(),
+                format!("{base}/api/v1"),
+                format!("{base}/o/alpha.git"),
+            ),
+        );
+        settings.repo_credentials.insert(
+            settings.repo_name("alpha"),
+            RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(token),
+                landing_token_file: None,
+            },
+        );
+        let t = GhTitle {
+            gh: Err("token file unreadable".into()),
+            settings: Ok(settings),
+            rt: tokio::runtime::Handle::current(),
+        };
+        let t = Arc::new(t);
+        let (forge_side, github_side) = (t.clone(), t);
+        let got = tokio::task::spawn_blocking(move || forge_side.issue_title("alpha", 7))
+            .await
+            .unwrap();
+        assert_eq!(got.as_deref(), Ok("Forge title"));
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["/api/v1/repos/o/alpha/issues/7"]
+        );
+        // A GitHub-served repository still reports its credential failure.
+        let got = tokio::task::spawn_blocking(move || github_side.issue_title("beta", 7))
+            .await
+            .unwrap();
+        assert_eq!(got.unwrap_err(), "token file unreadable");
+    }
+
+    impl HupSource for tokio::sync::mpsc::UnboundedReceiver<()> {
+        async fn recv(&mut self) {
+            let _ = tokio::sync::mpsc::UnboundedReceiver::recv(self).await;
+        }
+    }
+
+    fn seat_named(name: &str) -> hgl_ai_config::SeatConfig {
+        hgl_ai_config::SeatConfig {
+            name: Seat::new(name).unwrap(),
+            role: hgl_ai_proto::Role::Implementor,
+            binding: hgl_ai_config::Binding {
+                profile: None,
+                runtime: hgl_ai_proto::Runtime::Codex,
+                family: Some(hgl_ai_proto::Family::Gpt),
+                tier: None,
+                model: Some("gpt-test".into()),
+                effort: None,
+            },
+            cost: None,
+            qualities: vec![],
+            fallback: vec![],
+            memcap_gb: None,
+            headless: false,
+        }
+    }
+
+    async fn settle_paused(task: &tokio::task::JoinHandle<IdleOutcome>, ticks: usize) {
+        for _ in 0..ticks {
+            tokio::time::advance(Duration::from_millis(600)).await;
+            tokio::task::yield_now().await;
+            if task.is_finished() {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_daemon_reloads_when_config_adds_a_seat() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg_path = d.path().join("config.toml");
+        let mut cfg = Config::new("h");
+        cfg.save(&cfg_path).unwrap();
+        let initial_id = hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok();
+
+        let (hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_rep_tx, mut rep_rx) = watch::channel(false);
+        let (_term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let path_for_task = cfg_path.clone();
+        let task = tokio::spawn(async move {
+            let mut successor = None;
+            wait_for_seats(
+                &path_for_task,
+                initial_id,
+                Duration::from_millis(500),
+                true,
+                |p| config_has_work(p, &[]),
+                &mut hup_rx,
+                &mut rep_rx,
+                async move {
+                    let _ = term_rx.await;
+                },
+                &mut successor,
+            )
+            .await
+        });
+
+        settle_paused(&task, 3).await;
+        assert!(!task.is_finished(), "stays idle when no seats exist");
+
+        // Changing an unrelated field or saving invalid TOML keeps the daemon idle.
+        cfg.host = "h2".into();
+        cfg.save(&cfg_path).unwrap();
+        settle_paused(&task, 3).await;
+        assert!(!task.is_finished());
+
+        std::fs::write(&cfg_path, "not valid toml [[[").unwrap();
+        settle_paused(&task, 3).await;
+        assert!(!task.is_finished());
+
+        // Adding a seat triggers a reload on the next config poll.
+        cfg.seats.push(seat_named("w1"));
+        cfg.save(&cfg_path).unwrap();
+        settle_paused(&task, 5).await;
+        assert_eq!(task.await.unwrap(), IdleOutcome::Reload);
+        drop(hup_tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_daemon_handles_sighup_as_reload_or_handover() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg_path = d.path().join("config.toml");
+        let mut cfg = Config::new("h");
+        cfg.save(&cfg_path).unwrap();
+        let initial_id = hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok();
+
+        // Outside systemd A/B handover (`hup_reloads = true`): SIGHUP checks config and
+        // stays idle until seats exist, then reloads immediately.
+        let (hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_rep_tx, mut rep_rx) = watch::channel(false);
+        let (_term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let path_for_task = cfg_path.clone();
+        let task = tokio::spawn(async move {
+            let mut successor = None;
+            wait_for_seats(
+                &path_for_task,
+                initial_id,
+                Duration::from_secs(3600),
+                true,
+                |p| config_has_work(p, &[]),
+                &mut hup_rx,
+                &mut rep_rx,
+                async move {
+                    let _ = term_rx.await;
+                },
+                &mut successor,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        hup_tx.send(()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+
+        cfg.seats.push(seat_named("w1"));
+        cfg.save(&cfg_path).unwrap();
+        hup_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), IdleOutcome::Reload);
+
+        // Under systemd A/B handover (`hup_reloads = false`): SIGHUP exits 0 cleanly.
+        let (hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_rep_tx, mut rep_rx) = watch::channel(false);
+        let (_term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut successor = None;
+            wait_for_seats(
+                &cfg_path,
+                hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok(),
+                Duration::from_secs(3600),
+                false,
+                |p| config_has_work(p, &[]),
+                &mut hup_rx,
+                &mut rep_rx,
+                async move {
+                    let _ = term_rx.await;
+                },
+                &mut successor,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        hup_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), IdleOutcome::Exit(EXIT_OK));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_daemon_handles_replaced_binary_and_shutdown() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg_path = d.path().join("config.toml");
+        Config::new("h").save(&cfg_path).unwrap();
+
+        for (successor, send_hup, want) in [
+            (None, false, hgl_ai_bus::upgrade::EXIT_RESTART),
+            (
+                Some(Err("unit busy")),
+                false,
+                hgl_ai_bus::upgrade::EXIT_RESTART,
+            ),
+            (Some(Ok(())), true, EXIT_OK),
+        ] {
+            let path = cfg_path.clone();
+            let id = hgl_ai_bus::upgrade::BinaryId::of(&path).ok();
+            let (hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let (rep_tx, mut rep_rx) = watch::channel(false);
+            let (_term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+            let start = successor.map(|r: Result<(), &str>| -> Successor {
+                Box::new(move || r.map_err(anyhow::Error::msg))
+            });
+            let task = tokio::spawn(async move {
+                let mut successor = start;
+                wait_for_seats(
+                    &path,
+                    id,
+                    Duration::from_secs(3600),
+                    false,
+                    |p| config_has_work(p, &[]),
+                    &mut hup_rx,
+                    &mut rep_rx,
+                    async move {
+                        let _ = term_rx.await;
+                    },
+                    &mut successor,
+                )
+                .await
+            });
+            tokio::task::yield_now().await;
+            rep_tx.send_replace(true);
+            if send_hup {
+                tokio::task::yield_now().await;
+                hup_tx.send(()).unwrap();
+            }
+            assert_eq!(task.await.unwrap(), IdleOutcome::Exit(want));
+        }
+
+        let id = hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok();
+        let (_hup_tx, mut hup_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (_rep_tx, mut rep_rx) = watch::channel(false);
+        let (term_tx, term_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut successor = None;
+            wait_for_seats(
+                &cfg_path,
+                id,
+                Duration::from_secs(3600),
+                true,
+                |p| config_has_work(p, &[]),
+                &mut hup_rx,
+                &mut rep_rx,
+                async move {
+                    let _ = term_rx.await;
+                },
+                &mut successor,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        term_tx.send(()).unwrap();
+        assert_eq!(task.await.unwrap(), IdleOutcome::Exit(EXIT_OK));
     }
 }

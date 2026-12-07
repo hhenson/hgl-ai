@@ -16,6 +16,7 @@ prompt: never poll.
 hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] [--class C] --body-file F
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
+hgl-ai land pending                     open operator Land asks, oldest first, with age
 hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
 hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
@@ -43,7 +44,7 @@ The controller also uses:
 ```
 hgl-ai note wait SEAT [--timeout DUR]   block, print, ack
 hgl-ai note peek SEAT                   print what is not acked yet; takes nothing
-hgl-ai note resend --seat SEAT --seq N  send a dead-lettered note again, once (--since STAMP: every one since)
+hgl-ai note resend --seat SEAT --seq N  send a note again, once (--since STAMP: every pre-1023 dragged note since)
 hgl-ai screen rule add FILE             add a shadow rule from JSON (or - for stdin)
 hgl-ai screen rule retire ID            retire a rule and keep its history
 hgl-ai screen rule list                 list active, expired and retired rules
@@ -57,6 +58,9 @@ hgl-ai hold clear ID ... | --host H --seat S ... | --all   deliver what it kept
 hgl-ai hold list                        the holds and each held seat's queued notes
 hgl-ai state put KEY VALUE|- [--if-revision N]
 hgl-ai state append KEY LINE|-
+hgl-ai fleet capability set SEAT ROLE [--complexity C --risk R] [--family F] [--if-revision N] --reason TEXT
+hgl-ai fleet capability unset SEAT ROLE [--if-revision N] --reason TEXT
+hgl-ai fleet capability list          the capability rows, one cell per line
 hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one GitHub comment, then the note
                                         (sendback --class C --to SEAT: moves the task up a
                                         class to SEAT in one step, ROLE-15; no assign)
@@ -66,7 +70,7 @@ hgl-ai gh land REPO PR HEAD             the gate until it decides; then landed.l
                                         the landed notes, the comment and the pins
 hgl-ai gh batch open REPO PR@HEAD ...   draft of 3–5 green tier 2 PRs
 hgl-ai gh batch drop REPO N PR@HEAD     send back a finding and rebuild batch N
-hgl-ai gh pins sync                     raise the wrapper's pins
+hgl-ai gh pins sync                     raise configured submodule pins; no-op without them
 hgl-ai gh release watch SHA             every workflow run on SHA, under the landing lock
 hgl-ai gh tap release VERSION           the Homebrew bottle flow
 ```
@@ -74,6 +78,12 @@ hgl-ai gh tap release VERSION           the Homebrew bottle flow
 Run `screen` commands with the owner's `screen-rules` NKey through
 `HGL_AI_HUB_CREDENTIAL`. Add and retire each record the change in
 `decisions.log`. See docs/install-profiles.md, Hub users, for the rule fields.
+Run `fleet capability set|unset` with the controller's (`controller`) or the
+owner's (`console`) hub credential through `HGL_AI_HUB_CREDENTIAL`; each change
+is revisioned and recorded in `decisions.log` with its reason. `list` reads with
+any role's credential. Pass `--if-revision N` with the revision read: a cell
+another writer changed is refused (exit 3, naming its revision) unless it
+already holds the wanted state, which reports `unchanged`.
 
 Every `gh` command takes `--dry-run`. `--json` gives machine output. Exit 3: a
 gate is not met, or `PARTIAL` (merged, a step after it not done: run the same
@@ -153,7 +163,7 @@ Use the JSON body below for `receipt`.
 
 ## Roles
 
-**Controller.** Only you approve, merge and update wrapper pins. Interactive
+**Controller.** Only you approve, merge and update configured submodule pins. Interactive
 (the default, `hgl-ai agent start`): wait with `hgl-ai note wait $HGL_AI_SEAT`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
@@ -165,10 +175,12 @@ blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
 author's; with no other family available nothing lands. Land one change at a
 time with `hgl-ai gh land`, which checks the receipt and rewrites `main`,
-appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
-`hgl_core` or `hgl-compiler` merge. A note starting `[bridge] Dead letter:`
-quotes a note that failed five times and was dropped: fix the cause, then send
-it again with `hgl-ai note resend --seat SEAT --seq N`.
+appends to `landed.log`, sends `landed` and raises any configured pins after an
+`hgl_spec`, `hgl_core` or `hgl-compiler` merge. A `failed` event in the batch
+names a run's task, note, ending and progress: answer it (run the task again,
+move it to another seat, or block it). Only a passing cause written in
+`[[bridge.retry]]` is retried; nothing else is. A note dropped because its turn
+can never start is named in the controller's notice.
 
 Headless runbook: one versioned document in hub state, `controller.runbook`
 (the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md

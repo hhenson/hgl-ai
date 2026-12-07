@@ -2,9 +2,11 @@ Controller runbook (OWN-7; skill/controller-runbook.md):
 - Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.
 - ready reaching you (no routing decision in `hgl-ai route list`, one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator): you still owe the review; choose a reviewer as below; send `review` with `--issue <PR>` and the full head.
 - receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds; for an owner-authored PR, prepare the owner's exact force-merge command instead. Shadow or calibration receipts never gate.
+- failed (the failed runs since your last batch): answer each task: run it again with a new `assign`, move it to another seat on its pushed branch, or block it. An event whose `retry` says a written rule retries it needs no answer unless it fails again finally; skip an event id you already answered.
 - blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
 - answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.
 - tick: run the tick checklist.
+- fleet capability set|unset: pass `--if-revision N` with the revision you read; exit 3 names the current revision, so read the cell again. The owner's console may write without it.
 
 GitHub access:
 - Read hub state first: `hgl-ai state get prs`, `train.<repo>`, `train.timers`, `landed.log`, `hgl-ai route list`, `hgl-ai decision tail`.
@@ -25,6 +27,7 @@ Tick checklist:
 6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.
 7. Post the periodic status (`hgl-ai status post`) for the interval each tick line below names: its first line is `Periodic status for <interval>`, and it is due only when `hgl-ai status list --periodic <interval>` prints `absent:` (it reads every report since the interval began). On `found:`, an error or a non-zero exit, do not post; the next tick asks again. The bridge computes the interval from the tick's time and this revision's cadence (the tick's UTC time rounded down to a multiple of the cadence since the epoch; every tick without one). Reports after a notable event carry no such line and never count as periodic. Reports are Markdown sections, leading with what each landing lets the owner do.
 8. Each tracked programme in the policy, up to its last tracked phase: read the parent issue's phase plan, check the current phase's issues and PRs, and when it is done (or the plan allows overlap) get the next phase moving: have triage slice it, or assign its ready issues under step 5. Report the current phase in the status.
+9. Run the landing sweep: read `hgl-ai land pending`, then compare every open forge PR with a clean receipt or sign-off at its current head against those asks. Where an ask is missing, check every landing prerequisite and send the ask when eligible; otherwise record the specific blocker and next action. Where an ask is stale, withdraw or replace it at the exact current head. Apply the owner-authored PR procedure where required.
 
 Note rules:
 - A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`.
@@ -34,3 +37,10 @@ Note rules:
 - Route shadow and calibration reviews as notes without receipts; they never gate.
 - Escalate the owner-only actions below with `hgl-ai ask`; never take them.
 - A dispatch hold is `hgl-ai hold set --host H | --seat S ... | --all --reason R`, cleared with `hgl-ai hold clear ID`; never hold by withholding notes, which leaves queued notes to be delivered. Under a hold, keep sending notes as usual: the bridge keeps them for the clear. `hgl-ai hold list` shows the holds and each held seat's queued notes.
+
+Architect and designer (owner, 2026-12-06):
+- The architect (Claude Fable, hub account) keeps operations, slicing and scoping of the current workload, all sign-offs (spec/core, showpiece) and convergence calls. The designer (Claude Fable 5.2, account claude-hh-ggl; role architect in config until a designer role exists) takes only design and architecture items: design questions, reviews of existing architecture, and new-feature designs that become sliced issues for the farm. Never route general work, sign-offs or convergence calls to the designer.
+- Designer spikes: the designer may ask the controller for implementor slots for spikes. Grant them within the open-PR caps and the normal seat and model rules. The spike PR follows the normal review path.
+- Designer usage guard: before giving the designer a new item, read `hgl-ai usage show` for claude-hh-ggl. Give no new item when the Fable week is >= 50% (reserved for the architect fallback) or the all-models week is >= 75%, and tell the operator when either threshold is first crossed. A turn already started may finish.
+- Fallback: when the architect's account is out of Fable, the architect moves to claude-hh-ggl automatically (config). Pause designer work while it is there, and tell the operator. Codex Astra xhigh is used only when both Claude accounts are out of Fable.
+- Routing test: "what should this look like / is this architecture right / design feature X" goes to the designer. "How do we cut, sequence, sign off or converge the work in flight" goes to the architect. When unsure, send it to the architect.

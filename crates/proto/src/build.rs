@@ -16,8 +16,11 @@ use super::{ProtoError, Seat};
 pub const KV_BUILD: &str = "HGL_BUILD";
 /// Local build verdicts.
 pub const KV_VERDICTS: &str = "HGL_VERDICTS";
-/// Summary and job format version.
+/// Summary and warm-job format version.
 pub const BUILD_VERSION: u32 = 1;
+/// Cold-job format version. An older builder rejects it instead of ignoring `cold` and
+/// recording a warm build as the cold verdict (hgl-ai#1066).
+pub const COLD_BUILD_VERSION: u32 = 2;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
 pub const BUILDER_PREFIX: &str = "builder.";
 pub const TRAIN_BUILD_PREFIX: &str = "train.build.";
@@ -271,7 +274,7 @@ pub enum NotRunCause {
 pub enum SlotUse {
     /// In the change's slot, kept from an earlier build of the change on this builder.
     Warm,
-    /// From scratch: the builder held no idle slot of the change, or keeps none.
+    /// From scratch: explicitly requested, or the builder held no idle slot of the change.
     Cold,
 }
 
@@ -421,9 +424,13 @@ pub struct BuildJob {
     pub recipe_rev: Option<u64>,
     #[serde(default)]
     pub keep_going: bool,
+    /// Check out and build from scratch, leaving the change's warm slot untouched. Cold
+    /// jobs use [`COLD_BUILD_VERSION`] so an older builder cannot ignore this request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cold: bool,
     /// A gate build: write the verdict `<name>` of pull request `issue` from its result, in
-    /// the key of its head, `base` and recipe revision ([`verdict_key`], docs/build.md
-    /// BUILD-15). Needs a pull request, a `base` commit, the current recipe's step
+    /// the warm or cold key of its head, `base` and recipe revision ([`BuildJob::verdict_key`],
+    /// docs/build.md BUILD-15). Needs a pull request, a `base` commit, the current recipe's step
     /// selection, and a builder of the platform the name stands for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
@@ -462,10 +469,12 @@ pub struct BuilderRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     pub reachable: bool,
-    /// Why it is not reachable.
+    /// Why it is not reachable; for a reachable one, what it could not clean up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// `active`, `comparison` (explicit label only), `draining` or `retired`.
+    /// The last advertised `active`, `comparison` (explicit label only), `draining` or
+    /// `retired` state. `Bus::builders` projects the current `HGL_STATE` gate or its deletion
+    /// over it; a builder key that never existed leaves this advertised state unchanged.
     pub state: String,
     pub slots: u32,
     pub busy: u32,
@@ -602,15 +611,16 @@ pub fn check_base(base: &str) -> Result<(), ProtoError> {
 }
 
 impl BuildJob {
-    /// The key this gate build's verdict goes in under recipe revision `recipe`: the full
-    /// key for a full verdict, else the key of the path-chosen one. `None` for a job that
-    /// is no gate build.
+    /// The key this gate build's verdict goes in under recipe revision `recipe`: cold and
+    /// full each select a distinct key beside the warm path-chosen one. `None` for a job
+    /// that is no gate build.
     pub fn verdict_key(&self, recipe: u64) -> Option<String> {
         let (name, base) = (self.verdict.as_deref()?, self.base.as_deref()?);
-        let key = if self.full {
-            full_verdict_key
-        } else {
-            verdict_key
+        let key = match (self.cold, self.full) {
+            (false, false) => verdict_key,
+            (false, true) => full_verdict_key,
+            (true, false) => cold_verdict_key,
+            (true, true) => cold_full_verdict_key,
         };
         Some(key(&self.repo, self.issue, name, &self.head, base, recipe))
     }
@@ -619,7 +629,12 @@ impl BuildJob {
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
     pub fn check(&self, n: &super::Note) -> Result<(), String> {
-        if self.v != BUILD_VERSION {
+        let version = if self.cold {
+            COLD_BUILD_VERSION
+        } else {
+            BUILD_VERSION
+        };
+        if self.v != version {
             return Err(format!("job version {}", self.v));
         }
         check_build_id(&self.id).map_err(|e| e.to_string())?;
@@ -714,6 +729,36 @@ pub fn full_verdict_key(
     recipe: u64,
 ) -> String {
     pair_key(repo, pr, name, &format!("{head} {main} r{recipe} full"))
+}
+
+/// The key of a cold verdict (hgl-ai#1066), beside the warm verdict of the same exact
+/// head, main and recipe. A cold result never displaces the gate's warm result.
+pub fn cold_verdict_key(
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> String {
+    pair_key(repo, pr, name, &format!("{head} {main} r{recipe} cold"))
+}
+
+/// The key of a cold full verdict, distinct from all three other verdict scopes.
+pub fn cold_full_verdict_key(
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> String {
+    pair_key(
+        repo,
+        pr,
+        name,
+        &format!("{head} {main} r{recipe} cold full"),
+    )
 }
 
 fn pair_key(repo: &str, pr: u64, name: &str, pair: &str) -> String {
@@ -1090,6 +1135,7 @@ mod tests {
             steps: None,
             recipe_rev: None,
             keep_going: false,
+            cold: false,
             verdict: None,
             full: false,
             reply_to: reply_seat(&id).unwrap(),
@@ -1150,6 +1196,36 @@ mod tests {
             Some(full_verdict_key("demo", 7, "mac", head, &main, 4))
         );
         assert_eq!(job.verdict_key(4), None);
+        // A cold job has a version an older builder refuses and a verdict key of its own.
+        let mut cold = gate.clone();
+        cold.cold = true;
+        cold.v = COLD_BUILD_VERSION;
+        cold.check(&n).unwrap();
+        assert_eq!(
+            cold.verdict_key(4),
+            Some(cold_verdict_key("demo", 7, "mac", head, &main, 4))
+        );
+        let cold_full = BuildJob {
+            full: true,
+            ..cold.clone()
+        };
+        assert_eq!(
+            cold_full.verdict_key(4),
+            Some(cold_full_verdict_key("demo", 7, "mac", head, &main, 4))
+        );
+        for other in [gate.verdict_key(4).unwrap(), full.verdict_key(4).unwrap()] {
+            assert_ne!(cold.verdict_key(4).unwrap(), other);
+            assert_ne!(cold_full.verdict_key(4).unwrap(), other);
+        }
+        let cold_wire = serde_json::to_string(&cold).unwrap();
+        assert!(cold_wire.contains("\"cold\":true"), "{cold_wire}");
+        assert_eq!(serde_json::from_str::<BuildJob>(&cold_wire).unwrap(), cold);
+        let mut wrong_version = cold.clone();
+        wrong_version.v = BUILD_VERSION;
+        assert!(wrong_version.check(&n).unwrap_err().contains("version"));
+        let mut warm_v2 = gate.clone();
+        warm_v2.v = COLD_BUILD_VERSION;
+        assert!(warm_v2.check(&n).unwrap_err().contains("version"));
         let wire = serde_json::to_string(&full).unwrap();
         assert!(wire.contains("\"full\":true"), "{wire}");
         assert_eq!(serde_json::from_str::<BuildJob>(&wire).unwrap(), full);

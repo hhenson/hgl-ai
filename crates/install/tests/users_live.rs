@@ -91,6 +91,7 @@ impl Hub {
             ("precheck-rules", Role::PrecheckRules),
             ("precheck", Role::Precheck),
             ("controller-bridge", Role::ControllerBridge),
+            ("scheduler", Role::Scheduler),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -1073,7 +1074,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 12] = [
+const ROLE_USERS: [(Role, &str); 13] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -1086,6 +1087,7 @@ const ROLE_USERS: [(Role, &str); 12] = [
     (Role::Lander, "hub-lander"),
     (Role::Controller, "hub-controller"),
     (Role::ControllerBridge, "controller-bridge"),
+    (Role::Scheduler, "scheduler"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -1115,7 +1117,9 @@ fn sample(pattern: &str, token: &str) -> String {
 /// The subject a write row publishes on in `HUB`.
 fn write_pattern(t: &Target) -> Option<String> {
     match t {
-        Target::Keys { bucket, keys } => Some(format!("$KV.{bucket}.{keys}")),
+        Target::Keys { bucket, keys } | Target::DirectKeys { bucket, keys } => {
+            Some(format!("$KV.{bucket}.{keys}"))
+        }
         Target::Subjects(s) => Some(s.clone()),
         // No role writes the canary.
         Target::Canary(bucket) => Some(format!("$KV.{bucket}.>")),
@@ -1162,7 +1166,9 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
     let buckets: std::collections::BTreeSet<String> = access_table()
         .into_iter()
         .filter_map(|r| match r.target {
-            Target::Keys { bucket, .. } | Target::Canary(bucket)
+            Target::Keys { bucket, .. }
+            | Target::DirectKeys { bucket, .. }
+            | Target::Canary(bucket)
                 if bucket != hgl_ai_proto::KV_PRECHECK_RUNS
                     && bucket != hgl_ai_proto::KV_PRECHECK_REQUESTS =>
             {
@@ -1184,6 +1190,10 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "controller.runbook.r1",
                 "forge.findings.seed",
                 "inbox.release.seed",
+                "schedule.seed",
+                "st.seed",
+                "hb",
+                hgl_ai_bus::timers::TIMER_GENERATOR_LEASE,
             ] {
                 store.put(k, "seed".into()).await.unwrap();
             }
@@ -1312,9 +1322,13 @@ impl Hub {
 
 /// A hub whose configuration admits anonymous clients admits every key, the probe's
 /// included: the probe proves nothing there and must say so (hgl-ai#407, r5).
+///
+/// Bound to loopback, not nats-server's default wildcard (hgl-ai#516): the ports file
+/// names the endpoint the child actually serves, so the first connection cannot race
+/// a wildcard address the IPv4 listener does not answer (hgl-ai#897).
 #[tokio::test]
 async fn a_hub_that_admits_anyone_does_not_pass_the_probe() {
-    let Some(hub) = HubOptions::conf("port: -1\n")
+    let Some(hub) = HubOptions::conf("host: \"127.0.0.1\"\nport: -1\n")
         .require(cfg!(feature = "integration-tests"))
         .try_start()
     else {
@@ -1357,6 +1371,8 @@ fn a_silent_listener_cannot_hold_the_probe_past_its_deadline() {
 
 #[path = "users_live/accounts.rs"]
 mod accounts;
+#[path = "users_live/builder_role.rs"]
+mod builder_role;
 #[path = "users_live/inboxes.rs"]
 mod inboxes;
 #[path = "users_live/roles.rs"]

@@ -79,6 +79,53 @@ fn concurrent_checkouts_share_a_clone() {
     assert_eq!(wt.lines().count(), 1, "{wt}");
 }
 
+/// hgl-ai#1078: a shared clone whose `core.bare` holds a path rather than a boolean is
+/// refused before any checkout is made from it.
+#[test]
+fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
+    use hgl_ai_build::exec::Prep;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("origin.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    git(root, &["clone", "--quiet", bare.to_str().unwrap(), "seed"]);
+    let seed = root.join("seed");
+    git(&seed, &["checkout", "--quiet", "-b", "main"]);
+    std::fs::write(seed.join("f.txt"), "x\n").unwrap();
+    git(&seed, &["add", "f.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "c"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+    let checkout = |id: &str| Checkout {
+        train_base: Vec::new(),
+        id: id.into(),
+        repo: "demo".into(),
+        url: bare.display().to_string(),
+        head: head.clone(),
+        base: Some("main".into()),
+        issue: 0,
+        shell: false,
+        slot: None,
+    };
+    let ws = ex.prepare(&checkout("20261206-120000-000001")).unwrap();
+    ex.cleanup(&ws).unwrap();
+    let clone = root.join("builder/clones/demo");
+    git(
+        &clone,
+        &[
+            "config",
+            "core.bare",
+            root.join("a/worktree").to_str().unwrap(),
+        ],
+    );
+    match ex.prepare(&checkout("20261206-120000-000002")) {
+        Err(Prep::NotRun(m)) => assert!(m.contains("not a bare repository"), "{m}"),
+        other => panic!("{:?}", other.map(|w| w.src)),
+    }
+}
+
 /// Carbon's second review of #12, finding 8: a step sees every SDK the builder has, not
 /// only the ones it needs (an optional prefix, as `recipes/hgraph.toml` reads).
 #[test]
@@ -184,6 +231,87 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
     assert_eq!(blocked.not_run_cause, None);
     assert_eq!(blocked.steps.len(), 1);
     assert_eq!(blocked.steps[0].status, StepStatus::NotRun);
+}
+
+/// hgl-ai#691: rejecting an unknown or wrong-platform step request names the valid
+/// steps for that platform and the exact `hgl-ai build recipe show` command for the
+/// rejected build's repository and revision.
+#[test]
+fn rejected_step_request_lists_valid_steps_and_inspection_command() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_build::summary;
+    use hgl_ai_proto::build::{BuildStatus, NotRunCause, Platform};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let platform = ex.platform();
+    let other_platform = match platform {
+        Platform::Linux => Platform::Macos,
+        Platform::Macos | Platform::Windows => Platform::Linux,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(&format!(
+        "repo = \"hgraph\"\n\
+         [[step]]\nname = \"configure\"\nrun = \"true\"\nplatforms = [\"{platform}\"]\n\
+         [[step]]\nname = \"other-only\"\nrun = \"true\"\nplatforms = [\"{other_platform}\"]\n\
+         [[step]]\nname = \"test\"\nrun = \"true\"\n"
+    ))
+    .unwrap();
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let meta = Meta {
+        repo: "hgraph".into(),
+        recipe_rev: Some(36190),
+        ..Meta::default()
+    };
+    let drive = |only: &[&str]| {
+        let opts = Options {
+            only: Some(only.iter().map(|s| s.to_string()).collect()),
+            log_dir: tmp.path().join("logs"),
+            ..Options::default()
+        };
+        driver::drive(
+            &ex,
+            &ws,
+            &recipe,
+            &meta,
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .summary
+    };
+
+    for requested in ["help", "other-only"] {
+        let rejected = drive(&[requested]);
+        assert_eq!(rejected.status, BuildStatus::NotRun);
+        assert_eq!(rejected.not_run_cause, Some(NotRunCause::InvalidRequest));
+        assert!(rejected.steps.is_empty());
+        let reason = rejected.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains(requested), "{reason}");
+        assert!(
+            reason.contains("hgl-ai build recipe show hgraph --rev 36190"),
+            "{reason}"
+        );
+        let (_, valid_part) = reason
+            .split_once(&format!("valid {platform} steps: "))
+            .unwrap_or_else(|| panic!("missing valid steps in: {reason}"));
+        assert_eq!(valid_part, "configure, test");
+        let text = summary::render(&rejected);
+        assert!(
+            text.contains("hgl-ai build recipe show hgraph --rev 36190"),
+            "{text}"
+        );
+        assert!(text.contains("configure, test"), "{text}");
+    }
 }
 
 /// `Local`, but its dependency fetch fails as a builder without network does, or
@@ -481,6 +609,8 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
+    // A checkout is its repository's top level (hgl-ai#1196); the fake names its origin.
+    git(&src, &["init", "--quiet"]);
     let ex = OfflineFetch {
         inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
         fetched: Default::default(),
@@ -530,6 +660,68 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     let reason = s.reason.unwrap_or_default();
     assert!(reason.contains("hgl_core"), "{reason}");
     assert!(reason.contains("hgl-compiler"), "{reason}");
+}
+
+/// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
+/// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
+/// The enclosing repository's origin names another repository, and the recipe still runs.
+#[test]
+fn a_plain_directory_inside_another_repository_runs_its_recipe() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let outer = tmp.path().join("outer");
+    let src = outer.join("target/tmp/src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&outer, &["init", "--quiet"]);
+    git(
+        &outer,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl_core.git",
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"demo\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "demo".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(
+        d.summary.status,
+        BuildStatus::Pass,
+        "{:?}",
+        d.summary.reason
+    );
+    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].

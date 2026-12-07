@@ -21,6 +21,24 @@ use crate::disk::DiskProbe;
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
 const MAX_DELIVER: u64 = u64::MAX;
 
+/// Take one from a counter, `false` when it is already zero.
+///
+/// A compare-exchange loop rather than `fetch_update`: the latter is deprecated under
+/// Rust 1.100, while `try_update` is not available on every toolchain the fleet builds
+/// with.
+fn take_one(counter: &AtomicU64) -> bool {
+    let mut n = counter.load(Ordering::SeqCst);
+    loop {
+        if n == 0 {
+            return false;
+        }
+        match counter.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+}
+
 /// A watchdog record the bridge wrote, and every sequence acked by then.
 pub type HeldRecord = (hgl_ai_bus::InboxHeld, BTreeSet<u64>);
 
@@ -115,6 +133,17 @@ struct Inner {
     turns: Mutex<Vec<hgl_ai_proto::turns::TurnRecord>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
+    /// Hub events published through [`BusApi::publish_event`], with their sequence and
+    /// publish time.
+    events_published: Mutex<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>,
+    /// The event stream's next sequence.
+    event_seq: AtomicU64,
+    /// The next event publishes that fail before committing.
+    event_publish_failures: AtomicU64,
+    /// The next event publishes that commit and then lose their reply.
+    event_publish_lost_replies: AtomicU64,
+    /// The ids already published: the hub drops a republication by message id.
+    published_ids: Mutex<std::collections::HashSet<String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
     hosts: Mutex<Vec<HostRecord>>,
     deleted_hosts: Mutex<Vec<String>>,
@@ -180,6 +209,40 @@ impl FakeBus {
     }
     pub fn turns(&self) -> Vec<hgl_ai_proto::turns::TurnRecord> {
         g(&self.0.turns).clone()
+    }
+    /// The next `n` event publishes fail before reaching the hub.
+    pub fn fail_event_publishes(&self, n: usize) {
+        self.0
+            .event_publish_failures
+            .store(n as u64, Ordering::SeqCst);
+    }
+
+    /// The next `n` event publishes reach the hub but return an error: a lost reply.
+    pub fn lose_event_publish_replies(&self, n: usize) {
+        self.0
+            .event_publish_lost_replies
+            .store(n as u64, Ordering::SeqCst);
+    }
+
+    /// Every hub event published, oldest first.
+    pub fn events_published(&self) -> Vec<hgl_ai_proto::Event> {
+        g(&self.0.events_published)
+            .iter()
+            .map(|(_, _, event)| event.clone())
+            .collect()
+    }
+    /// The `failed` events published, oldest first.
+    pub fn failed_events(&self) -> Vec<hgl_ai_proto::Event> {
+        self.events_published()
+            .into_iter()
+            .filter(|event| event.kind == hgl_ai_proto::EventKind::Failed)
+            .collect()
+    }
+    /// Publish an event as another seat's bridge would, for a controller-batch test.
+    pub fn push_event(&self, event: hgl_ai_proto::Event) {
+        let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.published_ids).insert(event.id.clone());
+        g(&self.0.events_published).push((seq, chrono::Utc::now(), event));
     }
     /// Every held set recorded for `seat`, oldest first, with the sequences acked then.
     pub fn held_records(&self, seat: &str) -> Vec<HeldRecord> {
@@ -608,6 +671,10 @@ impl FakeBus {
 
     pub fn set_state(&self, k: &str, v: &str) {
         g(&self.0.state).insert(k.into(), v.into());
+    }
+
+    pub fn state(&self, k: &str) -> Option<String> {
+        g(&self.0.state).get(k).cloned()
     }
 
     pub fn clear_state(&self, k: &str) {
@@ -1108,11 +1175,70 @@ impl BusApi for FakeBus {
         }
         Ok(())
     }
+    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
+        event.check().map_err(|e| BusError::Nats(e.to_string()))?;
+        if take_one(&self.0.event_publish_failures) {
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "event publish failed".into(),
+            });
+        }
+        let mut ids = g(&self.0.published_ids);
+        if !ids.insert(event.id.clone()) {
+            return Ok(());
+        }
+        let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.events_published).push((seq, chrono::Utc::now(), event.clone()));
+        if take_one(&self.0.event_publish_lost_replies) {
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "event publish reply lost".into(),
+            });
+        }
+        Ok(())
+    }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
         if self.0.state_down.load(Ordering::SeqCst) {
             return Err(no_responders());
         }
         Ok(g(&self.0.state).get(key).cloned())
+    }
+    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        g(&self.0.state).insert(key.into(), value.into());
+        Ok(())
+    }
+    async fn history_events(
+        &self,
+        filter: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        max: usize,
+    ) -> Result<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let rows: Vec<_> = g(&self.0.events_published)
+            .iter()
+            .filter(|(_, at, event)| *at >= since && event.kind.subject() == filter)
+            .cloned()
+            .collect();
+        let skip = rows.len().saturating_sub(max);
+        Ok(rows.into_iter().skip(skip).collect())
+    }
+    async fn event_after(
+        &self,
+        filter: &str,
+        after: u64,
+    ) -> Result<Option<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        Ok(g(&self.0.events_published)
+            .iter()
+            .find(|(seq, _, event)| *seq > after && event.kind.subject() == filter)
+            .cloned())
     }
     async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
         Ok(g(&self.0.precheck_rules).clone())

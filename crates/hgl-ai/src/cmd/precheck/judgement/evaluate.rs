@@ -14,17 +14,18 @@ use hgl_ai_proto::{
     precheck::{Kind, MAX_PROMPT_BYTES, Rule, RuleList, RunId, Status, StoredRules, Tokens},
 };
 use regex::Regex;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use hgl_ai_gh::bot::{NoteState, note_header};
 use hgl_ai_gh::exec::Gh;
+use hgl_ai_gh::forge::{self, FilePatch, Forge as _};
+use hgl_ai_gh::gate::Pr;
 use hgl_ai_gh::lock::{self, LandLock};
 use hgl_ai_gh::{Error, Settings};
 
 use crate::cmd::gh::lift;
 
-const MAX_RESPONSE: usize = 512 * 1024;
 const MAX_READY: usize = 16 * 1024;
 const MAX_FINDINGS: usize = 30;
 
@@ -166,34 +167,14 @@ impl Report {
     }
 }
 
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Pull {
-    number: u64,
-    state: String,
-    head: Commit,
-    base: Base,
-    changed_files: usize,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Commit {
-    sha: String,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-struct Base {
-    sha: String,
-    #[serde(rename = "ref")]
-    branch: String,
-}
-
+/// The pull request and `main` as the repository's forge reads them now.
 #[derive(Debug, PartialEq, Eq)]
 struct Revision {
-    pull: Pull,
+    pull: Pr,
     main: String,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct Comment {
     id: u64,
     user: Option<User>,
@@ -202,17 +183,11 @@ struct Comment {
     body: Option<String>,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 struct User {
     login: String,
 }
 
-#[derive(Deserialize)]
-struct Comparison {
-    files: Vec<ChangedFile>,
-}
-
-#[derive(Deserialize)]
 struct ChangedFile {
     filename: String,
     previous_filename: Option<String>,
@@ -243,29 +218,108 @@ struct Applicable<'a> {
     files: Vec<&'a Evidence<'a>>,
 }
 
-fn decode<T: DeserializeOwned>(text: &str) -> Result<T> {
-    serde_json::from_str(text).map_err(|_| invalid("invalid judgement input from GitHub"))
+impl From<FilePatch> for ChangedFile {
+    fn from(f: FilePatch) -> Self {
+        Self {
+            filename: f.path,
+            previous_filename: f.previous_path,
+            patch: f.patch,
+            additions: f.additions,
+            deletions: f.deletions,
+        }
+    }
 }
 
-async fn revision(gh: &impl Gh, full: &str, pr: u64) -> Result<Revision> {
-    #[derive(Deserialize)]
-    struct Reference {
-        object: Commit,
+/// A forge error without the forge's own text. A rate limit, a sign-in failure, an
+/// oversized response and an incomplete comparison keep their kind: the judgement
+/// coordinator decides on it.
+fn redacted(context: &'static str) -> impl FnOnce(Error) -> anyhow::Error {
+    move |error| match error {
+        Error::RateLimited(_) => Error::RateLimited(context.into()).into(),
+        Error::Auth(_) => Error::Auth(context.into()).into(),
+        Error::ResponseTooLarge => Error::ResponseTooLarge.into(),
+        Error::IncompleteComparison(_) => {
+            UnusableEvidence("incomplete comparison for judgement pre-check").into()
+        }
+        _ => invalid(context),
     }
-    let path = format!("repos/{full}/pulls/{pr}");
-    let main_ref = format!("repos/{full}/git/ref/heads/main");
-    let (pull, main) = tokio::try_join!(
-        gh.read_bounded(&path, false, MAX_RESPONSE),
-        gh.read_bounded(&main_ref, false, MAX_RESPONSE),
-    )?;
-    let main = decode::<Reference>(&main)?.object.sha;
-    if check_head(&main).is_err() {
-        return Err(invalid("invalid main ref from GitHub"));
+}
+
+/// Every read goes to the provider that serves the repository (hgl-ai#838).
+struct Source<'a, G> {
+    gh: &'a G,
+    settings: &'a Settings,
+    repo: &'a str,
+}
+
+impl<G: Gh> Source<'_, G> {
+    fn forge(&self) -> Result<forge::Adapter<'_, G>> {
+        forge::for_repo(self.gh, self.settings, self.repo)
+            .map_err(redacted("no forge serves the repository"))
     }
-    Ok(Revision {
-        pull: decode(&pull)?,
-        main,
-    })
+
+    async fn revision(&self, pr: u64) -> Result<Revision> {
+        let forge = self.forge()?;
+        let (pull, main) =
+            tokio::try_join!(forge.fetch_pr(self.repo, pr), forge.main_head(self.repo))
+                .map_err(redacted("could not read the pull request and main"))?;
+        if check_head(&main).is_err() {
+            return Err(invalid("invalid main ref from the forge"));
+        }
+        Ok(Revision { pull, main })
+    }
+
+    async fn comments(&self, pr: u64) -> Result<Vec<Comment>> {
+        let records = self
+            .forge()?
+            .comment_records(self.repo, pr)
+            .await
+            .map_err(redacted("could not read the pull request comments"))?;
+        Ok(records
+            .into_iter()
+            .map(|r| Comment {
+                id: r.id,
+                user: (!r.comment.author.is_empty()).then_some(User {
+                    login: r.comment.author,
+                }),
+                created_at: r.comment.created_at,
+                updated_at: r.comment.updated_at,
+                body: Some(r.comment.body),
+            })
+            .collect())
+    }
+
+    /// The pull request's changed files against `main`, each with its patch, complete.
+    async fn changes(&self, pr: u64, main: &str, head: &str) -> Result<Vec<ChangedFile>> {
+        let files = self
+            .forge()?
+            .pull_patches(self.repo, pr, main, head)
+            .await
+            .map_err(redacted("could not compare the pull request with main"))?;
+        Ok(files.into_iter().map(ChangedFile::from).collect())
+    }
+
+    async fn ready_at(&self, req: &Request<'_>, authors: &[String]) -> Result<Option<Comment>> {
+        Ok(ready(self.comments(req.pr).await?, authors, req.head))
+    }
+
+    async fn revision_matches(&self, req: &Request<'_>, main: &str) -> Result<bool> {
+        let current = self.revision(req.pr).await?;
+        Ok(current.main == main && matches_request(&current, req))
+    }
+
+    async fn snapshot_matches(
+        &self,
+        req: &Request<'_>,
+        authors: &[String],
+        main: &str,
+        selected: &Comment,
+    ) -> Result<bool> {
+        if !self.revision_matches(req, main).await? {
+            return Ok(false);
+        }
+        Ok(self.ready_at(req, authors).await?.as_ref() == Some(selected))
+    }
 }
 
 fn ready(mut comments: Vec<Comment>, authors: &[String], head: &str) -> Option<Comment> {
@@ -321,49 +375,13 @@ fn invalid(message: &str) -> anyhow::Error {
     anyhow::anyhow!("{message}")
 }
 
-async fn ready_at(
-    gh: &impl Gh,
-    full: &str,
-    req: &Request<'_>,
-    authors: &[String],
-) -> Result<Option<Comment>> {
-    let path = format!("repos/{full}/issues/{}/comments?per_page=100", req.pr);
-    let raw = gh.read_bounded(&path, true, MAX_RESPONSE).await?;
-    if raw.trim().is_empty() {
-        return Err(invalid("missing judgement comments response"));
-    }
-    let mut comments = Vec::new();
-    for page in serde_json::Deserializer::from_str(&raw).into_iter::<Vec<Comment>>() {
-        comments.extend(page.map_err(|_| invalid("invalid judgement comments from GitHub"))?);
-    }
-    Ok(ready(comments, authors, req.head))
-}
-
 fn matches_request(revision: &Revision, req: &Request<'_>) -> bool {
     let pull = &revision.pull;
     pull.number == req.pr
         && pull.state == "open"
-        && pull.base.branch == "main"
-        && pull.head.sha.eq_ignore_ascii_case(req.head)
-}
-
-async fn revision_matches(gh: &impl Gh, full: &str, req: &Request<'_>, main: &str) -> Result<bool> {
-    let current = revision(gh, full, req.pr).await?;
-    Ok(current.main == main && matches_request(&current, req))
-}
-
-async fn snapshot_matches(
-    gh: &impl Gh,
-    full: &str,
-    req: &Request<'_>,
-    authors: &[String],
-    main: &str,
-    selected: &Comment,
-) -> Result<bool> {
-    if !revision_matches(gh, full, req, main).await? {
-        return Ok(false);
-    }
-    Ok(ready_at(gh, full, req, authors).await?.as_ref() == Some(selected))
+        && !pull.merged
+        && pull.base == "main"
+        && pull.head.eq_ignore_ascii_case(req.head)
 }
 
 enum Scope<'a> {
@@ -700,27 +718,21 @@ pub(super) async fn evaluate_at(
             "PR head, main or trusted Ready changed during judgement pre-check",
         ))
     };
-    let original = revision(gh, &full, req.pr).await?;
+    let source = Source { gh, settings, repo };
+    let original = source.revision(req.pr).await?;
     if !matches_request(&original, req) {
         return Err(
             Obsolete("PR head or base does not match the requested head and current main").into(),
         );
     }
-    let head = original.pull.head.sha.to_ascii_lowercase();
+    let head = original.pull.head.to_ascii_lowercase();
     let main = &original.main;
     if expected.is_some_and(|e| e.main != *main) {
         return Ok(report);
     }
-    let compare = format!("repos/{full}/compare/{main}...{head}?per_page=1");
-    let Comparison { files } = decode(&gh.read_bounded(&compare, false, MAX_RESPONSE).await?)?;
-    // The PR file count describes its cached base. For a newer main, the first
-    // comparison page is complete only below GitHub's file limit.
-    let complete_list = if original.pull.base.sha.eq_ignore_ascii_case(main) {
-        files.len() == original.pull.changed_files
-    } else {
-        files.len() < hgl_ai_gh::forge::github::COMPARE_FILE_LIMIT
-    };
-    if !complete_list || files.iter().any(|f| !f.complete()) {
+    // The provider owns the list's completeness; each patch must be whole.
+    let files = source.changes(req.pr, main, &head).await?;
+    if files.iter().any(|f| !f.complete()) {
         return Err(UnusableEvidence("incomplete comparison for judgement pre-check").into());
     }
     let evidence: Vec<_> = files
@@ -754,7 +766,8 @@ pub(super) async fn evaluate_at(
         return Ok(report);
     }
     let authors = &settings.note_authors;
-    let ready = ready_at(gh, &full, req, authors)
+    let ready = source
+        .ready_at(req, authors)
         .await?
         .ok_or(Obsolete("no trusted Ready at the exact head"))?;
     let body = ready
@@ -768,7 +781,7 @@ pub(super) async fn evaluate_at(
     }) {
         return Err(revised());
     }
-    if !revision_matches(gh, &full, req, main).await? {
+    if !source.revision_matches(req, main).await? {
         return Err(revised());
     }
     if let Some(request) = expected {
@@ -822,7 +835,7 @@ pub(super) async fn evaluate_at(
             Err(e) => return Err(lift(e)),
         };
         let result = async {
-            if !snapshot_matches(gh, &full, req, authors, main, &ready).await?
+            if !source.snapshot_matches(req, authors, main, &ready).await?
                 || !rules_current().await?
             {
                 return Err(revised());
@@ -832,8 +845,7 @@ pub(super) async fn evaluate_at(
             }
             lease.confirm("judgement model").await.map_err(lift)?;
             let reply = runner.run(bus, &id, model, &input).await?;
-            if snapshot_matches(gh, &full, req, authors, main, &ready).await?
-                && rules_current().await?
+            if source.snapshot_matches(req, authors, main, &ready).await? && rules_current().await?
             {
                 run.finish(reply, &rules);
             } else {
