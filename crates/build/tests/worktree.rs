@@ -658,11 +658,13 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
     };
     let mut seat = command("seat", 1000).spawn().unwrap();
     let mut stdout = std::io::BufReader::new(seat.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).unwrap();
-    let snapshot = match line.strip_prefix("snapshot=").map(str::trim) {
-        Some(snapshot) => snapshot.to_string(),
-        None => {
+    let snapshot = loop {
+        let mut line = String::new();
+        let bytes = stdout.read_line(&mut line).unwrap();
+        if let Some(snapshot) = line.strip_prefix("snapshot=").map(str::trim) {
+            break snapshot.to_string();
+        }
+        if bytes == 0 {
             drop(seat.stdin.take());
             let output = seat.wait_with_output().unwrap();
             panic!(
