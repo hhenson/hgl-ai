@@ -1518,10 +1518,10 @@ dependencies = [
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-release",
  "hgl-ai-test-hub",
  "libc",
  "regex",
- "reqwest",
  "rustls",
  "semver",
  "serde",
@@ -1630,6 +1630,31 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "hgl-ai-release"
+version = "2026.12.5"
+dependencies = [
+ "async-nats",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "hgl-ai-bus",
+ "hgl-ai-config",
+ "hgl-ai-forge",
+ "hgl-ai-owner",
+ "hgl-ai-proto",
+ "hgl-ai-test-hub",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]

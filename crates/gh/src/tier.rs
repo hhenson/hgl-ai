@@ -837,6 +837,94 @@ mod tests {
     }
 
     #[test]
+    fn crate6_moved_release_paths_keep_their_tier_at_destination_alone() {
+        let s = settings();
+        let default_rules = s.gate_rules("hgl-ai");
+
+        // 1. release.rs and tap.rs are tier 3 at their destinations under both the built-in
+        //    tier3_paths list and a fleet's configured list that still names crates/gh/src/*.
+        let moved_release = "crates/release/src/release.rs";
+        let moved_tap = "crates/release/src/tap.rs";
+        for dest in [moved_release, moved_tap] {
+            assert_eq!(
+                classify("hgl-ai", &default_rules, &[file(dest, 1)], false, true),
+                (3, BTreeSet::from([dest]))
+            );
+        }
+        let mut legacy_configured = default_rules.clone();
+        legacy_configured.tier3_paths = vec![
+            "crates/gh/src/release.rs".into(),
+            "crates/gh/src/tap.rs".into(),
+        ];
+        for dest in [moved_release, moved_tap] {
+            assert_eq!(
+                classify("hgl-ai", &legacy_configured, &[file(dest, 1)], false, true),
+                (3, BTreeSet::from([dest]))
+            );
+        }
+
+        // 2. A baselined destination with no tier3_paths match keeps its pre-move baseline tier
+        //    (tier 2 for ordinary changes, tier 1 for a small bug fix).
+        let mut without_release_paths = default_rules.clone();
+        without_release_paths.tier3_paths.clear();
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &without_release_paths,
+                &[file(moved_release, 50)],
+                false,
+                false
+            ),
+            (2, BTreeSet::from([moved_release]))
+        );
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &without_release_paths,
+                &[file(moved_tap, 5)],
+                false,
+                true
+            ),
+            (1, BTreeSet::from([moved_tap]))
+        );
+
+        // 3. A path that was tier 3 only by the sensitive-crate fallback stays tier 3 at its
+        //    destination with no previous_path; an exception naming the old path is not carried.
+        let moved_fallback = "crates/release/src/bump.rs";
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &default_rules,
+                &[file(moved_fallback, 1)],
+                false,
+                true
+            ),
+            (3, BTreeSet::from([moved_fallback]))
+        );
+        let mut old_exception = default_rules.clone();
+        old_exception
+            .tier3_new_exceptions
+            .push("crates/gh/src/bump.rs".into());
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &old_exception,
+                &[file(moved_fallback, 1)],
+                false,
+                true
+            ),
+            (3, BTreeSet::from([moved_fallback]))
+        );
+
+        // 4. A brand-new file in crates/release/ is tier 3 via the sensitive-crate fallback.
+        let brand_new = "crates/release/src/new_release_helper.rs";
+        assert_eq!(
+            classify("hgl-ai", &default_rules, &[file(brand_new, 1)], false, true),
+            (3, BTreeSet::from([brand_new]))
+        );
+    }
+
+    #[test]
     fn small_fix_bounds() {
         let rules = settings().gate_rules("other");
         let mut fix = vec![

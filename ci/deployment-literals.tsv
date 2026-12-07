@@ -142,7 +142,6 @@ crates/forge/src/lib.rs	hgl-ai	1	deployment	Fleet repository, landing target or 
 crates/forge/src/meter.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/bot.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/gh/src/buildwatch.rs	triage	2	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
-crates/gh/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/coord/alerts.rs	1024	1	protocol	1024 is the privileged-port boundary used by coordinator alert policy, not a configured endpoint
 crates/gh/src/coord/harvest.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/gh/src/coord/harvest.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
@@ -156,7 +155,6 @@ crates/gh/src/review_record/report.rs	github.com	1	deployment	Working/public for
 crates/gh/src/table.rs	claude-opus-5-5	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/table.rs	claude-sonnet-5-5	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/table.rs	gpt-6.1-terra	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/gh/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/tier.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/gh/src/train/pass_cache.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/gh/src/train/pass_cache.rs	github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
@@ -255,6 +253,8 @@ crates/proto/src/events.rs	controller	1	protocol	controller is a protocol role o
 crates/proto/src/kinds.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/proto/src/kinds.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
+crates/release/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/release/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/seatbelt/src/fetch_env.rs	~/.rustup	1	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
 crates/seatbelt/src/lib.rs	.cache/hgl-ai	2	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
 crates/seatbelt/src/lib.rs	/Library/LaunchDaemons/io.github.hhenson.hgl-ai.{role}.plist	1	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)

@@ -242,7 +242,7 @@ pub(super) async fn owner<G: Gh>(gh: &G, target: &BumpRepo) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn allowed_bump_author(login: &str, repo: &str, s: &Settings) -> bool {
+pub fn allowed_bump_author(login: &str, repo: &str, s: &Settings) -> bool {
     allowed_bump_author_for(login, s.owner_for(repo), s)
 }
 
