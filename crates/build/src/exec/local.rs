@@ -40,10 +40,15 @@ pub struct Local {
     generation_hold: std::sync::Mutex<Option<crate::lock::FileLock>>,
     /// `[builder] rust_default`: the default of each toolchain root the lane owns.
     rust_default: Option<String>,
+    /// `[builder] rust`: `false`, the lane's own rustup home is left unprovisioned.
+    rust: bool,
     /// Where the lane finds `cargo` and `rustup`, and the host's own rustup home, to
     /// provision its own; `None`: this process's `PATH` and `RUSTUP_HOME` (else
     /// the home's rustup home).
     toolchain_host: Option<(std::ffi::OsString, Option<PathBuf>)>,
+    /// The `hgl-ai` the Seatbelt fetch probe's observer runs as; `None`: this process,
+    /// the builder service itself.
+    probe_observer: Option<PathBuf>,
 }
 
 /// The file naming a recorded lane's generation of roots.
@@ -62,7 +67,9 @@ impl Local {
             generation: None,
             generation_hold: Default::default(),
             rust_default: None,
+            rust: true,
             toolchain_host: None,
+            probe_observer: None,
         }
     }
 
@@ -94,6 +101,13 @@ impl Local {
         self
     }
 
+    /// `[builder] rust`: `false` for a builder that builds no Rust: its own rustup home
+    /// is owned and replaced but not provisioned (no toolchain is seeded or installed).
+    pub fn rust(mut self, rust: bool) -> Self {
+        self.rust = rust;
+        self
+    }
+
     /// The `PATH` where the lane finds `cargo` and `rustup` to provision its rustup
     /// home, and the host's own rustup home it may copy the default from (read only).
     pub fn toolchain_host(
@@ -102,6 +116,13 @@ impl Local {
         rustup_home: Option<PathBuf>,
     ) -> Self {
         self.toolchain_host = Some((path, rustup_home));
+        self
+    }
+
+    /// The `hgl-ai` executable the Seatbelt fetch probe's observer runs as, for a process
+    /// that is not `hgl-ai` itself (a test binary).
+    pub fn probe_observer(mut self, hgl_ai: PathBuf) -> Self {
+        self.probe_observer = Some(hgl_ai);
         self
     }
 
@@ -238,10 +259,15 @@ impl Local {
     /// Provision the lane's own rustup home before it takes a job (BUILD-19): refused
     /// when the root is not the lane's (a link, another user's), or when there is no
     /// default to give it.
-    fn provision(&self) -> Result<Option<String>, HostError> {
+    fn provision(&self, cancel: &Cancel) -> Result<Option<String>, HostError> {
         let Some(dir) = self.toolchain_dir() else {
             return Ok(None);
         };
+        if !self.rust {
+            // Owned, replaced and named to its children (own_roots made it): nothing to
+            // seed for a builder that builds no Rust (hgl-ai#778 r3 7203).
+            return Ok(None);
+        }
         let refuse = |why: String| HostError::Failed(format!("this lane does not serve: {why}"));
         let home = hgl_ai_seatbelt::service_home().map_err(|e| refuse(e.to_string()))?;
         let (path, host) = match &self.toolchain_host {
@@ -326,7 +352,7 @@ impl Local {
             host: host.as_deref(),
             launcher: &self.launcher,
         };
-        super::toolchain::provision_default(&p, &Cancel::default())
+        super::toolchain::provision_default(&p, cancel)
             .map(Some)
             .map_err(refuse)
     }
@@ -1444,7 +1470,7 @@ cargo fetch --offline --locked --target "$host""#;
         }
     }
 
-    fn take_over(&self) -> Result<Takeover, HostError> {
+    fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
         let Some(generation) = &self.generation else {
             return Ok(Takeover::default());
         };
@@ -1479,7 +1505,7 @@ cargo fetch --offline --locked --target "$host""#;
         // anything is made in it (hgl-ai#778 r3 7180 F4).
         self.own_roots()?;
         // A new toolchain root gets its default before the lane takes a job.
-        if let Some(default) = self.provision()? {
+        if let Some(default) = self.provision(cancel)? {
             tracing::info!(toolchain = %default, root = ?self.toolchain_dir(), "the lane's rustup home");
         }
         // A profiled lane's fetch canaries run on its own roots, once provisioned: the
@@ -1487,13 +1513,16 @@ cargo fetch --offline --locked --target "$host""#;
         if self.require_seatbelt && self.platform == Platform::Macos {
             let home = hgl_ai_seatbelt::service_home().map_err(failed)?;
             let roots = self.seatbelt_roots(&home);
-            let probed =
-                hgl_ai_seatbelt::probe::require_on(hgl_ai_seatbelt::Role::Fetch, Some(&roots))
-                    .map_err(|e| {
-                        HostError::Failed(format!(
-                            "this lane does not serve: the Seatbelt fetch probe on its roots: {e}"
-                        ))
-                    })?;
+            let probed = hgl_ai_seatbelt::probe::require_with(
+                hgl_ai_seatbelt::Role::Fetch,
+                Some(&roots),
+                self.probe_observer.as_deref(),
+            )
+            .map_err(|e| {
+                HostError::Failed(format!(
+                    "this lane does not serve: the Seatbelt fetch probe on its roots: {e}"
+                ))
+            })?;
             for line in probed.skipped {
                 tracing::warn!("Seatbelt: {line}");
             }
@@ -1721,7 +1750,7 @@ mod tests {
         assert_eq!(local.generation(), Some(1));
         assert_eq!(local.jobs_dir(), root.join("jobs.1"));
         assert_eq!(local.clones_dir(), root.join("clone.1"));
-        let t = local.take_over().unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
         assert!(t.replaced && t.records == 0, "{t:?}");
         assert_eq!(t.generation, Some(2));
         assert_eq!(local.jobs_dir(), root.join("jobs.2"));
@@ -1729,13 +1758,19 @@ mod tests {
             .recorded_with(Method::Rlimit)
             .unwrap();
         assert_eq!(next.generation(), Some(2));
-        assert_eq!(next.take_over().unwrap().generation, Some(3));
+        assert_eq!(
+            next.take_over(&Cancel::default()).unwrap().generation,
+            Some(3)
+        );
         // Unrecorded: the layout a foreground build and `build shell` use.
         let plain = Local::new(root.clone(), BTreeMap::new(), Git::default());
         assert_eq!(plain.generation(), None);
         assert_eq!(plain.jobs_dir(), root.join("jobs"));
         assert_eq!(plain.clones_dir(), root.join("clones"));
-        assert_eq!(plain.take_over().unwrap(), Takeover::default());
+        assert_eq!(
+            plain.take_over(&Cancel::default()).unwrap(),
+            Takeover::default()
+        );
     }
 
     /// BUILD-19: a proving executor keeps its roots unless a record it cannot prove
@@ -1748,7 +1783,7 @@ mod tests {
         let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
             .recorded_with(Method::Scope)
             .unwrap();
-        let t = local.take_over().unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
         assert!(!t.replaced, "{t:?}");
         assert_eq!(t.generation, Some(1));
         let records = crate::exec::record::Records::new(root.join("records"));
@@ -1762,7 +1797,7 @@ mod tests {
                 ))
                 .unwrap(),
         );
-        let t = local.take_over().unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
         assert!(t.replaced && t.records == 1, "{t:?}");
         assert_eq!(local.generation(), Some(2));
         assert!(records.dead().unwrap().is_empty(), "the record is handled");
@@ -1775,7 +1810,7 @@ mod tests {
                 ))
                 .unwrap(),
         );
-        let t = local.take_over().unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
         assert!(!t.replaced && t.records == 1, "{t:?}");
         // A record of a live process (an outgoing builder's) is left alone.
         let live = records
@@ -1784,7 +1819,7 @@ mod tests {
                 &[&local.jobs_dir()],
             ))
             .unwrap();
-        let t = local.take_over().unwrap();
+        let t = local.take_over(&Cancel::default()).unwrap();
         assert!(!t.replaced && t.records == 0 && t.live == 1, "{t:?}");
         live.remove().unwrap();
         // A record that cannot be read names unknown roots: replaced.
@@ -1793,7 +1828,7 @@ mod tests {
             b"not a record",
         )
         .unwrap();
-        assert!(local.take_over().unwrap().replaced);
+        assert!(local.take_over(&Cancel::default()).unwrap().replaced);
         assert_eq!(local.generation(), Some(3));
     }
 
@@ -1885,7 +1920,7 @@ mod tests {
             .toolchain_host(root.join("no-tools").into_os_string(), None)
             .recorded_with(Method::Rlimit)
             .unwrap();
-        assert!(successor.take_over().unwrap().replaced);
+        assert!(successor.take_over(&Cancel::default()).unwrap().replaced);
         let e = successor.clean_all(&Default::default()).unwrap_err();
         assert!(format!("{e:?}").contains("generation 1"), "{e:?}");
         assert!(

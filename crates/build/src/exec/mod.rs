@@ -267,7 +267,8 @@ pub trait Executor: Send + Sync {
     /// cleaned (BUILD-19): kill each recorded command, and replace the roots no
     /// container proves free of a writer. An executor that records nothing takes nothing
     /// over.
-    fn take_over(&self) -> Result<Takeover, HostError> {
+    /// `cancel` stops it where it waits or runs a child (a provisioning), at a shutdown.
+    fn take_over(&self, _cancel: &Cancel) -> Result<Takeover, HostError> {
         Ok(Takeover::default())
     }
     /// Remove every job directory left by an earlier run of this builder, but those named

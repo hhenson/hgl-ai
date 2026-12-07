@@ -106,6 +106,8 @@ struct Opts {
     verdict_write_denial: Option<String>,
     /// The pull requests "GitHub" reports merged or closed; the rest are open.
     ended: Option<Vec<u64>>,
+    /// The rig's builder builds Rust: a macOS session lane provisions its rustup home.
+    rust: bool,
 }
 
 fn fake_ssh() -> PathBuf {
@@ -216,6 +218,9 @@ impl Rig {
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
         cfg.builder.toolchains = vec!["git".into()];
+        // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
+        // them (hgl-ai#778).
+        cfg.builder.rust = o.rust;
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -638,7 +643,13 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
         eprintln!("skipped: Cargo 1.91 is needed for separate build and target dirs");
         return;
     }
-    let Some(r) = Rig::start().await else {
+    // Its steps build Rust: the lane provisions its own rustup home.
+    let Some(r) = Rig::start_with(Opts {
+        rust: true,
+        ..Opts::default()
+    })
+    .await
+    else {
         return;
     };
     // A workspace: `app` uses `leaf` and a vendored registry crate; `other` is apart.

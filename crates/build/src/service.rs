@@ -750,10 +750,22 @@ async fn lane_loop(
     // process's now: a holder of this host is gone, or is the outgoing builder, whose
     // live records are left alone (hgl-ai#1122). After the refresher starts: a
     // provisioning can outlast half the lease's `max_age`.
-    let taken = {
-        let l = lane.clone();
-        blocking(move || take_over(&l)).await
+    // A shutdown, a handover or a lost lease meanwhile stops it where it waits or runs a
+    // child: a provisioning can take minutes (hgl-ai#778 r3 7203).
+    let cancel = Cancel::default();
+    let stopping = {
+        let (c, mut stop) = (cancel.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            if stop.wait_for(|s| *s).await.is_ok() {
+                c.cancel();
+            }
+        })
     };
+    let taken = {
+        let (l, c) = (lane.clone(), cancel.clone());
+        blocking(move || take_over(&l, &c)).await
+    };
+    stopping.abort();
     if let Err(e) = taken {
         refresher.abort();
         let _ = refresher.await;
@@ -762,6 +774,19 @@ async fn lane_loop(
             let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
         }
         drop(flock);
+        if cancel.is_cancelled() {
+            // Stopped before it served: a lost lease is still an error, a shutdown not.
+            return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(why) => Err(ServiceError::Other(format!(
+                    "builder {}: the lease {why}",
+                    lane.label
+                ))),
+                None => {
+                    tracing::info!(builder = %lane.label, "stopped during its takeover");
+                    Ok(())
+                }
+            };
+        }
         return Err(ServiceError::Other(format!(
             "builder {}: {}",
             lane.label,
@@ -1408,8 +1433,8 @@ async fn retry_stale(lane: &Arc<Lane>) {
 
 /// Take the executor over from its former holders (BUILD-19); where its roots are
 /// replaced, the lane's build slots are too.
-fn take_over(lane: &Lane) -> Result<(), HostError> {
-    let t = lane.exec.take_over()?;
+fn take_over(lane: &Lane, cancel: &Cancel) -> Result<(), HostError> {
+    let t = lane.exec.take_over(cancel)?;
     if let (Some(n), Some(cache)) = (t.generation, &lane.cargo_cache) {
         cache.set_generation(n);
     }
@@ -2165,6 +2190,7 @@ where
                 )
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
+                .rust(cfg.builder.rust)
                 .recorded()
                 .map_err(|e| {
                     err(&format!(

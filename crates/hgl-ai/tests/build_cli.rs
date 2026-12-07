@@ -164,6 +164,9 @@ impl Hub {
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
         cfg.github.clone_url = format!("{}/remotes/{{repo}}.git", dir.0.display());
         cfg.builder.toolchains = vec!["git".into()];
+        // The hub's builder builds no Rust: a macOS session lane seeds no toolchain
+        // (hgl-ai#778).
+        cfg.builder.rust = false;
         cfg.save(&config).unwrap();
         Some(Hub {
             _nats: nats,

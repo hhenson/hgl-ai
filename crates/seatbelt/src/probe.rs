@@ -144,17 +144,29 @@ pub fn require(role: Role) -> io::Result<Probed> {
 /// [`require`] on a builder lane's own roots (docs/build.md BUILD-19): the fetch probe
 /// uses the lane's fetch cache and rustup home, as its fetches do.
 pub fn require_on(role: Role, roots: Option<&crate::StepRoots>) -> io::Result<Probed> {
+    require_with(role, roots, None)
+}
+
+/// [`require_on`] with the `hgl-ai` executable the fetch probe's observer runs as
+/// (`seatbelt-observe-fetch`); `None`: this process's own, as the builder service is.
+/// A test binary is not `hgl-ai` and names one.
+pub fn require_with(
+    role: Role,
+    roots: Option<&crate::StepRoots>,
+    observer: Option<&Path>,
+) -> io::Result<Probed> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
     }
-    run_on(
-        role,
-        fs::metadata("/dev/console")?.uid(),
-        false,
-        None,
-        roots,
-    )
+    let console_uid = fs::metadata("/dev/console")?.uid();
+    if role == Role::Fetch {
+        return run_fetch(console_uid, false, None, roots, observer).map(|skipped| Probed {
+            node: None,
+            skipped,
+        });
+    }
+    run_on(role, console_uid, false, None, roots)
 }
 
 /// Invoked in the role account, outside the profile. A new canary, peer process
@@ -180,7 +192,7 @@ pub fn run_on(
     roots: Option<&crate::StepRoots>,
 ) -> io::Result<Probed> {
     if role == Role::Fetch {
-        return run_fetch(console_uid, network, step_path, roots).map(|skipped| Probed {
+        return run_fetch(console_uid, network, step_path, roots, None).map(|skipped| Probed {
             node: None,
             skipped,
         });
@@ -349,6 +361,7 @@ fn run_fetch(
     network: bool,
     path: Option<&OsStr>,
     roots: Option<&crate::StepRoots>,
+    observer: Option<&Path>,
 ) -> io::Result<Vec<String>> {
     let deadline = Instant::now() + FETCH_DEADLINE;
     let home = service_home()?;
@@ -397,7 +410,10 @@ fn run_fetch(
                 io::Error::other(format!("fetch probe: the link canary's preflight: {e}"))
             })?;
         fs::remove_file(&alias)?;
-        let exe = std::env::current_exe()?.canonicalize()?;
+        let exe = match observer {
+            Some(exe) => exe.canonicalize()?,
+            None => std::env::current_exe()?.canonicalize()?,
+        };
         let rustup_home = rustup_home.clone();
         let mut launch = crate::fetch_launch(
             &home,

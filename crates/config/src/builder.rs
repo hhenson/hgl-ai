@@ -53,6 +53,11 @@ pub struct Builder {
     /// Unset: the default the host's own rustup home names, read once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rust_default: Option<String>,
+    /// `false`: this builder builds no Rust (a test rig among them). A lane that owns
+    /// its rustup home still owns, replaces and names it to its children, but provisions
+    /// nothing in it: a child's rustup finds no default and installs none.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub rust: bool,
 }
 
 impl Default for Builder {
@@ -68,6 +73,7 @@ impl Default for Builder {
             credential: None,
             user: None,
             rust_default: None,
+            rust: true,
         }
     }
 }

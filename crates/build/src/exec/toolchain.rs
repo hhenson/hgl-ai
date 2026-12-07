@@ -1382,12 +1382,31 @@ exit 1
                 .expect("a channel")
         }
 
+        /// The built `hgl-ai` the lane's Seatbelt fetch probe runs its observer as
+        /// (`HGL_AI_TEST_HGL_AI_BIN`): this test binary is not `hgl-ai`.
+        fn hgl_ai() -> Option<PathBuf> {
+            std::env::var_os("HGL_AI_TEST_HGL_AI_BIN").map(PathBuf::from)
+        }
+
+        /// What a native case needs before it starts.
+        fn native() {
+            let exe = hgl_ai().expect(
+                "set HGL_AI_TEST_HGL_AI_BIN to the built hgl-ai (cargo build -p hgl-ai --locked): \
+                 a profiled lane's takeover runs the Seatbelt fetch probe, whose observer is hgl-ai",
+            );
+            assert!(exe.is_file(), "{}: no such file", exe.display());
+        }
+
         fn lane(root: &Path, default: Option<String>) -> Local {
-            Local::new(root.to_path_buf(), Default::default(), Default::default())
+            let local = Local::new(root.to_path_buf(), Default::default(), Default::default())
                 .require_seatbelt(true)
-                .rust_default(default)
-                .recorded_with(Method::Rlimit)
-                .unwrap()
+                .rust_default(default);
+            match hgl_ai() {
+                Some(exe) => local.probe_observer(exe),
+                None => local,
+            }
+            .recorded_with(Method::Rlimit)
+            .unwrap()
         }
 
         fn canonical_dir() -> (tempfile::TempDir, PathBuf) {
@@ -1537,14 +1556,14 @@ exit 1
                 // from the network, cut off.
                 "install" => {
                     let channel = std::env::var("HGL_AI_MAC_CHANNEL").unwrap();
-                    let r = lane(&root, Some(channel)).take_over();
+                    let r = lane(&root, Some(channel)).take_over(&Cancel::default());
                     panic!("the install ended: {r:?}");
                 }
                 // A fetch child under the fetch profile that leaves a worker out of its
                 // session, then waits; cut off.
                 "fetch" => {
                     let local = lane(&root, None);
-                    if let Err(e) = local.take_over() {
+                    if let Err(e) = local.take_over(&Cancel::default()) {
                         panic!("the former holder's takeover: {e:?}");
                     }
                     let ws = unpinned_job(&local, "20261207-000000-000101");
@@ -1607,7 +1626,7 @@ exit 1
         fn unpinned_checkout_on_a_fresh_root(default: Option<String>) {
             let (_dir, root) = canonical_dir();
             let local = lane(&root.join("builder"), default.clone());
-            let t = local.take_over().unwrap();
+            let t = local.take_over(&Cancel::default()).unwrap();
             assert!(t.replaced, "{t:?}");
             let toolchain = local.toolchain_dir().unwrap();
             let named = default_toolchain(&toolchain).expect("provisioned");
@@ -1633,12 +1652,14 @@ exit 1
         #[test]
         #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn an_unpinned_checkout_runs_on_the_host_default_copied_into_a_fresh_root() {
+            native();
             unpinned_checkout_on_a_fresh_root(None);
         }
 
         #[test]
         #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn an_unpinned_checkout_runs_on_the_configured_default_in_a_fresh_root() {
+            native();
             unpinned_checkout_on_a_fresh_root(Some(channel_of(&host_default())));
         }
 
@@ -1648,6 +1669,7 @@ exit 1
         #[test]
         #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn a_takeover_during_an_install_provisions_another_root() {
+            native();
             let (_dir, root) = canonical_dir();
             let root = root.join("builder");
             let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
@@ -1666,7 +1688,7 @@ exit 1
             assert_eq!(default_toolchain(&old), None, "interrupted");
 
             let successor = lane(&root, None);
-            let t = successor.take_over().unwrap();
+            let t = successor.take_over(&Cancel::default()).unwrap();
             assert!(t.replaced && t.killed >= 1, "{t:?}");
             assert_eq!(records(&root, "toolchain"), 0);
             let new = successor.toolchain_dir().unwrap();
@@ -1688,6 +1710,7 @@ exit 1
         #[test]
         #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn a_cut_off_fetch_leaves_its_late_write_in_the_replaced_root() {
+            native();
             let (_dir, root) = canonical_dir();
             let root = root.join("builder");
             let mut holder = former_holder("fetch", &root, &[]);
@@ -1702,7 +1725,7 @@ exit 1
             assert!(alive(leader) && alive(worker));
 
             let successor = lane(&root, None);
-            let t = successor.take_over().unwrap();
+            let t = successor.take_over(&Cancel::default()).unwrap();
             assert!(t.replaced, "{t:?}");
             assert!(!alive(leader), "the fetch is killed: {t:?}");
             assert!(alive(worker), "a worker out of the session is not found");
@@ -1742,13 +1765,15 @@ exit 1
             let empty = root.join("empty-rustup");
             fs::create_dir_all(&empty).unwrap();
             let channel = channel_of(&host_default());
+            native();
             let local = Local::new(root.join("builder"), Default::default(), Default::default())
                 .require_seatbelt(true)
+                .probe_observer(hgl_ai().unwrap())
                 .rust_default(Some(channel.clone()))
                 .toolchain_host(std::env::var_os("PATH").unwrap_or_default(), Some(empty))
                 .recorded_with(Method::Rlimit)
                 .unwrap();
-            let t = local.take_over().unwrap();
+            let t = local.take_over(&Cancel::default()).unwrap();
             assert!(t.replaced, "{t:?}");
             let named = default_toolchain(&local.toolchain_dir().unwrap()).unwrap();
             assert!(toolchain_listed(&named, &channel), "{named}");
@@ -1767,7 +1792,7 @@ exit 1
                 .recorded_with(Method::Rlimit)
                 .unwrap();
             let started = Instant::now();
-            let taken = local.take_over();
+            let taken = local.take_over(&Cancel::default());
             let took = started.elapsed();
             let toolchain = local.toolchain_dir().unwrap();
             let logs = || {
@@ -1830,7 +1855,7 @@ exit 1
                 .toolchain_host(path, Some(empty))
                 .recorded_with(Method::Rlimit)
                 .unwrap()
-                .take_over()
+                .take_over(&Cancel::default())
                 .unwrap_err();
             let e = format!("{e:?}");
             assert!(
@@ -1841,7 +1866,12 @@ exit 1
             fs::create_dir_all(&unowned).unwrap();
             let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
             std::os::unix::fs::symlink(&host, unowned.join("toolchain.2")).unwrap();
-            let e = format!("{:?}", lane(&unowned, None).take_over().unwrap_err());
+            let e = format!(
+                "{:?}",
+                lane(&unowned, None)
+                    .take_over(&Cancel::default())
+                    .unwrap_err()
+            );
             assert!(e.contains("toolchain.2 is a link"), "{e}");
         }
     }

@@ -226,7 +226,8 @@ fn helper() {
         "provision-session" => {
             let bin = PathBuf::from(std::env::var_os("HGL_AI_TAKEOVER_BIN").unwrap());
             let host = PathBuf::from(std::env::var_os("HGL_AI_TAKEOVER_HOST").unwrap());
-            let _ = toolchain_lane(&root, &bin, &host, Some("1.92.0")).take_over();
+            let _ =
+                toolchain_lane(&root, &bin, &host, Some("1.92.0")).take_over(&Cancel::default());
         }
         // A step that waits, cut off by the takeover.
         "step-session" | "step-proving" => {
@@ -247,6 +248,10 @@ fn helper() {
 /// background worker: the worker is killed, the record goes once the container is
 /// empty, and the roots are kept across a restart.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn a_proving_container_kills_a_left_worker_and_keeps_the_roots() {
     let method = proving();
     let dir = tempfile::tempdir().unwrap();
@@ -270,7 +275,7 @@ fn a_proving_container_kills_a_left_worker_and_keeps_the_roots() {
     );
     let generation = local.generation();
     let successor = lane(&root, method);
-    let t = successor.take_over().unwrap();
+    let t = successor.take_over(&Cancel::default()).unwrap();
     if method == Method::Scope {
         assert!(!t.replaced, "{t:?}");
         assert_eq!(successor.generation(), generation, "the roots are kept");
@@ -283,6 +288,10 @@ fn a_proving_container_kills_a_left_worker_and_keeps_the_roots() {
 /// The successor replaces every root; the worker's late write lands in the replaced
 /// root, and the successor's job directory is untouched.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn a_session_successor_replaces_the_root_a_hidden_worker_writes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builder");
@@ -308,7 +317,7 @@ fn a_session_successor_replaces_the_root_a_hidden_worker_writes() {
     // generation goes as a whole), then the job.
     drop(local);
     let successor = lane(&root, Method::Rlimit);
-    let t = successor.take_over().unwrap();
+    let t = successor.take_over(&Cancel::default()).unwrap();
     assert!(t.replaced, "{t:?}");
     successor.clean_all(&Default::default()).unwrap();
     assert!(!Path::new(ws.job.as_deref().unwrap()).exists());
@@ -353,7 +362,7 @@ fn the_service_killed_during_git_leaves_no_git_past_the_takeover() {
         assert!(alive(pid), "{mode}: the Git outlives its service");
 
         let successor = lane(&root, method);
-        let t = successor.take_over().unwrap();
+        let t = successor.take_over(&Cancel::default()).unwrap();
         assert!(
             !alive(pid),
             "{mode}: no Git is alive past the takeover ({t:?})"
@@ -368,6 +377,10 @@ fn the_service_killed_during_git_leaves_no_git_past_the_takeover() {
 /// BUILD-20: a session command cut off by the takeover: killed under its own record
 /// (its session and nonce), every root replaced.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn a_cut_off_session_step_is_killed_and_its_roots_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builder");
@@ -379,7 +392,7 @@ fn a_cut_off_session_step_is_killed_and_its_roots_replaced() {
     holder.wait().unwrap();
     assert!(alive(pid));
     let successor = lane(&root, Method::Rlimit);
-    let t = successor.take_over().unwrap();
+    let t = successor.take_over(&Cancel::default()).unwrap();
     assert!(!alive(pid), "{t:?}");
     assert!(t.replaced && t.killed >= 1, "{t:?}");
 }
@@ -389,6 +402,10 @@ fn a_cut_off_session_step_is_killed_and_its_roots_replaced() {
 /// At a takeover, a `build shell` reading a root is not signalled; the former holder's
 /// step is, under its own record only.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn only_a_commands_own_container_is_signalled() {
     let method = proving();
     let dir = tempfile::tempdir().unwrap();
@@ -450,7 +467,7 @@ fn only_a_commands_own_container_is_signalled() {
     until("the record", || record_files(&root) == 1);
     holder.kill().unwrap();
     holder.wait().unwrap();
-    let t = lane(&root, method).take_over().unwrap();
+    let t = lane(&root, method).take_over(&Cancel::default()).unwrap();
     assert!(
         !alive(step_pid),
         "the former holder's step is killed: {t:?}"
@@ -527,7 +544,9 @@ fn a_reused_container_id_is_not_signalled() {
             })
             .unwrap(),
     );
-    let t = lane(&root, Method::Rlimit).take_over().unwrap();
+    let t = lane(&root, Method::Rlimit)
+        .take_over(&Cancel::default())
+        .unwrap();
     assert_eq!(t.records, 3, "{t:?}");
     assert_eq!(t.killed, 0, "{t:?}");
     assert!(alive(sid), "the unrelated process is not signalled");
@@ -541,6 +560,10 @@ fn a_reused_container_id_is_not_signalled() {
 /// runs that root's toolchain (`rustup which`), not the interrupted one. The fetch cache
 /// is another `fetch.<n>` too, and cleanup deletes the interrupted roots.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn a_takeover_during_a_toolchain_install_provisions_another_root() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builder");
@@ -575,7 +598,7 @@ fn a_takeover_during_a_toolchain_install_provisions_another_root() {
     );
 
     let successor = toolchain_lane(&root, &bin, &host, Some("1.92.0"));
-    let t = successor.take_over().unwrap();
+    let t = successor.take_over(&Cancel::default()).unwrap();
     assert!(!alive(install), "the install is killed: {t:?}");
     assert!(t.replaced && t.killed >= 1, "{t:?}");
     let toolchain = successor.toolchain_dir().unwrap();
@@ -620,6 +643,10 @@ fn a_takeover_during_a_toolchain_install_provisions_another_root() {
 /// and a base component it lacks (`rustfmt`) is added to the copy (hgl-ai#778 r3 7180
 /// F3), never to the host's.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn an_unpinned_checkout_on_a_fresh_root_uses_the_provisioned_default() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builder");
@@ -644,7 +671,7 @@ fn an_unpinned_checkout_on_a_fresh_root_uses_the_provisioned_default() {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o500)).unwrap();
     let lane = toolchain_lane(&root, &bin, &host, None);
-    let t = lane.take_over().unwrap();
+    let t = lane.take_over(&Cancel::default()).unwrap();
     assert!(t.replaced, "{t:?}");
     let toolchain = lane.toolchain_dir().unwrap();
     assert_eq!(toolchain, root.join("toolchain.2"));
@@ -738,7 +765,7 @@ fn a_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
     let (bin, host) = fake_rustup(dir.path());
     let refused = |root: &Path, default: Option<&str>| {
         let e = toolchain_lane(root, &bin, &host, default)
-            .take_over()
+            .take_over(&Cancel::default())
             .unwrap_err();
         format!("{e:?}")
     };
@@ -767,6 +794,10 @@ fn a_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
 /// with no trace of its nonce (macOS shows no other process's environment): the worker
 /// is killed before the leader is reaped, while the session id is still the leader's.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn a_session_commands_left_worker_is_killed_before_its_leader_is_reaped() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builder");
@@ -793,6 +824,10 @@ fn a_session_commands_left_worker_is_killed_before_its_leader_is_reaped() {
 /// named, before the command runs its first instruction: the gate lets it run only
 /// once its owner has recorded them.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
 fn a_session_command_runs_only_once_its_session_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("builder");
@@ -859,7 +894,9 @@ fn a_command_still_starting_is_killed_before_its_absent_cgroup_is_trusted() {
         .env(hgl_ai_cap::container::NONCE_ENV, nonce)
         .spawn()
         .unwrap();
-    let t = lane(&root, Method::Scope).take_over().unwrap();
+    let t = lane(&root, Method::Scope)
+        .take_over(&Cancel::default())
+        .unwrap();
     assert!(t.killed >= 1, "{t:?}");
     assert!(
         !t.replaced,
@@ -894,7 +931,7 @@ fn a_lane_refuses_a_writable_root_that_is_not_its_own() {
         }
         // No `cargo` where the lane looks: rustup plays no part.
         let lane = lane(&root, Method::Rlimit);
-        let e = format!("{:?}", lane.take_over().unwrap_err());
+        let e = format!("{:?}", lane.take_over(&Cancel::default()).unwrap_err());
         let why = if plant == "link" {
             "is a link"
         } else {
@@ -910,4 +947,75 @@ fn a_lane_refuses_a_writable_root_that_is_not_its_own() {
             "{kind}: nothing made through it"
         );
     }
+}
+
+/// hgl-ai#778 r3 7203: a takeover provisioning the lane's rustup home stops at a
+/// shutdown: its cancellation ends the install it waits on, and it returns at once,
+/// refused, instead of holding the service's stop for the install's whole time.
+#[test]
+fn a_takeover_stops_its_provisioning_when_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let (bin, host) = fake_rustup(dir.path());
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("install.hang"), "").unwrap();
+    let cancel = Cancel::default();
+    let taking = {
+        let (root, bin, host, cancel) = (root.clone(), bin.clone(), host.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            toolchain_lane(&root, &bin, &host, Some("1.92.0")).take_over(&cancel)
+        })
+    };
+    let install = pid_in(&root.join("install.pid"));
+    assert!(alive(install));
+    cancel.cancel();
+    until("the takeover's end", || taking.is_finished());
+    let e = format!("{:?}", taking.join().unwrap().unwrap_err());
+    assert!(e.contains("stopped"), "{e}");
+    assert!(!alive(install), "the install is stopped with it");
+    assert_eq!(record_files(&root), 0, "and its record is gone");
+}
+
+/// hgl-ai#778 r3 7203: a builder that builds no Rust (`[builder] rust = false`, the
+/// test rigs) owns and replaces its rustup home and names it to its steps, but seeds
+/// and installs nothing there, even with rustup on the host and a default installed.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "Linux: a macOS lane's step runs under the builder-step profile; its profiled cases are exec::toolchain::live::mac"
+)]
+fn a_lane_that_builds_no_rust_provisions_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let (bin, host) = fake_rustup(dir.path());
+    let installed = host.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(
+        host.join("settings.toml"),
+        "default_toolchain = \"1.91.0-x86_64-unknown-linux-gnu\"\n",
+    )
+    .unwrap();
+    let lane = toolchain_lane(&root, &bin, &host, None).rust(false);
+    let t = lane.take_over(&Cancel::default()).unwrap();
+    assert!(t.replaced, "{t:?}");
+    let toolchain = lane.toolchain_dir().unwrap();
+    assert!(toolchain.is_dir(), "owned and made");
+    assert_eq!(
+        std::fs::read_dir(&toolchain).unwrap().count(),
+        0,
+        "nothing seeded"
+    );
+    let ws = job(&lane, "20261207-000000-000011");
+    let log = dir.path().join("env.log");
+    let r = lane.run_step(
+        &ws,
+        &step("echo \"$RUSTUP_HOME\""),
+        &log,
+        &Cancel::default(),
+    );
+    assert_eq!(r.exit, Some(0), "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        toolchain.display().to_string()
+    );
 }
