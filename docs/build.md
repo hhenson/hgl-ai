@@ -130,8 +130,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   for others start in this repository's), changed by pull request. The dedicated
   lander imports changed `recipes/<repo>.toml` from the merge commit when its
   content is still on main. The landed note gives the active revision. Admins
-  can import explicitly with `hgl-ai build recipe import FILE`. Seats and builders
-  read recipes and keep `run.*`.
+  can import explicitly with `hgl-ai build recipe import FILE`. Seats read recipes and runs;
+  builders keep `run.*`, with queued records still written by the coordinator/lander paths.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and
