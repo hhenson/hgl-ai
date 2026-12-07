@@ -1779,7 +1779,7 @@ exit 1
             let default = std::env::var("RUSTUP_TOOLCHAIN")
                 .ok()
                 .filter(|t| toolchain_name_ok(t))
-                .or_else(|| host_default(&host).ok());
+                .or_else(|| super::super::host_default(&host).ok());
             let installed = default.as_deref().and_then(|d| installed_in(&host, d));
             let downloaded = toolchain
                 .join(PROVISION_LOGS)
