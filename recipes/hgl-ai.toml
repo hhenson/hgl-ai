@@ -110,10 +110,10 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "test-workspace"
-# The parallel workspace test runner: unit tests and binary-stability regression (#1335).
+# The parallel workspace test runner: unit tests, binary stability, and coloured Cargo output (#1335, #1353).
 run = """
 if [ -f ci/test_test_workspace.py ]; then
-  python3 -B -m unittest ci/test_test_workspace.py
+  CARGO_TERM_COLOR=always python3 -B -m unittest ci/test_test_workspace.py
 else
   echo 'skipped: no workspace test runner regression in this checkout'
 fi

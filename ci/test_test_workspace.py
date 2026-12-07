@@ -258,6 +258,7 @@ class TestWorkspaceCargoRegressionTest(unittest.TestCase):
                 os.environ,
                 CARGO_TARGET_DIR=str(target),
                 CARGO_BUILD_BUILD_DIR=str(inter),
+                CARGO_TERM_COLOR="never",
                 FIXTURE_FORCED="caller-value",
             )
             subprocess.run(
