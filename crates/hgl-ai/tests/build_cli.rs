@@ -88,7 +88,26 @@ struct Hub {
 }
 
 /// The built binary, its Git discovery bounded to the scratch tree.
+///
+/// Warms the binary once per test process before any caller starts a startup
+/// deadline: on macOS, launching a freshly linked binary across dozens of
+/// parallel test threads serializes in first-execution validation (hgl-ai#1305).
 fn hgl_ai() -> Command {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        let status = bin_cmd()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("warm hgl-ai binary");
+        assert!(status.success(), "warm hgl-ai --version failed: {status}");
+    });
+    bin_cmd()
+}
+
+fn bin_cmd() -> Command {
     in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")))
 }
 
@@ -1056,6 +1075,7 @@ fn turn_term_preserves_an_earlier_failure_under_contention() {
     let mut one_cpu: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     unsafe { libc::CPU_SET(cpu, &mut one_cpu) };
 
+    let _ = hgl_ai();
     let deadline = Instant::now() + Duration::from_secs(45);
     // The worker's affinity is inherited by each runner and its step processes.
     std::thread::scope(|scope| {
