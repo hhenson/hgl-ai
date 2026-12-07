@@ -11,6 +11,7 @@
 //! cwd = "."                                 # relative to the checkout
 //! env = { RUST_BACKTRACE = "0" }
 //! platforms = ["linux", "macos", "windows"] # default: all
+//! on = ["main", "release"]                  # optional build trigger selector
 //! paths = ["crates/bridge/**", "Cargo.lock"] # optional pull request filter
 //! memcap_gb = 64                            # default 32; no cap on a Windows remote
 //! address_limit = false                     # sanitizer builds: no per-process address limit
@@ -150,6 +151,16 @@ pub struct Patterns {
     pub warning: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StepTrigger {
+    Main,
+    Release,
+    PullRequest,
+    WorkflowDispatch,
+    Nightly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -161,6 +172,9 @@ pub struct Step {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platforms: Option<Vec<Platform>>,
+    /// Build triggers on which this step runs (`["main", "release"]`); default: all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Vec<StepTrigger>>,
     /// Repository-relative glob patterns for pull request builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<String>>,
@@ -364,6 +378,11 @@ impl Recipe {
                 if !env_name_ok(k) {
                     return Err(at(&format!("env name {k:?}")));
                 }
+            }
+            if let Some(on) = &s.on
+                && on.is_empty()
+            {
+                return Err(at("on must be nonempty"));
             }
             if let Some(paths) = &s.paths
                 && (paths.is_empty() || !paths.iter().all(|p| path_pattern_ok(p)))
@@ -635,5 +654,36 @@ time = "40m"
                     .contains("paths")
             );
         }
+    }
+
+    #[test]
+    fn parses_and_validates_step_on_triggers() {
+        let r = Recipe::parse(
+            r#"
+repo = "x"
+[[step]]
+name = "pkg"
+run = "true"
+on = ["main", "release"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.steps[0].on.as_deref(),
+            Some(&[StepTrigger::Main, StepTrigger::Release][..])
+        );
+        let roundtrip: Recipe = toml::from_str(&toml::to_string(&r).unwrap()).unwrap();
+        assert_eq!(roundtrip, r);
+
+        let empty = Recipe::parse("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\non = []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(empty.contains("on must be nonempty"), "{empty}");
+
+        let bogus =
+            Recipe::parse("repo = \"x\"\n[[step]]\nname = \"a\"\nrun = \"x\"\non = [\"pr\"]\n")
+                .unwrap_err()
+                .to_string();
+        assert!(bogus.contains("unknown variant"), "{bogus}");
     }
 }

@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSelection, StepStatus, StepSummary,
-    Summary, Tests,
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
 };
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
@@ -373,16 +372,14 @@ pub fn drive(
     s.total_steps = u32::try_from(planned.len()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
-    let runs_a_step = planned
-        .iter()
-        .any(|(_, sel)| *sel != Some(StepSelection::Unrelated));
+    let runs_a_step = planned.iter().any(|(_, p)| !p.is_skipped());
     // The recipe sources a step that runs needs (hgl-ai#636).
     let sources: Vec<_> = recipe
         .sources
         .iter()
         .filter(|src| {
-            planned.iter().any(|(step, sel)| {
-                *sel != Some(StepSelection::Unrelated)
+            planned.iter().any(|(step, p)| {
+                !p.is_skipped()
                     && step
                         .needs()
                         .iter()
@@ -413,7 +410,7 @@ pub fn drive(
             unreachable: false,
         };
     }
-    for (step, selection) in planned {
+    for (step, step_plan) in planned {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
             st.status = StepStatus::Stopped;
@@ -421,8 +418,9 @@ pub fn drive(
             s.steps.push(st);
             continue;
         }
-        st.selection = selection;
-        if selection == Some(StepSelection::Unrelated) {
+        st.selection = step_plan.selection;
+        st.trigger_skip = step_plan.trigger_skip;
+        if step_plan.is_skipped() {
             st.status = StepStatus::Skipped;
             s.steps.push(st);
             continue;
@@ -740,6 +738,249 @@ platforms = ["linux", "macos"]
         assert_eq!(
             why,
             "step \"help\" is not in the imported recipe r5; run `hgl-ai build recipe show demo --rev 5`; no steps for linux"
+        );
+    }
+
+    #[test]
+    fn driver_skips_main_release_only_step_on_pr_and_reports_reason() {
+        use std::collections::BTreeSet;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hgl_ai_proto::build::{BuildStatus, StepStatus, TriggerSkip, VerdictValue};
+
+        use super::{Meta, Options, Trigger};
+        use crate::exec::{
+            Cancel, CargoPaths, Checkout, Executor, HostError, Out, Prep, Probe, StepRun, StepSpec,
+            Workspace,
+        };
+
+        struct Exec(AtomicUsize);
+        impl Executor for Exec {
+            fn platform(&self) -> Platform {
+                Platform::Linux
+            }
+            fn kind(&self) -> &'static str {
+                "fake"
+            }
+            fn sdk_names(&self) -> Vec<String> {
+                Vec::new()
+            }
+            fn sdk(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn has_tool(&self, _: &str) -> Result<bool, HostError> {
+                Ok(true)
+            }
+            fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
+                unreachable!()
+            }
+            fn fetch_dependencies(
+                &self,
+                _: &Workspace,
+                _: Option<&CargoPaths>,
+                _: &[crate::recipe::Source],
+                _: &Path,
+                _: &Cancel,
+            ) -> Result<Vec<(String, String)>, String> {
+                Ok(Vec::new())
+            }
+            fn run_step(&self, _: &Workspace, _: &StepSpec, log: &Path, _: &Cancel) -> StepRun {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                std::fs::write(log, b"ok\n").unwrap();
+                StepRun {
+                    exit: Some(0),
+                    ..Default::default()
+                }
+            }
+            fn collect(
+                &self,
+                _: &Workspace,
+                _: &str,
+                _: &[String],
+                _: &[(String, String)],
+                _: &Path,
+                _: &Cancel,
+            ) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+                if args.first() == Some(&"show") {
+                    return Ok(Out {
+                        ok: true,
+                        code: Some(0),
+                        stdout: format!("{} {}\n", "a".repeat(40), "c".repeat(40)),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(Out::default())
+            }
+            fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn clean_all(&self, _: &BTreeSet<String>) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
+                Ok(Vec::new())
+            }
+            fn cargo_cache_path(&self, slot: &str) -> String {
+                slot.to_string()
+            }
+            fn cargo_cache_size(&self, _: &str) -> Result<u64, HostError> {
+                Ok(0)
+            }
+            fn remove_cargo_cache(&self, _: &str) -> Result<(), HostError> {
+                Ok(())
+            }
+            fn probe(&self, _: &[String]) -> Result<Probe, HostError> {
+                unreachable!()
+            }
+            fn shell(&self, _: &Workspace, _: &[(String, String)]) -> std::io::Result<i32> {
+                unreachable!()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "unit"
+run = "true"
+[[step]]
+name = "package-musl"
+run = "true"
+on = ["main", "release"]
+needs = ["tool:musl-gcc"]
+"#,
+        )
+        .unwrap();
+        let ws = Workspace {
+            src: tmp.path().display().to_string(),
+            build: tmp.path().display().to_string(),
+            tmp: tmp.path().display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let meta = Meta {
+            id: "20261207-180000-000001".into(),
+            repo: "demo".into(),
+            host: "lab1".into(),
+            ..Meta::default()
+        };
+
+        // PR build skips package-musl and reports "(main/release only)".
+        let exec = Exec(AtomicUsize::new(0));
+        let pr_opts = Options {
+            trigger: Trigger::PullRequest {
+                base: None,
+                full: true,
+            },
+            log_dir: tmp.path().join("pr-logs"),
+            ..Options::default()
+        };
+        let pr = super::drive(
+            &exec,
+            &ws,
+            &recipe,
+            &meta,
+            &pr_opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(exec.0.load(Ordering::SeqCst), 1);
+        assert_eq!(pr.summary.status, BuildStatus::Pass);
+        assert_eq!(pr.summary.steps[0].status, StepStatus::Pass);
+        assert_eq!(pr.summary.steps[1].status, StepStatus::Skipped);
+        assert_eq!(pr.summary.steps[1].selection, None);
+        assert_eq!(
+            pr.summary.steps[1].trigger_skip,
+            Some(TriggerSkip::MainReleaseOnly)
+        );
+        let text = crate::summary::render(&pr.summary);
+        assert!(
+            text.contains("steps: 1 passed, 0 failed, 1 skipped"),
+            "{text}"
+        );
+        assert!(
+            text.contains("skipped        - (main/release only)"),
+            "{text}"
+        );
+
+        // Main build (Trigger::Full) runs package-musl too.
+        let main_opts = Options {
+            trigger: Trigger::Full,
+            log_dir: tmp.path().join("main-logs"),
+            ..Options::default()
+        };
+        let main = super::drive(
+            &exec,
+            &ws,
+            &recipe,
+            &meta,
+            &main_opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(exec.0.load(Ordering::SeqCst), 3);
+        assert_eq!(main.summary.status, BuildStatus::Pass);
+        assert_eq!(main.summary.steps[1].status, StepStatus::Pass);
+
+        // Regression (hgl-ai#1385): a selected downstream step that is skipped because its
+        // trigger-excluded prerequisite did not run must NOT count as ran_full() / scope=full,
+        // and the verdict must list both skipped steps.
+        let dep_recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "musl"
+run = "true"
+on = ["main", "release"]
+[[step]]
+name = "package-check"
+run = "true"
+needs = ["step:musl"]
+"#,
+        )
+        .unwrap();
+        let dep_meta = Meta {
+            head: Some("a".repeat(40)),
+            base_sha: Some("b".repeat(40)),
+            ..meta
+        };
+        let dep = super::drive(
+            &exec,
+            &ws,
+            &dep_recipe,
+            &dep_meta,
+            &pr_opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(dep.summary.status, BuildStatus::Pass);
+        assert_eq!(dep.summary.steps[0].status, StepStatus::Skipped);
+        assert_eq!(
+            dep.summary.steps[0].trigger_skip,
+            Some(TriggerSkip::MainReleaseOnly)
+        );
+        assert_eq!(dep.summary.steps[1].status, StepStatus::Skipped);
+        assert_eq!(dep.summary.steps[1].trigger_skip, None);
+        assert_eq!(
+            dep.summary.steps[1].reason.as_deref(),
+            Some("needs step musl, which did not pass")
+        );
+        assert!(
+            !dep.summary.ran_full(),
+            "dependent skipped step must not produce scope=full"
+        );
+        let verdict = VerdictValue::of(&dep.summary).unwrap();
+        assert!(!verdict.full);
+        assert_eq!(
+            verdict.reason.as_deref(),
+            Some("skipped: musl, package-check")
         );
     }
 }

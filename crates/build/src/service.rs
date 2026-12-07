@@ -2010,13 +2010,18 @@ async fn execute_job(
                 }
             }
         }
+        let is_pr = job.verdict.is_some() || job.issue > 0 || job.base.is_some();
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            // A full verdict runs every step; a gate build otherwise chooses by path.
-            trigger: if job.verdict.is_some() && !job.full {
+            // Remote builder jobs carry no external workflow event or tag trigger, so they
+            // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
+            // A full PR verdict still skips main/release-only steps while running every
+            // PR-applicable step regardless of changed paths (hgl-ai#1385).
+            trigger: if is_pr {
                 driver::Trigger::PullRequest {
                     base: ws.base_sha.clone(),
+                    full: job.verdict.is_none() || job.full,
                 }
             } else {
                 driver::Trigger::Full

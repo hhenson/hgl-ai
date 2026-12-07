@@ -17,4 +17,4 @@ pub mod store;
 pub mod summary;
 pub mod worktree;
 
-pub use recipe::{Need, ParserKind, Recipe, RecipeError, Step};
+pub use recipe::{Need, ParserKind, Recipe, RecipeError, Step, StepTrigger};

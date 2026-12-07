@@ -56,6 +56,31 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- A step may set `on = ["main", "release"]` (`main`, `release`, `pull-request`,
+  `workflow-dispatch`, `nightly`) to run only for matching triggers. `main` is a build
+  of the default branch with no pull request head; `release` is the release workflow or a
+  release tag (`refs/tags/*`). Local/CI `hgl-ai build run` classifies `main`,
+  `pull-request`, `release`, `workflow-dispatch`, and `nightly` from `GITHUB_REF`,
+  `GITHUB_EVENT_NAME`, and `--pr-base`; remote builder jobs (`BuildJob`) do not carry an
+  external workflow event or tag trigger, so they classify as pull request (`verdict`,
+  `issue > 0`, or `base`) or `main` (otherwise). `release`, `workflow-dispatch`, and
+  `nightly`-only differentiation therefore applies to local/CI `hgl-ai build run`
+  invocations (`release.yml` calls `ci/release-package.sh` directly). Pull request builds
+  skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
+  `full` gate build, and full-step gate counts exclude them unless a selected downstream
+  step is skipped because its trigger-excluded prerequisite did not run (hgl-ai#1385).
+  Persisted `StepSummary` records trigger skips in an optional `trigger_skip` field
+  rather than new `StepSelection` variants so older summary readers ignore it safely.
+  Because `Step` uses `#[serde(deny_unknown_fields)]`, an older `hgl-ai` cannot parse a
+  recipe with `on`: deploy the updated binary to all builders, controller, lander, and
+  reader hosts before activating an `on` recipe on the hub. If an older lander or
+  commit-scoped hook merges a PR introducing `on` before upgrade, `repo_config::activate`
+  (`gh land`) or `hgl-ai build recipe activate` rejects `unknown field 'on'` after the
+  merge, leaving the prior hub recipe active (`gh land` returns `PARTIAL`; `build recipe
+  check` reports drift). Do not retry the partial landing or re-run `activate` until the
+  new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
+  `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
+  `hgl-ai build recipe check`.
 - A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
   Patterns are relative to the repository root. Git matches case by default.
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one

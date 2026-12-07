@@ -194,7 +194,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         if let Some(l) = &st.limit {
             let _ = write!(line, " {l} limit");
         }
-        if let Some(selection) = st.selection {
+        if let Some(skip) = st.trigger_skip {
+            let _ = write!(line, " ({})", skip.reason());
+        } else if let Some(selection) = st.selection {
             let _ = write!(line, " ({})", selection.reason());
         }
         if let Some(r) = &st.reason {

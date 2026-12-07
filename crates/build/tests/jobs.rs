@@ -1416,6 +1416,81 @@ time = "2m"
     r.stop().await;
 }
 
+/// hgl-ai#1385: a step with `on = ["main", "release"]` is skipped as main/release only on
+/// PR gate builds (including `full = true`), while a full PR gate build still records
+/// `scope=full`, and a main build (no PR head/base/verdict) selects and runs the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr_gate_builds_skip_main_release_only_steps_while_main_runs_them() {
+    use hgl_ai_proto::build::{
+        StepSelection, StepStatus, TriggerSkip, VerdictValue, VerdictWord, full_verdict_key,
+        new_build_id,
+    };
+
+    let Some(r) = Rig::start().await else { return };
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "test -f f.txt"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "package-musl"
+run = "test -f f.txt"
+on = ["main", "release"]
+paths = ["f.txt"]
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let rev = recipe_rev(&r).await;
+
+    // Ordinary PR gate build (even though paths = ["f.txt"] matches): skipped as main/release only.
+    let pr = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    send_pr(&r, &pr).await;
+    let s = r.receipt(&pr.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
+    assert_eq!(musl.status, StepStatus::Skipped);
+    assert_eq!(musl.selection, None);
+    assert_eq!(musl.trigger_skip, Some(TriggerSkip::MainReleaseOnly));
+    assert!(hgl_ai_build::summary::render(&s).contains("(main/release only)"));
+
+    // Full PR gate build: still skips package-musl, while recording scope=full.
+    let mut full_pr = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    full_pr.full = true;
+    send_pr(&r, &full_pr).await;
+    let s = r.receipt(&full_pr.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
+    assert_eq!(musl.status, StepStatus::Skipped);
+    assert_eq!(musl.selection, None);
+    assert_eq!(musl.trigger_skip, Some(TriggerSkip::MainReleaseOnly));
+    assert!(
+        s.ran_full(),
+        "main/release-only skip does not void full PR scope"
+    );
+    let key = full_verdict_key("demo", 7, mine(), &r.heads[1], &r.heads[0], rev);
+    let text = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let v = VerdictValue::parse(&text).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass, "{text}");
+    assert!(v.full, "expected scope=full on full PR verdict: {text}");
+
+    // Main build (no PR issue, no base, no verdict): runs package-musl.
+    let mut main_job = r.job(&new_build_id(), &r.heads[0]);
+    main_job.issue = 0;
+    main_job.base = None;
+    main_job.verdict = None;
+    r.send(&main_job).await;
+    let s = r.receipt(&main_job.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
+    assert_eq!(musl.status, StepStatus::Pass);
+    assert_eq!(musl.selection, Some(StepSelection::Full));
+
+    r.stop().await;
+}
+
 /// r1 on #56: build ids order nothing. A seat's bogus build, or one stamped in the future,
 /// for another pair writes another key; one for the same pair finds its `pass` final; two
 /// builds asked in the same second each keep their own; `running` is bounded.

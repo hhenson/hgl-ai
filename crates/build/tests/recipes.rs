@@ -1410,13 +1410,36 @@ fn hgl_core_conformance_execution_selection() {
 /// the build, check or package commands, and a moved pin fails this test.
 #[test]
 fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
-    use hgl_ai_build::recipe::Need;
+    use hgl_ai_build::recipe::{Need, StepTrigger};
     use hgl_ai_proto::build::Platform;
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let r =
         Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let linux_plan = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        linux_plan.len(),
+        59,
+        "59 Linux steps in recipes/hgl-ai.toml"
+    );
+    let pr_applicable: Vec<_> = linux_plan
+        .iter()
+        .filter(|step| {
+            step.on
+                .as_ref()
+                .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
+        })
+        .collect();
+    assert_eq!(
+        pr_applicable.len(),
+        58,
+        "58 applicable Linux steps for PR builds (excluding main/release-only musl)"
+    );
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(
+        s.on.as_deref(),
+        Some(&[StepTrigger::Main, StepTrigger::Release][..])
+    );
     assert_eq!(
         s.run_for(Platform::Linux).unwrap(),
         "bash ci/release-package.sh x86_64-unknown-linux-musl"
