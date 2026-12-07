@@ -2410,19 +2410,29 @@ fn seat_submits_a_recipe_build_under_its_profile() {
 
 #[test]
 fn build_watch_wrapper_omits_a_blank_watermark() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let scratch = Scratch::new("watch-watermark");
     let data = scratch.0.join("hgl-ai");
     std::fs::create_dir(&data).unwrap();
     let bin = scratch.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let stub = bin.join("hgl-ai");
-    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths = vec![bin];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let path = std::env::join_paths(paths).unwrap();
-    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/hgl-buildwatch");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stub_src = manifest_dir.join("tests/build_cli/hgl-ai-stub");
+    // Symlink a tracked, pre-existing stub and only `cat` into `bin`, then keep
+    // `PATH` restricted to `bin`: writing a fresh `#!` stub inside a multi-threaded
+    // test process lets concurrent `fork()`/`spawn()` calls inherit its write fd and
+    // fail `execve` with `ETXTBSY`, causing `dash` to fall through `PATH` to a real
+    // `hgl-ai`.
+    symlink(&stub_src, bin.join("hgl-ai")).unwrap();
+    let cat = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cat"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .expect("executable cat on PATH");
+    symlink(&cat, bin.join("cat")).unwrap();
+    let wrapper = manifest_dir.join("../../packaging/hgl-buildwatch");
     for (contents, expected) in [
         (None, "build\nwatch\n"),
         (Some(""), "build\nwatch\n"),
@@ -2438,11 +2448,16 @@ fn build_watch_wrapper_omits_a_blank_watermark() {
         }
         let output = Command::new(&wrapper)
             .env("XDG_DATA_HOME", &scratch.0)
-            .env("PATH", &path)
+            .env("PATH", &bin)
             .output()
             .unwrap();
-        assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{}",
+            text(&output)
+        );
     }
 }
 
