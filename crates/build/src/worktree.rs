@@ -72,7 +72,7 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
         "-c",
         "user.name=hgl-ai",
         "-c",
-        "user.email=hgl-ai@localhost",
+        "user.email=hgl-ai@example.invalid",
         "-c",
         "commit.gpgsign=false",
         "commit-tree",
