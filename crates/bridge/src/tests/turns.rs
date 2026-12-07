@@ -962,8 +962,36 @@ async fn a_builder_receipt_resumes_the_existing_task_session() {
         calls[1].cwd,
         h.work().join("w1/demo-7/src").display().to_string()
     );
-    assert!(calls[1].stdin.contains("Build 20261207-120000-abcdef"));
-    assert!(calls[1].stdin.contains("test: pass"));
+    assert!(calls[1].stdin.contains("build 20261207-120000-abcdef"));
+    assert!(
+        calls[1]
+            .stdin
+            .contains("steps: 1 passed, 0 failed, 0 skipped")
+    );
     assert!(!calls[1].stdin.contains("\"steps\""));
+    stop(tx, j).await;
+}
+
+/// Opted-in worktree staging is inside the real turn's writable profile roots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
+    let mut h = harness();
+    h.cfg.builder.worktree = true;
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let assigned = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
+    let root = h.root.join("work/snapshots").canonicalize().unwrap();
+    let expected = format!("\"{}\"=\"write\"", root.display());
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0].args.iter().any(|arg| arg.contains(&expected)),
+        "missing {expected}: {:?}",
+        calls[0].args
+    );
     stop(tx, j).await;
 }

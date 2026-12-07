@@ -2576,6 +2576,9 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     let token = run.grant(&dir.join("hub.token"), false).unwrap();
     run.set_env("HGL_AI_HUB_CREDENTIAL", token);
     run.set_env("CARGO_HOME", cache.join("cargo"));
+    let snapshots = dir.join("work/snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    run.grant(&snapshots, true).unwrap();
     let mut cmd = run
         .command(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
         .unwrap();
@@ -2606,6 +2609,21 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["status"], "pass");
     assert_eq!(s["requester"], "w1");
+
+    // The B2b snapshot root is outside the task directory and clone. The same seat profile
+    // permits its write once the bridge grants the provisioned directory.
+    let o = run
+        .command(Path::new("/bin/sh"))
+        .unwrap()
+        .args(["-c", "printf snapshot > \"$HGL_AI_SNAPSHOT_ROOT/probe\""])
+        .env("HGL_AI_SNAPSHOT_ROOT", &snapshots)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_to_string(snapshots.join("probe")).unwrap(),
+        "snapshot"
+    );
 }
 
 #[test]

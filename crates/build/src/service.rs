@@ -1049,6 +1049,8 @@ async fn lane_loop(
                 idle.clone(),
             );
             jobs.spawn(async move {
+                let snapshot =
+                    crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
                 let d = Arc::new(d);
                 let keep = {
                     let d = d.clone();
@@ -1083,6 +1085,7 @@ async fn lane_loop(
                 } else {
                     // Stopped by a shutdown: back to the inbox.
                     let _ = tokio::time::timeout(bounded, d.nak(Duration::from_secs(15))).await;
+                    snapshot.retain();
                 }
                 running
                     .lock()
@@ -1433,25 +1436,6 @@ enum JobOutcome {
 /// Arbitrate with cancellations before doing any checkout or executing steps.
 #[allow(clippy::too_many_arguments)]
 async fn run_job(
-    bus: &Arc<Bus>,
-    lane: &Arc<Lane>,
-    settings: &Settings,
-    job: &BuildJob,
-    cancel: &Cancel,
-    seq: u64,
-    run: &Arc<Mutex<live::Run>>,
-    enqueued: &str,
-) -> JobOutcome {
-    let snapshot = crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), job);
-    let outcome = run_job_inner(bus, lane, settings, job, cancel, seq, run, enqueued).await;
-    if matches!(outcome, JobOutcome::Retry) {
-        snapshot.retain();
-    }
-    outcome
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_job_inner(
     bus: &Arc<Bus>,
     lane: &Arc<Lane>,
     settings: &Settings,

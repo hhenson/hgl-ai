@@ -22,7 +22,7 @@ use hgl_ai_proto::build::{
     VerdictValue, VerdictWord, WORKTREE_BUILD_VERSION, check_build_id, new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
-use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
+use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, SNAPSHOTS, parse_task_dir_name};
 
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
@@ -1452,7 +1452,7 @@ fn read_task_log(
         let Some(name) = seat_name.to_str() else {
             continue;
         };
-        if [CLONES, SALVAGE].contains(&name)
+        if [CLONES, SALVAGE, SNAPSHOTS].contains(&name)
             || name.parse::<Seat>().is_err()
             || !seat.file_type().is_ok_and(|t| t.is_dir())
         {

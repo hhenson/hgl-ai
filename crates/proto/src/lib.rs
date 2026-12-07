@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 pub mod dispatch_hold;
 pub mod precheck;
 pub mod redact;
+pub mod render;
 pub mod routing;
 pub mod runbook;
 pub mod screen;

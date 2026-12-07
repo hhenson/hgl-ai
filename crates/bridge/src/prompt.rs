@@ -800,9 +800,14 @@ mod tests {
             "head": "a".repeat(40), "host": "build-1", "platform": "linux",
             "executor": "local", "status": "fail", "worktree": true,
             "started_at": "", "log_dir": "",
-            "steps": [{"name": "test", "status": "fail", "wall_ms": 1}],
+            "steps": [{"name": "test", "status": "fail", "wall_ms": 1,
+                "exit": 7, "limit": "time", "reason": "deadline", "log": "test.log"}],
+            "errors_total": 1,
             "errors": [{"step": "test", "file": "src/lib.rs", "line": 9,
                 "message": "mismatch", "count": 1, "start": 0, "end": 1}],
+            "tests": {"passed": 4, "failed": 1, "skipped": 2,
+                "failures": [{"step": "test", "name": "parser::bad",
+                    "message": "assertion", "start": 2, "end": 3}]},
         });
         let n = Note::new(
             seat("builder-build-1"),
@@ -812,9 +817,14 @@ mod tests {
         );
         let p = build(&ctx(None, &s), &[(1, 1, &n)]);
         for expected in [
-            "Build 20261207-120000-abcdef demo at aaaaaaaaaaaa on build-1 (linux): FAIL (worktree; no verdict)",
-            "test: fail",
-            "src/lib.rs:9: mismatch [test]",
+            "build 20261207-120000-abcdef demo at aaaaaaaaaaaa+worktree on build-1 (linux): FAIL in 0.0s",
+            "worktree build: the role's tree as it stands, not a pushed commit; no verdict",
+            "exit 7 time limit: deadline",
+            "steps: 0 passed, 1 failed, 0 skipped",
+            "src/lib.rs:9 mismatch  [test.log 0-1]",
+            "tests: 4 passed, 1 failed, 2 skipped",
+            "FAILED parser::bad: assertion  [test.log 2-3]",
+            "hgl-ai build log 20261207-120000-abcdef STEP|REPORT --bytes START-END",
         ] {
             assert!(p.contains(expected), "missing {expected:?} in {p}");
         }

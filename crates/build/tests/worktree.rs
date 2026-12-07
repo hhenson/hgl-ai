@@ -639,7 +639,19 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         std::io::stdin().read_exact(&mut go).unwrap();
         assert_eq!(rig.seat_state(), before, "HEAD, refs, status, stash, index");
         assert_eq!(worktree_fingerprint(&rig.seat), files_before);
-        println!("seat uid 1000: HEAD, refs, index and working files unchanged");
+        let second = hgl_ai_build::worktree::stage(
+            &rig.seat,
+            &rig.root.join("work"),
+            "20261207-120000-abcdee",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(second.source).unwrap().mode() & 0o777,
+            0o444
+        );
+        println!(
+            "seat uid 1000: existing foreign-owned snapshot root accepted; HEAD, refs, index and working files unchanged"
+        );
         return;
     }
     if std::env::var_os("HGL_TEST_TWO_UID").is_none() {
@@ -695,6 +707,12 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
     let mut builder = command("builder", 1001);
     builder.env(HEAD, &snapshot);
     let built = builder.output().unwrap();
+    let chowned = Command::new("chown")
+        .args(["0:0"])
+        .arg(root.join("work/snapshots"))
+        .status()
+        .unwrap();
+    assert!(chowned.success());
     seat.stdin.as_mut().unwrap().write_all(b"go").unwrap();
     let seated = seat.wait_with_output().unwrap();
     assert!(

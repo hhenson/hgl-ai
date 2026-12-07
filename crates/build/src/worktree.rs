@@ -25,36 +25,6 @@ impl Drop for Scratch {
     }
 }
 
-fn create_traversable(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let mut missing = Vec::new();
-    let mut current = path;
-    while !current
-        .try_exists()
-        .map_err(|e| format!("checking snapshot directory {}: {e}", current.display()))?
-    {
-        missing.push(current);
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent;
-    }
-    std::fs::create_dir_all(path)
-        .map_err(|e| format!("creating snapshot staging {}: {e}", path.display()))?;
-    for directory in missing {
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).map_err(
-            |e| {
-                format!(
-                    "making snapshot directory {} traversable: {e}",
-                    directory.display()
-                )
-            },
-        )?;
-    }
-    Ok(())
-}
-
 /// Commit `src` as it stands through a private index, then export that otherwise
 /// unreferenced commit through a temporary repository and ref. Neither the checkout's real
 /// index nor any of its refs is written.
@@ -62,15 +32,7 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     use std::os::unix::fs::PermissionsExt as _;
 
     let source = staged_path(work_root, id)?;
-    let root = source.parent().expect("the snapshot has its staging root");
-    create_traversable(root)?;
-    // Other host users traverse this directory and the builder removes a consumed bundle.
-    // The bundle itself stays unwritable by everyone, including a restrictive-umask seat.
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o777))
-        .map_err(|e| format!("setting snapshot staging permissions: {e}"))?;
-    let root = root
-        .canonicalize()
-        .map_err(|e| format!("resolving snapshot staging: {e}"))?;
+    let root = hgl_ai_tree::layout::ensure_snapshot_root(work_root).map_err(|e| e.to_string())?;
     let source = root.join(source.file_name().expect("a bundle file name"));
     let scratch = root.join(format!(".{id}.{}.tmp", std::process::id()));
     std::fs::create_dir(&scratch)
@@ -149,8 +111,8 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
     })
 }
 
-/// A terminal job removes only the exact bundle this submission path staged for its id.
-/// A retry retains it; arbitrary worktree sources supplied by other callers are never removed.
+/// A published job removes only the exact bundle this submission path staged for its id.
+/// An unpublished retry retains it; arbitrary sources supplied by other callers are never removed.
 pub struct ConsumedSnapshot(Option<PathBuf>);
 
 impl ConsumedSnapshot {
@@ -161,12 +123,15 @@ impl ConsumedSnapshot {
         if check_build_id(&job.id).is_err() {
             return Self(None);
         }
+        let Ok(root) = root.canonicalize() else {
+            return Self(None);
+        };
         let expected = root.join(format!("{}.bundle", job.id));
         Self((job.source.as_deref() == expected.to_str()).then_some(expected))
     }
 
-    pub fn retain(self) {
-        std::mem::forget(self);
+    pub fn retain(mut self) {
+        self.0 = None;
     }
 }
 
@@ -191,7 +156,7 @@ mod tests {
     #[test]
     fn terminal_cleanup_removes_only_the_jobs_own_staged_bundle() {
         let tmp = tempfile::tempdir().unwrap();
-        let job: BuildJob = serde_json::from_value(serde_json::json!({
+        let mut job: BuildJob = serde_json::from_value(serde_json::json!({
             "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
             "head": "a".repeat(40), "issue": 7, "worktree": true,
             "source": staged_path(tmp.path(), "20261207-120000-abcdef")
@@ -205,9 +170,26 @@ mod tests {
         drop(ConsumedSnapshot::of(Some(path.parent().unwrap()), &job));
         assert!(!path.exists());
 
+        let real = tmp.path().join("real");
+        let real_bundle = real.join("snapshots").join(format!("{}.bundle", job.id));
+        std::fs::create_dir_all(real_bundle.parent().unwrap()).unwrap();
+        std::fs::write(&real_bundle, b"linked").unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("alias")).unwrap();
+        job.source = Some(real_bundle.display().to_string());
+        drop(ConsumedSnapshot::of(
+            Some(&tmp.path().join("alias/snapshots")),
+            &job,
+        ));
+        assert!(!real_bundle.exists());
+        std::fs::write(&real_bundle, b"retry").unwrap();
+        ConsumedSnapshot::of(Some(&real.join("snapshots")), &job).retain();
+        assert!(
+            real_bundle.exists(),
+            "an unpublished retry keeps its source"
+        );
+
         let other = tmp.path().join("other.bundle");
         std::fs::write(&other, b"other").unwrap();
-        let mut job = job;
         job.source = Some(other.display().to_string());
         drop(ConsumedSnapshot::of(Some(tmp.path()), &job));
         assert!(other.exists());

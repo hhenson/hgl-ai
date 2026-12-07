@@ -2,56 +2,13 @@ use super::*;
 use crate::inbox_record::PendingRelease;
 use crate::turn::{Ending, Failure};
 
-/// A builder's receipt reaches a task as its concise summary, not the transport JSON.
+/// A builder's receipt reaches a task as the same bounded summary the CLI prints.
 pub(super) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
-    use hgl_ai_proto::build::Summary;
-    use std::fmt::Write as _;
-
     if note.kind != Kind::Receipt || !note.sender.as_str().starts_with("builder-") {
         return None;
     }
-    let s: Summary = serde_json::from_str(note.body.trim()).ok()?;
-    let mut out = String::new();
-    let head = s
-        .head
-        .as_deref()
-        .map(|h| format!(" at {}", &h[..h.len().min(12)]))
-        .unwrap_or_default();
-    let _ = writeln!(
-        out,
-        "Build {} {}{head} on {} ({}): {}{}",
-        s.id,
-        s.repo,
-        s.host,
-        s.platform,
-        s.status.as_str().to_uppercase(),
-        if s.worktree {
-            " (worktree; no verdict)"
-        } else {
-            ""
-        }
-    );
-    if let Some(reason) = &s.reason {
-        let _ = writeln!(out, "  {reason}");
-    }
-    for step in s.steps.iter().take(40) {
-        let _ = writeln!(out, "  {}: {}", step.name, step.status.as_str());
-    }
-    for error in s.errors.iter().take(20) {
-        let location = error
-            .file
-            .as_deref()
-            .map(|f| match error.line {
-                Some(line) => format!("{f}:{line}: "),
-                None => format!("{f}: "),
-            })
-            .unwrap_or_default();
-        let _ = writeln!(out, "  {}{} [{}]", location, error.message, error.step);
-    }
-    for failure in s.tests.failures.iter().take(20) {
-        let _ = writeln!(out, "  {}: {}", failure.name, failure.message);
-    }
-    Some(out)
+    let summary: hgl_ai_proto::build::Summary = serde_json::from_str(note.body.trim()).ok()?;
+    Some(hgl_ai_proto::render::render(&summary))
 }
 
 impl<B: BusApi> Bridge<B> {
