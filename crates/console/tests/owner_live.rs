@@ -97,6 +97,16 @@ async fn ask_answer_converse_and_refuse_forgery() {
     )
     .await
     .unwrap();
+    let question = admin.event_find(&id).await.unwrap().unwrap();
+    assert_eq!(question.kind, hgl_ai_proto::EventKind::Question);
+    assert_eq!(question.by, "claude");
+    assert_eq!(question.repo.as_deref(), Some("hgl-compiler"));
+    assert_eq!(question.task.as_ref().unwrap().issue, 980);
+    assert!(
+        !serde_json::to_string(&question)
+            .unwrap()
+            .contains("Secret context")
+    );
     until("the fold", || async {
         owner::show(&seat_bus, &id).await.unwrap()
     })

@@ -309,6 +309,9 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         }
     }
     let r = bus.send(&note).await?;
+    if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
+        bus.publish_hub_event_best_effort(&event).await;
+    }
     super::audit::note(&note);
     if ctx.json {
         println!(

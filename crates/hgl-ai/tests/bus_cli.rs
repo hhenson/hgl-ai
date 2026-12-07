@@ -502,6 +502,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             reason: None,
             state: "active".into(),
             slots: 1,
+            queue: None,
             change_slots: Vec::new(),
             busy: 0,
             free_gb: Some(500),
@@ -3149,6 +3150,79 @@ async fn route_list_and_show_filter_before_the_limit() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn note_send_publishes_one_matching_event_beside_each_decision() {
+    let Some(hub) = Hub::start("note-events") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let head = "f53393f1a64070639cdb34a8ad9ef0a752ce3101";
+    for kind in ["ready", "receipt", "blocked"] {
+        let body = if kind == "receipt" {
+            serde_json::json!({
+                "repo": "hgl-ai", "pr": 365, "head": head,
+                "main": head,
+                "reviewer": "w5", "family": "kimi", "model": "kimi-test/balanced",
+                "verdict": "clean", "evidence": "test", "limitations": "live hub"
+            })
+            .to_string()
+        } else {
+            kind.into()
+        };
+        let sent = hub
+            .cmd(&[
+                "note",
+                "send",
+                "--from",
+                "w5",
+                "--to",
+                "controller",
+                "--kind",
+                kind,
+                "--repo",
+                "hgl-ai",
+                "--issue",
+                "365",
+                "--head",
+                head,
+                "--body",
+                body.as_str(),
+            ])
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_ROLE")
+            .output()
+            .unwrap();
+        assert!(sent.status.success(), "{kind}: {}", err(&sent));
+        let events: Vec<hgl_ai_proto::Event> =
+            serde_json::from_str(&ok(&hub.run(&["--json", "event", "tail", "--kind", kind])))
+                .unwrap();
+        assert_eq!(events.len(), 1, "{kind}");
+        let event = &events[0];
+        assert_eq!(event.by, "w5");
+        assert_eq!(event.repo.as_deref(), Some("hgl-ai"));
+        assert_eq!(event.commit.as_deref(), Some(head));
+        assert_eq!(event.pr, (kind != "blocked").then_some(365));
+        assert_eq!(event.task.as_ref().unwrap().issue, 365);
+    }
+    let refused = hub.run(&[
+        "note",
+        "send",
+        "--from",
+        "w5",
+        "--to",
+        "controller",
+        "--kind",
+        "ready",
+        "--body",
+        "missing head",
+    ]);
+    assert!(!refused.status.success());
+    let all: Vec<hgl_ai_proto::Event> =
+        serde_json::from_str(&ok(&hub.run(&["--json", "event", "tail"]))).unwrap();
+    assert_eq!(all.len(), 3, "no event without its confirmed note");
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn event_tail_lists_newest_events_and_filters_by_kind() {
     let Some(hub) = Hub::start("event") else {
         return;
@@ -3163,12 +3237,15 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         kind,
         repo: Some("hgl-ai".into()),
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        pr: None,
         task: None,
         note: None,
         ending: None,
         progress: None,
         retry: None,
         tick: None,
+        usage: None,
+        refusal: None,
     };
     bus.publish_hub_event(&event("one", hgl_ai_proto::EventKind::Ready))
         .await

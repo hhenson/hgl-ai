@@ -2550,6 +2550,9 @@ async fn ensure_landing_acked(
     n.branch = branch;
     n.validate().map_err(|e| other(e.to_string()))?;
     bus.send(&n).await?;
+    if let Some(event) = hgl_ai_proto::Event::for_note(&n) {
+        bus.publish_hub_event_best_effort(&event).await;
+    }
     Ok(())
 }
 

@@ -254,7 +254,13 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         .as_deref()
         .map(|h| format!(" at {}", &h[..h.len().min(12)]))
         .unwrap_or_default();
-    let dirty = if s.dirty { "+changes" } else { "" };
+    let dirty = if s.worktree {
+        "+worktree"
+    } else if s.dirty {
+        "+changes"
+    } else {
+        ""
+    };
     let base = s
         .base
         .as_deref()
@@ -288,6 +294,14 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             o.push_str("  cold: from scratch, without using the change's warm slot\n");
         }
         None => {}
+    }
+    if s.worktree {
+        o.push_str(
+            "  worktree build: the role's tree as it stands, not a pushed commit; no verdict\n",
+        );
+    }
+    if let Some(q) = s.queued_ms {
+        let _ = writeln!(o, "  queued {} before it started", ms(q));
     }
     if let Some(r) = &s.reason {
         let _ = writeln!(o, "  {}", cut(r, width));
@@ -442,6 +456,8 @@ pub(crate) mod tests {
         Summary {
             builder_job: false,
             slot: None,
+            worktree: false,
+            queued_ms: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -585,5 +601,36 @@ pub(crate) mod tests {
         assert!(crate::store::receipt_body(&s).contains(r#""slot":"cold""#));
         s.slot = Some(SlotUse::Warm);
         assert!(render(&s).contains("\n  warm: in the change's build slot\n"));
+    }
+
+    /// hgl-ai#1321: a worktree build is marked in the text and the JSON, and says how long
+    /// it queued; a pushed build says neither.
+    #[test]
+    fn a_worktree_build_is_marked_and_says_its_queue_time() {
+        let mut s = sample();
+        let plain = render(&s);
+        assert!(
+            !plain.contains("worktree") && !plain.contains("queued"),
+            "{plain}"
+        );
+        assert!(!crate::store::receipt_body(&s).contains("worktree"));
+        s.worktree = true;
+        s.dirty = true;
+        s.queued_ms = Some(12_500);
+        let text = render(&s);
+        let first = text.lines().next().unwrap();
+        assert!(first.contains("+worktree on "), "{first}");
+        assert!(!first.contains("+changes"), "{first}");
+        assert!(text.contains("\n  worktree build: "), "{text}");
+        assert!(text.contains("no verdict"), "{text}");
+        assert!(
+            text.contains("\n  queued 12s before it started\n"),
+            "{text}"
+        );
+        let body = crate::store::receipt_body(&s);
+        assert!(
+            body.contains(r#""worktree":true"#) && body.contains(r#""queued_ms":12500"#),
+            "{body}"
+        );
     }
 }

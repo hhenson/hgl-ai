@@ -467,6 +467,9 @@ impl HostOps for Local {
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
         std::fs::create_dir_all(path).map_err(|e| HostError::Failed(format!("{path}: {e}")))
     }
+    fn worktree_source(&self, source: &str) -> Result<String, HostError> {
+        worktree_source(source).map_err(HostError::Failed)
+    }
     fn remove(&self, path: &str) -> Result<(), HostError> {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -477,6 +480,67 @@ impl HostOps for Local {
                 .map_err(|e| HostError::Failed(format!("removing {path}: {e}"))),
         }
     }
+}
+
+/// Largest bundle a worktree job may name.
+const MAX_BUNDLE_BYTES: u64 = 4 << 30;
+
+/// A worktree job's host-local source (hgl-ai#1321), checked before git reads it: no
+/// component of the path is a link (a link could lead where the requester did not mean to
+/// read), and it is a git directory (itself, or the `.git` of a worktree root) or a
+/// `.bundle` file of git's own format. Returns the path git is handed. It reads nothing from
+/// the source, and the later fetch writes nothing in it.
+pub(crate) fn worktree_source(source: &str) -> Result<String, String> {
+    hgl_ai_proto::build::check_worktree_source(source).map_err(|e| e.to_string())?;
+    let bad = |why: &str| format!("worktree source {source}: {why}");
+    let mut walked = PathBuf::new();
+    for part in Path::new(source).components() {
+        walked.push(part);
+        if matches!(part, std::path::Component::Normal(_)) {
+            let m = std::fs::symlink_metadata(&walked).map_err(|e| bad(&e.to_string()))?;
+            if m.file_type().is_symlink() {
+                return Err(bad("the path passes through a link"));
+            }
+        }
+    }
+    let plain = |p: &Path, dir: bool| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| {
+            !m.file_type().is_symlink() && if dir { m.is_dir() } else { m.is_file() }
+        })
+    };
+    let git_dir = |p: &Path| plain(&p.join("HEAD"), false) && plain(&p.join("objects"), true);
+    let path = Path::new(source);
+    if plain(path, true) {
+        let dot_git = path.join(".git");
+        let dir = if git_dir(path) {
+            path.to_path_buf()
+        } else if plain(&dot_git, true) && git_dir(&dot_git) {
+            dot_git
+        } else {
+            return Err(bad("not a git directory"));
+        };
+        return Ok(dir.display().to_string());
+    }
+    if plain(path, false) && source.ends_with(".bundle") {
+        use std::io::Read;
+        let len = std::fs::metadata(path)
+            .map_err(|e| bad(&e.to_string()))?
+            .len();
+        if len > MAX_BUNDLE_BYTES {
+            return Err(bad("the bundle is too large"));
+        }
+        let mut magic = [0u8; 16];
+        let read = std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok();
+        if !read
+            || !(magic.starts_with(b"# v2 git bundle") || magic.starts_with(b"# v3 git bundle"))
+        {
+            return Err(bad("not a git bundle"));
+        }
+        return Ok(source.to_string());
+    }
+    Err(bad("not a git directory or a bundle file"))
 }
 
 /// Inspect only complete lines at the end of a failed profiled step.
@@ -1318,5 +1382,103 @@ touch "$TMPDIR/proof""#
         assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
         assert!(!message.contains(&secret) && !message.contains('\x1b'));
         assert!(message.len() < 420);
+    }
+
+    /// hgl-ai#1321: a worktree job reads a git directory (itself, or a worktree root's
+    /// `.git`) or a git bundle; never a path through a link, a file of another kind, a
+    /// path that is no host path, or a bundle of another format.
+    #[test]
+    fn a_worktree_source_is_a_plain_git_directory_or_bundle() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let at = |rel: &str| root.join(rel).display().to_string();
+        let git_dir = |rel: &str| {
+            let d = root.join(rel);
+            std::fs::create_dir_all(d.join("objects")).unwrap();
+            std::fs::write(d.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            d
+        };
+        // A bare git directory, and the  of a worktree root named by the root.
+        let bare = git_dir("snap.git");
+        assert_eq!(
+            worktree_source(&at("snap.git")).unwrap(),
+            bare.display().to_string()
+        );
+        let dot_git = git_dir("tree/.git");
+        assert_eq!(
+            worktree_source(&at("tree")).unwrap(),
+            dot_git.display().to_string()
+        );
+        // A bundle file of git's own format, whatever its size within the bound.
+        std::fs::write(root.join("s.bundle"), "# v3 git bundle\n\n").unwrap();
+        std::fs::write(root.join("v2.bundle"), "# v2 git bundle\n\n").unwrap();
+        assert_eq!(worktree_source(&at("s.bundle")).unwrap(), at("s.bundle"));
+        worktree_source(&at("v2.bundle")).unwrap();
+        // Not a bundle: another format, a short file, another name.
+        std::fs::write(root.join("x.bundle"), "#!/bin/sh\nid\n").unwrap();
+        std::fs::write(root.join("short.bundle"), "# v2").unwrap();
+        std::fs::write(root.join("s.txt"), "# v3 git bundle\n\n").unwrap();
+        for bad in ["x.bundle", "short.bundle", "s.txt"] {
+            assert!(worktree_source(&at(bad)).is_err(), "{bad}");
+        }
+        // A directory that is no git directory, a missing path, a refused form.
+        std::fs::create_dir(root.join("plain")).unwrap();
+        for bad in [
+            at("plain"),
+            at("missing"),
+            "relative".into(),
+            "/a/../b".into(),
+        ] {
+            assert!(worktree_source(&bad).is_err(), "{bad}");
+        }
+        // A git directory missing its objects, or whose  is a directory.
+        std::fs::create_dir_all(root.join("half.git")).unwrap();
+        std::fs::write(root.join("half.git/HEAD"), "x").unwrap();
+        std::fs::create_dir_all(root.join("odd.git/HEAD")).unwrap();
+        std::fs::create_dir_all(root.join("odd.git/objects")).unwrap();
+        for bad in ["half.git", "odd.git"] {
+            assert!(worktree_source(&at(bad)).is_err(), "{bad}");
+        }
+    }
+
+    /// hgl-ai#1321: no link on the way to a worktree source is followed (a link could lead
+    /// to a repository the requester may not name), at any component and at the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_source_through_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let real = root.join("real.git");
+        std::fs::create_dir_all(real.join("objects")).unwrap();
+        std::fs::write(real.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join("r.bundle"), "# v2 git bundle\n\n").unwrap();
+        let other = root.join("other");
+        std::fs::create_dir(&other).unwrap();
+        worktree_source(&real.display().to_string()).unwrap();
+        // The end of the path is a link, to a directory or a file.
+        symlink(&real, root.join("to-dir.git")).unwrap();
+        symlink(root.join("r.bundle"), root.join("to-file.bundle")).unwrap();
+        // A middle component is a link.
+        symlink(&root, other.join("up")).unwrap();
+        // The parts of a git directory are links.
+        let hollow = root.join("hollow.git");
+        std::fs::create_dir(&hollow).unwrap();
+        symlink(real.join("HEAD"), hollow.join("HEAD")).unwrap();
+        symlink(real.join("objects"), hollow.join("objects")).unwrap();
+        for bad in [
+            root.join("to-dir.git"),
+            root.join("to-file.bundle"),
+            other.join("up/real.git"),
+            hollow,
+        ] {
+            let e = worktree_source(&bad.display().to_string()).unwrap_err();
+            assert!(e.contains("worktree source"), "{e}");
+        }
+        // A worktree root whose  is a link to a repository elsewhere.
+        let tree = root.join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        symlink(&real, tree.join(".git")).unwrap();
+        assert!(worktree_source(&tree.display().to_string()).is_err());
     }
 }

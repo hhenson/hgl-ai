@@ -112,6 +112,16 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     /// id, so a retried publish is dropped.
     fn publish_event(&self, event: &hgl_ai_proto::Event)
     -> impl Future<Output = Result<()>> + Send;
+    fn publish_event_best_effort(
+        &self,
+        event: hgl_ai_proto::Event,
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            if let Err(e) = self.publish_event(&event).await {
+                hgl_ai_bus::event_publish_failed(&event, &e);
+            }
+        }
+    }
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     /// Write one `HGL_STATE` key (the controller's failed-event cursor).
     fn state_put(&self, key: &str, value: &str) -> impl Future<Output = Result<()>> + Send;

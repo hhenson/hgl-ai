@@ -1319,8 +1319,10 @@ impl BusApi for FakeBus {
         g(&self.0.turns).push(rec.clone());
         Ok(())
     }
-    async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {
+    async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
         g(&self.0.quota_refusals).push(event.clone());
+        self.publish_event_best_effort(hgl_ai_proto::Event::for_refusal(turn_id, event))
+            .await;
         Ok(())
     }
     async fn lock_acquire(&self, name: &str, holder: &str) -> Result<FakeLease> {

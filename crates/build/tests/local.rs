@@ -64,6 +64,7 @@ fn concurrent_checkouts_share_a_clone() {
                         issue: 0,
                         shell: false,
                         slot: None,
+                        worktree: None,
                     };
                     let ws = ex.prepare(&c).map_err(|e| format!("{e:?}"))?;
                     assert!(Path::new(&ws.src).join("f.txt").is_file());
@@ -108,6 +109,7 @@ fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
         issue: 0,
         shell: false,
         slot: None,
+        worktree: None,
     };
     let ws = ex.prepare(&checkout("20261206-120000-000001")).unwrap();
     ex.cleanup(&ws).unwrap();
@@ -1040,6 +1042,7 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         issue: 0,
         shell: false,
         slot: None,
+        worktree: None,
     };
     assert!(
         matches!(remote.prepare(&checkout), Err(Prep::NotRun(reason)) if reason.contains("native macOS"))

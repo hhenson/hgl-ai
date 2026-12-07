@@ -44,6 +44,61 @@ fn config_file(blob: char, text: &str) -> String {
 }
 
 #[tokio::test]
+async fn landed_notes_publish_one_merge_event_with_the_real_task() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let seats = vec![Seat::new("w1").unwrap(), Seat::new("w2").unwrap()];
+    for _ in 0..2 {
+        land::send_landed(
+            &s,
+            &b,
+            "alpha",
+            7,
+            980,
+            HEAD,
+            "work",
+            MERGE,
+            "landed",
+            &seats,
+            "20261207T010000Z",
+        )
+        .await
+        .unwrap();
+    }
+    let notes = b
+        .read_notes(
+            &[seats[0].clone(), seats[1].clone(), Seat::broadcast()],
+            1,
+            20,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        notes.len(),
+        4,
+        "two authors, task broadcast, review cleanup"
+    );
+    let events = b
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Merged.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "one merge, including its retry");
+    let event: hgl_ai_proto::Event = serde_json::from_slice(&events[0].payload).unwrap();
+    assert_eq!(event.pr, Some(7));
+    assert_eq!(event.task.as_ref().unwrap().issue, 980);
+    assert_eq!(event.repo.as_deref(), Some("alpha"));
+    assert_eq!(event.commit.as_deref(), Some(HEAD));
+    assert_eq!(event.by, s.controller.as_str());
+}
+
+#[tokio::test]
 async fn landing_imports_merged_configuration_once_across_restart() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

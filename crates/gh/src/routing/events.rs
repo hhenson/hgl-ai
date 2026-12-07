@@ -16,12 +16,29 @@ fn safe_repo(repo: &str) -> String {
     }
 }
 
+fn decision_event(event: &RoutingEvent) -> hgl_ai_proto::Event {
+    let mut sidecar = hgl_ai_proto::Event::new(
+        event.id.clone(),
+        event.at.clone(),
+        event.by.clone(),
+        hgl_ai_proto::EventKind::DecisionRouting,
+    );
+    sidecar.repo = Some(event.task.repo.clone());
+    sidecar.task = (event.task.issue > 0).then(|| hgl_ai_proto::EventTask {
+        repo: event.task.repo.clone(),
+        issue: event.task.issue,
+    });
+    sidecar
+}
+
 async fn publish(bus: &Bus, lease: &LandLock, event: &RoutingEvent) -> Result<()> {
     let token = hgl_ai_proto::routing::repo_token(&event.task.repo).expect("validated repository");
     let subject = format!("{ROUTING_PREFIX}.{token}.{}", event.task.issue);
     let payload = serde_json::to_vec(event).expect("event encodes");
     lease.confirm("routing").await?;
     bus.publish_routing(&subject, &payload, &event.id).await?;
+    bus.publish_hub_event_best_effort(&decision_event(event))
+        .await;
     Ok(())
 }
 
@@ -139,4 +156,48 @@ pub(super) fn record<'a>(
         event.id = format!("route-{:x}", Sha256::digest(key));
         publish(bus, lease, &event).await
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_routing_sidecar_keeps_the_decision_identity_but_no_recipient() {
+        let decision = RoutingEvent {
+            id: "route-1".into(),
+            at: "20261205T041100Z".into(),
+            task: TaskKey {
+                repo: "hgl-ai".into(),
+                issue: 365,
+            },
+            trigger: 12,
+            rule: "ready".into(),
+            action: "review".into(),
+            to: Some("r1".into()),
+            reason: "ready for review".into(),
+            candidates: vec![],
+            state: "applied".into(),
+            by: "coord".into(),
+            supersedes: None,
+        };
+        let event = decision_event(&decision);
+        assert_eq!(event.id, decision.id);
+        assert_eq!(event.at, decision.at);
+        assert_eq!(event.by, decision.by);
+        assert_eq!(event.repo.as_deref(), Some("hgl-ai"));
+        assert_eq!(event.task.as_ref().unwrap().issue, 365);
+        assert!(!serde_json::to_string(&event).unwrap().contains("r1"));
+        event.check().unwrap();
+
+        let without_issue = decision_event(&RoutingEvent {
+            task: TaskKey {
+                repo: "hgl-ai".into(),
+                issue: 0,
+            },
+            ..decision
+        });
+        assert_eq!(without_issue.task, None);
+        without_issue.check().unwrap();
+    }
 }

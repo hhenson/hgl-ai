@@ -18,8 +18,8 @@ use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::bot::{self, BotView, Comment, state_records};
 use crate::exec::{self, Gh};
+use crate::forge::Comment;
 use crate::{Error, Result, Settings, invalid, io_err, short};
 
 /// The release targets, as in `hgl-ai-YEAR.MONTH.COUNT-<target>.tar.gz`.
@@ -224,18 +224,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-/// The bot's word on `sha`: `Some(true)` clean, `Some(false)` findings, `None` not yet.
-pub fn review_of(comments: &[Comment], bot_login: &str, sha: &str) -> Option<bool> {
-    let v = BotView::of(bot_login, comments, &[]);
-    if v.clean_on(sha) {
-        return Some(true);
-    }
-    let findings = v
-        .comments
-        .iter()
-        .flat_map(|c| state_records(&c.body))
-        .any(|r| r.commit_sha.as_deref() == Some(sha) && r.has_any_findings == Some(true));
-    if findings { Some(false) } else { None }
+/// Review-bot reader and request phrase used by [`release`].
+pub trait ReviewBot {
+    /// The bot's word on `sha`: `Some(true)` clean, `Some(false)` findings, `None` not yet.
+    fn review_of(&self, comments: &[Comment], bot_login: &str, sha: &str) -> Option<bool>;
+
+    /// The phrase appended to a pull request comment to ask the bot for a review.
+    fn request_phrase(&self) -> &'static str;
 }
 
 #[derive(Debug, Clone)]
@@ -295,9 +290,10 @@ fn args(v: &[&str]) -> Vec<String> {
 }
 
 /// The bottle flow for `version` of the tap's formula.
-pub async fn release<G: Gh>(
+pub async fn release<G: Gh, B: ReviewBot>(
     gh: &G,
     s: &Settings,
+    bot: &B,
     version: &str,
     o: &TapOpts,
 ) -> Result<TapOutcome> {
@@ -347,7 +343,7 @@ pub async fn release<G: Gh>(
             )
             .await?;
             let comments: Vec<Comment> = list.iter().map(Comment::from_rest).collect();
-            match review_of(&comments, &s.review_bot, &sha) {
+            match bot.review_of(&comments, &s.review_bot, &sha) {
                 Some(true) => break,
                 Some(false) => return stop(format!("the bot has findings on {}", short(&sha))),
                 None if o.dry_run || Instant::now() >= deadline => {
@@ -415,7 +411,7 @@ pub async fn release<G: Gh>(
                 let created = r
                     .get("created_at")
                     .and_then(Value::as_str)
-                    .and_then(crate::table::parse_time)?;
+                    .and_then(crate::forge::types::parse_time)?;
                 if created >= started {
                     r.get("id").and_then(Value::as_u64)
                 } else {
@@ -555,7 +551,7 @@ pub async fn release<G: Gh>(
     );
     if !s.review_bot.is_empty() {
         body.push_str("\n\n");
-        body.push_str(bot::REQUEST);
+        body.push_str(bot.request_phrase());
     }
     exec::write(
         gh,
@@ -573,7 +569,7 @@ pub async fn release<G: Gh>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{fixture, json};
+    use crate::testutil::fixture;
 
     fn sums() -> BTreeMap<String, String> {
         [
@@ -701,38 +697,16 @@ mod tests {
         assert!(check(&foreign, Some(good)).is_err());
     }
 
-    #[test]
-    fn review_before_the_bottle() {
-        let c: Vec<Comment> = json("comments-clean.json")
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Comment::from_rest)
-            .collect();
-        let bot = "chatgpt-codex-connector";
-        assert_eq!(
-            review_of(&c, bot, "1f461fa77bba922fe81383df4c475feb58b7c233"),
-            Some(true)
-        );
-        assert_eq!(review_of(&c, bot, &"0".repeat(40)), None);
-        let f: Vec<Comment> = json("comments-running.json")
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(Comment::from_rest)
-            .collect();
-        assert_eq!(
-            review_of(&f, bot, "9a8b7c6d5e4f30211203f4e5d6c7b8a9a0b1c2d3"),
-            None
-        );
-        let mut g = f.clone();
-        g[1].body = g[1]
-            .body
-            .replace("\"has_any_findings\":null", "\"has_any_findings\":true");
-        assert_eq!(
-            review_of(&g, bot, "9a8b7c6d5e4f30211203f4e5d6c7b8a9a0b1c2d3"),
-            Some(false)
-        );
+    struct StubBot(Option<bool>);
+
+    impl ReviewBot for StubBot {
+        fn review_of(&self, _comments: &[Comment], _bot_login: &str, _sha: &str) -> Option<bool> {
+            self.0
+        }
+
+        fn request_phrase(&self) -> &'static str {
+            "request-review"
+        }
     }
 
     #[tokio::test]
@@ -747,16 +721,34 @@ mod tests {
             dry_run: true,
             ..TapOpts::default()
         };
-        let r = release(&tap, &s, "0.2.12", &o).await.unwrap();
+        let r = release(&tap, &s, &StubBot(Some(true)), "0.2.12", &o)
+            .await
+            .unwrap();
         assert!(
             matches!(&r, TapOutcome::Would(w) if w.contains("homebrew-bottle.yml") && w.contains("hgl-0.2.12.arm64_tahoe.bottle.tar.gz")),
             "{r:?}"
+        );
+        let findings = release(&tap, &s, &StubBot(Some(false)), "0.2.12", &o)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&findings, TapOutcome::Stop(w) if w.contains("findings")),
+            "{findings:?}"
+        );
+        let pending = release(&tap, &s, &StubBot(None), "0.2.12", &o)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&pending, TapOutcome::Stop(w) if w.contains("no clean review")),
+            "{pending:?}"
         );
         let none = crate::exec::ReadOnly(
             crate::exec::fake::FakeGh::default().on("pulls?state=open", "[]"),
         );
         assert!(matches!(
-            release(&none, &s, "0.2.12", &o).await.unwrap(),
+            release(&none, &s, &StubBot(Some(true)), "0.2.12", &o)
+                .await
+                .unwrap(),
             TapOutcome::Stop(_)
         ));
     }

@@ -785,8 +785,8 @@ pub fn receipt_body(s: &Summary) -> String {
     }
 }
 
-/// Send the receipt of `s` from `from` to `to`. A summary without a full head cannot be
-/// a receipt (PROTO-10) and is not sent.
+/// Send a local run's receipt of `s` from `from` to `to`, without attempting a builder-only
+/// hub event. A summary without a full head cannot be a receipt (PROTO-10) and is not sent.
 pub async fn send_receipt(
     bus: &Bus,
     from: &Seat,
@@ -794,7 +794,7 @@ pub async fn send_receipt(
     s: &Summary,
     issue: u64,
 ) -> Result<(), StoreError> {
-    publish_receipt(bus, from, to, s, issue, None).await
+    publish_receipt_inner(bus, from, to, s, issue, None, false).await
 }
 
 /// The build-note sequence is the delivery generation, independent of which
@@ -811,6 +811,13 @@ impl ReceiptGeneration {
         match self {
             Self::Delivery(seq) => format!("build-receipt-{seq}-{to}"),
             Self::Expired(seq) => format!("build-expired-{seq}-{to}"),
+        }
+    }
+
+    fn event_id(self) -> String {
+        match self {
+            Self::Delivery(seq) => format!("build-receipt-{seq}"),
+            Self::Expired(seq) => format!("build-expired-{seq}"),
         }
     }
 
@@ -875,6 +882,39 @@ pub fn current_receipt(
     }
 }
 
+/// One event per build, with no recipient in its identity: reply and notify deduplicate.
+/// None for a worktree build that ran (hgl-ai#1321): it gives no verdict, so no verdict
+/// event may say it did; the receipt note still reaches its requester. One that did not
+/// run is a fact about the builder, as for any build, and publishes as `not-run`.
+fn build_event(
+    note: &Note,
+    summary: &Summary,
+    generation: Option<ReceiptGeneration>,
+) -> Option<hgl_ai_proto::Event> {
+    if summary.worktree && summary.status != BuildStatus::NotRun {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+
+    let mut event = hgl_ai_proto::Event::for_note(note).expect("a build receipt has an event");
+    event.id = generation.map_or_else(
+        || {
+            format!(
+                "build-{}",
+                &hex::encode(Sha256::digest(summary.id.as_bytes()))[..24]
+            )
+        },
+        ReceiptGeneration::event_id,
+    );
+    event.kind = if summary.status == BuildStatus::NotRun {
+        hgl_ai_proto::EventKind::NotRun
+    } else {
+        hgl_ai_proto::EventKind::Verdict
+    };
+    event.progress = Some(summary.id.clone());
+    Some(event)
+}
+
 /// A durable receipt identity shared by the executing builder and expiry recovery.
 pub async fn publish_receipt(
     bus: &Bus,
@@ -883,6 +923,19 @@ pub async fn publish_receipt(
     s: &Summary,
     issue: u64,
     generation: Option<ReceiptGeneration>,
+) -> Result<(), StoreError> {
+    publish_receipt_inner(bus, from, to, s, issue, generation, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_receipt_inner(
+    bus: &Bus,
+    from: &Seat,
+    to: &Seat,
+    s: &Summary,
+    issue: u64,
+    generation: Option<ReceiptGeneration>,
+    sidecar: bool,
 ) -> Result<(), StoreError> {
     let Some(head) = s
         .head
@@ -899,17 +952,20 @@ pub async fn publish_receipt(
     n.head = Some(head);
     n.base = s.base.clone();
     n.issue = issue;
+    let msg_id = generation.map_or_else(|| n.msg_id(), |generation| generation.message_id(to));
     if let Some(generation) = generation {
-        let id = generation.message_id(to);
         if bus
-            .retained_note(Some(to), generation.sequence(), &id)
+            .retained_note(Some(to), generation.sequence(), &msg_id)
             .await?
             .is_none()
         {
-            bus.send_with_id(&n, &id).await?;
+            bus.send_with_id(&n, &msg_id).await?;
         }
     } else {
         bus.send(&n).await?;
+    }
+    if sidecar && let Some(event) = build_event(&n, s, generation) {
+        bus.publish_hub_event_best_effort(&event).await;
     }
     Ok(())
 }
@@ -990,5 +1046,93 @@ mod tests {
         write_builder_final(dir.path(), &s, 12).unwrap();
         assert!(saved_builder_result(dir.path(), &s.id, Some(12)).is_some());
         assert!(saved_builder_result(dir.path(), &s.id, Some(18)).is_none());
+    }
+
+    #[test]
+    fn build_receipts_map_to_verdict_and_not_run_events() {
+        let mut note = Note::new(
+            Seat::new("builder-test").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Receipt,
+            "result",
+        );
+        note.created_at = "20261205T041100Z".into();
+        note.repo = Some("hgl-ai".into());
+        note.issue = 365;
+        note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+        let mut summary: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "build-1", "repo": "hgl-ai", "host": "builder-test",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261205T041000Z", "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        for (status, kind) in [
+            (BuildStatus::Pass, hgl_ai_proto::EventKind::Verdict),
+            (BuildStatus::Fail, hgl_ai_proto::EventKind::Verdict),
+            (BuildStatus::NotRun, hgl_ai_proto::EventKind::NotRun),
+        ] {
+            summary.status = status;
+            let event =
+                build_event(&note, &summary, Some(ReceiptGeneration::Delivery(12))).unwrap();
+            assert_eq!(event.kind, kind);
+            assert_eq!(event.id, "build-receipt-12");
+            assert_eq!(event.commit, note.head);
+            assert_eq!(event.pr, Some(365));
+            assert_eq!(event.task.as_ref().unwrap().issue, 365);
+            assert_eq!(event.progress.as_deref(), Some("build-1"));
+            event.check().unwrap();
+        }
+        let mut notify = note.clone();
+        notify.recipient = Seat::new("w5").unwrap();
+        assert_eq!(
+            build_event(&note, &summary, Some(ReceiptGeneration::Delivery(12)))
+                .unwrap()
+                .id,
+            build_event(&notify, &summary, Some(ReceiptGeneration::Delivery(12)))
+                .unwrap()
+                .id
+        );
+        assert_eq!(
+            build_event(&note, &summary, None).unwrap().id,
+            build_event(&notify, &summary, None).unwrap().id
+        );
+    }
+
+    /// hgl-ai#1321: a worktree build that ran gives no verdict, so it publishes no
+    /// verdict event, whatever its status; one that did not run is still a `not-run`.
+    #[test]
+    fn a_worktree_build_publishes_no_verdict_event() {
+        let mut note = Note::new(
+            Seat::new("builder-test").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Receipt,
+            "result",
+        );
+        note.repo = Some("hgl-ai".into());
+        note.issue = 365;
+        note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+        let mut summary: Summary = serde_json::from_value(serde_json::json!({
+            "v": 3, "id": "build-1", "repo": "hgl-ai", "host": "builder-test",
+            "platform": "linux", "executor": "local", "status": "pass",
+            "started_at": "20261205T041000Z", "log_dir": "", "steps": [],
+            "worktree": true
+        }))
+        .unwrap();
+        for status in [BuildStatus::Pass, BuildStatus::Fail, BuildStatus::Stopped] {
+            summary.status = status;
+            for generation in [None, Some(ReceiptGeneration::Delivery(12))] {
+                assert!(
+                    build_event(&note, &summary, generation).is_none(),
+                    "{status}"
+                );
+            }
+        }
+        summary.status = BuildStatus::NotRun;
+        let event = build_event(&note, &summary, None).unwrap();
+        assert_eq!(event.kind, hgl_ai_proto::EventKind::NotRun);
+        summary.worktree = false;
+        summary.status = BuildStatus::Pass;
+        let event = build_event(&note, &summary, None).unwrap();
+        assert_eq!(event.kind, hgl_ai_proto::EventKind::Verdict);
     }
 }

@@ -213,6 +213,8 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
             recipe_rev: None,
             keep_going: false,
             cold: false,
+            worktree: false,
+            source: None,
             verdict: Some("macos".into()),
             full: false,
             reply_to: reply.clone(),

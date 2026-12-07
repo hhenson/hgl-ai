@@ -12,9 +12,8 @@
 #![cfg(feature = "integration-tests")]
 
 use std::collections::BTreeMap;
-use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,11 +34,53 @@ use hgl_ai_proto::{
 
 use hgl_ai_test_hub::{HubOptions, TestHub, on_path};
 
-struct Running(Child);
+const FORGEJO_START_TIMEOUT: Duration = Duration::from_secs(90);
+const FORGEJO_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const DIAGNOSTIC_TAIL_BYTES: usize = 4096;
+
+struct Running {
+    child: Child,
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+}
+
+impl Running {
+    fn diagnostics(&mut self) -> String {
+        let status = match self.child.try_wait() {
+            Ok(Some(s)) => format!("exited ({s})"),
+            Ok(None) => "still running".to_string(),
+            Err(e) => format!("try_wait error: {e}"),
+        };
+        let stdout = read_tail(&self.stdout_path, DIAGNOSTIC_TAIL_BYTES);
+        let stderr = read_tail(&self.stderr_path, DIAGNOSTIC_TAIL_BYTES);
+        format!(
+            "forgejo process: {status}\n--- forgejo stdout ---\n{stdout}\n--- forgejo stderr ---\n{stderr}"
+        )
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return "<unavailable>".to_string();
+    };
+    let tail = if bytes.len() > max_bytes {
+        &bytes[bytes.len() - max_bytes..]
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(tail);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        "<empty>".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -170,24 +211,96 @@ fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap().trim().to_string()
 }
 
-fn start_forgejo(bin: &Path, data: &Path, port: u16, ini_path: &str) -> Running {
+async fn probe_forgejo_version(client: &Client, token: &str) -> Result<(), String> {
+    let reply = client
+        .send(Req::get("/version", token))
+        .await
+        .map_err(|e| format!("transport error: {e}"))?;
+    if !reply.ok() {
+        let body_preview: String = reply.body.chars().take(200).collect();
+        return Err(format!("HTTP {} ({body_preview})", reply.status));
+    }
+    let has_version = reply
+        .json()
+        .and_then(|v| v["version"].as_str().map(|s| !s.is_empty()))
+        .unwrap_or(false);
+    if !has_version {
+        let body_preview: String = reply.body.chars().take(200).collect();
+        return Err(format!(
+            "HTTP {} missing JSON version field ({body_preview})",
+            reply.status
+        ));
+    }
+    Ok(())
+}
+
+async fn wait_for_forgejo_ready(
+    guard: &mut Running,
+    client: &Client,
+    token: &str,
+    timeout: Duration,
+) {
+    let start = Instant::now();
+    let mut last_probe_err = None;
+    loop {
+        if let Some(status) = guard.child.try_wait().expect("check forgejo status") {
+            let probe = last_probe_err.as_deref().unwrap_or("not probed");
+            let diag = guard.diagnostics();
+            panic!(
+                "forgejo exited before becoming HTTP-ready ({status}; last probe: {probe})\n{diag}"
+            );
+        }
+        match probe_forgejo_version(client, token).await {
+            Ok(()) => return,
+            Err(err) => last_probe_err = Some(err),
+        }
+        if let Some(status) = guard.child.try_wait().expect("check forgejo status") {
+            let probe = last_probe_err.as_deref().unwrap_or("not probed");
+            let diag = guard.diagnostics();
+            panic!(
+                "forgejo exited during HTTP readiness probe ({status}; last probe: {probe})\n{diag}"
+            );
+        }
+        if start.elapsed() >= timeout {
+            let probe = last_probe_err.as_deref().unwrap_or("none");
+            let diag = guard.diagnostics();
+            panic!(
+                "forgejo did not become HTTP-ready within {}s (last probe: {probe})\n{diag}",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(FORGEJO_POLL_INTERVAL).await;
+    }
+}
+
+async fn start_forgejo(
+    bin: &Path,
+    data: &Path,
+    log_dir: &Path,
+    url: &str,
+    token: &str,
+    ini_path: &str,
+) -> Running {
+    std::fs::create_dir_all(log_dir).unwrap();
+    let stdout_path = log_dir.join("forgejo-web.stdout");
+    let stderr_path = log_dir.join("forgejo-web.stderr");
+    let stdout = std::fs::File::create(&stdout_path).unwrap();
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
     let child = Command::new(bin)
         .args(["--config", ini_path, "--work-path"])
         .arg(data)
         .arg("web")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
         .spawn()
         .unwrap();
-    let guard = Running(child);
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(90),
-            "forgejo did not start"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let mut guard = Running {
+        child,
+        stdout_path,
+        stderr_path,
+    };
+    let client = Client::new(url).unwrap();
+    wait_for_forgejo_ready(&mut guard, &client, token, FORGEJO_START_TIMEOUT).await;
     guard
 }
 
@@ -427,7 +540,7 @@ max_dump_age_secs = 7200
     let bus = connect_bus(nats_port).await;
     bus.provision().await.unwrap();
 
-    let mut forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
+    let mut forge_proc = start_forgejo(&forgejo_bin, &data, root, &f.url, &admin, &ini_path).await;
     let client = Client::new(&f.url).unwrap();
 
     // Create repository `one`, enable manual-merge, provision users & main protection.
@@ -439,8 +552,14 @@ max_dump_age_secs = 7200
             r#"{"name":"one","auto_init":true,"default_branch":"main","private":true}"#,
         ))
         .await
-        .unwrap();
-    assert_eq!(made.status, 201, "{}", made.body);
+        .unwrap_or_else(|e| panic!("POST /user/repos failed: {e}\n{}", forge_proc.diagnostics()));
+    assert_eq!(
+        made.status,
+        201,
+        "{}\n{}",
+        made.body,
+        forge_proc.diagnostics()
+    );
     let patched = client
         .send(Req::with(
             "PATCH",
@@ -449,14 +568,22 @@ max_dump_age_secs = 7200
             r#"{"allow_manual_merge":true}"#,
         ))
         .await
-        .unwrap();
+        .unwrap_or_else(|e| {
+            panic!(
+                "PATCH /repos/fleet/one failed: {e}\n{}",
+                forge_proc.diagnostics()
+            )
+        });
     assert!(
         patched.ok(),
-        "PATCH repo: {} {}",
+        "PATCH repo: {} {}\n{}",
         patched.status,
-        patched.body
+        patched.body,
+        forge_proc.diagnostics()
     );
-    provision::provision(&sys, &f, &client).await.unwrap();
+    provision::provision(&sys, &f, &client)
+        .await
+        .unwrap_or_else(|e| panic!("provision failed: {e}\n{}", forge_proc.diagnostics()));
 
     let lander_tok = read(&data.join("tokens/lander"));
     let bridge_tok = read(&data.join("tokens/bridge-a"));
@@ -652,7 +779,7 @@ max_dump_age_secs = 7200
     );
     restart_nats_hub(&mut nats_hub, &hub_store);
     let bus = connect_bus(nats_port).await;
-    forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
+    forge_proc = start_forgejo(&forgejo_bin, &data, root, &f.url, &admin, &ini_path).await;
     let client = Client::new(&f.url).unwrap();
 
     // A remote lander without access to `data_dir` (`data_dir: None`) hitting an unfenced hub
@@ -839,7 +966,7 @@ max_dump_age_secs = 7200
     staging::set_reconcile_fence(&bus, "one", "restored after main moved before ack")
         .await
         .unwrap();
-    forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
+    forge_proc = start_forgejo(&forgejo_bin, &data, root, &f.url, &admin, &ini_path).await;
     let client = Client::new(&f.url).unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
@@ -887,6 +1014,23 @@ max_dump_age_secs = 7200
         .filter(|n| n.kind == Kind::Landed && n.repo.as_deref() == Some("one") && n.pr == Some(pr2))
         .count();
     assert_eq!(pr2_landed_notes, 1, "resumed landed note once");
+    let merged_events = bus
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Merged.subject(),
+            DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| serde_json::from_slice::<hgl_ai_proto::Event>(&m.payload).ok())
+        .filter(|event| event.pr == Some(pr2) && event.repo.as_deref() == Some("one"))
+        .count();
+    assert_eq!(
+        merged_events, 1,
+        "reconciliation publishes the merged event"
+    );
 
     // ---- 3b. Paused landing fenced mid-flight + protected forge main reset + closed-merged recovery + closed recovered/<change> retire ----
     let _h2b = make_commit(&work, "feat-2b", "f2b.txt", "twob\n", "feat 2b paused");
@@ -1199,7 +1343,7 @@ max_dump_age_secs = 7200
     staging::set_reconcile_fence(&bus, "one", "restored both stores before PR #3")
         .await
         .unwrap();
-    forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
+    forge_proc = start_forgejo(&forgejo_bin, &data, root, &f.url, &admin, &ini_path).await;
     let client = Client::new(&f.url).unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
@@ -1760,7 +1904,7 @@ max_dump_age_secs = 7200
     staging::set_reconcile_fence(&bus, "one", "restored forge DB to T4")
         .await
         .unwrap();
-    forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
+    forge_proc = start_forgejo(&forgejo_bin, &data, root, &f.url, &admin, &ini_path).await;
     let client = Client::new(&f.url).unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
@@ -3302,4 +3446,172 @@ max_dump_age_secs = 7200
         resumed,
         "detached watchdog did not trip and SIGCONT stopped target after backup PID SIGKILL"
     );
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic>".to_string()
+    }
+}
+
+fn spawn_test_child(dir: &Path, script: &str) -> Running {
+    let stdout_path = dir.join("forgejo-web.stdout");
+    let stderr_path = dir.join("forgejo-web.stderr");
+    let stdout = std::fs::File::create(&stdout_path).unwrap();
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let child = Command::new("sh")
+        .args(["-c", script])
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .unwrap();
+    Running {
+        child,
+        stdout_path,
+        stderr_path,
+    }
+}
+
+#[tokio::test]
+async fn start_forgejo_waits_for_http_api_readiness_past_closed_and_503_connections() {
+    use std::io::{Read as _, Write as _};
+
+    let td = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        // 1. Accepted TCP connection closed immediately before any HTTP response.
+        let (conn1, _) = listener.accept().unwrap();
+        drop(conn1);
+
+        // 2. HTTP 503 while starting up.
+        let (mut conn2, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = conn2.read(&mut buf);
+        conn2
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        drop(conn2);
+
+        // 3. HTTP 200 without a `version` field (not Forgejo API ready yet).
+        let (mut conn3, _) = listener.accept().unwrap();
+        let _ = conn3.read(&mut buf);
+        conn3
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .unwrap();
+        drop(conn3);
+
+        // 4. Real Forgejo `/api/v1/version` response with expected Authorization header.
+        let (mut conn4, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = conn4.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        let req_text = String::from_utf8_lossy(&req);
+        assert!(req_text.starts_with("GET /api/v1/version "), "{req_text}");
+        assert!(
+            req_text
+                .to_ascii_lowercase()
+                .contains("authorization: token test-admin-token"),
+            "{req_text}"
+        );
+        let body = r#"{"version":"15.0.12"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        conn4.write_all(reply.as_bytes()).unwrap();
+    });
+
+    let mut guard = spawn_test_child(td.path(), "exec sleep 30");
+    let client = Client::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    wait_for_forgejo_ready(
+        &mut guard,
+        &client,
+        "test-admin-token",
+        Duration::from_secs(10),
+    )
+    .await;
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn start_forgejo_reports_child_exit_and_logs_without_waiting_for_timeout() {
+    let td = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = std::thread::spawn(move || {
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
+    });
+
+    let mut guard = spawn_test_child(
+        td.path(),
+        "echo 'stdout boot line'; echo 'stderr bind: address already in use' >&2; exit 7",
+    );
+    let client = Client::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    let start = Instant::now();
+    let join_err = tokio::spawn(async move {
+        wait_for_forgejo_ready(
+            &mut guard,
+            &client,
+            "test-admin-token",
+            FORGEJO_START_TIMEOUT,
+        )
+        .await;
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "child exit should fail fast without waiting for 90s timeout"
+    );
+    let msg = panic_text(join_err.into_panic());
+    assert!(msg.contains("exited"), "{msg}");
+    assert!(msg.contains("stdout boot line"), "{msg}");
+    assert!(msg.contains("stderr bind: address already in use"), "{msg}");
+}
+
+#[tokio::test]
+async fn start_forgejo_timeout_preserves_transport_error_and_child_logs() {
+    let td = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = std::thread::spawn(move || {
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
+    });
+
+    let mut guard = spawn_test_child(
+        td.path(),
+        "echo 'stdout still starting'; echo 'stderr still starting' >&2; exec sleep 30",
+    );
+    let client = Client::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    let join_err = tokio::spawn(async move {
+        wait_for_forgejo_ready(
+            &mut guard,
+            &client,
+            "test-admin-token",
+            Duration::from_millis(350),
+        )
+        .await;
+    })
+    .await
+    .unwrap_err();
+    let msg = panic_text(join_err.into_panic());
+    assert!(msg.contains("did not become HTTP-ready"), "{msg}");
+    assert!(msg.contains("transport error: request failed"), "{msg}");
+    assert!(msg.contains("still running"), "{msg}");
+    assert!(msg.contains("stdout still starting"), "{msg}");
+    assert!(msg.contains("stderr still starting"), "{msg}");
 }

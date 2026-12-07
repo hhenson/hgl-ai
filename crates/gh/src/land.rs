@@ -1660,7 +1660,7 @@ async fn author_seats_with_forge<F: Forge>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn send_landed(
+pub(crate) async fn send_landed(
     s: &Settings,
     bus: &Bus,
     repo: &str,
@@ -1674,6 +1674,7 @@ async fn send_landed(
     created_at: &str,
 ) -> Result<Vec<String>> {
     let mut sent = Vec::new();
+    let mut merged = None;
     // The issue's worktrees, and the review trees named by the pull request's number.
     let mut tasks = vec![task];
     if task != number {
@@ -1694,8 +1695,15 @@ async fn send_landed(
             n.base = Some(merge.to_string());
             // Not held: the notes record what GitHub did; their fixed ids drop a copy.
             bus.send(&n).await?;
+            if merged.is_none() {
+                merged = hgl_ai_proto::Event::for_note(&n);
+            }
             sent.push(format!("sent landed for {repo}-{task} to {seat}"));
         }
+    }
+    // All recipients and the review-tree cleanup note are confirmed; one merge has one event.
+    if let Some(event) = merged {
+        bus.publish_hub_event_best_effort(&event).await;
     }
     Ok(sent)
 }

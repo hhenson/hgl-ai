@@ -201,6 +201,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   preserving the change's warm slot; it does not prefer the builder holding that slot. Cold
   jobs carry job format version 2, which an older builder rejects rather than silently
   building warm (hgl-ai#1066).
+  A worktree job (`worktree`, hgl-ai#1321) builds a commit object made of a role's
+  worktree as it stands: on no branch and not on `origin`, read by the local builder from
+  `source`, the absolute path of a git directory or a `.bundle` file on that host (no `..`,
+  no link on the path, no option or remote form). Git only reads the source and writes the
+  object into the builder's clone, so the requester's worktree, index and refs are
+  untouched; a builder of another OS user needs only read access to the source (git
+  `upload-pack` applies no `safe.directory` check). It builds in the change's slot like any job, and never gives
+  a verdict: `verdict` and `full` are refused, no `HGL_VERDICTS` key is written, and the
+  summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
+  Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
+  start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
+  mean and longest wait of its last 32 jobs.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
     to merge onto). The builder checks it out in the change's build slot (below), or under
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`

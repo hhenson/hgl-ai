@@ -88,7 +88,26 @@ struct Hub {
 }
 
 /// The built binary, its Git discovery bounded to the scratch tree.
+///
+/// Warms the binary once per test process before any caller starts a startup
+/// deadline: on macOS, launching a freshly linked binary across dozens of
+/// parallel test threads serializes in first-execution validation (hgl-ai#1305).
 fn hgl_ai() -> Command {
+    static WARM: std::sync::Once = std::sync::Once::new();
+    WARM.call_once(|| {
+        let status = bin_cmd()
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("warm hgl-ai binary");
+        assert!(status.success(), "warm hgl-ai --version failed: {status}");
+    });
+    bin_cmd()
+}
+
+fn bin_cmd() -> Command {
     in_scratch(Command::new(env!("CARGO_BIN_EXE_hgl-ai")))
 }
 
@@ -514,6 +533,39 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(s["warnings"]["-Wunused-variable"], 1);
     let id = s["id"].as_str().unwrap().to_string();
 
+    // hgl-ai#1321: the builder measured how long the job queued, a pushed build is no
+    // worktree build, and `builder list` shows the host's recent queue time once the
+    // builder's next heartbeat carries it (the values are not asserted: real time).
+    assert!(s["queued_ms"].is_u64(), "{s}");
+    assert!(s.get("worktree").is_none(), "{s}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let o = hub.run(&["--json", "builder", "list"]);
+        let json = String::from_utf8_lossy(&o.stdout).into_owned();
+        let queue = json
+            .lines()
+            .filter_map(|r| serde_json::from_str::<BuilderRecord>(r).ok())
+            .find(|b| b.label == "lab1")
+            .and_then(|b| b.queue);
+        if let Some(q) = queue {
+            assert!(q.jobs >= 1 && q.max_ms >= q.mean_ms, "{q:?}");
+            let o = hub.run(&["builder", "list"]);
+            let human = String::from_utf8_lossy(&o.stdout).into_owned();
+            assert!(
+                human
+                    .lines()
+                    .any(|l| l.starts_with("lab1 ") && l.contains(" queue last ")),
+                "{human}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no queue time on the record: {json}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     // The comparison command dispatches both missing gate builds and waits for them.
     // This fixture fails both ways, so equal failures are a match (hgl-ai#1066).
     git(
@@ -915,8 +967,18 @@ fn builder_runs_a_remote_build_through_the_hub() {
     let o = hub.run(&["build", "wait", stray, "--timeout", "3s"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 
-    // A local run with the hub's recipe.
+    // A local run with the hub's recipe: --notify keeps its note but publishes no
+    // builder-only verdict event from the local seat.
     let logs = hub.dir.0.join("logs");
+    let events_before = runtime
+        .block_on(bus.history(
+            hgl_ai_proto::STREAM_EVENTS,
+            "hgl.events.>",
+            chrono::DateTime::UNIX_EPOCH,
+            1000,
+        ))
+        .unwrap()
+        .len();
     let o = hub
         .cmd(&[
             "build",
@@ -925,11 +987,34 @@ fn builder_runs_a_remote_build_through_the_hub() {
             "prepare",
             "--log-dir",
             &logs.display().to_string(),
+            "--notify",
+            "w2",
+            "--issue",
+            "7",
         ])
         .current_dir(&seed)
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let notified = runtime
+        .block_on(bus.read_notes(
+            &[hgl_ai_proto::Seat::new("w2").unwrap()],
+            1,
+            10,
+            Duration::ZERO,
+        ))
+        .unwrap();
+    assert_eq!(notified.len(), 1, "the local receipt note remains");
+    let events_after = runtime
+        .block_on(bus.history(
+            hgl_ai_proto::STREAM_EVENTS,
+            "hgl.events.>",
+            chrono::DateTime::UNIX_EPOCH,
+            1000,
+        ))
+        .unwrap()
+        .len();
+    assert_eq!(events_after, events_before, "no local builder-only sidecar");
 
     // Detached here: wait, then read the log by byte range.
     let l = logs.display().to_string();
@@ -1056,6 +1141,7 @@ fn turn_term_preserves_an_earlier_failure_under_contention() {
     let mut one_cpu: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     unsafe { libc::CPU_SET(cpu, &mut one_cpu) };
 
+    let _ = hgl_ai();
     let deadline = Instant::now() + Duration::from_secs(45);
     // The worker's affinity is inherited by each runner and its step processes.
     std::thread::scope(|scope| {

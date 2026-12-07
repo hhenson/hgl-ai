@@ -341,6 +341,20 @@ pub async fn landed_merge(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Strin
         .and_then(|e| log_merge(&e.value, repo, pr)))
 }
 
+/// Hub landing-progress reader backed by [`read`] and [`logged_merges`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HubProgress;
+
+impl crate::bump::LandingProgress for HubProgress {
+    async fn active_landing_head(&self, bus: &Bus, repo: &str, pr: u64) -> Result<Option<String>> {
+        Ok(read(bus, repo, pr).await?.map(|p| p.head))
+    }
+
+    async fn logged_merges(&self, bus: &Bus, repo: &str, pr: u64) -> Result<Vec<String>> {
+        logged_merges(bus, repo, pr).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

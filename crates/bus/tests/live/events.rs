@@ -24,11 +24,14 @@ fn event(id: &str, kind: EventKind) -> Event {
         repo: (kind != EventKind::Tick).then(|| "hgl-ai".into()),
         commit: (kind != EventKind::Tick)
             .then(|| "f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+        pr: None,
         task: None,
         note: None,
         ending,
         progress: None,
         retry: None,
+        usage: None,
+        refusal: None,
         tick: (kind == EventKind::Tick).then(|| TickEvent {
             schedule: "watch".into(),
             seq: 1,
@@ -269,6 +272,13 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
+    builder
+        .publish_hub_event(&event("b4", EventKind::Question))
+        .await
+        .unwrap();
+    let mut builder_usage = Event::for_usage(&usage("builder", "20261205T041100Z"));
+    builder_usage.id = "b5".into();
+    builder.publish_hub_event(&builder_usage).await.unwrap();
 
     let console = hub.as_role(HubRole::Console).await;
     console
@@ -284,6 +294,10 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
     let lander = hub.as_role(HubRole::Lander).await;
     lander
         .publish_hub_event(&event("l1", EventKind::Gate))
+        .await
+        .unwrap();
+    lander
+        .publish_hub_event(&event("l3", EventKind::Merged))
         .await
         .unwrap();
     let err = lander
@@ -306,6 +320,17 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
+    coord
+        .publish_hub_event(&event("k4", EventKind::NotRun))
+        .await
+        .unwrap();
+    coord
+        .publish_hub_event(&event("k5", EventKind::Question))
+        .await
+        .unwrap();
+    let mut coord_usage = Event::for_usage(&usage("coord", "20261205T041100Z"));
+    coord_usage.id = "k6".into();
+    coord.publish_hub_event(&coord_usage).await.unwrap();
 
     let scheduler = hub.as_role(HubRole::Scheduler).await;
     scheduler
@@ -319,7 +344,9 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
     assert!(err.to_string().contains("may not publish"), "{err}");
 
     // Each published event reached the stream exactly once.
-    for id in ["b1", "b2", "c1", "l1", "k1", "k2", "s1"] {
+    for id in [
+        "b1", "b2", "b4", "b5", "c1", "l1", "l3", "k1", "k2", "k4", "k5", "k6", "s1",
+    ] {
         assert!(admin.event_find(id).await.unwrap().is_some(), "{id}");
     }
     for id in ["b3", "c2", "l2", "k3", "s2"] {
@@ -518,6 +545,100 @@ async fn an_event_is_read_forward_by_sequence(layout: Layout) {
     );
 }
 
+/// E2: a confirmed note or usage record has one matching event; an ordinary note has none,
+/// a retry is deduplicated, and a refused event publish is counted without undoing the note.
+async fn sidecars_match_notes_and_usage_and_fail_best_effort(layout: Layout) {
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serial = SERIAL.lock().await;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let controller = seat("controller");
+    let mut ready = Note::new(seat("w5"), controller.clone(), Kind::Ready, "ready");
+    ready.created_at = "20261205T041100Z".into();
+    ready.repo = Some("hgl-ai".into());
+    ready.issue = 365;
+    ready.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+    bus.send(&ready).await.unwrap();
+    let sidecar = Event::for_note(&ready).unwrap();
+    bus.publish_hub_event_best_effort(&sidecar).await;
+    bus.publish_hub_event_best_effort(&sidecar).await;
+    bus.send(&Note::new(
+        seat("w5"),
+        controller.clone(),
+        Kind::Note,
+        "ordinary",
+    ))
+    .await
+    .unwrap();
+
+    let notes = bus
+        .read_notes(&[controller], 1, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 2);
+    let rows = bus
+        .history(
+            STREAM_EVENTS,
+            &EventKind::Ready.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "one event beside one Ready, including its retry"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Event>(&rows[0].payload).unwrap(),
+        sidecar
+    );
+
+    let record = usage("host-1", "20261205T041100Z");
+    bus.usage_put(&record).await.unwrap();
+    bus.usage_put(&record).await.unwrap();
+    let refusal = hgl_ai_proto::QuotaRefusal {
+        profile: None,
+        runtime: record.runtime,
+        account: record.account.clone(),
+        host: record.host.clone(),
+        seat: seat("w5"),
+        family: Family::Gpt,
+        model: "model".into(),
+        at: "20261205T041200Z".into(),
+    };
+    bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap();
+    bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap();
+    for kind in [EventKind::Usage, EventKind::AllowanceSpent] {
+        let rows = bus
+            .history(
+                STREAM_EVENTS,
+                &kind.subject(),
+                chrono::DateTime::UNIX_EPOCH,
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{kind}");
+        let event = serde_json::from_slice::<Event>(&rows[0].payload).unwrap();
+        match kind {
+            EventKind::Usage => assert_eq!(event.usage, Some(record.clone())),
+            EventKind::AllowanceSpent => assert_eq!(event.refusal, Some(refusal.clone())),
+            _ => unreachable!(),
+        }
+    }
+
+    let mut invalid = sidecar.clone();
+    invalid.by = "INVALID".into();
+    let before = hgl_ai_bus::event_publish_failure_count();
+    bus.publish_hub_event_best_effort(&invalid).await;
+    assert_eq!(hgl_ai_bus::event_publish_failure_count(), before + 1);
+    assert_eq!(bus.event_find(&sidecar.id).await.unwrap(), Some(sidecar));
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     provision_makes_the_events_stream,
     provision_makes_the_responders_durables,
@@ -529,4 +650,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     an_away_event_survives_a_hub_restart,
     a_failed_run_event_carries_its_task_note_and_progress,
     an_event_is_read_forward_by_sequence,
+    sidecars_match_notes_and_usage_and_fail_best_effort,
 } }
