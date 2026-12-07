@@ -558,8 +558,13 @@ fn become_unprivileged(uid: u32, command: &mut Command) {
     // disables setgroups; the effective UID/GID are the fixture's permission boundary.
     unsafe {
         command.pre_exec(move || {
-            if libc::setresgid(uid, uid, uid) != 0 || libc::setresuid(uid, uid, uid) != 0 {
-                return Err(std::io::Error::last_os_error());
+            if libc::setresgid(uid, uid, uid) != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(e.kind(), format!("setresgid: {e}")));
+            }
+            if libc::setresuid(uid, uid, uid) != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(std::io::Error::new(e.kind(), format!("setresuid: {e}")));
             }
             Ok(())
         });
