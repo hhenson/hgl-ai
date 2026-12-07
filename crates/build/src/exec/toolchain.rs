@@ -1243,6 +1243,11 @@ exit 1
     /// Seatbelt profiles and the real rustup. Needs rustup's `cargo` on `PATH` with a
     /// default toolchain in this account's rustup home, `/usr/bin/perl`, and the network
     /// for the interrupted install. A former holder is this binary again, killed.
+    ///
+    /// Native only, as the builder account outside any Seatbelt profile (as the builder
+    /// service runs): profiles do not nest, and a confined process may not read or
+    /// signal a process that is not its child. Run as that account:
+    /// `cargo test -p hgl-ai-build --features integration-tests --lib exec::toolchain::live::mac -- --include-ignored`.
     #[cfg(target_os = "macos")]
     mod mac {
         use super::*;
@@ -1526,11 +1531,13 @@ exit 1
         }
 
         #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn an_unpinned_checkout_runs_on_the_host_default_copied_into_a_fresh_root() {
             unpinned_checkout_on_a_fresh_root(None);
         }
 
         #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn an_unpinned_checkout_runs_on_the_configured_default_in_a_fresh_root() {
             unpinned_checkout_on_a_fresh_root(Some(channel_of(&host_default())));
         }
@@ -1539,6 +1546,7 @@ exit 1
         /// it, provisions another `toolchain.<n>` under that root's own lock, and its first
         /// step runs that root's toolchain; cleanup deletes the interrupted root.
         #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn a_takeover_during_an_install_provisions_another_root() {
             let (_dir, root) = canonical_dir();
             let root = root.join("builder");
@@ -1578,6 +1586,7 @@ exit 1
         /// scan finds it): the successor fetches into another `fetch.<n>`, and the
         /// worker's late write lands in the replaced root.
         #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
         fn a_cut_off_fetch_leaves_its_late_write_in_the_replaced_root() {
             let (_dir, root) = canonical_dir();
             let root = root.join("builder");

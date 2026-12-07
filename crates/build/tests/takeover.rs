@@ -711,43 +711,6 @@ fn a_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
     );
 }
 
-/// BUILD-20 on a profiled macOS builder: a step under the builder-step profile composed
-/// on the lane's roots reads its toolchain from the lane's own rustup home, provisioned
-/// (copied from the host's default) at the takeover. Needs rustup with a default
-/// toolchain in this account's rustup home, or `HGL_AI_TEST_RUST_DEFAULT` (installed).
-#[cfg(target_os = "macos")]
-#[test]
-fn a_profiled_step_runs_the_lanes_own_toolchain() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("builder");
-    let lane = Local::new(root.clone(), BTreeMap::new(), Git::default())
-        .require_seatbelt(true)
-        .rust_default(std::env::var("HGL_AI_TEST_RUST_DEFAULT").ok())
-        .recorded_with(Method::Rlimit)
-        .unwrap();
-    let t = lane.take_over().unwrap();
-    assert!(t.replaced, "{t:?}");
-    let toolchain = lane.toolchain_dir().unwrap().canonicalize().unwrap();
-    let ws = job(&lane, "20261207-000000-000008");
-    let log = dir.path().join("which.log");
-    let r = lane.run_step(
-        &ws,
-        &step("rustup which rustc && echo \"$RUSTUP_HOME\""),
-        &log,
-        &Cancel::default(),
-    );
-    let said = std::fs::read_to_string(&log).unwrap_or_default();
-    assert_eq!(r.exit, Some(0), "{r:?}: {said}");
-    let mut lines = said.lines();
-    let rustc = lines.next().unwrap_or_default();
-    assert!(Path::new(rustc).starts_with(&toolchain), "{said}");
-    assert_eq!(
-        lines.next().map(Path::new),
-        Some(toolchain.as_path()),
-        "{said}"
-    );
-}
-
 /// BUILD-19 on a session executor: a command that exits leaving a worker in its session
 /// with no trace of its nonce (macOS shows no other process's environment): the worker
 /// is killed before the leader is reaped, while the session id is still the leader's.

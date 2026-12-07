@@ -168,11 +168,12 @@ needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 name = "build-takeover-integration"
 # Real processes and, on Linux, the user's systemd: the local executor's recorded
 # children, their containers and a successor's takeover (BUILD-19, BUILD-20, hgl-ai#778).
-# macOS: the session cases, and a profiled step on the lane's own rustup home, which
-# needs rustup with a default toolchain in the builder account's rustup home (or
-# HGL_AI_TEST_RUST_DEFAULT naming one installed there).
+# Linux: a step on macOS runs inside the builder-step profile, where a takeover cannot
+# read or signal another process's children. On macOS run it natively, as the builder
+# account outside any profile: `cargo test -p hgl-ai-build --locked --features
+# integration-tests --test takeover`, with the profiled cases (fetch-integration's note).
 run = "cargo test -p hgl-ai-build --locked --features integration-tests --test takeover"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
@@ -183,9 +184,11 @@ needs = ["tool:cargo", "tool:git", "tool:perl"]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
 # Recipe sources with the host's real tar, bsdtar or GNU tar (hgl-ai#636).
-# macOS: the profiled lane's takeover (exec::toolchain::live::mac, hgl-ai#778): real
-# Seatbelt and rustup; needs rustup's cargo on PATH with a default toolchain in the
-# builder account's rustup home, /usr/bin/perl, and the network for an install.
+# macOS: the profiled lane's takeover (exec::toolchain::live::mac, hgl-ai#778) runs its
+# refusal here; the rest is native (ignored here): as the builder account outside any
+# Seatbelt profile, with rustup's cargo on PATH and a default toolchain in that
+# account's rustup home, /usr/bin/perl and the network: `cargo test -p hgl-ai-build
+# --locked --features integration-tests --lib exec::toolchain::live::mac -- --include-ignored`.
 run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
