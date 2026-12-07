@@ -425,15 +425,14 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
     // (hgl-ai#876 r5: an inbox receipt without --head is rejected).
     s.push_str(if c.task.is_some() {
         "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send --to S --kind K \
-         --body-file F`; the bridge fills the sender, the task and the head.\n\
-         Never request `@codex review`; the bot is advisory. "
+         --body-file F`; the bridge fills the sender, the task and the head.\n"
     } else {
         "The `hgl-ai` skill describes the commands. A turn with no task record names the target \
          of each send: `hgl-ai note send --to SEAT --kind KIND --repo REPO --issue N [--head SHA] \
          --body-file F`; the bridge sets the sender, and a kind that needs a head takes the full \
-         head.\n\
-         Never request `@codex review`; the bot is advisory. "
+         head.\n"
     });
+    s.push_str("Never request `@codex review`; the bot is advisory. ");
     // The controller's runbook and fleet policy may give bot threads their own
     // disposition (hgl-ai#756); the generic rule must not override it.
     s.push_str(if c.role == Role::Controller {

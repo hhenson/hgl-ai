@@ -29,7 +29,7 @@ use tokio::sync::watch;
 
 use crate::bus::BusApi;
 
-/// The address of the turn's send endpoint (`127.0.0.1:<port>`).
+/// The address of the turn's send endpoint (`<loopback IPv4>:<port>`).
 pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
 /// The per-turn token the endpoint requires.
 pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
@@ -89,7 +89,7 @@ pub struct Sent {
 
 impl Sent {
     /// The header a Ready or Blocked comment uses, e.g.
-    /// `hgl-ai#475 head=<sha> main=<sha> family=gpt model=gpt-6.2-sol`.
+    /// `hgl-ai#475 head=<sha> main=<sha> family=gpt model=<model>`.
     pub fn stamped(&self) -> String {
         let mut s = match (&self.note.repo, self.note.issue) {
             (Some(repo), issue) if issue > 0 => format!("{repo}#{issue}"),

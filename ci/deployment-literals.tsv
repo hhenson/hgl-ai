@@ -54,6 +54,7 @@ containers/versions.toml	antigravity-public	2	deployment	Artifact/image source o
 containers/versions.toml	docker.io	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 containers/versions.toml	storage.googleapis.com	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 crates/bridge/src/completion.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
+crates/bridge/src/note_send.rs	localhost	1	protocol	Rust's named IPv4 loopback constant for the private per-turn listener; a local protocol endpoint, not a deployment host
 crates/bridge/src/prompt.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/bridge/src/prompt.rs	GitHub	3	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 crates/bridge/src/prompt.rs	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
@@ -582,7 +583,7 @@ skill/SKILL.md	controller	2	protocol	controller is a protocol role or documentat
 skill/SKILL.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 skill/SKILL.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-skill/SKILL.md	hgl-compiler	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+skill/SKILL.md	hgl-compiler	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 skill/SKILL.md	kimi-code/k3.1-pro	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
