@@ -2075,17 +2075,34 @@ async fn a_lost_lease_ends_the_service_with_an_error() {
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     let held = loop {
-        if let Some(h) = r.bus.lock_get("builder.lab1").await.unwrap() {
+        if let Some(h) = r.bus.lock_get("builder.lab1").await.unwrap()
+            && r.bus
+                .builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "lab1")
+        {
             break h.holder;
         }
-        assert!(Instant::now() < deadline, "no lease");
+        assert!(Instant::now() < deadline, "no lease and builder record");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let thief = "lab9 pid 1 (builder) id 00000000";
     let _thief = r
         .bus
-        .lock_take_over("builder.lab1", "lab9 pid 1 (builder) id 00000000", &held)
+        .lock_take_over("builder.lab1", thief, &held)
         .await
         .unwrap();
+    assert_eq!(
+        r.bus
+            .lock_get("builder.lab1")
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        thief
+    );
     let svc = r.svc.take().unwrap();
     match tokio::time::timeout(Duration::from_secs(15), svc).await {
         Ok(Ok(Err(e))) => assert!(e.to_string().contains("lease"), "{e}"),
