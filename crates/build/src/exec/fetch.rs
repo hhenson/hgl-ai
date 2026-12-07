@@ -3491,9 +3491,10 @@ mod tests {
         let npm = crate::exec::local::find_on_path("npm").expect("npm is not on PATH");
         let src = f.paths.src.clone();
         fs::remove_file(src.join("Cargo.lock")).unwrap();
+        let pack_cache = f.dir.path().join("pack-cache");
         pack_npm(
             &npm,
-            &f.dir.path().join("pack-cache"),
+            &pack_cache,
             &f.dir.path().join("realpkg"),
             &src.join("vendor"),
             "realpkg",
@@ -3511,36 +3512,31 @@ mod tests {
 
         let marker = f.dir.path().join("npmrc-was-read");
         fs::write(
-            src.join(".npmrc"),
-            format!("logs-dir={}\n", marker.display()),
-        )
-        .unwrap();
-        fs::write(
             src.join("package.json"),
             r#"{"name":"fixture","version":"1.0.0","dependencies":{"realpkg":"file:vendor/alias.tgz","localdir":"file:alias-dir"}}"#,
         )
         .unwrap();
+        let locked = Command::new(&npm)
+            .args([
+                "install",
+                "--package-lock-only",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .current_dir(&src)
+            .env("npm_config_cache", &pack_cache)
+            .env("npm_config_userconfig", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            locked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&locked.stderr)
+        );
         fs::write(
-            src.join("package-lock.json"),
-            serde_json::json!({
-                "name": "fixture",
-                "version": "1.0.0",
-                "lockfileVersion": 3,
-                "requires": true,
-                "packages": {
-                    "": {
-                        "name": "fixture",
-                        "version": "1.0.0",
-                        "dependencies": {
-                            "realpkg": "file:vendor/alias.tgz",
-                            "localdir": "file:alias-dir"
-                        }
-                    },
-                    "node_modules/localdir": {"version": "1.0.0", "resolved": "file:alias-dir"},
-                    "node_modules/realpkg": {"version": "1.0.0", "resolved": "file:vendor/alias.tgz"}
-                }
-            })
-            .to_string(),
+            src.join(".npmrc"),
+            format!("logs-dir={}\n", marker.display()),
         )
         .unwrap();
         let tools = Tools {
