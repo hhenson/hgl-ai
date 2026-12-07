@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn formula_golden() {
         let golden = std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/hgl-ai.rb"),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../gh/tests/golden/hgl-ai.rb"),
         )
         .unwrap();
         let got = render_formula(TEMPLATE, "hhenson/hgl-ai", "2026.11.1", &sums()).unwrap();

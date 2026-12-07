@@ -102,8 +102,8 @@ pub enum Fact {
     ThreadMissing,
     /// The thread is open and the pull request holds [`OTHER`].
     PullHoldsAnotherHead,
-    /// A push lands after the pull request and its threads were read.
-    ThreadHeadMovesAfterRead,
+    /// A push lands after the thread write and before the confirming head read.
+    ThreadHeadMovesAfterWrite,
     /// The forge records the review as asked.
     ReviewRecorded(ReviewVerdict),
     /// The forge records an approval whatever was asked.
@@ -151,6 +151,10 @@ pub trait Run {
     fn branch_moves(&self) -> usize;
     /// Requests that changed the merge destination ([`MERGE_BRANCH`]) and were accepted.
     fn destination_updates(&self) -> usize;
+    /// Writes of a thread resolution, including one whose confirming head read failed.
+    fn resolution_writes(&self) -> usize {
+        self.writes()
+    }
     /// Requests that removed a branch.
     fn removals(&self) -> usize;
     /// The ID of an open or resolved thread of pull request [`NUMBER`] (`ReviewThread::id`).
@@ -551,10 +555,17 @@ pub async fn branch_merges<H: Harness>(h: &H) {
     assert_eq!(run.writes(), 0);
 }
 
-/// A provider that cannot make a thread mutation conditional on the head returns the typed
-/// refusal before writing (FORGE-2); one that can returns the result the fact stands for.
-fn refused<T: std::fmt::Debug>(r: &crate::Result<T>) -> bool {
-    matches!(r, Err(Error::Unsupported(_)))
+fn assert_written_on_moved_head<T: std::fmt::Debug>(r: &crate::Result<T>, operation: &'static str) {
+    assert!(
+        matches!(
+            r,
+            Err(Error::ThreadWriteHeadMoved {
+                operation: got,
+                head,
+            }) if *got == operation && head == OTHER
+        ),
+        "{operation}: {r:?}"
+    );
 }
 
 pub async fn threads<H: Harness>(h: &H) {
@@ -562,34 +573,28 @@ pub async fn threads<H: Harness>(h: &H) {
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await;
-    assert!(
-        refused(&r) && run.writes() == 0
-            || matches!(r, Ok(ThreadResolution::Resolved)) && run.writes() == 1,
-        "{r:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadResolution::Resolved);
+    assert_eq!(run.resolution_writes(), 1);
 
     // A retry on a resolved thread writes nothing.
     let run = h.run(Fact::ThreadResolved);
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await;
-    assert!(
-        refused(&r) || matches!(r, Ok(ThreadResolution::AlreadyResolved)),
-        "{r:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadResolution::AlreadyResolved);
     assert_eq!(run.writes(), 0);
 
     let run = h.run(Fact::ThreadMissing);
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await;
-    assert!(
-        refused(&r) || matches!(r, Ok(ThreadResolution::NotFound)),
-        "{r:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadResolution::NotFound);
     assert_eq!(run.writes(), 0);
 
     // A thread of another pull request is not this one's to resolve.
@@ -597,11 +602,9 @@ pub async fn threads<H: Harness>(h: &H) {
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.foreign_thread(), &none())
-        .await;
-    assert!(
-        refused(&r) || matches!(r, Ok(ThreadResolution::NotFound)),
-        "{r:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadResolution::NotFound);
     assert_eq!(run.writes(), 0);
     assert!(
         run.forge()
@@ -611,50 +614,57 @@ pub async fn threads<H: Harness>(h: &H) {
     );
     assert_eq!(run.writes(), 0);
 
-    // Exact head: another head is not the finding's, whether it was held already or came
-    // after the pull request and its threads were read. Nothing is written either way.
-    for fact in [Fact::PullHoldsAnotherHead, Fact::ThreadHeadMovesAfterRead] {
-        let run = h.run(fact.clone());
-        let r = run
-            .forge()
-            .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-            .await;
-        assert!(
-            refused(&r) || matches!(&r, Ok(ThreadResolution::HeadMoved { .. })),
-            "{fact:?}: {r:?}"
-        );
-        assert_eq!(run.writes(), 0, "{fact:?}");
-        let r = run
-            .forge()
-            .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
-            .await;
-        assert!(
-            refused(&r) || matches!(&r, Ok(ThreadReply::HeadMoved { .. })),
-            "{fact:?}: {r:?}"
-        );
-        assert_eq!(run.writes(), 0, "{fact:?}");
-    }
+    // A head that differs before the write writes nothing.
+    let run = h.run(Fact::PullHoldsAnotherHead);
+    let r = run
+        .forge()
+        .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadResolution::HeadMoved { head: OTHER.into() });
+    assert_eq!(run.writes(), 0);
+    let r = run
+        .forge()
+        .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadReply::HeadMoved { head: OTHER.into() });
+    assert_eq!(run.writes(), 0);
 
     let run = h.run(Fact::ThreadOpen);
     let r = run
         .forge()
         .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
-        .await;
-    assert!(
-        refused(&r) && run.writes() == 0
-            || matches!(r, Ok(ThreadReply::Posted(_))) && run.writes() == 1,
-        "{r:?}"
-    );
+        .await
+        .unwrap();
+    assert!(matches!(r, ThreadReply::Posted(_)), "{r:?}");
+    assert_eq!(run.writes(), 1);
     let run = h.run(Fact::ThreadMissing);
     let r = run
         .forge()
         .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
-        .await;
-    assert!(
-        refused(&r) || matches!(r, Ok(ThreadReply::NotFound)),
-        "{r:?}"
-    );
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadReply::NotFound);
     assert_eq!(run.writes(), 0);
+
+    // The check and write are not atomic. A push after the write is a typed error naming the
+    // write that was made, never a successful result.
+    let run = h.run(Fact::ThreadHeadMovesAfterWrite);
+    let r = run
+        .forge()
+        .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
+        .await;
+    assert_written_on_moved_head(&r, "resolve_review_thread");
+    assert_eq!(run.resolution_writes(), 1, "the resolution was written");
+
+    let run = h.run(Fact::ThreadHeadMovesAfterWrite);
+    let r = run
+        .forge()
+        .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
+        .await;
+    assert_written_on_moved_head(&r, "reply_to_review_thread");
+    assert_eq!(run.writes(), 1, "the reply was written");
 }
 
 pub async fn reviews<H: Harness>(h: &H) {

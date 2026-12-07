@@ -125,11 +125,9 @@ crates/gh/src/lock.rs
 crates/gh/src/merge.rs
 crates/gh/src/pins.rs
 crates/gh/src/progress.rs
-crates/gh/src/release.rs
 crates/gh/src/state.rs
 crates/gh/src/store.rs
 crates/gh/src/table.rs
-crates/gh/src/tap.rs
 crates/gh/src/tasks.rs
 crates/gh/src/tests/live/alerts.rs
 crates/gh/src/tests/live/bot.rs
@@ -218,3 +216,5 @@ crates/proto/src/note.rs
 crates/proto/src/records.rs
 crates/proto/src/seat.rs
 crates/proto/src/usage.rs
+crates/release/src/release.rs
+crates/release/src/tap.rs

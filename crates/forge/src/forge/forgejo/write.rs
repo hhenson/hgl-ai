@@ -211,6 +211,22 @@ impl ForgejoForge<'_> {
             .ok_or_else(|| resp("pull request", "no head"))
     }
 
+    /// Confirm the head after a thread write. Forgejo cannot make the write and this read
+    /// atomic, so a move is an error that says the write was made.
+    async fn check_thread_head_after(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        operation: &'static str,
+    ) -> Result<()> {
+        let head = self.head_now(repo, number).await?;
+        if !head.eq_ignore_ascii_case(expected_head) {
+            return Err(Error::ThreadWriteHeadMoved { operation, head });
+        }
+        Ok(())
+    }
+
     /// The conversation a thread ID names on pull request `number`, if it has one, and the
     /// version the ID was read at (the newest comment then, other than this provider's own
     /// replies), if it names one. Another pull request's thread is not found.
@@ -353,12 +369,19 @@ impl ForgejoForge<'_> {
                 )),
             };
         };
-        let after = self.head_now(repo, number).await?;
-        if !after.eq_ignore_ascii_case(expected_head) {
-            // Not confirmed: the closure is dropped (and reads open even if this fails).
-            record.closing = None;
-            findings::replace(store, &key, &record, closing).await?;
-            return Ok(ThreadResolution::HeadMoved { head: after });
+        match self
+            .check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
+            .await
+        {
+            Ok(()) => {}
+            Err(e @ Error::ThreadWriteHeadMoved { .. }) => {
+                // Not confirmed: the closure is dropped and reads open, but it was written;
+                // the caller must not mistake that for nothing written.
+                record.closing = None;
+                findings::replace(store, &key, &record, closing).await?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
         }
         record.resolved = record.closing.take();
         fence.check("confirming the thread's resolution").await?;
@@ -690,6 +713,8 @@ impl ForgeWrite for ForgejoForge<'_> {
             if !(200..300).contains(&sent.status) {
                 return Err(refused("thread reply", sent.status));
             }
+            self.check_thread_head_after(repo, number, &expected_head, "reply_to_review_thread")
+                .await?;
             let created_at = json_of("thread reply", &sent)
                 .ok()
                 .and_then(|v| str_at(&v, "/submitted_at"))
@@ -803,6 +828,8 @@ impl ForgeWrite for ForgejoForge<'_> {
         if !(200..300).contains(&sent.status) {
             return Err(refused("thread reply", sent.status));
         }
+        self.check_thread_head_after(repo, number, &expected_head, "reply_to_review_thread")
+            .await?;
         // The reply is known by its marker on the thread, not by the write's answer. Not
         // found: the claim stays, and a retry of this reply settles it.
         let (c, _) = self

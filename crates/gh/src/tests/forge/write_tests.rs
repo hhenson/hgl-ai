@@ -352,7 +352,16 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             ..Merging::clean(&sha('e'))
         }
         .script(gh),
-        Fact::ThreadOpen | Fact::ThreadHeadMovesAfterRead => thread_gh(gh, false, &[55], HEAD),
+        Fact::ThreadOpen => thread_gh(gh, false, &[55], HEAD),
+        Fact::ThreadHeadMovesAfterWrite => {
+            let gh = thread_gh(gh, false, &[55], HEAD);
+            let pull = format!("{w}/pulls/{NUMBER}");
+            gh.rules
+                .lock()
+                .unwrap()
+                .retain(|(pattern, _, _)| pattern != &pull);
+            gh.once(&pull, &pr(HEAD)).on(&pull, &pr(OTHER))
+        }
         Fact::ThreadResolved => thread_gh(gh, true, &[55], HEAD),
         Fact::ThreadMissing => thread_gh(gh, false, &[], HEAD),
         Fact::PullHoldsAnotherHead => thread_gh(gh, false, &[55], OTHER).on(
@@ -855,22 +864,36 @@ async fn a_review_is_recorded_at_the_head_with_the_verdict_asked() {
     );
 }
 
-/// GitHub cannot hold the head at a thread mutation, so it says so before any call.
+/// GitHub resolves the provider thread ID and replies to its opening comment, then confirms
+/// the head after each write.
 #[tokio::test]
-async fn thread_mutations_are_refused_before_any_request_on_github() {
+async fn thread_mutations_resolve_and_reply_on_github() {
     let run = Github.run(Fact::ThreadOpen);
-    let calls_before = run.gh.calls().len();
-    let r = run
-        .forge()
+    run.forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await;
-    assert!(matches!(r, Err(crate::Error::Unsupported(_))), "{r:?}");
-    let r = run
-        .forge()
+        .await
+        .unwrap();
+    run.forge()
         .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "x", &none())
-        .await;
-    assert!(matches!(r, Err(crate::Error::Unsupported(_))), "{r:?}");
-    assert_eq!(run.gh.calls().len(), calls_before);
+        .await
+        .unwrap();
+    let calls = run.gh.calls();
+    let resolved = calls
+        .iter()
+        .position(|c| c.contains("ResolveThread"))
+        .unwrap();
+    assert!(calls[resolved].contains("threadId=T55"), "{calls:?}");
+    assert!(
+        calls[resolved + 1].contains(&format!("{FLEET_USER}/{REPO}/pulls/{NUMBER}")),
+        "the head is read immediately after the mutation: {calls:?}"
+    );
+    let replied = calls.iter().position(|c| c.contains("/replies")).unwrap();
+    assert!(
+        calls[replied + 1].contains(&format!("{FLEET_USER}/{REPO}/pulls/{NUMBER}")),
+        "the head is read immediately after the reply: {calls:?}"
+    );
+    let reply = sent(&run.gh).pop().unwrap();
+    assert_eq!(reply.1, json!({"body": "x"}));
 }
 
 #[tokio::test]
