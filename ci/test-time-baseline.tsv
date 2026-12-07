@@ -38,8 +38,8 @@ process	crates/hgl-ai/src/cmd/gh/crossing.rs	3	inline crossing tests launch chil
 sleep	crates/hgl-ai/tests/bridge_cli.rs	1	a bridge CLI test sleeps while the server starts
 clock	crates/hgl-ai/tests/bridge_cli.rs	1	the scratch dir stamp reads SystemTime::now
 process	crates/hgl-ai/tests/bridge_cli.rs	1	bridge CLI tests run the built binary
-sleep	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests poll output with real sleeps
-clock	crates/hgl-ai/tests/build_cli.rs	11	build CLI tests measure elapsed time and poll deadlines
+sleep	crates/hgl-ai/tests/build_cli.rs	2	build CLI tests poll output with real sleeps
+clock	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests measure elapsed time and poll deadlines
 process	crates/hgl-ai/tests/build_cli.rs	4	build CLI tests run the built binary and child CLIs
 clock	crates/hgl-ai/tests/bus_cli.rs	1	a cap test measures elapsed wall time
 process	crates/hgl-ai/tests/bus_cli.rs	1	bus CLI tests run the built binary

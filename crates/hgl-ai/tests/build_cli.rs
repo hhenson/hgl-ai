@@ -1319,11 +1319,13 @@ fn detach_inside_a_turn_is_refused() {
     assert!(!logs.exists(), "nothing started");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn turn_term_stops_a_local_build_without_a_failure_verdict() {
     turn_term_build(false, false, None);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn turn_term_preserves_an_earlier_failure() {
     turn_term_build(true, false, None);
@@ -1335,7 +1337,7 @@ fn turn_sigint_then_term_stops_a_local_build() {
     turn_term_build(false, true, None);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
 #[test]
 fn turn_term_preserves_an_earlier_failure_under_contention() {
     let size = std::mem::size_of::<libc::cpu_set_t>();
@@ -1366,6 +1368,7 @@ fn turn_term_preserves_an_earlier_failure_under_contention() {
     });
 }
 
+#[cfg(feature = "integration-tests")]
 fn turn_term_build(
     earlier_failure: bool,
     interrupt_first: bool,
