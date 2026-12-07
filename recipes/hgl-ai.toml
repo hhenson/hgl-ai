@@ -160,7 +160,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "build-signal-integration"
-run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests seat_submits_a_recipe_build_under_its_profile"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_task_builds_seed_and_reuse_an_isolated_cargo_home local_task_builds_use_the_inherited_config_relative_wrapper repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests seat_submits_a_recipe_build_under_its_profile"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
