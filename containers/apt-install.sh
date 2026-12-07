@@ -17,6 +17,10 @@ fi
 suite=$(sed -n 's/^Suites: *\([^ ]*\).*/\1/p' "$sources" | head -n 1)
 log="$dir/apt.log"
 pin_failure=no
+if [ -z "${APT_PLAN:-}" ]; then
+    echo 'Missing locked Ubuntu apt plan.' >&2; exit 1
+fi
+printf '%s\n' $APT_PLAN | LC_ALL=C sort > "$dir/expected.plan"
 
 # Stay in the mirror family the image's own URIs name. ports has no amd64, so
 # an archive image must never fall back to it.
@@ -91,10 +95,36 @@ for source in $order; do
     status=0
     if apt_source "$update_limit" -o APT::Update::Error-Mode=any update >"$log" 2>&1; then
         cat "$log"
-        if DEBIAN_FRONTEND=noninteractive apt_source "$install_limit" install -y --no-install-recommends "$@" >"$log" 2>&1; then
-            cat "$log"
-            exit 0
-        else status=$?; fi
+        if LC_ALL=C DEBIAN_FRONTEND=noninteractive apt_source "$install_limit" \
+            --simulate install --no-install-recommends "$@" >"$dir/selected.plan" 2>&1; then
+            if ! awk '/^Inst / {
+                for (i = 3; i <= NF; i++) {
+                    if ($i ~ /^\(/) {
+                        print $2 "=" substr($i, 2)
+                        next
+                    }
+                }
+                print "Could not parse apt plan line: " $0 > "/dev/stderr"
+                exit 1
+            }' "$dir/selected.plan" > "$dir/actual.unsorted"; then
+                cat "$dir/selected.plan" >&2
+                exit 1
+            fi
+            LC_ALL=C sort "$dir/actual.unsorted" > "$dir/actual.plan"
+            if grep -q '^Remv ' "$dir/selected.plan" || [ "$(cat "$dir/expected.plan")" != "$(cat "$dir/actual.plan")" ]; then
+                echo "Ubuntu apt plan from $source differs from containers/versions.toml; nothing installed." >&2
+                grep '^Remv ' "$dir/selected.plan" >&2 || true
+                comm -3 "$dir/expected.plan" "$dir/actual.plan" >&2
+                exit 1
+            fi
+            if DEBIAN_FRONTEND=noninteractive apt_source "$install_limit" install -y --no-install-recommends "$@" >"$log" 2>&1; then
+                cat "$log"
+                exit 0
+            else status=$?; fi
+        else
+            status=$?
+            cat "$dir/selected.plan" > "$log"
+        fi
     else status=$?; fi
     cat "$log" >&2
     if grep -Eq "Version .* (for .* )?was not found|Unable to locate package|has no installation candidate" "$log"; then
