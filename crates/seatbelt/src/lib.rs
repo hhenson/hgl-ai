@@ -1163,6 +1163,38 @@ mod tests {
         assert!(run.grant_resolved(&planned.join("../moved")).is_err());
     }
 
+    /// hgl-ai#778 r3 7223: the fetch probe's observer is the `hgl-ai` it was given, granted
+    /// in the fetch profile (which grants only this process's own executable), and run as
+    /// `seatbelt-observe-fetch`.
+    #[test]
+    fn the_fetch_probe_grants_its_observer() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let exe = dir.join("bin/hgl-ai");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, []).unwrap();
+        let mut run = fixture(&dir, Role::Fetch, Mode::MultiUser);
+        let granted = |run: &Launch| {
+            run.params
+                .iter()
+                .any(|(k, v)| k.starts_with("ROOT") && *v == exe.as_os_str())
+        };
+        assert!(!granted(&run));
+        let launcher = std::env::current_exe().unwrap();
+        let cmd =
+            probe::fetch_observer_via(&mut run, &launcher, &dir.join("bin/../bin/hgl-ai")).unwrap();
+        assert!(granted(&run), "{:?}", run.params);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| *a == exe.display().to_string())
+            .unwrap();
+        assert_eq!(args[at + 1], "seatbelt-observe-fetch");
+    }
+
     #[test]
     fn shared_prefix_grants_only_the_runtime_and_supervisor_executables() {
         let root = tempfile::tempdir().unwrap();

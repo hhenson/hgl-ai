@@ -561,9 +561,51 @@ fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+/// What `seatbelt-probe fetch` (and so `doctor`) probes for this host's builder: its
+/// lane's current roots (docs/build.md BUILD-19) where it has them, and whether it
+/// builds no Rust (`[builder] rust = false`), whose own rustup home has no default.
+// Called by `seatbelt-probe`, a macOS command.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn fetch_probe_lane(
+    cfg: Option<&hgl_ai_config::Config>,
+) -> (Option<hgl_ai_seatbelt::StepRoots>, bool) {
+    let Some(cfg) = cfg else {
+        return (None, false);
+    };
+    let roots = cfg
+        .work_root()
+        .ok()
+        .and_then(|w| hgl_ai_build::exec::local::lane_probe_roots(&w.join("builder")));
+    (roots, !cfg.builder.rust)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#778 r3 7223: doctor's fetch probe reads the builder's lane: its current
+    /// roots, and `[builder] rust = false`, so an unseeded lane's Cargo canary is skipped.
+    #[test]
+    fn the_doctor_fetch_probe_follows_the_lane() {
+        let (roots, no_rust) = fetch_probe_lane(None);
+        assert!(roots.is_none() && !no_rust);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.paths.work_root = dir.path().display().to_string();
+        let (roots, no_rust) = fetch_probe_lane(Some(&cfg));
+        assert!(
+            roots.is_none() && !no_rust,
+            "no lane yet: the account's roots"
+        );
+        std::fs::create_dir_all(dir.path().join("builder")).unwrap();
+        std::fs::write(dir.path().join("builder/generation"), "4\n").unwrap();
+        cfg.builder.rust = false;
+        let (roots, no_rust) = fetch_probe_lane(Some(&cfg));
+        let roots = roots.unwrap();
+        assert_eq!(roots.fetch, dir.path().join("builder/fetch.4"));
+        assert_eq!(roots.cache, dir.path().join("builder/stepcache.4"));
+        assert!(no_rust);
+    }
 
     /// hgl-ai#1321: `builder list` says how long a host's recent jobs waited to start.
     #[test]

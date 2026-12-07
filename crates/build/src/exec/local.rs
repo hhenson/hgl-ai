@@ -1515,8 +1515,11 @@ cargo fetch --offline --locked --target "$host""#;
             let roots = self.seatbelt_roots(&home);
             let probed = hgl_ai_seatbelt::probe::require_with(
                 hgl_ai_seatbelt::Role::Fetch,
-                Some(&roots),
-                self.probe_observer.as_deref(),
+                &hgl_ai_seatbelt::probe::FetchProbe {
+                    roots: Some(&roots),
+                    observer: self.probe_observer.as_deref(),
+                    no_rust: !self.rust,
+                },
             )
             .map_err(|e| {
                 HostError::Failed(format!(

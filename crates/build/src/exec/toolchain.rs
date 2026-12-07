@@ -1367,10 +1367,20 @@ exit 1
         }
 
         /// The account's default toolchain: the fallback a lane copies.
+        /// As the lane reads it (`Local::provision`): `RUSTUP_TOOLCHAIN`, else what the
+        /// rustup home's settings name.
         fn host_default() -> String {
+            if let Some(t) = std::env::var("RUSTUP_TOOLCHAIN")
+                .ok()
+                .filter(|t| toolchain_name_ok(t))
+            {
+                return t;
+            }
             let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home())
                 .expect("prerequisite: a rustup home");
-            default_toolchain(&host).expect("prerequisite: a default toolchain in the rustup home")
+            default_toolchain(&host).expect(
+                "prerequisite: a default toolchain (RUSTUP_TOOLCHAIN or the rustup home's settings)",
+            )
         }
 
         /// The channel a toolchain name is of (`stable-aarch64-apple-darwin`: `stable`).
@@ -1839,6 +1849,30 @@ exit 1
                 took < Duration::from_secs(60),
                 "provisioning took {took:?}\n{}",
                 logs()
+            );
+        }
+
+        /// hgl-ai#778 r3 7223: a profiled lane of a builder that builds no Rust
+        /// (`[builder] rust = false`) serves: its rustup home is owned and left empty, and
+        /// its Seatbelt fetch probe skips the Cargo canary, named.
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn a_profiled_lane_that_builds_no_rust_serves() {
+            native();
+            let (_dir, root) = canonical_dir();
+            let local = Local::new(root.join("builder"), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .probe_observer(hgl_ai().unwrap())
+                .rust(false)
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let t = local.take_over(&Cancel::default()).unwrap();
+            assert!(t.replaced, "{t:?}");
+            let toolchain = local.toolchain_dir().unwrap();
+            assert_eq!(
+                fs::read_dir(&toolchain).unwrap().count(),
+                0,
+                "nothing seeded"
             );
         }
 

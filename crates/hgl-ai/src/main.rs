@@ -280,17 +280,18 @@ fn dispatch(
             };
             // The doctor's probe also requires a permitted connection (fetch only), on the
             // builder lane's current roots where it has them (BUILD-19).
-            let roots = ctx
-                .load_config()
-                .ok()
-                .and_then(|c| c.work_root().ok())
-                .and_then(|w| hgl_ai_build::exec::local::lane_probe_roots(&w.join("builder")));
+            let (roots, no_rust) = cmd::builder::fetch_probe_lane(ctx.load_config().ok().as_ref());
+            let probe = hgl_ai_seatbelt::probe::FetchProbe {
+                roots: roots.as_ref(),
+                observer: None,
+                no_rust,
+            };
             let probed = hgl_ai_seatbelt::probe::run_on(
                 role,
                 console_uid,
                 true,
                 step_path.as_deref(),
-                roots.as_ref(),
+                &probe,
             )?;
             println!("Seatbelt {} verified", role.name());
             if let Some(node) = probed.node {
