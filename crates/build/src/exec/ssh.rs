@@ -8,12 +8,12 @@
 //! script passed as `-EncodedCommand`, so no quoting passes through `cmd.exe`), or POSIX
 //! `sh`. There is no memory cap on a remote.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,12 @@ use base64::Engine as _;
 use hgl_ai_proto::build::Platform;
 use sha2::{Digest, Sha256};
 
+use super::remote_owner::{self, RemoteCmd};
+pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
-    Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job,
+    Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
 };
 
 /// Longest command line sent; `cmd.exe`, Windows OpenSSH's default shell, takes 8191.
@@ -128,21 +130,24 @@ impl Dialect {
     /// environment, enter `dir`, run `run`, exit with its status.
     pub fn step(self, dir: &str, env: &[(String, String)], run: &str) -> String {
         match self {
-            Dialect::PowerShell => {
-                let mut s = format!(
-                    "$ErrorActionPreference = 'Continue'\nWrite-Output ('hgl-ai-pid ' + $PID)\n{PS_REFRESH_PATH}\n"
-                );
-                for (k, v) in env {
-                    s.push_str(&format!("$env:{k} = {}\n", self.quote(v)));
-                }
-                s.push_str(&format!(
-                    "Set-Location -LiteralPath {} -ErrorAction Stop\n$global:LASTEXITCODE = 0\n{run}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nexit $LASTEXITCODE",
-                    self.quote(dir)
-                ));
-                s
-            }
+            Dialect::PowerShell => format!(
+                "$ErrorActionPreference = 'Continue'\nWrite-Output ('hgl-ai-pid ' + $PID)\n{}",
+                self.step_body_after_header(dir, env, run)
+            ),
+            Dialect::Posix => format!("echo \"hgl-ai-pid $$\"\n{}", self.step_body(dir, env, run)),
+        }
+    }
+
+    /// A recorded step's payload: no `hgl-ai-pid` line (recorded steps are killed through
+    /// their container record).
+    pub fn step_body(self, dir: &str, env: &[(String, String)], run: &str) -> String {
+        match self {
+            Dialect::PowerShell => format!(
+                "$ErrorActionPreference = 'Continue'\n{}",
+                self.step_body_after_header(dir, env, run)
+            ),
             Dialect::Posix => {
-                let mut s = String::from("echo \"hgl-ai-pid $$\"\n");
+                let mut s = String::new();
                 for (k, v) in env {
                     s.push_str(&format!("export {k}={}\n", self.quote(v)));
                 }
@@ -150,6 +155,18 @@ impl Dialect {
                 s
             }
         }
+    }
+
+    fn step_body_after_header(self, dir: &str, env: &[(String, String)], run: &str) -> String {
+        let mut s = format!("{PS_REFRESH_PATH}\n");
+        for (k, v) in env {
+            s.push_str(&format!("$env:{k} = {}\n", self.quote(v)));
+        }
+        s.push_str(&format!(
+            "Set-Location -LiteralPath {} -ErrorAction Stop\n$global:LASTEXITCODE = 0\n{run}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}\nexit $LASTEXITCODE",
+            self.quote(dir)
+        ));
+        s
     }
 
     /// The command line that kills process `pid` and its descendants.
@@ -1082,6 +1099,26 @@ pub async fn supervise(
     let _ = tokio::task::spawn_blocking(move || c.close()).await;
 }
 
+/// A remote step left behind after a dropped connection or unreachable kill.
+enum Orphan {
+    /// Unrecorded `Ssh` (existing behavior): a remote shell PID.
+    Pid(u32),
+    /// Recorded `Ssh` (BUILD-19): a recorded command's nonce, killed via guarded command.
+    Recorded(String),
+}
+
+/// Ownership and replaceable-root state of a recorded remote lane (docs/build.md §2b,
+/// BUILD-19).
+struct RemoteOwnership {
+    /// Unique identifier of this proxy instance (makes retrying exclusive marker creation
+    /// idempotent after an SSH drop mid-takeover).
+    instance_id: String,
+    /// `owner/<locks>.<generation>`, bound from the lane's hub lease before takeover.
+    owner: Mutex<Option<OwnerMarker>>,
+    /// Current generation of replaceable roots (`jobs.<n>`, `clone.<n>`).
+    generation: AtomicU64,
+}
+
 /// A remote host built over ssh.
 pub struct ShellExecutor {
     target: Target,
@@ -1091,9 +1128,12 @@ pub struct ShellExecutor {
     sdk: BTreeMap<String, String>,
     kick: Arc<tokio::sync::Notify>,
     /// Remote step shells whose session dropped: killed at the next cleanup.
-    orphans: Mutex<Vec<u32>>,
+    orphans: Mutex<Vec<Orphan>>,
     /// Bytes of artifacts one step may bring back.
     artifact_limit: u64,
+    /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
+    /// and unrecorded callers.
+    recorded: Option<RemoteOwnership>,
 }
 
 pub fn supported(platform: Platform) -> std::io::Result<()> {
@@ -1131,6 +1171,68 @@ impl ShellExecutor {
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
+            recorded: None,
+        }
+    }
+
+    /// A builder service's remote lane (docs/build.md §2b, BUILD-19): ownership by
+    /// `owner/<locks>.<generation>`, every mutating and kill command recorded and guarded,
+    /// and replaceable roots (`jobs.<n>`, `clone.<n>`). `build shell` (BUILD-14) stays
+    /// unrecorded.
+    pub fn recorded(mut self) -> Self {
+        let instance_id = super::launch::new_nonce().unwrap_or_else(|_| {
+            format!(
+                "{:016x}{:016x}",
+                std::process::id() as u64,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64)
+            )
+        });
+        self.recorded = Some(RemoteOwnership {
+            instance_id,
+            owner: Mutex::new(None),
+            generation: AtomicU64::new(1),
+        });
+        self
+    }
+
+    /// [`Ssh::recorded`] with its owner marker already bound (tests and direct callers).
+    pub fn with_owner(self, owner: OwnerMarker) -> Self {
+        let s = self.recorded();
+        if let Some(rec) = &s.recorded {
+            *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(owner);
+        }
+        s
+    }
+
+    /// The remote owner marker bound to this executor, when recorded and set.
+    pub fn owner(&self) -> Option<OwnerMarker> {
+        self.recorded
+            .as_ref()
+            .and_then(|r| *r.owner.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The lane's current generation of replaceable roots, when recorded.
+    pub fn generation(&self) -> Option<u64> {
+        self.recorded
+            .as_ref()
+            .map(|r| r.generation.load(Ordering::SeqCst))
+    }
+
+    /// Where job directories are made on the remote: `jobs.<n>` when recorded, else `jobs`.
+    pub fn jobs_dir(&self) -> String {
+        match self.generation() {
+            Some(n) => format!("{}/jobs.{n}", self.work_dir),
+            None => format!("{}/jobs", self.work_dir),
+        }
+    }
+
+    /// Where shared clones live on the remote: `clone.<n>` when recorded, else `clones`.
+    pub fn clones_dir(&self) -> String {
+        match self.generation() {
+            Some(n) => format!("{}/clone.{n}", self.work_dir),
+            None => format!("{}/clones", self.work_dir),
         }
     }
 
@@ -1162,6 +1264,7 @@ impl ShellExecutor {
             kick: Arc::new(tokio::sync::Notify::new()),
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
+            recorded: None,
         }
     }
 
@@ -1187,17 +1290,120 @@ impl ShellExecutor {
         self.dialect
     }
 
-    /// Run `script` on the remote.
+    /// Run `script` on the remote (read-only or unrecorded).
     fn exec(&self, script: &str, timeout: Duration) -> Result<Out, HostError> {
         let cmdline = self.dialect.command(script).map_err(HostError::Failed)?;
         self.exec_line(&cmdline, timeout)
     }
 
     fn exec_line(&self, cmdline: &str, timeout: Duration) -> Result<Out, HostError> {
+        self.exec_raw(cmdline, None, timeout)
+    }
+
+    fn exec_cmd(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
+        self.exec_raw(&cmd.cmdline, cmd.stdin.as_deref(), timeout)
+    }
+
+    fn exec_guarded(&self, cmd: &RemoteCmd, timeout: Duration) -> Result<Out, HostError> {
+        let out = self.exec_cmd(cmd, timeout)?;
+        if let Some(why) = remote_owner::parse_fenced(out.code, &out.stderr) {
+            return Err(HostError::Failed(format!("remote ownership lost: {why}")));
+        }
+        if let Some(why) = remote_owner::parse_owner_exists(out.code, &out.stderr) {
+            return Err(HostError::Failed(format!(
+                "remote owner marker conflict: {why}"
+            )));
+        }
+        Ok(out)
+    }
+
+    fn require_owner(&self) -> Result<(&RemoteOwnership, OwnerMarker), HostError> {
+        let rec = self
+            .recorded
+            .as_ref()
+            .ok_or_else(|| HostError::Failed("remote executor is not recorded".into()))?;
+        let owner = (*rec.owner.lock().unwrap_or_else(|e| e.into_inner()))
+            .ok_or_else(|| HostError::Failed("remote owner marker is not set".into()))?;
+        Ok((rec, owner))
+    }
+
+    /// Run a mutating remote command: recorded and guarded by `owner/<locks>.<generation>`
+    /// when this executor is recorded, else run directly via [`Self::exec`].
+    fn exec_recorded(
+        &self,
+        what: &str,
+        roots: &[String],
+        script: &str,
+        timeout: Duration,
+    ) -> Result<Out, HostError> {
+        if self.recorded.is_none() {
+            return self.exec(script, timeout);
+        }
+        let (_, owner) = self.require_owner()?;
+        let nonce = super::launch::new_nonce()
+            .map_err(|e| HostError::Failed(format!("generating remote record nonce: {e}")))?;
+        let cmd = remote_owner::recorded_command(
+            self.dialect,
+            &self.work_dir,
+            owner,
+            &nonce,
+            what,
+            roots,
+            script,
+        )
+        .map_err(HostError::Failed)?;
+        self.exec_guarded(&cmd, timeout)
+    }
+
+    fn verify_owner(&self) -> Result<(), HostError> {
+        let (_, owner) = self.require_owner()?;
+        let cmd = remote_owner::guarded_script(self.dialect, &self.work_dir, owner, "exit 0")
+            .map_err(HostError::Failed)?;
+        let out = self.exec_guarded(&cmd, SHORT)?;
+        if out.ok {
+            Ok(())
+        } else {
+            Err(HostError::Failed(format!(
+                "verifying remote owner {}: {}",
+                owner.file_name(),
+                failure(&out)
+            )))
+        }
+    }
+
+    /// Guarded kill of our own recorded command identified by `nonce`: returns `Ok(true)`
+    /// once its record was seen and drained, `Ok(false)` when its record does not exist
+    /// yet (still starting), or `Err` on unreachable / fenced.
+    fn kill_recorded_nonce(&self, nonce: &str) -> Result<bool, HostError> {
+        let (_, owner) = self.require_owner()?;
+        let cmd = remote_owner::guarded_kill_own_record(
+            self.dialect,
+            &self.work_dir,
+            owner,
+            nonce,
+            remote_owner::GRACE_SECS,
+        )
+        .map_err(HostError::Failed)?;
+        let out = self.exec_guarded(&cmd, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "killing recorded remote command {nonce}: {}",
+                failure(&out)
+            )));
+        }
+        Ok(remote_owner::parse_kv_usize(&out.stdout, "missing") != Some(1))
+    }
+
+    fn exec_raw(
+        &self,
+        cmdline: &str,
+        stdin: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<Out, HostError> {
         let Target::Ssh(conn) = &self.target else {
             let mut cmd = self.command(false);
             cmd.arg(cmdline);
-            let (code, out, err) = run_with_timeout(cmd, None, timeout, 4 << 20)
+            let (code, out, err) = run_with_timeout(cmd, stdin, timeout, 4 << 20)
                 .map_err(|e| HostError::Failed(format!("starting container command: {e}")))?;
             let code =
                 code.ok_or_else(|| HostError::Failed("container command timed out".into()))?;
@@ -1216,7 +1422,7 @@ impl ShellExecutor {
         };
         let g = conn.generation();
         let (status, out, err) = conn
-            .run(cmdline, None, timeout)
+            .run(cmdline, stdin, timeout)
             .map_err(|e| HostError::Failed(format!("running ssh: {e}")))?;
         match status {
             // A command that never ended: the connection, unless the remote answers.
@@ -1274,13 +1480,23 @@ impl ShellExecutor {
     }
 
     fn kill_orphans(&self) -> Result<(), HostError> {
-        let pids = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
-        for (n, pid) in pids.iter().enumerate() {
-            if let Err(e) = self.exec_line(&self.dialect.kill_tree(*pid), SHORT) {
-                self.orphans
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .extend(&pids[n..]);
+        let orphans = std::mem::take(&mut *self.orphans.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut iter = orphans.into_iter();
+        while let Some(orphan) = iter.next() {
+            let res = match &orphan {
+                Orphan::Pid(pid) => self
+                    .exec_line(&self.dialect.kill_tree(*pid), SHORT)
+                    .map(|_| ()),
+                Orphan::Recorded(nonce) => self.kill_recorded_nonce(nonce).map(|_| ()),
+            };
+            if let Err(e) = res {
+                // Re-queue only when the remote is unreachable; a fenced/failed error
+                // means ownership moved and retrying would keep hitting the marker check.
+                if matches!(e, HostError::Unreachable(_)) {
+                    let mut guard = self.orphans.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push(orphan);
+                    guard.extend(iter);
+                }
                 return Err(e);
             }
         }
@@ -1380,6 +1596,14 @@ impl ShellExecutor {
 }
 
 impl HostOps for Ssh {
+    fn clones_dir(&self, _root: &str) -> String {
+        ShellExecutor::clones_dir(self)
+    }
+
+    fn jobs_dir(&self, _root: &str) -> String {
+        ShellExecutor::jobs_dir(self)
+    }
+
     /// A `flock` on this host in the configured data directory: the proxy's builder
     /// and its `build shell`s, in their own processes, take turns on the remote clone.
     fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
@@ -1400,7 +1624,12 @@ impl HostOps for Ssh {
         Ok(self.exec(&self.dialect.is_dir(path), SHORT)?.ok)
     }
     fn mkdirs(&self, path: &str) -> Result<(), HostError> {
-        let o = self.exec(&self.dialect.mkdirs(path), SHORT)?;
+        let o = self.exec_recorded(
+            "mkdirs",
+            &[path.to_string()],
+            &self.dialect.mkdirs(path),
+            SHORT,
+        )?;
         if o.ok {
             Ok(())
         } else {
@@ -1411,7 +1640,12 @@ impl HostOps for Ssh {
         }
     }
     fn remove(&self, path: &str) -> Result<(), HostError> {
-        let o = self.exec(&self.dialect.remove(path), FILE_TREE_TIMEOUT)?;
+        let o = self.exec_recorded(
+            "remove",
+            &[path.to_string()],
+            &self.dialect.remove(path),
+            FILE_TREE_TIMEOUT,
+        )?;
         if o.ok {
             Ok(())
         } else {
@@ -1468,7 +1702,8 @@ impl Executor for Ssh {
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
-        self.exec(&self.dialect.git(cwd, args), GIT_TIMEOUT)
+        let roots = [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()];
+        self.exec_recorded("git", &roots, &self.dialect.git(cwd, args), GIT_TIMEOUT)
     }
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
@@ -1510,14 +1745,55 @@ impl Executor for Ssh {
             env.push(("TMP".into(), ws.tmp.clone()));
             env.push(("TEMP".into(), ws.tmp.clone()));
         }
-        let cmdline = match self
-            .dialect
-            .command(&self.dialect.step(&dir, &env, &step.script))
-        {
-            Ok(c) => c,
-            Err(e) => {
-                r.error = Some(e);
-                return r;
+        let (recorded_nonce, cmdline, stdin_bytes) = if self.recorded.is_some() {
+            let owner = match self.require_owner() {
+                Ok((_, owner)) => owner,
+                Err(HostError::Failed(e)) | Err(HostError::Unreachable(e)) => {
+                    r.error = Some(e);
+                    return r;
+                }
+            };
+            let nonce = match super::launch::new_nonce() {
+                Ok(n) => n,
+                Err(e) => {
+                    r.error = Some(format!("generating remote record nonce: {e}"));
+                    return r;
+                }
+            };
+            let roots: Vec<String> = match &ws.job {
+                Some(job) => vec![job.clone()],
+                None => [&ws.src, &ws.build, &ws.tmp]
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| (*p).to_string())
+                    .collect(),
+            };
+            let payload = self.dialect.step_body(&dir, &env, &step.script);
+            match remote_owner::recorded_command(
+                self.dialect,
+                &self.work_dir,
+                owner,
+                &nonce,
+                "step",
+                &roots,
+                &payload,
+            ) {
+                Ok(cmd) => (Some(nonce), cmd.cmdline, cmd.stdin),
+                Err(e) => {
+                    r.error = Some(e);
+                    return r;
+                }
+            }
+        } else {
+            match self
+                .dialect
+                .command(&self.dialect.step(&dir, &env, &step.script))
+            {
+                Ok(c) => (None, c, None),
+                Err(e) => {
+                    r.error = Some(e);
+                    return r;
+                }
             }
         };
         let file = match std::fs::File::create(log) {
@@ -1529,7 +1805,11 @@ impl Executor for Ssh {
         };
         let mut c = self.command(false);
         c.arg(&cmdline)
-            .stdin(Stdio::null())
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let generation = conn.generation();
@@ -1540,32 +1820,43 @@ impl Executor for Ssh {
                 return r;
             }
         };
+        if let (Some(data), Some(mut w)) = (stdin_bytes, child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = w.write_all(&data);
+            });
+        }
         let pid = Arc::new(AtomicU32::new(0));
+        let stderr_tail = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         if let Some(out) = child.stdout.take() {
             let (file, pid, done) = (file.clone(), pid.clone(), done_tx.clone());
+            let strip_pid = recorded_nonce.is_none();
             std::thread::spawn(move || {
-                let mut rd = BufReader::new(out);
-                let mut first = Vec::new();
-                if rd.read_until(b'\n', &mut first).is_ok() {
-                    match first.strip_prefix(PID_MARK) {
-                        Some(rest) => {
-                            let n = String::from_utf8_lossy(rest).trim().parse().unwrap_or(0);
-                            pid.store(n, Ordering::SeqCst);
-                        }
-                        None => {
-                            let _ = file.lock().map(|mut f| f.write_all(&first));
+                if strip_pid {
+                    let mut rd = BufReader::new(out);
+                    let mut first = Vec::new();
+                    if rd.read_until(b'\n', &mut first).is_ok() {
+                        match first.strip_prefix(PID_MARK) {
+                            Some(rest) => {
+                                let n = String::from_utf8_lossy(rest).trim().parse().unwrap_or(0);
+                                pid.store(n, Ordering::SeqCst);
+                            }
+                            None => {
+                                let _ = file.lock().map(|mut f| f.write_all(&first));
+                            }
                         }
                     }
+                    copy(rd, &file);
+                } else {
+                    copy(out, &file);
                 }
-                copy(rd, &file);
                 let _ = done.send(());
             });
         }
         if let Some(err) = child.stderr.take() {
-            let (file, done) = (file.clone(), done_tx.clone());
+            let (file, tail, done) = (file.clone(), stderr_tail.clone(), done_tx.clone());
             std::thread::spawn(move || {
-                copy(err, &file);
+                copy_with_tail(err, &file, &tail);
                 let _ = done.send(());
             });
         }
@@ -1575,8 +1866,8 @@ impl Executor for Ssh {
         let _hook = cancel.hook(move || s2.store(true, Ordering::SeqCst));
         let deadline = started + step.time;
         let mut killing: Option<Instant> = None;
-        // The remote tree's kill was sent (or handed to cleanup); its pid may arrive after
-        // the stop, so it is looked for through the grace.
+        // The remote tree's kill was sent (or handed to cleanup); its pid (or record) may
+        // arrive after the stop, so it is looked for through the grace.
         let mut remote_killed = false;
         let status = loop {
             match child.try_wait() {
@@ -1597,16 +1888,36 @@ impl Executor for Ssh {
                 killing = Some(now);
             }
             if killing.is_some() && !remote_killed {
-                let p = pid.load(Ordering::SeqCst);
-                if p > 0 {
-                    if self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
-                        // Not reachable now: the next cleanup kills it.
-                        self.orphans
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push(p);
+                if let Some(nonce) = &recorded_nonce {
+                    match self.kill_recorded_nonce(nonce) {
+                        Ok(true) => remote_killed = true,
+                        // Still starting: wait for the record to appear.
+                        Ok(false) => {}
+                        Err(HostError::Unreachable(_)) => {
+                            self.orphans
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(Orphan::Recorded(nonce.clone()));
+                            remote_killed = true;
+                        }
+                        Err(HostError::Failed(why)) => {
+                            // Ownership lost (fenced) or failed: do not retry unguarded.
+                            tracing::warn!(nonce = %nonce, "guarded remote kill failed: {why}");
+                            remote_killed = true;
+                        }
                     }
-                    remote_killed = true;
+                } else {
+                    let p = pid.load(Ordering::SeqCst);
+                    if p > 0 {
+                        if self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
+                            // Not reachable now: the next cleanup kills it.
+                            self.orphans
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(Orphan::Pid(p));
+                        }
+                        remote_killed = true;
+                    }
                 }
             }
             if let Some(k) = killing
@@ -1617,13 +1928,25 @@ impl Executor for Ssh {
             std::thread::sleep(Duration::from_millis(50));
         };
         if killing.is_some() && !remote_killed {
-            // The pid came with the last output, after the session ended.
-            let p = pid.load(Ordering::SeqCst);
-            if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
-                self.orphans
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(p);
+            if let Some(nonce) = &recorded_nonce {
+                if matches!(
+                    self.kill_recorded_nonce(nonce),
+                    Err(HostError::Unreachable(_))
+                ) {
+                    self.orphans
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Orphan::Recorded(nonce.clone()));
+                }
+            } else {
+                // The pid came with the last output, after the session ended.
+                let p = pid.load(Ordering::SeqCst);
+                if p > 0 && self.exec_line(&self.dialect.kill_tree(p), SHORT).is_err() {
+                    self.orphans
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Orphan::Pid(p));
+                }
             }
         }
         // Ask at once whether the session dropped, before the remote can come back.
@@ -1642,19 +1965,30 @@ impl Executor for Ssh {
                 break;
             }
         }
+        let tail = String::from_utf8_lossy(&stderr_tail.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_owned();
         r.wall = started.elapsed();
         r.exit = Some(status.unwrap_or(128 + 9));
         if killing.is_some() {
             r.exit = Some(if r.limit.is_some() { 124 } else { 143 });
         } else if dropped {
             r.unreachable = true;
-            let p = pid.load(Ordering::SeqCst);
-            if p > 0 {
+            if let Some(nonce) = recorded_nonce {
                 self.orphans
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push(p);
+                    .push(Orphan::Recorded(nonce));
+            } else {
+                let p = pid.load(Ordering::SeqCst);
+                if p > 0 {
+                    self.orphans
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(Orphan::Pid(p));
+                }
             }
+        } else if let Some(why) = remote_owner::parse_fenced(status, &tail) {
+            r.error = Some(format!("remote ownership lost: {why}"));
         }
         r
     }
@@ -1725,18 +2059,340 @@ impl Executor for Ssh {
         remove_job(self, ws)
     }
 
-    fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
+    fn set_owner(&self, locks: i128, generation: u64) -> Result<(), HostError> {
+        let Some(rec) = &self.recorded else {
+            return Ok(());
+        };
+        let marker = OwnerMarker::from_lease(locks, generation).map_err(HostError::Failed)?;
+        *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
+        Ok(())
+    }
+
+    fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
+        let Some(rec) = &self.recorded else {
+            return Ok(Takeover::default());
+        };
+        self.reachable()?;
+        let (_, owner) = self.require_owner()?;
+        if cancel.is_cancelled() {
+            return Err(HostError::Failed("remote takeover cancelled".into()));
+        }
+        // 1. Exclusively create `owner/<locks>.<generation>` and verify it is highest.
+        // A late former holder creates a lower marker, sees a higher one, and stops here.
+        let mk = remote_owner::create_owner_marker(
+            self.dialect,
+            &self.work_dir,
+            owner,
+            &rec.instance_id,
+        )
+        .map_err(HostError::Failed)?;
+        let out = self.exec_guarded(&mk, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "creating remote owner marker {}: {}",
+                owner.file_name(),
+                failure(&out)
+            )));
+        }
+
+        // 2. Read the current root generation on the remote (before draining records).
+        let gen_cmd = remote_owner::read_generation_state(self.dialect, &self.work_dir, owner)
+            .map_err(HostError::Failed)?;
+        let gen_out = self.exec_guarded(&gen_cmd, SHORT)?;
+        if !gen_out.ok {
+            return Err(HostError::Failed(format!(
+                "reading remote generation: {}",
+                failure(&gen_out)
+            )));
+        }
+        let current_gen = remote_owner::parse_generation_state(&gen_out.stdout, &self.work_dir)
+            .map_err(HostError::Failed)?;
+
+        // 3. Apply BUILD-19's rules to every record of every lower marker until none is
+        // left (excluding containers that failed to empty on a proving executor).
+        let mut total_records = 0usize;
+        let mut total_killed = 0usize;
+        let mut any_unproven = false;
+        let mut stuck: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut lower_dirs: BTreeSet<String> = BTreeSet::new();
+        let mut drained = false;
+        for _ in 0..64 {
+            if cancel.is_cancelled() {
+                return Err(HostError::Failed("remote takeover cancelled".into()));
+            }
+            let list_cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner)
+                .map_err(HostError::Failed)?;
+            let list_out = self.exec_guarded(&list_cmd, SHORT)?;
+            if !list_out.ok {
+                return Err(HostError::Failed(format!(
+                    "listing remote records: {}",
+                    failure(&list_out)
+                )));
+            }
+            let mut work: Vec<(String, String)> = Vec::new();
+            for line in list_out.stdout.lines() {
+                if let Some(m) = line.strip_prefix("DIR ") {
+                    let m = m.trim();
+                    if OwnerMarker::parse(m).is_some_and(|mk| mk < owner) {
+                        lower_dirs.insert(m.to_string());
+                    }
+                } else if let Some(rest) = line.strip_prefix("FILE ")
+                    && let Some((m, file)) = rest.trim().split_once(' ')
+                    && OwnerMarker::parse(m).is_some_and(|mk| mk < owner)
+                {
+                    lower_dirs.insert(m.to_string());
+                    let key = (m.to_string(), file.to_string());
+                    if !stuck.contains(&key) {
+                        work.push(key);
+                    }
+                }
+            }
+            if work.is_empty() {
+                drained = true;
+                break;
+            }
+            for (marker, file) in work {
+                let rec_path = format!("{}/records/{marker}/{file}", self.work_dir);
+                if file.ends_with(".part") {
+                    let rm = remote_owner::remove_file_guarded(
+                        self.dialect,
+                        &self.work_dir,
+                        owner,
+                        &rec_path,
+                    )
+                    .map_err(HostError::Failed)?;
+                    let _ = self.exec_guarded(&rm, SHORT)?;
+                    continue;
+                }
+                let Some(stem) = file.strip_suffix(".json") else {
+                    continue;
+                };
+                total_records += 1;
+                let read_cmd = remote_owner::read_record_file(
+                    self.dialect,
+                    &self.work_dir,
+                    owner,
+                    &marker,
+                    &file,
+                )
+                .map_err(HostError::Failed)?;
+                let read_out = self.exec_guarded(&read_cmd, SHORT)?;
+                if !read_out.ok {
+                    // The record may have just been removed by a finishing command; re-list.
+                    continue;
+                }
+                let parsed = serde_json::from_str::<RemoteRecord>(
+                    read_out.stdout.trim_start_matches('\u{feff}').trim(),
+                )
+                .ok()
+                .filter(|r| r.nonce == stem && hgl_ai_cap::container::valid_nonce(&r.nonce));
+                let Some(record) = parsed else {
+                    // Torn or malformed record: roots are unknown -> replace roots.
+                    any_unproven = true;
+                    let rm = remote_owner::remove_file_guarded(
+                        self.dialect,
+                        &self.work_dir,
+                        owner,
+                        &rec_path,
+                    )
+                    .map_err(HostError::Failed)?;
+                    let _ = self.exec_guarded(&rm, SHORT)?;
+                    continue;
+                };
+                match record.container {
+                    RemoteContainer::JobObject { name } if self.dialect == Dialect::PowerShell => {
+                        let kill_cmd = remote_owner::guarded_kill_job_object(
+                            &self.work_dir,
+                            owner,
+                            &name,
+                            remote_owner::GRACE_SECS,
+                        )
+                        .map_err(HostError::Failed)?;
+                        let kill_out = self.exec_guarded(&kill_cmd, SHORT)?;
+                        let killed =
+                            remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
+                        let empty = kill_out.ok
+                            && remote_owner::parse_kv_usize(&kill_out.stdout, "empty") == Some(1);
+                        total_killed += killed;
+                        if empty {
+                            let rm = remote_owner::remove_file_guarded(
+                                self.dialect,
+                                &self.work_dir,
+                                owner,
+                                &rec_path,
+                            )
+                            .map_err(HostError::Failed)?;
+                            let _ = self.exec_guarded(&rm, SHORT)?;
+                        } else {
+                            tracing::warn!(
+                                what = %record.what,
+                                job = %name,
+                                "a former holder's remote Job Object did not empty; its roots are replaced"
+                            );
+                            any_unproven = true;
+                            stuck.insert((marker, file));
+                        }
+                    }
+                    RemoteContainer::Session { sid, leader } if self.dialect == Dialect::Posix => {
+                        let kill_cmd = remote_owner::guarded_kill_session(
+                            &self.work_dir,
+                            owner,
+                            sid,
+                            leader.as_deref(),
+                            &record.nonce,
+                            remote_owner::GRACE_SECS,
+                        )
+                        .map_err(HostError::Failed)?;
+                        let kill_out = self.exec_guarded(&kill_cmd, SHORT)?;
+                        total_killed +=
+                            remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
+                        any_unproven = true;
+                        let rm = remote_owner::remove_file_guarded(
+                            self.dialect,
+                            &self.work_dir,
+                            owner,
+                            &rec_path,
+                        )
+                        .map_err(HostError::Failed)?;
+                        let _ = self.exec_guarded(&rm, SHORT)?;
+                    }
+                    _ => {
+                        // Container kind does not match this executor's dialect: unproven.
+                        any_unproven = true;
+                        let rm = remote_owner::remove_file_guarded(
+                            self.dialect,
+                            &self.work_dir,
+                            owner,
+                            &rec_path,
+                        )
+                        .map_err(HostError::Failed)?;
+                        let _ = self.exec_guarded(&rm, SHORT)?;
+                    }
+                }
+            }
+        }
+        if !drained {
+            return Err(HostError::Failed(
+                "lower remote owner records kept arriving during takeover".into(),
+            ));
+        }
+
+        // Remove drained lower record directories and their lower owner markers.
+        for m in &lower_dirs {
+            if stuck.iter().any(|(sm, _)| sm == m) {
+                continue;
+            }
+            let rdir = format!("{}/records/{m}", self.work_dir);
+            let rd = remote_owner::rmdir_empty_guarded(self.dialect, &self.work_dir, owner, &rdir)
+                .map_err(HostError::Failed)?;
+            let _ = self.exec_guarded(&rd, SHORT)?;
+            let mfile = format!("{}/owner/{m}", self.work_dir);
+            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &mfile)
+                .map_err(HostError::Failed)?;
+            let _ = self.exec_guarded(&rm, SHORT)?;
+        }
+
+        // 4. Proving container (PowerShell named Job Object): keep roots when all lower
+        // containers proved empty. Session container (`sh`): replace every root.
+        let proves = self.dialect == Dialect::PowerShell;
+        let replaced = !proves || any_unproven;
+        let next_gen = if replaced {
+            current_gen + 1
+        } else {
+            current_gen
+        };
+        let wg =
+            remote_owner::write_generation_guarded(self.dialect, &self.work_dir, owner, next_gen)
+                .map_err(HostError::Failed)?;
+        let wg_out = self.exec_guarded(&wg, SHORT)?;
+        if !wg_out.ok {
+            return Err(HostError::Failed(format!(
+                "writing remote generation {next_gen}: {}",
+                failure(&wg_out)
+            )));
+        }
+        rec.generation.store(next_gen, Ordering::SeqCst);
+        for root in [self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()] {
+            self.mkdirs(&root)?;
+        }
+        Ok(Takeover {
+            replaced,
+            generation: Some(next_gen),
+            records: total_records,
+            killed: total_killed,
+            live: 0,
+        })
+    }
+
+    fn clean_all(&self, keep: &BTreeSet<String>) -> Result<(), HostError> {
         self.reachable()?;
         self.kill_orphans()?;
-        let jobs = format!("{}/jobs", self.work_dir);
-        if keep.is_empty() {
-            return self.remove(&jobs);
-        }
-        // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
-        for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
-            if !keep.contains(&name) {
-                self.remove(&format!("{jobs}/{name}"))?;
+        let Some(current) = self.generation() else {
+            let jobs = format!("{}/jobs", self.work_dir);
+            if keep.is_empty() {
+                return self.remove(&jobs);
             }
+            // An outgoing builder still uses some (hgl-ai#1122): the others one by one.
+            for name in self.list_dirs(&self.dialect.dirs(&jobs, "*"), &jobs)? {
+                if !keep.contains(&name) {
+                    self.remove(&format!("{jobs}/{name}"))?;
+                }
+            }
+            return Ok(());
+        };
+        // Verify ownership up front so a superseded holder's `clean_all` exits on the
+        // marker check even when no directories are present to remove.
+        self.verify_owner()?;
+        // Clean the current generation's jobs directory, keeping live builds.
+        let jobs_now = self.jobs_dir();
+        for name in self.list_dirs(&self.dialect.dirs(&jobs_now, "*"), &jobs_now)? {
+            if !keep.contains(&name) {
+                self.remove(&format!("{jobs_now}/{name}"))?;
+            }
+        }
+        // Clean older generations (`jobs`, `jobs.<k>`, `clone.<k>` for `k < current`),
+        // never `clones` (used by `build shell`) and never any generation `>= current`.
+        let mut old_jobs = Vec::new();
+        let mut old_clones = Vec::new();
+        for name in self.list_dirs(&self.dialect.dirs(&self.work_dir, "*"), &self.work_dir)? {
+            if name == "jobs" {
+                old_jobs.push(format!("{}/{name}", self.work_dir));
+            } else if let Some(k) = older_gen_suffix(&name, "jobs.", current) {
+                let _ = k;
+                old_jobs.push(format!("{}/{name}", self.work_dir));
+            } else if let Some(k) = older_gen_suffix(&name, "clone.", current) {
+                let _ = k;
+                old_clones.push(format!("{}/{name}", self.work_dir));
+            }
+        }
+        let mut kept_old = false;
+        for dir in &old_jobs {
+            if keep.is_empty() {
+                self.remove(dir)?;
+            } else {
+                let mut kept = false;
+                for name in self.list_dirs(&self.dialect.dirs(dir, "*"), dir)? {
+                    if keep.contains(&name) {
+                        kept = true;
+                    } else {
+                        self.remove(&format!("{dir}/{name}"))?;
+                    }
+                }
+                if kept {
+                    kept_old = true;
+                } else {
+                    self.remove(dir)?;
+                }
+            }
+        }
+        if !kept_old {
+            for dir in &old_clones {
+                self.remove(dir)?;
+            }
+        }
+        let clones_now = self.clones_dir();
+        for repo in self.list_dirs(&self.dialect.dirs(&clones_now, "*"), &clones_now)? {
+            let _ = self.git(&format!("{clones_now}/{repo}"), &["worktree", "prune"])?;
         }
         Ok(())
     }
@@ -1766,7 +2422,9 @@ impl Executor for Ssh {
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         self.reachable()?;
-        self.mkdirs(&self.work_dir)?;
+        if !self.exists(&self.work_dir)? {
+            self.mkdirs(&self.work_dir)?;
+        }
         let mut p = Probe::default();
         let o = self.exec(&self.dialect.free_bytes(&self.work_dir), SHORT)?;
         p.free_gb = o
@@ -1793,6 +2451,13 @@ impl Executor for Ssh {
     }
 }
 
+fn older_gen_suffix(name: &str, prefix: &str, current: u64) -> Option<u64> {
+    name.strip_prefix(prefix)
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .filter(|k| *k < current)
+}
+
 fn copy(mut r: impl Read, file: &Mutex<std::fs::File>) {
     let mut buf = vec![0u8; 64 << 10];
     loop {
@@ -1801,6 +2466,36 @@ fn copy(mut r: impl Read, file: &Mutex<std::fs::File>) {
             Ok(n) => {
                 if let Ok(mut f) = file.lock() {
                     let _ = f.write_all(&buf[..n]);
+                }
+            }
+        }
+    }
+}
+
+/// Like [`copy`], also retaining the last 2 KiB in `tail` so `run_step` can inspect
+/// stderr for [`remote_owner::FENCED_MARK`].
+fn copy_with_tail(mut r: impl Read, file: &Mutex<std::fs::File>, tail: &Mutex<Vec<u8>>) {
+    const KEEP: usize = 2048;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(mut f) = file.lock() {
+                    let _ = f.write_all(&buf[..n]);
+                }
+                if let Ok(mut t) = tail.lock() {
+                    let chunk = &buf[..n];
+                    if chunk.len() >= KEEP {
+                        t.clear();
+                        t.extend_from_slice(&chunk[chunk.len() - KEEP..]);
+                    } else {
+                        let excess = (t.len() + chunk.len()).saturating_sub(KEEP);
+                        if excess > 0 {
+                            t.drain(..excess);
+                        }
+                        t.extend_from_slice(chunk);
+                    }
                 }
             }
         }
@@ -2342,5 +3037,82 @@ mod tests {
             s,
             "echo \"hgl-ai-pid $$\"\nexport A='b c'\ncd '/w/src/.' || exit 1\nmake"
         );
+        assert_eq!(
+            d.step_body("/w/src/.", &[("A".into(), "b c".into())], "make"),
+            "export A='b c'\ncd '/w/src/.' || exit 1\nmake"
+        );
+    }
+
+    #[test]
+    fn older_gen_suffix_matches_only_strictly_older_generations() {
+        assert_eq!(older_gen_suffix("jobs.1", "jobs.", 2), Some(1));
+        assert_eq!(older_gen_suffix("jobs.2", "jobs.", 2), None);
+        assert_eq!(older_gen_suffix("jobs.3", "jobs.", 2), None);
+        assert_eq!(older_gen_suffix("jobs.", "jobs.", 2), None);
+        assert_eq!(older_gen_suffix("jobs.a", "jobs.", 2), None);
+        assert_eq!(older_gen_suffix("clone.1", "clone.", 3), Some(1));
+        assert_eq!(older_gen_suffix("clones", "clone.", 3), None);
+    }
+
+    #[test]
+    fn recorded_ssh_names_generation_roots_and_binds_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = Conn::direct("r", "host", "ssh".into(), tmp.path(), Dialect::Posix).unwrap();
+        let plain = Ssh::new(
+            Platform::Windows,
+            Dialect::Posix,
+            "/remote/work",
+            BTreeMap::new(),
+            conn.clone(),
+        );
+        assert_eq!(plain.generation(), None);
+        assert_eq!(plain.owner(), None);
+        assert_eq!(plain.jobs_dir(), "/remote/work/jobs");
+        assert_eq!(plain.clones_dir(), "/remote/work/clones");
+
+        let rec = Ssh::new(
+            Platform::Windows,
+            Dialect::Posix,
+            "/remote/work",
+            BTreeMap::new(),
+            conn,
+        )
+        .recorded();
+        assert_eq!(rec.generation(), Some(1));
+        assert_eq!(rec.owner(), None);
+        assert_eq!(rec.jobs_dir(), "/remote/work/jobs.1");
+        assert_eq!(rec.clones_dir(), "/remote/work/clone.1");
+        rec.set_owner(12345, 7).unwrap();
+        assert_eq!(
+            rec.owner(),
+            Some(OwnerMarker {
+                locks: 12345,
+                generation: 7
+            })
+        );
+        assert!(rec.set_owner(-1, 7).is_err());
+    }
+
+    /// BUILD-19: every mutating remote operation (`mkdirs`, `remove`, `git`) runs through
+    /// `exec_recorded`, never directly through unguarded `self.exec(...)`.
+    #[test]
+    fn every_mutating_remote_operation_uses_the_recorded_launcher() {
+        let src = include_str!("ssh.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        for forbidden in [
+            "self.exec(&self.dialect.mkdirs(",
+            "self.exec(&self.dialect.remove(",
+            "self.exec(&self.dialect.git(",
+        ] {
+            assert!(
+                !prod.contains(forbidden),
+                "unguarded mutating remote command found: {forbidden}"
+            );
+        }
+        assert!(prod.contains("self.exec_recorded(\"git\""));
+        assert!(prod.contains("self.exec_recorded(\n            \"mkdirs\""));
+        assert!(prod.contains("self.exec_recorded(\n            \"remove\""));
+        assert!(prod.contains("remote_owner::recorded_command("));
+        assert!(prod.contains("self.kill_recorded_nonce("));
     }
 }

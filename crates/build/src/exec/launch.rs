@@ -191,7 +191,7 @@ fn cgroup_of(c: &Container) -> (&str, Option<&str>) {
 }
 
 /// 128 random bits, hexadecimal.
-fn new_nonce() -> io::Result<String> {
+pub(crate) fn new_nonce() -> io::Result<String> {
     use std::io::Read as _;
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;

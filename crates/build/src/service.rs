@@ -663,6 +663,17 @@ async fn lane_loop(
         }
     };
     tracing::info!(builder = %lane.label, "serving the label");
+    // Bind the hub lease's `(locks, generation)` to a remote executor for its
+    // `owner/<locks>.<generation>` marker before takeover (BUILD-19).
+    if let Err(e) = lane.exec.set_owner(lease.identity(), lease.generation()) {
+        let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
+        drop(flock);
+        return Err(ServiceError::Other(format!(
+            "builder {}: {}",
+            lane.label,
+            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+        )));
+    }
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
@@ -759,46 +770,53 @@ async fn lane_loop(
     // provisioning can outlast half the lease's `max_age`.
     // A shutdown, a handover or a lost lease meanwhile stops it where it waits or runs a
     // child: a provisioning can take minutes (hgl-ai#778 r3 7203).
-    let cancel = Cancel::default();
-    let stopping = {
-        let (c, mut stop) = (cancel.clone(), shutdown.clone());
-        tokio::spawn(async move {
-            if stop.wait_for(|s| *s).await.is_ok() {
-                c.cancel();
-            }
-        })
-    };
-    let taken = {
-        let (l, c) = (lane.clone(), cancel.clone());
-        blocking(move || take_over(&l, &c)).await
-    };
-    stopping.abort();
-    if let Err(e) = taken {
-        refresher.abort();
-        let _ = refresher.await;
-        forward.abort();
-        if let Some(l) = lease.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
-        }
-        drop(flock);
-        if cancel.is_cancelled() {
-            // Stopped before it served: a lost lease is still an error, a shutdown not.
-            return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some(why) => Err(ServiceError::Other(format!(
-                    "builder {}: the lease {why}",
-                    lane.label
-                ))),
-                None => {
-                    tracing::info!(builder = %lane.label, "stopped during its takeover");
-                    Ok(())
+    //
+    // A remote lane (`lane.conn.is_some()`) connects through `ssh::supervise` first (it
+    // may start unreachable and advertise `reachable = false`) and runs its remote
+    // takeover in the heartbeat loop once reachable and any outgoing same-host builder
+    // has finished, before `clean_leftovers`, `probe`, or any job.
+    if lane.conn.is_none() {
+        let cancel = Cancel::default();
+        let stopping = {
+            let (c, mut stop) = (cancel.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                if stop.wait_for(|s| *s).await.is_ok() {
+                    c.cancel();
                 }
-            };
+            })
+        };
+        let taken = {
+            let (l, c) = (lane.clone(), cancel.clone());
+            blocking(move || take_over(&l, &c)).await
+        };
+        stopping.abort();
+        if let Err(e) = taken {
+            refresher.abort();
+            let _ = refresher.await;
+            forward.abort();
+            if let Some(l) = lease.lock().await.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
+            }
+            drop(flock);
+            if cancel.is_cancelled() {
+                // Stopped before it served: a lost lease is still an error, a shutdown not.
+                return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(why) => Err(ServiceError::Other(format!(
+                        "builder {}: the lease {why}",
+                        lane.label
+                    ))),
+                    None => {
+                        tracing::info!(builder = %lane.label, "stopped during its takeover");
+                        Ok(())
+                    }
+                };
+            }
+            return Err(ServiceError::Other(format!(
+                "builder {}: {}",
+                lane.label,
+                hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+            )));
         }
-        return Err(ServiceError::Other(format!(
-            "builder {}: {}",
-            lane.label,
-            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
-        )));
     }
     let (conn_stop_tx, conn_stop) = watch::channel(false);
     let mut supervisor = match (&lane.conn, &lane.kick) {
@@ -810,24 +828,61 @@ async fn lane_loop(
         ))),
         _ => None,
     };
-    // Heartbeat: gate, probe, record.
+    let takeover_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
         let lease = lease.clone();
-        let (bus, lane, settings, mut stop, lost) = (
+        let (bus, lane, settings, mut stop, lost, stop_tx, takeover_error) = (
             bus.clone(),
             lane.clone(),
             settings.clone(),
             shutdown.clone(),
             lost.clone(),
+            stop_tx.clone(),
+            takeover_error.clone(),
         );
         tokio::spawn(async move {
             let mut beat = 0u32;
             let mut was_reachable = false;
+            let mut probed = false;
             let mut recovered = false;
+            let mut taken_over = lane.conn.is_none();
             loop {
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+                lane.refresh_outgoing(false);
                 let reachable = lane.reachable();
+                if !taken_over && reachable && lane.outgoing().is_none() {
+                    let cancel = Cancel::default();
+                    let stopping = {
+                        let (c, mut s) = (cancel.clone(), stop.clone());
+                        tokio::spawn(async move {
+                            if s.wait_for(|v| *v).await.is_ok() {
+                                c.cancel();
+                            }
+                        })
+                    };
+                    let l = lane.clone();
+                    let c = cancel.clone();
+                    let res = blocking(move || take_over(&l, &c)).await;
+                    stopping.abort();
+                    match res {
+                        Ok(()) => taken_over = true,
+                        Err(HostError::Unreachable(why)) => {
+                            tracing::warn!(builder = %lane.label, "remote takeover deferred (unreachable): {why}");
+                        }
+                        Err(HostError::Failed(_)) if cancel.is_cancelled() || *stop.borrow() => {
+                            break;
+                        }
+                        Err(HostError::Failed(why)) => {
+                            let why = hgl_ai_proto::redact::single_line(&why, 300);
+                            tracing::error!(builder = %lane.label, "remote takeover failed: {why}; stopping this builder");
+                            *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                            let _ = stop_tx.send(true);
+                            break;
+                        }
+                    }
+                }
                 if !recovered {
                     match abandon_runs(&bus, &lane, &lease).await {
                         Ok(()) => recovered = true,
@@ -836,7 +891,7 @@ async fn lane_loop(
                         }
                     }
                 }
-                if recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
+                if taken_over && recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
                     // Leftovers of an earlier run of this builder. Jobs wait for the first
                     // pass only: a leftover that cannot be removed (a file a stray process
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
@@ -865,7 +920,8 @@ async fn lane_loop(
                         Some(_) => {}
                     }
                     lane.swept.store(true, Ordering::SeqCst);
-                } else if reachable
+                } else if taken_over
+                    && reachable
                     && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
                 {
                     let (cache, ex) = (cache.clone(), lane.exec.clone());
@@ -873,13 +929,17 @@ async fn lane_loop(
                         tracing::warn!(builder = %lane.label, "retrying Cargo cache cleanup: {e:?}");
                     }
                 }
-                if reachable {
+                if taken_over && reachable {
                     retry_stale(&lane).await;
                 }
-                if reachable && (beat.is_multiple_of(PROBE_EVERY) || !was_reachable) {
+                if taken_over
+                    && reachable
+                    && (!probed || !was_reachable || beat.is_multiple_of(PROBE_EVERY))
+                {
                     let (ex, tools) = (lane.exec.clone(), settings.toolchains.clone());
                     if let Ok(p) = blocking(move || ex.probe(&tools)).await {
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                        probed = true;
                     }
                 }
                 if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
@@ -1240,6 +1300,16 @@ async fn lane_loop(
     if let Some(why) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(ServiceError::Other(format!(
             "builder {}: the lease {why}",
+            lane.label
+        )));
+    }
+    if let Some(why) = takeover_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        return Err(ServiceError::Other(format!(
+            "builder {}: {why}",
             lane.label
         )));
     }
@@ -2249,7 +2319,8 @@ where
             &r.work_dir,
             r.sdk.clone(),
             conn.clone(),
-        );
+        )
+        .recorded();
         let kick = exec.kick();
         out.push(Arc::new(
             Lane::new(
