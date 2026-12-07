@@ -49,7 +49,6 @@ group	crates/gh/src/verdict	gate	gate group: the merge gate, review routing and 
 http-client	crates/console/src/auth.rs	1	sign-in providers' OAuth calls; not a forge client
 http-client	crates/forge/src/forge/http/transport.rs	1	forge::http's one reqwest transport (CRATE-2); moved from crates/gh/src/forge/http/transport.rs (#950)
 http-client	crates/install/src/doctor.rs	1	doctor's model-endpoint probe; not a forge client
-http-client	crates/install/src/forge/api.rs	1	install's Forgejo admin client; step 5 (#951) puts it on hgl-ai-forge::http
 http-client	crates/notify/src/lib.rs	1	push notification delivery; not a forge client
 http-client	crates/slack/src/web.rs	1	Slack Web API; not a forge client
 http-client	crates/usage/src/kimi.rs	1	Kimi usage endpoint; not a forge client

@@ -1,14 +1,13 @@
-//! The forge's REST API, as far as the install profile and `doctor` use it. A transport
-//! trait keeps the callers testable with scripted replies.
+//! The forge's REST API, as far as the install profile and `doctor` use it. Requests go
+//! through [`hgl_ai_forge::http::Transport`] (CRATE-2; hgl-ai#951).
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
-use std::time::Duration;
+use std::sync::Arc;
 
-/// A reply is read up to this many bytes; the rest is dropped.
+use hgl_ai_forge::http;
+
+/// A reply body may be at most this many bytes; anything larger fails as an error.
 const MAX_BODY: usize = 1 << 20;
-const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Where a request goes.
 #[derive(Clone, PartialEq, Eq)]
@@ -73,7 +72,7 @@ impl fmt::Debug for Req {
     }
 }
 
-/// What came back: the status and the first [`MAX_BODY`] bytes.
+/// What came back: the status and a bounded reply body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub status: u16,
@@ -89,19 +88,12 @@ impl Reply {
     }
 }
 
-pub type Boxed<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Sends requests to the forge. Errors are short and carry neither a token nor a reply
-/// body.
-pub trait Http: Send + Sync {
-    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>>;
-}
-
-/// The real transport: `reqwest`, no redirects (a token never follows one), no kept
-/// connections, a time limit.
+/// The forge admin client, backed by [`hgl_ai_forge::http::Transport`]. Errors are short
+/// and carry neither a token nor a reply body.
+#[derive(Clone)]
 pub struct Client {
     base: String,
-    http: reqwest::Client,
+    transport: Arc<dyn http::Transport>,
 }
 
 impl Client {
@@ -116,110 +108,116 @@ impl Client {
         Client::with_api(f.api_url())
     }
 
+    /// A client over a caller-provided [`hgl_ai_forge::http::Transport`].
+    pub fn with_transport(api: impl Into<String>, transport: Arc<dyn http::Transport>) -> Client {
+        Client {
+            base: api.into().trim_end_matches('/').to_string(),
+            transport,
+        }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn transport(&self) -> &Arc<dyn http::Transport> {
+        &self.transport
+    }
+
     fn with_api(api: String) -> Result<Client, String> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::Client::builder()
-            .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            // One connection per request: a kept connection to a forge that was killed and
-            // started again is reset under the first request after the restart.
-            .pool_max_idle_per_host(0)
-            .build()
+        let transport = http::Http::without_idle_pool()
             .map_err(|_| "cannot build an HTTP client".to_string())?;
-        Ok(Client {
-            base: api.trim_end_matches('/').to_string(),
-            http,
+        Ok(Client::with_transport(api, Arc::new(transport)))
+    }
+
+    pub async fn send(&self, req: Req) -> Result<Reply, String> {
+        let url = match &req.target {
+            Target::Api(p) => format!("{}{p}", self.base),
+            Target::Absolute(u) => u.clone(),
+        };
+        let method = match req.method {
+            "GET" => http::Method::Get,
+            "POST" => http::Method::Post,
+            "PATCH" => http::Method::Patch,
+            "PUT" => http::Method::Put,
+            "DELETE" => http::Method::Delete,
+            _ => return Err("bad method".to_string()),
+        };
+        let authorization = req.token.as_deref().map(|t| format!("token {t}"));
+        let body = match req.body.as_deref() {
+            Some("") | None => None,
+            Some(raw) => Some(
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|_| "bad request body".to_string())?,
+            ),
+        };
+        let request = http::Request {
+            method,
+            url: &url,
+            accept: http::JSON,
+            authorization: authorization.as_deref(),
+            body: body.as_ref(),
+            max: MAX_BODY,
+        };
+        let reply = self
+            .transport
+            .send(request)
+            .await
+            .map_err(transport_error)?;
+        Ok(Reply {
+            status: reply.status,
+            body: reply.body,
         })
     }
 }
 
-impl Http for Client {
-    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
-        Box::pin(async move {
-            let url = match &req.target {
-                Target::Api(p) => format!("{}{p}", self.base),
-                Target::Absolute(u) => u.clone(),
-            };
-            let method = reqwest::Method::from_bytes(req.method.as_bytes())
-                .map_err(|_| "bad method".to_string())?;
-            let mut r = self
-                .http
-                .request(method, &url)
-                .header("accept", "application/json");
-            if let Some(t) = &req.token {
-                r = r.header("authorization", format!("token {t}"));
-            }
-            if let Some(b) = &req.body {
-                r = r.header("content-type", "application/json").body(b.clone());
-            }
-            let mut resp = r.send().await.map_err(|e| {
-                if e.is_timeout() {
-                    "timed out".to_string()
-                } else if e.is_connect() {
-                    "connection failed".to_string()
-                } else {
-                    "request failed".to_string()
-                }
-            })?;
-            let status = resp.status().as_u16();
-            let mut body = Vec::new();
-            while body.len() < MAX_BODY {
-                match resp.chunk().await {
-                    Ok(Some(c)) => body.extend_from_slice(&c),
-                    Ok(None) => break,
-                    Err(_) => return Err("reading the reply failed".into()),
-                }
-            }
-            body.truncate(MAX_BODY);
-            Ok(Reply {
-                status,
-                body: String::from_utf8_lossy(&body).into_owned(),
-            })
-        })
+fn transport_error(err: hgl_ai_forge::Error) -> String {
+    match err {
+        hgl_ai_forge::Error::Response { msg, .. } => msg,
+        hgl_ai_forge::Error::ResponseTooLarge => "reply exceeds size limit".to_string(),
+        other => other.to_string(),
     }
 }
 
 #[cfg(test)]
-pub(crate) mod fake {
-    use std::sync::Mutex;
+pub(crate) mod testutil {
+    use std::sync::Arc;
 
-    use super::*;
+    use hgl_ai_forge::http::scripted::Scripted;
+    use hgl_ai_forge::http::{Reply as HttpReply, Request};
 
-    type Handler = Box<dyn Fn(&Req) -> Result<Reply, String> + Send + Sync>;
+    use super::Client;
 
-    /// Replies from a function; records the requests it saw.
-    pub struct Scripted {
-        pub seen: Mutex<Vec<Req>>,
-        handler: Handler,
+    pub const BASE: &str = "https://forge.example/api/v1";
+
+    /// A [`Client`] over `hgl_ai_forge::http::scripted::Scripted` and the underlying
+    /// scripted transport for inspecting recorded requests.
+    pub fn scripted(
+        f: impl Fn(&Request<'_>) -> Result<HttpReply, String> + Send + Sync + 'static,
+    ) -> (Client, Arc<Scripted>) {
+        let transport = Arc::new(Scripted::handler(BASE, f));
+        let client = Client::with_transport(BASE, transport.clone());
+        (client, transport)
     }
 
-    impl Scripted {
-        pub fn new(f: impl Fn(&Req) -> Result<Reply, String> + Send + Sync + 'static) -> Scripted {
-            Scripted {
-                seen: Mutex::new(Vec::new()),
-                handler: Box::new(f),
-            }
-        }
+    /// Relative path under [`BASE`], or `None` for an absolute URL outside the forge API.
+    pub fn api_path(url: &str) -> Option<&str> {
+        url.strip_prefix(BASE)
     }
 
-    impl Http for Scripted {
-        fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
-            self.seen.lock().unwrap().push(req.clone());
-            let out = (self.handler)(&req);
-            Box::pin(async move { out })
-        }
+    /// Raw token from `Authorization: token <t>`.
+    pub fn token(authorization: Option<&str>) -> Option<&str> {
+        authorization.and_then(|a| a.strip_prefix("token "))
     }
 
-    pub fn reply(status: u16, body: &str) -> Result<Reply, String> {
-        Ok(Reply {
-            status,
-            body: body.to_string(),
-        })
+    pub fn reply(status: u16, body: &str) -> Result<HttpReply, String> {
+        Ok(HttpReply::new(status, body))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::testutil::{api_path, reply, scripted, token};
     use super::*;
 
     #[test]
@@ -274,6 +272,80 @@ mod tests {
             .json()
             .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn client_routes_api_and_absolute_requests_through_forge_http_transport() {
+        let (client, transport) = scripted(|r| match (r.method, api_path(r.url)) {
+            (http::Method::Post, Some("/repos/fleet/one/labels")) => {
+                assert_eq!(r.accept, http::JSON);
+                assert_eq!(token(r.authorization), Some("secret-tok"));
+                assert_eq!(r.body, Some(&serde_json::json!({"name": "ready"})));
+                reply(201, "{\"id\":1}")
+            }
+            (http::Method::Get, None) if r.url == "https://dl.example/releases" => {
+                assert_eq!(r.authorization, None);
+                assert_eq!(r.body, None);
+                reply(200, "[]")
+            }
+            (http::Method::Delete, Some("/repos/fleet/one/branch_protections/main")) => {
+                assert_eq!(token(r.authorization), Some("secret-tok"));
+                assert_eq!(r.body, None);
+                reply(204, "")
+            }
+            (http::Method::Get, Some("/huge")) => reply(200, &"x".repeat(MAX_BODY + 1)),
+            other => panic!("unexpected {other:?}"),
+        });
+
+        let created = client
+            .send(Req::with(
+                "POST",
+                "/repos/fleet/one/labels",
+                "secret-tok",
+                r#"{"name":"ready"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status, 201);
+
+        let deleted = client
+            .send(Req::with(
+                "DELETE",
+                "/repos/fleet/one/branch_protections/main",
+                "secret-tok",
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(deleted.status, 204);
+
+        let releases = client
+            .send(Req::anonymous("https://dl.example/releases"))
+            .await
+            .unwrap();
+        assert_eq!(releases.status, 200);
+
+        let err = client
+            .send(Req::get("/huge", "secret-tok"))
+            .await
+            .unwrap_err();
+        assert!(err.contains("size limit"), "{err}");
+        assert!(!err.contains("secret-tok"), "{err}");
+
+        let bad_method = client
+            .send(Req::with("TRACE", "/x", "secret-tok", "{}"))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_method, "bad method");
+
+        let bad_body = client
+            .send(Req::with("POST", "/x", "secret-tok", "not-json"))
+            .await
+            .unwrap_err();
+        assert_eq!(bad_body, "bad request body");
+        assert!(!bad_body.contains("not-json"));
+
+        assert_eq!(transport.seen().len(), 4);
     }
 }
 

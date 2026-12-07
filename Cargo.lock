@@ -1549,6 +1549,7 @@ dependencies = [
  "hgl-ai-bus",
  "hgl-ai-cap",
  "hgl-ai-config",
+ "hgl-ai-forge",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",

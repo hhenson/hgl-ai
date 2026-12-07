@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use hgl_ai_config::ForgeInstall;
 
-use super::api::Http;
+use super::api::Client;
 use super::verify::verify_token;
 use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other};
@@ -353,7 +353,7 @@ fn listed_includes(sys: &dyn System) -> Result<Vec<Listed>> {
 pub async fn install_credential(
     sys: &dyn System,
     f: &ForgeInstall,
-    http: &dyn Http,
+    http: &Client,
     token: &str,
     attestation: &str,
 ) -> Result<Vec<String>> {
@@ -465,12 +465,14 @@ pub async fn install_credential(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::api::Target;
-    use crate::forge::api::fake::{Scripted, reply};
+    use std::sync::Arc;
+
+    use crate::forge::api::testutil::{api_path, reply, scripted};
     use crate::forge::rights::{PROBES, row};
     use crate::sys::Output;
     use crate::sys::fake::Fake;
     use hgl_ai_config::ForgeRole;
+    use hgl_ai_forge::http::scripted::Scripted;
 
     fn forge(dir: &Path) -> ForgeInstall {
         let mut f: ForgeInstall = toml::from_str(&format!(
@@ -496,9 +498,13 @@ file = "{d}/cred/forge.token"
 
     /// A forge that knows `bridge-a`'s token, granting `role`'s row except where `extra` is
     /// a scope it also grants.
-    fn forge_of(role: ForgeRole, extra: &'static str, login: &'static str) -> Scripted {
-        Scripted::new(move |r| {
-            let Target::Api(path) = &r.target else {
+    fn forge_of_with_log(
+        role: ForgeRole,
+        extra: &'static str,
+        login: &'static str,
+    ) -> (Client, Arc<Scripted>) {
+        scripted(move |r| {
+            let Some(path) = api_path(r.url) else {
                 unreachable!()
             };
             if path == "/user" {
@@ -506,7 +512,7 @@ file = "{d}/cred/forge.token"
             }
             let p = PROBES
                 .iter()
-                .find(|p| p.method == r.method && p.path_for("fleet", "one") == *path)
+                .find(|p| p.method == r.method.as_str() && p.path_for("fleet", "one") == path)
                 .unwrap();
             if row(role).grants(p.scope) || p.scope == extra {
                 reply(p.allowed[0], "{}")
@@ -514,6 +520,10 @@ file = "{d}/cred/forge.token"
                 reply(403, "{}")
             }
         })
+    }
+
+    fn forge_of(role: ForgeRole, extra: &'static str, login: &'static str) -> Client {
+        forge_of_with_log(role, extra, login).0
     }
 
     /// The attestation `forge provision` writes for a bridge token.
@@ -539,7 +549,7 @@ file = "{d}/cred/forge.token"
         let f = forge(dir.path());
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         sys.on(|_| Output::success(""));
-        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        let (http, transport) = forge_of_with_log(ForgeRole::Bridge, "", "bridge-a");
         let file = dir.path().join("cred/forge.token");
         // The probes would pass this token. The scopes the probes cannot see are in the
         // attestation, and these are not the token's, not its user's, or reach beyond the row.
@@ -568,7 +578,7 @@ file = "{d}/cred/forge.token"
             assert!(!file.exists() && sys.runs().is_empty(), "{why}");
         }
         assert!(
-            http.seen.lock().unwrap().is_empty(),
+            transport.seen().is_empty(),
             "the forge is not even asked before the attestation holds"
         );
     }

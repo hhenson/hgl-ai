@@ -429,6 +429,59 @@ async fn the_scripted_fake_cannot_write() {
         .unwrap_err();
     assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
     assert!(fake.calls().is_empty());
+    assert!(fake.seen().is_empty());
+}
+
+#[tokio::test]
+async fn the_scripted_handler_handles_writes_enforces_max_and_redacts_recorded_debug() {
+    let fake = Scripted::handler(BASE, |r| match (r.method, r.url) {
+        (Method::Post, u) if u.ends_with("/items?token=layer-secret-token") => {
+            Ok(Reply::new(201, "{\"ok\":true}"))
+        }
+        (Method::Get, u) if u.ends_with("/huge") => Ok(Reply::new(200, "x".repeat(64))),
+        _ => Ok(Reply::new(404, "{}")),
+    });
+    let auth = format!("token {SECRET}");
+    let body = json!({ "token": SECRET });
+    let post_url = format!("{BASE}/items?token={SECRET}");
+    let reply = fake
+        .send(Request::write(
+            Method::Post,
+            &post_url,
+            Some(&body),
+            Some(&auth),
+            1 << 10,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 201);
+    let huge_url = format!("{BASE}/huge");
+    let err = fake
+        .send(Request::get(&huge_url, JSON, None, 32))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::ResponseTooLarge), "{err:?}");
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].method, Method::Post);
+    assert_eq!(seen[0].authorization.as_deref(), Some(auth.as_str()));
+    assert_eq!(seen[0].body.as_ref(), Some(&body));
+    let shown = format!("{:?}", seen[0]);
+    assert!(!shown.contains(SECRET), "{shown}");
+    assert!(shown.contains("forge.example/api/v1/items"), "{shown}");
+}
+
+#[tokio::test]
+async fn without_idle_pool_completes_a_request() {
+    let (base, _) = serve(redirecting).await;
+    let http = Http::without_idle_pool().unwrap();
+    let url = format!("{base}/ok");
+    let reply = http
+        .send(Request::get(&url, JSON, None, 1 << 10))
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, "ok");
 }
 
 #[test]

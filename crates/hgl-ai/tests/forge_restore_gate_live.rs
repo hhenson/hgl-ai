@@ -18,7 +18,7 @@ use hgl_ai_config::{Config, ForgeInstall, RepoGate};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{Gh, Output};
 use hgl_ai_gh::gate::{self, Kind as GateKind, Opts, Pr};
-use hgl_ai_install::forge::api::{Client, Http, Req};
+use hgl_ai_install::forge::api::{Client, Req};
 use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, staging};
 use hgl_ai_install::{Env, RealSystem, System, nats};
 use hgl_ai_proto::{Family, Kind, Note, ReceiptKind, ReviewReceipt, Seat, Verdict};

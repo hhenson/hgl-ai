@@ -3,7 +3,7 @@
 
 use hgl_ai_config::{ForgeInstall, ForgeRole};
 
-use super::api::{Http, Req, Target};
+use super::api::{Client, Req, Target};
 use super::rights::{PROBES, Seen, UNPROBED, classify, compare, row};
 
 /// A string the forge sent, bounded for a report line.
@@ -15,7 +15,7 @@ pub fn short(s: &str) -> String {
 /// what is wrong otherwise. Reads, and writes the forge must refuse or reject; never the owner's
 /// token.
 pub async fn verify_token(
-    http: &dyn Http,
+    http: &Client,
     f: &ForgeInstall,
     user: &str,
     role: ForgeRole,
