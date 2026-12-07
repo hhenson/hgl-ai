@@ -656,6 +656,14 @@ mod tests {
 
     #[test]
     fn direct_spawn_is_only_in_the_launcher() {
+        // B2a's worktree fetch (hgl-ai#1321) is read here: it runs through
+        // `Executor::git`, which the launcher records.
+        assert!(MODULES[0].1.contains("fn fetch_worktree("));
+        assert!(
+            MODULES[0]
+                .1
+                .contains("fetch_worktree(h, &clone, source, &c.head)")
+        );
         let found: Vec<_> = MODULES
             .iter()
             .flat_map(|(module, text)| direct_starts(module, text))
