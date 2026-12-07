@@ -305,6 +305,8 @@ impl Rig {
             recipe_rev: None,
             keep_going: false,
             cold: false,
+            worktree: false,
+            source: None,
             verdict: None,
             full: false,
             reply_to: reply_seat(id).unwrap_or_else(|_| Seat::new("r-x").unwrap()),
@@ -916,6 +918,7 @@ impl SlotWorld {
             issue: 1,
             shell: false,
             slot: Some(self.slot.display().to_string()),
+            worktree: None,
         })?;
         self.ex.cleanup(&ws).unwrap();
         Ok(ws)
@@ -1814,6 +1817,129 @@ async fn a_malformed_id_is_refused_and_writes_nothing() {
         !r.root.join("escaped").exists(),
         "nothing written outside the log directory"
     );
+    r.stop().await;
+}
+
+/// A worktree job (hgl-ai#1321) for `head`, a commit of the seat's worktree that is on no
+/// branch and not on origin, read from the git directory `source`.
+fn worktree_job(r: &Rig, id: &str, head: &str, source: &Path) -> BuildJob {
+    let mut j = r.job(id, head);
+    j.v = hgl_ai_proto::build::WORKTREE_BUILD_VERSION;
+    j.worktree = true;
+    j.source = Some(source.display().to_string());
+    j.issue = 7;
+    j
+}
+
+/// A commit of `seat`'s worktree as it stands, made with a private index and on no ref.
+fn snapshot(seat: &Path, index: &Path) -> String {
+    let with_index = |args: &[&str]| {
+        let o = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("GIT_INDEX_FILE", index)
+            .current_dir(seat)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    with_index(&["read-tree", "HEAD"]);
+    with_index(&["add", "-A"]);
+    let tree = with_index(&["write-tree"]);
+    git(
+        seat,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            "HEAD",
+            "-m",
+            "worktree snapshot",
+        ],
+    )
+}
+
+/// hgl-ai#1321: a builder builds a seat's worktree as it stands, from a commit origin
+/// never saw. The summary says so and says how long the job queued, the builder's record
+/// shows its queue time, and no verdict key is written. A worktree job that asks for a
+/// verdict, or whose source is not a host path, never runs; the lane goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
+    let Some(r) = Rig::start().await else { return };
+    let seat = r.root.join("seat");
+    git(
+        &r.root,
+        &[
+            "clone",
+            "--quiet",
+            r.root.join("origin.git").to_str().unwrap(),
+            "seat",
+        ],
+    );
+    let source = seat.join(".git");
+    let index = r.root.join("private-index");
+    let before = git(&seat, &["for-each-ref"]);
+    // The recipe's step needs f.txt: a snapshot that adds a file passes.
+    std::fs::write(seat.join("added.txt"), "x\n").unwrap();
+    let snap = snapshot(&seat, &index);
+    let job = worktree_job(&r, "20261207-120000-aaaaaa", &snap, &source);
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert!(s.worktree && s.dirty, "{s:?}");
+    assert_eq!(s.head.as_deref(), Some(snap.as_str()));
+    assert!(s.queued_ms.is_some(), "queue time is measured: {s:?}");
+    assert!(hgl_ai_build::summary::render(&s).contains("+worktree"));
+    // The snapshot that drops the file the step needs fails: its tree is what was built.
+    std::fs::remove_file(seat.join("f.txt")).unwrap();
+    let broken = snapshot(&seat, &index);
+    let job = worktree_job(&r, "20261207-120000-bbbbbb", &broken, &source);
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!((s.status, s.worktree), (BuildStatus::Fail, true), "{s:?}");
+    // The builder's record carries what its recent jobs waited.
+    let q = r.lane.record().queue.expect("queue time on the record");
+    assert_eq!(q.jobs, 2, "{q:?}");
+    assert!(q.max_ms >= q.last_ms && q.max_ms >= q.mean_ms, "{q:?}");
+    assert_eq!(git(&seat, &["for-each-ref"]), before, "the seat's refs");
+    // The seat's HEAD never moved, and no verdict of any pull request was written.
+    assert!(r.bus.state_keys("verdict.").await.unwrap().is_empty());
+    assert!(r.bus.verdict_keys("verdict.").await.unwrap().is_empty());
+
+    // Refused before checkout: a verdict or a full build, a source that is no host path.
+    let mut with_verdict = worktree_job(&r, "20261207-120000-cccccc", &snap, &source);
+    with_verdict.verdict = Some(mine().into());
+    with_verdict.base = Some(r.heads[0].clone());
+    let mut full = worktree_job(&r, "20261207-120000-dddddd", &snap, &source);
+    full.full = true;
+    let escaped = worktree_job(
+        &r,
+        "20261207-120000-eeeeee",
+        &snap,
+        &r.root.join("a/../seat/.git"),
+    );
+    let mut option = worktree_job(&r, "20261207-120000-ffffff", &snap, &source);
+    option.source = Some("--upload-pack=touch pwned".into());
+    // An older builder's version: refused, not run as a pushed build of the same name.
+    let mut old = worktree_job(&r, "20261207-120000-111111", &snap, &source);
+    old.v = hgl_ai_proto::build::COLD_BUILD_VERSION;
+    let mut refused = vec![&with_verdict, &full, &escaped, &option, &old];
+    for j in &refused {
+        send_pr(&r, j).await;
+    }
+    let ok = worktree_job(&r, "20261207-120000-222222", &snap, &source);
+    send_pr(&r, &ok).await;
+    assert_eq!(r.receipt(&ok.id).await.status, BuildStatus::Pass);
+    for j in refused.drain(..) {
+        assert!(
+            store::run_get(&r.bus, &j.id).await.unwrap().is_none(),
+            "{} was not run",
+            j.id
+        );
+    }
+    assert!(r.bus.verdict_keys("verdict.").await.unwrap().is_empty());
+    assert!(!r.root.join("pwned").exists());
     r.stop().await;
 }
 

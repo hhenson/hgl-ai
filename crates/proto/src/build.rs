@@ -21,6 +21,11 @@ pub const BUILD_VERSION: u32 = 1;
 /// Cold-job format version. An older builder rejects it instead of ignoring `cold` and
 /// recording a warm build as the cold verdict (hgl-ai#1066).
 pub const COLD_BUILD_VERSION: u32 = 2;
+/// Worktree-job format version (hgl-ai#1321). An older builder rejects it instead of
+/// ignoring `worktree` and building a pushed commit of the same name, or a stale one.
+pub const WORKTREE_BUILD_VERSION: u32 = 3;
+/// Longest host-local worktree source path a job may carry.
+pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
 pub const BUILDER_PREFIX: &str = "builder.";
 pub const TRAIN_BUILD_PREFIX: &str = "train.build.";
@@ -326,6 +331,14 @@ pub struct Summary {
     /// for a local run and until the builder has checked it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<SlotUse>,
+    /// A worktree build (hgl-ai#1321): the commit built is a snapshot of a role's
+    /// worktree as it stands, not a pushed commit. It gives no verdict.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
+    /// How long the job waited, from its note's stamp (whole seconds) to the start of its
+    /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_ms: Option<u64>,
     pub status: BuildStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -428,6 +441,17 @@ pub struct BuildJob {
     /// jobs use [`COLD_BUILD_VERSION`] so an older builder cannot ignore this request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cold: bool,
+    /// A worktree build (hgl-ai#1321): `head` is a commit object made of the requester's
+    /// worktree as it stands, not on `origin` and on no branch. The builder fetches it from
+    /// [`BuildJob::source`]. Never with a `verdict` or `full`; such a job uses
+    /// [`WORKTREE_BUILD_VERSION`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
+    /// Where on the builder's host the worktree's `head` commit object is read from: the
+    /// absolute path of a git directory or a bundle file ([`check_worktree_source`]).
+    /// Only on a worktree build, and then required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// A gate build: write the verdict `<name>` of pull request `issue` from its result, in
     /// the warm or cold key of its head, `base` and recipe revision ([`BuildJob::verdict_key`],
     /// docs/build.md BUILD-15). Needs a pull request, a `base` commit, the current recipe's step
@@ -478,6 +502,10 @@ pub struct BuilderRecord {
     pub state: String,
     pub slots: u32,
     pub busy: u32,
+    /// How long its recent jobs waited to start (hgl-ai#1321); `None` until it has run one
+    /// since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<QueueTime>,
     /// The build slots it holds (hgl-ai#1064), most recently used first, at most
     /// [`CHANGE_SLOTS_LISTED`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -501,6 +529,39 @@ pub struct OutgoingBuilder {
     pub pid: u32,
     /// Its jobs not finished yet.
     pub jobs: u32,
+}
+
+/// How many recent jobs [`QueueTime`] covers.
+pub const QUEUE_WINDOW: usize = 32;
+
+/// A builder's queue time over its last [`QUEUE_WINDOW`] jobs: from the note's stamp to the
+/// start of execution, in milliseconds (hgl-ai#1321).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueTime {
+    /// Jobs it covers.
+    pub jobs: u32,
+    /// The latest job's wait.
+    pub last_ms: u64,
+    /// The mean wait, rounded down.
+    pub mean_ms: u64,
+    /// The longest wait.
+    pub max_ms: u64,
+}
+
+impl QueueTime {
+    /// The waits in `waits` (oldest first), the last [`QUEUE_WINDOW`] of them; `None` for
+    /// none.
+    pub fn of(waits: &[u64]) -> Option<QueueTime> {
+        let waits = &waits[waits.len().saturating_sub(QUEUE_WINDOW)..];
+        let last_ms = *waits.last()?;
+        let sum: u128 = waits.iter().map(|w| u128::from(*w)).sum();
+        Some(QueueTime {
+            jobs: waits.len() as u32,
+            last_ms,
+            mean_ms: (sum / waits.len() as u128) as u64,
+            max_ms: waits.iter().copied().max().unwrap_or_default(),
+        })
+    }
 }
 
 /// A builder's build slot (hgl-ai#1064): a checkout of one change of a repository, updated
@@ -610,11 +671,46 @@ pub fn check_base(base: &str) -> Result<(), ProtoError> {
     }
 }
 
+/// The host-local source of a worktree build's commit object: an absolute path (`/dir` or
+/// `C:/dir`) of at most [`MAX_WORKTREE_SOURCE`] bytes in `/`-separated plain components:
+/// no `.` or `..`, no empty one, no control character and no backslash. An absolute path
+/// cannot be read as a git option or a remote (`host:path`, `ext::`). The builder checks
+/// the rest on its host (symlinks, kind).
+pub fn check_worktree_source(source: &str) -> Result<(), ProtoError> {
+    let rest = match source.as_bytes() {
+        [b'/', ..] => &source[1..],
+        [d, b':', b'/', ..] if d.is_ascii_alphabetic() => &source[3..],
+        _ => "",
+    };
+    let ok = !rest.is_empty()
+        && source.len() <= MAX_WORKTREE_SOURCE
+        && !source.contains(|c: char| c.is_control() || c == '\\')
+        && rest
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..");
+    if ok {
+        Ok(())
+    } else {
+        Err(ProtoError::Unknown {
+            what: "worktree source",
+            value: source
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect(),
+        })
+    }
+}
+
 impl BuildJob {
     /// The key this gate build's verdict goes in under recipe revision `recipe`: cold and
     /// full each select a distinct key beside the warm path-chosen one. `None` for a job
     /// that is no gate build.
     pub fn verdict_key(&self, recipe: u64) -> Option<String> {
+        // A worktree build gives no verdict, whatever else it asks.
+        if self.worktree {
+            return None;
+        }
         let (name, base) = (self.verdict.as_deref()?, self.base.as_deref()?);
         let key = match (self.cold, self.full) {
             (false, false) => verdict_key,
@@ -629,7 +725,9 @@ impl BuildJob {
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
     pub fn check(&self, n: &super::Note) -> Result<(), String> {
-        let version = if self.cold {
+        let version = if self.worktree {
+            WORKTREE_BUILD_VERSION
+        } else if self.cold {
             COLD_BUILD_VERSION
         } else {
             BUILD_VERSION
@@ -659,6 +757,18 @@ impl BuildJob {
                     .any(|sha| super::check_head(sha).is_err()))
         {
             return Err("invalid projected train base".into());
+        }
+        if self.worktree {
+            if self.verdict.is_some() || self.full {
+                return Err("a worktree build gives no verdict".into());
+            }
+            if !self.train_base.is_empty() {
+                return Err("a worktree build has no projected train base".into());
+            }
+            let source = self.source.as_deref().unwrap_or_default();
+            check_worktree_source(source).map_err(|e| e.to_string())?;
+        } else if self.source.is_some() {
+            return Err("source: only a worktree build reads one".into());
         }
         if self.full && self.verdict.is_none() {
             return Err("full: only a gate build gives a full verdict".into());
@@ -1136,6 +1246,8 @@ mod tests {
             recipe_rev: None,
             keep_going: false,
             cold: false,
+            worktree: false,
+            source: None,
             verdict: None,
             full: false,
             reply_to: reply_seat(&id).unwrap(),
@@ -1248,6 +1360,165 @@ mod tests {
         assert!(is_build_address(&Seat::new("logs-lab1").unwrap()));
         assert!(!may_receive_receipts(&Seat::new("logs-lab1").unwrap()));
         assert!(!may_receive_receipts(&Seat::console()));
+    }
+
+    /// hgl-ai#1321: a worktree job has a version of its own, a host-local source, and never
+    /// a verdict; an older builder and a job of another form refuse what they cannot honour.
+    #[test]
+    fn worktree_job_checks() {
+        let id = new_build_id();
+        let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
+        let job = BuildJob {
+            train_base: Vec::new(),
+            v: WORKTREE_BUILD_VERSION,
+            id: id.clone(),
+            repo: "demo".into(),
+            head: head.into(),
+            base: None,
+            issue: 7,
+            steps: None,
+            recipe_rev: None,
+            keep_going: false,
+            cold: false,
+            worktree: true,
+            source: Some("/work/w1/snapshot.bundle".into()),
+            verdict: None,
+            full: false,
+            reply_to: reply_seat(&id).unwrap(),
+            notify: None,
+            requester: "w1".into(),
+        };
+        let mut n = crate::Note::new(
+            Seat::new("w1").unwrap(),
+            builder_inbox("lab1").unwrap(),
+            crate::Kind::Build,
+            "{}",
+        );
+        n.repo = Some("demo".into());
+        n.head = Some(head.into());
+        n.issue = 7;
+        job.check(&n).unwrap();
+        let bad = |f: &dyn Fn(&mut BuildJob)| {
+            let mut j = job.clone();
+            f(&mut j);
+            j.check(&n).unwrap_err()
+        };
+        // Never a verdict, in any form: the combination is refused, not narrowed.
+        assert!(bad(&|j| j.full = true).contains("no verdict"));
+        let mut gate = job.clone();
+        gate.verdict = Some("mac".into());
+        gate.base = Some("0a".repeat(20));
+        let mut gate_note = n.clone();
+        gate_note.base = gate.base.clone();
+        assert!(gate.check(&gate_note).unwrap_err().contains("no verdict"));
+        assert!(bad(&|j| j.verdict = Some("linux".into())).contains("no verdict"));
+        assert!(bad(&|j| j.train_base = vec![head.into(); 2]).contains("train"));
+        // An older builder's versions refuse it; a newer one's job does not pass as older.
+        for v in [BUILD_VERSION, COLD_BUILD_VERSION] {
+            assert!(bad(&|j| j.v = v).contains("version"));
+        }
+        let mut cold = job.clone();
+        cold.cold = true;
+        cold.check(&n).unwrap();
+        let mut warm_v3 = job.clone();
+        warm_v3.worktree = false;
+        warm_v3.source = None;
+        assert!(warm_v3.check(&n).unwrap_err().contains("version"));
+        // The source is required, plain and absolute; only a worktree job has one.
+        assert!(bad(&|j| j.source = None).contains("worktree source"));
+        assert!(bad(&|j| j.source = Some("snapshot.bundle".into())).contains("worktree source"));
+        let mut plain = job.clone();
+        plain.v = BUILD_VERSION;
+        plain.worktree = false;
+        assert!(plain.check(&n).unwrap_err().contains("only a worktree"));
+        // It never yields a verdict key, whatever it is built from.
+        let mut named = job.clone();
+        named.verdict = Some("mac".into());
+        named.base = Some("0a".repeat(20));
+        assert_eq!(named.verdict_key(4), None);
+        // On the wire the flag and the source stay with the job; a plain job has neither.
+        let wire = serde_json::to_string(&job).unwrap();
+        assert!(wire.contains("\"worktree\":true"), "{wire}");
+        assert_eq!(serde_json::from_str::<BuildJob>(&wire).unwrap(), job);
+        plain.source = None;
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert!(
+            !plain_wire.contains("worktree") && !plain_wire.contains("source"),
+            "{plain_wire}"
+        );
+    }
+
+    #[test]
+    fn worktree_sources() {
+        for ok in [
+            "/work/w1/src/.git",
+            "/home/a b/snap.bundle",
+            "C:/work/snap.bundle",
+            "/x",
+        ] {
+            check_worktree_source(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        let long = format!("/{}", "a".repeat(MAX_WORKTREE_SOURCE));
+        for bad in [
+            "",
+            "/",
+            "C:/",
+            "relative/path",
+            "./x",
+            "-x",
+            "--upload-pack=sh",
+            "/a/../b",
+            "/a/./b",
+            "/a//b",
+            "/a/",
+            "/a/..",
+            "host:/x",
+            "ext::sh -c id",
+            "file:///x",
+            "https://example.invalid/x",
+            "/a\\b",
+            "/a\nb",
+            "/a\0b",
+            "\\\\server\\share",
+            long.as_str(),
+        ] {
+            assert!(check_worktree_source(bad).is_err(), "{bad:?}");
+        }
+        // An error shows no control character of what it refuses.
+        let e = check_worktree_source("/a\u{1b}[31m\nb/../c")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains(char::is_control), "{e:?}");
+    }
+
+    #[test]
+    fn queue_time_covers_the_last_jobs() {
+        assert_eq!(QueueTime::of(&[]), None);
+        assert_eq!(
+            QueueTime::of(&[3000, 1000, 2000]),
+            Some(QueueTime {
+                jobs: 3,
+                last_ms: 2000,
+                mean_ms: 2000,
+                max_ms: 3000
+            })
+        );
+        // Only the last QUEUE_WINDOW count: the old, long wait is out of the window.
+        let mut waits = vec![900_000];
+        waits.extend(std::iter::repeat_n(10, QUEUE_WINDOW));
+        let q = QueueTime::of(&waits).unwrap();
+        assert_eq!(
+            q,
+            QueueTime {
+                jobs: QUEUE_WINDOW as u32,
+                last_ms: 10,
+                mean_ms: 10,
+                max_ms: 10
+            }
+        );
+        // The mean does not overflow on the largest waits.
+        let q = QueueTime::of(&[u64::MAX, u64::MAX]).unwrap();
+        assert_eq!((q.mean_ms, q.max_ms), (u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -1411,6 +1682,8 @@ mod tests {
         let mut s = Summary {
             builder_job: true,
             slot: None,
+            worktree: false,
+            queued_ms: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,
@@ -1480,6 +1753,8 @@ mod tests {
         let s = Summary {
             builder_job: false,
             slot: None,
+            worktree: false,
+            queued_ms: None,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

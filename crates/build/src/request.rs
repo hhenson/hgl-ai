@@ -125,6 +125,8 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     Summary {
         builder_job: true,
         slot: None,
+        worktree: job.worktree,
+        queued_ms: None,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -133,7 +135,7 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
         head: Some(job.head.clone()),
         base: job.base.clone(),
         base_sha: None,
-        dirty: false,
+        dirty: job.worktree,
         host: b.label.clone(),
         platform: b.platform,
         executor: b.executor.clone(),

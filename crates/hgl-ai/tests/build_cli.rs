@@ -533,6 +533,39 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(s["warnings"]["-Wunused-variable"], 1);
     let id = s["id"].as_str().unwrap().to_string();
 
+    // hgl-ai#1321: the builder measured how long the job queued, a pushed build is no
+    // worktree build, and `builder list` shows the host's recent queue time once the
+    // builder's next heartbeat carries it (the values are not asserted: real time).
+    assert!(s["queued_ms"].is_u64(), "{s}");
+    assert!(s.get("worktree").is_none(), "{s}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let o = hub.run(&["--json", "builder", "list"]);
+        let json = String::from_utf8_lossy(&o.stdout).into_owned();
+        let queue = json
+            .lines()
+            .filter_map(|r| serde_json::from_str::<BuilderRecord>(r).ok())
+            .find(|b| b.label == "lab1")
+            .and_then(|b| b.queue);
+        if let Some(q) = queue {
+            assert!(q.jobs >= 1 && q.max_ms >= q.mean_ms, "{q:?}");
+            let o = hub.run(&["builder", "list"]);
+            let human = String::from_utf8_lossy(&o.stdout).into_owned();
+            assert!(
+                human
+                    .lines()
+                    .any(|l| l.starts_with("lab1 ") && l.contains(" queue last ")),
+                "{human}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no queue time on the record: {json}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     // The comparison command dispatches both missing gate builds and waits for them.
     // This fixture fails both ways, so equal failures are a match (hgl-ai#1066).
     git(

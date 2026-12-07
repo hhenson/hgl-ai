@@ -191,6 +191,8 @@ impl GateBuilds {
             // and the independent steps after it still report why they passed or broke.
             keep_going: true,
             cold: false,
+            worktree: false,
+            source: None,
             verdict: Some(w.name.to_string()),
             full: false,
             reply_to: reply_seat(id)?,

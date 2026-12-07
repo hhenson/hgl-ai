@@ -8,6 +8,7 @@ use std::time::Duration;
 use hgl_ai_build::service::{self, Settings, gate_key};
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::exec::GhLaunch;
+use hgl_ai_proto::build::QueueTime;
 use tokio::sync::watch;
 
 use super::{Ctx, EXIT_OK};
@@ -495,13 +496,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .iter()
                     .map(|(k, v)| format!("{k}: {v}"))
                     .collect();
+                let queue = b.queue.as_ref().map(queue_text).unwrap_or_default();
                 let handover = b
                     .outgoing
                     .as_ref()
                     .map(|o| format!(" handover: outgoing PID {} has {} jobs left", o.pid, o.jobs))
                     .unwrap_or_default();
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{handover}{}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{}",
                     b.label,
                     b.platform,
                     b.executor,
@@ -532,6 +534,18 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     Ok(EXIT_OK)
 }
 
+/// What `builder list` says of a builder's queue time: how long its recent jobs waited to start.
+fn queue_text(q: &QueueTime) -> String {
+    use hgl_ai_build::summary::ms;
+    format!(
+        " queue last {} mean {} max {} over {} jobs",
+        ms(q.last_ms),
+        ms(q.mean_ms),
+        ms(q.max_ms),
+        q.jobs
+    )
+}
+
 /// `builder handover`: the other unit with this builder's current unit and drop-ins; on
 /// macOS the other LaunchDaemon with the selected one's plist (the owner's root steps,
 /// printed with --dry-run).
@@ -551,6 +565,21 @@ fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// hgl-ai#1321: `builder list` says how long a host's recent jobs waited to start.
+    #[test]
+    fn the_list_shows_the_queue_time() {
+        let q = QueueTime {
+            jobs: 3,
+            last_ms: 1_200,
+            mean_ms: 3_000,
+            max_ms: 61_000,
+        };
+        assert_eq!(
+            queue_text(&q),
+            " queue last 1.2s mean 3.0s max 61s over 3 jobs"
+        );
+    }
 
     /// hgl-ai#1122, macOS: a daemon launchd restarts after it was handed over from exits
     /// at once; the selected one, or the incoming one of a start, runs.

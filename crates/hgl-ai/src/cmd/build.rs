@@ -771,6 +771,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         requester: Some(requester(cfg.as_ref())),
         recipe_rev: rev,
         slot: None,
+        worktree: false,
+        queued_ms: None,
     };
     let cargo = if let Some(task) = task {
         let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
@@ -931,6 +933,8 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         recipe_rev: a.recipe_rev,
         keep_going: a.keep_going,
         cold: a.cold,
+        worktree: false,
+        source: None,
         verdict: None,
         full: false,
         reply_to: reply.clone(),
@@ -1124,6 +1128,8 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     recipe_rev: None,
                     keep_going: true,
                     cold,
+                    worktree: false,
+                    source: None,
                     verdict: Some(a.name.clone()),
                     full: false,
                     reply_to: reply_seat(&id)?,
@@ -1615,6 +1621,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
         issue: a.issue,
         shell: true,
         slot: None,
+        worktree: None,
     };
     let cfg2 = cfg.clone();
     let platform = a.platform;
@@ -1968,6 +1975,7 @@ mod tests {
             reason: None,
             state: "active".into(),
             slots: 1,
+            queue: None,
             change_slots: Vec::new(),
             busy,
             free_gb: None,
