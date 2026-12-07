@@ -1412,21 +1412,14 @@ pub async fn run_with(
             .ok()
             .filter(|o| o.ok())
             .and_then(|o| o.stdout.trim().parse::<u32>().ok());
-        out.push(match (std::fs::symlink_metadata(&path), uid) {
-            (Ok(meta), Some(me))
-                if meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.uid() == me =>
-            {
-                Check::ok(
-                    "builder credential",
-                    format!("{credential} (mode 600, own)"),
-                )
-            }
-            _ => Check::fail(
-                "builder credential",
-                format!("{credential} must be owned by this user with mode 600"),
-                format!("check ownership and `chmod 600 {credential}`"),
-            ),
-        });
+        let meta = std::fs::symlink_metadata(&path)
+            .ok()
+            .map(|meta| CredentialMeta {
+                is_file: meta.is_file(),
+                mode: meta.mode(),
+                uid: meta.uid(),
+            });
+        out.push(builder_credential_check(credential, meta, uid));
     }
     if let Some(c) = cfg.as_ref()
         && let Some(check) = deps::dependency_cache(sys, c)
@@ -1557,6 +1550,34 @@ fn authenticated_gh(
     let authenticated = check.level == Level::Ok;
     out.push(check);
     authenticated.then_some(gh)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CredentialMeta {
+    is_file: bool,
+    mode: u32,
+    uid: u32,
+}
+
+/// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
+fn builder_credential_check(
+    credential: &str,
+    meta: Option<CredentialMeta>,
+    uid: Option<u32>,
+) -> Check {
+    match (meta, uid) {
+        (Some(meta), Some(me)) if meta.is_file && meta.mode & 0o7777 == 0o600 && meta.uid == me => {
+            Check::ok(
+                "builder credential",
+                format!("{credential} (mode 600, own)"),
+            )
+        }
+        _ => Check::fail(
+            "builder credential",
+            format!("{credential} must be owned by this user with mode 600"),
+            format!("check ownership and `chmod 600 {credential}`"),
+        ),
+    }
 }
 
 /// BUILD-16: the builder serves only as a hub user that may write `HGL_VERDICTS` (the
@@ -2742,7 +2763,7 @@ Max locked memory         8388608              8388608              bytes
         crate::save_config(&f, &f.env, &cfg).unwrap();
         let target = f.env.home.join("real.cred");
         let credential = f.env.home.join("builder.cred");
-        // Check the mode took: the macOS Seatbelt drops setuid and setgid without an error.
+        // Portable modes: every sandbox retains 0o777 permission bits.
         let chmod = |path: &Path, mode: u32| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, mode);
@@ -2774,9 +2795,138 @@ Max locked memory         8388608              8388608              bytes
         user_is(owner + 1);
         assert_eq!(level().await, Some(Level::Fail), "another user's file");
         user_is(owner);
-        // A special bit that every builder keeps: doctor must compare all of 0o7777.
-        chmod(&credential, 0o1600);
-        assert_eq!(level().await, Some(Level::Fail), "sticky bit");
+        for (mode, label) in [
+            (0o640, "group-readable 0640"),
+            (0o644, "world-readable 0644"),
+        ] {
+            chmod(&credential, mode);
+            assert_eq!(level().await, Some(Level::Fail), "{label}");
+        }
+        // macOS Seatbelt profiles drop some or all special bits without returning an error.
+        // Deterministic special-bit coverage lives in
+        // `builder_credential_check_rejects_special_bits_and_non_regular_files`.
+        for (mode, label) in [
+            (0o4600, "setuid 04600"),
+            (0o2600, "setgid 02600"),
+            (0o1600, "sticky 01600"),
+        ] {
+            chmod(&credential, 0o600);
+            match std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(mode)) {
+                Ok(()) => {
+                    let actual = std::fs::metadata(&credential).unwrap().mode() & 0o7777;
+                    if actual == mode {
+                        assert_eq!(level().await, Some(Level::Fail), "{label}");
+                    } else {
+                        eprintln!(
+                            "skipped filesystem {label} check: sandbox changed mode {mode:#o} to {actual:#o}"
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    eprintln!("skipped filesystem {label} check: {e}");
+                }
+                Err(e) => panic!("set_permissions({mode:#o}) failed: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn builder_credential_check_rejects_special_bits_and_non_regular_files() {
+        const ME: u32 = 1000;
+        let check = |meta: Option<CredentialMeta>, uid: Option<u32>| {
+            builder_credential_check("~/builder.cred", meta, uid)
+        };
+
+        let ok = check(
+            Some(CredentialMeta {
+                is_file: true,
+                mode: 0o100600,
+                uid: ME,
+            }),
+            Some(ME),
+        );
+        assert_eq!(ok.name, "builder credential");
+        assert_eq!(ok.level, Level::Ok);
+
+        for (case, meta, uid) in [
+            (
+                "setuid 04600",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o104600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "setgid 02600",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o102600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "sticky 01600",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o101600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "group-readable 0640",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100640,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "world-readable 0644",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100644,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "symlink",
+                Some(CredentialMeta {
+                    is_file: false,
+                    mode: 0o120600,
+                    uid: ME,
+                }),
+                Some(ME),
+            ),
+            (
+                "another uid",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100600,
+                    uid: ME + 1,
+                }),
+                Some(ME),
+            ),
+            ("missing file", None, Some(ME)),
+            (
+                "unknown current uid",
+                Some(CredentialMeta {
+                    is_file: true,
+                    mode: 0o100600,
+                    uid: ME,
+                }),
+                None,
+            ),
+        ] {
+            let res = check(meta, uid);
+            assert_eq!(res.name, "builder credential", "{case}");
+            assert_eq!(res.level, Level::Fail, "{case}: {res:?}");
+        }
     }
 
     #[tokio::test]
