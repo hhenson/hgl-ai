@@ -1674,6 +1674,64 @@ mod tests {
         assert!(!stage.is_empty());
     }
 
+    /// hgl-ai#578: the copier ends before an offline retry reuses its log, even when an
+    /// unrecorded child's descendant still holds stdout. Real processes: the integration tier.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_fetch_log_copier_ends_before_its_log_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("fetch.log");
+        let pid = dir.path().join("descendant.pid");
+        let ready = dir.path().join("descendant.ready");
+        let release = dir.path().join("descendant.release");
+        let mut first = Command::new("/bin/sh");
+        first.arg("-c").arg(format!(
+            "(: > '{ready}'; while [ ! -e '{release}' ]; do sleep 0.05; done; echo late) & \
+             echo $! > '{pid}'; while [ ! -e '{ready}' ]; do sleep 0.05; done; echo first",
+            ready = ready.display(),
+            release = release.display(),
+            pid = pid.display(),
+        ));
+        let spec = hgl_ai_cap::CapSpec::new(1 << 30).with_time(std::time::Duration::from_secs(60));
+        let (done, finished) = std::sync::mpsc::channel();
+        let running = {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let r =
+                    crate::exec::local::run_capped_piped(&first, spec, &log, &Cancel::default());
+                done.send(r).unwrap();
+            })
+        };
+        let r = finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the first attempt returned while its descendant held stdout");
+        running.join().unwrap();
+        assert_eq!(r.exit, Some(0), "{r:?}");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "first\n");
+        let descendant: u32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+        let alive = || hgl_ai_cap::procs::get(descendant).is_some_and(|p| !p.zombie);
+        assert!(alive(), "the descendant still holds the first pipe");
+
+        let mut second = Command::new("/bin/sh");
+        second.args(["-c", "echo second"]);
+        let r = crate::exec::local::run_capped_piped(&second, spec, &log, &Cancel::default());
+        assert_eq!(r.exit, Some(0), "{r:?}");
+        assert_eq!(fs::read_to_string(&log).unwrap(), "second\n");
+
+        fs::write(&release, b"").unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while alive() {
+            assert!(
+                std::time::Instant::now() < end,
+                "the descendant did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // Let an abandoned copier, the defect being tested, consume the late output.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(fs::read_to_string(&log).unwrap(), "second\n");
+    }
+
     /// r5 (6124071168) 1, A5: a fetch child writes a pipe; the supervisor alone holds
     /// the log file. Real processes: the integration tier.
     #[cfg(feature = "integration-tests")]

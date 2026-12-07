@@ -280,7 +280,8 @@ impl Launch {
     /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
     /// A5): its stdout and stderr are the write ends of one pipe, and a supervisor thread
     /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
-    /// log file, which it could seek, truncate or keep after the build.
+    /// log file, which it could seek, truncate or keep after the build. The copier has
+    /// ended and released `log` before this returns, even if a descendant holds the pipe.
     pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
         use std::io::{Read as _, Write as _};
         let mut r = StepRun {
@@ -303,6 +304,10 @@ impl Launch {
                 return r;
             }
         };
+        if let Err(e) = rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK) {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
         let err = match writer.try_clone() {
             Ok(w) => w,
             Err(e) => {
@@ -310,30 +315,47 @@ impl Launch {
                 return r;
             }
         };
-        let (done, finished) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 64 << 10];
-            let mut kept = 0u64;
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
-                        if room > 0 {
-                            let _ = file.write_all(&buf[..n.min(room)]);
-                            kept += n.min(room) as u64;
+        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let copier = {
+            let finish = finish.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 << 10];
+                let mut kept = 0u64;
+                loop {
+                    // Once the child has ended, a descendant flooding the pipe cannot
+                    // keep the copier alive after the log's byte cap is reached.
+                    if finish.load(std::sync::atomic::Ordering::Acquire) && kept >= PIPED_LOG_BYTES
+                    {
+                        break;
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
+                            if room > 0 {
+                                let _ = file.write_all(&buf[..n.min(room)]);
+                                kept += n.min(room) as u64;
+                            }
                         }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            // Drain what is already available after the child ends, then
+                            // release the log even if a descendant keeps the pipe open.
+                            if finish.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::park_timeout(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
                     }
                 }
-            }
-            let _ = done.send(());
-        });
+            })
+        };
         // The CapCommand, and with it this process's copies of the write end, is consumed
         // by the spawn.
         let r = self.capped(cmd, spec, writer.into(), err.into(), cancel, r);
-        // A descendant that outlives the child may still hold the pipe: the copy is waited
-        // for briefly, then left to end on its own.
-        let _ = finished.recv_timeout(Duration::from_secs(5));
+        finish.store(true, std::sync::atomic::Ordering::Release);
+        copier.thread().unpark();
+        let _ = copier.join();
         r
     }
 
