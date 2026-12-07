@@ -13,7 +13,7 @@ prompt: never poll.
 ## Commands
 
 ```
-hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] [--class C] --body-file F
+hgl-ai note send --to SEAT --kind KIND [--class C] --body-file F   the bridge sets the sender, task and head
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai land pending                     open operator Land asks, oldest first, with age
@@ -42,6 +42,8 @@ hgl-ai build log ID STEP --bytes A-B    the part of a step's log the summary poi
 The controller also uses:
 
 ```
+hgl-ai note send --to SEAT --kind KIND --repo R --issue N [--head SHA] [--class C] --body-file F
+                                        a turn with no task record names its target
 hgl-ai note wait SEAT [--timeout DUR]   block, print, ack
 hgl-ai note peek SEAT                   print what is not acked yet; takes nothing
 hgl-ai note resend --seat SEAT --seq N  send a note again, once (--since STAMP: every pre-1023 dragged note since)
@@ -107,7 +109,7 @@ retry later, never work around it.
 | `answer`, `note` from `owner` | console → seat | the owner's answer or message; only the console can send these |
 | `tick` | console → controller | a status report is due |
 
-Start prose notes with the runtime and action, for example `[codex] Ready: hgl-compiler#980 at 8a5c3d26`.
+Start prose notes with the runtime and action, for example `[codex] Ready`.
 Use the JSON body below for `receipt`.
 
 ## Rules
@@ -117,10 +119,15 @@ Use the JSON body below for `receipt`.
   recurring error or manual step; its fix is a gate, check or automation, not a note or
   workaround. Stay generic by design: HGL's needs drive features, nothing is hard-coded
   to them.
-- `ready`, `review`, `receipt`, `sendback`, `approved` carry the exact
-  40-character head (`git rev-parse HEAD`). A new commit voids every verdict.
-- `ready` notes carry the pull request number with `--issue`; receipts name the PR too.
-  `ready` notes and receipts name your model family and model.
+- A new commit voids every verdict. Inside a turn the bridge sets the sender, the task
+  (repository and issue), the head and the Ready authorship; never pass or restate them,
+  and a note about another issue names it in the body. `note send` prints the stamped
+  header (`repo#issue`, head, main and model) to use in the Ready or Blocked comment.
+- A turn with no task record (the controller's and triage's inbox turns) names its target
+  with `--repo`, `--issue` and, when the operation has one, `--head`. The bridge sets the
+  sender there too. Outside a turn, `--from` picks the sender, and it is validated and
+  signed.
+- `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
   is not enough. Run local builds in the foreground, never background them in the shell;
@@ -204,8 +211,9 @@ when labelling work. Reserve the PR-ready label for pull requests. Use `hgl-ai g
 implementation seat, then recheck availability before assigning. Write no code.
 
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
-the bridge made. Format, lint and test under `cap`, push, then send `ready`
-with the exact head. Run local builds in the foreground. When resolving merge
+the bridge made. Format, lint and test under `cap`, push, then send `ready`;
+the bridge refuses a dirty tree or a head that is not the pushed branch head.
+Run local builds in the foreground. When resolving merge
 conflicts, keep the merge commit separate from other fixes. Answer `sendback`
 with new commits; never force-push reviewed history unless told.
 
@@ -242,11 +250,17 @@ The same JSON fields apply in every runtime.
 | Kimi | `kimi` | `kimi-code/k3.1-pro` |
 
 Send one receipt to your configured controller seat. Use the pull request number
-from the review turn header for both JSON `pr` and `--issue`.
+from the review turn header for the JSON `pr`; the bridge sets the note's issue.
 
 ```sh
-hgl-ai note send --to controller --kind receipt --repo hgl-ai --issue 365 \
-  --head 1f461fa77bba922fe81383df4c475feb58b7c233 --body-file "$HGL_AI_TASK_DIR/receipt.json"
+hgl-ai note send --to controller --kind receipt --body-file "$HGL_AI_TASK_DIR/receipt.json"
+```
+
+In a turn with no task record (an inbox review) the bridge has no head to
+stamp, and a receipt needs a full head: pass the head you reviewed.
+
+```sh
+hgl-ai note send --to controller --kind receipt --head FULLHEAD --body-file "$HGL_AI_TASK_DIR/receipt.json"
 ```
 
 For a stack delta review, include `review_base` with the exact predecessor commit
@@ -261,13 +275,20 @@ it is posted literally. Check the posted review's body after posting.
 Reply on each advisory bot thread at the reviewed head. Send back fixes, defer
 to a linked issue, or dismiss the finding with a reason. Resolve threads once addressed.
 For a batch, review the integration diff and each member diff. Use the JSON
-below with an entry for every member. Pass the draft PR number as `--issue` and
-the integration tip as `--head`. Post findings on the affected member at its
-head. If several members are needed for a finding, charge it to the later
+below with an entry for every member. The bridge sets the note's draft PR and
+integration tip from the review task. Post findings on the affected member at
+its head. If several members are needed for a finding, charge it to the later
 member in merge order.
 
 ```json
 {"repo":"hgl-ai","batch":12,"tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"kimi","model":"kimi-code/k3.1-pro","limitations":"Linux unit tests","members":[{"pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","verdict":"clean","evidence":"Scripted tests passed"}]}
+```
+
+In a turn with no task record the bridge sets no draft PR or integration tip:
+name them, with the full tip as the head.
+
+```sh
+hgl-ai note send --to controller --kind receipt --repo REPO --issue DRAFT_PR --head TIP --body-file "$HGL_AI_TASK_DIR/receipt.json"
 ```
 
 For a focused re-review (hgl-ai#118), check the findings and the diff since the

@@ -122,6 +122,19 @@ pub trait BusApi: Registry + Send + Sync + 'static {
             }
         }
     }
+    /// Send and report the stream sequence (the turn send endpoint, hgl-ai#475).
+    fn send_receipt(
+        &self,
+        note: &Note,
+    ) -> impl Future<Output = Result<hgl_ai_bus::SendReceipt>> + Send {
+        async {
+            self.send(note).await?;
+            Ok(hgl_ai_bus::SendReceipt {
+                seq: 0,
+                duplicate: false,
+            })
+        }
+    }
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     /// Write one `HGL_STATE` key (the controller's failed-event cursor).
     fn state_put(&self, key: &str, value: &str) -> impl Future<Output = Result<()>> + Send;
@@ -353,6 +366,9 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
         self.publish_hub_event(event).await.map(drop)
+    }
+    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
+        hgl_ai_bus::Bus::send(self, note).await
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
         Ok(hgl_ai_bus::Bus::state_get(self, key)

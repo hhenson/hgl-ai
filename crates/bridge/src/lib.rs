@@ -18,6 +18,7 @@ mod ended;
 mod failure;
 pub mod holder;
 pub mod lock;
+pub mod note_send;
 pub mod precheck;
 pub mod proc;
 pub mod prompt;

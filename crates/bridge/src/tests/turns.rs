@@ -1010,3 +1010,33 @@ async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
     }
     stop(tx, j).await;
 }
+
+/// hgl-ai#475: each turn carries a loopback send endpoint and a random per-turn token, so
+/// in-turn `hgl-ai note send` submits to the bridge instead of publishing itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_gets_a_private_note_send_endpoint() {
+    let h = harness();
+    h.script(
+        "codex",
+        &format!(
+            "printf '%s\\n%s\\n' \"$HGL_AI_NOTE_ENDPOINT\" \"$HGL_AI_NOTE_TOKEN\" \
+             > \"$HGL_AI_TASK_DIR/send-endpoint\"\ncat '{}'",
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let id = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    let text = std::fs::read_to_string(h.work().join("w1/_inbox/send-endpoint")).unwrap();
+    let mut lines = text.lines();
+    let endpoint = lines.next().expect("endpoint");
+    let token = lines.next().expect("token");
+    let addr: std::net::SocketAddr = endpoint.parse().expect("an address");
+    assert!(addr.ip().is_loopback(), "{endpoint}");
+    assert_eq!(token.len(), 64, "{token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
+    stop(tx, j).await;
+}
