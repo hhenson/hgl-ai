@@ -287,14 +287,12 @@ impl ForgejoForge<'_> {
     ) -> Option<String> {
         let full = self.full(&target.repo);
         let mut declared = extra_declared.to_vec();
-        if let Some(prefix) = self.branch_prefix.as_deref()
-            && let Some(task) = closing::branch_task_issue(
-                &full,
-                &confirmed.branch,
-                prefix,
-                confirmed.head_repo.as_deref(),
-            )
-        {
+        if let Some(task) = closing::branch_task_issue(
+            &full,
+            &confirmed.branch,
+            self.branch_prefix.as_deref().unwrap_or(""),
+            confirmed.head_repo.as_deref(),
+        ) {
             declared.push(task);
         }
         declared.extend(closing::parse_closes_task_fields(&full, &confirmed.body));

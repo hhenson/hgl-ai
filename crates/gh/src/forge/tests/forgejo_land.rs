@@ -2215,3 +2215,159 @@ async fn commit_messages_and_configured_branch_prefix_guard_land_at_head() {
     );
     assert_landed_once(&fx, 7, &fx.repos.base);
 }
+
+/// hgl-ai#1380: an empty configured branch prefix (`""`) disables branch-derived task
+/// declarations consistently at direct Forgejo landing.
+#[tokio::test]
+async fn empty_branch_prefix_does_not_declare_branch_task_at_land_at_head() {
+    let fx = Fx::new();
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Docs update\n\nCloses #42.");
+    fx.fake.set(|s| {
+        let p = s.pulls.get_mut(&7).unwrap();
+        p.branch = Some("q42-docs".into());
+        p.body = Some("Summary only".into());
+    });
+    let forge_empty = fx.forge().with_branch_prefix("");
+    let m = merge(&forge_empty, &fx.target(7), &fx.repos.base)
+        .await
+        .unwrap();
+    match m {
+        Merge::Refused { why, stop: None } => {
+            assert!(why.contains("undeclared issue"), "{why}");
+        }
+        other => panic!("expected refusal under empty prefix, got {other:?}"),
+    }
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.repos.staged(7), None);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
+/// hgl-ai#1380 end-to-end gate -> landing: removing a PR's sole `Closes-task:` declaration
+/// between gating and moving `main` refuses before `main` moves because body-derived
+/// declarations do not cross the gate/lander boundary.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn gate_to_lander_refuses_when_sole_body_declaration_is_removed_before_main_move() {
+    let mut s = without_receipts(settings(), &["alpha"]);
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let fx = Fx::owned(&s.owner);
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Fix follow-up\n\nCloses #1039.");
+    let fake_for_hook = fx.fake.clone();
+    fx.fake.set(|st| {
+        let p = st.pulls.get_mut(&7).unwrap();
+        p.branch = Some("feature/no-task".into());
+        p.body = Some("Closes-task: #1039\nSummary.".into());
+        st.on_repo_read.push((
+            2,
+            Box::new(move || {
+                fake_for_hook
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pulls
+                    .get_mut(&7)
+                    .unwrap()
+                    .body = Some("Summary.".into());
+            }),
+        ));
+    });
+    let split_forge = split_over(&fx, fx.forge());
+    split_forge
+        .stub
+        .pr_res
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .branch = "feature/no-task".into();
+    let head = fx.repos.head(7);
+    let pr = split_forge.fetch_pr("alpha", 7).await.unwrap();
+    let out = crate::gate::evaluate_with_forge(
+        &split_forge,
+        &s,
+        None,
+        "alpha",
+        7,
+        &head,
+        pr,
+        &crate::gate::Opts::default(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.kind(), crate::gate::Kind::Blocked, "{}", out.line);
+    assert!(out.line.contains("undeclared issue"), "{}", out.line);
+    assert!(out.line.contains("#1039"), "{}", out.line);
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
+/// hgl-ai#1380 end-to-end gate -> landing: an empty configured `branch_prefix` refuses a
+/// same-repo `q42-docs` branch closing `#42` consistently across warning, gate, and landing.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn empty_branch_prefix_consistently_refuses_across_warning_gate_and_landing() {
+    let mut s = without_receipts(settings(), &["alpha"]);
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    s.branch_prefix = "".into();
+    let full = s.full("alpha");
+
+    let fx = Fx::owned(&s.owner);
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Docs update\n\nCloses #42.");
+    fx.fake.set(|st| {
+        let p = st.pulls.get_mut(&7).unwrap();
+        p.branch = Some("q42-docs".into());
+        p.body = Some("Summary.".into());
+    });
+
+    // 1. Write-time warning refuses `#42` under empty prefix.
+    let warn = crate::forge::closing::pr_write_warning(
+        &full,
+        "q42-docs",
+        &s.branch_prefix,
+        "Closes #42.",
+        "Docs",
+    )
+    .unwrap();
+    assert!(warn.contains("undeclared issue"), "{warn}");
+
+    // 2. End-to-end gate -> landing refuses commit `Closes #42` on `q42-docs` under empty prefix.
+    let split_forge = split_over(&fx, fx.forge().with_branch_prefix(&s.branch_prefix));
+    split_forge
+        .stub
+        .pr_res
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .branch = "q42-docs".into();
+    let head = fx.repos.head(7);
+    let pr = split_forge.fetch_pr("alpha", 7).await.unwrap();
+    let out = crate::gate::evaluate_with_forge(
+        &split_forge,
+        &s,
+        None,
+        "alpha",
+        7,
+        &head,
+        pr,
+        &crate::gate::Opts::default(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.kind(), crate::gate::Kind::Blocked, "{}", out.line);
+    assert!(out.line.contains("undeclared issue"), "{}", out.line);
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.repos.staged(7), None);
+    assert_eq!(fx.fake.merged(7), None);
+}

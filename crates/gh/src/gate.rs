@@ -1924,7 +1924,13 @@ async fn closing_block_for_pr<F: Forge>(
     main: Option<&str>,
     closes: Option<u64>,
 ) -> Result<(Box<[IssueRef]>, Option<Box<str>>)> {
-    let declared = declared_closing_tasks(s, bus, repo, pr, closes).await?;
+    let independent = independent_closing_tasks(s, bus, repo, pr, closes).await?;
+    let full = s.full(repo);
+    // Keep body-derived declarations gate-local so each confirmed read at landing recomputes them.
+    let mut declared = independent.clone();
+    declared.extend(crate::forge::closing::parse_closes_task_fields(
+        &full, &pr.body,
+    ));
     let main = match main {
         Some(m) => m.to_owned(),
         None => forge.main_head(repo).await?,
@@ -1933,7 +1939,6 @@ async fn closing_block_for_pr<F: Forge>(
         .landing_commit_messages(repo, &main, &pr.head)
         .await?
         .unwrap_or_default();
-    let full = s.full(repo);
     let block = crate::forge::closing::check_landing_closing_keywords(
         &full,
         &pr.body,
@@ -1942,10 +1947,10 @@ async fn closing_block_for_pr<F: Forge>(
         &declared,
     )
     .map(String::into_boxed_str);
-    Ok((declared.into_boxed_slice(), block))
+    Ok((independent.into_boxed_slice(), block))
 }
 
-async fn declared_closing_tasks(
+async fn independent_closing_tasks(
     s: &Settings,
     bus: Option<&Bus>,
     repo: &str,
@@ -1953,21 +1958,26 @@ async fn declared_closing_tasks(
     closes: Option<u64>,
 ) -> Result<Vec<IssueRef>> {
     let full = s.full(repo);
-    let mut declared = crate::forge::closing::parse_closes_task_fields(&full, &pr.body);
+    let mut declared = Vec::new();
     if let Some(n) = closes {
         declared.push(IssueRef::new(&full, n));
     }
-    if pr.head_is_on(&full) {
-        if let Some(n) = state::issue_from_branch(&pr.branch, &s.branch_prefix) {
-            declared.push(IssueRef::new(&full, n));
-        }
-        if let Some(b) = bus {
-            let ledger = crate::authors::read(b, repo, pr.number).await?;
-            declared.extend(ledger.tasks.into_iter().map(|n| IssueRef::new(&full, n)));
-            let trees = b.trees().await?;
-            for tree in state::registered_pr_tasks(&trees, repo, &pr.branch, pr.number) {
-                declared.push(IssueRef::new(&full, tree.task.issue));
-            }
+    if let Some(task) = crate::forge::closing::branch_task_issue(
+        &full,
+        &pr.branch,
+        &s.branch_prefix,
+        pr.head_repo.as_deref(),
+    ) {
+        declared.push(task);
+    }
+    if pr.head_is_on(&full)
+        && let Some(b) = bus
+    {
+        let ledger = crate::authors::read(b, repo, pr.number).await?;
+        declared.extend(ledger.tasks.into_iter().map(|n| IssueRef::new(&full, n)));
+        let trees = b.trees().await?;
+        for tree in state::registered_pr_tasks(&trees, repo, &pr.branch, pr.number) {
+            declared.push(IssueRef::new(&full, tree.task.issue));
         }
     }
     Ok(declared)
@@ -5356,7 +5366,7 @@ mod tests {
         )
         .unwrap();
         let mut f_ok = allowed();
-        f_ok.pr = base_pr;
+        f_ok.pr = base_pr.clone();
         f_ok.pr.head = HEAD.into();
         f_ok.main = Some(MAIN.into());
         f_ok.closing_block = None;
@@ -5376,5 +5386,71 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f_ok.closing_block, Some(None));
+
+        // Body-derived `Closes-task:` is honored at gate time without crossing into `f.declared_closing`.
+        let mut pr_body_only = base_pr.clone();
+        pr_body_only.branch = "feature/no-task".into();
+        pr_body_only.body = "Closes-task: #1039\nCloses #1039.".into();
+        let mut f_body = allowed();
+        f_body.pr = pr_body_only;
+        f_body.closing_block = None;
+        f_body.declared_closing = None;
+        fill(
+            &forge_custom,
+            &s,
+            None,
+            REPO,
+            &mut f_body,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_body.closing_block, Some(None));
+        assert!(
+            f_body.declared_closing.as_deref().unwrap().is_empty(),
+            "body-derived declaration must stay out of gate/lander boundary: {:?}",
+            f_body.declared_closing
+        );
+
+        // Empty configured branch prefix disables branch-derived task declarations in the gate.
+        let mut s_empty = s.clone();
+        s_empty.branch_prefix = "".into();
+        let gh_empty = FakeGh::default();
+        let forge_empty = forge::for_repo(&gh_empty, &s_empty, REPO).unwrap();
+        let mut pr_q42 = base_pr;
+        pr_q42.branch = "q42-docs".into();
+        pr_q42.body = "Closes #42".into();
+        let mut f_empty = allowed();
+        f_empty.pr = pr_q42;
+        f_empty.closing_block = None;
+        f_empty.declared_closing = None;
+        fill(
+            &forge_empty,
+            &s_empty,
+            None,
+            REPO,
+            &mut f_empty,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            f_empty.declared_closing.as_deref().unwrap().is_empty(),
+            "empty prefix must not declare branch task: {:?}",
+            f_empty.declared_closing
+        );
+        let msg = f_empty
+            .closing_block
+            .flatten()
+            .expect("empty prefix must refuse undeclared Closes #42");
+        assert!(msg.contains("undeclared issue"), "{msg}");
     }
 }

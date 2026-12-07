@@ -485,6 +485,10 @@ mod tests {
             branch_task_issue(FULL, "codex/q1380-guard", "codex/", None),
             None
         );
+        // Empty configured branch prefix disables branch-derived task declarations.
+        assert_eq!(branch_task_issue(FULL, "q42-docs", "", Some(FULL)), None);
+        let warn = pr_write_warning(FULL, "q42-docs", "", "Closes #42.", "Docs").unwrap();
+        assert!(warn.contains("undeclared issue"), "{warn}");
     }
 
     #[test]
