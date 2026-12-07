@@ -9,7 +9,9 @@
 //! - **Fence.** An entry that reads and then writes, or writes more than once, takes a
 //!   [`Guard`] and checks it right before each write. [`Guarded`] supplies its own.
 //! - **Exact head.** An entry that depends on a head names it and reports `HeadMoved`
-//!   (nothing written) when the forge holds another.
+//!   (nothing written) when the forge holds another before the write. Thread writes read the
+//!   head again afterwards: a move then is [`crate::Error::ThreadWriteHeadMoved`], which says
+//!   the write was made. Neither forge makes that check and write atomic.
 //!
 //! A write whose answer cannot be trusted is an error, never a partial result: a missing
 //! number, a commit ID that is not 40 hex digits.
@@ -324,10 +326,11 @@ pub trait ForgeWrite: Forge {
         fence: &Fence<'_>,
     ) -> impl Future<Output = Result<PublishedBranch>> + Send;
 
-    /// Mark a review thread resolved, if the pull request still holds `expected_head` at the
-    /// moment of the mutation. A provider that cannot make the mutation conditional on the
-    /// head returns `Error::Unsupported` before writing anything (FORGE-2); it never reports
-    /// success for a thread resolved on a moved head. A retry on a resolved thread writes
+    /// Mark a review thread resolved at `expected_head`. The provider reads the pull request
+    /// head and returns [`ThreadResolution::HeadMoved`] before writing when it differs, then
+    /// reads it again after the mutation. A move after the mutation is
+    /// [`crate::Error::ThreadWriteHeadMoved`]: the resolution was written and is never reported
+    /// as success. The check and mutation are not atomic. A retry on a resolved thread writes
     /// nothing. Who may resolve is the caller's to check.
     fn resolve_review_thread(
         &self,
@@ -357,9 +360,9 @@ pub trait ForgeWrite: Forge {
         self.resolve_review_thread(repo, number, expected_head, thread, fence)
     }
 
-    /// Reply on a review thread, if the pull request still holds `expected_head` at the
-    /// moment of the reply; `Error::Unsupported`, before writing, where a provider cannot
-    /// make that condition part of the write (as for resolving).
+    /// Reply on a review thread at `expected_head`, with the same pre-write and post-write
+    /// head checks as [`Self::resolve_review_thread`]. A post-write move returns the typed
+    /// error naming the reply as written, never [`ThreadReply::Posted`].
     fn reply_to_review_thread(
         &self,
         repo: &str,
