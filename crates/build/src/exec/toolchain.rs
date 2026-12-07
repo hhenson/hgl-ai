@@ -1255,7 +1255,7 @@ exit 1
 
         const HELPER: &str = "HGL_AI_MAC_TAKEOVER";
         const HELPER_ROOT: &str = "HGL_AI_MAC_TAKEOVER_ROOT";
-        const WATCHDOG: Duration = Duration::from_secs(600);
+        const WATCHDOG: Duration = Duration::from_secs(180);
 
         fn home() -> PathBuf {
             hgl_ai_seatbelt::service_home().unwrap()
@@ -1367,7 +1367,38 @@ exit 1
                 .unwrap_or(0)
         }
 
-        fn former_holder(mode: &str, root: &Path, envs: &[(&str, &str)]) -> std::process::Child {
+        /// A former holder and where its output goes.
+        struct Holder {
+            child: std::process::Child,
+            log: PathBuf,
+        }
+
+        impl Holder {
+            /// Until `f` holds, failing at once, with its output, if the holder ended.
+            fn until(&mut self, what: &str, mut f: impl FnMut() -> bool) {
+                let end = Instant::now() + WATCHDOG;
+                while !f() {
+                    if let Ok(Some(status)) = self.child.try_wait() {
+                        panic!(
+                            "the former holder ended ({status}) before {what}: {}",
+                            fs::read_to_string(&self.log).unwrap_or_default()
+                        );
+                    }
+                    assert!(Instant::now() < end, "waited too long for {what}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+
+            fn kill(mut self) {
+                self.child.kill().unwrap();
+                self.child.wait().unwrap();
+            }
+        }
+
+        fn former_holder(mode: &str, root: &Path, envs: &[(&str, &str)]) -> Holder {
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            let log = root.with_extension("holder.log");
+            let out = fs::File::create(&log).unwrap();
             let mut c = Command::new(std::env::current_exe().unwrap());
             c.args([
                 "--exact",
@@ -1378,12 +1409,15 @@ exit 1
             .env(HELPER, mode)
             .env(HELPER_ROOT, root)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(out.try_clone().unwrap())
+            .stderr(out);
             for (k, v) in envs {
                 c.env(k, v);
             }
-            c.spawn().unwrap()
+            Holder {
+                child: c.spawn().unwrap(),
+                log,
+            }
         }
 
         /// What [`former_holder`] runs; nothing in an ordinary run.
@@ -1398,13 +1432,16 @@ exit 1
                 // from the network, cut off.
                 "install" => {
                     let channel = std::env::var("HGL_AI_MAC_CHANNEL").unwrap();
-                    let _ = lane(&root, Some(channel)).take_over();
+                    let r = lane(&root, Some(channel)).take_over();
+                    panic!("the install ended: {r:?}");
                 }
                 // A fetch child under the fetch profile that leaves a worker out of its
                 // session, then waits; cut off.
                 "fetch" => {
                     let local = lane(&root, None);
-                    local.take_over().unwrap();
+                    if let Err(e) = local.take_over() {
+                        panic!("the former holder's takeover: {e:?}");
+                    }
                     let ws = unpinned_job(&local, "20261207-000000-000101");
                     let layout = local.fetch_layout().unwrap();
                     let run = hgl_ai_seatbelt::new_run_dir(&layout).unwrap();
@@ -1427,11 +1464,14 @@ exit 1
                         rustup_home: rustup_home.as_deref(),
                     };
                     let log = root.join("fetch.log");
-                    let _ = local.fetch_child(&child, &cmd, &log, &Cancel::default());
+                    let r = local.fetch_child(&child, &cmd, &log, &Cancel::default());
+                    panic!(
+                        "the fetch child ended: {r:?}: {}",
+                        fs::read_to_string(&log).unwrap_or_default()
+                    );
                 }
                 other => panic!("no helper mode {other}"),
             }
-            std::thread::sleep(WATCHDOG);
         }
 
         /// The first step of a fresh lane: its rustup home is the lane's, `rustup which`
@@ -1508,9 +1548,8 @@ exit 1
                 .find(|c| installed_in(&host, c).is_none())
                 .expect("a channel the host lacks");
             let mut holder = former_holder("install", &root, &[("HGL_AI_MAC_CHANNEL", channel)]);
-            until("the install's record", || records(&root, "toolchain") >= 1);
-            holder.kill().unwrap();
-            holder.wait().unwrap();
+            holder.until("the install's record", || records(&root, "toolchain") >= 1);
+            holder.kill();
             let interrupted = Local::new(root.clone(), Default::default(), Default::default())
                 .recorded_with(Method::Rlimit)
                 .unwrap();
@@ -1543,13 +1582,14 @@ exit 1
             let (_dir, root) = canonical_dir();
             let root = root.join("builder");
             let mut holder = former_holder("fetch", &root, &[]);
-            until("the run directory", || root.join("run.path").is_file());
+            holder.until("the run directory", || root.join("run.path").is_file());
             let run = PathBuf::from(fs::read_to_string(root.join("run.path")).unwrap());
+            holder.until("the leader", || run.join("leader").is_file());
+            holder.until("the worker", || run.join("worker").is_file());
             let leader = pid_in(&run.join("leader"));
             let worker = pid_in(&run.join("worker"));
-            until("the fetch's record", || records(&root, "fetch") == 1);
-            holder.kill().unwrap();
-            holder.wait().unwrap();
+            holder.until("the fetch's record", || records(&root, "fetch") == 1);
+            holder.kill();
             assert!(alive(leader) && alive(worker));
 
             let successor = lane(&root, None);
