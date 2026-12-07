@@ -49,7 +49,7 @@ def main():
     print(f"checkout: {head}")
     print(f"scratch: {scratch}", flush=True)
     subprocess.run(
-        ["podman", "build", "--quiet", "--tag", image, "--file", containerfile, scratch],
+        ["podman", "--cgroup-manager=cgroupfs", "build", "--quiet", "--tag", image, "--file", containerfile, scratch],
         env=env,
         check=True,
     )
@@ -72,7 +72,7 @@ def main():
         "--volume", f"{sysroot}:/opt/toolchain:ro",
     ]
     cargo = "/opt/toolchain/bin/cargo"
-    common = ["podman", "run", "--rm", *mounts]
+    common = ["podman", "--cgroup-manager=cgroupfs", "run", "--rm", *mounts]
     for variable in container_env:
         common.extend(["--env", variable])
     subprocess.run(
