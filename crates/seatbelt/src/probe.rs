@@ -829,6 +829,11 @@ fn tool_canaries(
 
 /// Run `cmd` at most `limit`.
 fn bounded_status(cmd: &mut Command, limit: Duration) -> io::Result<Outcome> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
     wait_bounded(&mut cmd.spawn()?, limit)
 }
 

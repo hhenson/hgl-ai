@@ -2203,6 +2203,34 @@ mod tests {
         let rust = resolve_in(&path, &launched.join("cargo"), fetch_env::RESOLVE_LIMIT).unwrap();
         assert_eq!(rust, fetch_env::Rust::default());
         assert!(!seen.exists(), "rustup ran for a launched standalone cargo");
+        // Different `TOOL` assignments to one shared launcher: standalone Cargo and
+        // rustup are distinct tools, so Cargo is not classified as a proxy (hgl-ai#627).
+        let tool_launched = d.path().join("tool-launched");
+        fs::create_dir_all(&tool_launched).unwrap();
+        let launcher = d.path().join("launcher");
+        write(
+            &launcher,
+            "#!/bin/sh\n[ \"$TOOL\" = cargo ] && exit 0\nexec \"$@\"\n",
+        );
+        for tool in ["cargo", "rustup"] {
+            let body = format!(
+                "#!/bin/sh\nTOOL={tool} exec \"{}\" \"$@\"\n",
+                launcher.display()
+            );
+            write(&tool_launched.join(tool), &body);
+        }
+        let path = std::ffi::OsString::from(tool_launched.as_os_str());
+        let rust = resolve_in(
+            &path,
+            &tool_launched.join("cargo"),
+            fetch_env::RESOLVE_LIMIT,
+        )
+        .unwrap();
+        assert_eq!(rust, fetch_env::Rust::default());
+        assert!(
+            !seen.exists(),
+            "rustup ran for a TOOL-launched standalone cargo"
+        );
     }
 
     /// hgl-ai#617: rustup's resolution is bounded: a rustup still running at its limit
@@ -2261,6 +2289,55 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+        // hgl-ai#627: a child (without `exec`) or background descendant holding inherited
+        // stdout cannot keep `resolve_rust` waiting past its timeout or exit.
+        fs::write(neutral.join("show"), "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(neutral.join("show"), fs::Permissions::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(
+            resolve(std::time::Duration::from_millis(100)),
+            Err(fetch_env::ResolveError::TimedOut)
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
+        let pidfile = d.path().join("bg.pid");
+        struct KillPid(PathBuf);
+        impl Drop for KillPid {
+            fn drop(&mut self) {
+                if let Ok(text) = fs::read_to_string(&self.0)
+                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+                {
+                    // SAFETY: `pid` is the background `sleep 30` spawned by this test.
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let _bg = KillPid(pidfile.clone());
+        fs::write(
+            neutral.join("show"),
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\necho 'stable-aarch64-apple-darwin (default)'\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(neutral.join("show"), fs::Permissions::from_mode(0o755)).unwrap();
+        let t = std::time::Instant::now();
+        let rust = resolve(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(
+            rust.toolchain.as_deref(),
+            Some("stable-aarch64-apple-darwin")
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     /// hgl-ai#617: node's CA-bundle check passes a bundle of certificates and fails an
@@ -2288,13 +2365,19 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
         )
         .unwrap();
-        // One CA, complete; then without its END line, which loads none (r6, #618).
+        // One CA, complete; indented markers and missing END lines load zero extra CAs
+        // in Node 22 and must fail the fallback too (r6, #618 / #627).
         let text = fs::read_to_string(bundle).unwrap();
         let begin = text.find("-----BEGIN CERTIFICATE-----").unwrap();
         let end = "-----END CERTIFICATE-----";
         let close = begin + text[begin..].find(end).unwrap();
+        let one_text = format!("{}\n", &text[begin..close + end.len()]);
         let one = d.path().join("one.pem");
-        fs::write(&one, format!("{}\n", &text[begin..close + end.len()])).unwrap();
+        fs::write(&one, &one_text).unwrap();
+        let indented_begin = d.path().join("indented-begin.pem");
+        fs::write(&indented_begin, format!(" {one_text}")).unwrap();
+        let indented_end = d.path().join("indented-end.pem");
+        fs::write(&indented_end, one_text.replace(end, &format!(" {end}"))).unwrap();
         let truncated = d.path().join("truncated.pem");
         fs::write(&truncated, &text[begin..close]).unwrap();
         for api in ["", "require('tls').getCACertificates=undefined;"] {
@@ -2302,6 +2385,8 @@ mod tests {
             for (file, ok) in [
                 (bundle, true),
                 (one.as_path(), true),
+                (indented_begin.as_path(), false),
+                (indented_end.as_path(), false),
                 (truncated.as_path(), false),
                 (empty.as_path(), false),
                 (junk.as_path(), false),
