@@ -1690,6 +1690,9 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
     let mut fixture = String::from("repo = 'demo'\n");
     for step in recipe.steps {
         fixture.push_str(&format!("[[step]]\nname = '{}'\nrun = 'true'\n", step.name));
+        if let Some(on) = step.on {
+            fixture.push_str(&format!("on = {}\n", serde_json::to_string(&on).unwrap()));
+        }
         if let Some(paths) = step.paths {
             fixture.push_str(&format!(
                 "paths = {}\n",
@@ -1746,18 +1749,17 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
-        // The release package follows the binary's inputs: a crate change builds it and
-        // a docs-only change skips it (hgl-ai#1109).
+        // On a PR build, package-x86_64-unknown-linux-musl is skipped as main/release only
+        // even when crate sources changed (hgl-ai#1385).
         let package = steps
             .iter()
             .find(|s| s["name"] == "package-x86_64-unknown-linux-musl")
             .unwrap();
-        let expected = if path == "crates/demo/src/lib.rs" {
-            "pass"
-        } else {
-            "skipped"
-        };
-        assert_eq!(package["status"], expected, "{path} package step");
+        assert_eq!(package["status"], "skipped", "{path} package step");
+        assert_eq!(
+            package["selection"], "main-release-only",
+            "{path} package selection"
+        );
         let guard = steps
             .iter()
             .find(|s| s["name"] == "deployment-literals")
@@ -1771,6 +1773,32 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             );
         }
     }
+
+    // A main build runs package-x86_64-unknown-linux-musl as well as all other steps.
+    let main_out = hgl_ai()
+        .args(["--json", "build", "run", "demo", "--recipe"])
+        .arg(&file)
+        .arg("--build-dir")
+        .arg(dir.0.join("build"))
+        .arg("--log-dir")
+        .arg(dir.0.join("logs"))
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF", "refs/heads/main")
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .current_dir(&src)
+        .output()
+        .unwrap();
+    assert!(main_out.status.success(), "{}", text(&main_out));
+    let main_summary: serde_json::Value = serde_json::from_slice(&main_out.stdout).unwrap();
+    let main_steps = main_summary["steps"].as_array().unwrap();
+    let package = main_steps
+        .iter()
+        .find(|s| s["name"] == "package-x86_64-unknown-linux-musl")
+        .unwrap();
+    assert_eq!(package["status"], "pass", "main build runs musl package");
+    assert_eq!(package["selection"], "full");
 }
 
 #[test]

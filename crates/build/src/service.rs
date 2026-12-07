@@ -2009,13 +2009,16 @@ async fn execute_job(
                 }
             }
         }
+        let is_pr = job.verdict.is_some() || job.issue > 0 || job.base.is_some();
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            // A full verdict runs every step; a gate build otherwise chooses by path.
-            trigger: if job.verdict.is_some() && !job.full {
+            // A PR build skips main/release-only steps even when `full` asks for every
+            // PR-applicable step without path filtering (hgl-ai#1385).
+            trigger: if is_pr {
                 driver::Trigger::PullRequest {
                     base: ws.base_sha.clone(),
+                    full: job.verdict.is_none() || job.full,
                 }
             } else {
                 driver::Trigger::Full

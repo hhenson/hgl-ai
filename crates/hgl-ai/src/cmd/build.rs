@@ -359,7 +359,7 @@ fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
 
 fn local_trigger(base: Option<String>, clean: bool) -> Trigger {
     let event = std::env::var("GITHUB_EVENT_NAME").ok();
-    if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/v")) {
+    if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/")) {
         return Trigger::ReleaseTag;
     }
     match event.as_deref() {
@@ -367,9 +367,11 @@ fn local_trigger(base: Option<String>, clean: bool) -> Trigger {
         Some("schedule") => Trigger::Nightly,
         Some("pull_request") => Trigger::PullRequest {
             base: base.filter(|_| clean),
+            full: false,
         },
         None if base.is_some() => Trigger::PullRequest {
             base: base.filter(|_| clean),
+            full: false,
         },
         _ => Trigger::Full,
     }

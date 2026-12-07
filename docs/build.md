@@ -56,6 +56,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- A step may set `on = ["main", "release"]` (`main`, `release`, `pull-request`,
+  `workflow-dispatch`, `nightly`) to run only for matching triggers. `main` is a build
+  of the default branch with no pull request head; `release` is the release workflow or a
+  release tag. Pull request builds skip `on = ["main", "release"]` steps as
+  `skipped (main/release only)` even on a `full` gate build, and full-step gate counts
+  exclude them (hgl-ai#1385).
 - A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
   Patterns are relative to the repository root. Git matches case by default.
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one

@@ -125,7 +125,7 @@ impl StepStatus {
     }
 }
 
-/// Why a step with a path filter was selected or skipped.
+/// Why a step with a path or trigger filter was selected or skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StepSelection {
@@ -137,6 +137,10 @@ pub enum StepSelection {
     ReleaseTag,
     WorkflowDispatch,
     Nightly,
+    MainOnly,
+    ReleaseOnly,
+    MainReleaseOnly,
+    TriggerMismatch,
 }
 
 impl StepSelection {
@@ -150,7 +154,24 @@ impl StepSelection {
             Self::ReleaseTag => "release tag",
             Self::WorkflowDispatch => "workflow dispatch",
             Self::Nightly => "nightly build",
+            Self::MainOnly => "main only",
+            Self::ReleaseOnly => "release only",
+            Self::MainReleaseOnly => "main/release only",
+            Self::TriggerMismatch => "not selected for this trigger",
         }
+    }
+
+    /// Whether the step was omitted because its trigger selector (`on`) did not match.
+    pub fn is_trigger_excluded(self) -> bool {
+        matches!(
+            self,
+            Self::MainOnly | Self::ReleaseOnly | Self::MainReleaseOnly | Self::TriggerMismatch
+        )
+    }
+
+    /// Whether the step was skipped by path or trigger selection.
+    pub fn is_skipped(self) -> bool {
+        self == Self::Unrelated || self.is_trigger_excluded()
     }
 }
 
@@ -375,12 +396,14 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Every step ran as part of a full build: none was chosen or left out by its path
-    /// filter (hgl-ai#1073).
+    /// Every applicable step ran as part of a full build: none was chosen or left out by
+    /// its path filter (hgl-ai#1073). Steps excluded by a trigger selector (`on`) are not
+    /// part of the trigger's applicable set (hgl-ai#1385).
     pub fn ran_full(&self) -> bool {
-        self.steps
-            .iter()
-            .all(|st| st.selection.is_none_or(|x| x == StepSelection::Full))
+        self.steps.iter().all(|st| {
+            st.selection
+                .is_none_or(|x| x == StepSelection::Full || x.is_trigger_excluded())
+        })
     }
 
     /// Build-level reason, or the first prerequisite failure, for the gate.
@@ -1738,6 +1761,22 @@ mod tests {
             s.steps[1].selection = Some(chosen);
             assert!(!s.ran_full(), "{chosen:?}");
         }
+        for excluded in [
+            StepSelection::MainOnly,
+            StepSelection::ReleaseOnly,
+            StepSelection::MainReleaseOnly,
+            StepSelection::TriggerMismatch,
+        ] {
+            s.steps[1].selection = Some(excluded);
+            assert!(s.ran_full(), "{excluded:?}");
+            assert!(excluded.is_trigger_excluded());
+            assert!(excluded.is_skipped());
+        }
+        assert_eq!(StepSelection::MainReleaseOnly.reason(), "main/release only");
+        assert_eq!(
+            serde_json::to_string(&StepSelection::MainReleaseOnly).unwrap(),
+            "\"main-release-only\""
+        );
     }
 
     #[test]

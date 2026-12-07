@@ -4,19 +4,55 @@ use hgl_ai_proto::build::StepSelection as Selection;
 use hgl_ai_proto::check_head;
 
 use crate::exec::{Executor, Workspace};
-use crate::recipe::{Need, Step};
+use crate::recipe::{Need, Step, StepTrigger};
 
-/// What started the build. Only a pull request with a usable base can omit steps.
+/// What started the build.
 #[derive(Debug, Clone, Default)]
 pub enum Trigger {
+    /// A build of the default branch (`main`) with no pull-request head, or an
+    /// unconstrained run. Runs every step, including `on = ["main", ...]`.
     #[default]
     Full,
+    /// A pull-request build. Steps restricted away from pull requests (`on = ["main", "release"]`)
+    /// are skipped; when `full` is false, `paths` filters are evaluated against `base`.
     PullRequest {
         base: Option<String>,
+        full: bool,
     },
     ReleaseTag,
     WorkflowDispatch,
     Nightly,
+}
+
+fn trigger_matches(on: &[StepTrigger], trigger: &Trigger) -> bool {
+    on.iter().any(|t| {
+        matches!(
+            (t, trigger),
+            (StepTrigger::Main, Trigger::Full)
+                | (StepTrigger::Release, Trigger::ReleaseTag)
+                | (StepTrigger::PullRequest, Trigger::PullRequest { .. })
+                | (StepTrigger::WorkflowDispatch, Trigger::WorkflowDispatch)
+                | (StepTrigger::Nightly, Trigger::Nightly)
+        )
+    })
+}
+
+fn trigger_skip_selection(on: &[StepTrigger]) -> Selection {
+    let has_main = on.contains(&StepTrigger::Main);
+    let has_release = on.contains(&StepTrigger::Release);
+    let only_main_release = on
+        .iter()
+        .all(|t| matches!(t, StepTrigger::Main | StepTrigger::Release));
+    if only_main_release {
+        match (has_main, has_release) {
+            (true, true) => Selection::MainReleaseOnly,
+            (true, false) => Selection::MainOnly,
+            (false, true) => Selection::ReleaseOnly,
+            (false, false) => Selection::TriggerMismatch,
+        }
+    } else {
+        Selection::TriggerMismatch
+    }
 }
 
 /// Compare the prepared checkout with its exact base. Resolve HEAD once so all
@@ -96,13 +132,14 @@ pub(crate) fn plan<'a>(
     steps: Vec<&'a Step>,
     trigger: &Trigger,
 ) -> Vec<(&'a Step, Option<Selection>)> {
-    if steps.iter().all(|s| s.paths.is_none()) {
+    if steps.iter().all(|s| s.paths.is_none() && s.on.is_none()) {
         return steps.into_iter().map(|step| (step, None)).collect();
     }
     let comparison = match trigger {
-        Trigger::PullRequest { base: Some(base) } => {
-            comparison_head(exec, ws, base).map(|head| (base.as_str(), head))
-        }
+        Trigger::PullRequest {
+            base: Some(base),
+            full: false,
+        } => comparison_head(exec, ws, base).map(|head| (base.as_str(), head)),
         _ => None,
     };
     let comparison = comparison
@@ -110,21 +147,28 @@ pub(crate) fn plan<'a>(
         .map(|(base, head)| (*base, head.as_str()));
 
     // A selected step can require any earlier step in the plan, including one
-    // that would otherwise be omitted by its own path filter.
+    // that would otherwise be omitted by its own path filter. Trigger exclusions
+    // (`on`) are never bypassed by downstream dependencies.
     let mut needed = BTreeSet::new();
     let mut plan = Vec::with_capacity(steps.len());
     for step in steps.into_iter().rev() {
-        let mut selected = step.paths.as_ref().map(|paths| match trigger {
-            Trigger::PullRequest { .. } => compare(exec, ws, comparison, paths),
-            Trigger::Full => Selection::Full,
-            Trigger::ReleaseTag => Selection::ReleaseTag,
-            Trigger::WorkflowDispatch => Selection::WorkflowDispatch,
-            Trigger::Nightly => Selection::Nightly,
-        });
+        let mut selected = if let Some(on) = &step.on
+            && !trigger_matches(on, trigger)
+        {
+            Some(trigger_skip_selection(on))
+        } else {
+            step.paths.as_ref().map(|paths| match trigger {
+                Trigger::PullRequest { full: false, .. } => compare(exec, ws, comparison, paths),
+                Trigger::Full | Trigger::PullRequest { full: true, .. } => Selection::Full,
+                Trigger::ReleaseTag => Selection::ReleaseTag,
+                Trigger::WorkflowDispatch => Selection::WorkflowDispatch,
+                Trigger::Nightly => Selection::Nightly,
+            })
+        };
         if selected == Some(Selection::Unrelated) && needed.contains(&step.name) {
             selected = Some(Selection::Required);
         }
-        if selected != Some(Selection::Unrelated) {
+        if !selected.is_some_and(Selection::is_skipped) {
             needed.extend(step.needs().into_iter().filter_map(|need| match need {
                 Need::Step(dep) => Some(dep),
                 _ => None,
@@ -134,4 +178,249 @@ pub(crate) fn plan<'a>(
     }
     plan.reverse();
     plan
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use hgl_ai_proto::build::Platform;
+
+    use super::*;
+    use crate::exec::{
+        Cancel, CargoPaths, Checkout, HostError, Out, Prep, Probe, StepRun, StepSpec,
+    };
+    use crate::recipe::Recipe;
+
+    struct FakeExec {
+        diff_changed: bool,
+    }
+
+    impl Executor for FakeExec {
+        fn platform(&self) -> Platform {
+            Platform::Linux
+        }
+        fn kind(&self) -> &'static str {
+            "fake"
+        }
+        fn sdk_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn sdk(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn has_tool(&self, _: &str) -> Result<bool, HostError> {
+            Ok(true)
+        }
+        fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
+            unreachable!()
+        }
+        fn fetch_dependencies(
+            &self,
+            _: &Workspace,
+            _: Option<&CargoPaths>,
+            _: &[crate::recipe::Source],
+            _: &Path,
+            _: &Cancel,
+        ) -> Result<Vec<(String, String)>, String> {
+            Ok(Vec::new())
+        }
+        fn run_step(&self, _: &Workspace, _: &StepSpec, _: &Path, _: &Cancel) -> StepRun {
+            unreachable!()
+        }
+        fn collect(
+            &self,
+            _: &Workspace,
+            _: &str,
+            _: &[String],
+            _: &[(String, String)],
+            _: &Path,
+            _: &Cancel,
+        ) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+        fn git(&self, _: &str, args: &[&str]) -> Result<Out, HostError> {
+            if args.contains(&"rev-parse") {
+                return Ok(Out {
+                    ok: true,
+                    code: Some(0),
+                    stdout: format!("{}\n", "b".repeat(40)),
+                    stderr: String::new(),
+                });
+            }
+            if args.contains(&"merge-base") {
+                return Ok(Out {
+                    ok: true,
+                    code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            if args.contains(&"diff") {
+                return Ok(Out {
+                    ok: !self.diff_changed,
+                    code: Some(i32::from(self.diff_changed)),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            unreachable!("unexpected git args: {args:?}")
+        }
+        fn cleanup(&self, _: &Workspace) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn clean_all(&self, _: &BTreeSet<String>) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
+            Ok(Vec::new())
+        }
+        fn cargo_cache_path(&self, slot: &str) -> String {
+            slot.to_string()
+        }
+        fn cargo_cache_size(&self, _: &str) -> Result<u64, HostError> {
+            Ok(0)
+        }
+        fn remove_cargo_cache(&self, _: &str) -> Result<(), HostError> {
+            Ok(())
+        }
+        fn probe(&self, _: &[String]) -> Result<Probe, HostError> {
+            unreachable!()
+        }
+        fn shell(&self, _: &Workspace, _: &[(String, String)]) -> std::io::Result<i32> {
+            unreachable!()
+        }
+    }
+
+    fn ws() -> Workspace {
+        Workspace {
+            src: ".".into(),
+            build: ".".into(),
+            tmp: ".".into(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        }
+    }
+
+    #[test]
+    fn step_on_selector_filters_by_trigger_even_on_full_pr_and_matched_paths() {
+        let recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "prep"
+run = "true"
+paths = ["other/**"]
+[[step]]
+name = "musl"
+run = "true"
+on = ["main", "release"]
+paths = ["crates/**"]
+needs = ["step:prep"]
+[[step]]
+name = "main-only"
+run = "true"
+on = ["main"]
+[[step]]
+name = "release-only"
+run = "true"
+on = ["release"]
+[[step]]
+name = "unit"
+run = "true"
+paths = ["crates/**"]
+"#,
+        )
+        .unwrap();
+        let steps = recipe.plan(Platform::Linux, None).unwrap();
+        let base = "a".repeat(40);
+        let exec = FakeExec { diff_changed: true };
+
+        // PR gate build (paths match crates/**): musl, main-only, release-only are skipped by trigger.
+        let pr = plan(
+            &exec,
+            &ws(),
+            steps.clone(),
+            &Trigger::PullRequest {
+                base: Some(base.clone()),
+                full: false,
+            },
+        );
+        assert_eq!(pr[0].1, Some(Selection::Matched));
+        assert_eq!(pr[1].1, Some(Selection::MainReleaseOnly));
+        assert_eq!(pr[2].1, Some(Selection::MainOnly));
+        assert_eq!(pr[3].1, Some(Selection::ReleaseOnly));
+        assert_eq!(pr[4].1, Some(Selection::Matched));
+
+        // Full PR gate build: still skips main/release-only steps, while unit gets Full.
+        let full_pr = plan(
+            &exec,
+            &ws(),
+            steps.clone(),
+            &Trigger::PullRequest {
+                base: Some(base),
+                full: true,
+            },
+        );
+        assert_eq!(full_pr[1].1, Some(Selection::MainReleaseOnly));
+        assert_eq!(full_pr[2].1, Some(Selection::MainOnly));
+        assert_eq!(full_pr[3].1, Some(Selection::ReleaseOnly));
+        assert_eq!(full_pr[4].1, Some(Selection::Full));
+
+        // Main build (Trigger::Full): musl and main-only run; release-only is skipped.
+        let main = plan(&exec, &ws(), steps.clone(), &Trigger::Full);
+        assert_eq!(main[1].1, Some(Selection::Full));
+        assert_eq!(main[2].1, None);
+        assert_eq!(main[3].1, Some(Selection::ReleaseOnly));
+        assert_eq!(main[4].1, Some(Selection::Full));
+
+        // Release build: musl and release-only run; main-only is skipped.
+        let rel = plan(&exec, &ws(), steps, &Trigger::ReleaseTag);
+        assert_eq!(rel[1].1, Some(Selection::ReleaseTag));
+        assert_eq!(rel[2].1, Some(Selection::MainOnly));
+        assert_eq!(rel[3].1, None);
+        assert_eq!(rel[4].1, Some(Selection::ReleaseTag));
+    }
+
+    #[test]
+    fn trigger_skipped_step_does_not_pull_in_its_own_step_dependencies() {
+        let recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "prep"
+run = "true"
+paths = ["tools/**"]
+[[step]]
+name = "musl"
+run = "true"
+on = ["main", "release"]
+needs = ["step:prep"]
+[[step]]
+name = "downstream"
+run = "true"
+needs = ["step:musl"]
+"#,
+        )
+        .unwrap();
+        let steps = recipe.plan(Platform::Linux, None).unwrap();
+        let planned = plan(
+            &FakeExec {
+                diff_changed: false,
+            },
+            &ws(),
+            steps,
+            &Trigger::PullRequest {
+                base: Some("a".repeat(40)),
+                full: false,
+            },
+        );
+        // `musl` stays MainReleaseOnly even though `downstream` needs it, and `prep` stays
+        // `Unrelated` because `musl` was skipped by trigger.
+        assert_eq!(planned[0].1, Some(Selection::Unrelated));
+        assert_eq!(planned[1].1, Some(Selection::MainReleaseOnly));
+        assert_eq!(planned[2].1, None);
+    }
 }
