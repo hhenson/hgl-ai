@@ -544,6 +544,44 @@ impl crate::guard::LeaseCheck for LandLock {
     }
 }
 
+impl crate::release::ReleaseLock for LandLock {
+    async fn release(self) {
+        LandLock::release(self).await
+    }
+}
+
+/// Hub lock acquirer backed by [`LandLock`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HubLocks;
+
+impl crate::release::LockAcquire for HubLocks {
+    type Lock = LandLock;
+
+    async fn acquire_landing(
+        &self,
+        bus: &Bus,
+        s: &Settings,
+        repo: &str,
+        what: &str,
+        wait: Duration,
+    ) -> Result<LandLock> {
+        let who = holder(s, what);
+        LandLock::acquire(bus, repo, &who, wait).await
+    }
+
+    async fn acquire_named(
+        &self,
+        bus: &Bus,
+        s: &Settings,
+        name: &str,
+        what: &str,
+        wait: Duration,
+    ) -> Result<LandLock> {
+        let who = holder(s, what);
+        LandLock::acquire_named(bus, name, &who, wait).await
+    }
+}
+
 /// [`epoch_key`] of a `landing.<repo>.` prefix.
 fn epoch_key_of(prefix: &str) -> String {
     format!("{prefix}{EPOCH}")

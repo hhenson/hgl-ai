@@ -7,8 +7,11 @@ use tokio::io::AsyncReadExt;
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_gh::{
-    Error, Settings, bump,
+    Error, Settings, bot_request, bump,
     exec::{Gh, GhCli, GhLaunch, ReadOnly},
+    guard::Checked,
+    lock::HubLocks,
+    progress::HubProgress,
     release,
 };
 
@@ -104,17 +107,23 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             plan: options,
             interval: std::time::Duration::from_secs(30),
         };
-        let result = Box::pin(bump::execute(
-            &gh,
-            &fleet,
-            &settings,
-            &bus,
-            execution,
+        let hooks = bump::Hooks::new(
+            &HubLocks,
+            &HubProgress,
+            async |guard, pr, head| {
+                let checked = Checked::new(&gh, guard);
+                bot_request::request(&checked, &settings, &bus, &repo, pr, head)
+                    .await
+                    .map(|_| ())
+            },
             async |pr, head| {
                 land_bump(&binary, &config, &repo, pr, head)
                     .await
                     .map_err(|e| *e)
             },
+        );
+        let result = Box::pin(bump::execute(
+            &gh, &fleet, &settings, &bus, execution, hooks,
         ))
         .await
         .map_err(lift)?;

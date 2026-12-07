@@ -3511,11 +3511,34 @@ esac
         interval: Duration::from_millis(10),
     };
 
+    async fn run_bump<G: crate::exec::Gh>(
+        gh: &G,
+        fleet: &G,
+        s: &crate::Settings,
+        bus: &Bus,
+        opts: crate::bump::Execution<'_>,
+        land: impl AsyncFn(u64, &str) -> Result<bool>,
+    ) -> Result<crate::bump::Report> {
+        let repo = opts.plan.repo;
+        let hooks = crate::bump::Hooks::new(
+            &crate::lock::HubLocks,
+            &crate::progress::HubProgress,
+            async |guard, pr, head| {
+                let checked = crate::guard::Checked::new(gh, guard);
+                crate::bot_request::request(&checked, s, bus, repo, pr, head)
+                    .await
+                    .map(|_| ())
+            },
+            land,
+        );
+        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+    }
+
     // 2a. Cross-host and unbound explicit owner/fleet tokens are refused at `bump::execute` entry
     // with zero gh calls.
     std::fs::write(&log_path, "").unwrap();
     assert!(matches!(
-        crate::bump::execute(
+        run_bump(
             &pub_owner_gh,
             &ent_fleet_gh,
             &s,
@@ -3529,7 +3552,7 @@ esac
     let mut unbound_owner = base_cli.clone();
     unbound_owner.token = Some("release-ent-owner-tok".into());
     assert!(matches!(
-        crate::bump::execute(
+        run_bump(
             &unbound_owner,
             &ent_fleet_gh,
             &s,
@@ -3543,7 +3566,7 @@ esac
     let mut unbound_fleet = base_cli.clone();
     unbound_fleet.token = Some("release-ent-fleet-tok".into());
     assert!(matches!(
-        crate::bump::execute(
+        run_bump(
             &ent_owner_gh,
             &unbound_fleet,
             &s,
@@ -3555,7 +3578,7 @@ esac
         Err(Error::Auth(_))
     ));
     assert!(matches!(
-        crate::bump::execute(
+        run_bump(
             &ent_owner_gh,
             &pub_owner_gh,
             &s,
@@ -3622,7 +3645,7 @@ esac
         .build_update("bump.beta", prior_unfinished.to_string().as_bytes(), 0)
         .await
         .unwrap();
-    let unfin_err = crate::bump::execute(
+    let unfin_err = run_bump(
         &ent_owner_gh,
         &ent_fleet_gh,
         &s,
@@ -3644,7 +3667,7 @@ esac
 
     // 2b. Non-GitHub profile is refused at `bump::execute` entry with zero gh calls.
     assert!(matches!(
-        crate::bump::execute(
+        run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s,
@@ -3662,7 +3685,7 @@ esac
 
     // 2c. Full production enterprise entry path runs owner(), fleet /user, main_head, plan_snapshot,
     // preflight, prepare, await_landing, and bot_request::request all on forge-ent.example.test.
-    let err = crate::bump::execute(
+    let err = run_bump(
         &ent_owner_gh,
         &ent_fleet_gh,
         &s,
@@ -3790,7 +3813,7 @@ flow="workflow-pr"
             .resolved_repos
             .insert("tap-other".into(), tap_resolved);
         std::fs::write(&log_path, "").unwrap();
-        let err = crate::bump::execute(
+        let err = run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s_tap,
@@ -4100,9 +4123,32 @@ esac
         .clone()
         .with_host_token("forge-ent.example.test", "release-ent-fleet-tok");
 
+    async fn run_bump<G: crate::exec::Gh>(
+        gh: &G,
+        fleet: &G,
+        s: &crate::Settings,
+        bus: &Bus,
+        opts: crate::bump::Execution<'_>,
+        land: impl AsyncFn(u64, &str) -> Result<bool>,
+    ) -> Result<crate::bump::Report> {
+        let repo = opts.plan.repo;
+        let hooks = crate::bump::Hooks::new(
+            &crate::lock::HubLocks,
+            &crate::progress::HubProgress,
+            async |guard, pr, head| {
+                let checked = crate::guard::Checked::new(gh, guard);
+                crate::bot_request::request(&checked, s, bus, repo, pr, head)
+                    .await
+                    .map(|_| ())
+            },
+            land,
+        );
+        Box::pin(crate::bump::execute(gh, fleet, s, bus, opts, hooks)).await
+    }
+
     // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop
     // before landing the bump PR.
-    let err = crate::bump::execute(
+    let err = run_bump(
         &ent_owner_gh,
         &ent_fleet_gh,
         &s,
@@ -4169,7 +4215,7 @@ esac
             .insert("tap-other".into(), tap_resolved.clone());
         std::fs::write(&log_path, "").unwrap();
         let land_calls = AtomicUsize::new(0);
-        let err = crate::bump::execute(
+        let err = run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s_mut,
@@ -4248,7 +4294,7 @@ branch="{ok_branch}"
             panic!("expected release sources");
         };
         let land_calls = AtomicUsize::new(0);
-        let err = crate::bump::execute(
+        let err = run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s,
@@ -4331,7 +4377,7 @@ branch="{ok_branch}"
             .resolved_repos
             .insert("tap-other".into(), tap_resolved.clone());
         std::fs::write(&log_path, "").unwrap();
-        let err = crate::bump::execute(
+        let err = run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s_mut,
@@ -4384,7 +4430,7 @@ branch="{ok_branch}"
     )
     .unwrap();
     std::fs::write(&log_path, "").unwrap();
-    let err = crate::bump::execute(
+    let err = run_bump(
         &ent_owner_gh,
         &ent_fleet_gh,
         &s,
@@ -4449,7 +4495,7 @@ branch="{bad_branch}"
 
         // Resumed post-landing / pre-tag path: reject before setting tag_intent or pushing tag.
         std::fs::write(&log_path, "").unwrap();
-        let err = crate::bump::execute(
+        let err = run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s,
@@ -4494,7 +4540,7 @@ branch="{bad_branch}"
         std::fs::write(&main_sha_path, MAIN).unwrap();
         std::fs::write(&release_json_path, content_blob(&lock_release_toml)).unwrap();
         std::fs::write(&log_path, "").unwrap();
-        let err = crate::bump::execute(
+        let err = run_bump(
             &ent_owner_gh,
             &ent_fleet_gh,
             &s,

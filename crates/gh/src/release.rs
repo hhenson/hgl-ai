@@ -1,5 +1,5 @@
 //! `gh release watch SHA`: hold the repository's landing lock (the hub lease of
-//! [`crate::lock`]) while every workflow run on the commit (of one event, `push` by default)
+//! [`LockAcquire`]) while every workflow run on the commit (of one event, `push` by default)
 //! finishes, so `main` does not move under a release. Prints each run and the jobs of the
 //! release workflows; the last line is `ALL GREEN on <sha8>` or `NOT ALL GREEN on <sha8>`.
 
@@ -9,8 +9,38 @@ use hgl_ai_bus::Bus;
 use serde_json::Value;
 
 use crate::exec::{self, Gh};
-use crate::lock::{LandLock, holder};
+use crate::guard::LeaseCheck;
 use crate::{Result, Settings, invalid, short};
+
+/// A held hub lock that confirms its lease before writes and releases cleanly when done.
+pub trait ReleaseLock: LeaseCheck {
+    fn release(self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+/// Acquires hub locks for release flows (`release watch`, `bump execute`).
+pub trait LockAcquire {
+    type Lock: ReleaseLock;
+
+    /// Take the repository's landing lock (`lock.land.<repo>`).
+    fn acquire_landing<'a>(
+        &'a self,
+        bus: &'a Bus,
+        s: &'a Settings,
+        repo: &'a str,
+        what: &'a str,
+        wait: Duration,
+    ) -> impl std::future::Future<Output = Result<Self::Lock>> + Send + 'a;
+
+    /// Take a named hub lease with the same renewal and ownership checks.
+    fn acquire_named<'a>(
+        &'a self,
+        bus: &'a Bus,
+        s: &'a Settings,
+        name: &'a str,
+        what: &'a str,
+        wait: Duration,
+    ) -> impl std::future::Future<Output = Result<Self::Lock>> + Send + 'a;
+}
 
 mod config;
 pub use config::{Config, Entry, config_key, import_config, load, plan};
@@ -146,10 +176,11 @@ pub struct WatchOpts {
 
 /// Watch the runs on `sha`, under the landing lock unless a dry run; the report and
 /// whether all are green.
-pub async fn watch<G: Gh>(
+pub async fn watch<G: Gh, L: LockAcquire>(
     gh: &G,
     s: &Settings,
     bus: Option<&Bus>,
+    locks: &L,
     sha: &str,
     o: &WatchOpts,
 ) -> Result<(String, bool)> {
@@ -157,8 +188,12 @@ pub async fn watch<G: Gh>(
     let lock = match bus {
         _ if o.dry_run => None,
         Some(bus) => {
-            let who = holder(s, &format!("release watch {}", short(sha)));
-            Some(LandLock::acquire(bus, &o.repo, &who, o.lock_wait).await?)
+            let what = format!("release watch {}", short(sha));
+            Some(
+                locks
+                    .acquire_landing(bus, s, &o.repo, &what, o.lock_wait)
+                    .await?,
+            )
         }
         None => return Err(invalid("release watch takes the landing lock on the hub")),
     };
@@ -259,5 +294,87 @@ mod tests {
             render_jobs(&j),
             "  job bundle: success\n  job publish: queued\n"
         );
+    }
+
+    #[tokio::test]
+    async fn watch_dry_run_skips_lock_and_non_dry_run_requires_bus() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingLocks(AtomicUsize);
+        struct DummyLock;
+
+        impl LeaseCheck for DummyLock {
+            fn confirm<'a>(
+                &'a self,
+                _before: &'a str,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        impl ReleaseLock for DummyLock {
+            async fn release(self) {}
+        }
+
+        impl LockAcquire for CountingLocks {
+            type Lock = DummyLock;
+
+            async fn acquire_landing<'a>(
+                &'a self,
+                _bus: &'a Bus,
+                _s: &'a Settings,
+                _repo: &'a str,
+                _what: &'a str,
+                _wait: Duration,
+            ) -> Result<DummyLock> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(DummyLock)
+            }
+
+            async fn acquire_named<'a>(
+                &'a self,
+                _bus: &'a Bus,
+                _s: &'a Settings,
+                _name: &'a str,
+                _what: &'a str,
+                _wait: Duration,
+            ) -> Result<DummyLock> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(DummyLock)
+            }
+        }
+
+        let s = settings();
+        let sha = "a".repeat(40);
+        let locks = CountingLocks(AtomicUsize::new(0));
+        let gh = crate::exec::ReadOnly(
+            crate::exec::fake::FakeGh::default()
+                .on(
+                    "actions/runs?",
+                    &crate::testutil::fixture("runs-green.json"),
+                )
+                .on("jobs?", r#"{"jobs":[]}"#),
+        );
+        let mut opts = WatchOpts {
+            repo: "hgl-ai".into(),
+            event: "push".into(),
+            timeout: Duration::from_secs(10),
+            interval: Duration::from_secs(1),
+            lock_wait: Duration::ZERO,
+            dry_run: true,
+        };
+        let (report, green) = watch(&gh, &s, None, &locks, &sha, &opts).await.unwrap();
+        assert!(green, "{report}");
+        assert!(report.contains("ALL GREEN on aaaaaaaa"), "{report}");
+        assert_eq!(locks.0.load(Ordering::SeqCst), 0);
+
+        opts.dry_run = false;
+        let err = watch(&gh, &s, None, &locks, &sha, &opts)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("landing lock on the hub"), "{err}");
+        assert_eq!(locks.0.load(Ordering::SeqCst), 0);
     }
 }

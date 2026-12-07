@@ -647,7 +647,15 @@ pub(crate) async fn for_landing_with_forge<F: Forge>(
         let full = s.full(repo);
         if latest.head_is_on(&full)
             && current.base_repo.eq_ignore_ascii_case(&full)
-            && crate::bump::recorded_landing(bus, repo, &latest, main).await?
+            && crate::bump::recorded_landing(
+                bus,
+                repo,
+                latest.number,
+                &latest.head,
+                &latest.branch,
+                main,
+            )
+            .await?
         {
             return Ok(LandingTier::RecordedBump);
         }
