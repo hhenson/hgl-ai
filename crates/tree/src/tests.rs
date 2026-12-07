@@ -53,6 +53,23 @@ fn implement(title: &str) -> Create {
     }
 }
 
+fn read_only_go_cache(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let leaf = root.join("cache/download/example.com/module/@v");
+    std::fs::create_dir_all(&leaf).unwrap();
+    let file = leaf.join("v1.0.0.mod");
+    std::fs::write(&file, "module example.com/module\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let mut dir = leaf.as_path();
+    loop {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if dir == root {
+            break;
+        }
+        dir = dir.parent().unwrap();
+    }
+}
+
 #[test]
 fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let e = env();
@@ -411,6 +428,44 @@ fn clean_removal_frees_everything() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn removal_deletes_read_only_go_caches_without_following_links() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(10), &implement("Read-only caches"))
+        .unwrap();
+    let outside = e.root.join("outside-read-only");
+    std::fs::create_dir(&outside).unwrap();
+    let outside_file = outside.join("kept");
+    std::fs::write(&outside_file, "keep me").unwrap();
+    std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::create_dir(c.dir.join("go-mod-cache")).unwrap();
+    std::os::unix::fs::symlink(&outside, c.dir.join("go-mod-cache/external")).unwrap();
+    read_only_go_cache(&c.dir.join("go-mod-cache"));
+    read_only_go_cache(&c.dir.join("src/tmp/go-mod-cache"));
+
+    e.trees.remove(&seat("w1"), &task(10), false).unwrap();
+
+    assert!(!c.dir.exists());
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        std::fs::metadata(&outside_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o400
+    );
+    assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "keep me");
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
@@ -3052,6 +3107,19 @@ fn a_merged_clean_tree_is_removed_with_its_branch() {
     assert!(!list.contains("demo-90"), "{list}");
 }
 
+#[test]
+fn clean_removal_deletes_read_only_go_caches_in_bridge_directories() {
+    let e = env();
+    let (dir, h) = pushed_tree(&e, 146);
+    read_only_go_cache(&dir.join("tmp/go-mod-cache"));
+    read_only_go_cache(&dir.join("build/go-mod-cache"));
+
+    let r = clean(&e, &dir, &merged_with(&h, &h));
+
+    assert!(matches!(r, Clean::Removed(..)), "{r:?}");
+    assert!(!dir.exists());
+}
+
 /// Amendment 2: a superseded head goes too, when it is an ancestor of the merged pull
 /// request's final head (fetched as `refs/pull/12/head`); a head that is not stays.
 #[test]
@@ -3267,6 +3335,7 @@ fn anything_that_could_be_lost_keeps_the_tree() {
         let r = clean(&e, &dir, &gh);
         if let Ok(m) = std::fs::symlink_metadata(dir.join("src/locked")) {
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(m.permissions().mode() & 0o777, 0, "clean-keep changed it");
             let mut p = m.permissions();
             p.set_mode(0o755);
             std::fs::set_permissions(dir.join("src/locked"), p).unwrap();
