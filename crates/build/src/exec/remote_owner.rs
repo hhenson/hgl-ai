@@ -202,14 +202,53 @@ const POSIX_HIGHEST_FN: &str = r#"hgl_hi() {
 
 /// Compact Python helper for a recorded POSIX wrapper to drain leftovers of its own
 /// session (`sid = $$`) after its payload exits, keeping itself alive until done.
-const POSIX_SELF_DRAIN_PY: &str = r#"import os,signal,subprocess,sys,time
+/// Uses `/proc` on Linux and `libproc` on macOS (avoiding setuid `/bin/ps`, which fails
+/// inside Seatbelt profiles, hgl-ai#407), falling back to `ps` on other POSIX systems.
+const POSIX_SELF_DRAIN_PY: &str = r#"import os,signal,sys,time
 sid,me,g=int(sys.argv[1]),os.getpid(),float(sys.argv[2])
-def gs(p):
- try:return os.getsid(p)
- except OSError:return -1
+DAR=sys.platform=="darwin"
+if DAR:
+ import ctypes,struct
+ LP=ctypes.CDLL(None)
+ LP.proc_listallpids.argtypes=[ctypes.c_void_p,ctypes.c_int];LP.proc_listallpids.restype=ctypes.c_int
+ LP.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];LP.proc_pidinfo.restype=ctypes.c_int
+def pids():
+ if os.path.exists("/proc"):
+  return [int(n) for n in os.listdir("/proc") if n.isdigit()]
+ if DAR:
+  n=LP.proc_listallpids(None,0)
+  if n<=0:return []
+  cap=max(n+64,1024)
+  while True:
+   b=(ctypes.c_int*cap)();k=LP.proc_listallpids(b,cap*4)
+   if k<=0:return []
+   if k<cap or cap>=65536:return [p for p in b[:min(k,cap)] if p>0]
+   cap=min(cap*2,65536)
+ import subprocess
+ o=subprocess.check_output(["ps","-axo","pid=,stat="],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace")
+ return [int(a[0]) for l in o.splitlines() for a in [l.split()] if len(a)>1 and not a[1].startswith("Z") and a[0].isdigit()]
+def alive(p):
+ if os.path.exists("/proc"):
+  try:
+   with open("/proc/%d/stat"%p,"r") as f:s=f.read()
+   i=s.rfind(")")
+   return i>=0 and s[i+2:].split(None,1)[0] not in ("Z","X")
+  except OSError:return False
+ if DAR:
+  b=ctypes.create_string_buffer(136)
+  if LP.proc_pidinfo(p,3,1,b,136)!=136:return False
+  st,pid=struct.unpack_from("=I4xI",b,4)
+  return pid==p and st!=5
+ return True
 def ms():
- o=subprocess.check_output(['ps','-axo','pid=,stat='],env=dict(os.environ,LC_ALL='C'),stderr=subprocess.DEVNULL).decode('utf-8','replace')
- return [int(a[0]) for l in o.splitlines() for a in [l.split()] if len(a)>1 and not a[1].startswith('Z') and int(a[0]) not in (1,me,sid) and gs(int(a[0]))==sid]
+ r=[]
+ for p in pids():
+  if p<=1 or p==me or p==sid:continue
+  try:
+   if os.getsid(p)!=sid:continue
+  except OSError:continue
+  if alive(p):r.append(p)
+ return r
 t=ms()
 if t:
  for p in t:
@@ -227,82 +266,107 @@ if t:
 /// Full Python helper for external kill / takeover of a recorded POSIX session: signals a
 /// process only on proof (the recorded leader still lives with its start token, or on
 /// Linux the process carries `HGL_AI_RECORD=<nonce>`). Freezes a live leader before
-/// draining non-leader members, then kills the leader last.
-const POSIX_SESSION_KILL_PY: &str = r#"import os,signal,subprocess,sys,time
-sid=int(sys.argv[1])
-leader=sys.argv[2]
-nonce=sys.argv[3]
-grace=float(sys.argv[4])
-me=os.getpid()
+/// draining non-leader members, then kills the leader last. Uses `/proc` on Linux and
+/// `libproc` on macOS (avoiding setuid `/bin/ps` under Seatbelt, hgl-ai#407).
+const POSIX_SESSION_KILL_PY: &str = r#"import os,signal,sys,time
+sid,leader,nonce,grace,me=int(sys.argv[1]),sys.argv[2],sys.argv[3],float(sys.argv[4]),os.getpid()
 if sid<=1 or len(nonce)!=32:
- print("killed=0"); sys.exit(0)
+ print("killed=0");sys.exit(0)
 needle=("HGL_AI_RECORD="+nonce).encode("ascii")
+DAR=sys.platform=="darwin"
+if DAR:
+ import ctypes,struct
+ LP=ctypes.CDLL(None)
+ LP.proc_listallpids.argtypes=[ctypes.c_void_p,ctypes.c_int];LP.proc_listallpids.restype=ctypes.c_int
+ LP.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];LP.proc_pidinfo.restype=ctypes.c_int
 def token(p):
  if os.path.exists("/proc"):
   try:
-   with open("/proc/%d/stat"%p,"r") as f: s=f.read()
+   with open("/proc/%d/stat"%p,"r") as f:s=f.read()
    i=s.rfind(")")
-   if i<0: return None
+   if i<0:return None
    a=s[i+2:].split()
-   if not a or a[0]=="Z": return None
+   if not a or a[0] in ("Z","X"):return None
    return "p:"+a[19]
-  except OSError: return None
- try:
-  o=subprocess.check_output(["ps","-o","stat=,lstart=","-p",str(p)],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace").strip()
- except Exception: return None
- if not o: return None
+  except OSError:return None
+ if DAR:
+  b=ctypes.create_string_buffer(136)
+  if LP.proc_pidinfo(p,3,1,b,136)!=136:return None
+  st,pid=struct.unpack_from("=I4xI",b,4)
+  if pid!=p or st==5:return None
+  u=ctypes.create_string_buffer(56)
+  if LP.proc_pidinfo(p,17,0,u,56)!=56:return None
+  return "u:%d"%struct.unpack_from("=Q",u,16)[0]
+ import subprocess
+ try:o=subprocess.check_output(["ps","-o","stat=,lstart=","-p",str(p)],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace").strip()
+ except Exception:return None
+ if not o:return None
  a=o.split(None,1)
- if len(a)<2 or a[0].startswith("Z"): return None
- return "l:"+a[1].strip()
-def lives(): return bool(leader) and token(sid)==leader
+ return None if len(a)<2 or a[0].startswith("Z") else "l:"+a[1].strip()
+def lives():return bool(leader) and token(sid)==leader
 def carries(p):
  try:
-  with open("/proc/%d/environ"%p,"rb") as f: return needle in f.read().split(b"\0")
- except OSError: return False
-def ps_pids():
- try:
-  o=subprocess.check_output(["ps","-axo","pid=,stat="],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace")
- except Exception: return []
- r=[]
- for l in o.splitlines():
-  a=l.split()
-  if len(a)>=2 and not a[1].startswith("Z"):
-   try:
-    p=int(a[0])
-    if p>1 and p!=me: r.append(p)
-   except ValueError: pass
- return r
+  with open("/proc/%d/environ"%p,"rb") as f:return needle in f.read().split(b"\0")
+ except OSError:return False
+def pids():
+ if os.path.exists("/proc"):return [int(n) for n in os.listdir("/proc") if n.isdigit()]
+ if DAR:
+  n=LP.proc_listallpids(None,0)
+  if n<=0:return []
+  cap=max(n+64,1024)
+  while True:
+   b=(ctypes.c_int*cap)();k=LP.proc_listallpids(b,cap*4)
+   if k<=0:return []
+   if k<cap or cap>=65536:return [p for p in b[:min(k,cap)] if p>0]
+   cap=min(cap*2,65536)
+ import subprocess
+ try:o=subprocess.check_output(["ps","-axo","pid=,stat="],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace")
+ except Exception:return []
+ return [int(a[0]) for l in o.splitlines() for a in [l.split()] if len(a)>1 and not a[1].startswith("Z") and a[0].isdigit()]
+def alive(p):
+ if os.path.exists("/proc"):
+  try:
+   with open("/proc/%d/stat"%p,"r") as f:s=f.read()
+   i=s.rfind(")")
+   return i>=0 and s[i+2:].split(None,1)[0] not in ("Z","X")
+  except OSError:return False
+ if DAR:
+  b=ctypes.create_string_buffer(136)
+  if LP.proc_pidinfo(p,3,1,b,136)!=136:return False
+  st,pid=struct.unpack_from("=I4xI",b,4)
+  return pid==p and st!=5
+ return True
 def members(ours):
  r=[]
- for p in ps_pids():
-  if p==sid: continue
+ for p in pids():
+  if p<=1 or p==me or p==sid:continue
   try:
-   if os.getsid(p)!=sid: continue
-  except OSError: continue
-  if ours or carries(p): r.append(p)
+   if os.getsid(p)!=sid:continue
+  except OSError:continue
+  if alive(p) and (ours or carries(p)):r.append(p)
  return r
 signalled=set()
 ours=lives()
 if ours:
- try: os.kill(sid,signal.SIGSTOP)
- except OSError: pass
+ try:os.kill(sid,signal.SIGSTOP)
+ except OSError:pass
 ts=members(ours)
 if ts:
  for p in ts:
-  try: os.kill(p,signal.SIGTERM); signalled.add(p)
-  except OSError: pass
+  try:os.kill(p,signal.SIGTERM);signalled.add(p)
+  except OSError:pass
  end=time.monotonic()+grace
- while time.monotonic()<end and members(ours): time.sleep(0.05)
+ while time.monotonic()<end and members(ours):time.sleep(0.05)
  for p in members(ours):
-  try: os.kill(p,signal.SIGKILL); signalled.add(p)
-  except OSError: pass
+  try:os.kill(p,signal.SIGKILL);signalled.add(p)
+  except OSError:pass
  end=time.monotonic()+2.0
- while time.monotonic()<end and members(ours): time.sleep(0.05)
+ while time.monotonic()<end and members(ours):time.sleep(0.05)
 if lives():
- try: os.kill(sid,signal.SIGKILL); signalled.add(sid)
- except OSError: pass
+ try:os.kill(sid,signal.SIGKILL);signalled.add(sid)
+ except OSError:pass
  end=time.monotonic()+2.0
- while time.monotonic()<end and lives(): time.sleep(0.05)
+ while time.monotonic()<end and lives():time.sleep(0.05)
 print("killed=%d"%len(signalled))
 "#;
 
@@ -621,8 +685,11 @@ part=\"$rdir/$4.part\"\n\
 mkdir -p \"$rdir\" || exit 1\n\
 if [ -r \"/proc/$$/stat\" ]; then\n\
   ldr=\"p:$(awk '{{sub(/^.*) /,\"\"); print $20}}' \"/proc/$$/stat\")\"\n\
+elif command -v python3 >/dev/null 2>&1; then\n\
+  ldr=$(python3 -c 'import ctypes,struct,sys\nif sys.platform==\"darwin\":\n l=ctypes.CDLL(None);l.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];l.proc_pidinfo.restype=ctypes.c_int\n u=ctypes.create_string_buffer(56)\n if l.proc_pidinfo(int(sys.argv[1]),17,0,u,56)==56:print(\"u:%d\"%struct.unpack_from(\"=Q\",u,16)[0])\n' \"$$\" 2>/dev/null)\n\
+  [ -n \"$ldr\" ] || ldr=\"l:$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\"\n\
 else\n\
-  ldr=\"l:$(LC_ALL=C ps -o lstart= -p $$ | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\"\n\
+  ldr=\"l:$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\"\n\
 fi\n\
 printf '{{\"nonce\":\"%s\",\"what\":\"%s\",\"owner\":\"%s\",\"container\":{{\"kind\":\"session\",\"sid\":%s,\"leader\":\"%s\"}},\"roots\":%s}}\\n' \"$4\" \"$5\" \"$3\" \"$$\" \"$ldr\" \"$6\" > \"$part\" && mv \"$part\" \"$rec\" || {{ rm -f \"$part\"; exit 1; }}\n\
 hi=$(hgl_hi \"$odir\")\n\

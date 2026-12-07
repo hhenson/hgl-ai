@@ -2490,18 +2490,16 @@ sys.exit(0)
         guards.push(former_pid);
         assert!(pid_alive(former_pid));
 
-        // Capture its real leader token (matching remote_owner's Linux/macOS format).
-        let leader = if Path::new("/proc").is_dir() {
-            let stat = std::fs::read_to_string(format!("/proc/{former_pid}/stat")).unwrap();
-            let rest = &stat[stat.rfind(')').unwrap() + 2..];
-            format!("p:{}", rest.split_whitespace().nth(19).unwrap())
+        // Capture its real leader token via `hgl_ai_cap::procs` (matches `remote_owner`'s
+        // `p:<starttime>` on Linux and `u:<uniqueid>` on macOS without invoking setuid `ps`).
+        let tok = procs::Process::open(former_pid)
+            .unwrap()
+            .start_token()
+            .unwrap();
+        let leader = if cfg!(target_os = "macos") {
+            format!("u:{tok}")
         } else {
-            let out = Command::new("ps")
-                .args(["-o", "lstart=", "-p", &former_pid.to_string()])
-                .env("LC_ALL", "C")
-                .output()
-                .unwrap();
-            format!("l:{}", String::from_utf8_lossy(&out.stdout).trim())
+            format!("p:{tok}")
         };
         std::fs::create_dir_all(w.remote.join("owner")).unwrap();
         std::fs::write(w.remote.join("owner/1.1"), "former\n").unwrap();

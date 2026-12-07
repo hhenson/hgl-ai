@@ -122,6 +122,10 @@ pub struct Lane {
     /// Incoming remote lane waiting for in-flight builds under an adopted same-host
     /// handover marker to drain before promoting to its own lease marker (hgl-ai#779, #1122).
     promoting: AtomicBool,
+    /// Serializes remote owner marker promotion (write lock) against active builds (read
+    /// lock) so `set_owner` + `take_over` never overlaps a build that already left
+    /// `inbox.fetch` (hgl-ai#779, #1122).
+    owner_gate: Arc<tokio::sync::RwLock<()>>,
     /// The handover deadline passed: builds stopped now end `stopped`, not queued again.
     expired: AtomicBool,
     /// How long the last [`QUEUE_WINDOW`] jobs waited to start, in milliseconds, oldest first.
@@ -166,6 +170,7 @@ impl Lane {
             outgoing: Mutex::new(None),
             handed_over: AtomicBool::new(false),
             promoting: AtomicBool::new(false),
+            owner_gate: Arc::new(tokio::sync::RwLock::new(())),
             expired: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
             logs,
@@ -939,53 +944,59 @@ async fn lane_loop(
                 } else if adopted && reachable && lane.outgoing().is_none() {
                     // The same-host outgoing builder has exited: drain any local build
                     // running under the adopted marker, then promote to our own lease
-                    // marker (`owner/<own_locks>.<own_gen>`).
+                    // marker (`owner/<own_locks>.<own_gen>`). Holding `owner_gate`'s write
+                    // lock ensures no build that already returned from `inbox.fetch` runs
+                    // concurrently with `set_owner` / `take_over` / old-generation cleanup.
                     lane.promoting.store(true, Ordering::SeqCst);
-                    if lane.busy.load(Ordering::SeqCst) == 0 {
-                        let cancel = Cancel::default();
-                        let stopping = {
-                            let (c, mut s) = (cancel.clone(), stop.clone());
-                            tokio::spawn(async move {
-                                if s.wait_for(|v| *v).await.is_ok() {
-                                    c.cancel();
-                                }
-                            })
-                        };
-                        let l = lane.clone();
-                        let c = cancel.clone();
-                        let res = blocking(move || {
-                            l.exec.set_owner(own_locks, own_gen)?;
-                            take_over(&l, &c)
+                    let gate = tokio::select! {
+                        g = lane.owner_gate.clone().write_owned() => g,
+                        _ = stop.changed() => break,
+                    };
+                    let cancel = Cancel::default();
+                    let stopping = {
+                        let (c, mut s) = (cancel.clone(), stop.clone());
+                        tokio::spawn(async move {
+                            if s.wait_for(|v| *v).await.is_ok() {
+                                c.cancel();
+                            }
                         })
-                        .await;
-                        stopping.abort();
-                        match res {
-                            Ok(root_gen) => {
-                                if let Some(rg) = root_gen {
-                                    write_remote_owner(&lane.logs, own_locks, own_gen, rg);
-                                }
-                                adopted = false;
-                                lane.cleaned.store(false, Ordering::SeqCst);
-                                lane.promoting.store(false, Ordering::SeqCst);
+                    };
+                    let l = lane.clone();
+                    let c = cancel.clone();
+                    let res = blocking(move || {
+                        l.exec.set_owner(own_locks, own_gen)?;
+                        take_over(&l, &c)
+                    })
+                    .await;
+                    stopping.abort();
+                    match res {
+                        Ok(root_gen) => {
+                            if let Some(rg) = root_gen {
+                                write_remote_owner(&lane.logs, own_locks, own_gen, rg);
                             }
-                            Err(HostError::Unreachable(why)) => {
-                                tracing::warn!(builder = %lane.label, "remote marker promotion deferred (unreachable): {why}");
-                            }
-                            Err(HostError::Failed(_))
-                                if cancel.is_cancelled() || *stop.borrow() =>
-                            {
-                                break;
-                            }
-                            Err(HostError::Failed(why)) => {
-                                let why = hgl_ai_proto::redact::single_line(&why, 300);
-                                tracing::error!(builder = %lane.label, "remote marker promotion failed: {why}; stopping this builder");
-                                *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(why);
-                                let _ = stop_tx.send(true);
-                                break;
-                            }
+                            adopted = false;
+                            let l = lane.clone();
+                            let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
+                            lane.cleaned.store(cleaned, Ordering::SeqCst);
+                            lane.promoting.store(false, Ordering::SeqCst);
+                        }
+                        Err(HostError::Unreachable(why)) => {
+                            tracing::warn!(builder = %lane.label, "remote marker promotion deferred (unreachable): {why}");
+                        }
+                        Err(HostError::Failed(_)) if cancel.is_cancelled() || *stop.borrow() => {
+                            drop(gate);
+                            break;
+                        }
+                        Err(HostError::Failed(why)) => {
+                            let why = hgl_ai_proto::redact::single_line(&why, 300);
+                            tracing::error!(builder = %lane.label, "remote marker promotion failed: {why}; stopping this builder");
+                            *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                            let _ = stop_tx.send(true);
+                            drop(gate);
+                            break;
                         }
                     }
+                    drop(gate);
                 }
                 if !recovered {
                     match abandon_runs(&bus, &lane, &lease).await {
@@ -1280,6 +1291,7 @@ async fn lane_loop(
                 let out = match claim {
                     Claim::Saved(s) => JobOutcome::Publish(s),
                     Claim::Run => {
+                        let _owner_guard = lane.owner_gate.clone().read_owned().await;
                         let at = d.note.created_at.clone();
                         run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
                     }
