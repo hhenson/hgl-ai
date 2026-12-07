@@ -379,7 +379,7 @@ fn clear(
                 // The name is an entry still to be removed: take the next.
                 Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => continue,
                 Err(e) => {
-                    return Err(RemoveError::in_dir(e, parent.to_path_buf(), dir));
+                    return Err(rename_error(e, parent, dir, &path, &st, top));
                 }
                 Ok(()) => return Ok(()),
             }
@@ -390,6 +390,33 @@ fn clear(
     }
     unlinkat(dir, name, AtFlags::REMOVEDIR)
         .map_err(|e| RemoveError::in_dir(e, parent.to_path_buf(), dir))
+}
+
+fn rename_error(
+    errno: rustix::io::Errno,
+    parent: &Path,
+    dir: &impl std::os::fd::AsFd,
+    path: &Path,
+    child: &rustix::fs::Stat,
+    top: &std::os::fd::OwnedFd,
+) -> RemoveError {
+    let euid = unsafe { libc::geteuid() };
+    let dir_uid = rustix::fs::fstat(dir)
+        .map(|st| st.st_uid)
+        .unwrap_or(u32::MAX);
+    if dir_uid != euid {
+        return RemoveError::at(errno, parent.to_path_buf(), dir_uid);
+    }
+    if child.st_uid != euid {
+        return RemoveError::at(errno, path.to_path_buf(), child.st_uid);
+    }
+    let top_uid = rustix::fs::fstat(top)
+        .map(|st| st.st_uid)
+        .unwrap_or(u32::MAX);
+    if top_uid != euid {
+        return RemoveError::at(errno, PathBuf::new(), top_uid);
+    }
+    RemoveError::at(errno, parent.to_path_buf(), dir_uid)
 }
 
 /// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/`, `npm/` and

@@ -534,6 +534,62 @@ fn removal_uses_rootless_podman_for_subordinate_uid_storage() {
     std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
+#[test]
+fn deep_rename_retries_for_subordinate_parent_or_child() {
+    use std::process::Command;
+
+    struct UnshareCleanup(PathBuf);
+    impl Drop for UnshareCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("podman")
+                .args(["unshare", "rm", "-rf", "--"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    for (case, subordinate_parent) in [true, false].into_iter().enumerate() {
+        let e = env();
+        let c = e
+            .trees
+            .create(
+                &seat("w1"),
+                &task(13_630 + case as u64),
+                &implement("Deep rename"),
+            )
+            .unwrap();
+        let _cleanup = UnshareCleanup(c.dir.clone());
+        let mut chain = Vec::new();
+        let mut path = c.dir.join("tmp/deep");
+        for depth in 0..=32 {
+            path.push(format!("d{depth}"));
+            chain.push(path.clone());
+        }
+        std::fs::create_dir_all(&chain[31]).unwrap();
+        let blocked = if subordinate_parent {
+            &chain[30]
+        } else {
+            &chain[31]
+        };
+        let chown = Command::new("podman")
+            .args(["unshare", "chown", "1:1", "--"])
+            .arg(blocked)
+            .output()
+            .unwrap();
+        assert!(
+            chown.status.success(),
+            "{}",
+            String::from_utf8_lossy(&chown.stderr)
+        );
+
+        e.trees
+            .remove(&seat("w1"), &task(13_630 + case as u64), false)
+            .unwrap();
+        assert!(!c.dir.exists(), "subordinate_parent={subordinate_parent}");
+    }
+}
+
 #[test]
 fn dirty_removal_salvages_a_patch() {
     let e = env();
