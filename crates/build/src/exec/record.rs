@@ -18,8 +18,11 @@ use crate::lock::FileLock;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Container {
-    /// A transient slice whose cgroup proves it empty (Linux).
+    /// A transient slice whose cgroup proves it empty (Linux): a step's.
     Slice { name: String },
+    /// A transient scope in `slice`, whose cgroup proves it empty (Linux): any other
+    /// command's.
+    Scope { unit: String, slice: String },
     /// The session the command leads; `None` until it started.
     Session { sid: Option<u32> },
 }

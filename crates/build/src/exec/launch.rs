@@ -100,9 +100,15 @@ impl Launcher {
         };
         let nonce = new_nonce()?;
         let container = match r.method {
-            Method::Scope => Container::Slice {
+            // A step may start caps of its own, which join its slice; other commands
+            // start none and take a scope, at the cost of one `systemd-run`.
+            Method::Scope if what == "step" => Container::Slice {
                 name: container::record_slice(&nonce),
             },
+            Method::Scope => {
+                let (unit, slice) = container::record_scope(&nonce);
+                Container::Scope { unit, slice }
+            }
             Method::Rlimit => Container::Session { sid: None },
         };
         let held = r.records.create(Record {
@@ -134,16 +140,19 @@ impl Launcher {
                 continue;
             };
             match &record.container {
-                Container::Slice { name } => {
-                    let members = container::slice_members(name).map_or(0, |m| m.len());
-                    let (empty, _) = container::empty_slice(name, GRACE);
-                    container::stop_slice(name);
+                Container::Slice { .. } | Container::Scope { .. } => {
+                    let (slice, unit) = cgroup_of(&record.container);
+                    let members = container::members(slice, unit).map_or(0, |m| m.len());
+                    let (empty, _) = container::empty(slice, unit, GRACE);
+                    if unit.is_none() {
+                        container::stop_slice(slice);
+                    }
                     s.killed += members;
                     if empty {
                         s.proven += 1;
                         dead.remove()?;
                     } else {
-                        tracing::warn!(what = %record.what, slice = %name, "a former holder's command does not stop; its roots are replaced");
+                        tracing::warn!(what = %record.what, slice = %slice, "a former holder's command does not stop; its roots are replaced");
                         s.unproven.push(Some(record.roots.clone()));
                     }
                 }
@@ -158,6 +167,15 @@ impl Launcher {
         }
         s.live = r.records.live()?;
         Ok(s)
+    }
+}
+
+/// The slice of a cgroup container, and its scope unless it is the slice itself.
+fn cgroup_of(c: &Container) -> (&str, Option<&str>) {
+    match c {
+        Container::Slice { name } => (name, None),
+        Container::Scope { unit, slice } => (slice, Some(unit)),
+        Container::Session { .. } => ("", None),
     }
 }
 
@@ -424,6 +442,9 @@ impl Launch {
                 let cap = cap.method(*method);
                 match &held.record().container {
                     Container::Slice { name } => cap.container_slice(name.clone()),
+                    Container::Scope { unit, slice } => {
+                        cap.container_scope(unit.clone(), slice.clone())
+                    }
                     Container::Session { .. } => cap.new_session(),
                 }
             }
@@ -449,15 +470,17 @@ impl Launch {
         };
         let record = held.record().clone();
         let removed = match &record.container {
-            Container::Slice { name } => {
-                let (empty, held_some) = container::empty_slice(name, GRACE);
-                if held_some {
-                    container::stop_slice(name);
+            Container::Slice { .. } | Container::Scope { .. } => {
+                let (slice, unit) = cgroup_of(&record.container);
+                let (empty, _) = container::empty(slice, unit, GRACE);
+                if unit.is_none() {
+                    // `systemd-run` made the step's slice; it is stopped with it.
+                    container::stop_slice(slice);
                 }
                 if empty {
                     held.remove()
                 } else {
-                    tracing::warn!(what = %record.what, slice = %name, "a command's leftovers do not stop; its record stays");
+                    tracing::warn!(what = %record.what, slice = %slice, "a command's leftovers do not stop; its record stays");
                     Ok(())
                 }
             }

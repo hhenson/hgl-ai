@@ -2,10 +2,12 @@
 //! command's descendants once it exits, and how its owner, or a successor, finds and
 //! signals them.
 //!
-//! - A transient slice ([`Method::Scope`](crate::Method::Scope), Linux): the command's
-//!   scope and every cap started inside it ([`SLICE_ENV`](crate::SLICE_ENV)) join it, and
-//!   its cgroup lists every descendant. An empty cgroup proves that none is left. The
-//!   slice's name holds the command's nonce, so no other command has it.
+//! - A transient scope or slice ([`Method::Scope`](crate::Method::Scope), Linux), whose
+//!   cgroup lists every descendant: an empty cgroup proves that none is left. Its name
+//!   holds the command's nonce, so no other command has it. A step gets a slice of its
+//!   own ([`record_slice`]), which every cap started inside it joins
+//!   ([`SLICE_ENV`](crate::SLICE_ENV)); other commands, which start no caps, a scope
+//!   ([`record_scope`]), which costs one `systemd-run` and nothing more.
 //! - A session ([`Method::Rlimit`](crate::Method::Rlimit), macOS): the command leads a
 //!   session of its own. A descendant can leave it and clear its environment, so nothing
 //!   proves a session empty. A process is signalled only when it is in the session and
@@ -31,16 +33,33 @@ pub fn valid_nonce(nonce: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The slice of the recorded command `nonce`: below the slice this process's caps join
-/// ([`SLICE_ENV`](crate::SLICE_ENV), a turn's), else below `app.slice`. A dash in a slice
-/// name is a level of the hierarchy.
-pub fn record_slice(nonce: &str) -> String {
-    let parent = std::env::var(crate::SLICE_ENV)
+/// The slice this process's caps join: [`SLICE_ENV`](crate::SLICE_ENV) (a turn's), else
+/// `app.slice`, where `systemd-run --user` puts them by default.
+fn parent_slice() -> String {
+    std::env::var(crate::SLICE_ENV)
         .ok()
         .filter(|s| crate::valid_slice(s))
-        .and_then(|s| s.strip_suffix(".slice").map(str::to_owned))
-        .unwrap_or_else(|| "app".to_owned());
-    format!("{parent}-hgl_ai_rec_{nonce}.slice")
+        .unwrap_or_else(|| "app.slice".to_owned())
+}
+
+/// The slice of the recorded command `nonce`, below [`parent_slice`]. A dash in a slice
+/// name is a level of the hierarchy.
+pub fn record_slice(nonce: &str) -> String {
+    let parent = parent_slice();
+    let stem = parent.strip_suffix(".slice").unwrap_or("app");
+    format!("{stem}-hgl_ai_rec_{nonce}.slice")
+}
+
+/// The scope unit of the recorded command `nonce`, and the slice it is in.
+pub fn record_scope(nonce: &str) -> (String, String) {
+    (format!("hgl_ai_rec_{nonce}.scope"), parent_slice())
+}
+
+/// Whether `unit` is a scope [`record_scope`] names.
+pub fn is_record_scope(unit: &str) -> bool {
+    unit.strip_prefix("hgl_ai_rec_")
+        .and_then(|u| u.strip_suffix(".scope"))
+        .is_some_and(valid_nonce)
 }
 
 /// Whether `name` is a slice [`record_slice`] makes.
@@ -77,13 +96,23 @@ fn slice_cgroup(name: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
-/// The processes in slice `name` now: empty when its cgroup is gone. `None` when the
-/// cgroup cannot be found from here, which proves nothing.
-pub fn slice_members(name: &str) -> Option<Vec<u32>> {
-    if !is_record_slice(name) {
-        return None;
+/// The cgroup of a recorded command's container: the slice `slice` (a step's), or the
+/// scope `unit` in it. `None` for a name no record gives, or where the cgroup cannot be
+/// found from here.
+fn container_cgroup(slice: &str, unit: Option<&str>) -> Option<PathBuf> {
+    match unit {
+        None if is_record_slice(slice) => slice_cgroup(slice),
+        Some(u) if is_record_scope(u) && crate::valid_slice(slice) => {
+            Some(slice_cgroup(slice)?.join(u))
+        }
+        _ => None,
     }
-    let dir = slice_cgroup(name)?;
+}
+
+/// The processes in a recorded command's container now (see [`container_cgroup`]):
+/// empty when its cgroup is gone. `None` when it cannot be found, which proves nothing.
+pub fn members(slice: &str, unit: Option<&str>) -> Option<Vec<u32>> {
+    let dir = container_cgroup(slice, unit)?;
     Some(if dir.is_dir() {
         crate::cgroup_procs(&dir)
     } else {
@@ -91,13 +120,11 @@ pub fn slice_members(name: &str) -> Option<Vec<u32>> {
     })
 }
 
-/// Empty slice `name`: TERM to every member, KILL to what is left after `grace`. Whether
-/// it is proven empty, and whether it held anything to signal.
-pub fn empty_slice(name: &str, grace: Duration) -> (bool, bool) {
-    if !is_record_slice(name) {
-        return (false, false);
-    }
-    let Some(dir) = slice_cgroup(name) else {
+/// Empty a recorded command's container (see [`container_cgroup`]): TERM to every
+/// member, KILL to what is left after `grace`. Whether it is proven empty, and whether it
+/// held anything to signal.
+pub fn empty(slice: &str, unit: Option<&str>, grace: Duration) -> (bool, bool) {
+    let Some(dir) = container_cgroup(slice, unit) else {
         return (false, false);
     };
     let held = dir.is_dir() && !crate::cgroup_procs(&dir).is_empty();
@@ -107,10 +134,11 @@ pub fn empty_slice(name: &str, grace: Duration) -> (bool, bool) {
     (!dir.is_dir() || crate::cgroup_procs(&dir).is_empty(), held)
 }
 
-/// Stop slice `name` and drop its runtime settings.
+/// Stop slice `name`, which `systemd-run` made for a step: it has no runtime settings
+/// to drop. `--no-block`: what is left in it is the caller's to drain.
 pub fn stop_slice(name: &str) {
     if is_record_slice(name) {
-        crate::remove_slice(name);
+        crate::systemctl(&["stop", "--no-block", name]);
     }
 }
 
@@ -178,6 +206,15 @@ mod tests {
             "{slice}"
         );
         assert!(is_record_slice(&slice));
+        let (unit, parent) = record_scope(nonce);
+        assert_eq!(unit, format!("hgl_ai_rec_{nonce}.scope"));
+        assert!(is_record_scope(&unit) && crate::valid_slice(&parent));
+        assert!(!is_record_scope("hgl_ai_rec_0123.scope") && !is_record_scope(&slice));
+        assert_eq!(members(&parent, Some("run-1.scope")), None);
+        assert_eq!(
+            empty(&parent, Some("run-1.scope"), Duration::ZERO),
+            (false, false)
+        );
         assert!(is_record_slice(&format!(
             "app-hgl_ai_turn_x-hgl_ai_rec_{nonce}.slice"
         )));
@@ -188,8 +225,8 @@ mod tests {
             &format!("app-hgl_ai_rec_{nonce}.scope"),
         ] {
             assert!(!is_record_slice(other), "{other}");
-            assert_eq!(slice_members(other), None);
-            assert_eq!(empty_slice(other, Duration::ZERO), (false, false));
+            assert_eq!(members(other, None), None);
+            assert_eq!(empty(other, None, Duration::ZERO), (false, false));
         }
     }
 

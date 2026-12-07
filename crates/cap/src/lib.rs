@@ -528,8 +528,11 @@ pub struct CapCommand {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     slice: Option<String>,
-    /// The slice is the command's recorded container: no slice, no start.
-    strict_slice: bool,
+    /// The slice is the command's recorded container ([`container`]): `systemd-run`
+    /// makes it, and the recorder empties and stops it.
+    container_slice: bool,
+    /// The scope's unit name, a recorded command's container ([`container`]).
+    unit: Option<String>,
     group: bool,
     session: bool,
 }
@@ -551,7 +554,8 @@ impl CapCommand {
             stdout: None,
             stderr: None,
             slice: None,
-            strict_slice: false,
+            container_slice: false,
+            unit: None,
             group: false,
             session: false,
         }
@@ -565,12 +569,26 @@ impl CapCommand {
         self
     }
 
-    /// [`CapCommand::slice`] for a recorded command's container ([`container`]): with
-    /// [`Method::Scope`] the command does not start unless the slice was made, so it never
-    /// runs outside the container its record names.
+    /// [`Method::Scope`]: run in the slice `name`, a recorded command's container
+    /// ([`container::record_slice`]), which the command's tree joins with its own caps
+    /// ([`SLICE_ENV`]). `systemd-run` makes it with the scope; no limit is set on it, and
+    /// it is left for the recorder to empty and stop. Ignored by [`Method::Rlimit`].
     pub fn container_slice(mut self, name: impl Into<String>) -> CapCommand {
         self.slice = Some(name.into());
-        self.strict_slice = true;
+        self.container_slice = true;
+        self
+    }
+
+    /// [`Method::Scope`]: the scope's unit name and the slice it is in, a recorded
+    /// command's container ([`container::record_scope`]). Ignored by [`Method::Rlimit`].
+    pub fn container_scope(
+        mut self,
+        unit: impl Into<String>,
+        slice: impl Into<String>,
+    ) -> CapCommand {
+        self.unit = Some(unit.into());
+        self.slice = Some(slice.into());
+        self.container_slice = true;
         self
     }
 
@@ -629,14 +647,18 @@ impl CapCommand {
                     .prefix("hgl-ai-cap-")
                     .tempfile_in(report_dir(&self.envs))?;
                 let join_slice = match &self.slice {
+                    // A recorded command's container: it runs there or not at all.
+                    Some(s) if self.container_slice => {
+                        if !valid_slice(s) {
+                            return Err(io::Error::other(format!(
+                                "{PREFIX}: not a slice name: {s}"
+                            )));
+                        }
+                        Some(s.clone())
+                    }
                     Some(s) if valid_slice(s) && make_slice(s, &self.spec) => {
                         own_slice = Some(s.clone());
                         Some(s.clone())
-                    }
-                    Some(s) if self.strict_slice => {
-                        return Err(io::Error::other(format!(
-                            "{PREFIX}: could not make the slice {s}"
-                        )));
                     }
                     Some(s) => {
                         eprintln!(
@@ -651,6 +673,9 @@ impl CapCommand {
                     .args(scope_probe().unwrap_or_default());
                 if let Some(s) = &join_slice {
                     c.arg(format!("--slice={s}"));
+                }
+                if let Some(u) = &self.unit {
+                    c.arg(format!("--unit={u}"));
                 }
                 c.arg(format!("--property=MemoryMax={}", self.spec.mem_bytes))
                     .args([
@@ -690,6 +715,13 @@ impl CapCommand {
         }
         if let Some(s) = &own_slice {
             // The tree's own caps join the turn's slice.
+            cmd.env(SLICE_ENV, s);
+        } else if self.method == Method::Scope
+            && self.container_slice
+            && self.unit.is_none()
+            && let Some(s) = &self.slice
+        {
+            // And a recorded command's container slice.
             cmd.env(SLICE_ENV, s);
         }
         if self.session {

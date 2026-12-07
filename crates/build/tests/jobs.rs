@@ -849,7 +849,11 @@ time = "30s"
         }
     });
     watchdog.await.expect("the builder record lists both slots");
-    let jobs = r.root.join("work/builder/jobs");
+    // The lane's job directories are its generation's (BUILD-19).
+    let builder = r.root.join("work/builder");
+    let generation = std::fs::read_to_string(builder.join("generation"))
+        .map_or_else(|_| "1".to_owned(), |n| n.trim().to_owned());
+    let jobs = builder.join(format!("jobs.{generation}"));
     assert!(
         std::fs::read_dir(jobs).is_ok_and(|mut entries| entries.next().is_none()),
         "slot-backed jobs never used jobs/, and the explicit cold job was cleaned up"
