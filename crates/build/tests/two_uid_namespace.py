@@ -23,6 +23,7 @@ def main():
         subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
     )
     scratch = Path(tempfile.mkdtemp(prefix="two-uid-", dir=task / "tmp"))
+    scratch.chmod(0o777)
     for name in ["tmp", "task", "target", "cargo", "home", "xdg", "storage", "run"]:
         (scratch / name).mkdir()
     (scratch / "xdg").chmod(0o700)
