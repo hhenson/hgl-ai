@@ -1,11 +1,55 @@
-//! The layer's one scripted fake (CRATE-2): replies to `GET`s by exact URL, in order (the
-//! last one repeats). It cannot write: any other method is [`Error::Unsupported`].
+//! The layer's one scripted fake (CRATE-2): either a read-only route table (replies to
+//! `GET`s by exact URL, in order, with the last repeating; any other method is
+//! [`Error::Unsupported`]) or a handler function (handles any method and records every
+//! request it saw).
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
 use std::sync::Mutex;
 
 use super::{Boxed, Method, Reply, Request, Transport};
 use crate::{Error, Result};
+
+/// One request recorded by [`Scripted`]. Its [`Debug`](fmt::Debug) form never shows the
+/// authorization, the body, or the URL's userinfo, query or fragment.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub method: Method,
+    pub url: String,
+    pub accept: String,
+    pub authorization: Option<String>,
+    pub body: Option<serde_json::Value>,
+    pub max: usize,
+}
+
+impl Recorded {
+    fn from_request(request: &Request<'_>) -> Self {
+        Self {
+            method: request.method,
+            url: request.url.to_owned(),
+            accept: request.accept.to_owned(),
+            authorization: request.authorization.map(str::to_owned),
+            body: request.body.cloned(),
+            max: request.max,
+        }
+    }
+}
+
+impl fmt::Debug for Recorded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recorded")
+            .field("method", &self.method)
+            .field("url", &super::transport::redact_url(&self.url))
+            .field("accept", &self.accept)
+            .field(
+                "authorization",
+                &self.authorization.as_ref().map(|_| "<redacted>"),
+            )
+            .field("body", &self.body.as_ref().map(|_| "<redacted>"))
+            .field("max", &self.max)
+            .finish()
+    }
+}
 
 #[derive(Clone)]
 pub enum Step {
@@ -14,12 +58,17 @@ pub enum Step {
     Unsupported(String),
 }
 
+type Handler = Box<dyn Fn(&Request<'_>) -> std::result::Result<Reply, String> + Send + Sync>;
+
 #[derive(Default)]
 pub struct Scripted {
     base: String,
     routes: Mutex<BTreeMap<String, VecDeque<Step>>>,
+    handler: Option<Handler>,
     /// Each request's URL and whether it carried an authorization.
     calls: Mutex<Vec<(String, bool)>>,
+    /// Every request seen, in order.
+    seen: Mutex<Vec<Recorded>>,
 }
 
 impl Scripted {
@@ -29,6 +78,23 @@ impl Scripted {
             base: base.trim_end_matches('/').to_owned(),
             ..Self::default()
         }
+    }
+
+    /// A scripted transport backed by a handler function for any HTTP method.
+    /// An `Err(msg)` becomes a transport [`Error::Response`].
+    pub fn handler(
+        base: &str,
+        f: impl Fn(&Request<'_>) -> std::result::Result<Reply, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            handler: Some(Box::new(f)),
+            ..Self::default()
+        }
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     fn push(&self, rel: &str, step: Step) {
@@ -96,6 +162,11 @@ impl Scripted {
             .collect()
     }
 
+    /// Every request recorded in order.
+    pub fn seen(&self) -> Vec<Recorded> {
+        self.seen.lock().unwrap().clone()
+    }
+
     /// Whether every request carried an authorization.
     pub fn all_authenticated(&self) -> bool {
         self.calls.lock().unwrap().iter().all(|(_, t)| *t)
@@ -104,15 +175,35 @@ impl Scripted {
 
 impl Transport for Scripted {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
-        Box::pin(async move {
-            if request.method != Method::Get {
-                return Err(Error::Unsupported("forge write".into()));
+        let result = if let Some(handler) = &self.handler {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((request.url.to_owned(), request.authorization.is_some()));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(Recorded::from_request(&request));
+            match handler(&request) {
+                Ok(r) if r.body.len() > request.max => Err(Error::ResponseTooLarge),
+                Ok(r) => Ok(r),
+                Err(msg) => Err(Error::Response {
+                    what: "forge request".into(),
+                    msg,
+                }),
             }
+        } else if request.method != Method::Get {
+            Err(Error::Unsupported("forge write".into()))
+        } else {
             let url = request.url;
             self.calls
                 .lock()
                 .unwrap()
                 .push((url.to_owned(), request.authorization.is_some()));
+            self.seen
+                .lock()
+                .unwrap()
+                .push(Recorded::from_request(&request));
             let step = {
                 let mut routes = self.routes.lock().unwrap();
                 match routes.get_mut(url) {
@@ -128,6 +219,7 @@ impl Transport for Scripted {
                 Some(Step::Unsupported(op)) => Err(Error::Unsupported(op)),
                 None => Ok(Reply::new(599, format!("unscripted {url}"))),
             }
-        })
+        };
+        Box::pin(async move { result })
     }
 }

@@ -244,11 +244,25 @@ pub struct Http {
 
 impl Http {
     pub fn new() -> Result<Self> {
+        Self::build(None)
+    }
+
+    /// One connection per request: a kept connection to a forge that was killed and started
+    /// again is reset under the first request after the restart.
+    pub fn without_idle_pool() -> Result<Self> {
+        Self::build(Some(0))
+    }
+
+    fn build(max_idle_per_host: Option<usize>) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(concat!("hgl-ai/", env!("CARGO_PKG_VERSION")))
             .timeout(TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(n) = max_idle_per_host {
+            builder = builder.pool_max_idle_per_host(n);
+        }
+        let client = builder
             .build()
             .map_err(|_| transport_error("cannot build an HTTP client"))?;
         Ok(Self { client })

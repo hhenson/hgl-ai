@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::forge::adopt::Ini;
-use crate::forge::api::{Http, Req};
+use crate::forge::api::{Client, Req};
 use crate::forge::backup::{
     clear_restore_archive_marker, restore_marker_archived_by_restore, restore_marker_path,
 };
@@ -785,7 +785,7 @@ fn is_same_repo_pr(pr: &ForgePull, owner: &str, repo: &str) -> bool {
 }
 
 async fn paginate_pulls(
-    http: &dyn Http,
+    http: &Client,
     owner: &str,
     repo: &str,
     state: &str,
@@ -856,7 +856,7 @@ async fn paginate_pulls(
 }
 
 async fn paginate_issue_numbers(
-    http: &dyn Http,
+    http: &Client,
     owner: &str,
     repo: &str,
     token: &str,
@@ -1965,7 +1965,7 @@ fn sanitize_protection_for_create(mut v: Value, main_branch: &str) -> Value {
 }
 
 async fn find_main_protection(
-    http: &dyn Http,
+    http: &Client,
     owner: &str,
     repo: &str,
     main_branch: &str,
@@ -2087,7 +2087,7 @@ fn forge_bare_repo_dir(
     None
 }
 
-async fn repo_is_archived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) -> Result<bool> {
+async fn repo_is_archived(http: &Client, cfg: &ReconcileRepoConfig<'_>) -> Result<bool> {
     let path = format!("/repos/{}/{}", cfg.owner, cfg.repo);
     let r = http
         .send(Req::get(&path, cfg.admin_token))
@@ -2102,7 +2102,7 @@ async fn repo_is_archived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) -> Res
     Ok(r.json().and_then(|v| v["archived"].as_bool()) == Some(true))
 }
 
-async fn ensure_repo_unarchived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) -> Result<()> {
+async fn ensure_repo_unarchived(http: &Client, cfg: &ReconcileRepoConfig<'_>) -> Result<()> {
     if repo_is_archived(http, cfg).await? {
         let path = format!("/repos/{}/{}", cfg.owner, cfg.repo);
         let body = json!({ "archived": false }).to_string();
@@ -2128,7 +2128,7 @@ async fn ensure_repo_unarchived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) 
 async fn restore_saved_protection(
     _sys: &dyn System,
     bus: &Bus,
-    http: &dyn Http,
+    http: &Client,
     cfg: &ReconcileRepoConfig<'_>,
 ) -> Result<()> {
     let prot_key = protection_state_key(cfg.repo);
@@ -2212,7 +2212,7 @@ async fn restore_saved_protection(
 async fn reset_forge_main_to_target(
     sys: &dyn System,
     bus: &Bus,
-    http: &dyn Http,
+    http: &Client,
     lease: &ForgeLease,
     git_dir: &Path,
     cfg: &ReconcileRepoConfig<'_>,
@@ -2566,7 +2566,7 @@ async fn ensure_landing_acked(
 pub async fn reconcile_repo(
     sys: &dyn System,
     bus: &Bus,
-    http: &dyn Http,
+    http: &Client,
     numbering: &dyn NumberingProvider,
     cfg: &ReconcileRepoConfig<'_>,
 ) -> std::result::Result<ReconcileReport, ReconcileError> {
@@ -2582,7 +2582,7 @@ pub async fn reconcile_repo(
 async fn reconcile_with_lease(
     sys: &dyn System,
     bus: &Bus,
-    http: &dyn Http,
+    http: &Client,
     lease: &ForgeLease,
     numbering: &dyn NumberingProvider,
     cfg: &ReconcileRepoConfig<'_>,
@@ -2651,7 +2651,7 @@ fn push_create_only_branch(
 async fn reconcile_locked(
     sys: &dyn System,
     bus: &Bus,
-    http: &dyn Http,
+    http: &Client,
     lease: &ForgeLease,
     numbering: &dyn NumberingProvider,
     cfg: &ReconcileRepoConfig<'_>,

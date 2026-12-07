@@ -11,7 +11,7 @@ use hgl_ai_config::{
 };
 use serde_json::{Value, json};
 
-use super::api::{Http, Reply, Req};
+use super::api::{Client, Reply, Req};
 use super::rights::row;
 use super::{admin_token, product_cmd, token_from_output, token_path};
 use crate::sys::System;
@@ -58,7 +58,7 @@ fn refused(req: &str, r: &Reply) -> Error {
 }
 
 /// Send `req`; in a dry run only reads are sent, and a write is answered as done.
-async fn call(http: &dyn Http, dry: bool, req: Req) -> Result<Reply> {
+async fn call(http: &Client, dry: bool, req: Req) -> Result<Reply> {
     let line = format!("{req:?}");
     if dry && req.method != "GET" {
         return Ok(Reply {
@@ -72,7 +72,7 @@ async fn call(http: &dyn Http, dry: bool, req: Req) -> Result<Reply> {
 }
 
 /// Provision the legacy `[forge_install]` inventory.
-pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Result<Vec<String>> {
+pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &Client) -> Result<Vec<String>> {
     provision_inner(sys, f, None, http).await
 }
 
@@ -81,7 +81,7 @@ pub async fn provision_with_inventory(
     sys: &dyn System,
     f: &ForgeInstall,
     inventory: &Forge,
-    http: &dyn Http,
+    http: &Client,
 ) -> Result<Vec<String>> {
     provision_inner(sys, f, Some(inventory), http).await
 }
@@ -91,7 +91,7 @@ async fn provision_inner(
     sys: &dyn System,
     f: &ForgeInstall,
     inventory: Option<&Forge>,
-    http: &dyn Http,
+    http: &Client,
 ) -> Result<Vec<String>> {
     let s = f.server.as_ref().ok_or_else(|| {
         other("no [forge.server] on this host: provision runs on the forge's host")
@@ -285,12 +285,7 @@ pub(crate) fn repository_team_problems(
     (missing, detached)
 }
 
-pub(crate) async fn list(
-    http: &dyn Http,
-    dry: bool,
-    admin: &str,
-    path: &str,
-) -> Result<Vec<Value>> {
+pub(crate) async fn list(http: &Client, dry: bool, admin: &str, path: &str) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for page in 1..=100 {
         let join = if path.contains('?') { '&' } else { '?' };
@@ -315,7 +310,7 @@ pub(crate) async fn list(
 }
 
 pub(crate) async fn list_once(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     path: &str,
@@ -360,7 +355,7 @@ pub(crate) fn name_matches(value: &Value, name: &str) -> bool {
             .is_some_and(|n| n.eq_ignore_ascii_case(name))
 }
 
-async fn require_organization(http: &dyn Http, dry: bool, admin: &str, owner: &str) -> Result<()> {
+async fn require_organization(http: &Client, dry: bool, admin: &str, owner: &str) -> Result<()> {
     let path = format!("/orgs/{owner}");
     let r = call(http, dry, Req::get(&path, admin)).await?;
     match r.status {
@@ -373,7 +368,7 @@ async fn require_organization(http: &dyn Http, dry: bool, admin: &str, owner: &s
 }
 
 async fn create_repository(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -432,7 +427,7 @@ pub(crate) fn team_permission_matches(value: &Value, permission: ForgeTeamPermis
 }
 
 async fn ensure_teams(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -488,7 +483,7 @@ async fn ensure_teams(
 }
 
 async fn ensure_team_members(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     name: &str,
@@ -528,7 +523,7 @@ async fn ensure_team_members(
 
 #[allow(clippy::too_many_arguments)]
 async fn ensure_repository_teams(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -590,7 +585,7 @@ pub(crate) fn color_eq(a: &str, b: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn ensure_labels(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -642,7 +637,7 @@ async fn ensure_user(
     sys: &dyn System,
     f: &ForgeInstall,
     s: &ForgeServer,
-    http: &dyn Http,
+    http: &Client,
     admin: &str,
     name: &str,
     role: ForgeRole,
@@ -833,7 +828,7 @@ fn short_nonce() -> String {
 
 /// The repository's configured code owner exists and administers it.
 async fn code_owner(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -860,7 +855,7 @@ async fn code_owner(
 }
 
 async fn set_permission(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -919,7 +914,7 @@ pub(crate) fn has_enforced_settings(protection: &ForgeProtection) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn protect_configured(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -977,7 +972,7 @@ async fn protect_configured(
 
 #[allow(clippy::too_many_arguments)]
 async fn protect(
-    http: &dyn Http,
+    http: &Client,
     dry: bool,
     admin: &str,
     owner: &str,
@@ -1028,8 +1023,11 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::forge::api::fake::{Scripted, reply};
+    use crate::forge::api::testutil::{BASE, api_path, reply, scripted, token};
     use crate::sys::{Output, fake::Fake};
+    use hgl_ai_forge::http::Method;
+    use hgl_ai_forge::http::scripted::Scripted;
+    use std::sync::Arc;
 
     fn forge(dir: &std::path::Path) -> ForgeInstall {
         let f: ForgeInstall = toml::from_str(&format!(
@@ -1123,11 +1121,14 @@ teams = ["owners"]
             &owner_team,
             ForgeTeamPermission::Admin
         ));
-        let http = Scripted::new(move |r| {
-            assert_eq!(r.method, "GET", "the owner team needs no patch: {r:?}");
-            let path = match &r.target {
-                crate::forge::api::Target::Api(p) => p.as_str(),
-                _ => unreachable!(),
+        let (http, _) = scripted(move |r| {
+            assert_eq!(
+                r.method,
+                Method::Get,
+                "the owner team needs no patch: {r:?}"
+            );
+            let Some(path) = api_path(r.url) else {
+                unreachable!()
             };
             match path {
                 "/orgs/fleet/teams?limit=50&page=1" => reply(200, &json!([owner_team]).to_string()),
@@ -1149,14 +1150,13 @@ teams = ["owners"]
         .unwrap();
         assert_eq!(teams["owners"], "Owners");
 
-        let http = Scripted::new(|r| {
-            let path = match &r.target {
-                crate::forge::api::Target::Api(p) => p.as_str(),
-                _ => unreachable!(),
+        let (http, _) = scripted(|r| {
+            let Some(path) = api_path(r.url) else {
+                unreachable!()
             };
             match (r.method, path) {
-                ("GET", "/repos/fleet/one/teams") => reply(200, "[]"),
-                ("PUT", "/repos/fleet/one/teams/Owners") => reply(204, ""),
+                (Method::Get, "/repos/fleet/one/teams") => reply(200, "[]"),
+                (Method::Put, "/repos/fleet/one/teams/Owners") => reply(204, ""),
                 other => panic!("unscripted {other:?}"),
             }
         });
@@ -1230,9 +1230,11 @@ teams = ["owners"]
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let sys = fake_with_admin(dir.path());
-        let http = Scripted::new(|r| {
-            assert_eq!(r.method, "GET");
-            assert_eq!(format!("{r:?}"), "GET /orgs/fleet (with a token)");
+        let (http, transport) = scripted(|r| {
+            assert_eq!(r.method, Method::Get);
+            assert_eq!(r.url, format!("{BASE}/orgs/fleet"));
+            assert!(r.authorization.is_some());
+            assert!(!format!("{r:?}").contains("admintoken"));
             reply(404, "{}")
         });
         let error = provision_with_inventory(&sys, &f, &inventory(), &http)
@@ -1244,7 +1246,7 @@ teams = ["owners"]
             "{error}"
         );
         assert!(error.contains("create it before"), "{error}");
-        assert_eq!(http.seen.lock().unwrap().len(), 1);
+        assert_eq!(transport.seen().len(), 1);
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
         assert!(!dir.path().join("tokens").exists());
         assert!(!dir.path().join("attest.seed").exists());
@@ -1256,30 +1258,29 @@ teams = ["owners"]
         let mut f = forge(dir.path());
         f.users.retain(|u| u.role == ForgeRole::Lander);
         let sys = fake_with_admin(dir.path());
-        let http = Scripted::new(|r| {
-            let path = match &r.target {
-                crate::forge::api::Target::Api(p) => p.as_str(),
-                _ => unreachable!(),
+        let (http, transport) = scripted(|r| {
+            let Some(path) = api_path(r.url) else {
+                unreachable!()
             };
             match (r.method, path) {
-                ("GET", "/users/lander") => reply(200, "{}"),
-                ("GET", "/orgs/fleet/teams?limit=50&page=1") => reply(200, "[]"),
-                ("POST", "/orgs/fleet/teams") => reply(201, r#"{"id":7}"#),
-                ("GET", "/teams/7/members?limit=50&page=1") => reply(200, "[]"),
-                ("PUT", "/teams/7/members/owner") => reply(204, ""),
-                ("GET", "/repos/fleet/one") => reply(404, "{}"),
-                ("GET", "/orgs/fleet") => reply(200, "{}"),
-                ("POST", "/orgs/fleet/repos") => reply(201, "{}"),
-                ("GET", "/repos/fleet/one/collaborators/lander/permission") => {
+                (Method::Get, "/users/lander") => reply(200, "{}"),
+                (Method::Get, "/orgs/fleet/teams?limit=50&page=1") => reply(200, "[]"),
+                (Method::Post, "/orgs/fleet/teams") => reply(201, r#"{"id":7}"#),
+                (Method::Get, "/teams/7/members?limit=50&page=1") => reply(200, "[]"),
+                (Method::Put, "/teams/7/members/owner") => reply(204, ""),
+                (Method::Get, "/repos/fleet/one") => reply(404, "{}"),
+                (Method::Get, "/orgs/fleet") => reply(200, "{}"),
+                (Method::Post, "/orgs/fleet/repos") => reply(201, "{}"),
+                (Method::Get, "/repos/fleet/one/collaborators/lander/permission") => {
                     reply(200, r#"{"permission":"write"}"#)
                 }
-                ("GET", "/repos/fleet/one/teams") => reply(200, "[]"),
-                ("PUT", "/repos/fleet/one/teams/maintainers") => reply(204, ""),
-                ("GET", "/repos/fleet/one/labels?limit=50&page=1") => reply(200, "[]"),
-                ("POST", "/repos/fleet/one/labels") => reply(201, "{}"),
-                ("GET", "/repos/fleet/one/branch_protections/main") => reply(404, "{}"),
-                ("POST", "/repos/fleet/one/branch_protections") => reply(201, "{}"),
-                ("GET", "/repos/fleet/gone") => reply(404, "{}"),
+                (Method::Get, "/repos/fleet/one/teams") => reply(200, "[]"),
+                (Method::Put, "/repos/fleet/one/teams/maintainers") => reply(204, ""),
+                (Method::Get, "/repos/fleet/one/labels?limit=50&page=1") => reply(200, "[]"),
+                (Method::Post, "/repos/fleet/one/labels") => reply(201, "{}"),
+                (Method::Get, "/repos/fleet/one/branch_protections/main") => reply(404, "{}"),
+                (Method::Post, "/repos/fleet/one/branch_protections") => reply(201, "{}"),
+                (Method::Get, "/repos/fleet/gone") => reply(404, "{}"),
                 other => panic!("unscripted {other:?}"),
             }
         });
@@ -1294,13 +1295,12 @@ teams = ["owners"]
             lines.contains("required status names recorded, not enforced"),
             "{lines}"
         );
-        let seen = http.seen.lock().unwrap();
+        let seen = transport.seen();
         let protection = seen
             .iter()
-            .find(|r| r.method == "POST" && format!("{r:?}").contains("branch_protections"))
-            .and_then(|r| r.body.as_deref())
+            .find(|r| r.method == Method::Post && r.url.contains("branch_protections"))
+            .and_then(|r| r.body.as_ref())
             .unwrap();
-        let protection: Value = serde_json::from_str(protection).unwrap();
         assert_eq!(protection["required_approvals"], json!(1));
         assert_eq!(protection["block_on_outdated_branch"], json!(true));
         assert!(protection.get("enable_status_check").is_none());
@@ -1322,11 +1322,10 @@ teams = ["owners"]
         protection["enable_status_check"] = json!(true);
         protection["status_check_contexts"] = json!(["hand-policy"]);
         protection["require_signed_commits"] = json!(true);
-        let http = Scripted::new(move |r| {
-            assert_eq!(r.method, "GET", "a no-op run writes: {r:?}");
-            let path = match &r.target {
-                crate::forge::api::Target::Api(p) => p.as_str(),
-                _ => unreachable!(),
+        let (http, transport) = scripted(move |r| {
+            assert_eq!(r.method, Method::Get, "a no-op run writes: {r:?}");
+            let Some(path) = api_path(r.url) else {
+                unreachable!()
             };
             match path {
                 "/users/lander" => reply(200, "{}"),
@@ -1351,7 +1350,7 @@ teams = ["owners"]
             .unwrap()
             .join("\n");
         assert!(lines.contains("protection unchanged"), "{lines}");
-        assert!(http.seen.lock().unwrap().iter().all(|r| r.method == "GET"));
+        assert!(transport.seen().iter().all(|r| r.method == Method::Get));
     }
 
     #[tokio::test]
@@ -1366,10 +1365,10 @@ teams = ["owners"]
             "status_check_contexts": ["hand-policy"],
             "require_signed_commits": true,
         });
-        let http = Scripted::new(move |r| match r.method {
-            "GET" => reply(200, &existing.to_string()),
-            "PATCH" => reply(200, "{}"),
-            other => panic!("unscripted {other}"),
+        let (http, transport) = scripted(move |r| match r.method {
+            Method::Get => reply(200, &existing.to_string()),
+            Method::Patch => reply(200, "{}"),
+            other => panic!("unscripted {other:?}"),
         });
         let mut out = Vec::new();
         protect_configured(
@@ -1377,9 +1376,9 @@ teams = ["owners"]
         )
         .await
         .unwrap();
-        let seen = http.seen.lock().unwrap();
-        let patch = seen.iter().find(|r| r.method == "PATCH").unwrap();
-        let body: Value = serde_json::from_str(patch.body.as_deref().unwrap()).unwrap();
+        let seen = transport.seen();
+        let patch = seen.iter().find(|r| r.method == Method::Patch).unwrap();
+        let body = patch.body.as_ref().unwrap();
         assert_eq!(body["merge_whitelist_usernames"], json!(["lander"]));
         assert_eq!(body["required_approvals"], json!(1));
         assert_eq!(body["block_on_outdated_branch"], json!(true));
@@ -1393,26 +1392,29 @@ teams = ["owners"]
     }
 
     /// A forge with no users yet and one repository, `one`.
-    fn empty_forge() -> Scripted {
+    fn empty_forge_with_log() -> (Client, Arc<Scripted>) {
         let made = Mutex::new(false);
-        Scripted::new(move |r| {
-            let path = match &r.target {
-                crate::forge::api::Target::Api(p) => p.clone(),
-                _ => unreachable!(),
+        scripted(move |r| {
+            let Some(path) = api_path(r.url) else {
+                unreachable!()
             };
-            match (r.method, path.as_str()) {
-                ("GET", p) if p.starts_with("/users/") => {
+            match (r.method, path) {
+                (Method::Get, p) if p.starts_with("/users/") => {
                     reply(if *made.lock().unwrap() { 200 } else { 404 }, "{}")
                 }
-                ("GET", "/repos/fleet/one") => reply(200, "{}"),
-                ("GET", "/repos/fleet/gone") => reply(404, "{}"),
-                ("GET", p) if p.contains("/collaborators/") => reply(404, "{}"),
-                ("PUT", _) => reply(204, ""),
-                ("GET", p) if p.contains("branch_protections") => reply(404, "{}"),
-                ("POST", p) if p.ends_with("branch_protections") => reply(201, "{}"),
+                (Method::Get, "/repos/fleet/one") => reply(200, "{}"),
+                (Method::Get, "/repos/fleet/gone") => reply(404, "{}"),
+                (Method::Get, p) if p.contains("/collaborators/") => reply(404, "{}"),
+                (Method::Put, _) => reply(204, ""),
+                (Method::Get, p) if p.contains("branch_protections") => reply(404, "{}"),
+                (Method::Post, p) if p.ends_with("branch_protections") => reply(201, "{}"),
                 other => panic!("unscripted {other:?}"),
             }
         })
+    }
+
+    fn empty_forge() -> Client {
+        empty_forge_with_log().0
     }
 
     #[tokio::test]
@@ -1420,7 +1422,7 @@ teams = ["owners"]
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let sys = fake_with_admin(dir.path());
-        let http = empty_forge();
+        let (http, transport) = empty_forge_with_log();
         let lines = provision(&sys, &f, &http).await.unwrap();
         let text = lines.join("\n");
         assert!(text.contains("user lander (lander): created"), "{text}");
@@ -1428,9 +1430,12 @@ teams = ["owners"]
         assert!(text.contains("only lander pushes or merges"), "{text}");
         assert!(!text.contains("freshtoken"), "a token is never reported");
         // The bridge token is a file of mode 0600 with the role's scopes asked for.
-        let token = dir.path().join("tokens/bridge-a");
-        assert_eq!(sys.read_to_string(&token).unwrap().trim(), "freshtoken");
-        assert_eq!(sys.mode(&token).unwrap(), 0o600);
+        let token_file = dir.path().join("tokens/bridge-a");
+        assert_eq!(
+            sys.read_to_string(&token_file).unwrap().trim(),
+            "freshtoken"
+        );
+        assert_eq!(sys.mode(&token_file).unwrap(), 0o600);
         let runs = sys.runs().join("\n");
         assert!(
             runs.contains("--username bridge-a --token-name hgl-ai-"),
@@ -1445,31 +1450,29 @@ teams = ["owners"]
             "{runs}"
         );
         // Permissions: the builder reads, the writers write.
-        let seen = http.seen.lock().unwrap();
+        let seen = transport.seen();
         let put = |u: &str| {
             seen.iter()
-                .find(|r| {
-                    r.method == "PUT" && format!("{r:?}").contains(&format!("collaborators/{u}"))
-                })
-                .and_then(|r| r.body.clone())
+                .find(|r| r.method == Method::Put && r.url.contains(&format!("collaborators/{u}")))
+                .and_then(|r| r.body.as_ref())
+                .map(|b| serde_json::to_string(b).unwrap())
                 .unwrap()
         };
         assert_eq!(put("builder-a"), r#"{"permission":"read"}"#);
         assert_eq!(put("bridge-a"), r#"{"permission":"write"}"#);
         // The protection names the lander alone.
-        let prot = seen
+        let v = seen
             .iter()
-            .find(|r| r.method == "POST" && format!("{r:?}").contains("branch_protections"))
-            .and_then(|r| r.body.clone())
+            .find(|r| r.method == Method::Post && r.url.contains("branch_protections"))
+            .and_then(|r| r.body.as_ref())
             .unwrap();
-        let v: serde_json::Value = serde_json::from_str(&prot).unwrap();
         assert_eq!(v["push_whitelist_usernames"], json!(["lander"]));
         assert_eq!(v["merge_whitelist_usernames"], json!(["lander"]));
         assert_eq!(v["apply_to_admins"], json!(true));
         assert!(
             !seen
                 .iter()
-                .any(|r| r.token.as_deref() != Some("admintoken")),
+                .any(|r| token(r.authorization.as_deref()) != Some("admintoken")),
             "provisioning acts as the owner's token only"
         );
     }
@@ -1482,13 +1485,13 @@ teams = ["owners"]
         provision(&sys, &f, &empty_forge()).await.unwrap();
         let before = sys.runs().len();
         // Now every user exists and the protection does too.
-        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("branch_protections/main") => reply(200, "{}"),
-            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
-            ("PATCH", _) => reply(200, "{}"),
+        let (http, _) = scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("branch_protections/main") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Patch, _) => reply(200, "{}"),
             other => panic!("unscripted {other:?}"),
         });
         let lines = provision(&sys, &f, &http).await.unwrap();
@@ -1505,23 +1508,23 @@ teams = ["owners"]
         let sys = fake_with_admin(dir.path());
         provision(&sys, &f, &empty_forge()).await.unwrap();
         // A correctly restricted repository: approvals, status checks and signing are set.
-        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("branch_protections/main") => reply(
+        let (http, transport) = scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("branch_protections/main") => reply(
                 200,
                 r#"{"required_approvals":2,"enable_status_check":true,"require_signed_commits":true,
                     "push_whitelist_usernames":["lander","someone"],"apply_to_admins":false}"#,
             ),
-            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
-            ("PATCH", _) => reply(200, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Patch, _) => reply(200, "{}"),
             other => panic!("unscripted {other:?}"),
         });
         provision(&sys, &f, &http).await.unwrap();
-        let seen = http.seen.lock().unwrap();
-        let patch = seen.iter().find(|r| r.method == "PATCH").unwrap();
-        let v: serde_json::Value = serde_json::from_str(patch.body.as_deref().unwrap()).unwrap();
+        let seen = transport.seen();
+        let patch = seen.iter().find(|r| r.method == Method::Patch).unwrap();
+        let v = patch.body.as_ref().unwrap();
         let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         let mut owned: Vec<String> = landing_fields("lander")
@@ -1565,13 +1568,13 @@ teams = ["owners"]
         let mut f = forge(dir.path());
         f.code_owner = Some("codeowner".into());
         let sys = fake_with_admin(dir.path());
-        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("branch_protections") => reply(404, "{}"),
-            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
-            ("POST", _) => reply(201, "{}"),
+        let (http, transport) = scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("branch_protections") => reply(404, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Post, _) => reply(201, "{}"),
             other => panic!("unscripted {other:?}"),
         });
         let lines = provision(&sys, &f, &http).await.unwrap().join("\n");
@@ -1580,20 +1583,26 @@ teams = ["owners"]
             "{lines}"
         );
         {
-            let seen = http.seen.lock().unwrap();
+            let seen = transport.seen();
             let put = seen
                 .iter()
-                .find(|r| r.method == "PUT" && format!("{r:?}").contains("collaborators/codeowner"))
+                .find(|r| r.method == Method::Put && r.url.contains("collaborators/codeowner"))
                 .unwrap();
-            assert_eq!(put.body.as_deref(), Some(r#"{"permission":"admin"}"#));
+            assert_eq!(
+                put.body
+                    .as_ref()
+                    .map(|b| serde_json::to_string(b).unwrap())
+                    .as_deref(),
+                Some(r#"{"permission":"admin"}"#)
+            );
         }
         // A code owner the forge does not know stops the run with a clear message.
-        let missing = Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/codeowner") => reply(404, "{}"),
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
+        let (missing, _) = scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/codeowner") => reply(404, "{}"),
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
             other => panic!("unscripted {other:?}"),
         });
         let e = provision(&sys, &f, &missing).await.unwrap_err().to_string();
@@ -1631,14 +1640,14 @@ teams = ["owners"]
                 Output::success("")
             }
         });
-        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("/repos/fleet/one") && !p.contains("protect") => {
+        let (http, _) = scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") && !p.contains("protect") => {
                 reply(200, "{}")
             }
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
-            ("POST", _) => reply(201, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Post, _) => reply(201, "{}"),
             other => panic!("unscripted {other:?}"),
         });
         provision(&sys, &f, &http).await.unwrap();
@@ -1661,14 +1670,14 @@ teams = ["owners"]
         let f = forge(dir.path());
         let sys = fake_with_admin(dir.path());
         let dry = crate::sys::DryRun::new(&sys);
-        let http = empty_forge();
+        let (http, transport) = empty_forge_with_log();
         let lines = provision(&dry, &f, &http).await.unwrap();
         assert!(
             lines.iter().any(|l| l.contains("would be issued")),
             "{lines:?}"
         );
         assert!(
-            http.seen.lock().unwrap().iter().all(|r| r.method == "GET"),
+            transport.seen().iter().all(|r| r.method == Method::Get),
             "a dry run sends no write"
         );
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
@@ -1681,7 +1690,7 @@ teams = ["owners"]
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let sys = fake_with_admin(dir.path());
-        let http = Scripted::new(|_| reply(500, "secret-detail"));
+        let (http, _) = scripted(|_| reply(500, "secret-detail"));
         let e = provision(&sys, &f, &http).await.unwrap_err().to_string();
         assert!(e.contains("500"), "{e}");
         assert!(
@@ -1866,13 +1875,13 @@ teams = ["owners"]
             }
         });
         let before = sys.runs().len();
-        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("branch_protections/main") => reply(200, "{}"),
-            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
-            ("PATCH", _) => reply(200, "{}"),
+        let (http, _) = scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("branch_protections/main") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Patch, _) => reply(200, "{}"),
             other => panic!("unscripted {other:?}"),
         });
         let lines = provision(&sys, &f, &http).await.unwrap().join("\n");
@@ -1950,15 +1959,16 @@ teams = ["owners"]
     }
 
     /// A forge where every user and the protection already exist.
-    fn empty_forge_with_users_present() -> Scripted {
-        Scripted::new(|r| match (r.method, format!("{r:?}")) {
-            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
-            ("GET", p) if p.contains("branch_protections/main") => reply(200, "{}"),
-            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
-            ("GET", _) => reply(404, "{}"),
-            ("PUT", _) => reply(204, ""),
-            ("PATCH", _) => reply(200, "{}"),
+    fn empty_forge_with_users_present() -> Client {
+        scripted(|r| match (r.method, r.url) {
+            (Method::Get, p) if p.contains("/users/") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("branch_protections/main") => reply(200, "{}"),
+            (Method::Get, p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            (Method::Get, _) => reply(404, "{}"),
+            (Method::Put, _) => reply(204, ""),
+            (Method::Patch, _) => reply(200, "{}"),
             other => panic!("unscripted {other:?}"),
         })
+        .0
     }
 }

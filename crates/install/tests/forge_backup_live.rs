@@ -16,13 +16,15 @@ use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::ForgeInstall;
+use hgl_ai_forge::http::{Boxed, Method, Reply, Request, Transport};
 use hgl_ai_install::doctor::{self, Level};
-use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
+use hgl_ai_install::forge::api::{Client, Req};
 use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, staging};
 use hgl_ai_install::{Env, RealSystem, System, nats};
 use hgl_ai_proto::routing::RoutingEvent;
@@ -68,36 +70,52 @@ fn free_port() -> u16 {
 }
 
 struct Wrapped {
-    inner: Client,
+    base: String,
+    inner: Arc<dyn Transport>,
     listing: String,
 }
 
-impl Http for Wrapped {
-    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
-        if matches!(req.target, Target::Absolute(_)) {
+impl Transport for Wrapped {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, hgl_ai_forge::Result<Reply>> {
+        if !request.url.starts_with(&self.base) {
             let body = self.listing.clone();
-            return Box::pin(async move { Ok(Reply { status: 200, body }) });
+            return Box::pin(async move { Ok(Reply::new(200, body)) });
         }
-        self.inner.send(req)
+        self.inner.send(request)
     }
 }
 
-struct FenceAfterMarkPr<'a> {
-    inner: &'a Client,
-    bus: &'a Bus,
-    repo: &'a str,
+fn wrapped(url: &str, listing: String) -> Client {
+    let inner = Client::new(url).unwrap();
+    let base = inner.base().to_string();
+    let transport = Arc::new(Wrapped {
+        base: base.clone(),
+        inner: inner.transport().clone(),
+        listing,
+    });
+    Client::with_transport(base, transport)
 }
 
-impl Http for FenceAfterMarkPr<'_> {
-    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
-        let is_merge = req.method == "POST"
-            && matches!(&req.target, Target::Api(p) if p.contains("/pulls/") && p.ends_with("/merge"));
+struct FenceAfterMarkPr {
+    base: String,
+    inner: Arc<dyn Transport>,
+    bus: Arc<Bus>,
+    repo: String,
+}
+
+impl Transport for FenceAfterMarkPr {
+    fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, hgl_ai_forge::Result<Reply>> {
+        let is_merge = request.method == Method::Post
+            && request
+                .url
+                .strip_prefix(&self.base)
+                .is_some_and(|p| p.contains("/pulls/") && p.ends_with("/merge"));
         Box::pin(async move {
-            let res = self.inner.send(req).await;
+            let res = self.inner.send(request).await;
             if is_merge {
                 let _ = staging::set_reconcile_fence(
-                    self.bus,
-                    self.repo,
+                    &self.bus,
+                    &self.repo,
                     "reconcile started while landing paused after mark_pr_landed",
                 )
                 .await;
@@ -105,6 +123,17 @@ impl Http for FenceAfterMarkPr<'_> {
             res
         })
     }
+}
+
+fn fence_after_mark_pr(client: &Client, bus: Arc<Bus>, repo: &str) -> Client {
+    let base = client.base().to_string();
+    let transport = Arc::new(FenceAfterMarkPr {
+        base: base.clone(),
+        inner: client.transport().clone(),
+        bus,
+        repo: repo.to_string(),
+    });
+    Client::with_transport(base, transport)
 }
 
 fn git(dir: &Path, token: Option<&str>, args: &[&str]) -> String {
@@ -492,10 +521,7 @@ max_dump_age_secs = 7200
         .next()
         .unwrap()
         .to_string();
-    let http_doc = Wrapped {
-        inner: Client::new(&f.url).unwrap(),
-        listing: format!(r#"[{{"tag_name":"v{running_ver}"}}]"#),
-    };
+    let http_doc = wrapped(&f.url, format!(r#"[{{"tag_name":"v{running_ver}"}}]"#));
 
     // ---- 1. Backup & doctor 2-hour age check + 0o600 permissions + off-host hub integrity ----
     let t0 = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
@@ -809,7 +835,7 @@ max_dump_age_secs = 7200
     )
     .unwrap();
     restart_nats_hub(&mut nats_hub, &hub_store);
-    let bus = connect_bus(nats_port).await;
+    let bus = Arc::new(connect_bus(nats_port).await);
     staging::set_reconcile_fence(&bus, "one", "restored after main moved before ack")
         .await
         .unwrap();
@@ -880,11 +906,7 @@ max_dump_age_secs = 7200
     )
     .await;
     let m2b = make_merge(&work, &m2, "feat-2b", "Merge PR #2b");
-    let fence_hook = FenceAfterMarkPr {
-        inner: &client,
-        bus: &bus,
-        repo: "one",
-    };
+    let fence_hook = fence_after_mark_pr(&client, bus.clone(), "one");
     let paused_err = staging::stage_and_land(
         &sys,
         &bus,

@@ -15,7 +15,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::Bus;
-use hgl_ai_install::forge::api::{Client, Http as _, Req};
+use hgl_ai_install::forge::api::{Client, Req};
 use serde_json::{Value, json};
 
 const GITHUB_TOKEN: &str = "github-fixture-token";
