@@ -467,6 +467,32 @@ pub(crate) const INSTALL_LOCK: &str = ".hgl-ai-install.lock";
 /// Where a lane's provisioning logs go: inside the root, which goes with them.
 const PROVISION_LOGS: &str = ".hgl-ai-provision";
 
+/// [`default_toolchain`] with why there is none, for a refusal to name: the settings
+/// file missing or unreadable, no default in it, or one of an unexpected form.
+pub(crate) fn host_default(rustup_home: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = rustup_home.join("settings.toml");
+    let shown = file.display();
+    let mut text = String::new();
+    std::fs::File::open(&file)
+        .and_then(|f| f.take(PIN_BYTES).read_to_string(&mut text))
+        .map_err(|e| format!("names no default: {shown}: {e}"))?;
+    let doc: toml::Table =
+        toml::from_str(&text).map_err(|_| format!("names no default: {shown} is not TOML"))?;
+    let name = doc
+        .get("default_toolchain")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("names no default: {shown} has no default_toolchain"))?;
+    if toolchain_name_ok(name) {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "names no default of a usable form: {shown} names {:?}",
+            hgl_ai_proto::redact::single_line(name, 64)
+        ))
+    }
+}
+
 /// The toolchain a rustup home names as its default (`settings.toml`), read without
 /// running rustup; `None` when it names none, or one of an unexpected form.
 pub(crate) fn default_toolchain(rustup_home: &Path) -> Option<String> {
@@ -1016,6 +1042,22 @@ mod tests {
             std::fs::write(&settings, text).unwrap();
             assert_eq!(default_toolchain(dir.path()).as_deref(), want, "{text}");
         }
+        // A refusal names why there is none.
+        let why = |text: Option<&str>| {
+            match text {
+                Some(t) => std::fs::write(&settings, t).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&settings);
+                }
+            }
+            host_default(dir.path()).unwrap_err()
+        };
+        assert!(why(None).contains("settings.toml: "), "{}", why(None));
+        assert!(why(Some("[x")).contains("is not TOML"));
+        assert!(why(Some("version = \"12\"\n")).contains("has no default_toolchain"));
+        assert!(why(Some("default_toolchain = \"my-custom\"\n")).contains("names \"my-custom\""));
+        std::fs::write(&settings, "default_toolchain = \"stable\"\n").unwrap();
+        assert_eq!(host_default(dir.path()).unwrap(), "stable");
         assert!(default_channel_ok("1.92.0") && default_channel_ok("stable"));
         assert!(!default_channel_ok("stable-x86_64-unknown-linux-gnu"));
         assert!(!default_channel_ok("--force"));

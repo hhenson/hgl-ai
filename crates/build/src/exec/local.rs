@@ -292,16 +292,31 @@ impl Local {
                     hgl_ai_proto::redact::single_line(c, 64)
                 )));
             }
-            None => host
-                .as_deref()
-                .and_then(super::toolchain::default_toolchain)
-                .ok_or_else(|| {
-                    refuse(format!(
-                        "no toolchain to provision: [builder] rust_default is not set, and the host's rustup home ({}) names no default",
-                        host.as_deref()
-                            .map_or_else(|| "none".to_owned(), |h| h.display().to_string())
-                    ))
-                })?,
+            None => {
+                // The host's own default, read and never written: `RUSTUP_TOOLCHAIN` of
+                // this process (where the host is its own), else what its rustup home's
+                // settings name.
+                let env = self
+                    .toolchain_host
+                    .is_none()
+                    .then(|| std::env::var("RUSTUP_TOOLCHAIN").ok())
+                    .flatten()
+                    .filter(|t| super::toolchain::toolchain_name_ok(t));
+                match (env, host.as_deref()) {
+                    (Some(t), _) => t,
+                    (None, Some(h)) => super::toolchain::host_default(h).map_err(|why| {
+                        refuse(format!(
+                            "no toolchain to provision: [builder] rust_default is not set, RUSTUP_TOOLCHAIN is not set, and the host's rustup home {why}"
+                        ))
+                    })?,
+                    (None, None) => {
+                        return Err(refuse(
+                            "no toolchain to provision: [builder] rust_default is not set, RUSTUP_TOOLCHAIN is not set, and no host rustup home resolves (RUSTUP_HOME, else the home's)"
+                                .into(),
+                        ));
+                    }
+                }
+            }
         };
         let p = super::toolchain::Provision {
             rustup: &rustup,
