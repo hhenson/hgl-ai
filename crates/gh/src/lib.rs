@@ -142,6 +142,7 @@ esac
 pub mod forge {
     pub use hgl_ai_forge::forge::*;
 
+    #[allow(unused_attributes)]
     #[path = "../tests/forge"]
     pub mod write {
         #[cfg(test)]
