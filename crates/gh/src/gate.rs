@@ -1898,20 +1898,51 @@ async fn fill<F: Forge>(
             f.receipt_carry = Some(from);
         }
         Need::ClosingKeywords => {
-            let declared = Box::pin(declared_closing_tasks(s, bus, repo, &f.pr, closes)).await?;
-            let full = s.full(repo);
-            let block = crate::forge::closing::check_pr_closing_keywords(
-                &full,
-                &f.pr.body,
-                Some(&f.pr.title),
-                &declared,
-            )
-            .map(String::into_boxed_str);
-            f.declared_closing = Some(declared.into_boxed_slice());
+            let (declared, block) = Box::pin(closing_block_for_pr(
+                forge,
+                s,
+                bus,
+                repo,
+                &f.pr,
+                f.main.as_deref(),
+                closes,
+            ))
+            .await?;
+            f.declared_closing = Some(declared);
             f.closing_block = Some(block);
         }
     }
     Ok(())
+}
+
+async fn closing_block_for_pr<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    pr: &Pr,
+    main: Option<&str>,
+    closes: Option<u64>,
+) -> Result<(Box<[IssueRef]>, Option<Box<str>>)> {
+    let declared = declared_closing_tasks(s, bus, repo, pr, closes).await?;
+    let main = match main {
+        Some(m) => m.to_owned(),
+        None => forge.main_head(repo).await?,
+    };
+    let commits = forge
+        .landing_commit_messages(repo, &main, &pr.head)
+        .await?
+        .unwrap_or_default();
+    let full = s.full(repo);
+    let block = crate::forge::closing::check_landing_closing_keywords(
+        &full,
+        &pr.body,
+        Some(&pr.title),
+        &commits,
+        &declared,
+    )
+    .map(String::into_boxed_str);
+    Ok((declared.into_boxed_slice(), block))
 }
 
 async fn declared_closing_tasks(
@@ -5195,8 +5226,155 @@ mod tests {
         assert!(matches!(eval(pr, None).await, Step::Merge(_)));
 
         // Declared task via `opts.closes` passes.
-        let mut pr = base_pr;
+        let mut pr = base_pr.clone();
         pr.body = "Closes #42".into();
         assert!(matches!(eval(pr, Some(42)).await, Step::Merge(_)));
+
+        // Longer same-clause negation and reopen keywords are refused.
+        let mut pr = base_pr.clone();
+        pr.body = "We are not planning right now to fix #980 in this PR".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("\"fix #980\""), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        let mut pr = base_pr.clone();
+        pr.body = "Reopens #980".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("would reopen issue"), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        // Configured custom `branch_prefix` (`agent/`) works in gate.
+        let mut s_custom = s.clone();
+        s_custom.branch_prefix = "agent/".into();
+        let gh = FakeGh::default();
+        let forge_custom = forge::for_repo(&gh, &s_custom, REPO).unwrap();
+        let mut pr = base_pr.clone();
+        pr.branch = "agent/q980-custom".into();
+        pr.body = "Closes #980".into();
+        let mut f = allowed();
+        f.pr = pr;
+        f.closing_block = None;
+        f.declared_closing = None;
+        fill(
+            &forge_custom,
+            &s_custom,
+            None,
+            REPO,
+            &mut f,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.closing_block, Some(None));
+
+        // Forgejo gate checks commit messages entering `main` as well as PR title/body.
+        struct CommitMsgTransport(String);
+        impl crate::forge::http::Transport for CommitMsgTransport {
+            fn send<'a>(
+                &'a self,
+                _req: crate::forge::http::Request<'a>,
+            ) -> crate::forge::http::Boxed<'a, hgl_ai_forge::Result<crate::forge::http::Reply>>
+            {
+                Box::pin(async move {
+                    let body = serde_json::json!([{
+                        "sha": HEAD,
+                        "commit": {"message": &self.0},
+                        "parents": [{"sha": MAIN}],
+                    }])
+                    .to_string();
+                    Ok(crate::forge::http::Reply {
+                        status: 200,
+                        headers: vec![("x-total-count".into(), Some("1".into()))],
+                        body,
+                    })
+                })
+            }
+        }
+        let forgejo_resolved = crate::forge::ResolvedRepo::new(
+            REPO,
+            crate::forge::ForgeProvider::Forgejo,
+            "hhenson",
+            "https://forge.example.test/forge",
+            "https://forge.example.test/forge/api/v1",
+            "https://forge.example.test/forge/hhenson/alpha.git",
+        );
+        let mut tok = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut tok, b"test-token\n").unwrap();
+        let forgejo_cred = || crate::forge::RoleCredential {
+            token_file: Some(tok.path().to_path_buf()),
+            ..Default::default()
+        };
+        let forgejo = crate::forge::forgejo::ForgejoForge::with_transport(
+            std::sync::Arc::new(CommitMsgTransport("WIP\n\nCloses #1039.".into())),
+            forgejo_resolved.clone(),
+            forgejo_cred(),
+        )
+        .unwrap();
+        let mut f_bad = allowed();
+        f_bad.pr = base_pr.clone();
+        f_bad.pr.head = HEAD.into();
+        f_bad.main = Some(MAIN.into());
+        f_bad.closing_block = None;
+        f_bad.declared_closing = None;
+        fill(
+            &forgejo,
+            &s,
+            None,
+            REPO,
+            &mut f_bad,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        let msg = f_bad
+            .closing_block
+            .flatten()
+            .expect("commit Closes #1039 must block");
+        assert!(msg.contains("commit "), "{msg}");
+        assert!(msg.contains("undeclared issue"), "{msg}");
+
+        // Declared task closure inside a commit message passes cleanly.
+        let forgejo_ok = crate::forge::forgejo::ForgejoForge::with_transport(
+            std::sync::Arc::new(CommitMsgTransport("Fix bug\n\nCloses #980.".into())),
+            forgejo_resolved,
+            forgejo_cred(),
+        )
+        .unwrap();
+        let mut f_ok = allowed();
+        f_ok.pr = base_pr;
+        f_ok.pr.head = HEAD.into();
+        f_ok.main = Some(MAIN.into());
+        f_ok.closing_block = None;
+        f_ok.declared_closing = None;
+        fill(
+            &forgejo_ok,
+            &s,
+            None,
+            REPO,
+            &mut f_ok,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_ok.closing_block, Some(None));
     }
 }

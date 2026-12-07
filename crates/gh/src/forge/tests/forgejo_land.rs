@@ -120,12 +120,17 @@ impl Repos {
 
     /// As [`Self::pull`], `file` holding `text` (`file` may be in a directory).
     fn pull_with(&self, n: u64, file: &str, text: &str) -> String {
+        self.pull_with_message(n, file, text, &format!("change {n}"))
+    }
+
+    /// As [`Self::pull_with`], with an explicit commit message.
+    fn pull_with_message(&self, n: u64, file: &str, text: &str, message: &str) -> String {
         git(&self.work, &["checkout", "-q", "--detach", &self.base]);
         let at = self.work.join(file);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, text).unwrap();
         git(&self.work, &["add", "."]);
-        git(&self.work, &["commit", "-q", "-m", &format!("change {n}")]);
+        git(&self.work, &["commit", "-q", "-m", message]);
         let head = git(&self.work, &["rev-parse", "HEAD"]);
         let spec = format!("{head}:refs/pull/{n}/head");
         git(
@@ -383,10 +388,15 @@ impl Fake {
         })
     }
 
-    /// A commit as Forgejo gives it: its ID and parents.
+    /// A commit as Forgejo gives it: its ID, commit message, and parents.
     fn commit_json(&self, sha: &str) -> Value {
         let parents = self.repos.parents(&self.repos.forge, sha);
-        json!({"sha": sha, "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>()})
+        let msg = git(&self.repos.forge, &["log", "-1", "--format=%B", sha]);
+        json!({
+            "sha": sha,
+            "commit": {"message": msg.trim_end_matches('\n')},
+            "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>(),
+        })
     }
 
     fn read(&self, url: &str) -> Reply {
@@ -656,7 +666,8 @@ impl Fx {
                 landing_token_file: Some(self.tok.clone()),
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_branch_prefix("codex/");
         if mirror {
             f.with_landing_mirror(&self.repos.mirror.display().to_string())
         } else {
@@ -1395,6 +1406,14 @@ impl Forge for Split<'_> {
     }
     async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
         self.stub.commits_behind(repo, head, base).await
+    }
+    async fn landing_commit_messages(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.real.landing_commit_messages(repo, base, head).await
     }
     async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
         self.stub.compare_files(repo, base, head).await
@@ -2143,4 +2162,56 @@ async fn pr_body_edited_after_check_refuses_before_moving_main() {
     );
     assert_eq!(fx.repos.main(), fx.repos.base);
     assert_eq!(fx.fake.merged(7), None);
+}
+
+/// hgl-ai#1380: commit messages entering `main` (`main..head`) with closing/reopen keywords are
+/// checked before staging and on the exact-head pre-move check, and `branch_prefix` matches config.
+#[tokio::test]
+async fn commit_messages_and_configured_branch_prefix_guard_land_at_head() {
+    for (commit_msg, expected_substr) in [
+        ("Implement part 1\n\nCloses #1039.", "undeclared issue"),
+        (
+            "We are not planning right now to fix #7 in this PR.",
+            "has negated closing keyword",
+        ),
+        ("Reopens #7.", "would reopen issue"),
+    ] {
+        let fx = Fx::new();
+        fx.repos
+            .pull_with_message(7, "b.txt", "updated\n", commit_msg);
+        fx.fake.set(|s| {
+            s.pulls.get_mut(&7).unwrap().body = Some("Clean PR body".into());
+        });
+        let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        match m {
+            Merge::Refused { why, stop: None } => {
+                assert!(why.contains("commit "), "{commit_msg:?} -> {why}");
+                assert!(why.contains(expected_substr), "{commit_msg:?} -> {why}");
+            }
+            other => panic!("expected refusal for {commit_msg:?}, got {other:?}"),
+        }
+        assert_eq!(fx.repos.main(), fx.repos.base);
+        assert_eq!(fx.repos.staged(7), None);
+        assert_eq!(fx.fake.merged(7), None);
+    }
+
+    // Legitimate `Closes #7` inside a commit on `agent/q7` passes when configured prefix is `agent/`.
+    let fx = Fx::new();
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Implement #7\n\nCloses #7.");
+    fx.fake.set(|s| {
+        let p = s.pulls.get_mut(&7).unwrap();
+        p.body = Some("Summary".into());
+        p.branch = Some("agent/q7-task".into());
+    });
+    let forge_agent = fx.forge().with_branch_prefix("agent/");
+    assert_eq!(
+        merge(&forge_agent, &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap(),
+        Merge::Merged { uuid: None }
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
 }

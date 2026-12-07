@@ -282,23 +282,27 @@ impl ForgejoForge<'_> {
         &self,
         target: &LandingTarget,
         confirmed: &ConfirmedPull,
+        commits: &[(String, String)],
         extra_declared: &[IssueRef],
     ) -> Option<String> {
         let full = self.full(&target.repo);
         let mut declared = extra_declared.to_vec();
-        if let Some(task) = closing::branch_task_issue(
-            &full,
-            &confirmed.branch,
-            "codex/",
-            confirmed.head_repo.as_deref(),
-        ) {
+        if let Some(prefix) = self.branch_prefix.as_deref()
+            && let Some(task) = closing::branch_task_issue(
+                &full,
+                &confirmed.branch,
+                prefix,
+                confirmed.head_repo.as_deref(),
+            )
+        {
             declared.push(task);
         }
         declared.extend(closing::parse_closes_task_fields(&full, &confirmed.body));
-        closing::check_pr_closing_keywords(
+        closing::check_landing_closing_keywords(
             &full,
             &confirmed.body,
             Some(&confirmed.title),
+            commits,
             &declared,
         )
     }
@@ -336,11 +340,11 @@ impl ForgejoForge<'_> {
             return refused(why);
         }
         let declared = checks.declared_closing_issues().await?;
-        if let Some(why) = self.check_closing_keywords(target, &confirmed, &declared) {
+        if let Some(why) = self.check_closing_keywords(target, &confirmed, &[], &declared) {
             return refused(why);
         }
-        drop(confirmed);
-        let merged = Box::pin(self.stage_and_move(target, main, guard, &declared)).await?;
+        let merged =
+            Box::pin(self.stage_and_move(target, main, guard, confirmed, &declared)).await?;
         done(merged)
     }
 
@@ -349,6 +353,7 @@ impl ForgejoForge<'_> {
         target: &LandingTarget,
         main: &str,
         guard: Guard<'_>,
+        initial: ConfirmedPull,
         declared: &[IssueRef],
     ) -> Result<Merge> {
         let repo = target.repo.as_str();
@@ -364,6 +369,11 @@ impl ForgejoForge<'_> {
         if at_main.as_deref() != Some(main) || at_head.as_deref() != Some(head.as_str()) {
             return Err(invalid(CHANGED));
         }
+        let commits = r.ws.commit_messages(main, &head).await?;
+        if let Some(why) = self.check_closing_keywords(target, &initial, &commits, declared) {
+            return Ok(Merge::Refused { why, stop: None });
+        }
+        drop(initial);
         let staged_ref = landing_ref(target.number);
         let staged = match r
             .ws
@@ -436,7 +446,7 @@ impl ForgejoForge<'_> {
         self.admitted(repo, guard, "moving main").await?;
         {
             let confirmed = self.confirm_target_with_pull(target, main).await?;
-            if let Some(why) = self.check_closing_keywords(target, &confirmed, declared) {
+            if let Some(why) = self.check_closing_keywords(target, &confirmed, &commits, declared) {
                 return Ok(Merge::Refused { why, stop: None });
             }
         }

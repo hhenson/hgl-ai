@@ -714,6 +714,8 @@ pub struct ForgejoForge<'a> {
     landing_mirror: Option<String>,
     /// Where the controller is told the second host failed a landing (FORGE-15).
     landing_alert: Option<crate::forge::AlertRoute>,
+    /// Configured task branch prefix for closing-keyword checks and PR write warnings.
+    branch_prefix: Option<String>,
 }
 
 /// Unix seconds by this host's clock.
@@ -758,7 +760,14 @@ impl<'a> ForgejoForge<'a> {
             landing_token_file: credential.landing_token_file.clone(),
             landing_mirror: None,
             landing_alert: None,
+            branch_prefix: None,
         })
+    }
+
+    /// Configure the task branch prefix used in landing guards and write-time PR warnings.
+    pub fn with_branch_prefix(mut self, prefix: &str) -> Self {
+        self.branch_prefix = Some(prefix.to_owned());
+        self
     }
 
     /// Keep FORGE-5's finding records in `store` (the hub).
@@ -973,6 +982,39 @@ impl<'a> ForgejoForge<'a> {
             _ => return Err(resp("commit count", "count and page disagree")),
         }
         Ok(Some(count))
+    }
+
+    /// Every commit reachable from `head` and not from `base`, as `(sha, message)`.
+    async fn range_commit_messages(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<(String, String)>> {
+        check_sha("comparison", base)?;
+        check_sha("comparison", head)?;
+        let api = self.repo_api(repo)?;
+        let list = self
+            .list(
+                "comparison commits",
+                &format!(
+                    "{api}/commits?sha={head}&not={base}&stat=false&verification=false&files=false"
+                ),
+            )
+            .await?;
+        let mut out = Vec::with_capacity(list.len());
+        for c in &list {
+            let sha = sha_at(c, "/sha")
+                .ok_or_else(|| resp("comparison commits", "invalid commit ID"))?
+                .to_owned();
+            let message = c
+                .pointer("/commit/message")
+                .and_then(Value::as_str)
+                .ok_or_else(|| resp("comparison commits", "missing commit message"))?
+                .to_owned();
+            out.push((sha, message));
+        }
+        Ok(out)
     }
 
     /// Every commit reachable from `head` and not from `base`, as `sha -> parents`.
@@ -2528,6 +2570,15 @@ impl Forge for ForgejoForge<'_> {
     async fn moved_past(&self, repo: &str, merge: &str, tip: &str) -> Result<bool> {
         // The commits `tip` has that `merge` lacks.
         Ok(self.commits_behind(repo, merge, tip).await? > 0)
+    }
+
+    async fn landing_commit_messages(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.range_commit_messages(repo, base, head).await.map(Some)
     }
 
     async fn inline_comments(

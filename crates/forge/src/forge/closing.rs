@@ -2,11 +2,12 @@
 //! (hgl-ai#1380).
 //!
 //! Forgejo closes any issue named after a closing keyword (`close`, `closes`, `closed`,
-//! `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`), including inside negated
-//! prose (`"does not close #1039"`) and across repositories (`"Fixes owner/repo#N"`).
+//! `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`) and reopens any issue named
+//! after a reopen keyword (`reopen`, `reopens`, `reopened`), including inside negated prose
+//! (`"does not close #N"`, `"does not reopen #N"`) and across repositories (`"Fixes owner/repo#N"`).
 //!
 //! A PR may only use non-negated closing keywords for issues it declares it closes: its
-//! task issue(s) or explicit `Closes-task:` lines in the PR body.
+//! task issue(s) or explicit `Closes-task:` lines in the PR body. Reopen keywords are always refused.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -28,8 +29,9 @@ static CLOSES_TASK_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 static ISSUE_IN_BRANCH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^q?([1-9][0-9]*)(?:[-_/]|$)").unwrap());
 
-static CLOSING_KEYWORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b").unwrap());
+static CLOSING_KEYWORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|reopen(?:s|ed)?)\b").unwrap()
+});
 static KEYWORD_SEP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[ \t]*:[ \t]*|[ \t]+)").unwrap());
 static LIST_SEP: LazyLock<Regex> = LazyLock::new(|| {
@@ -49,8 +51,7 @@ static REF_REPO: LazyLock<Regex> =
 static REF_BARE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[#!]([1-9][0-9]*)\b").unwrap());
 
 static NEGATION_BEFORE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:not|never|cannot|nor|neither|without|[a-z]+n't)\b(?:\s+[a-z']+){0,2}\s*$")
-        .unwrap()
+    Regex::new(r"(?i)\b(?:not|never|cannot|nor|neither|without|[a-z]+n't)\b").unwrap()
 });
 
 const MAX_QUOTE_LEN: usize = 120;
@@ -120,7 +121,7 @@ pub fn branch_task_issue(
     branch_prefix: &str,
     head_repo: Option<&str>,
 ) -> Option<IssueRef> {
-    if !head_repo.is_some_and(|r| r.eq_ignore_ascii_case(full_repo)) {
+    if branch_prefix.is_empty() || !head_repo.is_some_and(|r| r.eq_ignore_ascii_case(full_repo)) {
         return None;
     }
     let rest = branch.strip_prefix(branch_prefix)?;
@@ -128,8 +129,15 @@ pub fn branch_task_issue(
     Some(IssueRef::new(full_repo, num))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingKind {
+    Close,
+    Reopen,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosingMatch {
+    pub kind: ClosingKind,
     pub issue: IssueRef,
     pub phrase: String,
     pub context: String,
@@ -159,10 +167,27 @@ fn parse_ref_at(full_repo: &str, slice: &str) -> Option<(IssueRef, usize)> {
     None
 }
 
+fn classify_keyword(word: &str) -> ClosingKind {
+    if word
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("reopen"))
+    {
+        ClosingKind::Reopen
+    } else {
+        ClosingKind::Close
+    }
+}
+
 fn clause_start(text: &str, before: usize) -> usize {
     text[..before]
-        .rfind(['\n', '\r', '.', ';', ',', '(', '['])
-        .map_or(0, |idx| idx + 1)
+        .char_indices()
+        .rfind(|&(_, ch)| {
+            matches!(
+                ch,
+                '\n' | '\r' | '.' | ';' | ',' | '(' | '[' | ':' | '\u{2014}'
+            )
+        })
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8())
 }
 
 /// Find every closing-keyword-plus-issue match in `text`.
@@ -215,6 +240,7 @@ pub fn find_closing_matches(full_repo: &str, text: &str) -> Vec<ClosingMatch> {
                 phrase.clone()
             };
             matches.push(ClosingMatch {
+                kind: classify_keyword(kw.as_str()),
                 issue,
                 phrase,
                 context,
@@ -234,18 +260,27 @@ pub fn find_closing_matches(full_repo: &str, text: &str) -> Vec<ClosingMatch> {
 }
 
 fn format_violation(source: &str, m: &ClosingMatch) -> String {
+    let (action, noun, outcome) = match m.kind {
+        ClosingKind::Close => ("close", "closing keyword", "close"),
+        ClosingKind::Reopen => ("reopen", "reopen keyword", "reopen"),
+    };
     if m.negated {
         if m.context != m.phrase && m.context.contains(&m.phrase) {
             format!(
-                "{source} has negated closing keyword \"{}\" (matches \"{}\" for {}#{}); Forgejo would close it on merge — reword (\"for\", \"see\", \"part of\")",
+                "{source} has negated {noun} \"{}\" (matches \"{}\" for {}#{}); Forgejo would {outcome} it on merge — reword (\"for\", \"see\", \"part of\")",
                 m.context, m.phrase, m.issue.full_repo, m.issue.number
             )
         } else {
             format!(
-                "{source} has negated closing keyword \"{}\" for {}#{}; Forgejo would close it on merge — reword (\"for\", \"see\", \"part of\")",
+                "{source} has negated {noun} \"{}\" for {}#{}; Forgejo would {outcome} it on merge — reword (\"for\", \"see\", \"part of\")",
                 m.phrase, m.issue.full_repo, m.issue.number
             )
         }
+    } else if m.kind == ClosingKind::Reopen {
+        format!(
+            "{source} would {action} issue {}#{} via \"{}\"; Forgejo would {outcome} it on merge — reword (\"for\", \"see\", \"part of\")",
+            m.issue.full_repo, m.issue.number, m.phrase
+        )
     } else {
         format!(
             "{source} would close undeclared issue {}#{} via \"{}\"; declare it with `Closes-task:` or reword (\"for\", \"see\", \"part of\")",
@@ -254,22 +289,42 @@ fn format_violation(source: &str, m: &ClosingMatch) -> String {
     }
 }
 
-/// Check PR body (and optional title) for closing keywords that are negated or target
-/// issues outside `declared`. Returns `Some(reason)` when the merge must be refused.
-pub fn check_pr_closing_keywords(
+fn short_sha(sha: &str) -> &str {
+    let end = sha.char_indices().nth(12).map_or(sha.len(), |(idx, _)| idx);
+    &sha[..end]
+}
+
+/// Check PR body, optional title, and commit `(sha, message)` pairs entering `main` for
+/// closing/reopen keywords that are negated, reopen an issue, or target issues outside `declared`.
+pub fn check_landing_closing_keywords(
     full_repo: &str,
     body: &str,
     title: Option<&str>,
+    commits: &[(String, String)],
     declared: &[IssueRef],
 ) -> Option<String> {
     let declared_set: BTreeSet<&IssueRef> = declared.iter().collect();
     let mut violations = Vec::new();
-    for (source, text) in std::iter::once(("PR body", body))
-        .chain(title.filter(|t| !t.is_empty()).map(|t| ("PR title", t)))
+    let pr_sources = [
+        ("PR body".to_owned(), body),
+        (
+            "PR title".to_owned(),
+            title.filter(|t| !t.is_empty()).unwrap_or(""),
+        ),
+    ];
+    for (source, text) in pr_sources
+        .into_iter()
+        .filter(|(_, text)| !text.is_empty())
+        .chain(
+            commits
+                .iter()
+                .filter(|(_, msg)| !msg.is_empty())
+                .map(|(sha, msg)| (format!("commit {}", short_sha(sha)), msg.as_str())),
+        )
     {
         for m in find_closing_matches(full_repo, text) {
-            if m.negated || !declared_set.contains(&m.issue) {
-                violations.push(format_violation(source, &m));
+            if m.negated || m.kind == ClosingKind::Reopen || !declared_set.contains(&m.issue) {
+                violations.push(format_violation(&source, &m));
             }
         }
     }
@@ -289,6 +344,17 @@ pub fn check_pr_closing_keywords(
     }
 }
 
+/// Check PR body (and optional title) for closing/reopen keywords that are negated, reopen an
+/// issue, or target issues outside `declared`. Returns `Some(reason)` when the merge must be refused.
+pub fn check_pr_closing_keywords(
+    full_repo: &str,
+    body: &str,
+    title: Option<&str>,
+    declared: &[IssueRef],
+) -> Option<String> {
+    check_landing_closing_keywords(full_repo, body, title, &[], declared)
+}
+
 /// Write-time warning when creating or updating a PR whose body or title contains a
 /// closing keyword that is negated or targets an undeclared issue.
 pub fn pr_write_warning(
@@ -305,12 +371,12 @@ pub fn pr_write_warning(
     check_pr_closing_keywords(full_repo, body, Some(title), &declared)
 }
 
-/// Emit a write-time warning when opening a PR with a negated or undeclared closing keyword.
-pub fn warn_pr_open(full_repo: &str, request: &super::NewPullRequest) {
+/// Emit a write-time warning when opening a PR with a negated, reopen, or undeclared closing keyword.
+pub fn warn_pr_open(full_repo: &str, branch_prefix: &str, request: &super::NewPullRequest) {
     if let Some(warning) = pr_write_warning(
         full_repo,
         &request.branch,
-        "codex/",
+        branch_prefix,
         &request.body,
         &request.title,
     ) {
@@ -466,5 +532,96 @@ mod tests {
             title_warn.contains("\"Fixes other/repo#9\""),
             "{title_warn}"
         );
+        // Configured non-default branch prefix recognizes declared task issue cleanly.
+        assert_eq!(
+            pr_write_warning(
+                FULL,
+                "agent/q1380-guard",
+                "agent/",
+                "Closes #1380.",
+                "Guard (#1380)",
+            ),
+            None
+        );
+        let reopen_warn = pr_write_warning(
+            FULL,
+            "agent/q1380-guard",
+            "agent/",
+            "Reopens #1380.",
+            "Guard",
+        )
+        .unwrap();
+        assert!(reopen_warn.contains("would reopen issue"), "{reopen_warn}");
+    }
+
+    #[test]
+    fn long_same_clause_negation_is_refused_and_cross_clause_legit_closure_passes() {
+        let declared = [IssueRef::new(FULL, 1039), IssueRef::new(FULL, 1380)];
+        let long_negation = "We are not planning right now to fix #1039 in this PR";
+        let err = check_pr_closing_keywords(FULL, long_negation, None, &declared).unwrap();
+        assert!(err.contains("has negated closing keyword"), "{err}");
+        assert!(err.contains("\"fix #1039\""), "{err}");
+
+        let legitimate =
+            "Does not touch callback cache; closes #1380.\n\nNo functional change, closes #1380.";
+        assert_eq!(
+            check_pr_closing_keywords(FULL, legitimate, None, &declared),
+            None
+        );
+    }
+
+    #[test]
+    fn reopen_keywords_are_always_refused_in_body_and_commits() {
+        let declared = [IssueRef::new(FULL, 1380)];
+        for body in [
+            "Reopen #1380",
+            "reopens #1380",
+            "Reopened hhenson/hgl-ai#1039",
+            "Does not reopen #1380",
+        ] {
+            let err = check_pr_closing_keywords(FULL, body, None, &declared)
+                .unwrap_or_else(|| panic!("expected reopen refusal for {body:?}"));
+            assert!(err.contains("reopen"), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn commit_messages_are_checked_with_declared_and_negation_rules() {
+        let declared = [IssueRef::new(FULL, 1380)];
+        let sha = "abcdef1234567890abcdef1234567890abcdef12".to_owned();
+        assert_eq!(
+            check_landing_closing_keywords(
+                FULL,
+                "Summary",
+                Some("Title"),
+                &[(sha.clone(), "Fix bug\n\nCloses #1380.".into())],
+                &declared,
+            ),
+            None
+        );
+        let undeclared = check_landing_closing_keywords(
+            FULL,
+            "Summary",
+            None,
+            &[(sha.clone(), "Part 1\n\nCloses #1039.".into())],
+            &declared,
+        )
+        .unwrap();
+        assert!(undeclared.contains("commit abcdef123456"), "{undeclared}");
+        assert!(undeclared.contains("undeclared issue"), "{undeclared}");
+
+        let negated = check_landing_closing_keywords(
+            FULL,
+            "Summary",
+            None,
+            &[(
+                sha,
+                "We are not planning right now to fix #1380 in this commit.".into(),
+            )],
+            &declared,
+        )
+        .unwrap();
+        assert!(negated.contains("commit abcdef123456"), "{negated}");
+        assert!(negated.contains("has negated closing keyword"), "{negated}");
     }
 }
