@@ -106,21 +106,15 @@ async fn an_uncaptured_seat_publishes_no_record() {
     stop(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
-    let mut h = harness();
-    // Long enough for each attempt to reach its helpers on a loaded runner.
-    h.opts.turn_timeout = Duration::from_secs(2);
-    let c = h.calls.display().to_string();
+async fn an_oversized_line_is_skipped_and_the_next_line_is_parsed() {
+    let h = harness();
     h.script(
         "codex",
         &format!(
-            "for p in $(cat '{c}/pids' 2>/dev/null); do kill -0 $p 2>/dev/null && echo $p >> '{c}/overlap'; done\n\
-             echo $$ >> '{c}/pids'\n\
-             head -c 3000000 /dev/zero | tr '\\0' x; echo\n\
-             cat '{f}'\n\
-             sleep 60 & echo $! >> '{c}/pids'\n\
-             sleep 60",
+            "head -c 3000000 /dev/zero | tr '\\0' x; echo\n\
+             cat '{f}'",
             f = fixture("codex-ok.jsonl")
         ),
     );
@@ -129,41 +123,81 @@ async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
         "w1",
         note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
     );
-    eventually("the first turn failed and settled", || {
-        h.bus.events(a) == [Ev::Ack] && h.bus.failed_events().len() == 1
-    })
-    .await;
-    // A second turn on the same task starts only after the first one (and every helper
-    // whose pid it recorded) is gone.
-    let q = h.bus.push(
-        "w1",
-        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
-    );
-    eventually("the second turn failed and settled", || {
-        h.bus.events(q) == [Ev::Ack] && h.bus.failed_events().len() == 2
+    eventually("the oversized-output turn acked", || {
+        h.bus.events(a) == [Ev::Ack]
     })
     .await;
     stop(tx, j).await;
-    assert_eq!(h.calls("codex").len(), 2, "one turn each, no blind retry");
-    assert!(
-        !h.calls.join("overlap").exists(),
-        "a turn started while an earlier one lived"
-    );
-    let pids: Vec<i32> = std::fs::read_to_string(h.calls.join("pids"))
-        .unwrap()
-        .lines()
-        .map(|l| l.parse().unwrap())
-        .collect();
-    assert!(pids.len() >= 4);
-    for p in pids {
-        assert!(!alive(p), "{p} outlived its turn");
-    }
+    assert_eq!(h.calls("codex").len(), 1);
+    assert!(h.bus.failed_events().is_empty());
     let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-6")).unwrap();
     assert_eq!(
         tf.sessions.get("codex").map(String::as_str),
         Some(THREAD),
         "the line after the long one was parsed"
     );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hang_is_killed_and_turns_never_overlap() {
+    let mut h = harness();
+    h.opts.turn_timeout = Duration::from_secs(2);
+    let c = h.calls.display().to_string();
+    h.script(
+        "codex",
+        &format!(
+            "echo $$ >> '{c}/pids'\n\
+             sleep 60 & echo $! >> '{c}/pids'\n\
+             sleep 60"
+        ),
+    );
+    let pids = || {
+        std::fs::read_to_string(h.calls.join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect::<Vec<i32>>()
+    };
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
+    );
+    eventually("the first turn and its helper recorded their pids", || {
+        pids().len() == 2
+    })
+    .await;
+    eventually("the first turn failed and settled", || {
+        h.bus.events(a) == [Ev::Ack] && h.bus.failed_events().len() == 1
+    })
+    .await;
+    for p in pids() {
+        assert!(!alive(p), "{p} outlived the first turn");
+    }
+    let lock = FileLock::turn(&h.work().join("w1/demo-6/turn.lock"))
+        .unwrap()
+        .expect("no process from the first turn still holds its turn lock");
+    drop(lock);
+
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("the second turn and its helper recorded their pids", || {
+        pids().len() == 4
+    })
+    .await;
+    eventually("the second turn failed and settled", || {
+        h.bus.events(q) == [Ev::Ack] && h.bus.failed_events().len() == 2
+    })
+    .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("codex").len(), 2, "one turn each, no blind retry");
+    assert_eq!(pids().len(), 4);
+    for p in pids() {
+        assert!(!alive(p), "{p} outlived its turn");
+    }
 }
 
 #[tokio::test(start_paused = true)]

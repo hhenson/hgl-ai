@@ -702,7 +702,11 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "bridge-proc-integration"
 # Real child processes: agent runs, time limits, process groups and signals (hgl-ai#940,
 # hgl-ai#305). No hub is needed.
-run = "cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- proc::tests::"
+run = """
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- proc::tests:: &&
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed --exact &&
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- tests::turns::a_hang_is_killed_and_turns_never_overlap --exact
+"""
 platforms = ["linux", "macos"]
 paths = ["crates/bridge/**", "crates/cap/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
