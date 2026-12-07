@@ -1522,7 +1522,6 @@ dependencies = [
  "hgl-ai-test-hub",
  "libc",
  "regex",
- "reqwest",
  "rustls",
  "semver",
  "serde",

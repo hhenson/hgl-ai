@@ -2080,7 +2080,7 @@ duplicate pushes.
     and the train's `pending` make a restarted bridge finish it once, as today.
   - `release watch` may be detached (`--detach`, then `gh wait ID`) and then
     outlives its turn. Today its deadline is in memory and its result goes to its
-    caller (crates/gh/src/release.rs), so it gets a record. Before the command is
+    caller (crates/release/src/release.rs), so it gets a record. Before the command is
     answered the bridge writes `op.<user>.<id>` as `started`, with the repository,
     the commit, the deadline as an absolute time and its own instance as runner,
     and adds the id to `run.<user>`, the list of that user's running actions.
