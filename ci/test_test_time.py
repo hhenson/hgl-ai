@@ -247,6 +247,35 @@ class TestTimeTest(unittest.TestCase):
         })
         self.assertPasses()
 
+    def test_inline_mod_path_attr_normalizes_directory_segment(self):
+        self.write(
+            "crates/gh/src/lib.rs",
+            "pub mod forge {\n"
+            "    #[allow(unused_attributes)]\n"
+            "    #[path = \"../tests/forge\"]\n"
+            "    pub mod write {\n"
+            "        #[cfg(test)]\n"
+            "        #[path = \"write_tests.rs\"]\n"
+            "        pub(crate) mod tests;\n"
+            "    }\n"
+            "}\n",
+        )
+        self.write(
+            "crates/gh/src/tests/forge/write_tests.rs",
+            "#[test]\nfn runs_cli() { std::process::Command::new(\"gh\"); }\n",
+        )
+        self.assertFails(
+            "crates/gh/src/tests/forge/write_tests.rs:2: process counted 1 with no baseline entry"
+        )
+        self.baseline({
+            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
+            (
+                "process",
+                "crates/gh/src/tests/forge/write_tests.rs",
+            ): (1, "path-remapped inline module launches cli"),
+        })
+        self.assertPasses()
+
 
 if __name__ == "__main__":
     unittest.main()
