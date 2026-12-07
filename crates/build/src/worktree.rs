@@ -25,6 +25,36 @@ impl Drop for Scratch {
     }
 }
 
+fn create_traversable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current
+        .try_exists()
+        .map_err(|e| format!("checking snapshot directory {}: {e}", current.display()))?
+    {
+        missing.push(current);
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("creating snapshot staging {}: {e}", path.display()))?;
+    for directory in missing {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).map_err(
+            |e| {
+                format!(
+                    "making snapshot directory {} traversable: {e}",
+                    directory.display()
+                )
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// Commit `src` as it stands through a private index, then export that otherwise
 /// unreferenced commit through a temporary repository and ref. Neither the checkout's real
 /// index nor any of its refs is written.
@@ -33,8 +63,7 @@ pub fn stage(src: &Path, work_root: &Path, id: &str) -> Result<Snapshot, String>
 
     let source = staged_path(work_root, id)?;
     let root = source.parent().expect("the snapshot has its staging root");
-    std::fs::create_dir_all(root)
-        .map_err(|e| format!("creating snapshot staging {}: {e}", root.display()))?;
+    create_traversable(root)?;
     // Other host users traverse this directory and the builder removes a consumed bundle.
     // The bundle itself stays unwritable by everyone, including a restrictive-umask seat.
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o777))

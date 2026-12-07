@@ -218,7 +218,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   in-process default. Production submission uses a temporary index for `read-tree`, `add -A`,
   `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
   `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.
-  The staging directory is traversable and the published bundle mode 0444 regardless of the
+  Every newly created staging parent, including an absent work root, is made mode 0755;
+  the staging directory is traversable and the published bundle mode 0444 regardless of the
   seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
   outcome, retaining it across retries. Submission returns immediately and notifies the
   current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder's

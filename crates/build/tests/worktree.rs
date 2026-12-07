@@ -619,6 +619,10 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
             std::fs::metadata(&snapshot.source).unwrap().mode() & 0o777,
             0o444
         );
+        assert_eq!(
+            std::fs::metadata(rig.root.join("work")).unwrap().mode() & 0o777,
+            0o755
+        );
         println!("snapshot={}", snapshot.head);
         std::io::stdout().flush().unwrap();
         let mut go = [0];
@@ -640,8 +644,10 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
     let root = tmp.path().join("case");
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-    std::fs::create_dir(root.join("work")).unwrap();
-    std::fs::set_permissions(root.join("work"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        !root.join("work").exists(),
+        "production creates the absent work root"
+    );
     let test = std::env::current_exe().unwrap();
     let command = |role: &str, uid: u32| {
         let mut c = Command::new("chroot");
