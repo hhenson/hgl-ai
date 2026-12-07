@@ -2,9 +2,17 @@
 //! arithmetic, wire records, and the ticks-only state machine with catch-up, grace,
 //! restart recovery and manual triggers. No I/O; time is passed in.
 
+pub mod catalog;
 pub mod engine;
 pub mod schedule;
 pub mod wire;
+
+pub use catalog::{
+    S4_SCHEDULES, SCHEDULE_BRIDGE_CLEAN, SCHEDULE_BRIDGE_RECLAIM, SCHEDULE_BRIDGE_REPORT,
+    SCHEDULE_BUILDER_PROBE, SCHEDULE_BUILDER_SWEEP, SCHEDULE_FORGE_BACKUP,
+    SCHEDULE_PRECHECK_HARVEST, SCHEDULE_RELEASE_BACK, SCHEDULE_USAGE_POLL, is_s4_schedule,
+    s4_schedule_names,
+};
 
 pub use engine::{
     DesiredSchedule, DueOutcome, PendingTick, ScheduleState, build_hb, next_wakeup,

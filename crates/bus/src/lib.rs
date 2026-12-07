@@ -52,6 +52,7 @@ mod kv_read;
 pub mod scheduler;
 mod screen;
 mod startup;
+pub mod tick;
 pub mod timers;
 mod turns;
 pub mod upgrade;
@@ -74,6 +75,10 @@ pub use inbox_release::{
 };
 pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
+pub use tick::{
+    BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,
+    TickSubscriber, UtcClock,
+};
 pub use usage::UsagePut;
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
