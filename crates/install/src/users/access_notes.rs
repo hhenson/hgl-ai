@@ -1,4 +1,7 @@
-use hgl_ai_proto::{OWNER_NOTES_PREFIX, SCREEN_NOTES_PREFIX, STREAM_NOTES, SUBJECT_PREFIX, Seat};
+use hgl_ai_proto::{
+    BUILD_RECOVERY_NOTES_PREFIX, BUILDER_NOTES_PREFIX, OWNER_NOTES_PREFIX, SCREEN_NOTES_PREFIX,
+    STREAM_NOTES, SUBJECT_PREFIX, Seat,
+};
 
 use super::{Access, Row, Target, row, subj};
 
@@ -19,6 +22,18 @@ pub(super) fn rows() -> Vec<Row> {
         row(
             subj(format!("{SUBJECT_PREFIX}.*")),
             [W, W, W, W, No, No, No, No, No],
+        ),
+        // Builder execution receipts and refusal alerts (hgl-ai#1362): only builders
+        // publish here.
+        row(
+            subj(format!("{BUILDER_NOTES_PREFIX}.*")),
+            [No, No, W, No, No, No, No, No, No],
+        ),
+        // Coordinator build-recovery notices (hgl-ai#1362): only the coordinator
+        // publishes here.
+        row(
+            subj(format!("{BUILD_RECOVERY_NOTES_PREFIX}.*")),
+            [No, W, No, No, No, No, No, No, No],
         ),
         row(
             subj(format!("{OWNER_NOTES_PREFIX}.*")),

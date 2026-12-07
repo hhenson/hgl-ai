@@ -140,6 +140,12 @@ pub const OWNER_NOTES_PREFIX: &str = "hgl.notes.owner";
 /// Screen replies and digests (PROTO-20).
 pub const SCREEN_NOTES_PREFIX: &str = "hgl.notes.screen";
 
+/// Builder execution receipts and refusal alerts (`hgl.notes.builder.<seat>`, hgl-ai#1362).
+pub const BUILDER_NOTES_PREFIX: &str = "hgl.notes.builder";
+
+/// Coordinator build-recovery notices (`hgl.notes.build-recovery.<seat>`, hgl-ai#1362).
+pub const BUILD_RECOVERY_NOTES_PREFIX: &str = "hgl.notes.build-recovery";
+
 /// The screen's sender name and intake address.
 pub const SCREEN: &str = "screen";
 pub const PRECHECK: &str = "precheck";

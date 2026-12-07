@@ -28,6 +28,11 @@ pub const WORKTREE_BUILD_VERSION: u32 = 3;
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
 pub const BUILDER_PREFIX: &str = "builder.";
+/// Prefix of durable completion evidence keys in `HGL_BUILD` (`completion.<delivery>`,
+/// hgl-ai#1362).
+pub const COMPLETION_PREFIX: &str = "completion.";
+/// Pattern of durable completion evidence keys in `HGL_BUILD` (hgl-ai#1362).
+pub const COMPLETION_KEYS: &str = "completion.>";
 pub const TRAIN_BUILD_PREFIX: &str = "train.build.";
 
 string_enum!(
@@ -611,6 +616,11 @@ pub fn recipe_key(repo: &str) -> String {
 /// `run.<id>`
 pub fn run_key(id: &str) -> String {
     format!("run.{id}")
+}
+
+/// `completion.<delivery>` in `HGL_BUILD` (hgl-ai#1362).
+pub fn completion_key(delivery: &str) -> String {
+    format!("{COMPLETION_PREFIX}{delivery}")
 }
 
 /// `builder.<label>` in `HGL_HOSTS`.
@@ -1788,5 +1798,12 @@ mod tests {
         assert!(!j.contains("dirty"));
         assert!(!j.contains("\"tree\""));
         assert_eq!(serde_json::from_str::<Summary>(&j).unwrap(), s);
+    }
+
+    #[test]
+    fn completion_key_constants() {
+        assert_eq!(COMPLETION_PREFIX, "completion.");
+        assert_eq!(COMPLETION_KEYS, "completion.>");
+        assert_eq!(completion_key("del-1"), "completion.del-1");
     }
 }
