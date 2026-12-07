@@ -1774,6 +1774,22 @@ exit 1
             let t = taken.unwrap_or_else(|e| panic!("{e:?}\n{}", logs()));
             assert!(t.replaced, "{t:?}");
             assert!(default_toolchain(&toolchain).is_some(), "{}", logs());
+            // With the host's default installed, it is copied: no install, quickly.
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
+            let default = std::env::var("RUSTUP_TOOLCHAIN")
+                .ok()
+                .filter(|t| toolchain_name_ok(t))
+                .or_else(|| host_default(&host).ok());
+            let installed = default.as_deref().and_then(|d| installed_in(&host, d));
+            let downloaded = toolchain
+                .join(PROVISION_LOGS)
+                .join("rustup-install.log")
+                .exists();
+            assert!(
+                installed.is_none() || (!downloaded && took < Duration::from_secs(20)),
+                "default {default:?}, installed {installed:?}: provisioning took {took:?}, downloaded {downloaded}\n{}",
+                logs()
+            );
             assert!(
                 took < Duration::from_secs(60),
                 "provisioning took {took:?}\n{}",
