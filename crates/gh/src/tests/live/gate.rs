@@ -717,3 +717,59 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         crate::builds::VerdictState::Pass(pass)
     );
 }
+
+/// hgl-ai#1066 review: a queued cold comparison cannot satisfy a missing warm gate
+/// request. The gate dispatches its own warm job instead of adopting and waiting for it.
+#[tokio::test]
+async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{COLD_BUILD_VERSION, reply_seat};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = super::train::parked_builder(&r).await;
+    let id = "20261127-150000-c01d00";
+    let job = BuildJob {
+        train_base: Vec::new(),
+        v: COLD_BUILD_VERSION,
+        id: id.into(),
+        repo: "demo".into(),
+        issue: 7,
+        head: r.head.clone(),
+        base: Some(r.m1.clone()),
+        verdict: Some(r.name.into()),
+        full: false,
+        steps: None,
+        keep_going: true,
+        cold: true,
+        recipe_rev: None,
+        reply_to: reply_seat(id).unwrap(),
+        notify: None,
+        requester: "controller".into(),
+    };
+    store::run_put(&r.b, &request::queued(&job, &b))
+        .await
+        .unwrap();
+    r.b.send(&request::note(Seat::new("controller").unwrap(), &b, &job).unwrap())
+        .await
+        .unwrap();
+
+    let state = r.state(Some(&controller_builds()), &r.head, &r.m1).await;
+    let crate::builds::VerdictState::Building(asked) = state else {
+        panic!("the warm request did not dispatch: {state:?}");
+    };
+    assert!(!asked.contains(id), "adopted the cold job: {asked}");
+    let runs = store::runs(&r.b, None, false, 10).await.unwrap();
+    assert_eq!(runs.len(), 2, "cold and warm jobs are distinct");
+    let notes =
+        r.b.read_notes(std::slice::from_ref(&b.inbox), 1, 10, Duration::ZERO)
+            .await
+            .unwrap();
+    let jobs: Vec<BuildJob> = notes
+        .iter()
+        .map(|n| serde_json::from_str(&n.note.body).unwrap())
+        .collect();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().any(|job| job.cold));
+    assert!(jobs.iter().any(|job| !job.cold));
+}

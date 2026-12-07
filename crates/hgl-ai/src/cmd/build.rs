@@ -1059,6 +1059,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
     let requester = requester(Some(&cfg));
     let slot = hgl_ai_proto::build::ChangeSlot::of(&a.repo, a.pr, &a.head);
     let deadline = Instant::now() + a.timeout;
+    let now = hgl_ai_proto::utc_now_stamp();
     let mut pending = Vec::new();
     for cold in [false, true] {
         let key = if cold {
@@ -1084,7 +1085,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
         if current.as_ref().is_some_and(VerdictValue::judged) {
             continue;
         }
-        let follow = current.as_ref().and_then(|v| {
+        let follow = current.as_ref().filter(|v| !v.expired(&now)).and_then(|v| {
             (v.word == VerdictWord::Running)
                 .then(|| v.id.as_deref().zip(v.builder.as_deref()))
                 .flatten()

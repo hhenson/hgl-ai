@@ -806,8 +806,10 @@ async fn pending_legacy(
                 let Ok(job) = serde_json::from_str::<BuildJob>(&n.body) else {
                     continue;
                 };
+                let warm_key = verdict_key(w.repo, job.issue, w.name, w.head, w.main, w.recipe);
                 if job.check(&n).is_err()
                     || job.verdict.as_deref().and_then(verdict_platform) != Some(builder.platform)
+                    || job.verdict_key(w.recipe) != Some(warm_key)
                 {
                     continue;
                 }

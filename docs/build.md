@@ -338,9 +338,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     1 one failed or did not run, 3 still building or missing.
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
-    asks for either the warm or cold gate build that is missing, follows one already
-    running, and compares the two judged verdicts. The cold key is separate from the warm
-    (and either full) key, so neither overwrites the other. It prints both verdicts and
+    asks for either the warm or cold gate build that is missing or expired, follows one
+    already running within its bound, and compares the two judged verdicts. The cold key
+    is separate from the warm (and either full) key, so neither overwrites the other. It prints both verdicts and
     `MATCH` or `DIFFERENT`; exit 0 means they agree, 1 that they differ, and 3 that a
     judged pair is unavailable. Schedule it after the warm gate build of the change.
     After fixing a builder fault that produced `not-run`, start a fresh

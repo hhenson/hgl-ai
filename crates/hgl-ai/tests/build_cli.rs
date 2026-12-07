@@ -657,6 +657,48 @@ fn builder_runs_a_remote_build_through_the_hub() {
         ))
         .unwrap();
 
+    // hgl-ai#1066 review: an interrupted cold build leaves an expired running value.
+    // The next comparison treats it as missing and really dispatches a replacement.
+    let expired_id = "20261127-140000-aabbcc";
+    let cold_key = hgl_ai_proto::build::cold_verdict_key("demo", 7, platform(), &head, &head, 1);
+    let expired = format!("{head} {head} running {expired_id} lab1 r1 until=20260101T000000Z");
+    runtime.block_on(async {
+        bus.state_put(&cold_key, &expired).await.unwrap();
+        bus.verdict_put(&cold_key, &expired).await.unwrap();
+    });
+    let o = hub
+        .cmd(&[
+            "build",
+            "compare",
+            "demo",
+            "7",
+            platform(),
+            "--head",
+            &head,
+            "--base",
+            &head,
+            "--timeout",
+            "2m",
+        ])
+        .current_dir(&seed)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains(": MATCH"));
+    let verdict = runtime
+        .block_on(hgl_ai_build::store::recorded_verdict(
+            &bus, &cold_key, &head, &head,
+        ))
+        .unwrap()
+        .unwrap();
+    let replacement = verdict.id.unwrap();
+    assert_ne!(replacement, expired_id);
+    let run = runtime
+        .block_on(hgl_ai_build::store::run_get(&bus, &replacement))
+        .unwrap()
+        .expect("the replacement cold build ran");
+    assert_eq!(run.slot, Some(hgl_ai_proto::build::SlotUse::Cold));
+
     // Cleanup is part of done: no checkout left, the clone kept.
     let work = hub.dir.0.join("work/builder");
     assert!(!work.join("jobs").join(&id).exists());
