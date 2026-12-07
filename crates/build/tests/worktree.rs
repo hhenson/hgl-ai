@@ -622,7 +622,7 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         println!("snapshot={}", snapshot.head);
         std::io::stdout().flush().unwrap();
         let mut go = [0];
-        std::io::stdin().read(&mut go).unwrap();
+        std::io::stdin().read_exact(&mut go).unwrap();
         assert_eq!(rig.seat_state(), before, "HEAD, refs, status, stash, index");
         assert_eq!(worktree_fingerprint(&rig.seat), files_before);
         println!("seat uid 1000: HEAD, refs, index and working files unchanged");
