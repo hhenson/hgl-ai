@@ -2068,6 +2068,23 @@ impl Executor for Ssh {
         Ok(())
     }
 
+    fn adopt_owner(
+        &self,
+        locks: i128,
+        generation: u64,
+        root_generation: u64,
+    ) -> Result<(), HostError> {
+        let Some(rec) = &self.recorded else {
+            return Ok(());
+        };
+        self.reachable()?;
+        let marker = OwnerMarker::from_lease(locks, generation).map_err(HostError::Failed)?;
+        *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
+        rec.generation
+            .store(root_generation.max(1), Ordering::SeqCst);
+        self.verify_owner()
+    }
+
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
         let Some(rec) = &self.recorded else {
             return Ok(Takeover::default());

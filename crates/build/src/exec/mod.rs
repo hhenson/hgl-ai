@@ -270,6 +270,17 @@ pub trait Executor: Send + Sync {
     fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
         Ok(())
     }
+    /// During a cooperative same-host handover (hgl-ai#1122), temporarily adopt the live
+    /// outgoing builder's active remote owner marker and root generation while it finishes
+    /// its in-flight builds, verifying that marker is still the highest on the remote.
+    fn adopt_owner(
+        &self,
+        _locks: i128,
+        _generation: u64,
+        _root_generation: u64,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Take over what former holders of the executor left running, before anything is
     /// cleaned (BUILD-19): kill each recorded command, and replace the roots no
     /// container proves free of a writer. An executor that records nothing takes nothing
