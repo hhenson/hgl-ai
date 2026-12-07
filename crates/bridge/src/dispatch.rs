@@ -153,6 +153,63 @@ impl<B: BusApi> Bridge<B> {
             self.refuse_build(seat.name(), &d).await;
             return;
         }
+        let mut resolved_receipt = None;
+        match self.bus.resolve_build_delivery(&d).await {
+            Ok(crate::bus::BuildDelivery::Other) => {}
+            Ok(crate::bus::BuildDelivery::Rejected(why)) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    seq,
+                    subject = %d.subject(),
+                    "terminating invalid protected build delivery: {why}"
+                );
+                let _ = d.term().await;
+                return;
+            }
+            Ok(crate::bus::BuildDelivery::Resolved(resolved)) => {
+                if let Some(key) = &resolved.dedup_key {
+                    match self.is_duplicate_completion(seat, st, &d, key).await {
+                        Ok(true) => {
+                            tracing::info!(
+                                target: "hgl_ai_bridge",
+                                seat = %seat.name(),
+                                seq,
+                                build = %key.build_id,
+                                delivery = key.delivery,
+                                "duplicate build completion delivery; acked"
+                            );
+                            self.ack_direct(seat, st, &d).await;
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "hgl_ai_bridge",
+                                seat = %seat.name(),
+                                seq,
+                                "checking build completion deduplication: {e}; held, looked at again in {:?}",
+                                self.opts.hub_retry
+                            );
+                            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                            return;
+                        }
+                    }
+                }
+                resolved_receipt = Some(resolved);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    seq,
+                    "resolving protected build delivery: {e}; held, looked at again in {:?}",
+                    self.opts.hub_retry
+                );
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+        }
         // Every note passes here before it can start a turn.
         let mut known_end = None;
         if let Some(task) = d.note().task() {
@@ -224,10 +281,86 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
+            if let Some(resolved) = resolved_receipt {
+                st.resolved_receipts.insert(seq, resolved);
+            }
             st.tick_batch.insert(seq, d);
         } else {
+            if let Some(resolved) = resolved_receipt {
+                st.resolved_receipts.insert(seq, resolved);
+            }
             st.pending.push(d);
         }
+    }
+
+    /// Deduplicate direct builder delivery (`hgl.notes.builder.<seat>`) and coordinator
+    /// recovery-reference delivery (`hgl.notes.build-recovery.<seat>`) for the same build
+    /// completion, both in-memory and across bridge restarts via `inbox_settled_through`
+    /// plus exact-subject retained lookup.
+    async fn is_duplicate_completion(
+        &self,
+        seat: &SeatRt,
+        st: &mut SeatState<B::Delivery>,
+        d: &B::Delivery,
+        key: &hgl_ai_proto::build::CompletionDedupKey,
+    ) -> std::result::Result<bool, BusError> {
+        if st.completed_completions.contains(key) {
+            return Ok(true);
+        }
+        let seq = d.seq();
+        let active_matches = |other_seq: u64| {
+            other_seq != seq
+                && st
+                    .resolved_receipts
+                    .get(&other_seq)
+                    .and_then(|r| r.dedup_key.as_ref())
+                    == Some(key)
+        };
+        if st.pending.iter().any(|p| active_matches(p.seq()))
+            || st.tick_batch.keys().any(|s| active_matches(*s))
+            || st
+                .releasing
+                .iter()
+                .any(|r| active_matches(r.delivery.seq()))
+            || st
+                .running
+                .as_ref()
+                .is_some_and(|r| lock(&r.deliveries).iter().any(|x| active_matches(x.seq())))
+        {
+            return Ok(true);
+        }
+        if key.expired {
+            return Ok(false);
+        }
+        let counterpart = if d.subject() == seat.name().builder_subject() {
+            Some((
+                seat.name().build_recovery_subject(),
+                hgl_ai_proto::build::ReceiptGeneration::Recovery(key.delivery)
+                    .message_id(seat.name()),
+            ))
+        } else if d.subject() == seat.name().build_recovery_subject() {
+            Some((
+                seat.name().builder_subject(),
+                hgl_ai_proto::build::ReceiptGeneration::Delivery(key.delivery)
+                    .message_id(seat.name()),
+            ))
+        } else {
+            None
+        };
+        if let Some((subject, msg_id)) = counterpart
+            && let Some(floor) = self.bus.inbox_settled_through(seat.name()).await?
+            && floor > 0
+            && let Some(prior_seq) = self
+                .bus
+                .retained_note_on(&subject, key.delivery, &msg_id)
+                .await?
+            && prior_seq < seq
+            && prior_seq <= floor
+        {
+            st.record_completed_completion(key.clone());
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Whether `seat` already holds `task` for another (or already completed) assignment

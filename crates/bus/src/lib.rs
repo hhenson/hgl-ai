@@ -95,7 +95,11 @@ use tokio::sync::OnceCell;
 use kv_read::keys;
 
 mod build;
-pub use build::BUILD_HISTORY;
+pub use build::{
+    BUILD_HISTORY, current_legacy_receipt, validate_build_recovery_completion_ref,
+    validate_build_recovery_expired, validate_legacy_ordinary_receipt,
+    validate_protected_builder_receipt_delivery,
+};
 mod builder;
 mod builder_role;
 pub use builder::{
@@ -224,7 +228,32 @@ const READER_IDLE: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamNote {
     pub seq: u64,
+    /// The actual JetStream subject the hub stored this note under.
+    pub subject: String,
+    /// The `Nats-Msg-Id` header stored with the note, if any.
+    pub msg_id: Option<String>,
     pub note: Note,
+}
+
+impl StreamNote {
+    pub fn new(seq: u64, note: Note) -> Self {
+        let subject = note.subject();
+        Self {
+            seq,
+            subject,
+            msg_id: None,
+            note,
+        }
+    }
+
+    pub fn with_meta(seq: u64, subject: String, msg_id: Option<String>, note: Note) -> Self {
+        Self {
+            seq,
+            subject,
+            msg_id,
+            note,
+        }
+    }
 }
 
 /// An unread note's stream sequence and the hub's publish time.
@@ -549,6 +578,19 @@ impl Bus {
         self.note_signer.as_deref().map(nkeys::KeyPair::public_key)
     }
 
+    /// The configured coordinator seat accepted on `hgl.notes.build-recovery.*`.
+    pub fn coord_seat(&self) -> &Seat {
+        self.intake.coord()
+    }
+
+    /// Override the configured coordinator seat for connections opened without a `Config`.
+    pub fn with_coord_seat(mut self, coord: Seat) -> Self {
+        let mut intake = (*self.intake).clone();
+        intake.set_coord(coord);
+        self.intake = Arc::new(intake);
+        self
+    }
+
     fn api_subject(&self, suffix: &str) -> String {
         format!("{}.{suffix}", self.api_prefix)
     }
@@ -680,10 +722,17 @@ impl Bus {
             seat.subject(),
             seat.owner_subject(),
             seat.screen_subject(),
+            seat.builder_subject(),
+            seat.build_recovery_subject(),
             Seat::broadcast().subject(),
         ];
         if let Some(controller) = controller {
-            filters.extend([controller.subject(), controller.owner_subject()]);
+            filters.extend([
+                controller.subject(),
+                controller.owner_subject(),
+                controller.builder_subject(),
+                controller.build_recovery_subject(),
+            ]);
         }
         let stream = self
             .js
@@ -740,9 +789,8 @@ impl Bus {
         broadcast_start: Option<OffsetDateTime>,
         msg_id: Option<&str>,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
-        let (notes, last) = self
-            .read_ids(subjects, from, max, wait, broadcast_start, msg_id)
-            .await?;
+        let (notes, last) =
+            Box::pin(self.read_ids(subjects, from, max, wait, broadcast_start, msg_id)).await?;
         Ok((notes.into_iter().map(|(n, _)| n).collect(), last))
     }
 
@@ -954,9 +1002,15 @@ impl Inbox {
             return Ok(None);
         }
         let delivered = u64::try_from(info.delivered).unwrap_or(0);
+        let subject = msg.subject.to_string();
+        let msg_id = msg
+            .headers
+            .as_ref()
+            .and_then(|h| h.get(async_nats::header::NATS_MESSAGE_ID))
+            .map(|v| v.as_str().to_string());
         match self.intake.parse_delivery(
             self.allow_unknown,
-            msg.subject.as_str(),
+            &subject,
             &msg.payload,
             msg.headers.as_ref(),
             info.published.unix_timestamp(),
@@ -964,6 +1018,8 @@ impl Inbox {
             Ok(note) => Ok(Some(Delivery {
                 seq,
                 delivered,
+                subject,
+                msg_id,
                 note,
                 published_at: chrono::DateTime::from_timestamp(
                     info.published.unix_timestamp(),
@@ -1025,13 +1081,22 @@ async fn take_read(
         if msg_id.is_some_and(|want| id.as_deref() != Some(want)) {
             continue;
         }
+        let subject = msg.subject.to_string();
         match intake.parse(
-            msg.subject.as_str(),
+            &subject,
             &msg.payload,
             msg.headers.as_ref(),
             info.published.unix_timestamp(),
         ) {
-            Ok(note) => out.push((StreamNote { seq, note }, id)),
+            Ok(note) => out.push((
+                StreamNote {
+                    seq,
+                    subject,
+                    msg_id: id.clone(),
+                    note,
+                },
+                id,
+            )),
             Err(why) => tracing::debug!(seq, "skipping a malformed note: {why}"),
         }
     }
@@ -1075,17 +1140,24 @@ fn encode_note(note: &Note) -> Result<Vec<u8>> {
 }
 
 /// Parse and check one inbox payload; the error says why it is rejected. The subject is
-/// the one the hub stored it under, which only a publisher allowed on it can choose: a note
-/// with sender `owner` is accepted only from `hgl.notes.owner.<recipient>`, and a note
-/// there only with sender `owner` (OWN-5).
-fn parse_note(subject: &str, payload: &[u8]) -> std::result::Result<Note, String> {
-    parse_delivery_note(subject, payload, false)
+/// the one the hub stored it under, which only a publisher allowed on it can choose:
+/// - `hgl.notes.owner.<recipient>` requires sender `owner` (OWN-5).
+/// - `hgl.notes.screen.<recipient>` requires sender `screen` (PROTO-20).
+/// - `hgl.notes.builder.<recipient>` requires sender `builder-<label>` and kind `receipt`
+///   (valid terminal builder summary) or `note` (builder refusal alert) (hgl-ai#1383).
+/// - `hgl.notes.build-recovery.<recipient>` requires sender `coord_seat`, kind `receipt`,
+///   and a valid `BuildRecovery` envelope (hgl-ai#1383).
+/// - Ordinary `hgl.notes.<recipient>` rejects `owner` and `screen` and retains prior
+///   compatibility behavior for other senders until B2c.5.
+fn parse_note(subject: &str, payload: &[u8], coord: &Seat) -> std::result::Result<Note, String> {
+    parse_delivery_note(subject, payload, false, coord)
 }
 
 fn parse_delivery_note(
     subject: &str,
     payload: &[u8],
     allow_unknown: bool,
+    coord: &Seat,
 ) -> std::result::Result<Note, String> {
     if payload.len() > MAX_NOTE_BYTES {
         return Err(format!(
@@ -1096,6 +1168,73 @@ fn parse_delivery_note(
     let mut note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
     note.validate_delivery(allow_unknown)
         .map_err(|e| e.to_string())?;
+    if subject
+        .strip_prefix(hgl_ai_proto::BUILDER_NOTES_PREFIX)
+        .is_some_and(|rest| rest.starts_with('.'))
+    {
+        if note.recipient.is_broadcast() || subject != note.recipient.builder_subject() {
+            return Err(format!(
+                "recipient {} does not match builder subject {subject}",
+                note.recipient
+            ));
+        }
+        if !hgl_ai_proto::build::is_builder_inbox(&note.sender) {
+            return Err(format!(
+                "sender {} on {subject}: builder notes require a builder-<label> sender",
+                note.sender
+            ));
+        }
+        match note.kind {
+            hgl_ai_proto::Kind::Receipt => {
+                hgl_ai_proto::build::validate_protected_builder_receipt(&note)?;
+            }
+            hgl_ai_proto::Kind::Note => {
+                if !hgl_ai_proto::build::may_receive_receipts(&note.recipient) {
+                    return Err(format!(
+                        "recipient {} on {subject}: builder alerts go to a seat",
+                        note.recipient
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "kind {other} on {subject}: builder notes allow only receipt or note"
+                ));
+            }
+        }
+        return Ok(note);
+    }
+    if subject
+        .strip_prefix(hgl_ai_proto::BUILD_RECOVERY_NOTES_PREFIX)
+        .is_some_and(|rest| rest.starts_with('.'))
+    {
+        if note.recipient.is_broadcast() || subject != note.recipient.build_recovery_subject() {
+            return Err(format!(
+                "recipient {} does not match build-recovery subject {subject}",
+                note.recipient
+            ));
+        }
+        if note.sender != *coord
+            || note.sender.is_reserved()
+            || hgl_ai_proto::build::is_build_address(&note.sender)
+        {
+            return Err(format!(
+                "sender {} on {subject}: build-recovery notes require coordinator seat {coord}",
+                note.sender
+            ));
+        }
+        if note.kind != hgl_ai_proto::Kind::Receipt {
+            return Err(format!(
+                "kind {} on {subject}: build-recovery notes require kind receipt",
+                note.kind
+            ));
+        }
+        let recovery: hgl_ai_proto::build::BuildRecovery =
+            serde_json::from_str(note.body.trim())
+                .map_err(|_| format!("invalid build-recovery payload on {subject}"))?;
+        recovery.check(&note)?;
+        return Ok(note);
+    }
     if note.kind == hgl_ai_proto::Kind::Unknown {
         #[derive(serde::Deserialize)]
         struct WireKind {
@@ -1141,6 +1280,10 @@ pub struct Delivery {
     pub seq: u64,
     /// How many times JetStream has delivered it, this one included.
     pub delivered: u64,
+    /// The actual JetStream subject the hub stored this note under.
+    pub subject: String,
+    /// The `Nats-Msg-Id` header stored with the note, if any.
+    pub msg_id: Option<String>,
     pub note: Note,
     pub published_at: chrono::DateTime<chrono::Utc>,
     handle: Option<Handle>,
@@ -1380,43 +1523,66 @@ mod tests {
         )
     }
 
+    fn coord() -> Seat {
+        Seat::new("coord").unwrap()
+    }
+
     #[test]
     fn parse_accepts_a_valid_note() {
         let n = note("claude");
-        let got = parse_note("hgl.notes.claude", &serde_json::to_vec(&n).unwrap()).unwrap();
+        let got = parse_note(
+            "hgl.notes.claude",
+            &serde_json::to_vec(&n).unwrap(),
+            &coord(),
+        )
+        .unwrap();
         assert_eq!(got, n);
         let b = note("all");
-        assert!(parse_note("hgl.notes.all", &serde_json::to_vec(&b).unwrap()).is_ok());
+        assert!(parse_note("hgl.notes.all", &serde_json::to_vec(&b).unwrap(), &coord()).is_ok());
     }
 
     #[test]
     fn parse_rejects_malformed_payloads() {
         assert!(
-            parse_note("hgl.notes.claude", b"not json")
+            parse_note("hgl.notes.claude", b"not json", &coord())
                 .unwrap_err()
                 .starts_with("not a note")
         );
-        assert!(parse_note("hgl.notes.claude", br#"{"v":1}"#).is_err());
+        assert!(parse_note("hgl.notes.claude", br#"{"v":1}"#, &coord()).is_err());
         let mut n = note("claude");
         n.body = " \n".into();
         assert!(
-            parse_note("hgl.notes.claude", &serde_json::to_vec(&n).unwrap())
-                .unwrap_err()
-                .contains("empty body")
+            parse_note(
+                "hgl.notes.claude",
+                &serde_json::to_vec(&n).unwrap(),
+                &coord()
+            )
+            .unwrap_err()
+            .contains("empty body")
         );
         let mut r = note("claude");
         r.kind = Kind::Ready;
         assert!(
-            parse_note("hgl.notes.claude", &serde_json::to_vec(&r).unwrap())
-                .unwrap_err()
-                .contains("head")
+            parse_note(
+                "hgl.notes.claude",
+                &serde_json::to_vec(&r).unwrap(),
+                &coord()
+            )
+            .unwrap_err()
+            .contains("head")
         );
         let n = note("claude");
-        let err = parse_note("hgl.notes.w2", &serde_json::to_vec(&n).unwrap()).unwrap_err();
+        let err =
+            parse_note("hgl.notes.w2", &serde_json::to_vec(&n).unwrap(), &coord()).unwrap_err();
         assert!(err.contains("does not match"), "{err}");
         let mut big = note("claude");
         big.body = "x".repeat(MAX_NOTE_BYTES);
-        let err = parse_note("hgl.notes.claude", &serde_json::to_vec(&big).unwrap()).unwrap_err();
+        let err = parse_note(
+            "hgl.notes.claude",
+            &serde_json::to_vec(&big).unwrap(),
+            &coord(),
+        )
+        .unwrap_err();
         assert!(err.contains("byte limit"), "{err}");
     }
 
@@ -1427,15 +1593,17 @@ mod tests {
         n.kind = Kind::Answer;
         let bytes = serde_json::to_vec(&n).unwrap();
         assert_eq!(
-            parse_note("hgl.notes.owner.claude", &bytes).unwrap().sender,
+            parse_note("hgl.notes.owner.claude", &bytes, &coord())
+                .unwrap()
+                .sender,
             Seat::owner()
         );
-        let err = parse_note("hgl.notes.claude", &bytes).unwrap_err();
+        let err = parse_note("hgl.notes.claude", &bytes, &coord()).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
         let agent = serde_json::to_vec(&note("claude")).unwrap();
-        let err = parse_note("hgl.notes.owner.claude", &agent).unwrap_err();
+        let err = parse_note("hgl.notes.owner.claude", &agent, &coord()).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
-        let err = parse_note("hgl.notes.owner.w2", &bytes).unwrap_err();
+        let err = parse_note("hgl.notes.owner.w2", &bytes, &coord()).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
     }
 

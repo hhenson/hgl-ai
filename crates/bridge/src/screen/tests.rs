@@ -800,3 +800,27 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
     other.host = "other-host".into();
     assert_eq!(advertised_role(&[claim, other], &sender, None), None);
 }
+
+#[test]
+fn builder_refusal_alerts_on_protected_subjects_are_mandatory_forwarded() {
+    let controller = seat("tier-two");
+    let mut cfg = Config::new("test");
+    cfg.github.controller = controller.to_string();
+    let now = parse_stamp("20261207T120000Z").unwrap();
+    let mut alert = Note::new(
+        seat("builder-lab1"),
+        controller.clone(),
+        Kind::Note,
+        "[builder] refused job: incompatible recipe",
+    );
+    alert.repo = Some("hgl-ai".into());
+    assert!(
+        policy::mandatory(&alert, &cfg, now, now),
+        "screen policy must mandatory-forward builder alerts"
+    );
+    let delivery = Delivery::detached_with(42, 1, controller.builder_subject(), None, alert);
+    assert!(
+        hgl_ai_proto::is_protected_build_subject(&delivery.subject),
+        "protected builder delivery carries its broker subject"
+    );
+}

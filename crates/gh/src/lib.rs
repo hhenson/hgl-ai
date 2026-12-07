@@ -177,7 +177,7 @@ pub mod precheck;
 pub use hgl_ai_release::release;
 pub use hgl_ai_release::release_back;
 pub use intent::progress;
-mod repo_config;
+pub mod repo_config;
 pub mod review_record;
 pub mod routing;
 pub mod state;
