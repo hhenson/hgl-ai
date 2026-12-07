@@ -553,22 +553,7 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
 
 fn become_unprivileged(uid: u32, command: &mut Command) {
     use std::os::unix::process::CommandExt as _;
-    // SAFETY: the namespace root has CAP_SETUID/CAP_SETGID. No allocation or shared state
-    // is touched between fork and exec beyond these direct credential syscalls. newgidmap
-    // disables setgroups; the effective UID/GID are the fixture's permission boundary.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setresgid(uid, uid, uid) != 0 {
-                let e = std::io::Error::last_os_error();
-                return Err(std::io::Error::new(e.kind(), format!("setresgid: {e}")));
-            }
-            if libc::setresuid(uid, uid, uid) != 0 {
-                let e = std::io::Error::last_os_error();
-                return Err(std::io::Error::new(e.kind(), format!("setresuid: {e}")));
-            }
-            Ok(())
-        });
-    }
+    command.gid(uid).uid(uid);
 }
 
 /// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
