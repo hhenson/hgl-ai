@@ -3,6 +3,8 @@
 !containers/apt-install.sh
 !Cargo.toml
 !Cargo.lock
+!docs/
+!docs/roles.md
 !crates/
 !crates/**
 !packaging/

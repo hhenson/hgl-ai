@@ -68,6 +68,21 @@ parser = "lines"
 needs = ["tool:python3", "tool:git"]
 
 [[step]]
+name = "role-image-context"
+# Build from the files admitted by containers/context.ignore, matching Containerfile.toolchain's
+# COPY of that context. This catches compile-time embedded files missing from every role image.
+run = """
+python3 -B -m unittest containers/test_context.py &&
+python3 -B containers/check_context.py
+"""
+platforms = ["linux", "macos"]
+paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "20m"
+parser = "lines"
+needs = ["tool:python3", "tool:git", "tool:cargo"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
