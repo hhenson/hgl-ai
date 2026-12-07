@@ -191,8 +191,15 @@ needs = ["tool:cargo"]
 name = "build-jobs-integration"
 # Real nats-server, git and fake-ssh processes: the builder service's job handling and
 # the proxy lane's checkouts, kills, reconnects and shutdown (hgl-ai#940, hgl-ai#305).
+# The foreign-owner case must not trust a host's safe.directory=* system config (#1343).
 # Fails without nats-server.
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree"
+run = """
+system_config=$(mktemp "${TMPDIR:?}/hgl-ai-git-system.XXXXXX")
+trap 'rm -f "$system_config"' EXIT
+printf '[safe]\n\tdirectory = *\n' >"$system_config"
+GIT_CONFIG_SYSTEM="$system_config" cargo test -p hgl-ai-build --locked --features integration-tests --test worktree a_builder_of_another_owner_reads_a_snapshot_read_only -- --exact &&
+cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree
+"""
 platforms = ["linux", "macos"]
 paths = ["crates/build/**", "crates/bridge/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
