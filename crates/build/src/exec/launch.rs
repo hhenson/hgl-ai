@@ -1,0 +1,693 @@
+//! The one launcher of a local lane's children (docs/build.md §2b, BUILD-19). Every
+//! process the local executor starts that can change the executor starts here: Git in
+//! `prepare` and on the shared clone, the toolchain installer, the dependency fetch, a
+//! recipe source's children and recipe steps. A test reads the executor's modules for
+//! any other start (`direct_spawn_is_only_in_the_launcher`). `build shell` (BUILD-14) and
+//! read-only probes are not builder commands and are not recorded.
+//!
+//! A recorded launcher ([`Launcher::recorded`], the builder service's lanes) writes a
+//! [`Record`] before the command starts: its container, a nonce that is also in its
+//! environment ([`NONCE_ENV`]), and its writable roots. Once the command has ended, what
+//! is left in its container is signalled, and the record goes when the container is
+//! empty. An unrecorded launcher (a foreground build, `build shell`'s checkout, tests)
+//! starts the same commands with no record.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use hgl_ai_cap::container::{self, NONCE_ENV};
+use hgl_ai_cap::{CapCommand, CapSpec, Method};
+
+use super::record::{Container, Held, Record, Records};
+use super::{Cancel, StepRun};
+
+/// How long a recorded command's leftovers have between TERM and KILL.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// The most bytes of a piped child's output kept in its log.
+const PIPED_LOG_BYTES: u64 = 64 << 20;
+
+/// A captured command's memory: Git's, with no time limit (as before it was recorded).
+const CAPTURE_MEM: u64 = 8 << 30;
+
+/// Starts a lane's children; see the module documentation.
+#[derive(Clone, Default)]
+pub struct Launcher {
+    recorder: Option<Arc<Recorder>>,
+}
+
+struct Recorder {
+    records: Records,
+    method: Method,
+}
+
+/// One command about to start, recorded or not.
+pub struct Launch {
+    recorded: Option<(Held, Method)>,
+}
+
+/// What a takeover found in the records of former holders.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Survey {
+    /// Records whose owner is gone.
+    pub dead: usize,
+    /// Processes signalled.
+    pub killed: usize,
+    /// Records whose containers are proven empty now.
+    pub proven: usize,
+    /// The roots of the records not proven empty: `None` where a record could not be
+    /// read, whose roots are unknown.
+    pub unproven: Vec<Option<Vec<String>>>,
+    /// Records live processes hold (an outgoing builder's, hgl-ai#1122).
+    pub live: usize,
+}
+
+impl Launcher {
+    pub fn unrecorded() -> Launcher {
+        Launcher::default()
+    }
+
+    /// Record each command in `dir`, its container a slice where `method` is
+    /// [`Method::Scope`], else a session.
+    pub fn recorded(dir: PathBuf, method: Method) -> Launcher {
+        Launcher {
+            recorder: Some(Arc::new(Recorder {
+                records: Records::new(dir),
+                method,
+            })),
+        }
+    }
+
+    pub fn records(&self) -> Option<&Records> {
+        self.recorder.as_ref().map(|r| &r.records)
+    }
+
+    /// Whether this launcher's containers prove themselves empty (cgroups); `None` when
+    /// it records nothing.
+    pub fn proves_empty(&self) -> Option<bool> {
+        self.recorder.as_ref().map(|r| r.method == Method::Scope)
+    }
+
+    /// Record a command that is about to start: `what` it is and everything it may write.
+    pub fn start(&self, what: &str, roots: &[&Path]) -> io::Result<Launch> {
+        let Some(r) = &self.recorder else {
+            return Ok(Launch { recorded: None });
+        };
+        let nonce = new_nonce()?;
+        let container = match r.method {
+            Method::Scope => Container::Slice {
+                name: container::record_slice(&nonce),
+            },
+            Method::Rlimit => Container::Session { sid: None },
+        };
+        let held = r.records.create(Record {
+            nonce,
+            what: what.to_owned(),
+            owner: std::process::id(),
+            container,
+            roots: roots.iter().map(|p| p.display().to_string()).collect(),
+        })?;
+        Ok(Launch {
+            recorded: Some((held, r.method)),
+        })
+    }
+
+    /// Take over the commands of former holders, before anything is cleaned: kill what
+    /// each record's container holds, then remove the records proven empty (a slice), and
+    /// those that prove nothing (a session) after the kill. A slice that does not empty
+    /// keeps its record for the next start. Records live processes hold are left alone.
+    pub fn take_over(&self) -> io::Result<Survey> {
+        let Some(r) = &self.recorder else {
+            return Ok(Survey::default());
+        };
+        let mut s = Survey::default();
+        for dead in r.records.dead()? {
+            s.dead += 1;
+            let Some(record) = dead.record.clone() else {
+                s.unproven.push(None);
+                dead.remove()?;
+                continue;
+            };
+            match &record.container {
+                Container::Slice { name } => {
+                    let members = container::slice_members(name).map_or(0, |m| m.len());
+                    let (empty, _) = container::empty_slice(name, GRACE);
+                    container::stop_slice(name);
+                    s.killed += members;
+                    if empty {
+                        s.proven += 1;
+                        dead.remove()?;
+                    } else {
+                        tracing::warn!(what = %record.what, slice = %name, "a former holder's command does not stop; its roots are replaced");
+                        s.unproven.push(Some(record.roots.clone()));
+                    }
+                }
+                Container::Session { sid } => {
+                    if let Some(sid) = sid {
+                        s.killed += container::empty_session(*sid, &record.nonce, GRACE);
+                    }
+                    s.unproven.push(Some(record.roots.clone()));
+                    dead.remove()?;
+                }
+            }
+        }
+        s.live = r.records.live()?;
+        Ok(s)
+    }
+}
+
+/// 128 random bits, hexadecimal.
+fn new_nonce() -> io::Result<String> {
+    use std::io::Read as _;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+/// `cmd`'s program, arguments, environment changes and working directory, in a new
+/// command.
+fn copy(cmd: &Command) -> Command {
+    let mut c = Command::new(cmd.get_program());
+    c.args(cmd.get_args());
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
+    if let Some(d) = cmd.get_current_dir() {
+        c.current_dir(d);
+    }
+    c
+}
+
+impl Launch {
+    /// The nonce in the command's environment, when recorded.
+    pub fn nonce(&self) -> Option<&str> {
+        self.recorded
+            .as_ref()
+            .map(|(h, _)| h.record().nonce.as_str())
+    }
+
+    /// `cmd` carrying the nonce: in its environment, and as the first assignment of an
+    /// `env -i` command, whose own environment does not reach what it starts. A wrapper
+    /// that does not carry the environment (a Seatbelt launch) wraps the tagged command.
+    pub fn tag(&self, cmd: &Command) -> Command {
+        let Some(nonce) = self.nonce() else {
+            return copy(cmd);
+        };
+        let env_i = Path::new(cmd.get_program()).file_name() == Some("env".as_ref())
+            && cmd.get_args().next() == Some("-i".as_ref());
+        let mut c = if env_i {
+            let mut c = Command::new(cmd.get_program());
+            c.arg("-i")
+                .arg(format!("{NONCE_ENV}={nonce}"))
+                .args(cmd.get_args().skip(1));
+            for (k, v) in cmd.get_envs() {
+                match v {
+                    Some(v) => c.env(k, v),
+                    None => c.env_remove(k),
+                };
+            }
+            if let Some(d) = cmd.get_current_dir() {
+                c.current_dir(d);
+            }
+            c
+        } else {
+            copy(cmd)
+        };
+        c.env(NONCE_ENV, nonce);
+        c
+    }
+
+    /// Run `cmd` under `spec` with stdout and stderr into `log`.
+    pub fn run(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        let mut r = StepRun {
+            cap: Some(spec.mem_bytes),
+            ..StepRun::default()
+        };
+        let file = match std::fs::File::create(log) {
+            Ok(f) => f,
+            Err(e) => {
+                r.error = Some(format!("{}: {e}", log.display()));
+                return r;
+            }
+        };
+        let err = match file.try_clone() {
+            Ok(f) => f,
+            Err(e) => {
+                r.error = Some(format!("{}: {e}", log.display()));
+                return r;
+            }
+        };
+        self.capped(cmd, spec, file.into(), err.into(), cancel, r)
+    }
+
+    /// [`Launch::run`] for a child that must not hold the supervisor's log (hgl-ai#559
+    /// A5): its stdout and stderr are the write ends of one pipe, and a supervisor thread
+    /// copies at most 64 MiB of it into `log`. The child never has a descriptor of the
+    /// log file, which it could seek, truncate or keep after the build.
+    pub fn run_piped(self, cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        use std::io::{Read as _, Write as _};
+        let mut r = StepRun {
+            cap: Some(spec.mem_bytes),
+            ..StepRun::default()
+        };
+        let mut file = match std::fs::File::create(log) {
+            Ok(f) => f,
+            Err(e) => {
+                r.error = Some(format!("{}: {e}", log.display()));
+                return r;
+            }
+        };
+        // Both ends close on exec: the child gets only the write end, as its stdout and
+        // stderr.
+        let (mut reader, writer) = match std::io::pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                return r;
+            }
+        };
+        let err = match writer.try_clone() {
+            Ok(w) => w,
+            Err(e) => {
+                r.error = Some(format!("a pipe for the fetch's output: {e}"));
+                return r;
+            }
+        };
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 64 << 10];
+            let mut kept = 0u64;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let room = PIPED_LOG_BYTES.saturating_sub(kept) as usize;
+                        if room > 0 {
+                            let _ = file.write_all(&buf[..n.min(room)]);
+                            kept += n.min(room) as u64;
+                        }
+                    }
+                }
+            }
+            let _ = done.send(());
+        });
+        // The CapCommand, and with it this process's copies of the write end, is consumed
+        // by the spawn.
+        let r = self.capped(cmd, spec, writer.into(), err.into(), cancel, r);
+        // A descendant that outlives the child may still hold the pipe: the copy is waited
+        // for briefly, then left to end on its own.
+        let _ = finished.recv_timeout(Duration::from_secs(5));
+        r
+    }
+
+    fn capped(
+        mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        stdout: Stdio,
+        stderr: Stdio,
+        cancel: &Cancel,
+        mut r: StepRun,
+    ) -> StepRun {
+        let started = Instant::now();
+        let before = children_cpu();
+        let cmd = self.tag(cmd);
+        let child = self
+            .contain(CapCommand::new(spec, &cmd))
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn();
+        let child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                self.ended();
+                r.error = Some(format!("starting the step: {e}"));
+                return r;
+            }
+        };
+        self.started(child.id());
+        let stopper = child.stopper();
+        let _hook = cancel.hook(move || stopper.stop());
+        match child.wait() {
+            Ok(o) => {
+                r.exit = Some(o.status);
+                r.peak = o.peak_bytes;
+                r.stopped = o.stopped;
+                r.limit = if o.memory_limit {
+                    Some("memory")
+                } else if o.time_limit {
+                    Some("time")
+                } else {
+                    None
+                };
+                if !o.started {
+                    r.error = Some(o.report(&spec).join("; "));
+                }
+            }
+            Err(e) => r.error = Some(format!("waiting for the step: {e}")),
+        }
+        self.ended();
+        r.cpu = Some(children_cpu().saturating_sub(before));
+        r.wall = started.elapsed();
+        r
+    }
+
+    /// Run `cmd` to its end with its stdout and stderr captured (Git).
+    pub fn capture(mut self, cmd: &Command) -> io::Result<Output> {
+        if self.recorded.is_none() {
+            return busy_retry(|| {
+                copy(cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
+            });
+        }
+        let cmd = self.tag(cmd);
+        let spec = CapSpec::new(CAPTURE_MEM).with_address_limit(false);
+        let child = self
+            .contain(CapCommand::new(spec, &cmd))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                self.ended();
+                return Err(e);
+            }
+        };
+        self.started(child.id());
+        let read = |s: Option<Box<dyn io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                if let Some(mut s) = s {
+                    let _ = s.read_to_end(&mut out);
+                }
+                out
+            })
+        };
+        let stdout = read(child.take_stdout().map(|s| Box::new(s) as _));
+        let stderr = read(child.take_stderr().map(|s| Box::new(s) as _));
+        let waited = child.wait();
+        // Leftovers hold the pipes: they are signalled before the output is joined.
+        self.ended();
+        let o = waited?;
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        // The status as an exit code: a signal's death is 128 and its number, as the cap
+        // reports it.
+        use std::os::unix::process::ExitStatusExt as _;
+        let status = std::process::ExitStatus::from_raw((o.command_status & 0xff) << 8);
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// The container a recorded command runs in.
+    fn contain(&self, cap: CapCommand) -> CapCommand {
+        match &self.recorded {
+            None => cap,
+            Some((held, method)) => {
+                let cap = cap.method(*method);
+                match &held.record().container {
+                    Container::Slice { name } => cap.container_slice(name.clone()),
+                    Container::Session { .. } => cap.new_session(),
+                }
+            }
+        }
+    }
+
+    /// The command started as process `pid`: a session is named by its leader.
+    fn started(&mut self, pid: u32) {
+        if let Some((held, _)) = &mut self.recorded
+            && matches!(held.record().container, Container::Session { .. })
+            && let Err(e) = held.set_container(Container::Session { sid: Some(pid) })
+        {
+            tracing::warn!("recording the session of {}: {e}", held.record().what);
+        }
+    }
+
+    /// The command ended: signal what is left in its container, then remove the record
+    /// once the container is empty. A slice that does not empty keeps its record, which
+    /// a successor takes over.
+    fn ended(&mut self) {
+        let Some((held, _)) = self.recorded.take() else {
+            return;
+        };
+        let record = held.record().clone();
+        let removed = match &record.container {
+            Container::Slice { name } => {
+                let (empty, held_some) = container::empty_slice(name, GRACE);
+                if held_some {
+                    container::stop_slice(name);
+                }
+                if empty {
+                    held.remove()
+                } else {
+                    tracing::warn!(what = %record.what, slice = %name, "a command's leftovers do not stop; its record stays");
+                    Ok(())
+                }
+            }
+            Container::Session { sid } => {
+                if let Some(sid) = sid {
+                    container::empty_session(*sid, &record.nonce, GRACE);
+                }
+                held.remove()
+            }
+        };
+        if let Err(e) = removed {
+            tracing::warn!(what = %record.what, "removing a command's record: {e}");
+        }
+    }
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        // A launch that never started (an error before its spawn) leaves no record.
+        if let Some((held, _)) = self.recorded.take()
+            && let Err(e) = held.remove()
+        {
+            tracing::warn!("removing an unused record: {e}");
+        }
+    }
+}
+
+/// A program exec'd while it is open for writing fails with ETXTBSY before it runs
+/// (hgl-ai#1083): nothing ran, so a retry is side-effect-free.
+fn busy_retry(mut start: impl FnMut() -> io::Result<Output>) -> io::Result<Output> {
+    let mut busy = None;
+    for _ in 0..200 {
+        match start() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                busy = Some(e);
+                std::thread::yield_now();
+            }
+            other => return other,
+        }
+    }
+    Err(busy.unwrap_or_else(|| io::Error::other("busy")))
+}
+
+/// User and system time of reaped children so far.
+fn children_cpu() -> Duration {
+    // SAFETY: `ru` is a valid rusage to write into.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) } != 0 {
+        return Duration::ZERO;
+    }
+    let tv = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
+    };
+    tv(ru.ru_utime) + tv(ru.ru_stime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The modules of the local executor and of the lane that drives it, each read for
+    /// a child started other than through this launcher (BUILD-19). Code under
+    /// `#[cfg(test)]` is not read.
+    const MODULES: [(&str, &str); 11] = [
+        ("exec/mod.rs", include_str!("mod.rs")),
+        ("exec/local.rs", include_str!("local.rs")),
+        ("exec/toolchain.rs", include_str!("toolchain.rs")),
+        ("exec/fetch.rs", include_str!("fetch.rs")),
+        ("exec/source.rs", include_str!("source.rs")),
+        ("exec/record.rs", include_str!("record.rs")),
+        ("cache.rs", include_str!("../cache.rs")),
+        ("service.rs", include_str!("../service.rs")),
+        ("driver.rs", include_str!("../driver.rs")),
+        ("live.rs", include_str!("../live.rs")),
+        ("lock.rs", include_str!("../lock.rs")),
+    ];
+
+    /// What starts a process, or runs one through a runner that records nothing.
+    const STARTS: [&str; 10] = [
+        ".spawn(",
+        ".output(",
+        ".status(",
+        "CapCommand::new(",
+        "hgl_ai_cap::run(",
+        "run_with(",
+        "fork(",
+        "posix_spawn",
+        "run_capped(",
+        "run_capped_piped(",
+    ];
+
+    /// Starts that are not builder commands: `build shell` (BUILD-14), which is never
+    /// recorded nor killed, and the read-only probe of a tool's version. (The rustup
+    /// query `hgl_ai_seatbelt::fetch_env::resolve_rust` makes is read-only too:
+    /// `RUSTUP_AUTO_INSTALL=0`.)
+    const ALLOWED: [(&str, &str); 2] = [("exec/local.rs", "shell"), ("exec/local.rs", "version")];
+
+    /// `(module, function, line)` of each start outside the launcher.
+    fn direct_starts(module: &str, text: &str) -> Vec<(String, String, String)> {
+        let mut found = Vec::new();
+        let mut function = String::new();
+        for line in text.lines() {
+            let t = line.trim_start();
+            if line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test") {
+                break;
+            }
+            if t.starts_with("//") {
+                continue;
+            }
+            if let Some(i) = t.find("fn ") {
+                let head = &t[..i];
+                if [
+                    "",
+                    "pub ",
+                    "pub(crate) ",
+                    "pub(super) ",
+                    "async ",
+                    "pub async ",
+                    "unsafe ",
+                ]
+                .contains(&head)
+                {
+                    function = t[i + 3..]
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                }
+            }
+            let start = STARTS.iter().any(|s| {
+                t.match_indices(s).any(|(at, _)| {
+                    let after = t[at + s.len()..].trim_start();
+                    // A definition of an unrecorded runner is not a start of one, nor is
+                    // an async task or a thread.
+                    !t[..at].ends_with("fn ")
+                        && !(*s == ".spawn("
+                            && (after.starts_with("async") || after.starts_with("move")))
+                })
+            });
+            if start && !ALLOWED.contains(&(module, function.as_str())) {
+                found.push((module.to_owned(), function.clone(), t.to_owned()));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn direct_spawn_is_only_in_the_launcher() {
+        let found: Vec<_> = MODULES
+            .iter()
+            .flat_map(|(module, text)| direct_starts(module, text))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "children started other than through exec::launch: {found:#?}"
+        );
+    }
+
+    /// The check itself finds each way a child could start, and leaves the allowed ones.
+    #[test]
+    fn the_spawn_check_finds_a_direct_start() {
+        let text = r#"
+fn checkout() {
+    let o = Command::new("git").arg("fetch").output();
+    // a comment: cmd.spawn()
+}
+pub(crate) fn evict(c: &Command) {
+    let child = CapCommand::new(spec, c).spawn();
+    run_capped(&c, spec, log, cancel);
+    tasks.spawn(async move { lane_loop().await });
+}
+pub fn run_capped(cmd: &Command) -> StepRun {
+    launch.run(cmd)
+}
+fn shell() {
+    c.status()
+}
+#[cfg(test)]
+mod tests {
+    fn t() { Command::new("x").status(); }
+}
+"#;
+        let found = direct_starts("exec/local.rs", text);
+        let functions: Vec<_> = found.iter().map(|(_, f, _)| f.as_str()).collect();
+        assert_eq!(functions, ["checkout", "evict", "evict"], "{found:#?}");
+        assert_eq!(
+            direct_starts("exec/mod.rs", text).len(),
+            4,
+            "shell is allowed in local.rs only"
+        );
+    }
+
+    #[test]
+    fn a_tagged_command_carries_the_nonce_through_env_i() {
+        let dir = tempfile::tempdir().unwrap();
+        let launcher = Launcher::recorded(dir.path().join("records"), Method::Rlimit);
+        let launch = launcher.start("step", &[dir.path()]).unwrap();
+        let nonce = launch.nonce().unwrap().to_owned();
+        assert!(container::valid_nonce(&nonce));
+        let mut env_i = Command::new("/usr/bin/env");
+        env_i
+            .args(["-i", "PATH=/bin", "/bin/sh", "-c", "true"])
+            .current_dir(dir.path());
+        let tagged = launch.tag(&env_i);
+        let args: Vec<_> = tagged
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(args[..2], ["-i".to_owned(), format!("{NONCE_ENV}={nonce}")]);
+        assert_eq!(args[2..], ["PATH=/bin", "/bin/sh", "-c", "true"]);
+        assert_eq!(tagged.get_current_dir(), Some(dir.path()));
+        let plain = launch.tag(&Command::new("git"));
+        assert!(plain.get_args().next().is_none());
+        assert!(
+            plain
+                .get_envs()
+                .any(|(k, v)| k == NONCE_ENV && v == Some(nonce.as_ref()))
+        );
+        // Recorded before it starts; a launch that never starts leaves no record.
+        let records = launcher.records().unwrap();
+        assert_eq!(records.live().unwrap(), 1);
+        drop(launch);
+        assert_eq!(records.live().unwrap(), 0);
+        assert!(records.dead().unwrap().is_empty());
+        let unrecorded = Launcher::unrecorded().start("git", &[]).unwrap();
+        assert_eq!(unrecorded.nonce(), None);
+        assert!(
+            unrecorded
+                .tag(&Command::new("git"))
+                .get_envs()
+                .next()
+                .is_none()
+        );
+    }
+}

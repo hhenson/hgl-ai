@@ -39,6 +39,7 @@
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
 
+pub mod container;
 pub mod nofile;
 pub mod procs;
 
@@ -527,6 +528,8 @@ pub struct CapCommand {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     slice: Option<String>,
+    /// The slice is the command's recorded container: no slice, no start.
+    strict_slice: bool,
     group: bool,
     session: bool,
 }
@@ -548,6 +551,7 @@ impl CapCommand {
             stdout: None,
             stderr: None,
             slice: None,
+            strict_slice: false,
             group: false,
             session: false,
         }
@@ -558,6 +562,15 @@ impl CapCommand {
     /// The slice is stopped when the run ends. Ignored by [`Method::Rlimit`].
     pub fn slice(mut self, name: impl Into<String>) -> CapCommand {
         self.slice = Some(name.into());
+        self
+    }
+
+    /// [`CapCommand::slice`] for a recorded command's container ([`container`]): with
+    /// [`Method::Scope`] the command does not start unless the slice was made, so it never
+    /// runs outside the container its record names.
+    pub fn container_slice(mut self, name: impl Into<String>) -> CapCommand {
+        self.slice = Some(name.into());
+        self.strict_slice = true;
         self
     }
 
@@ -619,6 +632,11 @@ impl CapCommand {
                     Some(s) if valid_slice(s) && make_slice(s, &self.spec) => {
                         own_slice = Some(s.clone());
                         Some(s.clone())
+                    }
+                    Some(s) if self.strict_slice => {
+                        return Err(io::Error::other(format!(
+                            "{PREFIX}: could not make the slice {s}"
+                        )));
                     }
                     Some(s) => {
                         eprintln!(

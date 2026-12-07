@@ -718,10 +718,13 @@ fn builder_runs_a_remote_build_through_the_hub() {
         .expect("the replacement cold build ran");
     assert_eq!(run.slot, Some(hgl_ai_proto::build::SlotUse::Cold));
 
-    // Cleanup is part of done: no checkout left, the clone kept.
+    // Cleanup is part of done: no checkout left, the clone kept, in the lane's
+    // generation of roots (BUILD-19).
     let work = hub.dir.0.join("work/builder");
-    assert!(!work.join("jobs").join(&id).exists());
-    assert!(work.join("clones/demo/HEAD").is_file());
+    let generation = std::fs::read_to_string(work.join("generation"))
+        .map_or_else(|_| "1".to_owned(), |n| n.trim().to_owned());
+    assert!(!work.join(format!("jobs.{generation}")).join(&id).exists());
+    assert!(work.join(format!("clone.{generation}/demo/HEAD")).is_file());
 
     // The run is on the hub; the text summary is bounded.
     let o = hub.run(&["build", "status", &id]);

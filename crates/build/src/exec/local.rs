@@ -4,15 +4,19 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use hgl_ai_cap::{CapCommand, CapSpec};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hgl_ai_cap::{CapSpec, Method};
 use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
+use super::launch::Launcher;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
-    Out, Prep, Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job, wildcard,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
+    wildcard,
 };
 
 pub struct Local {
@@ -25,7 +29,15 @@ pub struct Local {
     /// The source directories claimed for live builds, by build directory
     /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
     source_holds: std::sync::Mutex<Vec<(String, super::source::Hold)>>,
+    /// Starts every child that can change the executor (BUILD-19).
+    launcher: Launcher,
+    /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
+    /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
+    generation: Option<AtomicU64>,
 }
+
+/// The file naming a recorded lane's generation of roots.
+const GENERATION: &str = "generation";
 
 impl Local {
     pub fn new(root: PathBuf, sdk: BTreeMap<String, String>, git: Git) -> Local {
@@ -36,6 +48,8 @@ impl Local {
             git,
             require_seatbelt: false,
             source_holds: Default::default(),
+            launcher: Launcher::unrecorded(),
+            generation: None,
         }
     }
 
@@ -44,8 +58,127 @@ impl Local {
         self
     }
 
+    /// A builder service's lane (docs/build.md §2b, BUILD-19): every child recorded in
+    /// `<root>/records`, its container a slice where cgroups prove it empty, else a
+    /// session; job directories and clones in the lane's current generation of roots.
+    pub fn recorded(self) -> std::io::Result<Self> {
+        self.recorded_with(Method::detect())
+    }
+
+    /// [`Local::recorded`] with the containers of `method`.
+    pub fn recorded_with(mut self, method: Method) -> std::io::Result<Self> {
+        let n = read_generation(&self.root)?;
+        self.launcher = Launcher::recorded(self.root.join("records"), method);
+        self.generation = Some(AtomicU64::new(n));
+        Ok(self)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The lane's current generation of roots, when recorded.
+    pub fn generation(&self) -> Option<u64> {
+        self.generation.as_ref().map(|g| g.load(Ordering::SeqCst))
+    }
+
+    /// Where job directories are made: `jobs.<n>`, or `jobs` unrecorded.
+    pub fn jobs_dir(&self) -> PathBuf {
+        match self.generation() {
+            Some(n) => self.root.join(format!("jobs.{n}")),
+            None => self.root.join("jobs"),
+        }
+    }
+
+    /// Where the shared clones are: `clone.<n>`, or `clones` unrecorded.
+    pub fn clones_dir(&self) -> PathBuf {
+        match self.generation() {
+            Some(n) => self.root.join(format!("clone.{n}")),
+            None => self.root.join("clones"),
+        }
+    }
+
+    /// The root directories of generations older than the current one, and of the layout
+    /// before them: `jobs.<k>`, `clone.<k>` and `jobs` (not `clones`, which `build shell`
+    /// uses). Never a newer one: a former holder that survives its takeover never reaches
+    /// its successor's roots.
+    fn older_generations(&self) -> Result<Vec<(String, PathBuf)>, HostError> {
+        let Some(current) = self.generation() else {
+            return Ok(Vec::new());
+        };
+        let rd = match std::fs::read_dir(&self.root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => {
+                return Err(HostError::Failed(format!(
+                    "listing {}: {e}",
+                    self.root.display()
+                )));
+            }
+        };
+        let older = |name: &str, prefix: &str| {
+            name.strip_prefix(prefix)
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|k| k < current)
+        };
+        Ok(rd
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                (name == "jobs" || older(&name, "jobs.") || older(&name, "clone."))
+                    .then(|| (name, e.path()))
+            })
+            .collect())
+    }
+
+    /// Records live processes hold: an outgoing builder's commands (hgl-ai#1122).
+    fn live_records(&self) -> usize {
+        self.launcher
+            .records()
+            .map_or(0, |r| r.live().unwrap_or(usize::MAX))
+    }
+
+    /// What a Git command may write: the clones, and the job directories and build slots
+    /// its worktrees are in.
+    fn git_roots(&self) -> [PathBuf; 3] {
+        [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()]
+    }
+
+    /// What a step may write: its job directory (a slot's included) or its foreground
+    /// tree, and its Cargo directory.
+    fn step_roots(ws: &Workspace, cargo: Option<&CargoPaths>) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = match &ws.job {
+            Some(job) => vec![job.into()],
+            None => [&ws.src, &ws.build, &ws.tmp]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+        };
+        match cargo {
+            Some(CargoPaths::BuilderLease(slot)) => roots.push(slot.clone()),
+            Some(CargoPaths::Task { home }) => roots.push(home.clone()),
+            None => {}
+        }
+        roots
+    }
+
+    /// Run a step's `cmd`, recorded, with its log as stdout and stderr.
+    fn run_step_cmd(
+        &self,
+        ws: &Workspace,
+        step: &StepSpec,
+        cmd: impl FnOnce(Option<&str>) -> std::io::Result<Command>,
+        spec: CapSpec,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> std::io::Result<StepRun> {
+        let roots = Self::step_roots(ws, step.cargo.as_ref());
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let launch = self.launcher.start("step", &roots)?;
+        let cmd = cmd(launch.nonce())?;
+        Ok(launch.run(&cmd, spec, log, cancel))
     }
 
     fn profiled_step(
@@ -71,17 +204,20 @@ impl Local {
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
-        // Recipe variables reach only env inside the sandbox, never the launcher
-        // or dynamic loader. Drop the daemon's credentials before starting sh.
-        let mut cmd = run.command("/usr/bin/env")?;
-        step_environment(&mut cmd, step, &run.env)?;
         let src = Path::new(&ws.src).canonicalize()?;
         let cwd = src.join(&step.cwd).canonicalize()?;
         if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
             return Err(std::io::Error::other("step cwd outside checkout"));
         }
-        cmd.current_dir(cwd);
-        let mut result = run_capped(&cmd, cap, log, cancel);
+        // Recipe variables reach only env inside the sandbox, never the launcher
+        // or dynamic loader. Drop the daemon's credentials before starting sh.
+        let command = |nonce: Option<&str>| {
+            let mut cmd = run.command("/usr/bin/env")?;
+            step_environment(&mut cmd, step, &run.env, nonce)?;
+            cmd.current_dir(cwd);
+            Ok(cmd)
+        };
+        let mut result = self.run_step_cmd(ws, step, command, cap, log, cancel)?;
         if result.exit != Some(0)
             && result.error.is_none()
             && result.limit.is_none()
@@ -176,6 +312,7 @@ impl Local {
             path: &path,
             root: &layout.root,
             log_dir,
+            launcher: &self.launcher,
         };
         super::toolchain::ensure(&ensure, cancel)?;
         // Resolved once, outside the profile, from a directory with no toolchain file
@@ -208,11 +345,17 @@ impl Local {
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
             let rustup_home = paths.rust.rustup_home.as_deref();
-            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run, rustup_home)
-                .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
+            // What a fetch writes: the fetch cache's `cargo/` and `npm/`, and its run
+            // directory.
+            let roots = [layout.cargo.as_path(), layout.npm.as_path(), run];
+            let launched = self.launcher.start("fetch", &roots).and_then(|recorded| {
+                let cmd = recorded.tag(cmd);
+                hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run, rustup_home)
+                    .and_then(|launch| launch.wrap(&cmd).map(|w| (recorded, launch, w)))
+            });
             match launched {
-                Ok((launch, wrapped)) => {
-                    let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
+                Ok((recorded, launch, wrapped)) => {
+                    let r = recorded.run_piped(&wrapped, fetch_cap(), log, cancel);
                     launch.keep_scratch();
                     r
                 }
@@ -243,11 +386,14 @@ impl Local {
         };
         let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
             let network = phase == super::source::Phase::Download;
-            let launched = hgl_ai_seatbelt::source_launch(run, network)
-                .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
+            let launched = self.launcher.start("source", &[run]).and_then(|recorded| {
+                let cmd = recorded.tag(cmd);
+                hgl_ai_seatbelt::source_launch(run, network)
+                    .and_then(|launch| launch.wrap(&cmd).map(|w| (recorded, launch, w)))
+            });
             match launched {
-                Ok((launch, wrapped)) => {
-                    let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
+                Ok((recorded, launch, wrapped)) => {
+                    let r = recorded.run_piped(&wrapped, fetch_cap(), log, cancel);
                     launch.keep_scratch();
                     r
                 }
@@ -291,8 +437,15 @@ impl Local {
         let archives = super::source::archive_dir(&self.root)?;
         // This build's own directory, beside any other build sharing the build directory.
         let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
-        let mut runner = |cmd: &Command, log: &Path, _: &Path, _| {
-            run_capped_piped(cmd, fetch_cap(), log, cancel)
+        let mut runner = |cmd: &Command, log: &Path, run: &Path, _| match self
+            .launcher
+            .start("source", &[run])
+        {
+            Ok(recorded) => recorded.run_piped(cmd, fetch_cap(), log, cancel),
+            Err(e) => StepRun {
+                error: Some(format!("recording a source command: {e}")),
+                ..StepRun::default()
+            },
         };
         let staged = super::source::stage(
             sources,
@@ -370,8 +523,13 @@ fn step_environment(
     cmd: &mut Command,
     step: &StepSpec,
     paths: &[(std::ffi::OsString, std::ffi::OsString)],
+    nonce: Option<&str>,
 ) -> std::io::Result<()> {
     cmd.arg("-i");
+    // The recorded command's nonce reaches the step's processes (BUILD-19).
+    if let Some(nonce) = nonce {
+        cmd.arg(format!("{}={nonce}", hgl_ai_cap::container::NONCE_ENV));
+    }
     for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
         if let Some(val) = std::env::var_os(name) {
             let mut pair = std::ffi::OsString::from(format!("{name}="));
@@ -399,14 +557,19 @@ fn step_environment(
     Ok(())
 }
 
-fn inherited_step(step: &StepSpec, cwd: &Path, tmp: &Path) -> std::io::Result<Command> {
+fn inherited_step(
+    step: &StepSpec,
+    cwd: &Path,
+    tmp: &Path,
+    nonce: Option<&str>,
+) -> std::io::Result<Command> {
     let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
         .collect::<Vec<_>>();
     paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
     let mut cmd = Command::new("/usr/bin/env");
-    step_environment(&mut cmd, step, &paths)?;
+    step_environment(&mut cmd, step, &paths, nonce)?;
     cmd.current_dir(cwd);
     Ok(cmd)
 }
@@ -446,6 +609,14 @@ fn artifact_directory(ws: &Workspace, dir: &Path) -> std::io::Result<std::os::fd
 }
 
 impl HostOps for Local {
+    fn clones_dir(&self, _root: &str) -> String {
+        Local::clones_dir(self).display().to_string()
+    }
+
+    fn jobs_dir(&self, _root: &str) -> String {
+        Local::jobs_dir(self).display().to_string()
+    }
+
     fn lock_clone(&self, clone: &str) -> Result<super::CloneGuard, HostError> {
         // A file beside the clone: across processes (a builder and `build shell`).
         let l = crate::lock::FileLock::lock(Path::new(&format!("{clone}.lock")))
@@ -541,151 +712,28 @@ fn step_diagnostic(tail: &str) -> String {
     format!("Seatbelt builder-step: {}", diagnostic_line(tail))
 }
 
-/// User and system time of reaped children so far.
-fn children_cpu() -> Duration {
-    // SAFETY: `ru` is a valid rusage to write into.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut ru) } != 0 {
-        return Duration::ZERO;
-    }
-    let tv = |t: libc::timeval| {
-        Duration::from_secs(t.tv_sec.max(0) as u64) + Duration::from_micros(t.tv_usec.max(0) as u64)
-    };
-    tv(ru.ru_utime) + tv(ru.ru_stime)
-}
-
-/// Run `cmd` under `spec` with stdout and stderr into `log`. The shared runner of local
-/// steps and of `build shell`'s probes.
+/// Run `cmd` under `spec` with stdout and stderr into `log`, unrecorded: a foreground
+/// build's and `build shell`'s runner ([`Launcher::unrecorded`]).
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    let mut r = StepRun {
-        cap: Some(spec.mem_bytes),
-        ..StepRun::default()
-    };
-    let file = match std::fs::File::create(log) {
-        Ok(f) => f,
-        Err(e) => {
-            r.error = Some(format!("{}: {e}", log.display()));
-            return r;
-        }
-    };
-    let err = match file.try_clone() {
-        Ok(f) => f,
-        Err(e) => {
-            r.error = Some(format!("{}: {e}", log.display()));
-            return r;
-        }
-    };
-    run_capped_with(cmd, spec, file.into(), err.into(), cancel, r)
+    match Launcher::unrecorded().start("step", &[]) {
+        Ok(launch) => launch.run(cmd, spec, log, cancel),
+        Err(e) => StepRun {
+            error: Some(format!("starting the step: {e}")),
+            ..StepRun::default()
+        },
+    }
 }
-
-/// The most bytes of a fetch's output kept in its log.
-const FETCH_LOG_BYTES: u64 = 64 << 20;
 
 /// [`run_capped`] for a child that must not hold the supervisor's log (hgl-ai#559 A5):
-/// its stdout and stderr are the write ends of one pipe, and a supervisor thread copies
-/// at most [`FETCH_LOG_BYTES`] of it into `log`. The child never has a descriptor of the
-/// log file, which it could seek, truncate or keep after the build.
+/// see [`super::launch::Launch::run_piped`].
 pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    use std::io::{Read as _, Write as _};
-    let mut r = StepRun {
-        cap: Some(spec.mem_bytes),
-        ..StepRun::default()
-    };
-    let mut file = match std::fs::File::create(log) {
-        Ok(f) => f,
-        Err(e) => {
-            r.error = Some(format!("{}: {e}", log.display()));
-            return r;
-        }
-    };
-    // Both ends close on exec: the child gets only the write end, as its stdout and
-    // stderr.
-    let (mut reader, writer) = match std::io::pipe() {
-        Ok(p) => p,
-        Err(e) => {
-            r.error = Some(format!("a pipe for the fetch's output: {e}"));
-            return r;
-        }
-    };
-    let err = match writer.try_clone() {
-        Ok(w) => w,
-        Err(e) => {
-            r.error = Some(format!("a pipe for the fetch's output: {e}"));
-            return r;
-        }
-    };
-    let (done, finished) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = vec![0u8; 64 << 10];
-        let mut kept = 0u64;
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let room = FETCH_LOG_BYTES.saturating_sub(kept) as usize;
-                    if room > 0 {
-                        let _ = file.write_all(&buf[..n.min(room)]);
-                        kept += n.min(room) as u64;
-                    }
-                }
-            }
-        }
-        let _ = done.send(());
-    });
-    // The CapCommand, and with it this process's copies of the write end, is consumed
-    // by the spawn.
-    let r = run_capped_with(cmd, spec, writer.into(), err.into(), cancel, r);
-    // A descendant that outlives the child may still hold the pipe: the copy is waited
-    // for briefly, then left to end on its own.
-    let _ = finished.recv_timeout(Duration::from_secs(5));
-    r
-}
-
-fn run_capped_with(
-    cmd: &Command,
-    spec: CapSpec,
-    stdout: Stdio,
-    stderr: Stdio,
-    cancel: &Cancel,
-    mut r: StepRun,
-) -> StepRun {
-    let started = Instant::now();
-    let before = children_cpu();
-    let child = CapCommand::new(spec, cmd)
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .spawn();
-    let child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            r.error = Some(format!("starting the step: {e}"));
-            return r;
-        }
-    };
-    let stopper = child.stopper();
-    let _hook = cancel.hook(move || stopper.stop());
-    match child.wait() {
-        Ok(o) => {
-            r.exit = Some(o.status);
-            r.peak = o.peak_bytes;
-            r.stopped = o.stopped;
-            r.limit = if o.memory_limit {
-                Some("memory")
-            } else if o.time_limit {
-                Some("time")
-            } else {
-                None
-            };
-            if !o.started {
-                r.error = Some(o.report(&spec).join("; "));
-            }
-        }
-        Err(e) => r.error = Some(format!("waiting for the step: {e}")),
+    match Launcher::unrecorded().start("fetch", &[]) {
+        Ok(launch) => launch.run_piped(cmd, spec, log, cancel),
+        Err(e) => StepRun {
+            error: Some(format!("starting the step: {e}")),
+            ..StepRun::default()
+        },
     }
-    r.cpu = Some(children_cpu().saturating_sub(before));
-    r.wall = started.elapsed();
-    r
 }
 
 impl Executor for Local {
@@ -714,15 +762,31 @@ impl Executor for Local {
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
+        // As `hgl_ai_tree::Git` runs it: its program and environment, none of the
+        // caller's repository variables, no prompt, the C locale.
+        let mut cmd = Command::new(&self.git.program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        let roots = self.git_roots();
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        let fail =
+            |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
         let o = self
-            .git
-            .output(Path::new(cwd), args)
-            .map_err(|e| HostError::Failed(e.to_string()))?;
+            .launcher
+            .start("git", &roots)
+            .and_then(|launch| launch.capture(&cmd))
+            .map_err(fail)?;
         Ok(Out {
-            ok: o.ok,
-            code: o.code,
-            stdout: o.stdout,
-            stderr: o.stderr,
+            ok: o.status.success(),
+            code: o.status.code(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
         })
     }
 
@@ -787,8 +851,14 @@ cargo fetch --offline --locked --target "$host""#;
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
+        let direct = |_: Option<&str>| Ok(direct_step(ws, step));
         if self.platform != Platform::Macos {
-            return run_capped(&direct_step(ws, step), spec, log, cancel);
+            return self
+                .run_step_cmd(ws, step, direct, spec, log, cancel)
+                .unwrap_or_else(|e| StepRun {
+                    error: Some(format!("starting the step: {e}")),
+                    ..Default::default()
+                });
         }
 
         self.mac_mode(ws)
@@ -797,15 +867,18 @@ cargo fetch --offline --locked --target "$host""#;
                 match mode {
                     MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
                     MacStepMode::Inherited => {
-                        let cmd = inherited_step(
-                            step,
-                            &Path::new(&ws.src).join(&step.cwd),
-                            Path::new(&ws.tmp),
-                        )?;
-                        Ok(run_capped(&cmd, spec, log, cancel))
+                        let inherited = |nonce: Option<&str>| {
+                            inherited_step(
+                                step,
+                                &Path::new(&ws.src).join(&step.cwd),
+                                Path::new(&ws.tmp),
+                                nonce,
+                            )
+                        };
+                        self.run_step_cmd(ws, step, inherited, spec, log, cancel)
                     }
                     MacStepMode::ConsoleUser => {
-                        Ok(run_capped(&direct_step(ws, step), spec, log, cancel))
+                        self.run_step_cmd(ws, step, direct, spec, log, cancel)
                     }
                 }
             })
@@ -908,32 +981,87 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
-        let jobs = self.root.join("jobs");
-        let Ok(rd) = std::fs::read_dir(&jobs) else {
-            return Ok(());
-        };
-        for e in rd.flatten() {
-            if keep.contains(&*e.file_name().to_string_lossy()) {
-                continue;
+        let current = self.jobs_dir();
+        // The job directories of this generation and older ones but those `keep` names;
+        // older generations (and `jobs/` from before them) go as a whole once emptied,
+        // and their clones with them when no older job directory is kept and no live
+        // process records a command.
+        let mut jobs_dirs = vec![current.clone()];
+        let mut old_clones = Vec::new();
+        for (name, path) in self.older_generations()? {
+            if name == "jobs" || name.starts_with("jobs.") {
+                jobs_dirs.push(path);
+            } else {
+                old_clones.push(path);
             }
-            let ws = Workspace {
-                src: e.path().join("src").display().to_string(),
-                build: String::new(),
-                tmp: String::new(),
-                job: Some(e.path().display().to_string()),
-                clone: None,
-                base_sha: None,
-                slot: false,
+        }
+        let mut kept_old = false;
+        for jobs in &jobs_dirs {
+            let Ok(rd) = std::fs::read_dir(jobs) else {
+                continue;
             };
-            self.remove(ws.job.as_deref().unwrap_or_default())?;
+            let mut kept = false;
+            for e in rd.flatten() {
+                if keep.contains(&*e.file_name().to_string_lossy()) {
+                    kept = true;
+                    continue;
+                }
+                self.remove(&e.path().display().to_string())?;
+            }
+            if *jobs != current {
+                if kept {
+                    kept_old = true;
+                } else {
+                    self.remove(&jobs.display().to_string())?;
+                }
+            }
+        }
+        if !kept_old && self.live_records() == 0 {
+            for clone in &old_clones {
+                self.remove(&clone.display().to_string())?;
+            }
         }
         // Worktrees of removed job directories.
-        if let Ok(rd) = std::fs::read_dir(self.root.join("clones")) {
+        if let Ok(rd) = std::fs::read_dir(self.clones_dir()) {
             for e in rd.flatten() {
                 let _ = self.git(&e.path().display().to_string(), &["worktree", "prune"]);
             }
         }
         Ok(())
+    }
+
+    fn take_over(&self) -> Result<Takeover, HostError> {
+        let Some(generation) = &self.generation else {
+            return Ok(Takeover::default());
+        };
+        let failed =
+            |e: std::io::Error| HostError::Failed(format!("taking the executor over: {e}"));
+        let survey = self.launcher.take_over().map_err(failed)?;
+        let proves = self.launcher.proves_empty() == Some(true);
+        let n = generation.load(Ordering::SeqCst);
+        let current = [self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()];
+        let touches = |roots: &Option<Vec<String>>| match roots {
+            None => true,
+            Some(roots) => roots.iter().any(|r| {
+                let r = Path::new(r);
+                current.iter().any(|c| r.starts_with(c) || c.starts_with(r))
+            }),
+        };
+        // A session proves nothing, for a command cut off and for one that ended by
+        // itself alike: every root is replaced at each start. A cgroup's roots are kept
+        // unless a container that holds one does not empty.
+        let replaced = !proves || survey.unproven.iter().any(touches);
+        if replaced {
+            write_generation(&self.root, n + 1).map_err(failed)?;
+            generation.store(n + 1, Ordering::SeqCst);
+        }
+        Ok(Takeover {
+            replaced,
+            generation: Some(if replaced { n + 1 } else { n }),
+            records: survey.dead,
+            killed: survey.killed,
+            live: survey.live,
+        })
     }
 
     fn cargo_cache_slots(&self) -> Result<Vec<String>, HostError> {
@@ -990,6 +1118,28 @@ cargo fetch --offline --locked --target "$host""#;
         }
         Ok(c.status()?.code().unwrap_or(1))
     }
+}
+
+/// A recorded lane's generation of roots under `root`: 1 when none was written.
+fn read_generation(root: &Path) -> std::io::Result<u64> {
+    match std::fs::read_to_string(root.join(GENERATION)) {
+        Ok(text) => text.trim().parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "{} is not a generation",
+                root.join(GENERATION).display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write generation `n` under `root`, whole.
+fn write_generation(root: &Path, n: u64) -> std::io::Result<()> {
+    std::fs::create_dir_all(root)?;
+    let part = root.join(format!("{GENERATION}.part"));
+    std::fs::write(&part, format!("{n}\n"))?;
+    std::fs::rename(part, root.join(GENERATION))
 }
 
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
@@ -1057,6 +1207,146 @@ mod tests {
         assert!(!is_dir(&fixture.path().join("absent")));
     }
 
+    fn record(nonce: &str, roots: &[&Path]) -> crate::exec::record::Record {
+        crate::exec::record::Record {
+            nonce: nonce.into(),
+            what: "step".into(),
+            owner: 1,
+            container: crate::exec::record::Container::Session { sid: None },
+            roots: roots.iter().map(|r| r.display().to_string()).collect(),
+        }
+    }
+
+    /// BUILD-19: a session proves nothing, so every start replaces every root: the job
+    /// directories and clones of the next generation, which a new process reads back.
+    #[test]
+    fn a_session_executor_replaces_its_roots_at_each_start() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        assert_eq!(local.generation(), Some(1));
+        assert_eq!(local.jobs_dir(), root.join("jobs.1"));
+        assert_eq!(local.clones_dir(), root.join("clone.1"));
+        let t = local.take_over().unwrap();
+        assert!(t.replaced && t.records == 0, "{t:?}");
+        assert_eq!(t.generation, Some(2));
+        assert_eq!(local.jobs_dir(), root.join("jobs.2"));
+        let next = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        assert_eq!(next.generation(), Some(2));
+        assert_eq!(next.take_over().unwrap().generation, Some(3));
+        // Unrecorded: the layout a foreground build and `build shell` use.
+        let plain = Local::new(root.clone(), BTreeMap::new(), Git::default());
+        assert_eq!(plain.generation(), None);
+        assert_eq!(plain.jobs_dir(), root.join("jobs"));
+        assert_eq!(plain.clones_dir(), root.join("clones"));
+        assert_eq!(plain.take_over().unwrap(), Takeover::default());
+    }
+
+    /// BUILD-19: a proving executor keeps its roots unless a record it cannot prove
+    /// empty names one of them; a record whose roots are of an older generation, already
+    /// replaced, changes nothing. A record the takeover handled is gone.
+    #[test]
+    fn a_proving_executor_replaces_only_roots_an_unproven_record_names() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let t = local.take_over().unwrap();
+        assert!(!t.replaced, "{t:?}");
+        assert_eq!(t.generation, Some(1));
+        let records = crate::exec::record::Records::new(root.join("records"));
+        // A record its owner left (dropped, not removed) that proves nothing, naming
+        // this generation's job directories.
+        drop(
+            records
+                .create(record(
+                    "0123456789abcdef0123456789abcdef",
+                    &[&local.jobs_dir().join("j1")],
+                ))
+                .unwrap(),
+        );
+        let t = local.take_over().unwrap();
+        assert!(t.replaced && t.records == 1, "{t:?}");
+        assert_eq!(local.generation(), Some(2));
+        assert!(records.dead().unwrap().is_empty(), "the record is handled");
+        // One naming only the replaced generation's roots.
+        drop(
+            records
+                .create(record(
+                    "fedcba9876543210fedcba9876543210",
+                    &[&root.join("jobs.1/j1")],
+                ))
+                .unwrap(),
+        );
+        let t = local.take_over().unwrap();
+        assert!(!t.replaced && t.records == 1, "{t:?}");
+        // A record of a live process (an outgoing builder's) is left alone.
+        let live = records
+            .create(record(
+                "00112233445566778899aabbccddeeff",
+                &[&local.jobs_dir()],
+            ))
+            .unwrap();
+        let t = local.take_over().unwrap();
+        assert!(!t.replaced && t.records == 0 && t.live == 1, "{t:?}");
+        live.remove().unwrap();
+        // A record that cannot be read names unknown roots: replaced.
+        std::fs::write(
+            root.join("records/0123456789abcdef0123456789abcdef.json"),
+            b"not a record",
+        )
+        .unwrap();
+        assert!(local.take_over().unwrap().replaced);
+        assert_eq!(local.generation(), Some(3));
+    }
+
+    /// BUILD-19: cleanup removes this generation's job directories and older generations
+    /// as a whole, but what an outgoing builder keeps (hgl-ai#1122), and never a newer
+    /// generation: a former holder's cleanup that survives cannot reach its successor's
+    /// job directories. `clones/` is `build shell`'s and stays.
+    #[test]
+    fn cleanup_removes_older_generations_and_never_a_newer_one() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        for dir in [
+            "jobs/old",
+            "jobs.1/a",
+            "jobs.1/b",
+            "clone.1/demo",
+            "jobs.2/c",
+            "clones/demo",
+            "jobs.3/next",
+            "clone.3/demo",
+        ] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        write_generation(&root, 2).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let keep = std::collections::BTreeSet::from(["b".to_owned()]);
+        local.clean_all(&keep).unwrap();
+        let exists = |p: &str| root.join(p).exists();
+        assert!(!exists("jobs") && !exists("jobs.1/a") && !exists("jobs.2/c"));
+        assert!(
+            exists("jobs.1/b") && exists("clone.1/demo"),
+            "kept for the outgoing builder"
+        );
+        assert!(exists("jobs.2") && exists("clones/demo"));
+        assert!(
+            exists("jobs.3/next") && exists("clone.3/demo"),
+            "a newer generation is not reached"
+        );
+        local.clean_all(&Default::default()).unwrap();
+        assert!(!exists("jobs.1") && !exists("clone.1"));
+        assert!(exists("jobs.3/next") && exists("clone.3/demo") && exists("clones/demo"));
+    }
+
     #[test]
     fn console_foreground_keeps_host_execution_and_service_steps_require_the_profile() {
         assert_eq!(
@@ -1105,6 +1395,7 @@ test -z "${CODEX_HOME+x}"
 test "$RECIPE_VAR" = kept
 test -n "$HOME"
 test "$TMPDIR" = "$PWD/tmp"
+test "$HGL_AI_RECORD" = 0123456789abcdef0123456789abcdef
 touch "$TMPDIR/proof""#
                 .into(),
             mem_bytes: 1 << 30,
@@ -1112,7 +1403,9 @@ touch "$TMPDIR/proof""#
             address_limit: true,
             cargo: None,
         };
-        let mut cmd = inherited_step(&step, &cwd, &tmp).unwrap();
+        // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce)).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
@@ -1159,11 +1452,11 @@ touch "$TMPDIR/proof""#
                 MacStepMode::MultiUser => {
                     let mut cmd = Command::new("/usr/bin/env");
                     let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
-                    step_environment(&mut cmd, &step, &launcher_paths).unwrap();
+                    step_environment(&mut cmd, &step, &launcher_paths, None).unwrap();
                     cmd.current_dir(&root);
                     cmd
                 }
-                MacStepMode::Inherited => inherited_step(&step, &root, &root).unwrap(),
+                MacStepMode::Inherited => inherited_step(&step, &root, &root, None).unwrap(),
                 MacStepMode::ConsoleUser => direct_step(&ws, &step),
             };
             for (name, expected) in [

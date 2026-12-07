@@ -319,6 +319,30 @@ impl Cache {
         Ok(())
     }
 
+    /// Replace every slot (docs/build.md §2b, BUILD-19): at a takeover that cannot prove
+    /// a former holder's writers gone, each slot no live process holds loses its record,
+    /// so it is never lent again and [`Cache::clean`] deletes it, at this start and each
+    /// later one. New slots get new ids. How many slots were discarded.
+    pub fn discard_unheld(&self) -> io::Result<usize> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let _index = self.lock_index()?;
+        let mut discarded = 0;
+        for e in self.entries()? {
+            if live.contains(&e.id) {
+                continue;
+            }
+            let Some(held) = self.try_slot(&e.id)? else {
+                continue;
+            };
+            fs::remove_file(self.record_path(&e.id))?;
+            // Still held, under the index lock: nobody else has it open.
+            let _ = fs::remove_file(self.slot_lock_path(&e.id));
+            drop(held);
+            discarded += 1;
+        }
+        Ok(discarded)
+    }
+
     pub fn needs_retry(&self) -> bool {
         self.retry.load(Ordering::Relaxed)
     }
@@ -1025,6 +1049,39 @@ mod tests {
         );
         let lent = cache.reserve("demo", "pr/1", &ex).unwrap();
         assert!(lent.is_some(), "lent again once reconciled");
+    }
+
+    /// BUILD-19: a takeover that replaces the roots discards every warm slot no live
+    /// process holds; the startup cleanup deletes them, and the change's next build gets
+    /// a new slot. A slot another process holds (an outgoing builder's) stays.
+    #[test]
+    fn a_replacing_takeover_discards_every_unheld_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let index = dir.path().join("index");
+        let namespace = format!("host.{}", ex.platform());
+        let cache = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        let warm = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        fill(&warm, 1);
+        let warm_path = warm.path.clone();
+        warm.finish(&ex, true);
+        let outgoing = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        let held = outgoing.reserve("demo", "pr/2", &ex).unwrap().unwrap();
+        fill(&held, 1);
+
+        let successor = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        assert_eq!(successor.discard_unheld().unwrap(), 1);
+        successor.clean(&ex).unwrap();
+        assert!(
+            !Path::new(&warm_path).exists(),
+            "a replaced slot is deleted"
+        );
+        assert!(Path::new(&held.path).exists(), "a held slot is left alone");
+        let next = successor.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        assert!(!next.warm());
+        assert_ne!(next.path, warm_path, "the change builds in a new slot");
+        drop(next);
+        held.finish(&ex, true);
     }
 
     #[test]

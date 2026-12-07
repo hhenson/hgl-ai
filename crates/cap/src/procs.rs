@@ -81,6 +81,31 @@ impl Process {
     pub fn signal(&self, sig: libc::c_int) -> io::Result<()> {
         self.handle.signal(sig)
     }
+
+    /// The session this process is in. `ESRCH` when it exited or its pid moved to another
+    /// process while it was read.
+    pub fn session(&self) -> io::Result<u32> {
+        let p = libc::pid_t::try_from(self.pid)
+            .map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+        // SAFETY: getsid has no memory-safety preconditions.
+        let sid = unsafe { libc::getsid(p) };
+        if sid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        self.handle.still(self.pid)?;
+        u32::try_from(sid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))
+    }
+
+    /// Whether this process's environment, as it was at its exec, has `key=value`. `ESRCH`
+    /// when it exited or its pid moved to another process while it was read.
+    pub fn carries(&self, key: &str, value: &str) -> io::Result<bool> {
+        let want = format!("{key}={value}");
+        let found = imp::environ(self.pid)?
+            .iter()
+            .any(|e| e.as_encoded_bytes() == want.as_bytes());
+        self.handle.still(self.pid)?;
+        Ok(found)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -138,6 +163,19 @@ mod imp {
                 .collect()
         };
         Ok(Identity { exe, args })
+    }
+
+    pub fn environ(pid: u32) -> io::Result<Vec<OsString>> {
+        use std::io::Read as _;
+        let mut raw = Vec::new();
+        std::fs::File::open(format!("/proc/{pid}/environ"))?
+            .take(ARGS_READ)
+            .read_to_end(&mut raw)?;
+        Ok(raw
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| OsString::from_vec(e.to_vec()))
+            .collect())
     }
 
     /// A pidfd.
@@ -271,13 +309,18 @@ mod imp {
         let exe = PathBuf::from(OsStr::from_bytes(&buf));
         Ok(Identity {
             exe,
-            args: args(p)?,
+            args: procargs(p)?.0,
         })
     }
 
+    pub fn environ(pid: u32) -> io::Result<Vec<OsString>> {
+        let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
+        Ok(procargs(p)?.1)
+    }
+
     /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated
-    /// arguments (and the environment, not read).
-    fn args(pid: c_int) -> io::Result<Vec<OsString>> {
+    /// arguments, then the environment's strings up to an empty one.
+    fn procargs(pid: c_int) -> io::Result<(Vec<OsString>, Vec<OsString>)> {
         let mut max: c_int = 0;
         let mut size = size_of::<c_int>();
         let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -327,15 +370,20 @@ mod imp {
             .iter()
             .position(|b| *b != 0)
             .map_or(rest.len(), |i| after_path + i);
-        let args: Vec<OsString> = rest[start..]
-            .split(|b| *b == 0)
+        let mut strings = rest[start..].split(|b| *b == 0);
+        let args: Vec<OsString> = strings
+            .by_ref()
             .take(argc)
             .map(|a| OsStr::from_bytes(a).to_os_string())
             .collect();
         if args.len() < argc {
             return Err(bad());
         }
-        Ok(args)
+        let env = strings
+            .take_while(|e| !e.is_empty())
+            .map(|e| OsStr::from_bytes(e).to_os_string())
+            .collect();
+        Ok((args, env))
     }
 
     /// `audit_token_t`: `val[5]` is the pid, `val[7]` the pid version, which a reused pid
@@ -442,6 +490,9 @@ mod imp {
     pub fn identity(_pid: u32) -> io::Result<Identity> {
         Err(none())
     }
+    pub fn environ(_pid: u32) -> io::Result<Vec<std::ffi::OsString>> {
+        Err(none())
+    }
     pub struct Handle;
     impl Handle {
         pub fn open(_pid: u32) -> io::Result<Handle> {
@@ -478,6 +529,12 @@ mod tests {
             std::env::current_exe().unwrap().file_name()
         );
         assert_eq!(id.args, std::env::args_os().collect::<Vec<_>>());
+        let me = Process::open(me).unwrap();
+        // SAFETY: getsid(0) has no preconditions.
+        assert_eq!(
+            i64::from(me.session().unwrap()),
+            i64::from(unsafe { libc::getsid(0) })
+        );
     }
 
     #[test]
@@ -582,6 +639,40 @@ mod integration {
         assert!(h.signal(libc::SIGHUP).is_err_and(esrch));
         assert!(h.identity().is_err());
         assert!(Process::open(pid).is_err());
+    }
+
+    /// The session and the environment as the child was started with them: what a
+    /// recorded command's owner checks before it signals (docs/build.md BUILD-19).
+    #[test]
+    fn a_handle_reads_the_session_and_environment_of_its_process() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo ready; read x"])
+            .env("HGL_AI_PROBE_NONCE", "n1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.as_mut().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let h = Process::open(child.id()).unwrap();
+        // SAFETY: getsid(0) has no preconditions.
+        assert_eq!(
+            i64::from(h.session().unwrap()),
+            i64::from(unsafe { libc::getsid(0) })
+        );
+        assert!(h.carries("HGL_AI_PROBE_NONCE", "n1").unwrap());
+        assert!(!h.carries("HGL_AI_PROBE_NONCE", "n2").unwrap());
+        // A whole entry only: not a prefix of the name, nor its value split elsewhere.
+        assert!(!h.carries("HGL_AI_PROBE_NONC", "E=n1").unwrap());
+        exit_unreaped(child.id());
+        child.wait().unwrap();
+        assert!(h.carries("HGL_AI_PROBE_NONCE", "n1").is_err());
+        assert!(h.session().is_err());
     }
 
     /// The pid moved to another process between the lookup and the signal: that process

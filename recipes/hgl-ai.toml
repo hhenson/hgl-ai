@@ -165,6 +165,20 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 
 [[step]]
+name = "build-takeover-integration"
+# Real processes and, on Linux, the user's systemd: the local executor's recorded
+# children, their containers and a successor's takeover (BUILD-19, BUILD-20, hgl-ai#778).
+# Linux only until a macOS builder validates the session cases (the profiled macOS roots
+# are a follow-up of hgl-ai#778).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --test takeover"
+platforms = ["linux"]
+paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:perl"]
+
+[[step]]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
 # Recipe sources with the host's real tar, bsdtar or GNU tar (hgl-ai#636).

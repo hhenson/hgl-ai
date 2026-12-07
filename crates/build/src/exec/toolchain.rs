@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use hgl_ai_cap::CapSpec;
 
-use super::{Cancel, local};
+use super::Cancel;
+use super::launch::Launcher;
 
 /// The largest toolchain file read.
 const PIN_BYTES: u64 = 64 << 10;
@@ -347,6 +348,8 @@ pub(crate) struct Ensure<'a> {
     /// The fetch cache's root: rustup's working directory, and the lock's directory.
     pub root: &'a Path,
     pub log_dir: &'a Path,
+    /// Starts each rustup invocation, recorded (BUILD-19).
+    pub launcher: &'a Launcher,
 }
 
 /// The builder's install of the checkout's pin, before the first step: nothing when
@@ -362,6 +365,7 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         path,
         root,
         log_dir,
+        launcher,
     } = *e;
     let Some(cargo) = cargo else {
         return Ok(());
@@ -391,7 +395,11 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
             QUERY_TIME
         };
         let log = log_dir.join(format!("rustup-{label}.log"));
-        let r = local::run_capped_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
+        // What the installer writes: the rustup home, and the lock's directory.
+        let launch = launcher
+            .start("toolchain", &[rustup_home, root])
+            .map_err(|e| format!("rustup {label}: recording it: {e}"))?;
+        let r = launch.run_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
         if let Some(e) = r.error {
             return Err(format!("rustup {label}: {e}"));
         }
@@ -837,6 +845,7 @@ exit 1
                 path: &self.path,
                 root: &d.join("root"),
                 log_dir: &d.join("logs"),
+                launcher: &Launcher::unrecorded(),
             };
             ensure(&e, &Cancel::default())
         }
@@ -926,6 +935,7 @@ exit 1
             path: &b.path,
             root: &d.join("root"),
             log_dir: &d.join("logs"),
+            launcher: &Launcher::unrecorded(),
         };
         ensure(&e, &Cancel::default()).unwrap();
         assert!(b.calls().is_empty(), "{:?}", b.calls());

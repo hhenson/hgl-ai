@@ -44,6 +44,26 @@ impl FileLock {
         }
     }
 
+    /// [`FileLock::try_lock`] on a file that exists: `None` also when there is none. A
+    /// file listed a moment ago and removed since is not made again.
+    pub fn try_lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
+        let f = match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: a valid descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(FileLock(f)));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            Ok(None)
+        } else {
+            Err(e)
+        }
+    }
+
     /// Replace the locked file's contents (what other processes read beside the lock).
     pub fn rewrite(&self, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::{Seek, Write};

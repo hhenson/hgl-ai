@@ -637,6 +637,23 @@ async fn lane_loop(
         }
     };
     tracing::info!(builder = %lane.label, "serving the label");
+    // BUILD-19: the commands former holders of this executor left, killed, and the roots
+    // they may still write replaced, before anything is cleaned or a job is taken. The
+    // `flock` and the lease are this process's now: a holder of this host is gone, or is
+    // the outgoing builder, whose live records are left alone (hgl-ai#1122).
+    let taken = {
+        let l = lane.clone();
+        blocking(move || take_over(&l)).await
+    };
+    if let Err(e) = taken {
+        let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
+        drop(flock);
+        return Err(ServiceError::Other(format!(
+            "builder {}: {}",
+            lane.label,
+            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+        )));
+    }
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
@@ -1360,6 +1377,33 @@ async fn retry_stale(lane: &Arc<Lane>) {
     }
 }
 
+/// Take the executor over from its former holders (BUILD-19); where its roots are
+/// replaced, the lane's build slots are too.
+fn take_over(lane: &Lane) -> Result<(), HostError> {
+    let t = lane.exec.take_over()?;
+    let mut slots = 0;
+    if t.replaced
+        && let Some(cache) = &lane.cargo_cache
+    {
+        slots = cache
+            .discard_unheld()
+            .map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
+    }
+    if t.records > 0 || t.replaced {
+        tracing::info!(
+            builder = %lane.label,
+            records = t.records,
+            killed = t.killed,
+            live = t.live,
+            replaced = t.replaced,
+            generation = ?t.generation,
+            slots,
+            "took the executor over"
+        );
+    }
+    Ok(())
+}
+
 /// One pass over the leftovers of an earlier run of this builder: the job directories no
 /// process of the lane uses, then the cache slots ([`Cache::clean`]). A pass may run beside
 /// this process's builds: it keeps every job directory recorded in use, and holds the
@@ -2061,13 +2105,21 @@ where
                 cfg.builder.sdk.clone(),
             ))
         } else {
+            // Every child recorded, its roots replaceable (BUILD-19).
             Arc::new(
                 crate::exec::local::Local::new(
                     root.clone(),
                     cfg.builder.sdk.clone(),
                     hgl_ai_tree::Git::default(),
                 )
-                .require_seatbelt(require_seatbelt),
+                .require_seatbelt(require_seatbelt)
+                .recorded()
+                .map_err(|e| {
+                    err(&format!(
+                        "the builder's records under {}: {e}",
+                        root.display()
+                    ))
+                })?,
             )
         };
         out.push(Arc::new(
