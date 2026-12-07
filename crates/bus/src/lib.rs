@@ -64,7 +64,7 @@ use std::time::{Duration, Instant};
 pub use caps::{CapsEntry, CapsMessage, CapsWrite};
 pub use cred::{Credential, parse_credential, read_credential};
 pub use decision::{DECISION_LINE_MAX, DECISIONS_KEEP, DECISIONS_MAX_BYTES};
-pub use feed::{Feed, StreamMsg};
+pub use feed::{Feed, StreamMsg, event_publish_failed, event_publish_failure_count};
 pub use fence::{FENCE_MIN_SERVER, FenceEpoch, fence_supported, server_version};
 pub use inbox_release::{
     InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, RELEASE_ADMIT_LIMIT,

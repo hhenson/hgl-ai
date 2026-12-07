@@ -934,8 +934,18 @@ fn builder_runs_a_remote_build_through_the_hub() {
     let o = hub.run(&["build", "wait", stray, "--timeout", "3s"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 
-    // A local run with the hub's recipe.
+    // A local run with the hub's recipe: --notify keeps its note but publishes no
+    // builder-only verdict event from the local seat.
     let logs = hub.dir.0.join("logs");
+    let events_before = runtime
+        .block_on(bus.history(
+            hgl_ai_proto::STREAM_EVENTS,
+            "hgl.events.>",
+            chrono::DateTime::UNIX_EPOCH,
+            1000,
+        ))
+        .unwrap()
+        .len();
     let o = hub
         .cmd(&[
             "build",
@@ -944,11 +954,34 @@ fn builder_runs_a_remote_build_through_the_hub() {
             "prepare",
             "--log-dir",
             &logs.display().to_string(),
+            "--notify",
+            "w2",
+            "--issue",
+            "7",
         ])
         .current_dir(&seed)
         .output()
         .unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let notified = runtime
+        .block_on(bus.read_notes(
+            &[hgl_ai_proto::Seat::new("w2").unwrap()],
+            1,
+            10,
+            Duration::ZERO,
+        ))
+        .unwrap();
+    assert_eq!(notified.len(), 1, "the local receipt note remains");
+    let events_after = runtime
+        .block_on(bus.history(
+            hgl_ai_proto::STREAM_EVENTS,
+            "hgl.events.>",
+            chrono::DateTime::UNIX_EPOCH,
+            1000,
+        ))
+        .unwrap()
+        .len();
+    assert_eq!(events_after, events_before, "no local builder-only sidecar");
 
     // Detached here: wait, then read the log by byte range.
     let l = logs.display().to_string();

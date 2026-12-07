@@ -1275,6 +1275,12 @@ published while a responder is away waits there and is delivered once when the
 responder pulls; the role that will run a responder pulls from and acknowledges its
 durables only. `hgl-ai event tail [--kind K]` reads the newest events.
 
+E2 (hgl-ai#1007) publishes the event after its existing note or usage record is confirmed.
+The note path stays authoritative: a failed event publish is counted and alerted, never
+returned as the note's failure. Stable ids deduplicate retries. Merge and build event ids
+name no recipient: all landed notes share one merge event, and reply/notify receipts share
+one build event.
+
 ```json
 {
   "v": 1,
@@ -1283,7 +1289,8 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
   "by": "w5",
   "kind": "ready",
   "repo": "hgl-ai",
-  "commit": "f53393f1a64070639cdb34a8ad9ef0a752ce3101"
+  "commit": "f53393f1a64070639cdb34a8ad9ef0a752ce3101",
+  "pr": 365
 }
 ```
 
@@ -1297,7 +1304,9 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
   about code names the repository and the exact 40-character `commit`; a commit never
   travels without its repository, and a code-scoped kind (`ready`, `receipt`,
   `verdict`, `not-run`, `merged`, `escaped`, `gate`, and the forge's `review` and
-  `push`) requires both. No field names a receiver.
+  `push`) requires both. `pr` names the pull request separately from `task` when they
+  differ. A `usage` event carries its `UsageRecord`; an `allowance-spent` event carries
+  its `QuotaRefusal`. No field names a receiver.
 - A `failed` event says how the run ended and carries its role's task and progress
   (hgl-ai#1023, `design/components/roles.md` 8):
   `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with
@@ -1342,9 +1351,11 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
   consumers by `schedule list`, the console `/schedules` tab, `doctor` and the watcher.
 - Who may publish each kind is a row per kind per hub role in the access table: a
   seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
-  `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
-  `verdict` and `not-run`; the coordinator `stall` and `decision-routing`; the
-  controller `decision-controller`; the lander `gate`; only the scheduler `tick`; only
-  the console or the operator an owner's `decision-owner`. `merged` and the forge's own
-  kinds have no publisher yet (the forge adaptor, A1). The rows bind once the hub's
-  per-role accounts are cut over.
+  `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; coordinators and
+  builders also publish `question` and `usage`; a builder publishes `verdict` and
+  `not-run`, and a coordinator may publish expiry `not-run`; the coordinator `stall`
+  and `decision-routing`; the controller `decision-controller`; the lander `gate`
+  and, until A1, `merged`; only the
+  scheduler `tick`; only the console or the operator an owner's `decision-owner`. The
+  forge's own kinds have no publisher yet (the forge adaptor, A1). The rows bind once
+  the hub's per-role accounts are cut over.

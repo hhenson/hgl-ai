@@ -202,6 +202,7 @@ pub(crate) fn failed_event(
         kind: failure.ending.event().kind(),
         repo: failure.task.as_ref().map(|task| task.repo.clone()),
         commit: None,
+        pr: None,
         task: failure.task.as_ref().map(|task| EventTask {
             repo: task.repo.clone(),
             issue: task.issue,
@@ -220,6 +221,8 @@ pub(crate) fn failed_event(
             wait_secs: rule.wait().as_secs(),
         }),
         tick: None,
+        usage: None,
+        refusal: None,
     }
 }
 

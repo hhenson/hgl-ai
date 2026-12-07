@@ -214,9 +214,10 @@ pub struct EventRetry {
 /// One hub event: a stable `id`, the publisher's `at` and `by` stamps, one [`EventKind`],
 /// and, for an event about code, the repository and the exact 40-character commit.
 /// A run event adds its role's task, the note it handled, how it ended, the progress so
-/// far and, when a rule retries it, that retry. A `tick` event carries its [`TickEvent`]
-/// payload. No field names a receiver.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// far and, when a rule retries it, that retry. A code decision may distinguish its pull
+/// request from its task. A `tick` event carries its [`TickEvent`] payload; `usage` and
+/// `allowance-spent` carry their records. No field names a receiver.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub v: u32,
     pub id: String,
@@ -227,6 +228,9 @@ pub struct Event {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Pull request number when the note or build names one; distinct from its task issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<EventTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +243,12 @@ pub struct Event {
     pub retry: Option<EventRetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tick: Option<TickEvent>,
+    /// The observation carried by a `usage` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageRecord>,
+    /// The refused turn carried by an `allowance-spent` event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<QuotaRefusal>,
 }
 
 /// Payload of a [`EventKind::Tick`] event (design/components/scheduler.md, hgl-ai#1018).
@@ -287,6 +297,101 @@ impl TickEvent {
 }
 
 impl Event {
+    pub fn new(id: String, at: String, by: String, kind: EventKind) -> Event {
+        Event {
+            v: EVENT_VERSION,
+            id,
+            at,
+            by,
+            kind,
+            repo: None,
+            commit: None,
+            pr: None,
+            task: None,
+            note: None,
+            ending: None,
+            progress: None,
+            retry: None,
+            tick: None,
+            usage: None,
+            refusal: None,
+        }
+    }
+
+    /// The receiver-less event published beside today's note. Its id is the note's stable
+    /// message id, so resending or routing the same note cannot duplicate the event. A merge
+    /// instead keys its id to the repository, PR and merge commit, never a recipient or tree.
+    pub fn for_note(note: &Note) -> Option<Event> {
+        let kind = match note.kind {
+            Kind::Ready => EventKind::Ready,
+            Kind::Receipt => EventKind::Receipt,
+            Kind::Blocked => EventKind::Blocked,
+            Kind::Landed => EventKind::Merged,
+            _ => return None,
+        };
+        let id = if note.kind == Kind::Landed {
+            let key = format!(
+                "{}\0{}\0{}",
+                note.repo.as_deref().unwrap_or(""),
+                note.pr.unwrap_or(0),
+                note.base.as_deref().unwrap_or("")
+            );
+            format!(
+                "merged-{}",
+                &hex::encode(Sha256::digest(key.as_bytes()))[..24]
+            )
+        } else {
+            note.msg_id()
+        };
+        let mut event = Event::new(id, note.created_at.clone(), note.sender.to_string(), kind);
+        event.repo = note.repo.clone();
+        event.commit = note.head.clone();
+        event.pr = match note.kind {
+            Kind::Ready | Kind::Receipt => Some(note.issue).filter(|issue| *issue > 0),
+            Kind::Landed => note.pr,
+            _ => None,
+        };
+        event.task = note
+            .ready_authors
+            .as_ref()
+            .map(|authors| authors.task.clone())
+            .or_else(|| note.task())
+            .map(|task| EventTask {
+                repo: task.repo,
+                issue: task.issue,
+            });
+        Some(event)
+    }
+
+    pub fn for_usage(record: &UsageRecord) -> Event {
+        let mut event = Event::new(
+            format!(
+                "usage-{}-{}-{}",
+                record.runtime, record.account, record.observed_at
+            ),
+            record.collected_at.clone(),
+            record.host.clone(),
+            EventKind::Usage,
+        );
+        event.usage = Some(record.clone());
+        event
+    }
+
+    pub fn for_refusal(turn_id: &str, refusal: &QuotaRefusal) -> Event {
+        let digest = hex::encode(Sha256::digest(
+            format!("{turn_id}\0{}", refusal.at).as_bytes(),
+        ));
+        let mut event = Event::new(
+            format!("allowance-spent-{}", &digest[..24]),
+            refusal.at.clone(),
+            refusal.seat.to_string(),
+            EventKind::AllowanceSpent,
+        );
+        event.ending = Some(EventEnding::AllowanceSpent);
+        event.refusal = Some(refusal.clone());
+        event
+    }
+
     /// Validate the envelope before it is published or after it is read.
     pub fn check(&self) -> Result<(), ProtoError> {
         if self.v != EVENT_VERSION {
@@ -323,6 +428,11 @@ impl Event {
                 self.kind
             )));
         }
+        if self.pr == Some(0) || (self.pr.is_some() && self.repo.is_none()) {
+            return Err(ProtoError::Note(
+                "an event pull request names a nonzero number and its repository".into(),
+            ));
+        }
         match (self.kind == EventKind::Tick, &self.tick) {
             (true, Some(t)) => t.check()?,
             (true, None) => {
@@ -337,6 +447,30 @@ impl Event {
                 )));
             }
             (false, None) => {}
+        }
+        match (self.kind == EventKind::Usage, &self.usage) {
+            (true, Some(record)) => record.validate()?,
+            (true, None) => {
+                return Err(ProtoError::Note(
+                    "a `usage` event must carry its usage record".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(ProtoError::Note(format!(
+                    "a `{}` event must not carry a usage record",
+                    self.kind
+                )));
+            }
+            (false, None) => {}
+        }
+        if self.kind != EventKind::AllowanceSpent && self.refusal.is_some() {
+            return Err(ProtoError::Note(format!(
+                "a `{}` event must not carry a quota refusal",
+                self.kind
+            )));
+        }
+        if let Some(refusal) = &self.refusal {
+            refusal.validate()?;
         }
         if let Some(task) = &self.task {
             crate::build::check_repo(&task.repo)?;
@@ -438,12 +572,15 @@ mod tests {
             kind,
             repo: Some("hgl-ai".into()),
             commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
+            pr: None,
             task: None,
             note: None,
             ending,
             progress: None,
             retry: None,
             tick: (kind == EventKind::Tick).then(sample_tick),
+            usage: None,
+            refusal: None,
         }
     }
 
@@ -692,6 +829,137 @@ mod tests {
             from: Seat::new("w5").unwrap(),
         });
         assert!(e.check().is_err());
+    }
+
+    #[test]
+    fn note_sidecars_carry_the_notes_identity() {
+        for (note_kind, event_kind) in [
+            (Kind::Ready, EventKind::Ready),
+            (Kind::Receipt, EventKind::Receipt),
+            (Kind::Blocked, EventKind::Blocked),
+            (Kind::Landed, EventKind::Merged),
+        ] {
+            let mut note = Note::new(
+                Seat::new("w5").unwrap(),
+                Seat::new("controller").unwrap(),
+                note_kind,
+                "decided",
+            );
+            note.created_at = "20261205T041100Z".into();
+            note.repo = Some("hgl-ai".into());
+            note.issue = 365;
+            note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+            note.pr = (note_kind == Kind::Landed).then_some(365);
+            let event = Event::for_note(&note).unwrap();
+            if note_kind == Kind::Landed {
+                assert_ne!(event.id, note.msg_id());
+            } else {
+                assert_eq!(event.id, note.msg_id());
+            }
+            assert_eq!(event.at, note.created_at);
+            assert_eq!(event.by, note.sender.as_str());
+            assert_eq!(event.kind, event_kind);
+            assert_eq!(event.repo, note.repo);
+            assert_eq!(event.commit, note.head);
+            assert_eq!(event.pr, (note_kind != Kind::Blocked).then_some(365));
+            assert_eq!(event.task.as_ref().unwrap().issue, 365);
+            event.check().unwrap();
+        }
+        let mut landed = Note::new(
+            Seat::new("controller").unwrap(),
+            Seat::broadcast(),
+            Kind::Landed,
+            "merged",
+        );
+        landed.repo = Some("hgl-ai".into());
+        landed.issue = 1007;
+        landed.pr = Some(365);
+        landed.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+        landed.base = Some("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a".into());
+        let event = Event::for_note(&landed).unwrap();
+        assert_eq!(event.pr, Some(365));
+        assert_eq!(event.task.as_ref().unwrap().issue, 1007);
+        let mut other_recipient = landed.clone();
+        other_recipient.recipient = Seat::new("w5").unwrap();
+        assert_eq!(event.id, Event::for_note(&other_recipient).unwrap().id);
+        let mut review_cleanup = landed.clone();
+        review_cleanup.issue = 365;
+        assert_eq!(event.id, Event::for_note(&review_cleanup).unwrap().id);
+
+        let mut ready = Note::new(
+            Seat::new("w5").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Ready,
+            "ready",
+        );
+        ready.repo = Some("hgl-ai".into());
+        ready.issue = 365;
+        ready.head = landed.head;
+        ready.ready_authors = Some(ReadyAuthors {
+            task: TaskKey {
+                repo: "hgl-ai".into(),
+                issue: 1007,
+            },
+            families: vec![Family::Kimi],
+        });
+        let event = Event::for_note(&ready).unwrap();
+        assert_eq!(event.pr, Some(365));
+        assert_eq!(event.task.unwrap().issue, 1007);
+        assert!(
+            Event::for_note(&Note::new(
+                Seat::new("w5").unwrap(),
+                Seat::new("controller").unwrap(),
+                Kind::Note,
+                "not a decision",
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn usage_and_allowance_events_carry_their_records() {
+        let usage = UsageRecord {
+            runtime: Runtime::Codex,
+            profile: None,
+            account: account_fingerprint("account"),
+            label: None,
+            host: "host-1".into(),
+            plan: None,
+            observed_at: "20261205T041000Z".into(),
+            collected_at: "20261205T041100Z".into(),
+            source_age_s: 0,
+            buckets: vec![],
+            limit_reached: None,
+            unparsed: vec![],
+            replaced_by: None,
+        };
+        let event = Event::for_usage(&usage);
+        event.check().unwrap();
+        assert_eq!(event.usage, Some(usage.clone()));
+        assert_eq!(event.by, "host-1");
+        assert!(event.id.starts_with("usage-codex-"));
+        assert!(
+            Event::new("usage-missing".into(), event.at, event.by, EventKind::Usage)
+                .check()
+                .is_err()
+        );
+
+        let refusal = QuotaRefusal {
+            profile: None,
+            runtime: Runtime::Codex,
+            account: usage.account,
+            host: "host-1".into(),
+            seat: Seat::new("w5").unwrap(),
+            family: Family::Gpt,
+            model: "model".into(),
+            at: "20261205T041100Z".into(),
+        };
+        let event = Event::for_refusal("turn-a", &refusal);
+        event.check().unwrap();
+        assert_eq!(event.refusal, Some(refusal.clone()));
+        assert_eq!(event.ending, Some(EventEnding::AllowanceSpent));
+        assert_eq!(event, Event::for_refusal("turn-a", &refusal));
+        assert_ne!(event.id, Event::for_refusal("turn-b", &refusal).id);
     }
 
     #[test]

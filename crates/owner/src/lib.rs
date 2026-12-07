@@ -90,7 +90,18 @@ pub async fn ask(bus: &Bus, sender: &Seat, a: Ask) -> Result<String> {
     sender_ok(sender)?;
     a.validate().map_err(Error::Invalid)?;
     let id = new_id(ThreadKind::Question);
-    publish(bus, &agent_event(sender, &id, Body::Ask(a))).await?;
+    let task = a.issue.as_deref().and_then(parse_issue);
+    let ev = agent_event(sender, &id, Body::Ask(a));
+    publish(bus, &ev).await?;
+    let mut sidecar = hgl_ai_proto::Event::new(
+        id.clone(),
+        ev.at,
+        sender.to_string(),
+        hgl_ai_proto::EventKind::Question,
+    );
+    sidecar.task = task.map(|(repo, issue)| hgl_ai_proto::EventTask { repo, issue });
+    sidecar.repo = sidecar.task.as_ref().map(|task| task.repo.clone());
+    bus.publish_hub_event_best_effort(&sidecar).await;
     Ok(id)
 }
 
