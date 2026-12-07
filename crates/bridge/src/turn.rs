@@ -1123,7 +1123,7 @@ impl<B: BusApi> Bridge<B> {
             Err(e) => return Outcome::PrepFailed(format!("seat binding: {e}")),
         };
         draft.set_binding(&r);
-        let (cwd, writable) = match &job.target {
+        let (cwd, mut writable) = match &job.target {
             Target::Inbox => (dir.clone(), vec![dir.clone()]),
             Target::Tree { task, .. } => {
                 let mut w = vec![dir.clone()];
@@ -1133,6 +1133,22 @@ impl<B: BusApi> Bridge<B> {
                 (dir.join("src"), w)
             }
         };
+        if self.cfg.builder.worktree {
+            match self
+                .cfg
+                .work_root()
+                .map_err(|e| e.to_string())
+                .and_then(|root| {
+                    hgl_ai_tree::layout::ensure_snapshot_root(&root).map_err(|e| e.to_string())
+                }) {
+                Ok(root) => writable.push(root),
+                Err(e) => {
+                    return Outcome::PrepFailed(format!(
+                        "provisioning the worktree snapshot root: {e}"
+                    ));
+                }
+            }
+        }
         let mut provider_file = None;
         let mut login_dir = None;
         let mut oauth_token = None;
@@ -1428,7 +1444,7 @@ impl<B: BusApi> Bridge<B> {
             &self.opts,
             r.runtime,
             &dir,
-            writable.get(1),
+            &writable,
             false,
             provider_env
                 .as_ref()

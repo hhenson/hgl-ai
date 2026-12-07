@@ -9,8 +9,43 @@ use crate::{Result, TreeError};
 /// Top-level directories of `work_root` that are not seats.
 pub const CLONES: &str = "clones";
 pub const SALVAGE: &str = "salvage";
+pub const SNAPSHOTS: &str = "snapshots";
 /// The directory of a seat's turns that belong to no task.
 pub const INBOX: &str = "_inbox";
+
+/// The shared, canonical snapshot directory. Existing provisioning is left unchanged;
+/// newly created parents are traversable and only a newly created snapshot root is made
+/// writable by the builder for consumed-bundle removal.
+pub fn ensure_snapshot_root(work_root: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root =
+        std::path::absolute(work_root.join(SNAPSHOTS)).map_err(|e| TreeError::io(work_root, e))?;
+    let mut missing = Vec::new();
+    let mut current = root.as_path();
+    while !current
+        .try_exists()
+        .map_err(|e| TreeError::io(current, e))?
+    {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    for directory in missing.into_iter().rev() {
+        match std::fs::create_dir(&directory) {
+            Ok(()) => {
+                let mode = if directory == root { 0o777 } else { 0o755 };
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| TreeError::io(&directory, e))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(TreeError::io(&directory, e)),
+        }
+    }
+    root.canonicalize().map_err(|e| TreeError::io(&root, e))
+}
 
 /// The directory layout of one host's `work_root`.
 #[derive(Debug, Clone)]
@@ -39,7 +74,7 @@ impl Layout {
 
     /// `<work_root>/<seat>`; seats named like a top-level directory are refused.
     pub fn seat_dir(&self, seat: &Seat) -> Result<PathBuf> {
-        if [CLONES, SALVAGE].contains(&seat.as_str()) {
+        if [CLONES, SALVAGE, SNAPSHOTS].contains(&seat.as_str()) {
             return Err(TreeError::Invalid(format!(
                 "seat name {seat} is reserved under work_root"
             )));
@@ -160,9 +195,55 @@ fn normalize(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     fn seat(s: &str) -> Seat {
         Seat::new(s).unwrap()
+    }
+
+    fn relative(path: &Path, base: &Path) -> PathBuf {
+        let path: Vec<_> = path.components().collect();
+        let base: Vec<_> = base.components().collect();
+        let common = path.iter().zip(&base).take_while(|(a, b)| a == b).count();
+        let mut out = PathBuf::new();
+        for _ in common..base.len() {
+            out.push("..");
+        }
+        for component in &path[common..] {
+            out.push(component.as_os_str());
+        }
+        out
+    }
+
+    #[test]
+    fn snapshot_creation_accepts_relative_roots_and_concurrent_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let relative = relative(&work, &std::env::current_dir().unwrap());
+        let root = ensure_snapshot_root(&relative).unwrap();
+        assert_eq!(root, work.join("snapshots").canonicalize().unwrap());
+        assert_eq!(
+            std::fs::metadata(&work).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        for _ in 0..50 {
+            std::fs::remove_dir_all(&work).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        ensure_snapshot_root(&work).unwrap();
+                    });
+                }
+            });
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o777
+            );
+        }
     }
 
     #[test]
@@ -218,6 +299,22 @@ mod tests {
         assert!(l.confine(Path::new("w1/x/../y")).is_ok());
         assert!(l.seat_dir(&seat("clones")).is_err());
         assert!(l.seat_dir(&seat("salvage")).is_err());
+        assert!(l.seat_dir(&seat("snapshots")).is_err());
+        std::fs::create_dir_all(l.root().join("snapshots")).unwrap();
+        std::fs::set_permissions(
+            l.root().join("snapshots"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        ensure_snapshot_root(l.root()).unwrap();
+        assert_eq!(
+            std::fs::metadata(l.root().join("snapshots"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
 
         // A symlink inside work_root that points outside is refused once resolved.
         let outside = d.path().join("outside");

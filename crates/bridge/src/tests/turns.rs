@@ -930,3 +930,83 @@ async fn a_turn_that_cannot_run_is_never_shown_running() {
     drop(held);
     stop(tx, j).await;
 }
+
+/// A worktree build receipt resumes its existing task session with a rendered summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_builder_receipt_resumes_the_existing_task_session() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let assigned = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
+    let summary = serde_json::json!({
+        "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
+        "head": "a".repeat(40), "host": "build-1", "platform": "linux",
+        "executor": "local", "status": "pass", "worktree": true,
+        "started_at": "", "log_dir": "",
+        "steps": [{"name": "test", "status": "pass", "wall_ms": 1}],
+    });
+    let mut receipt = note(Kind::Receipt, "w1", 7, &summary.to_string());
+    receipt.sender = seat("builder-build-1");
+    receipt.head = Some("a".repeat(40));
+    let received = h.bus.push("w1", receipt);
+    eventually("receipt acked", || h.bus.events(received) == [Ev::Ack]).await;
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(&calls[1].args[..2], ["exec", "resume"]);
+    assert!(calls[1].args.contains(&THREAD.to_string()));
+    assert_eq!(
+        calls[1].cwd,
+        h.work().join("w1/demo-7/src").display().to_string()
+    );
+    assert!(calls[1].stdin.contains("build 20261207-120000-abcdef"));
+    assert!(
+        calls[1]
+            .stdin
+            .contains("steps: 1 passed, 0 failed, 0 skipped")
+    );
+    assert!(!calls[1].stdin.contains("\"steps\""));
+    stop(tx, j).await;
+}
+
+/// Opted-in worktree staging is inside the real turn's writable profile roots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
+    let mut h = harness();
+    h.cfg.builder.worktree = true;
+    let root = h.root.join("work/snapshots");
+    let write = cfg!(target_os = "macos")
+        .then(|| format!("printf granted > '{}/probe'\n", root.display()))
+        .unwrap_or_default();
+    h.script(
+        "codex",
+        &format!("{write}cat '{}'", fixture("codex-ok.jsonl")),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let assigned = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
+    let root = h.root.join("work/snapshots").canonicalize().unwrap();
+    let expected = format!("\"{}\"=\"write\"", root.display());
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            std::fs::read_to_string(root.join("probe")).unwrap(),
+            "granted",
+            "the Seatbelt seat really wrote the snapshot root"
+        );
+    } else {
+        assert!(
+            calls[0].args.iter().any(|arg| arg.contains(&expected)),
+            "missing {expected}: {:?}",
+            calls[0].args
+        );
+    }
+    stop(tx, j).await;
+}

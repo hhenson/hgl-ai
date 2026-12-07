@@ -2,6 +2,15 @@ use super::*;
 use crate::inbox_record::PendingRelease;
 use crate::turn::{Ending, Failure};
 
+/// A builder's receipt reaches a task as the same bounded summary the CLI prints.
+pub(super) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
+    if note.kind != Kind::Receipt || !note.sender.as_str().starts_with("builder-") {
+        return None;
+    }
+    let summary: hgl_ai_proto::build::Summary = serde_json::from_str(note.body.trim()).ok()?;
+    Some(hgl_ai_proto::render::render(&summary))
+}
+
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
     /// is not busy. A note of a task whose tree a queued `assign` or `review` makes joins

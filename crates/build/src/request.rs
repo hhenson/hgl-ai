@@ -158,16 +158,28 @@ pub fn queued(job: &BuildJob, b: &BuilderRecord) -> Summary {
     }
 }
 
-/// Keep the queued summary and send `job` from `sender` to builder `b`.
+/// Send `job` from `sender` to builder `b`. The builder creates the run record when it
+/// claims the job, so an ordinary seat needs only its note grant and read access to builds.
 pub async fn send(
     bus: &Bus,
     sender: Seat,
     b: &BuilderRecord,
     job: &BuildJob,
 ) -> Result<(), StoreError> {
-    store::run_put(bus, &queued(job, b)).await?;
     bus.send(&note(sender, b, job)?).await?;
     Ok(())
+}
+
+/// Record a queued summary before sending, for the coordinator/lander paths that support
+/// cancelling or recovering a job before a builder claims it.
+pub async fn send_recorded(
+    bus: &Bus,
+    sender: Seat,
+    b: &BuilderRecord,
+    job: &BuildJob,
+) -> Result<(), StoreError> {
+    store::run_put(bus, &queued(job, b)).await?;
+    send(bus, sender, b, job).await
 }
 
 /// The build envelope, also kept by the train until it has been published.

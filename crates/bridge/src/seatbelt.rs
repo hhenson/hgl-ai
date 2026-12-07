@@ -42,7 +42,7 @@ pub(crate) fn seat(
     opts: &crate::Options,
     runtime: Runtime,
     work: &Path,
-    clone: Option<&PathBuf>,
+    writable: &[PathBuf],
     screen: bool,
     provider_state: Option<&Path>,
     _provider_file: Option<&Path>,
@@ -50,7 +50,7 @@ pub(crate) fn seat(
     if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
         return Ok(None);
     }
-    let mut run = profile(cfg, opts, runtime, work, clone, screen, provider_state)?;
+    let mut run = profile(cfg, opts, runtime, work, writable, screen, provider_state)?;
     let bin = opts
         .bins
         .get(&runtime)
@@ -91,13 +91,13 @@ fn profile(
     opts: &crate::Options,
     runtime: Runtime,
     work: &Path,
-    clone: Option<&PathBuf>,
+    writable: &[PathBuf],
     screen: bool,
     provider_state: Option<&Path>,
 ) -> io::Result<Launch> {
     #[cfg(test)]
     if let Some(root) = &opts.scripted_cli_root {
-        return crate::tests::scripted_seat(work, root);
+        return crate::tests::scripted_seat(work, root, writable);
     }
     let home = service_home()?;
     let (key, default) = match runtime {
@@ -141,7 +141,7 @@ fn profile(
     if screen {
         return Ok(run);
     }
-    if let Some(path) = clone {
+    for path in writable.iter().skip(1) {
         run.grant(path, true)?;
     }
     let config = run.grant(

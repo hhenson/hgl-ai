@@ -1326,6 +1326,9 @@ pub async fn run_with(
         if let Some(con) = &c.console {
             out.extend(console_checks(sys, con));
         }
+        if c.builder.worktree && !c.seats.is_empty() && client_user.is_none() {
+            out.extend(worktree_builder_checks(sys, c, me.as_deref()));
+        }
         out.extend(separation_checks(
             sys,
             c,
@@ -1557,6 +1560,94 @@ struct CredentialMeta {
     is_file: bool,
     mode: u32,
     uid: u32,
+}
+
+fn seat_credential_role_check(role: Option<&str>) -> Check {
+    if role == Some("builder") {
+        Check::fail(
+            "seat credential separation",
+            "the seat's hub credential has the builder role",
+            "give the seat a seat-role credential; keep the builder credential private",
+        )
+    } else {
+        Check::ok(
+            "seat credential separation",
+            "the seat's hub credential does not have the builder role",
+        )
+    }
+}
+
+fn credential_unreadable_check(path: &Path, readable: bool) -> Check {
+    if readable {
+        Check::fail(
+            "builder credential separation",
+            format!("{} is readable by the seat user", path.display()),
+            "make the builder home private and its credential mode 0600",
+        )
+    } else {
+        Check::ok(
+            "builder credential separation",
+            format!("{} is unreadable by the seat user", path.display()),
+        )
+    }
+}
+
+fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> Vec<Check> {
+    let fix = "install this host's builder as a separate user with a private credential";
+    let user = cfg.builder.user.as_deref();
+    let uid = |user: Option<&str>| {
+        let cmd = match user {
+            Some(user) => Cmd::new("id").args(["-u", user]),
+            None => Cmd::new("id").arg("-u"),
+        };
+        sys.query(&cmd.timeout(PROBE))
+            .ok()
+            .filter(|o| o.ok())
+            .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+    };
+    let me_uid = uid(None);
+    let builder_uid = user.and_then(|user| uid(Some(user)));
+    let separated = match (user, me, me_uid, builder_uid) {
+        (Some(user), Some(me), Some(me_uid), Some(builder_uid))
+            if user != me && me_uid != builder_uid =>
+        {
+            Check::ok(
+                "builder user separation",
+                format!(
+                    "seats run as {me} (uid {me_uid}); the builder as {user} (uid {builder_uid})"
+                ),
+            )
+        }
+        _ => Check::fail(
+            "builder user separation",
+            "worktree routing needs a running builder user distinct from the seat user",
+            fix,
+        ),
+    };
+    let own_role = token::read_credential(sys, &sys.env().expand(&cfg.hub.token_file))
+        .ok()
+        .flatten()
+        .and_then(|credential| credential.role().map(str::to_string));
+    let credential_path = match cfg.builder.credential.as_deref() {
+        Some(path) => Some(sys.env().expand(path)),
+        None => user.and_then(|user| {
+            crate::system::home_of(sys, user)
+                .map(|home| crate::system::Layout { home }.client_cred())
+        }),
+    };
+    let credential_check = match credential_path {
+        Some(path) => credential_unreadable_check(&path, sys.can_read(&path)),
+        None => Check::fail(
+            "builder credential separation",
+            "cannot find the builder's home to check its credential is unreadable by seats",
+            fix,
+        ),
+    };
+    vec![
+        separated,
+        seat_credential_role_check(own_role.as_deref()),
+        credential_check,
+    ]
 }
 
 /// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
@@ -2927,6 +3018,51 @@ Max locked memory         8388608              8388608              bytes
             assert_eq!(res.name, "builder credential", "{case}");
             assert_eq!(res.level, Level::Fail, "{case}: {res:?}");
         }
+    }
+
+    #[test]
+    fn worktree_doctor_checks_seat_readability_and_credential_roles() {
+        let credential = Path::new("builder-home/.config/hgl-ai/hub.token");
+        assert_eq!(
+            credential_unreadable_check(credential, false).level,
+            Level::Ok
+        );
+        assert_eq!(
+            credential_unreadable_check(credential, true).level,
+            Level::Fail
+        );
+        assert_eq!(seat_credential_role_check(Some("seat")).level, Level::Ok);
+        assert_eq!(
+            seat_credential_role_check(Some("builder")).level,
+            Level::Fail
+        );
+        // The builder-side regular-file, ownership and mode cases remain covered above.
+    }
+
+    #[test]
+    fn standard_separate_builder_config_passes_without_seat_lstat() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = healthy(dir.path());
+        f.on(|c| {
+            let args: Vec<&str> = c.args.iter().map(String::as_str).collect();
+            match (c.program.as_str(), args.as_slice()) {
+                ("id", ["-u"]) => Output::success("1002\n"),
+                ("id", ["-u", "builder"]) => Output::success("997\n"),
+                ("getent", ["passwd", "builder"]) => {
+                    Output::success("builder:x:997:997::/home/builder:/sbin/nologin\n")
+                }
+                _ => Output::success(""),
+            }
+        });
+        let mut cfg = Config::new("lab1");
+        cfg.builder.user = Some("builder".into());
+        cfg.builder.credential = None;
+        let checks = worktree_builder_checks(&f, &cfg, Some("seat"));
+        assert_eq!(checks.len(), 3);
+        assert!(
+            checks.iter().all(|check| check.level == Level::Ok),
+            "{checks:?}"
+        );
     }
 
     #[tokio::test]
