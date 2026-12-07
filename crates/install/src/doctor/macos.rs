@@ -224,13 +224,15 @@ fn role_check(
     .args(["seatbelt-probe", role, &console.to_string()]);
     // Steps get the running job's effective PATH, which only `launchctl print` of the
     // loaded job shows: its `environment`, else launchd's `default environment`. Not
-    // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Without
-    // it the probe gets an empty PATH, and node is unverifiable, never Ok.
+    // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Filter
+    // empty values only after choosing the fallback: an explicitly empty job PATH
+    // overrides launchd's default and stays unverifiable, never Ok (hgl-ai#589).
     // The fetch's tool canaries (hgl-ai#611) find their tools on the same PATH.
     let step_path = (role != "seat")
         .then(|| {
             job_environment(job, "environment = {", "PATH")
                 .or_else(|| job_environment(job, "default environment = {", "PATH"))
+                .filter(|v| !v.is_empty())
         })
         .flatten();
     // Never doctor's or sudo's own PATH: without the job's, an empty one, and the
@@ -341,9 +343,12 @@ fn job_environment(job: &str, block: &str, key: &str) -> Option<String> {
         .skip_while(|l| *l != block)
         .skip(1)
         .take_while(|l| *l != "}")
-        .find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix("=> "))
+        .find_map(|l| {
+            let rest = l.strip_prefix(key)?.trim_start();
+            rest.strip_prefix("=> ")
+                .or_else(|| (rest == "=>").then_some(""))
+        })
         .map(str::to_owned)
-        .filter(|v| !v.is_empty())
 }
 
 pub(super) fn installing_owner(sys: &dyn System, s: Service) -> Option<String> {
@@ -781,6 +786,85 @@ mod tests {
                 .any(|q| q.contains("EnvironmentVariables.PATH")),
             "the plist is never read"
         );
+    }
+
+    /// hgl-ai#589: an explicitly empty PATH in the loaded job's `environment` must
+    /// never fall back to launchd's `default environment`, while omitting PATH preserves
+    /// that fallback.
+    #[test]
+    fn empty_job_path_does_not_fall_back_to_default_environment() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let probe = |c: &crate::Cmd| {
+            let a: Vec<_> = c.args.iter().map(String::as_str).collect();
+            match a.as_slice() {
+                [.., "builder-step", "501", "--step-path", "/usr/bin:/bin"] => {
+                    Output::success("Seatbelt builder-step verified\nnode canary passed")
+                }
+                [.., "fetch", "501", "--step-path", "/usr/bin:/bin"] => {
+                    Output::success("Seatbelt fetch verified")
+                }
+                [.., "builder-step", "501", "--step-path", ""] => Output::success(
+                    "Seatbelt builder-step verified\nnode not found on the builder step PATH",
+                ),
+                [.., "fetch", "501", "--step-path", ""] => Output::success(format!(
+                    "Seatbelt fetch verified\n{SKIPPED} npm not on PATH"
+                )),
+                _ => Output::failure(1, "unexpected"),
+            }
+        };
+
+        // Omitting PATH in `environment` preserves the `default environment` fallback.
+        let omitted = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+                       default environment = {\nPATH => /usr/bin:/bin\n}\n\
+                       environment = {\nPATHEXT => x\n}";
+        f.on(probe);
+        assert_eq!(
+            profile_check(&f, Service::Builder, omitted, Some("owner"), "agents", 501).level,
+            Level::Ok
+        );
+        assert_eq!(
+            fetch_check(&f, omitted, Some("owner"), "agents", 501).level,
+            Level::Ok
+        );
+
+        // An explicitly empty PATH in `environment` overrides the default and stays
+        // unverifiable, never falling back to `/usr/bin:/bin`.
+        for line in ["PATH => ", "PATH =>"] {
+            let empty = format!(
+                "program = /bin/hgl-ai\narguments = {{\n--require-seatbelt\n}}\n\
+                 default environment = {{\nPATH => /usr/bin:/bin\n}}\n\
+                 environment = {{\n{line}\n}}"
+            );
+            f.on(probe);
+            let step = profile_check(&f, Service::Builder, &empty, Some("owner"), "agents", 501);
+            assert_eq!(step.level, Level::Warn, "{step:?}");
+            assert!(step.line().contains("unverifiable"), "{step:?}");
+            let fetch = fetch_check(&f, &empty, Some("owner"), "agents", 501);
+            assert_eq!(fetch.level, Level::Warn, "{fetch:?}");
+            assert!(fetch.line().contains("unverifiable"), "{fetch:?}");
+            assert!(
+                f.queries()
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .all(|q| q.ends_with("--step-path ")),
+                "{:?}",
+                f.queries()
+            );
+
+            // A probe claiming a pass is still rejected when the job's PATH is empty.
+            f.on(|_| Output::success("Seatbelt builder-step verified\nnode canary passed"));
+            assert_eq!(
+                profile_check(&f, Service::Builder, &empty, Some("owner"), "agents", 501).level,
+                Level::Fail
+            );
+            f.on(|_| Output::success("Seatbelt fetch verified"));
+            assert_eq!(
+                fetch_check(&f, &empty, Some("owner"), "agents", 501).level,
+                Level::Fail
+            );
+        }
     }
 
     #[test]
