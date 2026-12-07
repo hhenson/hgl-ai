@@ -325,6 +325,38 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     o.ok.then(|| o.stdout.trim().to_string())
 }
 
+fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
+    if !src.join(".gitmodules").is_file() {
+        return Ok(());
+    }
+    let git = Git::default();
+    let status = git
+        .output(src, ["submodule", "status", "--recursive"])
+        .context("inspecting task checkout submodules")?;
+    if !status.ok {
+        bail!(
+            "inspecting task checkout submodules: {}",
+            hgl_ai_proto::redact::single_line(status.stderr.trim(), 384)
+        );
+    }
+    if !status.stdout.lines().any(|line| line.starts_with('-')) {
+        return Ok(());
+    }
+    let updated = git
+        .output(
+            src,
+            ["submodule", "update", "--init", "--recursive", "--quiet"],
+        )
+        .context("initializing task checkout submodules")?;
+    if !updated.ok {
+        bail!(
+            "initializing task checkout submodules: {}",
+            hgl_ai_proto::redact::single_line(updated.stderr.trim(), 384)
+        );
+    }
+    Ok(())
+}
+
 fn local_trigger(base: Option<String>, clean: bool) -> Trigger {
     let event = std::env::var("GITHUB_EVENT_NAME").ok();
     if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/v")) {
@@ -742,6 +774,9 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // A failed status check cannot establish that HEAD describes the sources.
     let dirty = head.is_some() && status.as_deref() != Some("");
     let task = task_dir();
+    if task.is_some() && head.is_some() {
+        initialize_task_submodules(&src)?;
+    }
     let build = a
         .build_dir
         .clone()

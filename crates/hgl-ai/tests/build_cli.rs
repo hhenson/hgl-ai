@@ -2059,6 +2059,98 @@ fn missing_detached_status_reports_dead_process() {
 
 #[cfg(feature = "integration-tests")]
 #[test]
+fn local_task_builds_initialize_missing_pinned_submodules() {
+    let dir = Scratch::new("pinned-submodules");
+    let seed = dir.0.join("seed");
+    std::fs::create_dir(&seed).unwrap();
+    git(&seed, &["init", "--quiet"]);
+    for (name, file, module) in [
+        ("core", "hgl/core/calendar.hgl", "spec/hgl_core"),
+        ("spec", "hgl/spec/syntax.hgl", "spec/hgl_spec"),
+    ] {
+        let pinned = dir.0.join(format!("pinned-{name}"));
+        std::fs::create_dir(&pinned).unwrap();
+        git(&pinned, &["init", "--quiet"]);
+        let source = pinned.join(file);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(source, "pinned\n").unwrap();
+        git(&pinned, &["add", "."]);
+        git(&pinned, &["commit", "--quiet", "-m", "pinned sources"]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                pinned.to_str().unwrap(),
+                module,
+            ],
+        );
+    }
+    git(&seed, &["commit", "--quiet", "-m", "pin Core and Spec"]);
+
+    let task = dir.0.join("task");
+    std::fs::create_dir(&task).unwrap();
+    git(
+        &task,
+        &[
+            "clone",
+            "--quiet",
+            "--no-recurse-submodules",
+            seed.to_str().unwrap(),
+            "src",
+        ],
+    );
+    let src = task.join("src");
+    let status = git(&src, &["submodule", "status"]);
+    assert_eq!(
+        status.lines().filter(|line| line.starts_with('-')).count(),
+        2
+    );
+    assert!(!src.join("spec/hgl_core/hgl/core/calendar.hgl").exists());
+    assert!(!src.join("spec/hgl_spec/hgl/spec/syntax.hgl").exists());
+
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "seed"
+[[step]]
+name = "clippy"
+run = """
+grep -qx pinned spec/hgl_core/hgl/core/calendar.hgl &&
+grep -qx pinned spec/hgl_spec/hgl/spec/syntax.hgl
+"""
+"#,
+    )
+    .unwrap();
+    let gitconfig = dir.0.join("gitconfig");
+    std::fs::write(&gitconfig, "[protocol \"file\"]\nallow = always\n").unwrap();
+    let run = || {
+        hgl_ai()
+            .args(["--json", "build", "run", "seed", "--recipe"])
+            .arg(&recipe)
+            .current_dir(&src)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("HGL_AI_TURN")
+            .output()
+            .unwrap()
+    };
+
+    let fresh = run();
+    assert!(fresh.status.success(), "{}", text(&fresh));
+    assert!(src.join("spec/hgl_core/hgl/core/calendar.hgl").is_file());
+    assert!(src.join("spec/hgl_spec/hgl/spec/syntax.hgl").is_file());
+    let initialized = run();
+    assert!(initialized.status.success(), "{}", text(&initialized));
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
 fn local_task_builds_seed_and_reuse_an_isolated_cargo_home() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
