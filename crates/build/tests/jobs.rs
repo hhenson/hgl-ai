@@ -2243,6 +2243,13 @@ async fn a_lost_lease_ends_the_service_with_an_error() {
         assert!(Instant::now() < deadline, "no lease");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    // The lane has published its record: on a session executor its takeover, which
+    // provisions its rustup home, comes between the lease and the first record (BUILD-19).
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !r.bus.builders().await.unwrap().iter().any(|b| b.label == "lab1") {
+        assert!(Instant::now() < deadline, "no builder record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let _thief = r
         .bus
         .lock_take_over("builder.lab1", "lab9 pid 1 (builder) id 00000000", &held)
