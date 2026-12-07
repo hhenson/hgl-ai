@@ -2235,7 +2235,9 @@ async fn a_lost_lease_ends_the_service_with_an_error() {
     let Some(mut r) = Rig::start().await else {
         return;
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // A watchdog: a macOS session lane provisions its rustup home before its first record
+    // (BUILD-19).
+    let deadline = Instant::now() + Duration::from_secs(120);
     let held = loop {
         if let Some(h) = r.bus.lock_get("builder.lab1").await.unwrap()
             && r.bus
@@ -2630,8 +2632,10 @@ time = "2m"
             .and_then(|b| std::fs::read_to_string(b.join("trace")).ok())
             .unwrap_or_default()
     };
+    // A watchdog: the first word waits for a lane's start, which on a macOS session lane
+    // provisions its rustup home (BUILD-19).
     let wait = async |word: &str| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while !trace().contains(word) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
