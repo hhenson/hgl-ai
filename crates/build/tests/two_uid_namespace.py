@@ -77,7 +77,7 @@ def main():
         common.extend(["--env", variable])
     subprocess.run(
         [
-            *common, image, cargo, "fetch", "--manifest-path", "/src/Cargo.toml", "--locked",
+            *common, "--network=host", image, cargo, "fetch", "--manifest-path", "/src/Cargo.toml", "--locked",
         ],
         env=env,
         check=True,
