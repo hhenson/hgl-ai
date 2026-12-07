@@ -554,13 +554,11 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
 fn become_unprivileged(uid: u32, command: &mut Command) {
     use std::os::unix::process::CommandExt as _;
     // SAFETY: the namespace root has CAP_SETUID/CAP_SETGID. No allocation or shared state
-    // is touched between fork and exec beyond these direct credential syscalls.
+    // is touched between fork and exec beyond these direct credential syscalls. newgidmap
+    // disables setgroups; the effective UID/GID are the fixture's permission boundary.
     unsafe {
         command.pre_exec(move || {
-            if libc::setgroups(0, std::ptr::null()) != 0
-                || libc::setresgid(uid, uid, uid) != 0
-                || libc::setresuid(uid, uid, uid) != 0
-            {
+            if libc::setresgid(uid, uid, uid) != 0 || libc::setresuid(uid, uid, uid) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
