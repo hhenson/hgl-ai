@@ -8,7 +8,9 @@ ARG AGY_SHA512
 ENV DISABLE_AUTOUPDATER=1 AGY_CLI_DISABLE_AUTO_UPDATE=true
 RUN npm install --global --no-audit --no-fund "@anthropic-ai/claude-code@$CLAUDE" "@openai/codex@$CODEX" \
     && npm cache clean --force
-RUN set -eu; curl --retry 3 -fsSLo agy.tgz "$AGY_URL"; \
+# --retry-all-errors: --retry alone gives up on statuses such as 618. With no
+# --retry-delay the wait doubles from 1s.
+RUN set -eu; curl --retry 6 --retry-all-errors -fsSLo agy.tgz "$AGY_URL"; \
     echo "$AGY_SHA512  agy.tgz" | sha512sum -c -; tar -xzf agy.tgz antigravity; \
     install antigravity /usr/local/bin/agy; rm agy.tgz antigravity
 RUN mkdir -p /etc/claude-code /etc/codex \
