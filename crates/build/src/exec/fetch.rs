@@ -191,11 +191,193 @@ fn npm_eligible(entry: &serde_json::Value, host: (&str, &str)) -> bool {
     allows("os", host.0) && allows("cpu", host.1) && (host.0 != "linux" || allows("libc", "glibc"))
 }
 
+fn is_npm_node_modules_key(key: &str) -> bool {
+    key.starts_with("node_modules/") || key.contains("/node_modules/")
+}
+
+fn npm_resolve_pkg<'a>(
+    packages: &'a serde_json::Map<String, serde_json::Value>,
+    from: &str,
+    dep: &str,
+) -> Option<&'a str> {
+    let mut cur = from;
+    loop {
+        let candidate = if cur.is_empty() {
+            format!("node_modules/{dep}")
+        } else {
+            format!("{cur}/node_modules/{dep}")
+        };
+        if let Some((k, _)) = packages.get_key_value(&candidate) {
+            return Some(k.as_str());
+        }
+        if cur.is_empty() {
+            return None;
+        }
+        cur = cur.rsplit_once('/').map_or("", |(prefix, _)| prefix);
+    }
+}
+
+fn npm_dep_edges<'a>(key: &str, entry: &'a serde_json::Value) -> Vec<(&'a str, bool)> {
+    let mut edges = Vec::new();
+    let opt_map = entry
+        .get("optionalDependencies")
+        .and_then(|d| d.as_object());
+    let mut non_opt_fields = vec!["dependencies"];
+    if !is_npm_node_modules_key(key) {
+        non_opt_fields.push("devDependencies");
+    }
+    for field in non_opt_fields {
+        if let Some(map) = entry.get(field).and_then(|d| d.as_object()) {
+            for name in map.keys() {
+                if !opt_map.is_some_and(|o| o.contains_key(name)) {
+                    edges.push((name.as_str(), false));
+                }
+            }
+        }
+    }
+    if let Some(peers) = entry.get("peerDependencies").and_then(|d| d.as_object()) {
+        let meta = entry
+            .get("peerDependenciesMeta")
+            .and_then(|m| m.as_object());
+        for name in peers.keys() {
+            let opt = meta
+                .and_then(|m| m.get(name))
+                .and_then(|v| v.get("optional"))
+                .and_then(|b| b.as_bool())
+                == Some(true);
+            if !opt && !opt_map.is_some_and(|o| o.contains_key(name)) {
+                edges.push((name.as_str(), false));
+            }
+        }
+    }
+    for field in ["bundleDependencies", "bundledDependencies"] {
+        if let Some(list) = entry.get(field).and_then(|d| d.as_array()) {
+            for name in list.iter().filter_map(|v| v.as_str()) {
+                if !opt_map.is_some_and(|o| o.contains_key(name)) {
+                    edges.push((name, false));
+                }
+            }
+        }
+    }
+    if let Some(map) = opt_map {
+        for name in map.keys() {
+            edges.push((name.as_str(), true));
+        }
+    }
+    edges
+}
+
+fn npm_reachable_packages<'a>(
+    packages: &'a serde_json::Map<String, serde_json::Value>,
+    host: (&str, &str),
+) -> std::collections::HashSet<&'a str> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let flag =
+        |entry: &serde_json::Value, f: &str| entry.get(f).and_then(|b| b.as_bool()) == Some(true);
+    let mut visited: HashMap<&'a str, bool> = HashMap::new();
+    let mut queue: VecDeque<(&'a str, bool)> = VecDeque::new();
+    let enqueue = |key: &'a str,
+                   via_opt: bool,
+                   visited: &mut HashMap<&'a str, bool>,
+                   queue: &mut VecDeque<(&'a str, bool)>| {
+        let Some(entry) = packages.get(key) else {
+            return;
+        };
+        let is_opt = via_opt || flag(entry, "optional") || flag(entry, "devOptional");
+        if is_npm_node_modules_key(key) && is_opt && !npm_eligible(entry, host) {
+            return;
+        }
+        match visited.get(key).copied() {
+            None => {
+                visited.insert(key, is_opt);
+                queue.push_back((key, is_opt));
+            }
+            Some(true) if !is_opt => {
+                visited.insert(key, false);
+                queue.push_back((key, false));
+            }
+            Some(_) => {}
+        }
+    };
+
+    let root = packages.get("");
+    let has_root_edges = root.is_some_and(|r| {
+        [
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+            "workspaces",
+        ]
+        .iter()
+        .any(|f| r.get(*f).is_some())
+    });
+    if packages.contains_key("") {
+        enqueue("", false, &mut visited, &mut queue);
+    }
+    if has_root_edges {
+        if root.and_then(|r| r.get("workspaces")).is_some() {
+            for (k, entry) in packages {
+                if !is_npm_node_modules_key(k)
+                    || (flag(entry, "link")
+                        && entry
+                            .get("resolved")
+                            .and_then(|r| r.as_str())
+                            .is_some_and(|t| !is_npm_node_modules_key(t)))
+                {
+                    enqueue(k.as_str(), false, &mut visited, &mut queue);
+                }
+            }
+        }
+    } else {
+        // Synthetic lockfiles without root edges: treat packages with no incoming
+        // edges as roots while still skipping children only under ineligible parents.
+        let mut incoming: HashSet<&'a str> = HashSet::new();
+        for (k, entry) in packages {
+            if flag(entry, "link")
+                && let Some(target) = entry.get("resolved").and_then(|r| r.as_str())
+                && let Some((tk, _)) = packages.get_key_value(target)
+            {
+                incoming.insert(tk.as_str());
+            }
+            for (dep, _) in npm_dep_edges(k, entry) {
+                if let Some(ck) = npm_resolve_pkg(packages, k, dep) {
+                    incoming.insert(ck);
+                }
+            }
+        }
+        for k in packages.keys() {
+            if !is_npm_node_modules_key(k) || !incoming.contains(k.as_str()) {
+                enqueue(k.as_str(), false, &mut visited, &mut queue);
+            }
+        }
+    }
+
+    while let Some((key, opt)) = queue.pop_front() {
+        let entry = &packages[key];
+        if flag(entry, "link")
+            && let Some(target) = entry.get("resolved").and_then(|r| r.as_str())
+            && let Some((tk, _)) = packages.get_key_value(target)
+        {
+            enqueue(tk.as_str(), opt, &mut visited, &mut queue);
+        }
+        for (dep, edge_opt) in npm_dep_edges(key, entry) {
+            if let Some(ck) = npm_resolve_pkg(packages, key, dep) {
+                enqueue(ck, opt || edge_opt, &mut visited, &mut queue);
+            }
+        }
+    }
+
+    visited.into_keys().collect()
+}
+
 /// What the installed npm tree at `stage/<rel>` in the run directory `run` lacks of
-/// `lock`: every package this host is eligible for, optional ones included; another
-/// platform's optional packages may be absent. A version 1 lockfile names no platforms:
-/// its non-optional top-level packages must be installed. Read handle by handle from
-/// `run` (whose parent, `runs/`, is the supervisor's), never following a link.
+/// `lock`: every package reachable through eligible parents for this host, optional
+/// eligible ones included; another platform's optional packages and children reachable
+/// only through them may be absent. A version 1 lockfile names no platforms: its
+/// non-optional top-level packages must be installed. Read handle by handle from `run`
+/// (whose parent, `runs/`, is the supervisor's), never following a link.
 pub(crate) fn npm_missing(
     run: &Path,
     rel: &Path,
@@ -210,13 +392,12 @@ pub(crate) fn npm_missing(
     };
     let mut missing = Vec::new();
     if let Some(packages) = lock.get("packages").and_then(|p| p.as_object()) {
-        for (key, entry) in packages {
-            if !(key.starts_with("node_modules/") || key.contains("/node_modules/")) {
+        let reachable = npm_reachable_packages(packages, host);
+        for key in packages.keys() {
+            if !is_npm_node_modules_key(key) {
                 continue;
             }
-            let flag = |f: &str| entry.get(f).and_then(|b| b.as_bool()) == Some(true);
-            let optional = flag("optional") || flag("devOptional");
-            if (optional && !npm_eligible(entry, host)) || present(key) {
+            if !reachable.contains(key.as_str()) || present(key) {
                 continue;
             }
             missing.push(key.clone());
@@ -252,9 +433,40 @@ pub(crate) struct Tools {
     pub npm: Option<PathBuf>,
 }
 
-/// npm's copy of the checkout: every regular file but `.git`, `node_modules` and npm
-/// configuration, as (checkout file, path relative to the checkout).
-pub(crate) type Stage = std::rc::Rc<Vec<(PathBuf, PathBuf)>>;
+/// One entry in npm's staged copy of the checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StageItem {
+    File(PathBuf, PathBuf),
+    Link {
+        from: PathBuf,
+        rel: PathBuf,
+        target_rel: PathBuf,
+        target_is_dir: bool,
+    },
+}
+
+impl StageItem {
+    #[cfg(test)]
+    fn source_path(&self) -> &PathBuf {
+        match self {
+            Self::File(from, _) | Self::Link { from, .. } => from,
+        }
+    }
+
+    fn rel(&self) -> &PathBuf {
+        match self {
+            Self::File(_, rel) | Self::Link { rel, .. } => rel,
+        }
+    }
+}
+
+/// npm's copy of the checkout: every regular file and in-checkout symlink, at its
+/// relative path under `root`, but for `.git`, `node_modules` and npm configuration.
+#[derive(Clone, Debug)]
+pub(crate) struct Stage {
+    root: PathBuf,
+    items: std::rc::Rc<Vec<StageItem>>,
+}
 
 /// The fetcher of one fetch.
 pub(crate) enum Tool {
@@ -333,8 +545,8 @@ fn shown(src: &Path, path: &Path) -> String {
 
 /// What a checkout holds for the fetch.
 struct Survey {
-    /// Every `package-lock.json` of the checkout's own.
-    locks: Vec<PathBuf>,
+    /// Every directory of the checkout's own holding `package-lock.json` or `npm-shrinkwrap.json`.
+    npm_dirs: Vec<PathBuf>,
     /// The first symlink that leads out of the checkout.
     escape: Option<String>,
 }
@@ -343,7 +555,7 @@ fn survey(src: &Path) -> Result<Survey, String> {
     let root = src
         .canonicalize()
         .map_err(|e| format!("the checkout: {e}"))?;
-    let mut locks = Vec::new();
+    let mut npm_dirs = std::collections::BTreeSet::new();
     let mut escape = None;
     let mut seen = 0usize;
     // Every directory is looked at for symlinks (a Cargo member may be anywhere); only
@@ -382,26 +594,60 @@ fn survey(src: &Path) -> Result<Survey, String> {
                         && !name.to_string_lossy().starts_with('.');
                     todo.push((path, depth + 1, own));
                 }
-            } else if own && kind.is_file() && name == "package-lock.json" {
-                locks.push(path);
+            } else if own
+                && kind.is_file()
+                && (name == "package-lock.json" || name == "npm-shrinkwrap.json")
+            {
+                npm_dirs.insert(dir.clone());
             }
         }
     }
-    if locks.len() > LOCKS {
-        return Err(format!(
-            "the checkout has more than {LOCKS} package-lock.json files"
-        ));
+    if npm_dirs.len() > LOCKS {
+        return Err(format!("the checkout has more than {LOCKS} npm lockfiles"));
     }
-    locks.sort();
-    Ok(Survey { locks, escape })
+    Ok(Survey {
+        npm_dirs: npm_dirs.into_iter().collect(),
+        escape,
+    })
 }
 
-/// npm's view of the checkout: every regular file, at its relative path under `root`,
-/// but for `.git`, `node_modules` and npm configuration. Links are not followed. A
-/// whole copy holds every local input any lockfile version can name (a `file:` tarball,
-/// a linked or workspace directory), and nothing that configures npm.
+fn stage_target_excluded(target_rel: &Path) -> bool {
+    target_rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_lowercase();
+        s == ".git" || s == "node_modules"
+    }) || target_rel.file_name().is_some_and(is_npm_config)
+}
+
+fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
+    let from_parts: Vec<_> = from_dir.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = PathBuf::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for part in &to_parts[common..] {
+        out.push(part.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// npm's view of the checkout: every regular file and in-checkout symlink, at its
+/// relative path under `root`, but for `.git`, `node_modules` and npm configuration.
+/// Links are resolved against `root`; symlinks out of the checkout are refused, and
+/// dangling links or links into excluded paths are omitted.
 fn stage_of(src: &Path) -> Result<Stage, String> {
-    let mut files = Vec::new();
+    let root = src
+        .canonicalize()
+        .map_err(|e| format!("the checkout: {e}"))?;
+    let mut items = Vec::new();
     let mut todo = vec![src.to_path_buf()];
     while let Some(dir) = todo.pop() {
         let rd = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", shown(src, &dir)))?;
@@ -412,17 +658,17 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            let lower = name.to_string_lossy().to_lowercase();
             if kind.is_dir() {
-                let lower = name.to_string_lossy().to_lowercase();
                 if lower != ".git" && lower != "node_modules" {
                     todo.push(path);
                 }
             } else if kind.is_file()
                 && !is_npm_config(&name)
                 // A worktree's `.git` is a file naming its git directory: never staged.
-                && name.to_string_lossy().to_lowercase() != ".git"
+                && lower != ".git"
             {
-                if files.len() >= STAGE_FILES {
+                if items.len() >= STAGE_FILES {
                     return Err(format!(
                         "the checkout has more than {STAGE_FILES} files to stage for npm"
                     ));
@@ -431,19 +677,60 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
                     .strip_prefix(src)
                     .expect("walked from the checkout")
                     .to_path_buf();
-                files.push((path, rel));
+                items.push(StageItem::File(path, rel));
+            } else if kind.is_symlink() && !is_npm_config(&name) && lower != ".git" {
+                let Ok(target) = path.canonicalize() else {
+                    continue;
+                };
+                if !target.starts_with(&root) {
+                    return Err(format!(
+                        "{} is a symlink out of the checkout",
+                        shown(src, &path)
+                    ));
+                }
+                let target_rel = target
+                    .strip_prefix(&root)
+                    .expect("starts with root")
+                    .to_path_buf();
+                if stage_target_excluded(&target_rel) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&target) else {
+                    continue;
+                };
+                if !meta.is_file() && !meta.is_dir() {
+                    continue;
+                }
+                if items.len() >= STAGE_FILES {
+                    return Err(format!(
+                        "the checkout has more than {STAGE_FILES} files to stage for npm"
+                    ));
+                }
+                let rel = path
+                    .strip_prefix(src)
+                    .expect("walked from the checkout")
+                    .to_path_buf();
+                items.push(StageItem::Link {
+                    from: path,
+                    rel,
+                    target_rel,
+                    target_is_dir: meta.is_dir(),
+                });
             }
         }
     }
-    files.sort();
-    Ok(std::rc::Rc::new(files))
+    items.sort_by(|a, b| a.rel().cmp(b.rel()));
+    Ok(Stage {
+        root,
+        items: std::rc::Rc::new(items),
+    })
 }
 
 /// Whether `name` is a fetch log's name in a build's log directory, as [`plan`],
 /// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`,
-/// `fetch-npm-N` (each also with `-offline`), `fetch-prepare`, and a source's
-/// `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611: `build log`
-/// reads them).
+/// `fetch-npm-N` (each also with `-offline`), `fetch-cargo-repair`, `fetch-prepare`, and
+/// a source's `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611:
+/// `build log` reads them).
 pub(crate) fn is_fetch_log(name: &str) -> bool {
     let Some(stem) = name
         .strip_prefix("fetch-")
@@ -451,7 +738,7 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     else {
         return false;
     };
-    if stem == "prepare" {
+    if stem == "prepare" || stem == "cargo-repair" {
         return true;
     }
     if let Some(source) = stem
@@ -501,7 +788,7 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
             npm_lock: None,
         });
     }
-    let stage = match (&survey.locks[..], tools.npm.as_deref()) {
+    let stage = match (&survey.npm_dirs[..], tools.npm.as_deref()) {
         ([], _) => None,
         (_, None) => {
             // The step that needs npm reports it missing; nothing to fill here.
@@ -511,17 +798,21 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
         (_, Some(_)) => Some(stage_of(&p.src)?),
     };
     if let (Some(stage), Some(npm)) = (&stage, tools.npm.as_deref()) {
-        for (i, lock_path) in survey.locks.iter().enumerate() {
-            let dir = lock_path.parent().unwrap_or(&p.src);
+        for (i, dir) in survey.npm_dirs.iter().enumerate() {
             bounded_read(&dir.join("package.json"))?;
             // npm reads npm-shrinkwrap.json in place of package-lock.json: both must pass.
-            npm_sources(&p.src, lock_path)?;
+            let pkg_lock = dir.join("package-lock.json");
             let shrinkwrap = dir.join("npm-shrinkwrap.json");
-            let used = if std::fs::symlink_metadata(&shrinkwrap).is_ok() {
+            let has_pkg_lock = std::fs::symlink_metadata(&pkg_lock).is_ok();
+            let has_shrinkwrap = std::fs::symlink_metadata(&shrinkwrap).is_ok();
+            if has_pkg_lock {
+                npm_sources(&p.src, &pkg_lock)?;
+            }
+            let used = if has_shrinkwrap {
                 npm_sources(&p.src, &shrinkwrap)?;
                 shrinkwrap
             } else {
-                lock_path.clone()
+                pkg_lock
             };
             let lock: serde_json::Value = serde_json::from_slice(&bounded_read(&used)?)
                 .map_err(|_| format!("npm {}: a lockfile that is not JSON", shown(&p.src, dir)))?;
@@ -565,6 +856,19 @@ pub(crate) fn failure(r: &StepRun, log: &Path) -> Option<String> {
     Some(format!("{exit}: {}", super::local::log_tail(log)))
 }
 
+fn track_dir(
+    dirs: &mut std::collections::BTreeSet<PathBuf>,
+    root: &Path,
+    dir: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("staging: {e}"))?;
+    let mut d = dir.to_path_buf();
+    while d.starts_with(root) && dirs.insert(d.clone()) {
+        d.pop();
+    }
+    Ok(())
+}
+
 /// Write a fresh run directory before its child starts (A2): an empty `home/`, and for
 /// npm the stage (clones on APFS). Then ask the volume itself whether any staged
 /// directory resolves `.npmrc`: its own lookup rules, not ours, decide. Nothing else
@@ -577,19 +881,44 @@ fn seal(f: &Fetch, run: &Path) -> Result<(), String> {
     let root = run.join("stage");
     std::fs::create_dir(&root).map_err(|e| format!("staging: {e}"))?;
     let mut dirs = std::collections::BTreeSet::from([root.clone()]);
-    for (from, rel) in stage.iter() {
-        if !std::fs::symlink_metadata(from).is_ok_and(|m| m.is_file()) {
-            return Err("staging: a checkout file changed while staged".into());
-        }
-        let to = root.join(rel);
-        if let Some(dir) = to.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("staging: {e}"))?;
-            let mut d = dir.to_path_buf();
-            while d.starts_with(&root) && dirs.insert(d.clone()) {
-                d.pop();
+    for item in stage.items.iter() {
+        match item {
+            StageItem::File(from, rel) => {
+                if !std::fs::symlink_metadata(from).is_ok_and(|m| m.is_file()) {
+                    return Err("staging: a checkout file changed while staged".into());
+                }
+                let to = root.join(rel);
+                if let Some(dir) = to.parent() {
+                    track_dir(&mut dirs, &root, dir)?;
+                }
+                std::fs::copy(from, &to).map_err(|e| format!("staging: {e}"))?;
+            }
+            StageItem::Link {
+                from,
+                rel,
+                target_rel,
+                target_is_dir,
+            } => {
+                if !std::fs::symlink_metadata(from).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err("staging: a checkout file changed while staged".into());
+                }
+                let target = from
+                    .canonicalize()
+                    .map_err(|_| "staging: a checkout symlink changed while staged".to_string())?;
+                if target.strip_prefix(&stage.root).ok() != Some(target_rel.as_path()) {
+                    return Err("staging: a checkout symlink changed while staged".into());
+                }
+                if *target_is_dir && !target_rel.as_os_str().is_empty() {
+                    track_dir(&mut dirs, &root, &root.join(target_rel))?;
+                }
+                let to = root.join(rel);
+                let parent = to.parent().unwrap_or(&root);
+                track_dir(&mut dirs, &root, parent)?;
+                let rel_target = relative_path(parent, &root.join(target_rel));
+                std::os::unix::fs::symlink(&rel_target, &to)
+                    .map_err(|e| format!("staging: {e}"))?;
             }
         }
-        std::fs::copy(from, &to).map_err(|e| format!("staging: {e}"))?;
     }
     for d in &dirs {
         if std::fs::symlink_metadata(d.join(".npmrc")).is_ok() {
@@ -599,22 +928,62 @@ fn seal(f: &Fetch, run: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// What a fetch left out, in one line; `None` when nothing. Reads only (A4).
-fn left_out(f: &Fetch, p: &Paths, run: &Path) -> Result<Option<String>, String> {
-    let missing = if let Some(lock) = &f.cargo_lock {
-        hgl_ai_seatbelt::deps::cargo_gaps(&p.layout.cargo, lock)?.missing
+/// What a fetch left out, in one line, plus any corrupt locked Cargo archives to remove
+/// under the Fetch profile before retrying online. Reads only (A4).
+fn left_out(f: &Fetch, p: &Paths, run: &Path) -> Result<(Option<String>, Vec<PathBuf>), String> {
+    let (missing, corrupt) = if let Some(lock) = &f.cargo_lock {
+        let gaps = hgl_ai_seatbelt::deps::cargo_gaps(&p.layout.cargo, lock)?;
+        (gaps.missing, gaps.corrupt)
     } else if let (Some(lock), Tool::Npm(_, rel, _)) = (&f.npm_lock, &f.tool) {
-        npm_missing(run, rel, lock, npm_host())
+        (npm_missing(run, rel, lock, npm_host()), Vec::new())
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
-    Ok(missing.first().map(|first| {
+    let summary = missing.first().map(|first| {
         format!(
             "{} locked package(s) missing or not matching the lockfile, first {}",
             missing.len(),
             hgl_ai_proto::redact::single_line(first, 120)
         )
-    }))
+    });
+    Ok((summary, corrupt))
+}
+
+/// Remove corrupt locked-registry `.crate` entries under the Fetch profile (A3: the
+/// supervisor never modifies fetch-writable trees directly).
+fn repair_cargo(
+    p: &Paths,
+    runs: &mut dyn Runs,
+    log_dir: &Path,
+    corrupt: &[PathBuf],
+    runner: &mut Runner<'_>,
+) -> Result<(), String> {
+    let log = log_dir.join("fetch-cargo-repair.log");
+    for chunk in corrupt.chunks(128) {
+        let run = runs.create()?;
+        let result = (|| {
+            std::fs::create_dir(run.join("home")).map_err(|e| format!("the run directory: {e}"))?;
+            let mut cmd = fetch_env::command(
+                Path::new("/bin/rm"),
+                &run,
+                &[("HOME", run.join("home").into_os_string())],
+            );
+            cmd.arg("-f").arg("--");
+            for rel in chunk {
+                cmd.arg(p.layout.cargo.join(rel));
+            }
+            let r = runner(&cmd, &log, &run);
+            match failure(&r, &log) {
+                None => Ok(()),
+                Some(why) => Err(format!(
+                    "cargo: repair failed: {why} (log fetch-cargo-repair.log)"
+                )),
+            }
+        })();
+        runs.remove(&run);
+        result?;
+    }
+    Ok(())
 }
 
 /// Where run directories come from: fresh in the supervisor's `runs/`, and removed
@@ -650,13 +1019,13 @@ fn once(
     offline: bool,
     log: &Path,
     runner: &mut Runner<'_>,
-) -> Result<(StepRun, Option<String>), String> {
+) -> Result<(StepRun, Option<String>, Vec<PathBuf>), String> {
     let run = runs.create()?;
     let result = (|| {
         seal(f, &run).map_err(|e| format!("{}: {e}", f.what))?;
         let r = runner(&f.command(p, &run, offline), log, &run);
-        let left = left_out(f, p, &run)?;
-        Ok((r, left))
+        let (left, corrupt) = left_out(f, p, &run)?;
+        Ok((r, left, corrupt))
     })();
     runs.remove(&run);
     result
@@ -678,19 +1047,25 @@ pub(crate) fn run(
             return Err("stopped".into());
         }
         let offline_log = log_dir.join(f.log.replace(".log", "-offline.log"));
-        let (r, left) = once(f, p, runs, true, &offline_log, runner)?;
+        let (r, left, corrupt) = once(f, p, runs, true, &offline_log, runner)?;
         if failure(&r, &offline_log).is_none() && left.is_none() {
             continue;
         }
         if cancel.is_cancelled() {
             return Err("stopped".into());
         }
+        if !corrupt.is_empty() {
+            repair_cargo(p, runs, log_dir, &corrupt, runner)?;
+        }
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
         let log = log_dir.join(&f.log);
-        let (r, _) = once(f, p, runs, false, &log, runner)?;
+        let (r, _, _) = once(f, p, runs, false, &log, runner)?;
         if let Some(why) = failure(&r, &log) {
             return Err(format!("{}: {why} (log {})", f.what, f.log));
         }
-        let (r, left) = once(f, p, runs, true, &offline_log, runner)?;
+        let (r, left, _) = once(f, p, runs, true, &offline_log, runner)?;
         if let Some(why) = failure(&r, &offline_log) {
             return Err(format!(
                 "{}: not available offline after the fetch: {why} (log {})",
@@ -927,7 +1302,8 @@ mod tests {
     }
 
     /// A scripted Cargo over the fetch's Cargo home: offline succeeds only with every
-    /// locked crate present; online downloads them.
+    /// locked crate present; online downloads only missing archives (leaving any existing
+    /// corrupt archive untouched, as real Cargo does).
     fn cargo(f: &Fixture) -> impl FnMut(&Command, &Path, &Path) -> StepRun + use<> {
         let home = f.paths.layout.cargo.clone();
         let src = f.paths.src.clone();
@@ -946,7 +1322,10 @@ mod tests {
             for line in lock.lines().filter_map(|l| l.strip_prefix("name = \"")) {
                 let name = line.trim_end_matches('"');
                 if name != "x" {
-                    fs::write(reg.join(format!("{name}-1.0.0.crate")), CRATE).unwrap();
+                    let path = reg.join(format!("{name}-1.0.0.crate"));
+                    if !path.exists() {
+                        fs::write(path, CRATE).unwrap();
+                    }
                 }
             }
             ok()
@@ -971,6 +1350,15 @@ mod tests {
     fn cargo_only(f: &Fixture, seen: &RefCell<Vec<&'static str>>) -> Result<(), String> {
         let mut cargo = cargo(f);
         run_all(f, &mut |cmd, log, run| {
+            let a = args(cmd);
+            if let Some(pos) = a.iter().position(|x| x == "/bin/rm") {
+                seen.borrow_mut().push("repair");
+                assert_eq!(&a[pos + 1..pos + 3], ["-f", "--"]);
+                for target in &a[pos + 3..] {
+                    let _ = fs::remove_file(target);
+                }
+                return ok();
+            }
             seen.borrow_mut()
                 .push(if offline(cmd) { "offline" } else { "online" });
             cargo(cmd, log, run)
@@ -1113,6 +1501,7 @@ mod tests {
             names.contains(&"fetch-prepare.log".to_string()),
             "{names:?}"
         );
+        names.push("fetch-cargo-repair.log".to_string());
         for n in &names {
             assert!(is_fetch_log(n), "{n}");
         }
@@ -1123,6 +1512,7 @@ mod tests {
             "fetch-npm-x.log",
             "fetch-npm-0.log.bak",
             "fetch-cargo-offline-offline.log",
+            "fetch-cargo-repair-offline.log",
             "fetch-prepare-offline.log",
             "fetch-npm-0/../x.log",
             "cargo-preflight.log",
@@ -1166,12 +1556,21 @@ mod tests {
         assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
     }
 
-    /// A download that does not match the lockfile is not counted: the fetch goes online.
+    /// A download that does not match the lockfile is removed under the Fetch profile
+    /// before going online, while unrelated registries and valid archives stay untouched.
     #[test]
     fn a_corrupt_download_is_not_counted_and_fetched_again() {
         let f = fixture();
+        fs::write(f.paths.src.join("Cargo.lock"), cargo_lock(&["itoa", "ryu"])).unwrap();
         let seen = RefCell::new(Vec::new());
         cargo_only(&f, &seen).unwrap();
+        let other = f
+            .paths
+            .layout
+            .cargo
+            .join("registry/cache/mirror.example-0123456789abcdef");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("itoa-1.0.0.crate"), b"other").unwrap();
         fs::write(
             f.paths.layout.cargo.join(REG).join("itoa-1.0.0.crate"),
             b"x",
@@ -1179,7 +1578,16 @@ mod tests {
         .unwrap();
         seen.borrow_mut().clear();
         cargo_only(&f, &seen).unwrap();
-        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
+        assert_eq!(*seen.borrow(), ["offline", "repair", "online", "offline"]);
+        assert_eq!(
+            fs::read(f.paths.layout.cargo.join(REG).join("itoa-1.0.0.crate")).unwrap(),
+            CRATE
+        );
+        assert_eq!(
+            fs::read(f.paths.layout.cargo.join(REG).join("ryu-1.0.0.crate")).unwrap(),
+            CRATE
+        );
+        assert_eq!(fs::read(other.join("itoa-1.0.0.crate")).unwrap(), b"other");
     }
 
     #[test]
@@ -1554,7 +1962,11 @@ mod tests {
             panic!("npm")
         };
         let src = &f.paths.src;
-        let staged: Vec<_> = stage.iter().map(|(from, _)| from.clone()).collect();
+        let staged: Vec<_> = stage
+            .items
+            .iter()
+            .map(|i| i.source_path().clone())
+            .collect();
         for input in [
             src.join("crates/console/vendor/local-1.0.0.tgz"),
             web.join("lib/index.js"),
@@ -1563,7 +1975,9 @@ mod tests {
         ] {
             assert!(staged.contains(&input), "{}", input.display());
         }
-        for (from, rel) in stage.iter() {
+        for item in stage.items.iter() {
+            let from = item.source_path();
+            let rel = item.rel();
             assert_ne!(from.file_name().unwrap(), ".npmrc", "{}", from.display());
             assert!(!from.components().any(|c| c.as_os_str() == "node_modules"));
             assert_eq!(rel, from.strip_prefix(src).unwrap());
@@ -1663,7 +2077,8 @@ mod tests {
         fs::create_dir_all(f.paths.src.join("sub")).unwrap();
         fs::write(f.paths.src.join("sub/.GIT"), "gitdir: elsewhere\n").unwrap();
         let stage = stage_of(&f.paths.src).unwrap();
-        for (from, _) in stage.iter() {
+        for item in stage.items.iter() {
+            let from = item.source_path();
             assert_ne!(
                 from.file_name().unwrap().to_string_lossy().to_lowercase(),
                 ".git",
@@ -1671,7 +2086,7 @@ mod tests {
                 from.display()
             );
         }
-        assert!(!stage.is_empty());
+        assert!(!stage.items.is_empty());
     }
 
     /// hgl-ai#578: the copier ends before an offline retry reuses its log, even when an
@@ -1770,7 +2185,8 @@ mod tests {
             fs::write(dir.join(name), "git=/evil\n").unwrap();
         }
         let stage = stage_of(&f.paths.src).unwrap();
-        for (from, _) in stage.iter() {
+        for item in stage.items.iter() {
+            let from = item.source_path();
             let name = from.file_name().unwrap().to_string_lossy().to_lowercase();
             assert_ne!(name, ".npmrc", "{}", from.display());
         }
@@ -1946,7 +2362,13 @@ mod tests {
             tool: Tool::Npm(
                 "/fixture/bin/npm".into(),
                 "web".into(),
-                std::rc::Rc::new(vec![(from, PathBuf::from("web/.npmrc"))]),
+                Stage {
+                    root: f.paths.src.canonicalize().unwrap(),
+                    items: std::rc::Rc::new(vec![StageItem::File(
+                        from,
+                        PathBuf::from("web/.npmrc"),
+                    )]),
+                },
             ),
             cargo_lock: None,
             npm_lock: None,
@@ -2653,6 +3075,671 @@ mod tests {
             logs(&f)
         );
         result.unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
+    }
+
+    /// hgl-ai#572: npm_missing requires only packages reachable through eligible parents.
+    #[test]
+    fn npm_missing_requires_only_packages_reachable_through_eligible_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let tree = run.join("stage/web");
+        fs::create_dir_all(&tree).unwrap();
+        let rel = Path::new("web");
+        let lock = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {
+                    "dependencies": {
+                        "eligible-parent": "1.0.0"
+                    },
+                    "optionalDependencies": {
+                        "win-only-parent": "1.0.0"
+                    }
+                },
+                "node_modules/eligible-parent": {
+                    "resolved": "https://registry.npmjs.org/ep.tgz",
+                    "dependencies": {
+                        "shared-neutral": "1.0.0"
+                    }
+                },
+                "node_modules/win-only-parent": {
+                    "resolved": "https://registry.npmjs.org/wp.tgz",
+                    "optional": true,
+                    "os": ["win32"],
+                    "dependencies": {
+                        "only-win-neutral": "1.0.0",
+                        "shared-neutral": "1.0.0"
+                    }
+                },
+                "node_modules/only-win-neutral": {
+                    "resolved": "https://registry.npmjs.org/own.tgz",
+                    "optional": true,
+                    "dependencies": {
+                        "deep-win-neutral": "1.0.0"
+                    }
+                },
+                "node_modules/deep-win-neutral": {
+                    "resolved": "https://registry.npmjs.org/dwn.tgz",
+                    "optional": true
+                },
+                "node_modules/shared-neutral": {
+                    "resolved": "https://registry.npmjs.org/sn.tgz"
+                }
+            }
+        });
+        assert_eq!(
+            npm_missing(&run, rel, &lock, ("linux", "x64")),
+            [
+                "node_modules/eligible-parent",
+                "node_modules/shared-neutral"
+            ]
+        );
+        for key in [
+            "node_modules/eligible-parent",
+            "node_modules/shared-neutral",
+        ] {
+            fs::create_dir_all(tree.join(key)).unwrap();
+        }
+        assert!(npm_missing(&run, rel, &lock, ("linux", "x64")).is_empty());
+        // On win32, the optional parent and its neutral descendants are required.
+        assert_eq!(
+            npm_missing(&run, rel, &lock, ("win32", "x64")),
+            [
+                "node_modules/deep-win-neutral",
+                "node_modules/only-win-neutral",
+                "node_modules/win-only-parent"
+            ]
+        );
+    }
+
+    /// hgl-ai#572: a checkout with `npm-shrinkwrap.json` and no `package-lock.json`
+    /// schedules one npm fetch; when both exist, both are validated and one fetch runs
+    /// against `npm-shrinkwrap.json`.
+    #[test]
+    fn npm_shrinkwrap_without_package_lock_is_discovered_and_checked() {
+        let f = fixture();
+        let web = web(&f);
+        fs::rename(
+            web.join("package-lock.json"),
+            web.join("npm-shrinkwrap.json"),
+        )
+        .unwrap();
+        let fetches = plan(&f.paths, &tools()).unwrap();
+        let npm: Vec<_> = fetches
+            .iter()
+            .filter(|x| x.what.starts_with("npm"))
+            .collect();
+        assert_eq!(npm.len(), 1);
+        assert_eq!(npm[0].what, "npm crates/console/web");
+        assert!(npm[0].npm_lock.is_some());
+
+        // When both exist, only one fetch is scheduled and both files are checked.
+        fs::write(
+            web.join("package-lock.json"),
+            serde_json::json!({"lockfileVersion": 3, "packages": {"": {}}}).to_string(),
+        )
+        .unwrap();
+        let fetches = plan(&f.paths, &tools()).unwrap();
+        assert_eq!(
+            fetches.iter().filter(|x| x.what.starts_with("npm")).count(),
+            1
+        );
+    }
+
+    /// hgl-ai#572: in-checkout symlinks (e.g. `file:alias.tgz -> real.tgz`) are staged as
+    /// relative symlinks inside `stage/`, while `.npmrc`, `.git` targets, and symlinks
+    /// altered after planning stay refused/omitted.
+    #[test]
+    fn npm_in_checkout_symlinks_are_staged_and_exclusions_kept() {
+        let f = fixture();
+        let web = web(&f);
+        std::os::unix::fs::symlink("../vendor/local-1.0.0.tgz", web.join("alias.tgz")).unwrap();
+        std::os::unix::fs::symlink("lib", web.join("alias-dir")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/target", web.join("dangling")).unwrap();
+        fs::create_dir_all(f.paths.src.join(".git")).unwrap();
+        fs::write(f.paths.src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink("../../.git/HEAD", web.join("git-leak")).unwrap();
+        std::os::unix::fs::symlink("../../.npmrc", web.join("npmrc-leak")).unwrap();
+
+        let fetches = plan(&f.paths, &tools()).unwrap();
+        let npm = fetches
+            .iter()
+            .find(|x| x.what == "npm crates/console/web")
+            .unwrap();
+        let run = f.dir.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        seal(npm, &run).unwrap();
+
+        let staged_alias = run.join("stage/crates/console/web/alias.tgz");
+        assert!(
+            fs::symlink_metadata(&staged_alias)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&staged_alias).unwrap(), b"local");
+        let staged_dir = run.join("stage/crates/console/web/alias-dir");
+        assert!(
+            fs::symlink_metadata(&staged_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(staged_dir.join("index.js").is_file());
+        assert!(fs::symlink_metadata(run.join("stage/crates/console/web/dangling")).is_err());
+        assert!(fs::symlink_metadata(run.join("stage/crates/console/web/git-leak")).is_err());
+        assert!(fs::symlink_metadata(run.join("stage/crates/console/web/npmrc-leak")).is_err());
+
+        // Tampering a staged symlink before `seal` fails closed.
+        fs::remove_file(web.join("alias.tgz")).unwrap();
+        std::os::unix::fs::symlink("lib/index.js", web.join("alias.tgz")).unwrap();
+        let run2 = f.dir.path().join("run2");
+        fs::create_dir_all(&run2).unwrap();
+        assert!(
+            seal(npm, &run2)
+                .unwrap_err()
+                .contains("checkout symlink changed while staged")
+        );
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn pack_npm(
+        npm: &Path,
+        cache: &Path,
+        pkg_dir: &Path,
+        dest: &Path,
+        name: &str,
+        manifest: serde_json::Value,
+    ) -> PathBuf {
+        fs::create_dir_all(pkg_dir).unwrap();
+        fs::create_dir_all(dest).unwrap();
+        fs::write(pkg_dir.join("package.json"), manifest.to_string()).unwrap();
+        fs::write(pkg_dir.join("index.js"), "module.exports = 1;\n").unwrap();
+        let packed = Command::new(npm)
+            .args(["pack", "--ignore-scripts", "--pack-destination"])
+            .arg(dest)
+            .current_dir(pkg_dir)
+            .env("npm_config_cache", cache)
+            .output()
+            .unwrap();
+        assert!(
+            packed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&packed.stderr)
+        );
+        dest.join(format!("{name}-1.0.0.tgz"))
+    }
+
+    /// Real npm (`fetch-integration`, hgl-ai#572): a neutral child whose only parent is an
+    /// ineligible optional package is omitted by `npm ci` and passes verification; a
+    /// neutral child also reachable through an eligible parent is installed and checked.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_real_npm_fetch_skips_ineligible_optional_children_and_keeps_reachable_ones() {
+        let f = fixture();
+        let npm = crate::exec::local::find_on_path("npm").expect("npm is not on PATH");
+        let src = f.paths.src.clone();
+        fs::remove_file(src.join("Cargo.lock")).unwrap();
+        let pack_cache = f.dir.path().join("pack-cache");
+        let tdir = src.join("vendor");
+        let other_os = if npm_host().0 == "win32" {
+            "darwin"
+        } else {
+            "win32"
+        };
+        pack_npm(
+            &npm,
+            &pack_cache,
+            &f.dir.path().join("only-ineligible-child"),
+            &tdir,
+            "only-ineligible-child",
+            serde_json::json!({"name": "only-ineligible-child", "version": "1.0.0"}),
+        );
+        pack_npm(
+            &npm,
+            &pack_cache,
+            &f.dir.path().join("shared-neutral-child"),
+            &tdir,
+            "shared-neutral-child",
+            serde_json::json!({"name": "shared-neutral-child", "version": "1.0.0"}),
+        );
+        pack_npm(
+            &npm,
+            &pack_cache,
+            &f.dir.path().join("ineligible-parent"),
+            &tdir,
+            "ineligible-parent",
+            serde_json::json!({
+                "name": "ineligible-parent",
+                "version": "1.0.0",
+                "os": [other_os],
+                "dependencies": {
+                    "only-ineligible-child": "file:only-ineligible-child-1.0.0.tgz",
+                    "shared-neutral-child": "file:shared-neutral-child-1.0.0.tgz"
+                }
+            }),
+        );
+        pack_npm(
+            &npm,
+            &pack_cache,
+            &f.dir.path().join("eligible-parent"),
+            &tdir,
+            "eligible-parent",
+            serde_json::json!({
+                "name": "eligible-parent",
+                "version": "1.0.0",
+                "dependencies": {
+                    "shared-neutral-child": "file:shared-neutral-child-1.0.0.tgz"
+                }
+            }),
+        );
+        fs::write(
+            src.join("package.json"),
+            serde_json::json!({
+                "name": "fixture",
+                "version": "1.0.0",
+                "dependencies": {
+                    "eligible-parent": "file:vendor/eligible-parent-1.0.0.tgz"
+                },
+                "optionalDependencies": {
+                    "ineligible-parent": "file:vendor/ineligible-parent-1.0.0.tgz"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let locked = Command::new(&npm)
+            .args([
+                "install",
+                "--package-lock-only",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .current_dir(&src)
+            .env("npm_config_cache", &pack_cache)
+            .output()
+            .unwrap();
+        assert!(
+            locked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&locked.stderr)
+        );
+        let lock: serde_json::Value =
+            serde_json::from_slice(&fs::read(src.join("package-lock.json")).unwrap()).unwrap();
+
+        let tools = Tools {
+            cargo: None,
+            npm: Some(npm.clone()),
+        };
+        let cancel = Cancel::default();
+        let fetches = plan(&f.paths, &tools).unwrap();
+        run(
+            fetches,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &cancel,
+            &mut real_runner(&cancel),
+        )
+        .unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
+
+        // Also run real `npm ci` directly in a stage dir to assert what npm installs/omits,
+        // and confirm `npm_missing` matches it and catches an absent shared child.
+        let check_run = f.dir.path().join("check-run");
+        let stage = check_run.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        for rel in [
+            "package.json",
+            "package-lock.json",
+            "vendor/eligible-parent-1.0.0.tgz",
+            "vendor/ineligible-parent-1.0.0.tgz",
+            "vendor/only-ineligible-child-1.0.0.tgz",
+            "vendor/shared-neutral-child-1.0.0.tgz",
+        ] {
+            let to = stage.join(rel);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(src.join(rel), to).unwrap();
+        }
+        let ci = Command::new(&npm)
+            .args(fetch_env::NPM_CI)
+            .current_dir(&stage)
+            .env("npm_config_cache", &f.paths.layout.npm)
+            .output()
+            .unwrap();
+        assert!(
+            ci.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ci.stderr)
+        );
+        assert!(!stage.join("node_modules/ineligible-parent").exists());
+        assert!(!stage.join("node_modules/only-ineligible-child").exists());
+        assert!(stage.join("node_modules/eligible-parent").exists());
+        assert!(stage.join("node_modules/shared-neutral-child").exists());
+        assert!(npm_missing(&check_run, Path::new(""), &lock, npm_host()).is_empty());
+
+        fs::remove_dir_all(stage.join("node_modules/shared-neutral-child")).unwrap();
+        assert_eq!(
+            npm_missing(&check_run, Path::new(""), &lock, npm_host()),
+            ["node_modules/shared-neutral-child"]
+        );
+    }
+
+    /// Real npm (`fetch-integration`, hgl-ai#572): a checkout with `npm-shrinkwrap.json`
+    /// and no `package-lock.json` is discovered, staged, and fetched with real `npm ci`.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_real_npm_fetch_discovers_shrinkwrap_without_package_lock() {
+        let f = fixture();
+        let npm = crate::exec::local::find_on_path("npm").expect("npm is not on PATH");
+        let src = f.paths.src.clone();
+        fs::remove_file(src.join("Cargo.lock")).unwrap();
+        pack_npm(
+            &npm,
+            &f.dir.path().join("pack-cache"),
+            &f.dir.path().join("local"),
+            &src.join("vendor"),
+            "local",
+            serde_json::json!({"name": "local", "version": "1.0.0"}),
+        );
+        fs::write(
+            src.join("package.json"),
+            r#"{"name":"fixture","version":"1.0.0","dependencies":{"local":"file:vendor/local-1.0.0.tgz"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("npm-shrinkwrap.json"),
+            serde_json::json!({
+                "name": "fixture",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": {"name": "fixture", "version": "1.0.0", "dependencies": {"local": "file:vendor/local-1.0.0.tgz"}},
+                    "node_modules/local": {"version": "1.0.0", "resolved": "file:vendor/local-1.0.0.tgz"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!src.join("package-lock.json").exists());
+        let tools = Tools {
+            cargo: None,
+            npm: Some(npm),
+        };
+        let cancel = Cancel::default();
+        let fetches = plan(&f.paths, &tools).unwrap();
+        assert_eq!(fetches.len(), 1);
+        run(
+            fetches,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &cancel,
+            &mut real_runner(&cancel),
+        )
+        .unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
+    }
+
+    /// Real npm (`fetch-integration`, hgl-ai#572): a local dependency symlink inside the
+    /// checkout (`file:vendor/alias.tgz -> real-1.0.0.tgz`, and a symlinked local package
+    /// dir) is staged and installed by real `npm ci` without leaking `.npmrc`.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_real_npm_fetch_stages_local_dependency_symlinks() {
+        let f = fixture();
+        let npm = crate::exec::local::find_on_path("npm").expect("npm is not on PATH");
+        let src = f.paths.src.clone();
+        fs::remove_file(src.join("Cargo.lock")).unwrap();
+        let pack_cache = f.dir.path().join("pack-cache");
+        pack_npm(
+            &npm,
+            &pack_cache,
+            &f.dir.path().join("realpkg"),
+            &src.join("vendor"),
+            "realpkg",
+            serde_json::json!({"name": "realpkg", "version": "1.0.0"}),
+        );
+        std::os::unix::fs::symlink("realpkg-1.0.0.tgz", src.join("vendor/alias.tgz")).unwrap();
+        fs::create_dir_all(src.join("real-dir")).unwrap();
+        fs::write(
+            src.join("real-dir/package.json"),
+            r#"{"name":"localdir","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("real-dir/index.js"), "module.exports = 1;\n").unwrap();
+        std::os::unix::fs::symlink("real-dir", src.join("alias-dir")).unwrap();
+
+        let marker = f.dir.path().join("npmrc-was-read");
+        fs::write(
+            src.join("package.json"),
+            r#"{"name":"fixture","version":"1.0.0","dependencies":{"realpkg":"file:vendor/alias.tgz","localdir":"file:alias-dir"}}"#,
+        )
+        .unwrap();
+        let locked = Command::new(&npm)
+            .args([
+                "install",
+                "--package-lock-only",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+            ])
+            .current_dir(&src)
+            .env("npm_config_cache", &pack_cache)
+            .env("npm_config_userconfig", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            locked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&locked.stderr)
+        );
+        fs::write(
+            src.join(".npmrc"),
+            format!("logs-dir={}\n", marker.display()),
+        )
+        .unwrap();
+        let tools = Tools {
+            cargo: None,
+            npm: Some(npm),
+        };
+        let cancel = Cancel::default();
+        let fetches = plan(&f.paths, &tools).unwrap();
+        run(
+            fetches,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &cancel,
+            &mut real_runner(&cancel),
+        )
+        .unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
+        assert!(!marker.exists(), "the checkout's .npmrc was read");
+    }
+
+    /// Real Cargo (`fetch-integration`, hgl-ai#572): when a locked registry `.crate` is
+    /// damaged on disk, real `cargo fetch --locked --offline` exits 0 leaving it in
+    /// place; the production path removes only that locked archive under the runner
+    /// (Fetch profile) and retries online so the checksum passes, leaving other
+    /// registries untouched.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_real_cargo_fetch_repairs_corrupt_locked_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut f = fixture();
+        with_rustup(&mut f);
+        let real_cargo = crate::exec::local::find_on_path("cargo").expect("cargo on PATH");
+        let host_cargo_home = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cargo")
+            });
+        let reg_name = "index.crates.io-1949cf8c6b5b557f";
+        let host_crate = host_cargo_home
+            .join("registry/cache")
+            .join(reg_name)
+            .join("itoa-1.0.19.crate");
+        let host_index = host_cargo_home
+            .join("registry/index")
+            .join(reg_name)
+            .join(".cache/it/oa/itoa");
+        assert!(
+            host_crate.is_file(),
+            "host cache lacks {}",
+            host_crate.display()
+        );
+        assert!(
+            host_index.is_file(),
+            "host index lacks {}",
+            host_index.display()
+        );
+        let good_bytes = fs::read(&host_crate).unwrap();
+        let good_copy = f.dir.path().join("good-itoa.crate");
+        fs::write(&good_copy, &good_bytes).unwrap();
+
+        // Seed the fetch Cargo home with the index cache, unpacked src (so real `cargo
+        // fetch` exits 0 even with a damaged `.crate`), and a damaged `.crate`.
+        let fetch_cargo = &f.paths.layout.cargo;
+        let dst_index_dir = fetch_cargo.join("registry/index").join(reg_name);
+        let dst_index = dst_index_dir.join(".cache/it/oa/itoa");
+        fs::create_dir_all(dst_index.parent().unwrap()).unwrap();
+        fs::copy(&host_index, &dst_index).unwrap();
+        let host_config = host_cargo_home
+            .join("registry/index")
+            .join(reg_name)
+            .join("config.json");
+        if host_config.is_file() {
+            fs::copy(&host_config, dst_index_dir.join("config.json")).unwrap();
+        } else {
+            fs::write(
+                dst_index_dir.join("config.json"),
+                r#"{"dl":"https://static.crates.io/crates","api":"https://crates.io"}"#,
+            )
+            .unwrap();
+        }
+        let dst_src = fetch_cargo.join("registry/src").join(reg_name);
+        fs::create_dir_all(&dst_src).unwrap();
+        let unpacked = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&good_copy)
+            .arg("-C")
+            .arg(&dst_src)
+            .output()
+            .unwrap();
+        assert!(
+            unpacked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&unpacked.stderr)
+        );
+        fs::write(dst_src.join("itoa-1.0.19/.cargo-ok"), r#"{"v":1}"#).unwrap();
+        let dst_crate = fetch_cargo
+            .join("registry/cache")
+            .join(reg_name)
+            .join("itoa-1.0.19.crate");
+        fs::create_dir_all(dst_crate.parent().unwrap()).unwrap();
+        fs::write(&dst_crate, b"corrupt").unwrap();
+
+        // Unrelated registry archive stays untouched.
+        let other =
+            fetch_cargo.join("registry/cache/mirror.example-0123456789abcdef/itoa-1.0.19.crate");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, b"other").unwrap();
+
+        let src = f.paths.src.clone();
+        fs::write(
+            src.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nitoa = \"=1.0.19\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(src.join("src")).unwrap();
+        fs::write(src.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            src.join("Cargo.lock"),
+            format!(
+                "version = 4\n\n[[package]]\nname = \"itoa\"\nversion = \"1.0.19\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"{}\"\n\n[[package]]\nname = \"x\"\nversion = \"0.1.0\"\ndependencies = [\n \"itoa\",\n]\n",
+                sum(&good_bytes)
+            ),
+        )
+        .unwrap();
+
+        // Confirm real `cargo fetch --locked --offline` exits 0 on the damaged cache.
+        let pre = Command::new(&real_cargo)
+            .args(["fetch", "--locked", "--offline", "--manifest-path"])
+            .arg(src.join("Cargo.toml"))
+            .env("CARGO_HOME", fetch_cargo)
+            .envs(f.paths.rust.rustup_home.iter().map(|r| ("RUSTUP_HOME", r)))
+            .envs(
+                f.paths
+                    .rust
+                    .toolchain
+                    .iter()
+                    .map(|t| ("RUSTUP_TOOLCHAIN", t)),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            pre.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pre.stderr)
+        );
+        assert_eq!(fs::read(&dst_crate).unwrap(), b"corrupt");
+
+        // Wrapper: `--offline` execs real `cargo`; online mimics real Cargo by NEVER
+        // overwriting an existing `.crate` and only downloading if the production repair
+        // removed the damaged file first.
+        let wrapper = f.dir.path().join("cargo-wrap");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nset -eu\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--offline\" ]; then\n    exec '{}' \"$@\"\n  fi\ndone\ncrate=\"$CARGO_HOME/registry/cache/{reg_name}/itoa-1.0.19.crate\"\nif [ ! -e \"$crate\" ]; then\n  mkdir -p \"$(dirname \"$crate\")\"\n  cp '{}' \"$crate\"\nfi\nexec '{}' \"$@\" --offline\n",
+                real_cargo.display(),
+                good_copy.display(),
+                real_cargo.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = Tools {
+            cargo: Some(wrapper),
+            npm: None,
+        };
+        let cancel = Cancel::default();
+        let fetches = plan(&f.paths, &tools).unwrap();
+        let seen_cmds = RefCell::new(Vec::new());
+        let mut runner = real_runner(&cancel);
+        run(
+            fetches,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &cancel,
+            &mut |cmd, log, run_dir| {
+                seen_cmds
+                    .borrow_mut()
+                    .push(log.file_name().unwrap().to_string_lossy().into_owned());
+                runner(cmd, log, run_dir)
+            },
+        )
+        .unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
+
+        assert_eq!(
+            *seen_cmds.borrow(),
+            [
+                "fetch-cargo-offline.log",
+                "fetch-cargo-repair.log",
+                "fetch-cargo.log",
+                "fetch-cargo-offline.log"
+            ]
+        );
+        assert_eq!(fs::read(&dst_crate).unwrap(), good_bytes);
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        let gaps = hgl_ai_seatbelt::deps::cargo_gaps(
+            fetch_cargo,
+            &fs::read_to_string(src.join("Cargo.lock")).unwrap(),
+        )
+        .unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
     }
 
     /// Hostile npm under the production fetch profile (hgl-ai#559 Proof): a
