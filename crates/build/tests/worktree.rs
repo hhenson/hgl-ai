@@ -134,6 +134,7 @@ impl Rig {
     /// The builder as another OS user: git there treats every repository the builder does
     /// not own as foreign (`GIT_TEST_ASSUME_DIFFERENT_OWNER`), the seat's among them, and
     /// trusts only its own tree (`safe.directory`), as a builder user's global config does.
+    /// Host system config cannot weaken that simulated ownership check.
     /// The seat itself still reads its repository as its own.
     fn foreign(mut self) -> Rig {
         let config = self.root.join("builder-gitconfig");
@@ -148,6 +149,7 @@ impl Rig {
             env: vec![
                 ("GIT_TEST_ASSUME_DIFFERENT_OWNER".into(), "1".into()),
                 ("GIT_CONFIG_GLOBAL".into(), config.into_os_string()),
+                ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             ],
         };
         self.ex = Local::new(builder, BTreeMap::new(), git);
