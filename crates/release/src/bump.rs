@@ -3,15 +3,15 @@
 mod config;
 mod execute;
 mod files;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 mod git;
 mod preflight;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 #[allow(unused_imports)]
-pub(crate) use git::{push_owner_tag, resolved_git_url};
+pub use git::{push_owner_tag, resolved_git_url};
 mod publish;
 mod version_port;
-pub(crate) use execute::allowed_bump_author;
+pub use execute::allowed_bump_author;
 pub use execute::{Execution, Hooks, LandingProgress, Report, execute};
 #[cfg(test)]
 pub(crate) use files::version_only;

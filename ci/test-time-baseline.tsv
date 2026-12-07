@@ -23,13 +23,10 @@ process	crates/forge/src/exec/conditional.rs	1	an inline test launches a scripte
 process	crates/forge/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
 process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
 process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
-process	crates/gh/src/bump/publish.rs	1	the doctor-entry test launches a scripted gh CLI (hgl-ai#1198)
 sleep	crates/gh/src/forge/tests.rs	1	a credential test bounds a FIFO open with a real timeout
 process	crates/gh/src/forge/tests.rs	1	a real-process test launches a recording gh CLI
 process	crates/gh/src/forge/tests/forgejo_land.rs	4	land tests run scripted forge CLIs
 process	crates/gh/src/gate/carry.rs	2	inline carry tests run scripted forge CLIs
-process	crates/gh/src/release_back/tests.rs	4	release-back tests run scripted forge CLIs
-process	crates/gh/src/release_back/tests/promote.rs	1	promote tests run a scripted forge CLI
 process	crates/gh/src/train/history.rs	6	inline history tests run scripted forge CLIs
 clock	crates/hgl-ai/src/cmd/bridge.rs	1	an inline test measures elapsed wall time
 process	crates/hgl-ai/src/cmd/bridge.rs	1	an inline test launches a child of the binary
@@ -60,6 +57,9 @@ clock	crates/install/src/sys.rs	1	an inline test measures elapsed wall time
 sleep	crates/install/src/system.rs	3	inline system tests sleep for children to react
 clock	crates/install/src/system.rs	2	inline system tests poll against the wall clock
 process	crates/install/src/system.rs	10	inline system tests launch scripted child CLIs
+process	crates/release/src/bump/publish.rs	1	the doctor-entry test launches a scripted gh CLI (hgl-ai#1198)
+process	crates/release/src/release_back/tests.rs	4	release-back tests run scripted forge CLIs
+process	crates/release/src/release_back/tests/promote.rs	1	promote tests run a scripted forge CLI
 clock	crates/seatbelt/src/probe.rs	1	an inline probe test measures elapsed wall time
 process	crates/tree/src/lib.rs	1	an inline test runs a scripted child CLI
 process	crates/tree/src/tests.rs	4	tree tests launch children of the test binary
