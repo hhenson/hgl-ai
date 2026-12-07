@@ -38,6 +38,15 @@ case "$SCENARIO:$uri:$*" in
   pin:*) case "$*" in *install*) echo "E: Version '0' for 'example' was not found"; exit 100;; esac;;
   stale:https://snapshot.ubuntu.com/*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
 esac
+case "$*" in
+  *--simulate*)
+    case "$SCENARIO" in
+      transitive-version) printf '%s\\n' 'Inst example (0 archive [amd64])' 'Inst transitive (2 archive [amd64])';;
+      transitive-package) printf '%s\\n' 'Inst example (0 archive [amd64])' 'Inst replacement (1 archive [amd64])';;
+      *) printf '%s\\n' 'Inst example (0 archive [amd64])' 'Inst transitive [0] (1 archive [amd64])' 'Conf example (0 archive [amd64])';;
+    esac
+    exit 0;;
+esac
 ''')
             (root / "timeout").write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LIMITS\"\nshift\nexec \"$@\"\n")
             (root / "sleep").write_text("#!/bin/sh\nprintf 'sleep %s\\n' \"$*\" >> \"$PROBES\"\n")
@@ -46,7 +55,8 @@ esac
             env = os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "APT_SOURCES": str(sources),
                                 "APT_HELPER": str(root / "apt-helper"), "CALLS": str(root / "calls"),
                                 "SEEN": str(root / "seen"), "PROBES": str(root / "probes"),
-                                "LIMITS": str(root / "limits"), "SCENARIO": scenario}
+                                "LIMITS": str(root / "limits"), "SCENARIO": scenario,
+                                "APT_PLAN": "example=0 transitive=1"}
             result = subprocess.run(["sh", str(SCRIPT), timestamp, "example=0"], env=env, text=True, capture_output=True)
             read = lambda name: (root / name).read_text() if (root / name).exists() else ""
             return result, read("calls"), read("seen"), read("probes") + "\nLIMITS:" + read("limits"), sources.read_text(), original
@@ -69,7 +79,7 @@ esac
                 self.assertNotIn(uri, seen)
                 self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", seen)
                 self.assertIn("Acquire::https::Timeout=10", probes)
-                self.assertIn("LIMITS:15\n180\n1800\n", probes)
+                self.assertIn("LIMITS:15\n180\n1800\n1800\n", probes)
                 self.assertEqual(sources, original)
 
     def test_mirrors_follow_the_image_sources_with_bounded_apt(self):
@@ -128,7 +138,8 @@ esac
         result, calls, _, probes, _, _ = self.run_install("outage-pin")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(probes.count("download-file"), 3, probes)
-        self.assertEqual(calls.count("install -y --no-install-recommends example=0"), 2, calls)
+        self.assertEqual(calls.count("--simulate install --no-install-recommends example=0"), 2, calls)
+        self.assertNotIn("install -y", calls)
         self.assertNotIn("snapshot.ubuntu.com/ubuntu/", calls)
         self.assertIn("Pinned Ubuntu package unavailable", result.stderr)
 
@@ -137,7 +148,21 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Pinned package missing from snapshot", result.stderr)
         self.assertIn("http://azure.archive.ubuntu.com/ubuntu", calls)
-        self.assertEqual(calls.count("example=0"), 2)
+        self.assertEqual(calls.count("--simulate install --no-install-recommends example=0"), 2)
+        self.assertEqual(calls.count("install -y --no-install-recommends example=0"), 1)
+
+    def test_transitive_drift_fails_before_install_and_exact_plan_passes(self):
+        for scenario in ("transitive-version", "transitive-package"):
+            with self.subTest(scenario=scenario):
+                result, calls, _, _, _, _ = self.run_install(scenario)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("apt plan from snapshot differs", result.stderr)
+                self.assertIn("nothing installed", result.stderr)
+                self.assertNotIn("install -y", calls)
+                self.assertNotIn("azure.archive.ubuntu.com", calls)
+        result, calls, _, _, _, _ = self.run_install("ok")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("install -y --no-install-recommends example=0", calls)
 
     def test_outage_and_missing_pin_are_distinct(self):
         result, calls, _, _, _, _ = self.run_install("outage")

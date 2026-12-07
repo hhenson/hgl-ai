@@ -1308,9 +1308,11 @@ as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
-APT verifies package sources with Ubuntu archive keys. A snapshot probe retries
-with backoff before bounded attempts against Azure, archive and ports mirrors.
-Mirrors may have different contents, but every attempt uses the same exact package pins.
+Its per-architecture apt plans lock every package and version selected for each
+install stage, including transitive dependencies. APT verifies package sources
+with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
+attempts against Azure, archive and ports mirrors. Mirrors may have different
+contents, but a dry run must match the locked plan exactly before installation.
 The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.
