@@ -19,28 +19,30 @@ pub const INBOX: &str = "_inbox";
 pub fn ensure_snapshot_root(work_root: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let root = work_root.join(SNAPSHOTS);
-    let existed = root.try_exists().map_err(|e| TreeError::io(&root, e))?;
+    let root =
+        std::path::absolute(work_root.join(SNAPSHOTS)).map_err(|e| TreeError::io(work_root, e))?;
     let mut missing = Vec::new();
     let mut current = root.as_path();
     while !current
         .try_exists()
         .map_err(|e| TreeError::io(current, e))?
     {
-        missing.push(current);
+        missing.push(current.to_path_buf());
         let Some(parent) = current.parent() else {
             break;
         };
         current = parent;
     }
-    std::fs::create_dir_all(&root).map_err(|e| TreeError::io(&root, e))?;
-    for directory in missing {
-        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| TreeError::io(directory, e))?;
-    }
-    if !existed {
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777))
-            .map_err(|e| TreeError::io(&root, e))?;
+    for directory in missing.into_iter().rev() {
+        match std::fs::create_dir(&directory) {
+            Ok(()) => {
+                let mode = if directory == root { 0o777 } else { 0o755 };
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| TreeError::io(&directory, e))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(TreeError::io(&directory, e)),
+        }
     }
     root.canonicalize().map_err(|e| TreeError::io(&root, e))
 }
@@ -197,6 +199,51 @@ mod tests {
 
     fn seat(s: &str) -> Seat {
         Seat::new(s).unwrap()
+    }
+
+    fn relative(path: &Path, base: &Path) -> PathBuf {
+        let path: Vec<_> = path.components().collect();
+        let base: Vec<_> = base.components().collect();
+        let common = path.iter().zip(&base).take_while(|(a, b)| a == b).count();
+        let mut out = PathBuf::new();
+        for _ in common..base.len() {
+            out.push("..");
+        }
+        for component in &path[common..] {
+            out.push(component.as_os_str());
+        }
+        out
+    }
+
+    #[test]
+    fn snapshot_creation_accepts_relative_roots_and_concurrent_callers() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let relative = relative(&work, &std::env::current_dir().unwrap());
+        let root = ensure_snapshot_root(&relative).unwrap();
+        assert_eq!(root, work.join("snapshots").canonicalize().unwrap());
+        assert_eq!(
+            std::fs::metadata(&work).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+        for _ in 0..50 {
+            std::fs::remove_dir_all(&work).unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        ensure_snapshot_root(&work).unwrap();
+                    });
+                }
+            });
+            assert_eq!(
+                std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o777
+            );
+        }
     }
 
     #[test]
