@@ -52,12 +52,21 @@ esac
             return result, read("calls"), read("seen"), read("probes") + "\nLIMITS:" + read("limits"), sources.read_text(), original
 
     def test_snapshot_keeps_pin_and_sources_on_both_architectures(self):
-        for uri in ("http://archive.ubuntu.com/ubuntu", "http://ports.ubuntu.com/ubuntu-ports"):
+        snapshot_uri = f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"
+        for uri in (
+            "http://archive.ubuntu.com/ubuntu",
+            "https://archive.ubuntu.com/ubuntu",
+            "http://security.ubuntu.com/ubuntu",
+            "https://security.ubuntu.com/ubuntu",
+            "http://ports.ubuntu.com/ubuntu-ports",
+            "https://ports.ubuntu.com/ubuntu-ports",
+        ):
             with self.subTest(uri=uri):
                 result, calls, seen, probes, sources, original = self.run_install("ok", uri)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("install -y --no-install-recommends example=0", calls)
-                self.assertIn(f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}", seen)
+                self.assertIn(f"URIs: {snapshot_uri}\n", seen)
+                self.assertNotIn(uri, seen)
                 self.assertIn("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg", seen)
                 self.assertIn("Acquire::https::Timeout=10", probes)
                 self.assertIn("LIMITS:15\n180\n1800\n", probes)
@@ -65,19 +74,29 @@ esac
 
     def test_mirrors_follow_the_image_sources_with_bounded_apt(self):
         snapshot = f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"
+        archive_fallbacks = (
+            [snapshot, "http://azure.archive.ubuntu.com/ubuntu", "http://archive.ubuntu.com/ubuntu"],
+            "15\n180\n45\n45\n",
+        )
+        ports_fallbacks = ([snapshot, "http://ports.ubuntu.com/ubuntu-ports"], "15\n180\n45\n")
         cases = {
-            "http://archive.ubuntu.com/ubuntu": (
-                [snapshot, "http://azure.archive.ubuntu.com/ubuntu", "http://archive.ubuntu.com/ubuntu"],
-                "15\n180\n45\n45\n"),
-            "http://ports.ubuntu.com/ubuntu-ports": (
-                [snapshot, "http://ports.ubuntu.com/ubuntu-ports"], "15\n180\n45\n"),
+            "http://archive.ubuntu.com/ubuntu": archive_fallbacks,
+            "https://archive.ubuntu.com/ubuntu": archive_fallbacks,
+            "http://security.ubuntu.com/ubuntu": archive_fallbacks,
+            "https://security.ubuntu.com/ubuntu": archive_fallbacks,
+            "http://ports.ubuntu.com/ubuntu-ports": ports_fallbacks,
+            "https://ports.ubuntu.com/ubuntu-ports": ports_fallbacks,
         }
         for uri, (expected, limits) in cases.items():
             with self.subTest(uri=uri):
-                result, calls, _, probes, sources, original = self.run_install("down", uri)
+                result, calls, seen, probes, sources, original = self.run_install("down", uri)
                 self.assertNotEqual(result.returncode, 0)
                 lines = calls.splitlines()
                 self.assertEqual([line.split()[0] for line in lines], expected)
+                for selected in expected:
+                    self.assertIn(f"URIs: {selected}\n", seen)
+                if uri not in expected:
+                    self.assertNotIn(uri, seen)
                 self.assertTrue(probes.endswith("LIMITS:" + limits), probes)
                 for line in lines:
                     self.assertIn("Acquire::http::Timeout=10", line)
