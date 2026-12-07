@@ -8,8 +8,24 @@ use hgl_ai_bus::{
     Result,
     power::{Claim, PowerEvent, Presence},
 };
-use hgl_ai_proto::{HostRecord, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord};
+use hgl_ai_proto::build::{ReceiptCheck, ResolvedReceipt};
+use hgl_ai_proto::{
+    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord,
+};
 use hgl_ai_tree::Registry;
+
+/// Outcome of validating a delivery as a protected build receipt or coordinator
+/// build-recovery notice.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildDelivery {
+    /// Not a protected build receipt or build-recovery notice; handle normally.
+    Other,
+    /// Validated and resolved protected builder receipt or build-recovery notice.
+    Resolved(ResolvedReceipt),
+    /// Invalid, unreferenced, stale, or fenced protected build delivery; reject without resuming.
+    Rejected(String),
+}
 
 pub trait BusApi: Registry + Send + Sync + 'static {
     type Inbox: InboxApi<Delivery = Self::Delivery>;
@@ -105,6 +121,24 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         _msg_id: &str,
     ) -> impl Future<Output = Result<Option<u64>>> + Send {
         async { Ok(None) }
+    }
+    /// Check whether a note with `msg_id` is already retained on exact `subject` in
+    /// `HGL_NOTES` at or after `from`.
+    fn retained_note_on(
+        &self,
+        _subject: &str,
+        _from: u64,
+        _msg_id: &str,
+    ) -> impl Future<Output = Result<Option<u64>>> + Send {
+        async { Ok(None) }
+    }
+    /// Validate and resolve a protected build receipt (`hgl.notes.builder.<seat>`) or
+    /// coordinator build-recovery notice (`hgl.notes.build-recovery.<seat>`).
+    fn resolve_build_delivery(
+        &self,
+        _delivery: &Self::Delivery,
+    ) -> impl Future<Output = Result<BuildDelivery>> + Send {
+        async { Ok(BuildDelivery::Other) }
     }
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn send_with_id(&self, note: &Note, id: &str) -> impl Future<Output = Result<()>> + Send;
@@ -255,6 +289,12 @@ pub trait DeliveryApi: Send + Sync + 'static {
     fn note(&self) -> &Note;
     fn seq(&self) -> u64;
     fn delivered(&self) -> u64;
+    /// Actual JetStream subject the hub stored this delivery under.
+    fn subject(&self) -> &str;
+    /// `Nats-Msg-Id` header stored with this delivery, if any.
+    fn msg_id(&self) -> Option<&str> {
+        None
+    }
     /// When the hub stored it; an in-memory delivery says now.
     fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
         chrono::Utc::now()
@@ -342,6 +382,43 @@ impl BusApi for hgl_ai_bus::Bus {
                 .await?
                 .map(|n| n.seq),
         )
+    }
+    async fn retained_note_on(
+        &self,
+        subject: &str,
+        from: u64,
+        msg_id: &str,
+    ) -> Result<Option<u64>> {
+        Ok(
+            hgl_ai_bus::Bus::retained_note_on(self, subject, from.max(1), msg_id)
+                .await?
+                .map(|n| n.seq),
+        )
+    }
+    async fn resolve_build_delivery(
+        &self,
+        delivery: &hgl_ai_bus::Delivery,
+    ) -> Result<BuildDelivery> {
+        let is_protected_builder_receipt = delivery.subject
+            == delivery.note.recipient.builder_subject()
+            && delivery.note.kind == Kind::Receipt;
+        let is_protected_recovery =
+            delivery.subject == delivery.note.recipient.build_recovery_subject();
+        if !is_protected_builder_receipt && !is_protected_recovery {
+            return Ok(BuildDelivery::Other);
+        }
+        let item = hgl_ai_bus::StreamNote::with_meta(
+            delivery.seq,
+            delivery.subject.clone(),
+            delivery.msg_id.clone(),
+            delivery.note.clone(),
+        );
+        match hgl_ai_bus::Bus::resolve_build_receipt(self, &item, delivery.msg_id.as_deref(), None)
+            .await?
+        {
+            ReceiptCheck::Valid(resolved) => Ok(BuildDelivery::Resolved(resolved)),
+            ReceiptCheck::Invalid(why) => Ok(BuildDelivery::Rejected(why)),
+        }
     }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
@@ -536,6 +613,12 @@ impl DeliveryApi for hgl_ai_bus::Delivery {
     }
     fn delivered(&self) -> u64 {
         self.delivered
+    }
+    fn subject(&self) -> &str {
+        &self.subject
+    }
+    fn msg_id(&self) -> Option<&str> {
+        self.msg_id.as_deref()
     }
     fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
         self.published_at

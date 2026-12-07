@@ -223,6 +223,7 @@ impl History {
     ) {
         let n = &item.note;
         if n.recipient.is_reserved()
+            || hgl_ai_proto::is_protected_build_subject(&item.subject)
             || !matches!(n.kind, Kind::Review | Kind::Receipt | Kind::Sendback)
         {
             return;
@@ -1543,6 +1544,9 @@ async fn run<G: Gh>(
     let mut facts = None;
     for (item, id) in notes {
         let n = &item.note;
+        if hgl_ai_proto::is_protected_build_subject(&item.subject) {
+            continue;
+        }
         let direct = n.recipient == settings.controller;
         if !direct {
             lease.confirm("recording Ready authorship").await?;
@@ -1552,7 +1556,7 @@ async fn run<G: Gh>(
                 return Err(invalid("stopped after recording Ready authorship"));
             }
         }
-        let action = if let Err(error) = check_incoming_receipt(settings, n) {
+        let action = if let Err(error) = check_incoming_receipt(settings, &item) {
             Action::RejectReceipt {
                 to: n.sender.clone(),
                 diagnostic: error.to_string(),
@@ -1689,10 +1693,12 @@ impl<G: Gh> Route<'_, G> {
     }
 }
 
-fn check_incoming_receipt(settings: &Settings, note: &Note) -> Result<()> {
+fn check_incoming_receipt(settings: &Settings, item: &StreamNote) -> Result<()> {
+    let note = &item.note;
     if note.kind != Kind::Receipt
         || note.sender.is_reserved()
         || note.sender.as_str().starts_with("builder-")
+        || hgl_ai_proto::is_protected_build_subject(&item.subject)
         || (note.sender.as_str() == "desk" && note.body.starts_with("[desk] Sets: "))
     {
         return Ok(());
@@ -2540,13 +2546,7 @@ async fn deliver(
     {
         tracing::info!(seq, output = sent.seq, repo = repo.unwrap_or_default(), issue = note.issue, %head, to = %note.recipient, "forwarded Ready");
     }
-    Ok((
-        line,
-        Some(StreamNote {
-            seq: sent.seq,
-            note,
-        }),
-    ))
+    Ok((line, Some(StreamNote::new(sent.seq, note))))
 }
 
 fn sendback_line(note: &Note, pr: u64) -> String {
@@ -2981,10 +2981,7 @@ mod tests {
         let mut source = Note::new(Seat::new("r1").unwrap(), coord.clone(), Kind::Receipt, "x");
         source.repo = Some("alpha".into());
         source.head = Some("a".repeat(40));
-        let item = StreamNote {
-            seq: 5,
-            note: source,
-        };
+        let item = StreamNote::new(5, source);
         let note = Note::new(coord, Seat::new("w1").unwrap(), Kind::Sendback, "findings");
         let reached = |r: Result<Posting>| {
             assert!(
@@ -3406,10 +3403,7 @@ mod tests {
     fn escalated_ready_at_the_wire_limit_keeps_the_decision_and_source_sequence() {
         let head = "a".repeat(40);
         let controller = Seat::new("controller").unwrap();
-        let mut item = StreamNote {
-            seq: 42,
-            note: ready(980, &head),
-        };
+        let mut item = StreamNote::new(42, ready(980, &head));
         let payload = serde_json::to_vec(&forward(&controller, &item))
             .unwrap()
             .len();
@@ -3700,10 +3694,7 @@ mod tests {
             for (seq, note) in [(1, &request), (2, &response)] {
                 note.validate().unwrap();
                 history.record(
-                    StreamNote {
-                        seq,
-                        note: note.clone(),
-                    },
+                    StreamNote::new(seq, note.clone()),
                     None,
                     &pulls,
                     f.settings,
@@ -3718,7 +3709,13 @@ mod tests {
                 copy.repo.clone_from(&request.repo);
                 copy.issue = request.issue;
                 for (seq, note) in [(3, request.clone()), (4, copy)] {
-                    history.record(StreamNote { seq, note }, None, &pulls, f.settings, &f.hosts);
+                    history.record(
+                        StreamNote::new(seq, note),
+                        None,
+                        &pulls,
+                        f.settings,
+                        &f.hosts,
+                    );
                 }
                 assert_eq!(history.load(&r1, "alpha", 7), 1);
             }
@@ -3779,10 +3776,7 @@ mod tests {
         let n = ready(980, &current);
         for (i, note) in events.into_iter().enumerate() {
             f.history.record(
-                StreamNote {
-                    seq: i as u64 + 1,
-                    note,
-                },
+                StreamNote::new(i as u64 + 1, note),
                 None,
                 &f.pulls,
                 f.settings,
@@ -3808,7 +3802,7 @@ mod tests {
         assert!(matches!(handoff.reason, ReadyReason::ReviewedTwice));
         assert_eq!(handoff.round, Some(3));
         assert_eq!(handoff.prior.as_ref(), Some(&r1));
-        let note = forward_ready(&to, &StreamNote { seq: 8, note: n }, Some(&handoff));
+        let note = forward_ready(&to, &StreamNote::new(8, n), Some(&handoff));
         assert!(note.body.starts_with("[coord] Escalated to controller:"));
         let recovered = ReadyHandoff::from_header(&note, 7).unwrap();
         assert_eq!(
@@ -3825,7 +3819,7 @@ mod tests {
             "[coord] Review: alpha#7\n\nReview only the merge of main since the prior head.".into();
         for (seq, note) in [(8, merge_request), (9, receipt(&merge, "merge delta"))] {
             f.history.record(
-                StreamNote { seq, note },
+                StreamNote::new(seq, note),
                 None,
                 &f.pulls,
                 f.settings,
@@ -3853,7 +3847,7 @@ mod tests {
             (11, receipt(&train_merge, "controller merge delta")),
         ] {
             f.history.record(
-                StreamNote { seq, note },
+                StreamNote::new(seq, note),
                 None,
                 &f.pulls,
                 f.settings,
@@ -4114,5 +4108,72 @@ mod tests {
                 focused.then_some(&old)
             );
         }
+    }
+
+    #[test]
+    fn protected_builder_and_build_recovery_subjects_are_skipped_by_review_routing() {
+        let controller = Seat::new("claude").unwrap();
+        let coord = Seat::new("coord").unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.owner = "owner".into();
+        cfg.github.controller = controller.to_string();
+        cfg.github.coord_seat = coord.to_string();
+        let settings = Settings::from_config(&cfg).unwrap();
+        let head = "a".repeat(40);
+
+        let mut builder_receipt = Note::new(
+            Seat::new("builder-lab1").unwrap(),
+            controller.clone(),
+            Kind::Receipt,
+            r#"{"v":1,"id":"20261207-120000-abcdef","status":"pass"}"#,
+        );
+        builder_receipt.repo = Some("hgl-ai".into());
+        builder_receipt.issue = 7;
+        builder_receipt.head = Some(head.clone());
+
+        let mut refusal_alert = Note::new(
+            Seat::new("builder-lab1").unwrap(),
+            controller.clone(),
+            Kind::Note,
+            "[builder] refused build job",
+        );
+        refusal_alert.repo = Some("hgl-ai".into());
+        refusal_alert.issue = 7;
+
+        let mut recovery_notice = Note::new(
+            coord,
+            controller.clone(),
+            Kind::Receipt,
+            r#"{"recovery":"expired","v":1}"#,
+        );
+        recovery_notice.repo = Some("hgl-ai".into());
+        recovery_notice.issue = 7;
+        recovery_notice.head = Some(head);
+
+        let items = [
+            StreamNote::with_meta(
+                10,
+                controller.builder_subject(),
+                Some("build-receipt-1-claude".into()),
+                builder_receipt,
+            ),
+            StreamNote::with_meta(11, controller.builder_subject(), None, refusal_alert),
+            StreamNote::with_meta(
+                12,
+                controller.build_recovery_subject(),
+                Some("build-expired-1-claude".into()),
+                recovery_notice,
+            ),
+        ];
+        let mut history = History::default();
+        for item in &items {
+            assert!(
+                check_incoming_receipt(&settings, item).is_ok(),
+                "protected build note on {} must not be rejected as a malformed review receipt",
+                item.subject
+            );
+            history.record(item.clone(), item.msg_id.as_deref(), &[], &settings, &[]);
+        }
+        assert!(history.pulls.is_empty());
     }
 }

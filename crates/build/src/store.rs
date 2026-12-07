@@ -797,50 +797,9 @@ pub async fn send_receipt(
     publish_receipt_inner(bus, from, to, s, issue, None, false).await
 }
 
-/// The build-note sequence is the delivery generation, independent of which
-/// host later takes the same label. Recovery's terminal result has its own ID
-/// so that a late receipt from the expired delivery cannot suppress it.
-#[derive(Clone, Copy)]
-pub enum ReceiptGeneration {
-    Delivery(u64),
-    Expired(u64),
-}
-
-impl ReceiptGeneration {
-    fn message_id(self, to: &Seat) -> String {
-        match self {
-            Self::Delivery(seq) => format!("build-receipt-{seq}-{to}"),
-            Self::Expired(seq) => format!("build-expired-{seq}-{to}"),
-        }
-    }
-
-    fn event_id(self) -> String {
-        match self {
-            Self::Delivery(seq) => format!("build-receipt-{seq}"),
-            Self::Expired(seq) => format!("build-expired-{seq}"),
-        }
-    }
-
-    fn from_message_id(id: &str, to: &Seat) -> Option<Self> {
-        let (kind, rest) = id.strip_prefix("build-")?.split_once('-')?;
-        let (seq, recipient) = rest.split_once('-')?;
-        if recipient != to.as_str() {
-            return None;
-        }
-        let seq = seq.parse().ok()?;
-        match kind {
-            "receipt" => Some(Self::Delivery(seq)),
-            "expired" => Some(Self::Expired(seq)),
-            _ => None,
-        }
-    }
-
-    fn sequence(self) -> u64 {
-        match self {
-            Self::Delivery(seq) | Self::Expired(seq) => seq,
-        }
-    }
-}
+pub use hgl_ai_proto::build::{
+    CompletionDedupKey, ReceiptCheck, ReceiptGeneration, ReceiptTrust, ResolvedReceipt,
+};
 
 /// Older untagged receipts still work for a build that has never moved. After
 /// handoff the broker's message ID and the retained job must both match.
@@ -850,36 +809,21 @@ pub fn current_receipt(
     msg_id: Option<&str>,
     summary: &Summary,
 ) -> bool {
-    let note = &reply.note;
-    let job = &movement.job;
-    if note.recipient != job.reply_to
-        || job.check(note).is_err()
-        || summary.id != job.id
-        || summary.repo != job.repo
-        || summary.head != note.head
-        || summary.base != note.base
-        || hgl_ai_proto::build::builder_inbox(&summary.host)
-            .ok()
-            .as_ref()
-            != Some(&note.sender)
-    {
-        return false;
-    }
-    let generation = msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient));
-    match (&movement.to, generation) {
-        (Some(_), Some(ReceiptGeneration::Delivery(seq))) => {
-            movement.owns_generation(&summary.host, seq) && seq < reply.seq
-        }
-        (None, Some(ReceiptGeneration::Expired(seq))) => {
-            seq == movement.through
-                && summary.status == hgl_ai_proto::build::BuildStatus::NotRun
-                && movement
-                    .from
-                    .as_ref()
-                    .is_none_or(|label| label == &summary.host)
-        }
-        _ => false,
-    }
+    hgl_ai_bus::current_legacy_receipt(movement, reply, msg_id, summary)
+}
+
+/// Validate and resolve a build receipt or coordinator build-recovery notice across
+/// protected (`hgl.notes.builder.*`, `hgl.notes.build-recovery.*`) and legacy
+/// (`hgl.notes.*`) subjects without upgrading legacy receipts to protected trust.
+pub async fn resolve_receipt(
+    bus: &Bus,
+    reply: &hgl_ai_bus::StreamNote,
+    msg_id: Option<&str>,
+    expected_id: Option<&str>,
+) -> Result<ReceiptCheck, StoreError> {
+    Ok(bus
+        .resolve_build_receipt(reply, msg_id, expected_id)
+        .await?)
 }
 
 /// One event per build, with no recipient in its identity: reply and notify deduplicate.

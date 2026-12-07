@@ -632,6 +632,8 @@ pub struct Job {
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
     pub tick_notes: Vec<(u64, u64, Note)>,
+    /// Resolved build summaries for protected build receipts and coordinator recovery notices.
+    pub resolved_receipts: std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
     pub hold: Option<String>,
     pub mode: Option<String>,
     pub binding_idx: usize,
@@ -1348,6 +1350,7 @@ impl<B: BusApi> Bridge<B> {
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
                 failed_events: &failed_events,
                 controller_failed_max: self.opts.controller_failed_max,
+                resolved_receipts: &job.resolved_receipts,
             },
             &items,
         );

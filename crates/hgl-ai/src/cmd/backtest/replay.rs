@@ -226,6 +226,7 @@ fn triage_prompt(t: &TriageItem, model: &Model, coord: &Seat) -> String {
     note.repo = Some(t.input.repo.clone());
     note.issue = t.input.issue;
     note.created_at = t.input.filed_at.clone().unwrap_or_else(|| t.at.clone());
+    let no_receipts = std::collections::HashMap::new();
     let ctx = prompt::Context {
         deferred: &[],
         host: "replay",
@@ -246,6 +247,7 @@ fn triage_prompt(t: &TriageItem, model: &Model, coord: &Seat) -> String {
         failed_events: &[],
         controller_failed_max: 0,
         work: None,
+        resolved_receipts: &no_receipts,
     };
     let mut s = prompt::build(&ctx, &[(0, 1, &note)]);
     let issue = serde_json::json!({

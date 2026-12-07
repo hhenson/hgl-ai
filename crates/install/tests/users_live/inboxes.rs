@@ -287,10 +287,7 @@ async fn restricted_controller_accepts_verified_forwards_and_console_ticks() {
         for (sender, trusted) in [(&reader, false), (&publisher, true)] {
             let id = format!("original-{kind}-{trusted}");
             let seq = sender.send_with_id(&original, &id).await.unwrap().seq;
-            let source = StreamNote {
-                seq,
-                note: original.clone(),
-            };
+            let source = StreamNote::new(seq, original.clone());
             let mut forwarded = original.clone();
             forwarded.recipient = controller.clone();
             if kind == Kind::Ready {

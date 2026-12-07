@@ -1118,7 +1118,7 @@ impl<G: Gh> Job<'_, G> {
                 .filter(|item| item.note == note && item.seq == ack.seq)
                 .ok_or_else(|| invalid("pre-check delivery ID belongs to a different note"))?
         } else {
-            StreamNote { seq: ack.seq, note }
+            StreamNote::new(ack.seq, note)
         };
         ledger::complete(
             self.bus,

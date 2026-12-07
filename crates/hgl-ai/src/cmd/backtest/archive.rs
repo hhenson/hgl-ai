@@ -31,8 +31,10 @@ pub(super) struct ArchivedTurn {
 }
 
 /// The subjects the archive reads: every note subject, seat notes (`hgl.notes.<seat>`)
-/// and the owner's and the screen's (`hgl.notes.owner.<seat>`, `hgl.notes.screen.<seat>`,
-/// PROTO-20). A single-token filter would miss the last two.
+/// and the owner's, screen's, builders' and build-recovery notices
+/// (`hgl.notes.owner.<seat>`, `hgl.notes.screen.<seat>`, `hgl.notes.builder.<seat>`,
+/// `hgl.notes.build-recovery.<seat>`, PROTO-20, hgl-ai#1383). A single-token filter would
+/// miss the nested ones.
 pub(super) fn note_subjects() -> Vec<String> {
     vec![format!("{SUBJECT_PREFIX}.>")]
 }

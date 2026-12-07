@@ -89,8 +89,21 @@ pub(super) fn original_signer(
     Some(key.public_key())
 }
 
-#[derive(Default)]
-pub(super) struct Intake(Option<Restricted>);
+#[derive(Clone)]
+pub(super) struct Intake {
+    coord: Seat,
+    restricted: Option<std::sync::Arc<Restricted>>,
+}
+
+impl Default for Intake {
+    fn default() -> Self {
+        Self {
+            coord: Seat::new(&hgl_ai_config::Github::default().coord_seat)
+                .expect("default coordinator seat"),
+            restricted: None,
+        }
+    }
+}
 
 struct Restricted {
     repos: Vec<String>,
@@ -101,15 +114,30 @@ struct Restricted {
 
 impl Intake {
     pub(super) fn new(cfg: &Config) -> Result<Self> {
+        let coord = Seat::new(&cfg.github.coord_seat)?;
         let Some(policy) = &cfg.single_user else {
-            return Ok(Self::default());
+            return Ok(Self {
+                coord,
+                restricted: None,
+            });
         };
-        Ok(Self(Some(Restricted {
-            repos: cfg.github.repos.clone(),
-            coord: Seat::new(&cfg.github.coord_seat)?,
-            controller: cfg.controller()?,
-            seats: policy.signing_keys()?,
-        })))
+        Ok(Self {
+            coord: coord.clone(),
+            restricted: Some(std::sync::Arc::new(Restricted {
+                repos: cfg.github.repos.clone(),
+                coord,
+                controller: cfg.controller()?,
+                seats: policy.signing_keys()?,
+            })),
+        })
+    }
+
+    pub(super) fn coord(&self) -> &Seat {
+        &self.coord
+    }
+
+    pub(super) fn set_coord(&mut self, coord: Seat) {
+        self.coord = coord;
     }
 
     pub(super) fn parse(
@@ -130,8 +158,8 @@ impl Intake {
         headers: Option<&HeaderMap>,
         published: i64,
     ) -> std::result::Result<Note, String> {
-        let parsed = super::parse_delivery_note(subject, payload, allow_unknown);
-        let Some(restricted) = &self.0 else {
+        let parsed = super::parse_delivery_note(subject, payload, allow_unknown, &self.coord);
+        let Some(restricted) = &self.restricted else {
             return parsed;
         };
         let refused = "note refused by single-user intake";
@@ -144,7 +172,16 @@ impl Intake {
         }) {
             return Err(refused.into());
         }
-        if !note.sender.is_owner() {
+        // Hub role-account ACLs authenticate owner notes and the two protected build
+        // service subjects ONLY after `parse_delivery_note` validated the actual broker
+        // subject, role-specific sender/kind/envelope, and `restricted.repos` above.
+        // Ordinary `hgl.notes.<recipient>` notes never inherit this exemption by sender.
+        let acl_authenticated = (note.sender.is_owner()
+            && subject == note.recipient.owner_subject())
+            || subject == note.recipient.builder_subject()
+            || (subject == note.recipient.build_recovery_subject()
+                && note.sender == restricted.coord);
+        if !acl_authenticated {
             let key = restricted.seats.get(&note.sender).ok_or(refused)?;
             let headers = headers.ok_or(refused)?;
             if note.sender == Seat::console()
@@ -285,5 +322,417 @@ mod future_kinds {
         assert!(parse(false, &note.subject(), Some(&headers)).is_err());
         assert!(parse(true, &note.subject(), None).is_err());
         assert!(parse(true, &note.recipient.owner_subject(), Some(&headers)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod build_protected {
+    use super::*;
+    use hgl_ai_proto::build::{
+        BUILD_RECOVERY_VERSION, BUILD_VERSION, BuildJob, BuildRecovery, BuildStatus, Platform,
+        Summary, Tests, builder_inbox, reply_seat,
+    };
+    use std::collections::BTreeMap;
+
+    fn sample_job(id: &str, repo: &str, notify: &str) -> BuildJob {
+        BuildJob {
+            v: BUILD_VERSION,
+            id: id.into(),
+            repo: repo.into(),
+            head: "a".repeat(40),
+            base: Some("main".into()),
+            train_base: Vec::new(),
+            issue: 1383,
+            steps: None,
+            recipe_rev: Some(1),
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: reply_seat(id).unwrap(),
+            notify: Some(Seat::new(notify).unwrap()),
+            requester: notify.into(),
+        }
+    }
+
+    fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
+        Summary {
+            builder_job: true,
+            slot: None,
+            worktree: job.worktree,
+            queued_ms: None,
+            checkout_sha: None,
+            tree: None,
+            v: BUILD_VERSION,
+            id: job.id.clone(),
+            repo: job.repo.clone(),
+            head: Some(job.head.clone()),
+            base: job.base.clone(),
+            base_sha: None,
+            dirty: false,
+            host: host.into(),
+            platform: Platform::Linux,
+            executor: "local".into(),
+            proxy: None,
+            requester: Some(job.requester.clone()),
+            status,
+            reason: None,
+            not_run_cause: None,
+            recipe_rev: job.recipe_rev,
+            started_at: "20261207T120000Z".into(),
+            ended_at: Some("20261207T120100Z".into()),
+            wall_ms: 100,
+            log_dir: "logs".into(),
+            steps: vec![],
+            errors: vec![],
+            errors_total: 0,
+            tests: Tests::default(),
+            warnings_total: 0,
+            warnings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn intake_matrix_for_protected_builder_and_build_recovery_subjects() {
+        let coord = Seat::new("hub-coord").unwrap();
+        let mut unrestricted_cfg = Config::new("test");
+        unrestricted_cfg.github.coord_seat = coord.to_string();
+        let unrestricted = Intake::new(&unrestricted_cfg).unwrap();
+
+        let mut cfg = Config::new("test");
+        cfg.github.coord_seat = coord.to_string();
+        cfg.github.owner = "acme".into();
+        cfg.github.repos = vec!["hgl-ai".into()];
+        let worker_key = KeyPair::new_user();
+        cfg.single_user = Some(hgl_ai_config::SingleUser {
+            seat_keys: [(Seat::new("w18").unwrap(), worker_key.public_key())].into(),
+            ..Default::default()
+        });
+        let restricted = Intake::new(&cfg).unwrap();
+
+        let id = "20261207-120000-abcdef";
+        let job = sample_job(id, "hgl-ai", "w18");
+        let summary = sample_summary(&job, "lab1", BuildStatus::Pass);
+        let mut receipt = Note::new(
+            builder_inbox("lab1").unwrap(),
+            Seat::new("w18").unwrap(),
+            Kind::Receipt,
+            serde_json::to_string(&summary).unwrap(),
+        );
+        receipt.repo = Some("hgl-ai".into());
+        receipt.head = Some(job.head.clone());
+        receipt.base = job.base.clone();
+
+        let mut alert = Note::new(
+            builder_inbox("lab1").unwrap(),
+            Seat::new("controller").unwrap(),
+            Kind::Note,
+            "[builder] refused job",
+        );
+        alert.repo = Some("hgl-ai".into());
+
+        let expired = BuildRecovery::Expired {
+            v: BUILD_RECOVERY_VERSION,
+            through: 10,
+            from: "lab1".into(),
+            job: job.clone(),
+            summary: sample_summary(&job, "lab1", BuildStatus::NotRun),
+        };
+        let mut recovery_expired = Note::new(
+            coord.clone(),
+            Seat::new("w18").unwrap(),
+            Kind::Receipt,
+            serde_json::to_string(&expired).unwrap(),
+        );
+        recovery_expired.repo = Some("hgl-ai".into());
+        recovery_expired.head = Some(job.head.clone());
+        recovery_expired.base = job.base.clone();
+        recovery_expired.issue = job.issue;
+
+        let cref = BuildRecovery::CompletionRef {
+            v: BUILD_RECOVERY_VERSION,
+            delivery: 10,
+            run_rev: 2,
+            completion_rev: 3,
+            digest: "b".repeat(64),
+            host: "lab1".into(),
+            job: job.clone(),
+        };
+        let mut recovery_ref = Note::new(
+            coord.clone(),
+            job.reply_to.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&cref).unwrap(),
+        );
+        recovery_ref.repo = Some("hgl-ai".into());
+        recovery_ref.head = Some(job.head.clone());
+        recovery_ref.base = job.base.clone();
+        recovery_ref.issue = job.issue;
+
+        // Valid protected notes accepted by both unrestricted and restricted intake without seat signatures
+        for (subject, note) in [
+            (receipt.recipient.builder_subject(), &receipt),
+            (alert.recipient.builder_subject(), &alert),
+            (
+                recovery_expired.recipient.build_recovery_subject(),
+                &recovery_expired,
+            ),
+            (
+                recovery_ref.recipient.build_recovery_subject(),
+                &recovery_ref,
+            ),
+        ] {
+            let bytes = serde_json::to_vec(note).unwrap();
+            assert_eq!(
+                unrestricted
+                    .parse_delivery(true, &subject, &bytes, None, 100)
+                    .unwrap(),
+                *note
+            );
+            assert_eq!(
+                restricted
+                    .parse_delivery(true, &subject, &bytes, None, 100)
+                    .unwrap(),
+                *note
+            );
+        }
+
+        // Legacy ordinary notes from builder-* or coord_seat are NEVER exempted from signature checks in restricted mode
+        for note in [&receipt, &alert, &recovery_expired] {
+            let bytes = serde_json::to_vec(note).unwrap();
+            assert!(
+                unrestricted
+                    .parse_delivery(false, &note.recipient.subject(), &bytes, None, 100)
+                    .is_ok()
+            );
+            assert!(
+                restricted
+                    .parse_delivery(false, &note.recipient.subject(), &bytes, None, 100)
+                    .is_err(),
+                "ordinary subject must remain signature-checked for {}",
+                note.sender
+            );
+        }
+
+        // Foreign repo is rejected on protected builder and build-recovery subjects in restricted mode
+        let foreign_job = sample_job(id, "foreign-repo", "w18");
+        let foreign_summary = sample_summary(&foreign_job, "lab1", BuildStatus::Pass);
+        let mut foreign_receipt = Note::new(
+            builder_inbox("lab1").unwrap(),
+            Seat::new("w18").unwrap(),
+            Kind::Receipt,
+            serde_json::to_string(&foreign_summary).unwrap(),
+        );
+        foreign_receipt.repo = Some("foreign-repo".into());
+        foreign_receipt.head = Some(foreign_job.head.clone());
+        foreign_receipt.base = foreign_job.base.clone();
+        assert!(
+            restricted
+                .parse_delivery(
+                    false,
+                    &foreign_receipt.recipient.builder_subject(),
+                    &serde_json::to_vec(&foreign_receipt).unwrap(),
+                    None,
+                    100
+                )
+                .is_err()
+        );
+        let foreign_expired = BuildRecovery::Expired {
+            v: BUILD_RECOVERY_VERSION,
+            through: 10,
+            from: "lab1".into(),
+            job: foreign_job.clone(),
+            summary: sample_summary(&foreign_job, "lab1", BuildStatus::NotRun),
+        };
+        let mut foreign_rec = Note::new(
+            coord.clone(),
+            Seat::new("w18").unwrap(),
+            Kind::Receipt,
+            serde_json::to_string(&foreign_expired).unwrap(),
+        );
+        foreign_rec.repo = Some("foreign-repo".into());
+        foreign_rec.head = Some(foreign_job.head.clone());
+        foreign_rec.base = foreign_job.base.clone();
+        foreign_rec.issue = foreign_job.issue;
+        assert!(
+            restricted
+                .parse_delivery(
+                    false,
+                    &foreign_rec.recipient.build_recovery_subject(),
+                    &serde_json::to_vec(&foreign_rec).unwrap(),
+                    None,
+                    100
+                )
+                .is_err()
+        );
+
+        // Matrix of invalid envelopes rejected on both unrestricted and restricted intake
+        let mut bad_cases: Vec<(String, Vec<u8>)> = vec![
+            // Wrong recipient on builder subject
+            (
+                Seat::new("w99").unwrap().builder_subject(),
+                serde_json::to_vec(&receipt).unwrap(),
+            ),
+            // Broadcast on builder subject
+            (
+                Seat::broadcast().builder_subject(),
+                serde_json::to_vec(&Note::new(
+                    builder_inbox("lab1").unwrap(),
+                    Seat::broadcast(),
+                    Kind::Note,
+                    "broadcast",
+                ))
+                .unwrap(),
+            ),
+            // Disallowed senders on builder subject (logs-*, r-*, owner, ordinary)
+            (
+                Seat::new("w18").unwrap().builder_subject(),
+                serde_json::to_vec(&Note::new(
+                    Seat::new("logs-lab1").unwrap(),
+                    Seat::new("w18").unwrap(),
+                    Kind::Note,
+                    "log",
+                ))
+                .unwrap(),
+            ),
+            (
+                Seat::new("w18").unwrap().builder_subject(),
+                serde_json::to_vec(&Note::new(
+                    job.reply_to.clone(),
+                    Seat::new("w18").unwrap(),
+                    Kind::Note,
+                    "reply",
+                ))
+                .unwrap(),
+            ),
+            (
+                Seat::new("w18").unwrap().builder_subject(),
+                serde_json::to_vec(&Note::new(
+                    Seat::owner(),
+                    Seat::new("w18").unwrap(),
+                    Kind::Note,
+                    "owner",
+                ))
+                .unwrap(),
+            ),
+            (
+                Seat::new("w18").unwrap().builder_subject(),
+                serde_json::to_vec(&Note::new(
+                    Seat::new("w18").unwrap(),
+                    Seat::new("w18").unwrap(),
+                    Kind::Note,
+                    "seat",
+                ))
+                .unwrap(),
+            ),
+            // Disallowed kind on builder subject (Assign)
+            (
+                Seat::new("w18").unwrap().builder_subject(),
+                serde_json::to_vec(&Note::new(
+                    builder_inbox("lab1").unwrap(),
+                    Seat::new("w18").unwrap(),
+                    Kind::Assign,
+                    "forged assign",
+                ))
+                .unwrap(),
+            ),
+            // Wrong sender on build-recovery subject (default "coord" when coord_seat is "hub-coord", builder-*, logs-*, owner)
+            (
+                Seat::new("w18").unwrap().build_recovery_subject(),
+                serde_json::to_vec(&{
+                    let mut n = recovery_expired.clone();
+                    n.sender = Seat::new("coord").unwrap();
+                    n
+                })
+                .unwrap(),
+            ),
+            (
+                Seat::new("w18").unwrap().build_recovery_subject(),
+                serde_json::to_vec(&{
+                    let mut n = recovery_expired.clone();
+                    n.sender = builder_inbox("lab1").unwrap();
+                    n
+                })
+                .unwrap(),
+            ),
+            (
+                Seat::new("w18").unwrap().build_recovery_subject(),
+                serde_json::to_vec(&{
+                    let mut n = recovery_expired.clone();
+                    n.sender = Seat::owner();
+                    n
+                })
+                .unwrap(),
+            ),
+            // Disallowed kind on build-recovery subject (Note)
+            (
+                Seat::new("w18").unwrap().build_recovery_subject(),
+                serde_json::to_vec(&Note::new(
+                    coord.clone(),
+                    Seat::new("w18").unwrap(),
+                    Kind::Note,
+                    "not a receipt",
+                ))
+                .unwrap(),
+            ),
+            // Raw summary JSON on build-recovery subject (must be BuildRecovery, never raw Summary)
+            (
+                Seat::new("w18").unwrap().build_recovery_subject(),
+                serde_json::to_vec(&{
+                    let mut n = receipt.clone();
+                    n.sender = coord.clone();
+                    n
+                })
+                .unwrap(),
+            ),
+            // Pass status in BuildRecovery::Expired
+            (
+                Seat::new("w18").unwrap().build_recovery_subject(),
+                serde_json::to_vec(&{
+                    let mut n = recovery_expired.clone();
+                    n.body = serde_json::to_string(&BuildRecovery::Expired {
+                        v: BUILD_RECOVERY_VERSION,
+                        through: 10,
+                        from: "lab1".into(),
+                        job: job.clone(),
+                        summary: sample_summary(&job, "lab1", BuildStatus::Pass),
+                    })
+                    .unwrap();
+                    n
+                })
+                .unwrap(),
+            ),
+        ];
+
+        // Future unknown kind MUST be rejected on both protected subjects even with allow_unknown=true
+        let mut unknown_builder = serde_json::to_value(&alert).unwrap();
+        unknown_builder["kind"] = "future-kind".into();
+        bad_cases.push((
+            alert.recipient.builder_subject(),
+            serde_json::to_vec(&unknown_builder).unwrap(),
+        ));
+        let mut unknown_recovery = serde_json::to_value(&recovery_expired).unwrap();
+        unknown_recovery["kind"] = "future-kind".into();
+        bad_cases.push((
+            recovery_expired.recipient.build_recovery_subject(),
+            serde_json::to_vec(&unknown_recovery).unwrap(),
+        ));
+
+        for (i, (subject, payload)) in bad_cases.iter().enumerate() {
+            assert!(
+                unrestricted
+                    .parse_delivery(true, subject, payload, None, 100)
+                    .is_err(),
+                "unrestricted should reject case {i} on {subject}"
+            );
+            assert!(
+                restricted
+                    .parse_delivery(true, subject, payload, None, 100)
+                    .is_err(),
+                "restricted should reject case {i} on {subject}"
+            );
+        }
     }
 }

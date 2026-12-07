@@ -40,13 +40,15 @@ fn stamp(s: &str) -> Result<String, String> {
         .ok_or_else(|| format!("invalid time {s:?}: use YYYYMMDDTHHMMSSZ (UTC)"))
 }
 
-/// Every subject a note to `seat` can be on: its own, the owner's and the screen's to it,
-/// and broadcasts (PROTO-20).
+/// Every subject a note to `seat` can be on: its own, the owner's, the screen's,
+/// builders', build-recovery notices, and broadcasts (PROTO-20, hgl-ai#1383).
 fn subjects(seat: &Seat) -> Vec<String> {
     vec![
         seat.subject(),
         seat.owner_subject(),
         seat.screen_subject(),
+        seat.builder_subject(),
+        seat.build_recovery_subject(),
         Seat::broadcast().subject(),
     ]
 }
@@ -187,9 +189,26 @@ async fn dead_letters(
 async fn one(hub: &impl Hub, seat: &Seat, seq: u64, dry_run: bool) -> anyhow::Result<String> {
     let subjects = subjects(seat);
     let (notes, _) = hub.page(&subjects, seq).await?;
-    let Some(note) = notes.into_iter().find(|n| n.seq == seq).map(|n| n.note) else {
+    let Some(stored) = notes.into_iter().find(|n| n.seq == seq) else {
         return Ok("not found: past the hub's 14 days, or not a note to the seat".into());
     };
+    if stored.subject == seat.builder_subject()
+        || hgl_ai_proto::is_builder_note_subject(&stored.subject)
+    {
+        return Ok(format!(
+            "skipped: protected builder note on {}; broker redelivery or builder recovery retains authority",
+            stored.subject
+        ));
+    }
+    if stored.subject == seat.build_recovery_subject()
+        || hgl_ai_proto::is_build_recovery_note_subject(&stored.subject)
+    {
+        return Ok(format!(
+            "skipped: protected build-recovery note on {}; broker redelivery or coordinator recovery retains authority",
+            stored.subject
+        ));
+    }
+    let note = stored.note;
     if note.recipient.is_broadcast() {
         return Ok(format!(
             "skipped: a broadcast; send it to {seat} with `hgl-ai note send`"
@@ -257,11 +276,18 @@ mod tests {
         fn push(&self, note: Note) -> u64 {
             self.publish(note, None)
         }
-        fn publish(&self, note: Note, id: Option<&str>) -> u64 {
+        fn push_on(&self, subject: String, note: Note, id: Option<&str>) -> u64 {
             let mut notes = self.notes.lock().unwrap();
             let seq = notes.len() as u64 + 1;
-            notes.push((StreamNote { seq, note }, id.map(String::from)));
+            notes.push((
+                StreamNote::with_meta(seq, subject, id.map(String::from), note),
+                id.map(String::from),
+            ));
             seq
+        }
+        fn publish(&self, note: Note, id: Option<&str>) -> u64 {
+            let subject = note.subject();
+            self.push_on(subject, note, id)
         }
         fn count(&self) -> usize {
             self.notes.lock().unwrap().len()
@@ -284,7 +310,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .map(|(n, _)| n)
-                .filter(|n| n.seq >= from && subjects.contains(&n.note.subject()))
+                .filter(|n| n.seq >= from && subjects.contains(&n.subject))
                 .take(2)
                 .cloned()
                 .collect();
@@ -303,9 +329,7 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find(|(n, id)| {
-                    n.seq > after
-                        && id.as_deref() == Some(msg_id)
-                        && subjects.contains(&n.note.subject())
+                    n.seq > after && id.as_deref() == Some(msg_id) && subjects.contains(&n.subject)
                 })
                 .map(|(n, _)| n.seq))
         }
@@ -519,6 +543,50 @@ mod tests {
                     again + 3
                 ),
                 "w1 seq 999: not found: past the hub's 14 days, or not a note to the seat".into(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resend_finds_and_explicitly_skips_protected_builder_and_recovery_notes() {
+        let fake = Fake::default();
+        let w1 = seat("w1");
+        let builder_note = note("builder-lab1", "w1", Kind::Receipt, 10, "20261207T120000Z");
+        let seq_builder = fake.push_on(
+            w1.builder_subject(),
+            builder_note,
+            Some("build-receipt-1-w1"),
+        );
+        let recovery_note = note("coord", "w1", Kind::Receipt, 10, "20261207T120100Z");
+        let seq_recovery = fake.push_on(
+            w1.build_recovery_subject(),
+            recovery_note,
+            Some("build-recovery-1-w1"),
+        );
+        let before = fake.count();
+
+        let (failed, out) = lines(
+            &fake,
+            &args(Some("w1"), &[seq_builder, seq_recovery], None, None),
+        )
+        .await;
+        assert!(!failed);
+        assert_eq!(
+            fake.count(),
+            before,
+            "must never re-publish protected notes"
+        );
+        assert_eq!(
+            out,
+            [
+                format!(
+                    "w1 seq {seq_builder}: skipped: protected builder note on {}; broker redelivery or builder recovery retains authority",
+                    w1.builder_subject()
+                ),
+                format!(
+                    "w1 seq {seq_recovery}: skipped: protected build-recovery note on {}; broker redelivery or coordinator recovery retains authority",
+                    w1.build_recovery_subject()
+                ),
             ]
         );
     }

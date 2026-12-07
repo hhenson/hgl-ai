@@ -49,6 +49,8 @@ impl<B: BusApi> Bridge<B> {
             || note.sender.as_str() == self.cfg.github.controller
             || cfg.operators.contains(&note.sender)
             || cfg.wake.contains(&note.kind)
+            || hgl_ai_proto::build::is_build_address(&note.sender)
+            || hgl_ai_proto::is_protected_build_subject(d.subject())
             || note.body.starts_with("[coord] Escalated to controller:")
         {
             return None;

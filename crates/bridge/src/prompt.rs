@@ -48,6 +48,8 @@ pub struct Context<'a> {
     pub status_post_secs: Option<u64>,
     /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
     pub work: Option<Work<'a>>,
+    /// Resolved build summaries for protected build receipts and coordinator recovery notices.
+    pub resolved_receipts: &'a std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
 }
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
@@ -511,7 +513,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         } else if n.sender.is_screen() {
             s.push_str("From the screen, not a ruling.\n");
         }
-        let rendered = crate::completion::render_receipt(n);
+        let rendered = c
+            .resolved_receipts
+            .get(seq)
+            .map(hgl_ai_proto::render::render)
+            .or_else(|| crate::completion::render_receipt(n));
         s.push_str(&truncate(
             rendered.as_deref().unwrap_or_else(|| n.body.trim_end()),
             budget,
@@ -575,6 +581,13 @@ mod tests {
         }
     }
 
+    fn empty_receipts() -> &'static std::collections::HashMap<u64, hgl_ai_proto::build::Summary> {
+        static EMPTY: std::sync::LazyLock<
+            std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+        > = std::sync::LazyLock::new(std::collections::HashMap::new);
+        &EMPTY
+    }
+
     fn ctx<'a>(t: Option<&'a TaskFile>, s: &'a Seat) -> Context<'a> {
         Context {
             deferred: &[],
@@ -596,6 +609,7 @@ mod tests {
             status_post_secs: None,
             failed_events: &[],
             controller_failed_max: crate::failure::CONTROLLER_BATCH_MAX,
+            resolved_receipts: empty_receipts(),
         }
     }
 

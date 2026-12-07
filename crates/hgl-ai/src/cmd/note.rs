@@ -617,7 +617,13 @@ fn print_peeked(
 ) -> anyhow::Result<()> {
     print_delivery(
         out,
-        &Delivery::detached(n.seq, 1, n.note.clone()),
+        &Delivery::detached_with(
+            n.seq,
+            1,
+            n.subject.clone(),
+            n.msg_id.clone(),
+            n.note.clone(),
+        ),
         json,
         seat,
     )
