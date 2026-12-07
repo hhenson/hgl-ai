@@ -780,7 +780,7 @@ fn slice_2b_modules_read_only_through_the_port() {
         "src/routing/worker.rs",
         "../hgl-ai/src/cmd/bridge.rs",
         "../hgl-ai/src/cmd/tree.rs",
-        "src/forge/tree_state.rs",
+        "../forge/src/forge/tree_state.rs",
     ];
     // Their remaining `repos/` paths are writes, moved by #831.
     let reads_only = [
@@ -821,7 +821,7 @@ fn slice_2b_modules_read_only_through_the_port() {
 fn slice_2d_writers_dispatch_to_each_repositorys_provider() {
     let mut violations = Vec::new();
     let guarded = [
-        "src/forge.rs",
+        "../forge/src/forge.rs",
         "src/batch.rs",
         "src/batch/github.rs",
         "src/pins.rs",
@@ -835,7 +835,7 @@ fn slice_2d_writers_dispatch_to_each_repositorys_provider() {
             if line.contains("require_default_profile") {
                 violations.push(format!("{file}:{}: a default-profile guard", n + 1));
             }
-            if file != "src/forge.rs" && line.contains("git_write_token()") {
+            if file != "../forge/src/forge.rs" && line.contains("git_write_token()") {
                 violations.push(format!("{file}:{}: the executor's push credential", n + 1));
             }
         }

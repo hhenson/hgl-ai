@@ -64,6 +64,7 @@ PAUSED_ATTR = re.compile(r"#\s*\[\s*[^\[\]]*start_paused[^\[\]]*\]")
 CFG_ATTR = re.compile(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
 INNER_ATTR = re.compile(r"#\s*!\s*\[")
 MOD_DECL = re.compile(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;")
+INLINE_MOD = re.compile(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{")
 PATH_ATTR = re.compile(r"#\s*\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*$")
 TEST_BINARY = re.compile(r"crates/[^/]+/tests/[^/]+\.rs$")
 
@@ -262,7 +263,24 @@ def test_texts(root: Path, files: list[str]) -> tuple[dict[str, str], set[str]]:
     return texts, production
 
 
-def test_graph(texts: dict[str, str]) -> dict[str, list[str]]:
+def inline_mod_spans(raw: str) -> list[tuple[int, int, str]]:
+    """Spans `(open_brace, close_brace, dir_segment)` of inline `mod name { ... }` blocks."""
+    code = _literals.rust_code(raw)
+    spans = []
+    for match in INLINE_MOD.finditer(code):
+        opening = match.end() - 1
+        closing = matching_delimiter(code, opening, "{", "}")
+        if closing is not None:
+            line_start = raw.rfind("\n", 0, match.start()) + 1
+            previous = raw[:line_start].rstrip()
+            attr = PATH_ATTR.search(previous[previous.rfind("\n") + 1:])
+            segment = attr.group(1) if attr else match.group(1)
+            spans.append((opening, closing, segment))
+    spans.sort(key=lambda item: item[0])
+    return spans
+
+
+def test_graph(texts: dict[str, str], raw_texts: dict[str, str]) -> dict[str, list[str]]:
     """The unit-tier test module graph: parent file -> module files it declares."""
     graph = defaultdict(list)
     for path, text in texts.items():
@@ -272,16 +290,19 @@ def test_graph(texts: dict[str, str]) -> dict[str, list[str]]:
             base = str(PurePosixPath(path).parent)
         else:
             base = module_dir(path)
+        inline = inline_mod_spans(raw_texts[path])
         for match in MOD_DECL.finditer(text):
             name = match.group(1)
+            enclosing = [mod for start, end, mod in inline if start < match.start() < end]
+            mod_base = os.path.normpath("/".join([base, *enclosing])) if enclosing else base
             line_start = text.rfind("\n", 0, match.start()) + 1
             previous = text[:line_start].rstrip()
             attr = PATH_ATTR.search(previous[previous.rfind("\n") + 1:])
             if attr:
-                parent = PurePosixPath(path).parent
+                parent = PurePosixPath(mod_base) if enclosing else PurePosixPath(path).parent
                 candidates = [os.path.normpath(str(parent / attr.group(1)))]
             else:
-                candidates = [f"{base}/{name}.rs", f"{base}/{name}/mod.rs"]
+                candidates = [f"{mod_base}/{name}.rs", f"{mod_base}/{name}/mod.rs"]
             graph[path].extend(candidates)
     return graph
 
@@ -291,8 +312,17 @@ def unit_test_files(root: Path, files: list[str]) -> dict[str, str]:
     test items, a `tests/` binary, and the module files they declare, with the named
     watchdog bodies blanked. A file behind an integration-only declaration is never
     reached: the declaring item is blanked."""
-    texts, production = test_texts(root, files)
-    graph = test_graph(texts)
+    production = set(production_files(root, files))
+    raw_texts = {
+        path: (root / path).read_bytes().decode("utf-8", errors="replace")
+        for path in files
+    }
+    texts = {}
+    for path, text in raw_texts.items():
+        if path in production:
+            text = mask_outside(text, cfg_spans(text, compiled_under_test))
+        texts[path] = without_integration(text)
+    graph = test_graph(texts, raw_texts)
     present = set(texts)
     compiled = {
         path: text

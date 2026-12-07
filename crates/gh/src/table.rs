@@ -30,7 +30,23 @@ use crate::forge::{Forge, HeadCommit, OpenPullEvidence, Round};
 use crate::{Result, short, state};
 
 #[cfg(test)]
-pub(crate) use crate::forge::github::round::{batch_query, parse_batch, parse_rate};
+pub(crate) use crate::forge::github::round::batch_query;
+
+/// Rows of one batched response, in the order of `repos` then by number, the rate limit,
+/// and the repositories the response had nothing for.
+#[cfg(test)]
+pub fn parse_batch(
+    v: &serde_json::Value,
+    repos: &[String],
+    bot: &str,
+    note_authors: &[String],
+    owner: &str,
+    read: &str,
+) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
+    let round = crate::forge::github::round::parse_round(v, repos)?;
+    let rows = rows(&round, bot, note_authors, owner, read);
+    Ok((rows, round.allowance, round.missing))
+}
 
 /// One row of the table.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -95,14 +95,22 @@ fn classify<'a>(
     bug: bool,
 ) -> (u8, BTreeSet<&'a str>) {
     let paths = || files.iter().flat_map(DiffFileStat::paths);
-    let mut high: BTreeSet<_> = paths()
-        .filter(|path| {
-            rules
-                .tier3_paths
-                .iter()
-                .any(|prefix| path.starts_with(prefix))
-        })
-        .collect();
+    let matches_tier3 = |path: &str| {
+        rules
+            .tier3_paths
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+            || (repo == "hgl-ai"
+                && hgl_ai_config::github::recorded_path_origins(path)
+                    .into_iter()
+                    .any(|origin| {
+                        rules
+                            .tier3_paths
+                            .iter()
+                            .any(|prefix| origin.starts_with(prefix))
+                    }))
+    };
+    let mut high: BTreeSet<_> = paths().filter(|path| matches_tier3(path)).collect();
     if repo == "hgl-ai" {
         high.extend(paths().filter(|path| {
             hgl_ai_config::github::unlisted_sensitive_path(path)
@@ -722,6 +730,102 @@ mod tests {
         assert_eq!(classify(&rules, &[file(path, 99)]), (1, path.into()));
         rules.tier3_paths.push("crates/gh/tests/".into());
         assert_eq!(classify(&rules, &[file(path, 1)]), (3, path.into()));
+    }
+
+    #[test]
+    fn crate6_moved_forge_paths_keep_their_tier_at_destination_alone() {
+        let s = settings();
+        let default_rules = s.gate_rules("hgl-ai");
+
+        // 1. A path that was tier 3 only by the sensitive-crate fallback stays tier 3 at its
+        //    destination with no previous_path; an exception naming the old path is not carried.
+        let moved_fallback = "crates/forge/src/forge/github.rs";
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &default_rules,
+                &[file(moved_fallback, 1)],
+                false,
+                true
+            ),
+            (3, BTreeSet::from([moved_fallback]))
+        );
+        let mut old_exception = default_rules.clone();
+        old_exception
+            .tier3_new_exceptions
+            .push("crates/gh/src/forge/github.rs".into());
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &old_exception,
+                &[file(moved_fallback, 1)],
+                false,
+                true
+            ),
+            (3, BTreeSet::from([moved_fallback]))
+        );
+
+        // 2. A path with a tier3-baseline entry and no tier3_paths match keeps its pre-move tier
+        //    (tier 2 for ordinary changes, tier 1 for a small bug fix).
+        let moved_baseline = "crates/forge/src/exec.rs";
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &default_rules,
+                &[file(moved_baseline, 50)],
+                false,
+                false
+            ),
+            (2, BTreeSet::from([moved_baseline]))
+        );
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &default_rules,
+                &[file(moved_baseline, 5)],
+                false,
+                true
+            ),
+            (1, BTreeSet::from([moved_baseline]))
+        );
+
+        // 3. A fleet's configured tier3_paths that still names the old path classifies the
+        //    destination as tier 3 with no previous_path, even for a baselined or excepted file.
+        let mut legacy_configured = default_rules.clone();
+        legacy_configured.tier3_paths = vec![
+            "crates/gh/src/exec.rs".into(),
+            "crates/gh/src/forge/".into(),
+        ];
+        legacy_configured
+            .tier3_new_exceptions
+            .push(moved_fallback.into());
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &legacy_configured,
+                &[file(moved_baseline, 1)],
+                false,
+                true
+            ),
+            (3, BTreeSet::from([moved_baseline]))
+        );
+        assert_eq!(
+            classify(
+                "hgl-ai",
+                &legacy_configured,
+                &[file(moved_fallback, 1)],
+                false,
+                true
+            ),
+            (3, BTreeSet::from([moved_fallback]))
+        );
+
+        // 4. A brand-new file in crates/forge/ is tier 3 via the sensitive-crate fallback.
+        let brand_new = "crates/forge/src/new_adapter.rs";
+        assert_eq!(
+            classify("hgl-ai", &default_rules, &[file(brand_new, 1)], false, true),
+            (3, BTreeSet::from([brand_new]))
+        );
     }
 
     #[test]

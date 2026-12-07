@@ -1,0 +1,42 @@
+# Recorded pre-move origins of relocated hgl-ai paths (docs/design.md §13, CRATE-6).
+# Columns: <destination_path><TAB><origin_path>. Kept so a fleet's configured
+# `tier3_paths` still naming the old path continues to classify the destination as tier 3.
+crates/forge/src/exec.rs	crates/gh/src/exec.rs
+crates/forge/src/exec/actions.rs	crates/gh/src/exec/actions.rs
+crates/forge/src/exec/conditional.rs	crates/gh/src/exec/conditional.rs
+crates/forge/src/exec/controller_merge.rs	crates/gh/src/exec/controller_merge.rs
+crates/forge/src/exec/test_fake.rs	crates/gh/src/exec.rs
+crates/forge/src/forge.rs	crates/gh/src/forge.rs
+crates/forge/src/forge/backlog.rs	crates/gh/src/forge/backlog.rs
+crates/forge/src/forge/forgejo.rs	crates/gh/src/forge/forgejo.rs
+crates/forge/src/forge/forgejo/findings.rs	crates/gh/src/forge/forgejo/findings.rs
+crates/forge/src/forge/forgejo/fleet.rs	crates/gh/src/forge/forgejo/fleet.rs
+crates/forge/src/forge/forgejo/land.rs	crates/gh/src/forge/forgejo/land.rs
+crates/forge/src/forge/forgejo/numstat.rs	crates/gh/src/forge/forgejo/numstat.rs
+crates/forge/src/forge/forgejo/reads.rs	crates/gh/src/forge/forgejo/reads.rs
+crates/forge/src/forge/forgejo/release_back.rs	crates/gh/src/forge/forgejo/release_back.rs
+crates/forge/src/forge/forgejo/tests.rs	crates/gh/src/forge/forgejo/tests.rs
+crates/forge/src/forge/forgejo/write.rs	crates/gh/src/forge/forgejo/write.rs
+crates/forge/src/forge/git.rs	crates/gh/src/forge/git.rs
+crates/forge/src/forge/github.rs	crates/gh/src/forge/github.rs
+crates/forge/src/forge/github/backlog.rs	crates/gh/src/forge/github/backlog.rs
+crates/forge/src/forge/github/git.rs	crates/gh/src/forge/github/git.rs
+crates/forge/src/forge/github/intake.rs	crates/gh/src/forge/github/intake.rs
+crates/forge/src/forge/github/reads.rs	crates/gh/src/forge/github/reads.rs
+crates/forge/src/forge/github/release_back.rs	crates/gh/src/forge/github/release_back.rs
+crates/forge/src/forge/github/round.rs	crates/gh/src/forge/github/round.rs
+crates/forge/src/forge/github/write.rs	crates/gh/src/forge/github/write.rs
+crates/forge/src/forge/http.rs	crates/gh/src/forge/http.rs
+crates/forge/src/forge/http/scripted.rs	crates/gh/src/forge/http/scripted.rs
+crates/forge/src/forge/http/tests.rs	crates/gh/src/forge/http/tests.rs
+crates/forge/src/forge/http/transport.rs	crates/gh/src/forge/http/transport.rs
+crates/forge/src/forge/intake.rs	crates/gh/src/forge/intake.rs
+crates/forge/src/forge/release_back.rs	crates/gh/src/forge/release_back.rs
+crates/forge/src/forge/tree_state.rs	crates/gh/src/forge/tree_state.rs
+crates/forge/src/forge/tree_state/tests.rs	crates/gh/src/forge/tree_state/tests.rs
+crates/forge/src/forge/types.rs	crates/gh/src/forge/types.rs
+crates/forge/src/forge/version_only.rs	crates/gh/src/forge/version_only.rs
+crates/forge/src/forge/write.rs	crates/gh/src/forge/write.rs
+crates/forge/src/forge/write/conformance.rs	crates/gh/src/forge/write/conformance.rs
+crates/forge/src/guard.rs	crates/gh/src/guard.rs
+crates/forge/src/meter.rs	crates/gh/src/meter.rs

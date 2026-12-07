@@ -169,7 +169,7 @@ fn moved_modules_have_no_gh_args_or_graphql_outside_adapter() {
 /// Acceptance (#829): the port's types carry no GitHub-only notions or hard-coded hosts.
 #[test]
 fn forge_port_carries_no_github_only_notions() {
-    let port = non_test_source("src/forge.rs");
+    let port = non_test_source("../forge/src/forge.rs");
     for forbidden in [
         "node_id",
         "endCursor",
@@ -181,7 +181,7 @@ fn forge_port_carries_no_github_only_notions() {
     ] {
         assert!(
             !port.contains(forbidden),
-            "src/forge.rs must not contain GitHub-only notion `{forbidden}`"
+            "crates/forge/src/forge.rs must not contain GitHub-only notion `{forbidden}`"
         );
     }
 }

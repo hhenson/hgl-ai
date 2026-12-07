@@ -228,7 +228,7 @@ pub enum Need {
     ReceiptCarry,
 }
 
-pub(crate) const RECEIPT_CARRY_REPO: &str = "hgl-ai";
+pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
 
 /// The controller's options for the requested head.
 #[derive(Debug, Clone, Copy, Default)]
