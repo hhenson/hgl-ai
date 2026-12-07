@@ -27,10 +27,7 @@ ARG UBUNTU_SNAPSHOT
 ARG BUILD_PACKAGES
 RUN sh /usr/local/bin/apt-install "$UBUNTU_SNAPSHOT" $BUILD_PACKAGES && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY crates crates
-COPY skill skill
-COPY packaging packaging
+COPY . .
 RUN set -eu; target="$(uname -m)-unknown-linux-musl"; \
     rustup target add "$target"; \
     env "CC_$(echo "$target" | tr - _)=musl-gcc" cargo build --release --locked -p hgl-ai --target "$target"; \
