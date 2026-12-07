@@ -199,6 +199,9 @@ impl TurnContext {
             .boxed()
             .await
             .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
+        if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
+            bus.publish_event_best_effort(event).boxed().await;
+        }
         Ok(Sent {
             seq: receipt.seq,
             duplicate: receipt.duplicate,
@@ -637,8 +640,22 @@ mod tests {
         let sent_notes = f.bus.sent();
         assert_eq!(sent_notes.len(), 1);
         assert_eq!(sent_notes[0], sent.note);
+        assert_eq!(
+            f.bus.events_published(),
+            [hgl_ai_proto::Event::for_note(&sent.note).unwrap()]
+        );
         assert!(sent.stamped().contains("demo#1 head="));
         assert!(sent.stamped().contains("main="));
+    }
+
+    #[tokio::test]
+    async fn an_event_publish_failure_does_not_undo_an_acknowledged_ready() {
+        let f = fixture();
+        f.bus.fail_event_publishes(1);
+        let ctx = context(&f, Some(task_file(false, &f.branch, None, &f.head)));
+        let sent = ctx.send(&f.bus, ready_draft()).await.unwrap();
+        assert_eq!(f.bus.sent(), [sent.note]);
+        assert!(f.bus.events_published().is_empty());
     }
 
     #[tokio::test]

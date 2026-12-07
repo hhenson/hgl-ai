@@ -1740,13 +1740,24 @@ fn a_taskless_batch_receipt_runs_the_documented_command() {
     });
 
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let notes = rt.block_on(async {
+    let (notes, receipt_events) = rt.block_on(async {
         let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
             .await
             .unwrap();
-        bus.read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
+        let notes = bus
+            .read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
             .await
-            .unwrap()
+            .unwrap();
+        let receipt_events = bus
+            .history(
+                hgl_ai_proto::STREAM_EVENTS,
+                &hgl_ai_proto::EventKind::Receipt.subject(),
+                chrono::DateTime::UNIX_EPOCH,
+                20,
+            )
+            .await
+            .unwrap();
+        (notes, receipt_events)
     });
     let sent = notes
         .iter()
@@ -1757,6 +1768,11 @@ fn a_taskless_batch_receipt_runs_the_documented_command() {
     assert_eq!(sent.note.repo.as_deref(), Some("demo"));
     assert_eq!(sent.note.issue, 8);
     assert_eq!(sent.note.head.as_deref(), Some(tip.as_str()));
+    assert_eq!(receipt_events.len(), 1, "exactly one Receipt sidecar");
+    assert_eq!(
+        serde_json::from_slice::<hgl_ai_proto::Event>(&receipt_events[0].payload).unwrap(),
+        hgl_ai_proto::Event::for_note(&sent.note).unwrap()
+    );
     // The controller's intake binds the batch receipt to the draft PR and the tip.
     let bound = hgl_ai_gh::state::routed_batch_receipt(&cfg.github.owner, &sent.note, 8)
         .unwrap_or_else(|| {
