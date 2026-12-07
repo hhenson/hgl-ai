@@ -1422,7 +1422,8 @@ time = "2m"
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pr_gate_builds_skip_main_release_only_steps_while_main_runs_them() {
     use hgl_ai_proto::build::{
-        StepSelection, StepStatus, VerdictValue, VerdictWord, full_verdict_key, new_build_id,
+        StepSelection, StepStatus, TriggerSkip, VerdictValue, VerdictWord, full_verdict_key,
+        new_build_id,
     };
 
     let Some(r) = Rig::start().await else { return };
@@ -1451,7 +1452,8 @@ time = "2m"
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
     assert_eq!(musl.status, StepStatus::Skipped);
-    assert_eq!(musl.selection, Some(StepSelection::MainReleaseOnly));
+    assert_eq!(musl.selection, None);
+    assert_eq!(musl.trigger_skip, Some(TriggerSkip::MainReleaseOnly));
     assert!(hgl_ai_build::summary::render(&s).contains("(main/release only)"));
 
     // Full PR gate build: still skips package-musl, while recording scope=full.
@@ -1462,7 +1464,8 @@ time = "2m"
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
     assert_eq!(musl.status, StepStatus::Skipped);
-    assert_eq!(musl.selection, Some(StepSelection::MainReleaseOnly));
+    assert_eq!(musl.selection, None);
+    assert_eq!(musl.trigger_skip, Some(TriggerSkip::MainReleaseOnly));
     assert!(
         s.ran_full(),
         "main/release-only skip does not void full PR scope"

@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepSelection, StepStatus, StepSummary,
-    Summary, Tests,
+    BUILD_VERSION, BuildStatus, NotRunCause, Platform, StepStatus, StepSummary, Summary, Tests,
 };
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
@@ -369,16 +368,14 @@ pub fn drive(
     let planned = selection::plan(exec, ws, plan, &opts.trigger);
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
-    let runs_a_step = planned
-        .iter()
-        .any(|(_, sel)| !sel.is_some_and(StepSelection::is_skipped));
+    let runs_a_step = planned.iter().any(|(_, p)| !p.is_skipped());
     // The recipe sources a step that runs needs (hgl-ai#636).
     let sources: Vec<_> = recipe
         .sources
         .iter()
         .filter(|src| {
-            planned.iter().any(|(step, sel)| {
-                !sel.is_some_and(StepSelection::is_skipped)
+            planned.iter().any(|(step, p)| {
+                !p.is_skipped()
                     && step
                         .needs()
                         .iter()
@@ -409,7 +406,7 @@ pub fn drive(
             unreachable: false,
         };
     }
-    for (step, selection) in planned {
+    for (step, step_plan) in planned {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
             st.status = StepStatus::Stopped;
@@ -417,8 +414,9 @@ pub fn drive(
             s.steps.push(st);
             continue;
         }
-        st.selection = selection;
-        if selection.is_some_and(StepSelection::is_skipped) {
+        st.selection = step_plan.selection;
+        st.trigger_skip = step_plan.trigger_skip;
+        if step_plan.is_skipped() {
             st.status = StepStatus::Skipped;
             s.steps.push(st);
             continue;
@@ -745,7 +743,7 @@ platforms = ["linux", "macos"]
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        use hgl_ai_proto::build::{BuildStatus, StepSelection, StepStatus};
+        use hgl_ai_proto::build::{BuildStatus, StepStatus, TriggerSkip, VerdictValue};
 
         use super::{Meta, Options, Trigger};
         use crate::exec::{
@@ -885,9 +883,10 @@ needs = ["tool:musl-gcc"]
         assert_eq!(pr.summary.status, BuildStatus::Pass);
         assert_eq!(pr.summary.steps[0].status, StepStatus::Pass);
         assert_eq!(pr.summary.steps[1].status, StepStatus::Skipped);
+        assert_eq!(pr.summary.steps[1].selection, None);
         assert_eq!(
-            pr.summary.steps[1].selection,
-            Some(StepSelection::MainReleaseOnly)
+            pr.summary.steps[1].trigger_skip,
+            Some(TriggerSkip::MainReleaseOnly)
         );
         let text = crate::summary::render(&pr.summary);
         assert!(
@@ -917,5 +916,59 @@ needs = ["tool:musl-gcc"]
         assert_eq!(exec.0.load(Ordering::SeqCst), 3);
         assert_eq!(main.summary.status, BuildStatus::Pass);
         assert_eq!(main.summary.steps[1].status, StepStatus::Pass);
+
+        // Regression (hgl-ai#1385): a selected downstream step that is skipped because its
+        // trigger-excluded prerequisite did not run must NOT count as ran_full() / scope=full,
+        // and the verdict must list both skipped steps.
+        let dep_recipe = Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "musl"
+run = "true"
+on = ["main", "release"]
+[[step]]
+name = "package-check"
+run = "true"
+needs = ["step:musl"]
+"#,
+        )
+        .unwrap();
+        let dep_meta = Meta {
+            head: Some("a".repeat(40)),
+            base_sha: Some("b".repeat(40)),
+            ..meta
+        };
+        let dep = super::drive(
+            &exec,
+            &ws,
+            &dep_recipe,
+            &dep_meta,
+            &pr_opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        assert_eq!(dep.summary.status, BuildStatus::Pass);
+        assert_eq!(dep.summary.steps[0].status, StepStatus::Skipped);
+        assert_eq!(
+            dep.summary.steps[0].trigger_skip,
+            Some(TriggerSkip::MainReleaseOnly)
+        );
+        assert_eq!(dep.summary.steps[1].status, StepStatus::Skipped);
+        assert_eq!(dep.summary.steps[1].trigger_skip, None);
+        assert_eq!(
+            dep.summary.steps[1].reason.as_deref(),
+            Some("needs step musl, which did not pass")
+        );
+        assert!(
+            !dep.summary.ran_full(),
+            "dependent skipped step must not produce scope=full"
+        );
+        let verdict = VerdictValue::of(&dep.summary).unwrap();
+        assert!(!verdict.full);
+        assert_eq!(
+            verdict.reason.as_deref(),
+            Some("skipped: musl, package-check")
+        );
     }
 }

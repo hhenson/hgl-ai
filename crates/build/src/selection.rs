@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use hgl_ai_proto::build::StepSelection as Selection;
+use hgl_ai_proto::build::{StepSelection as Selection, TriggerSkip};
 use hgl_ai_proto::check_head;
 
 use crate::exec::{Executor, Workspace};
@@ -24,6 +24,18 @@ pub enum Trigger {
     Nightly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StepPlan {
+    pub selection: Option<Selection>,
+    pub trigger_skip: Option<TriggerSkip>,
+}
+
+impl StepPlan {
+    pub(crate) fn is_skipped(self) -> bool {
+        self.trigger_skip.is_some() || self.selection == Some(Selection::Unrelated)
+    }
+}
+
 fn trigger_matches(on: &[StepTrigger], trigger: &Trigger) -> bool {
     on.iter().any(|t| {
         matches!(
@@ -37,7 +49,7 @@ fn trigger_matches(on: &[StepTrigger], trigger: &Trigger) -> bool {
     })
 }
 
-fn trigger_skip_selection(on: &[StepTrigger]) -> Selection {
+fn trigger_skip_reason(on: &[StepTrigger]) -> TriggerSkip {
     let has_main = on.contains(&StepTrigger::Main);
     let has_release = on.contains(&StepTrigger::Release);
     let only_main_release = on
@@ -45,13 +57,13 @@ fn trigger_skip_selection(on: &[StepTrigger]) -> Selection {
         .all(|t| matches!(t, StepTrigger::Main | StepTrigger::Release));
     if only_main_release {
         match (has_main, has_release) {
-            (true, true) => Selection::MainReleaseOnly,
-            (true, false) => Selection::MainOnly,
-            (false, true) => Selection::ReleaseOnly,
-            (false, false) => Selection::TriggerMismatch,
+            (true, true) => TriggerSkip::MainReleaseOnly,
+            (true, false) => TriggerSkip::MainOnly,
+            (false, true) => TriggerSkip::ReleaseOnly,
+            (false, false) => TriggerSkip::TriggerMismatch,
         }
     } else {
-        Selection::TriggerMismatch
+        TriggerSkip::TriggerMismatch
     }
 }
 
@@ -131,9 +143,12 @@ pub(crate) fn plan<'a>(
     ws: &Workspace,
     steps: Vec<&'a Step>,
     trigger: &Trigger,
-) -> Vec<(&'a Step, Option<Selection>)> {
+) -> Vec<(&'a Step, StepPlan)> {
     if steps.iter().all(|s| s.paths.is_none() && s.on.is_none()) {
-        return steps.into_iter().map(|step| (step, None)).collect();
+        return steps
+            .into_iter()
+            .map(|step| (step, StepPlan::default()))
+            .collect();
     }
     let comparison = match trigger {
         Trigger::PullRequest {
@@ -152,29 +167,36 @@ pub(crate) fn plan<'a>(
     let mut needed = BTreeSet::new();
     let mut plan = Vec::with_capacity(steps.len());
     for step in steps.into_iter().rev() {
-        let mut selected = if let Some(on) = &step.on
+        let mut planned = if let Some(on) = &step.on
             && !trigger_matches(on, trigger)
         {
-            Some(trigger_skip_selection(on))
+            StepPlan {
+                selection: None,
+                trigger_skip: Some(trigger_skip_reason(on)),
+            }
         } else {
-            step.paths.as_ref().map(|paths| match trigger {
+            let selection = step.paths.as_ref().map(|paths| match trigger {
                 Trigger::PullRequest { full: false, .. } => compare(exec, ws, comparison, paths),
                 Trigger::Full | Trigger::PullRequest { full: true, .. } => Selection::Full,
                 Trigger::ReleaseTag => Selection::ReleaseTag,
                 Trigger::WorkflowDispatch => Selection::WorkflowDispatch,
                 Trigger::Nightly => Selection::Nightly,
-            })
+            });
+            StepPlan {
+                selection,
+                trigger_skip: None,
+            }
         };
-        if selected == Some(Selection::Unrelated) && needed.contains(&step.name) {
-            selected = Some(Selection::Required);
+        if planned.selection == Some(Selection::Unrelated) && needed.contains(&step.name) {
+            planned.selection = Some(Selection::Required);
         }
-        if !selected.is_some_and(Selection::is_skipped) {
+        if !planned.is_skipped() {
             needed.extend(step.needs().into_iter().filter_map(|need| match need {
                 Need::Step(dep) => Some(dep),
                 _ => None,
             }));
         }
-        plan.push((step, selected));
+        plan.push((step, planned));
     }
     plan.reverse();
     plan
@@ -338,6 +360,15 @@ paths = ["crates/**"]
         let base = "a".repeat(40);
         let exec = FakeExec { diff_changed: true };
 
+        let skip = |reason| StepPlan {
+            selection: None,
+            trigger_skip: Some(reason),
+        };
+        let sel = |selection| StepPlan {
+            selection: Some(selection),
+            trigger_skip: None,
+        };
+
         // PR gate build (paths match crates/**): musl, main-only, release-only are skipped by trigger.
         let pr = plan(
             &exec,
@@ -348,11 +379,11 @@ paths = ["crates/**"]
                 full: false,
             },
         );
-        assert_eq!(pr[0].1, Some(Selection::Matched));
-        assert_eq!(pr[1].1, Some(Selection::MainReleaseOnly));
-        assert_eq!(pr[2].1, Some(Selection::MainOnly));
-        assert_eq!(pr[3].1, Some(Selection::ReleaseOnly));
-        assert_eq!(pr[4].1, Some(Selection::Matched));
+        assert_eq!(pr[0].1, sel(Selection::Matched));
+        assert_eq!(pr[1].1, skip(TriggerSkip::MainReleaseOnly));
+        assert_eq!(pr[2].1, skip(TriggerSkip::MainOnly));
+        assert_eq!(pr[3].1, skip(TriggerSkip::ReleaseOnly));
+        assert_eq!(pr[4].1, sel(Selection::Matched));
 
         // Full PR gate build: still skips main/release-only steps, while unit gets Full.
         let full_pr = plan(
@@ -364,24 +395,24 @@ paths = ["crates/**"]
                 full: true,
             },
         );
-        assert_eq!(full_pr[1].1, Some(Selection::MainReleaseOnly));
-        assert_eq!(full_pr[2].1, Some(Selection::MainOnly));
-        assert_eq!(full_pr[3].1, Some(Selection::ReleaseOnly));
-        assert_eq!(full_pr[4].1, Some(Selection::Full));
+        assert_eq!(full_pr[1].1, skip(TriggerSkip::MainReleaseOnly));
+        assert_eq!(full_pr[2].1, skip(TriggerSkip::MainOnly));
+        assert_eq!(full_pr[3].1, skip(TriggerSkip::ReleaseOnly));
+        assert_eq!(full_pr[4].1, sel(Selection::Full));
 
         // Main build (Trigger::Full): musl and main-only run; release-only is skipped.
         let main = plan(&exec, &ws(), steps.clone(), &Trigger::Full);
-        assert_eq!(main[1].1, Some(Selection::Full));
-        assert_eq!(main[2].1, None);
-        assert_eq!(main[3].1, Some(Selection::ReleaseOnly));
-        assert_eq!(main[4].1, Some(Selection::Full));
+        assert_eq!(main[1].1, sel(Selection::Full));
+        assert_eq!(main[2].1, StepPlan::default());
+        assert_eq!(main[3].1, skip(TriggerSkip::ReleaseOnly));
+        assert_eq!(main[4].1, sel(Selection::Full));
 
         // Release build: musl and release-only run; main-only is skipped.
         let rel = plan(&exec, &ws(), steps, &Trigger::ReleaseTag);
-        assert_eq!(rel[1].1, Some(Selection::ReleaseTag));
-        assert_eq!(rel[2].1, Some(Selection::MainOnly));
-        assert_eq!(rel[3].1, None);
-        assert_eq!(rel[4].1, Some(Selection::ReleaseTag));
+        assert_eq!(rel[1].1, sel(Selection::ReleaseTag));
+        assert_eq!(rel[2].1, skip(TriggerSkip::MainOnly));
+        assert_eq!(rel[3].1, StepPlan::default());
+        assert_eq!(rel[4].1, sel(Selection::ReleaseTag));
     }
 
     #[test]
@@ -417,10 +448,22 @@ needs = ["step:musl"]
                 full: false,
             },
         );
-        // `musl` stays MainReleaseOnly even though `downstream` needs it, and `prep` stays
+        // `musl` stays trigger-skipped even though `downstream` needs it, and `prep` stays
         // `Unrelated` because `musl` was skipped by trigger.
-        assert_eq!(planned[0].1, Some(Selection::Unrelated));
-        assert_eq!(planned[1].1, Some(Selection::MainReleaseOnly));
-        assert_eq!(planned[2].1, None);
+        assert_eq!(
+            planned[0].1,
+            StepPlan {
+                selection: Some(Selection::Unrelated),
+                trigger_skip: None
+            }
+        );
+        assert_eq!(
+            planned[1].1,
+            StepPlan {
+                selection: None,
+                trigger_skip: Some(TriggerSkip::MainReleaseOnly)
+            }
+        );
+        assert_eq!(planned[2].1, StepPlan::default());
     }
 }

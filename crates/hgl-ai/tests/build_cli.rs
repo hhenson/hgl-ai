@@ -1756,9 +1756,13 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             .find(|s| s["name"] == "package-x86_64-unknown-linux-musl")
             .unwrap();
         assert_eq!(package["status"], "skipped", "{path} package step");
+        assert!(
+            package.get("selection").is_none(),
+            "{path} package selection should stay omitted for older readers: {package}"
+        );
         assert_eq!(
-            package["selection"], "main-release-only",
-            "{path} package selection"
+            package["trigger_skip"], "main-release-only",
+            "{path} package trigger_skip"
         );
         let guard = steps
             .iter()

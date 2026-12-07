@@ -2013,8 +2013,10 @@ async fn execute_job(
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
-            // A PR build skips main/release-only steps even when `full` asks for every
-            // PR-applicable step without path filtering (hgl-ai#1385).
+            // Remote builder jobs carry no external workflow event or tag trigger, so they
+            // classify as PR (`verdict`, `issue > 0`, or `base`) or `main` (`Trigger::Full`).
+            // A full PR verdict still skips main/release-only steps while running every
+            // PR-applicable step regardless of changed paths (hgl-ai#1385).
             trigger: if is_pr {
                 driver::Trigger::PullRequest {
                     base: ws.base_sha.clone(),

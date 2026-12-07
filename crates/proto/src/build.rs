@@ -125,7 +125,7 @@ impl StepStatus {
     }
 }
 
-/// Why a step with a path or trigger filter was selected or skipped.
+/// Why a step with a path filter was selected or skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StepSelection {
@@ -137,10 +137,6 @@ pub enum StepSelection {
     ReleaseTag,
     WorkflowDispatch,
     Nightly,
-    MainOnly,
-    ReleaseOnly,
-    MainReleaseOnly,
-    TriggerMismatch,
 }
 
 impl StepSelection {
@@ -154,24 +150,29 @@ impl StepSelection {
             Self::ReleaseTag => "release tag",
             Self::WorkflowDispatch => "workflow dispatch",
             Self::Nightly => "nightly build",
+        }
+    }
+}
+
+/// Why a step with a trigger selector (`on`) was skipped (hgl-ai#1385).
+/// Stored separately from [`StepSelection`] so older summary readers ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TriggerSkip {
+    MainOnly,
+    ReleaseOnly,
+    MainReleaseOnly,
+    TriggerMismatch,
+}
+
+impl TriggerSkip {
+    pub fn reason(self) -> &'static str {
+        match self {
             Self::MainOnly => "main only",
             Self::ReleaseOnly => "release only",
             Self::MainReleaseOnly => "main/release only",
             Self::TriggerMismatch => "not selected for this trigger",
         }
-    }
-
-    /// Whether the step was omitted because its trigger selector (`on`) did not match.
-    pub fn is_trigger_excluded(self) -> bool {
-        matches!(
-            self,
-            Self::MainOnly | Self::ReleaseOnly | Self::MainReleaseOnly | Self::TriggerMismatch
-        )
-    }
-
-    /// Whether the step was skipped by path or trigger selection.
-    pub fn is_skipped(self) -> bool {
-        self == Self::Unrelated || self.is_trigger_excluded()
     }
 }
 
@@ -204,6 +205,9 @@ pub struct StepSummary {
     /// Why the path policy selected or omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<StepSelection>,
+    /// Why the trigger selector (`on`) omitted this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_skip: Option<TriggerSkip>,
     /// The step's log (stdout and stderr together), which byte ranges refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
@@ -232,6 +236,7 @@ impl StepSummary {
             limit: None,
             reason: None,
             selection: None,
+            trigger_skip: None,
             log: None,
             log_bytes: 0,
             errors: 0,
@@ -397,12 +402,16 @@ pub struct Summary {
 
 impl Summary {
     /// Every applicable step ran as part of a full build: none was chosen or left out by
-    /// its path filter (hgl-ai#1073). Steps excluded by a trigger selector (`on`) are not
-    /// part of the trigger's applicable set (hgl-ai#1385).
+    /// its path filter (hgl-ai#1073), and no non-trigger-excluded step was skipped
+    /// (hgl-ai#1385).
     pub fn ran_full(&self) -> bool {
         self.steps.iter().all(|st| {
-            st.selection
-                .is_none_or(|x| x == StepSelection::Full || x.is_trigger_excluded())
+            if st.trigger_skip.is_some() {
+                st.status == StepStatus::Skipped && st.selection.is_none()
+            } else {
+                st.selection.is_none_or(|x| x == StepSelection::Full)
+                    && st.status != StepStatus::Skipped
+            }
         })
     }
 
@@ -1761,20 +1770,26 @@ mod tests {
             s.steps[1].selection = Some(chosen);
             assert!(!s.ran_full(), "{chosen:?}");
         }
-        for excluded in [
-            StepSelection::MainOnly,
-            StepSelection::ReleaseOnly,
-            StepSelection::MainReleaseOnly,
-            StepSelection::TriggerMismatch,
+        s.steps[1].selection = None;
+        for skip in [
+            TriggerSkip::MainOnly,
+            TriggerSkip::ReleaseOnly,
+            TriggerSkip::MainReleaseOnly,
+            TriggerSkip::TriggerMismatch,
         ] {
-            s.steps[1].selection = Some(excluded);
-            assert!(s.ran_full(), "{excluded:?}");
-            assert!(excluded.is_trigger_excluded());
-            assert!(excluded.is_skipped());
+            s.steps[1].status = StepStatus::Skipped;
+            s.steps[1].trigger_skip = Some(skip);
+            assert!(s.ran_full(), "{skip:?}");
         }
-        assert_eq!(StepSelection::MainReleaseOnly.reason(), "main/release only");
+        // A non-trigger-excluded step that was skipped (e.g. needs a trigger-excluded step)
+        // must not count as full.
+        s.steps[1].trigger_skip = None;
+        s.steps[1].status = StepStatus::Skipped;
+        assert!(!s.ran_full());
+
+        assert_eq!(TriggerSkip::MainReleaseOnly.reason(), "main/release only");
         assert_eq!(
-            serde_json::to_string(&StepSelection::MainReleaseOnly).unwrap(),
+            serde_json::to_string(&TriggerSkip::MainReleaseOnly).unwrap(),
             "\"main-release-only\""
         );
     }
