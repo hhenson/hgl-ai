@@ -255,6 +255,9 @@ crates/proto/src/kinds.rs	controller	1	protocol	controller is a protocol role or
 crates/proto/src/kinds.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/proto/src/kinds.rs; only routing identities are deployment settings
 crates/release/src/bump/execute.rs	users.noreply.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/release/src/tap.rs	github.com	2	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/seatbelt/src/deps.rs	github.com	2	provenance	Cargo's fixed crates.io index identity determines its cache directory; it is not a fleet endpoint
+crates/seatbelt/src/deps.rs	index.crates.io	1	provenance	Cargo's fixed crates.io sparse index identity determines its cache directory; it is not a fleet endpoint
+crates/seatbelt/src/deps.rs	rust-lang	1	provenance	Cargo's fixed crates.io index owner determines its cache directory; it is not a fleet endpoint
 crates/seatbelt/src/fetch_env.rs	~/.rustup	1	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
 crates/seatbelt/src/lib.rs	.cache/hgl-ai	2	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
 crates/seatbelt/src/lib.rs	/Library/LaunchDaemons/io.github.hhenson.hgl-ai.{role}.plist	1	deployment	Sandbox probe target or runtime path moves to the resolved egress/install profile (#851/#854)
