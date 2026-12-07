@@ -58,12 +58,11 @@ impl Bus {
                         && let Some(old_at) = parse_stamp(&old.observed_at)
                         && Some(old_at) >= new_at
                     {
-                        if Some(old_at) == new_at {
-                            if !self.usage_in_history(&old).await? {
-                                // The history missed it (a stop between the two writes):
-                                // send the held record now.
-                                self.usage_history(&old, e.value.to_vec()).await?;
-                            }
+                        if Some(old_at) == new_at && !self.usage_in_history(&old).await? {
+                            // The history missed it (a stop between the two writes):
+                            // send the held record and its event now. A stale poll whose
+                            // history is intact publishes nothing, even past dedup windows.
+                            self.usage_history(&old, e.value.to_vec()).await?;
                             self.publish_hub_event_best_effort(&hgl_ai_proto::Event::for_usage(
                                 &old,
                             ))

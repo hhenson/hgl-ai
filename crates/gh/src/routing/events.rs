@@ -24,7 +24,7 @@ fn decision_event(event: &RoutingEvent) -> hgl_ai_proto::Event {
         hgl_ai_proto::EventKind::DecisionRouting,
     );
     sidecar.repo = Some(event.task.repo.clone());
-    sidecar.task = Some(hgl_ai_proto::EventTask {
+    sidecar.task = (event.task.issue > 0).then(|| hgl_ai_proto::EventTask {
         repo: event.task.repo.clone(),
         issue: event.task.issue,
     });
@@ -189,5 +189,15 @@ mod tests {
         assert_eq!(event.task.as_ref().unwrap().issue, 365);
         assert!(!serde_json::to_string(&event).unwrap().contains("r1"));
         event.check().unwrap();
+
+        let without_issue = decision_event(&RoutingEvent {
+            task: TaskKey {
+                repo: "hgl-ai".into(),
+                issue: 0,
+            },
+            ..decision
+        });
+        assert_eq!(without_issue.task, None);
+        without_issue.check().unwrap();
     }
 }

@@ -1089,9 +1089,9 @@ mod tests {
         assert!(!writes(Role::Controller).iter().any(
             |s| s.contains("inbox.release") || s.contains("recipe.>") && !s.contains("review-")
         ));
-        // Turn records are the bridge's (the seat and lander columns), and the seat's
-        // event kinds the seats' alone: the coordinator and builder columns publish
-        // neither in the access table.
+        // Turn records are the bridge's (the seat and lander columns). Coordinators and
+        // builders share only the events their owner questions, usage and build recovery
+        // paths publish.
         let mut coord: Vec<String> = writes(Role::Seat)
             .into_iter()
             .filter(|s| s != "hgl.turns.record.>" && !s.starts_with("hgl.events."))
@@ -1102,20 +1102,29 @@ mod tests {
         coord.insert(9, "$KV.HGL_STATE.authors.>".into());
         coord.insert(10, "$KV.HGL_STATE.forge.findings.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
-        // The watcher's stall and the routing decisions (coordinator.md).
-        let at = coord.iter().position(|s| s == "hgl.notes.*").unwrap();
-        coord.insert(at, "hgl.events.decision-routing".into());
-        coord.insert(at + 1, "hgl.events.stall".into());
+        // The watcher's stall, routing decisions, owner questions, usage and expiry NotRun.
+        coord.extend([
+            "hgl.events.decision-routing".into(),
+            "hgl.events.not-run".into(),
+            "hgl.events.question".into(),
+            "hgl.events.stall".into(),
+            "hgl.events.usage".into(),
+        ]);
+        coord.sort();
         assert_eq!(writes(Role::Coord), coord);
         let mut builder: Vec<String> = writes(Role::Seat)
             .into_iter()
             .filter(|s| s != "hgl.turns.record.>" && !s.starts_with("hgl.events."))
             .collect();
         builder.insert(8, "$KV.HGL_VERDICTS.>".into());
-        // Only a builder publishes a build's verdict and its not-run (BUILD-15).
-        let at = builder.iter().position(|s| s == "hgl.notes.*").unwrap();
-        builder.insert(at, "hgl.events.not-run".into());
-        builder.insert(at + 1, "hgl.events.verdict".into());
+        // A builder's verdict and not-run, plus its owner questions and host usage.
+        builder.extend([
+            "hgl.events.not-run".into(),
+            "hgl.events.question".into(),
+            "hgl.events.usage".into(),
+            "hgl.events.verdict".into(),
+        ]);
+        builder.sort();
         assert_eq!(writes(Role::Builder), builder);
         assert_eq!(
             writes(Role::Console),
@@ -1790,7 +1799,10 @@ mod tests {
                     role_services(role).iter().any(|s| s.subject == subject),
                     role == *publisher
                         || (*publisher == Role::Seat
-                            && matches!(role, Role::Lander | Role::Controller)),
+                            && matches!(role, Role::Lander | Role::Controller))
+                        || (matches!(kind, EventKind::Question | EventKind::Usage)
+                            && matches!(role, Role::Coord | Role::Builder))
+                        || (*kind == EventKind::NotRun && role == Role::Coord),
                     "{role} on {subject}",
                 );
             }

@@ -1277,7 +1277,9 @@ durables only. `hgl-ai event tail [--kind K]` reads the newest events.
 
 E2 (hgl-ai#1007) publishes the event after its existing note or usage record is confirmed.
 The note path stays authoritative: a failed event publish is counted and alerted, never
-returned as the note's failure. Stable ids deduplicate retries.
+returned as the note's failure. Stable ids deduplicate retries. Merge and build event ids
+name no recipient: all landed notes share one merge event, and reply/notify receipts share
+one build event.
 
 ```json
 {
@@ -1349,9 +1351,11 @@ returned as the note's failure. Stable ids deduplicate retries.
   consumers by `schedule list`, the console `/schedules` tab, `doctor` and the watcher.
 - Who may publish each kind is a row per kind per hub role in the access table: a
   seat (or its run) publishes `ready`, `receipt`, `blocked`, `question`, `failed`,
-  `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; only a builder
-  `verdict` and `not-run`; the coordinator `stall` and `decision-routing`; the
-  controller `decision-controller`; the lander `gate` and, until A1, `merged`; only the
+  `soft-limit`, `allowance-spent`, `run`, `usage` and `escaped`; coordinators and
+  builders also publish `question` and `usage`; a builder publishes `verdict` and
+  `not-run`, and a coordinator may publish expiry `not-run`; the coordinator `stall`
+  and `decision-routing`; the controller `decision-controller`; the lander `gate`
+  and, until A1, `merged`; only the
   scheduler `tick`; only the console or the operator an owner's `decision-owner`. The
   forge's own kinds have no publisher yet (the forge adaptor, A1). The rows bind once
   the hub's per-role accounts are cut over.

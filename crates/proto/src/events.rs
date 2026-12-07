@@ -319,7 +319,8 @@ impl Event {
     }
 
     /// The receiver-less event published beside today's note. Its id is the note's stable
-    /// message id, so resending or routing the same note cannot duplicate the event.
+    /// message id, so resending or routing the same note cannot duplicate the event. A merge
+    /// instead keys its id to the repository, PR and merge commit, never a recipient or tree.
     pub fn for_note(note: &Note) -> Option<Event> {
         let kind = match note.kind {
             Kind::Ready => EventKind::Ready,
@@ -328,12 +329,21 @@ impl Event {
             Kind::Landed => EventKind::Merged,
             _ => return None,
         };
-        let mut event = Event::new(
-            note.msg_id(),
-            note.created_at.clone(),
-            note.sender.to_string(),
-            kind,
-        );
+        let id = if note.kind == Kind::Landed {
+            let key = format!(
+                "{}\0{}\0{}",
+                note.repo.as_deref().unwrap_or(""),
+                note.pr.unwrap_or(0),
+                note.base.as_deref().unwrap_or("")
+            );
+            format!(
+                "merged-{}",
+                &hex::encode(Sha256::digest(key.as_bytes()))[..24]
+            )
+        } else {
+            note.msg_id()
+        };
+        let mut event = Event::new(id, note.created_at.clone(), note.sender.to_string(), kind);
         event.repo = note.repo.clone();
         event.commit = note.head.clone();
         event.pr = match note.kind {
@@ -841,7 +851,11 @@ mod tests {
             note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
             note.pr = (note_kind == Kind::Landed).then_some(365);
             let event = Event::for_note(&note).unwrap();
-            assert_eq!(event.id, note.msg_id());
+            if note_kind == Kind::Landed {
+                assert_ne!(event.id, note.msg_id());
+            } else {
+                assert_eq!(event.id, note.msg_id());
+            }
             assert_eq!(event.at, note.created_at);
             assert_eq!(event.by, note.sender.as_str());
             assert_eq!(event.kind, event_kind);
@@ -861,9 +875,16 @@ mod tests {
         landed.issue = 1007;
         landed.pr = Some(365);
         landed.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
+        landed.base = Some("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a".into());
         let event = Event::for_note(&landed).unwrap();
         assert_eq!(event.pr, Some(365));
-        assert_eq!(event.task.unwrap().issue, 1007);
+        assert_eq!(event.task.as_ref().unwrap().issue, 1007);
+        let mut other_recipient = landed.clone();
+        other_recipient.recipient = Seat::new("w5").unwrap();
+        assert_eq!(event.id, Event::for_note(&other_recipient).unwrap().id);
+        let mut review_cleanup = landed.clone();
+        review_cleanup.issue = 365;
+        assert_eq!(event.id, Event::for_note(&review_cleanup).unwrap().id);
 
         let mut ready = Note::new(
             Seat::new("w5").unwrap(),

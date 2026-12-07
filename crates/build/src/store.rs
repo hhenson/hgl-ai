@@ -763,8 +763,8 @@ pub fn receipt_body(s: &Summary) -> String {
     }
 }
 
-/// Send the receipt of `s` from `from` to `to`. A summary without a full head cannot be
-/// a receipt (PROTO-10) and is not sent.
+/// Send a local run's receipt of `s` from `from` to `to`, without attempting a builder-only
+/// hub event. A summary without a full head cannot be a receipt (PROTO-10) and is not sent.
 pub async fn send_receipt(
     bus: &Bus,
     from: &Seat,
@@ -772,7 +772,7 @@ pub async fn send_receipt(
     s: &Summary,
     issue: u64,
 ) -> Result<(), StoreError> {
-    publish_receipt(bus, from, to, s, issue, None).await
+    publish_receipt_inner(bus, from, to, s, issue, None, false).await
 }
 
 /// The build-note sequence is the delivery generation, independent of which
@@ -789,6 +789,13 @@ impl ReceiptGeneration {
         match self {
             Self::Delivery(seq) => format!("build-receipt-{seq}-{to}"),
             Self::Expired(seq) => format!("build-expired-{seq}-{to}"),
+        }
+    }
+
+    fn event_id(self) -> String {
+        match self {
+            Self::Delivery(seq) => format!("build-receipt-{seq}"),
+            Self::Expired(seq) => format!("build-expired-{seq}"),
         }
     }
 
@@ -853,9 +860,24 @@ pub fn current_receipt(
     }
 }
 
-fn build_event(note: &Note, summary: &Summary, msg_id: &str) -> hgl_ai_proto::Event {
+/// One event per build, with no recipient in its identity: reply and notify deduplicate.
+fn build_event(
+    note: &Note,
+    summary: &Summary,
+    generation: Option<ReceiptGeneration>,
+) -> hgl_ai_proto::Event {
+    use sha2::{Digest, Sha256};
+
     let mut event = hgl_ai_proto::Event::for_note(note).expect("a build receipt has an event");
-    event.id = msg_id.into();
+    event.id = generation.map_or_else(
+        || {
+            format!(
+                "build-{}",
+                &hex::encode(Sha256::digest(summary.id.as_bytes()))[..24]
+            )
+        },
+        ReceiptGeneration::event_id,
+    );
     event.kind = if summary.status == BuildStatus::NotRun {
         hgl_ai_proto::EventKind::NotRun
     } else {
@@ -873,6 +895,19 @@ pub async fn publish_receipt(
     s: &Summary,
     issue: u64,
     generation: Option<ReceiptGeneration>,
+) -> Result<(), StoreError> {
+    publish_receipt_inner(bus, from, to, s, issue, generation, true).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_receipt_inner(
+    bus: &Bus,
+    from: &Seat,
+    to: &Seat,
+    s: &Summary,
+    issue: u64,
+    generation: Option<ReceiptGeneration>,
+    sidecar: bool,
 ) -> Result<(), StoreError> {
     let Some(head) = s
         .head
@@ -901,8 +936,10 @@ pub async fn publish_receipt(
     } else {
         bus.send(&n).await?;
     }
-    bus.publish_hub_event_best_effort(&build_event(&n, s, &msg_id))
-        .await;
+    if sidecar {
+        bus.publish_hub_event_best_effort(&build_event(&n, s, generation))
+            .await;
+    }
     Ok(())
 }
 
@@ -1008,14 +1045,24 @@ mod tests {
             (BuildStatus::NotRun, hgl_ai_proto::EventKind::NotRun),
         ] {
             summary.status = status;
-            let event = build_event(&note, &summary, "build-receipt-12-controller");
+            let event = build_event(&note, &summary, Some(ReceiptGeneration::Delivery(12)));
             assert_eq!(event.kind, kind);
-            assert_eq!(event.id, "build-receipt-12-controller");
+            assert_eq!(event.id, "build-receipt-12");
             assert_eq!(event.commit, note.head);
             assert_eq!(event.pr, Some(365));
             assert_eq!(event.task.as_ref().unwrap().issue, 365);
             assert_eq!(event.progress.as_deref(), Some("build-1"));
             event.check().unwrap();
         }
+        let mut notify = note.clone();
+        notify.recipient = Seat::new("w5").unwrap();
+        assert_eq!(
+            build_event(&note, &summary, Some(ReceiptGeneration::Delivery(12))).id,
+            build_event(&notify, &summary, Some(ReceiptGeneration::Delivery(12))).id
+        );
+        assert_eq!(
+            build_event(&note, &summary, None).id,
+            build_event(&notify, &summary, None).id
+        );
     }
 }

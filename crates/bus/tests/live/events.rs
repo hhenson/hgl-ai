@@ -272,6 +272,13 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
+    builder
+        .publish_hub_event(&event("b4", EventKind::Question))
+        .await
+        .unwrap();
+    let mut builder_usage = Event::for_usage(&usage("builder", "20261205T041100Z"));
+    builder_usage.id = "b5".into();
+    builder.publish_hub_event(&builder_usage).await.unwrap();
 
     let console = hub.as_role(HubRole::Console).await;
     console
@@ -313,6 +320,17 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("may not publish"), "{err}");
+    coord
+        .publish_hub_event(&event("k4", EventKind::NotRun))
+        .await
+        .unwrap();
+    coord
+        .publish_hub_event(&event("k5", EventKind::Question))
+        .await
+        .unwrap();
+    let mut coord_usage = Event::for_usage(&usage("coord", "20261205T041100Z"));
+    coord_usage.id = "k6".into();
+    coord.publish_hub_event(&coord_usage).await.unwrap();
 
     let scheduler = hub.as_role(HubRole::Scheduler).await;
     scheduler
@@ -326,7 +344,9 @@ async fn each_role_publishes_only_its_kinds(layout: Layout) {
     assert!(err.to_string().contains("may not publish"), "{err}");
 
     // Each published event reached the stream exactly once.
-    for id in ["b1", "b2", "c1", "l1", "l3", "k1", "k2", "s1"] {
+    for id in [
+        "b1", "b2", "b4", "b5", "c1", "l1", "l3", "k1", "k2", "k4", "k5", "k6", "s1",
+    ] {
         assert!(admin.event_find(id).await.unwrap().is_some(), "{id}");
     }
     for id in ["b3", "c2", "l2", "k3", "s2"] {

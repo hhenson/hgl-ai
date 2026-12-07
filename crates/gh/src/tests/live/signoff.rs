@@ -222,6 +222,21 @@ async fn command_accepts_a_handed_off_architect_author_and_refuses_non_architect
     assert_eq!(r.kind, ReceiptKind::Signoff);
     assert_eq!(r.head, HEAD);
     assert!(state::routed_receipt(&s.owner, n).is_none());
+    let events = b
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Receipt.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    let event: hgl_ai_proto::Event = serde_json::from_slice(&events[0].payload).unwrap();
+    assert_eq!(event.id, n.msg_id());
+    assert_eq!(event.by, architect.as_str());
+    assert_eq!(event.pr, Some(7));
+    assert_eq!(event.commit.as_deref(), Some(HEAD));
 }
 
 #[tokio::test]

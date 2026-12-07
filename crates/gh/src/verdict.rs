@@ -136,6 +136,9 @@ pub async fn signoff<G: Gh>(
     .await
     .map_err(crate::redacted_gh_error("posting the sign-off comment"))?;
     bus.send(&note).await?;
+    if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
+        bus.publish_hub_event_best_effort(&event).await;
+    }
     Ok(VerdictOutcome::Sent(format!(
         "sign-off for {repo}#{number} at {head}: commented and sent"
     )))

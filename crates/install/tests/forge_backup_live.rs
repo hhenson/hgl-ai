@@ -861,6 +861,23 @@ max_dump_age_secs = 7200
         .filter(|n| n.kind == Kind::Landed && n.repo.as_deref() == Some("one") && n.pr == Some(pr2))
         .count();
     assert_eq!(pr2_landed_notes, 1, "resumed landed note once");
+    let merged_events = bus
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Merged.subject(),
+            DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| serde_json::from_slice::<hgl_ai_proto::Event>(&m.payload).ok())
+        .filter(|event| event.pr == Some(pr2) && event.repo.as_deref() == Some("one"))
+        .count();
+    assert_eq!(
+        merged_events, 1,
+        "reconciliation publishes the merged event"
+    );
 
     // ---- 3b. Paused landing fenced mid-flight + protected forge main reset + closed-merged recovery + closed recovered/<change> retire ----
     let _h2b = make_commit(&work, "feat-2b", "f2b.txt", "twob\n", "feat 2b paused");
