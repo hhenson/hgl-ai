@@ -1220,16 +1220,13 @@ async fn wait_remote(
         let moved = hgl_ai_build::request::movement(bus, id).await?;
         if let Some((reply, msg_id)) = received {
             seen = reply.seq;
-            match store::parse_receipt(&reply.note, id) {
-                Ok(s)
-                    if moved.as_ref().is_none_or(|m| {
-                        store::current_receipt(m, &reply, msg_id.as_deref(), &s)
-                    }) =>
-                {
-                    return Ok(Some(s));
+            match store::resolve_receipt(bus, &reply, msg_id.as_deref(), Some(id)).await? {
+                store::ReceiptCheck::Valid(resolved) => {
+                    return Ok(Some(resolved.summary));
                 }
-                Ok(_) => {}
-                Err(e) => tracing::warn!("build {id}: {e}; reading the hub's copy"),
+                store::ReceiptCheck::Invalid(why) => {
+                    tracing::warn!("build {id}: {why}; reading the hub's copy");
+                }
             }
         }
         // The hub's final summary stands in for a receipt not (yet) published. A stopped

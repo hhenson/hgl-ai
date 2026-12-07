@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::Gh;
-use crate::forge::{self, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
+use crate::forge::{self, Guarded, IssueRef, LandingTarget, ReviewThread, ReviewThreadComment};
 pub use crate::forge::{
     ChangedPath, CheckRun, FileList, PrFile, PullRequest as Pr,
     github::{commit_statuses, compare_files, latest_checks, pr_files},
@@ -205,6 +205,10 @@ pub struct Facts {
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     pub tier: Option<LandingTier>,
+    /// Declared closing issues resolved for this PR (`--closes`, ledger, trees, branch, `Closes-task:`).
+    pub declared_closing: Option<Box<[IssueRef]>>,
+    /// Any PR-body/title closing-keyword refusal (`Some(None)`: clear).
+    pub closing_block: Option<Option<Box<str>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +230,7 @@ pub enum Need {
     OwnerQuestion,
     Authors,
     ReceiptCarry,
+    ClosingKeywords,
 }
 
 pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
@@ -1143,6 +1148,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         );
         return done(Kind::Blocked, line, false);
     }
+    if let Some(why) = need!(f.closing_block, Need::ClosingKeywords) {
+        return done(Kind::Blocked, format!("{line} {why} BLOCKED"), false);
+    }
     Step::Merge(line)
 }
 
@@ -1889,8 +1897,90 @@ async fn fill<F: Forge>(
             };
             f.receipt_carry = Some(from);
         }
+        Need::ClosingKeywords => {
+            let (declared, block) = Box::pin(closing_block_for_pr(
+                forge,
+                s,
+                bus,
+                repo,
+                &f.pr,
+                f.main.as_deref(),
+                closes,
+            ))
+            .await?;
+            f.declared_closing = Some(declared);
+            f.closing_block = Some(block);
+        }
     }
     Ok(())
+}
+
+async fn closing_block_for_pr<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    pr: &Pr,
+    main: Option<&str>,
+    closes: Option<u64>,
+) -> Result<(Box<[IssueRef]>, Option<Box<str>>)> {
+    let independent = independent_closing_tasks(s, bus, repo, pr, closes).await?;
+    let full = s.full(repo);
+    // Keep body-derived declarations gate-local so each confirmed read at landing recomputes them.
+    let mut declared = independent.clone();
+    declared.extend(crate::forge::closing::parse_closes_task_fields(
+        &full, &pr.body,
+    ));
+    let main = match main {
+        Some(m) => m.to_owned(),
+        None => forge.main_head(repo).await?,
+    };
+    let commits = forge
+        .landing_commit_messages(repo, &main, &pr.head)
+        .await?
+        .unwrap_or_default();
+    let block = crate::forge::closing::check_landing_closing_keywords(
+        &full,
+        &pr.body,
+        Some(&pr.title),
+        &commits,
+        &declared,
+    )
+    .map(String::into_boxed_str);
+    Ok((independent.into_boxed_slice(), block))
+}
+
+async fn independent_closing_tasks(
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    pr: &Pr,
+    closes: Option<u64>,
+) -> Result<Vec<IssueRef>> {
+    let full = s.full(repo);
+    let mut declared = Vec::new();
+    if let Some(n) = closes {
+        declared.push(IssueRef::new(&full, n));
+    }
+    if let Some(task) = crate::forge::closing::branch_task_issue(
+        &full,
+        &pr.branch,
+        &s.branch_prefix,
+        pr.head_repo.as_deref(),
+    ) {
+        declared.push(task);
+    }
+    if pr.head_is_on(&full)
+        && let Some(b) = bus
+    {
+        let ledger = crate::authors::read(b, repo, pr.number).await?;
+        declared.extend(ledger.tasks.into_iter().map(|n| IssueRef::new(&full, n)));
+        let trees = b.trees().await?;
+        for tree in state::registered_pr_tasks(&trees, repo, &pr.branch, pr.number) {
+            declared.push(IssueRef::new(&full, tree.task.issue));
+        }
+    }
+    Ok(declared)
 }
 
 /// Confirm the tier and its comparison base before a forge write.
@@ -1992,9 +2082,9 @@ pub async fn evaluate_with_forge<F: Forge>(
                 ));
             }
         }
-        evaluate_with(
+        Box::pin(evaluate_with(
             forge, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
-        )
+        ))
         .await
     }
     .await;
@@ -2077,7 +2167,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
         train: true,
         ..Opts::default()
     };
-    evaluate_with(
+    Box::pin(evaluate_with(
         &forge,
         s,
         Some(bus),
@@ -2090,7 +2180,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
         builds.map(|(_, lock)| lock),
         builds.map(|(builds, _)| builds),
         Some(position),
-    )
+    ))
     .await
 }
 
@@ -2183,7 +2273,7 @@ async fn evaluate_with<F: Forge>(
                 if opts.pinned_main.is_some() && n == Need::Verdicts {
                     eprintln!("landing helper checking or requesting build verdicts");
                 }
-                let read = fill(
+                let read = Box::pin(fill(
                     forge,
                     s,
                     bus,
@@ -2194,7 +2284,7 @@ async fn evaluate_with<F: Forge>(
                     opts.closes,
                     requests,
                     position,
-                );
+                ));
                 match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
                         return Ok(intent::held(repo, number, &f.pr.head, &until).approve());
@@ -2397,7 +2487,7 @@ async fn evaluate_with<F: Forge>(
                     ));
                 }
                 // Every outcome of the merge step is the approved gate's.
-                let merging = merge_step(
+                let merging = Box::pin(merge_step(
                     forge,
                     s,
                     bus,
@@ -2409,7 +2499,8 @@ async fn evaluate_with<F: Forge>(
                     advisory.as_deref(),
                     opts,
                     lock,
-                );
+                    f.declared_closing.as_deref().unwrap_or(&[]),
+                ));
                 let r = crate::land::report_wait(
                     merging,
                     opts.pinned_main.is_some(),
@@ -2446,6 +2537,7 @@ async fn merge_step<F: Forge>(
     advisory: Option<&str>,
     opts: &Opts,
     lock: Option<&LandLock>,
+    declared_closing: &[IssueRef],
 ) -> Result<Outcome> {
     let head = pr.head.as_str();
     let g = Guard::new(bus, lock.map(|l| l as _));
@@ -2564,7 +2656,7 @@ async fn merge_step<F: Forge>(
     }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = LandingTarget::new(s, repo, number, head)?;
-    let (submission, approval_id) = match merge::approved_request(
+    let (submission, approval_id) = match Box::pin(merge::approved_request_with(
         forge,
         &target,
         main,
@@ -2572,7 +2664,8 @@ async fn merge_step<F: Forge>(
         lock,
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
-    )
+        declared_closing,
+    ))
     .await
     {
         Ok(a) => a,
@@ -2814,6 +2907,8 @@ mod tests {
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
             tier: Some(LandingTier::Labeled(3)),
+            declared_closing: Some(Box::new([])),
+            closing_block: Some(None),
         }
     }
 
@@ -5060,5 +5155,302 @@ mod tests {
             decide(&f, repo, HEAD, &rules, &opts),
             Step::Need(Need::Signoff)
         ));
+    }
+
+    #[tokio::test]
+    async fn gate_blocks_negated_and_undeclared_closing_keywords_and_allows_declared() {
+        let mut s = settings();
+        s.owner = "hhenson".into();
+        let mut rules = s.gate_rules("alpha");
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+
+        let eval = |pr: Pr, closes: Option<u64>| {
+            let mut f = allowed();
+            f.pr = pr;
+            f.closing_block = None;
+            f.declared_closing = None;
+            let opts = Opts {
+                closes,
+                ..Opts::default()
+            };
+            let s = s.clone();
+            let rules = rules.clone();
+            async move {
+                let gh = FakeGh::default();
+                let forge = forge::for_repo(&gh, &s, REPO).unwrap();
+                let mut f = f;
+                loop {
+                    match decide(&f, REPO, HEAD, &rules, &opts) {
+                        Step::Need(n) | Step::NeedApproved(n) => {
+                            let mut rules_mut = rules.clone();
+                            fill(
+                                &forge,
+                                &s,
+                                None,
+                                REPO,
+                                &mut f,
+                                &mut rules_mut,
+                                n,
+                                opts.closes,
+                                Requests::Landing(None),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        other => return other,
+                    }
+                }
+            }
+        };
+
+        let mut base_pr = Pr::from_rest(&json("pr-open.json")).unwrap();
+        base_pr.head_repo = Some("hhenson/alpha".into());
+
+        // Negated closing keyword is refused with the phrase quoted.
+        let mut pr = base_pr.clone();
+        pr.body = "does not close #980".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("\"does not close #980\""), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        // Cross-repo closing keyword is refused.
+        let mut pr = base_pr.clone();
+        pr.body = "Fixes other/repo#980".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("\"Fixes other/repo#980\""), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        // Declared task via branch (`codex/980-format-patterns`) passes.
+        let mut pr = base_pr.clone();
+        pr.body = "Closes #980".into();
+        assert!(matches!(eval(pr, None).await, Step::Merge(_)));
+
+        // Declared task via `opts.closes` passes.
+        let mut pr = base_pr.clone();
+        pr.body = "Closes #42".into();
+        assert!(matches!(eval(pr, Some(42)).await, Step::Merge(_)));
+
+        // Longer same-clause negation and reopen keywords are refused.
+        let mut pr = base_pr.clone();
+        pr.body = "We are not planning right now to fix #980 in this PR".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("\"fix #980\""), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        let mut pr = base_pr.clone();
+        pr.body = "Reopens #980".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("would reopen issue"), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        // Configured custom `branch_prefix` (`agent/`) works in gate.
+        let mut s_custom = s.clone();
+        s_custom.branch_prefix = "agent/".into();
+        let gh = FakeGh::default();
+        let forge_custom = forge::for_repo(&gh, &s_custom, REPO).unwrap();
+        let mut pr = base_pr.clone();
+        pr.branch = "agent/q980-custom".into();
+        pr.body = "Closes #980".into();
+        let mut f = allowed();
+        f.pr = pr;
+        f.closing_block = None;
+        f.declared_closing = None;
+        fill(
+            &forge_custom,
+            &s_custom,
+            None,
+            REPO,
+            &mut f,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.closing_block, Some(None));
+
+        // Forgejo gate checks commit messages entering `main` as well as PR title/body.
+        struct CommitMsgTransport(String);
+        impl crate::forge::http::Transport for CommitMsgTransport {
+            fn send<'a>(
+                &'a self,
+                _req: crate::forge::http::Request<'a>,
+            ) -> crate::forge::http::Boxed<'a, hgl_ai_forge::Result<crate::forge::http::Reply>>
+            {
+                Box::pin(async move {
+                    let body = serde_json::json!([{
+                        "sha": HEAD,
+                        "commit": {"message": &self.0},
+                        "parents": [{"sha": MAIN}],
+                    }])
+                    .to_string();
+                    Ok(crate::forge::http::Reply {
+                        status: 200,
+                        headers: vec![("x-total-count".into(), Some("1".into()))],
+                        body,
+                    })
+                })
+            }
+        }
+        let forgejo_resolved = crate::forge::ResolvedRepo::new(
+            REPO,
+            crate::forge::ForgeProvider::Forgejo,
+            "hhenson",
+            "https://forge.example.test/forge",
+            "https://forge.example.test/forge/api/v1",
+            "https://forge.example.test/forge/hhenson/alpha.git",
+        );
+        let mut tok = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut tok, b"test-token\n").unwrap();
+        let forgejo_cred = || crate::forge::RoleCredential {
+            token_file: Some(tok.path().to_path_buf()),
+            ..Default::default()
+        };
+        let forgejo = crate::forge::forgejo::ForgejoForge::with_transport(
+            std::sync::Arc::new(CommitMsgTransport("WIP\n\nCloses #1039.".into())),
+            forgejo_resolved.clone(),
+            forgejo_cred(),
+        )
+        .unwrap();
+        let mut f_bad = allowed();
+        f_bad.pr = base_pr.clone();
+        f_bad.pr.head = HEAD.into();
+        f_bad.main = Some(MAIN.into());
+        f_bad.closing_block = None;
+        f_bad.declared_closing = None;
+        fill(
+            &forgejo,
+            &s,
+            None,
+            REPO,
+            &mut f_bad,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        let msg = f_bad
+            .closing_block
+            .flatten()
+            .expect("commit Closes #1039 must block");
+        assert!(msg.contains("commit "), "{msg}");
+        assert!(msg.contains("undeclared issue"), "{msg}");
+
+        // Declared task closure inside a commit message passes cleanly.
+        let forgejo_ok = crate::forge::forgejo::ForgejoForge::with_transport(
+            std::sync::Arc::new(CommitMsgTransport("Fix bug\n\nCloses #980.".into())),
+            forgejo_resolved,
+            forgejo_cred(),
+        )
+        .unwrap();
+        let mut f_ok = allowed();
+        f_ok.pr = base_pr.clone();
+        f_ok.pr.head = HEAD.into();
+        f_ok.main = Some(MAIN.into());
+        f_ok.closing_block = None;
+        f_ok.declared_closing = None;
+        fill(
+            &forgejo_ok,
+            &s,
+            None,
+            REPO,
+            &mut f_ok,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_ok.closing_block, Some(None));
+
+        // Body-derived `Closes-task:` is honored at gate time without crossing into `f.declared_closing`.
+        let mut pr_body_only = base_pr.clone();
+        pr_body_only.branch = "feature/no-task".into();
+        pr_body_only.body = "Closes-task: #1039\nCloses #1039.".into();
+        let mut f_body = allowed();
+        f_body.pr = pr_body_only;
+        f_body.closing_block = None;
+        f_body.declared_closing = None;
+        fill(
+            &forge_custom,
+            &s,
+            None,
+            REPO,
+            &mut f_body,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(f_body.closing_block, Some(None));
+        assert!(
+            f_body.declared_closing.as_deref().unwrap().is_empty(),
+            "body-derived declaration must stay out of gate/lander boundary: {:?}",
+            f_body.declared_closing
+        );
+
+        // Empty configured branch prefix disables branch-derived task declarations in the gate.
+        let mut s_empty = s.clone();
+        s_empty.branch_prefix = "".into();
+        let gh_empty = FakeGh::default();
+        let forge_empty = forge::for_repo(&gh_empty, &s_empty, REPO).unwrap();
+        let mut pr_q42 = base_pr;
+        pr_q42.branch = "q42-docs".into();
+        pr_q42.body = "Closes #42".into();
+        let mut f_empty = allowed();
+        f_empty.pr = pr_q42;
+        f_empty.closing_block = None;
+        f_empty.declared_closing = None;
+        fill(
+            &forge_empty,
+            &s_empty,
+            None,
+            REPO,
+            &mut f_empty,
+            &mut rules.clone(),
+            Need::ClosingKeywords,
+            None,
+            Requests::Landing(None),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            f_empty.declared_closing.as_deref().unwrap().is_empty(),
+            "empty prefix must not declare branch task: {:?}",
+            f_empty.declared_closing
+        );
+        let msg = f_empty
+            .closing_block
+            .flatten()
+            .expect("empty prefix must refuse undeclared Closes #42");
+        assert!(msg.contains("undeclared issue"), "{msg}");
     }
 }

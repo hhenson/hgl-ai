@@ -9,8 +9,8 @@ use tokio::time::Instant;
 
 use crate::exec::Gh;
 use crate::forge::{
-    self, Forge, Guarded, LandingAttempt, LandingChecks, LandingTarget, MergePoll, PullReview,
-    ReviewState,
+    self, Forge, Guarded, IssueRef, LandingAttempt, LandingChecks, LandingTarget, MergePoll,
+    PullReview, ReviewState,
 };
 use crate::guard::Guard;
 use crate::{Error, Result, Settings};
@@ -84,6 +84,7 @@ struct GateLandingChecks<'a, F> {
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
+    declared_closing: &'a [IssueRef],
 }
 
 impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
@@ -148,9 +149,14 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
         let open = threads.other + threads.bot_at(&self.target.head);
         Ok((open != 0).then(|| format!("{open} unresolved review finding(s) at landing")))
     }
+
+    async fn declared_closing_issues(&self) -> Result<Vec<IssueRef>> {
+        Ok(self.declared_closing.to_vec())
+    }
 }
 
 /// Run under the landing lock after the gate has passed at this head and main.
+#[cfg(test)]
 pub(crate) async fn approved_request<F: Forge>(
     forge: &F,
     target: &LandingTarget,
@@ -160,6 +166,20 @@ pub(crate) async fn approved_request<F: Forge>(
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
 ) -> Result<(Submission, LandingAttempt)> {
+    approved_request_with(forge, target, main, bus, lock, automatic, review_bot, &[]).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn approved_request_with<F: Forge>(
+    forge: &F,
+    target: &LandingTarget,
+    main: &str,
+    bus: Option<&hgl_ai_bus::Bus>,
+    lock: Option<&crate::lock::LandLock>,
+    automatic: Option<(&Settings, &str, Option<u64>)>,
+    review_bot: &str,
+    declared_closing: &[IssueRef],
+) -> Result<(Submission, LandingAttempt)> {
     let guard = Guard::new(bus, lock.map(|l| l as _));
     let checks = GateLandingChecks {
         forge,
@@ -168,8 +188,9 @@ pub(crate) async fn approved_request<F: Forge>(
         guard,
         automatic,
         review_bot,
+        declared_closing,
     };
-    forge.merge_at_head(target, main, guard, &checks).await
+    Box::pin(forge.merge_at_head(target, main, guard, &checks)).await
 }
 
 pub(crate) async fn retire_stale_approval<F: Forge>(

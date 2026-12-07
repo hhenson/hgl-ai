@@ -1440,10 +1440,7 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
     forwarded.body = "[coord] Escalated to controller: alpha#11".into();
     f.bus
         .send_routed(
-            &hgl_ai_bus::StreamNote {
-                seq,
-                note: original,
-            },
+            &hgl_ai_bus::StreamNote::new(seq, original),
             &forwarded,
             &crate::routing::routed_id(seq),
         )

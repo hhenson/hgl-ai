@@ -238,6 +238,7 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         base,
         draft,
         title: s(&["title"]).unwrap_or_default(),
+        body: s(&["body"]).unwrap_or_default(),
         merge_commit,
         url: s(&["html_url"]).unwrap_or_default(),
         review_tier: super::label_tier(v),
@@ -933,6 +934,8 @@ pub struct GithubForge<'a, G> {
     read_token: Option<String>,
     /// The read allowance kept back from paginated GraphQL reads.
     reserve: Option<u64>,
+    /// Task branch prefix for write-time closing-keyword warnings.
+    branch_prefix: Option<String>,
     /// Last observed PR file count per `(repo, number)` from `tier_pull`, used internally by
     /// `pull_diff_stats` to enforce GitHub's 300-file completeness rule without extra round-trips.
     tier_pr_counts: Mutex<BTreeMap<(String, u64), TierPrCount>>,
@@ -971,6 +974,7 @@ impl<'a, G> GithubForge<'a, G> {
             credential,
             read_token,
             reserve: None,
+            branch_prefix: None,
             tier_pr_counts: Mutex::new(BTreeMap::new()),
         })
     }
@@ -978,6 +982,12 @@ impl<'a, G> GithubForge<'a, G> {
     /// Keep `floor` of the read allowance back from paginated reads.
     pub fn with_reserve(mut self, floor: u64) -> Self {
         self.reserve = Some(floor);
+        self
+    }
+
+    /// Configure the task branch prefix used in write-time closing-keyword warnings.
+    pub fn with_branch_prefix(mut self, prefix: &str) -> Self {
+        self.branch_prefix = Some(prefix.to_owned());
         self
     }
 
@@ -990,6 +1000,7 @@ impl<'a, G> GithubForge<'a, G> {
             credential: RoleCredential::default(),
             read_token: None,
             reserve: None,
+            branch_prefix: None,
             tier_pr_counts: Mutex::new(BTreeMap::new()),
         }
     }

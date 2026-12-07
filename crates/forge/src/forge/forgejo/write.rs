@@ -584,6 +584,11 @@ impl ForgeWrite for ForgejoForge<'_> {
         repo: &str,
         request: &NewPullRequest,
     ) -> Result<OpenedPullRequest> {
+        crate::forge::closing::warn_pr_open(
+            &self.full(repo),
+            self.branch_prefix.as_deref().unwrap_or(""),
+            request,
+        );
         let api = self.repo_api(repo)?;
         let title = if request.draft {
             format!("{DRAFT_PREFIX}{}", request.title)
@@ -616,6 +621,7 @@ impl ForgeWrite for ForgejoForge<'_> {
     }
 
     async fn retitle_pull_request(&self, repo: &str, number: u64, title: &str) -> Result<()> {
+        crate::forge::closing::warn_pr_retitle(&self.full(repo), number, title);
         let api = self.repo_api(repo)?;
         let current = self.pr_value(repo, number, MAX_JSON).await?;
         // A draft stays a draft: its prefix is kept.

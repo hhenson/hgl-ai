@@ -1485,6 +1485,7 @@ impl<B: BusApi> Bridge<B> {
     ) {
         for item in ds {
             let seq = item.delivery.seq();
+            st.resolved_receipts.remove(&seq);
             if let Some(existing) = st.releasing.iter_mut().find(|r| r.delivery.seq() == seq) {
                 existing.delivery = item.delivery;
                 existing.persisted |= item.persisted;
