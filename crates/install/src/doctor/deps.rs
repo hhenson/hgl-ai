@@ -324,16 +324,28 @@ mod tests {
             c.detail,
             "main's Cargo.lock not fetched yet: gitdeps (1 missing)"
         );
-        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(checkout.join(".git/objects").join(&rev[..2])).unwrap();
         std::fs::write(checkout.join(".cargo-ok"), "").unwrap();
         std::fs::write(checkout.join(".git/HEAD"), format!("{rev}\n")).unwrap();
-        // Marker and HEAD alone are not a checkout (r5 round 3, 7): the manifest too.
+        // Marker and HEAD alone are not a checkout: the commit and a usable package too.
         assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::write(
+            checkout
+                .join(".git/objects")
+                .join(&rev[..2])
+                .join(&rev[2..]),
+            b"commit object",
+        )
+        .unwrap();
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
         std::fs::write(
             checkout.join("Cargo.toml"),
             "[package]\nname = \"g\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::write(checkout.join("src/lib.rs"), "").unwrap();
         assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Ok);
     }
 
