@@ -43,16 +43,16 @@ pub fn base(run: &Path) -> Vec<(&'static str, OsString)> {
 
 /// `node -e` script: node under [`base`] has the CA bundle `NODE_EXTRA_CA_CERTS` names
 /// (node only warns when it cannot load one: hgl-ai#611). Where node lists its extra
-/// certificates (`tls.getCACertificates`), at least one. Elsewhere (hgl-ai#617), the
-/// bundle as node reads it: every BEGIN line closed by its END line in the file itself
-/// (node loads nothing from an unterminated block), each complete block a parsed
-/// certificate, and at least one of them a CA. A node with neither API fails: the
-/// check never passes unchecked.
+/// certificates (`tls.getCACertificates`), at least one. Elsewhere (hgl-ai#617, #627),
+/// the bundle as node/OpenSSL reads it: every BEGIN line anchored at the start of a line
+/// and closed by an anchored END line in the file itself (node loads nothing from an
+/// indented or unterminated block), each complete block a parsed certificate, and at least
+/// one of them a CA. A node with neither API fails: the check never passes unchecked.
 pub const NODE_CA_CHECK: &str = "const t=require('tls'),c=require('crypto');\
 if(typeof t.getCACertificates==='function'){if(t.getCACertificates('extra').length===0)process.exit(3)}\
 else{const f=require('fs').readFileSync(process.env.NODE_EXTRA_CA_CERTS,'latin1'),\
-b=f.match(/-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----/g)||[],\
-n=(f.match(/-----BEGIN CERTIFICATE-----/g)||[]).length;\
+b=f.match(/^-----BEGIN CERTIFICATE-----[ \\t]*\\r?\\n[^-]*\\r?\\n-----END CERTIFICATE-----[ \\t]*\\r?$/gm)||[],\
+n=(f.match(/^-----BEGIN CERTIFICATE-----[ \\t]*\\r?$/gm)||[]).length;\
 if(b.length===0||b.length!==n)process.exit(3);\
 if(!b.map(s=>new c.X509Certificate(s)).some(x=>x.ca))process.exit(3)}";
 
@@ -158,28 +158,34 @@ pub fn rustup_proxy(cargo: &Path, path: &OsStr) -> Option<PathBuf> {
     find_on_path(path, "rustup").filter(|r| is_rustup_proxy(cargo, r))
 }
 
-/// The device and inode of what `path` runs: links resolved, then a wrapper script's
-/// one `exec` target followed, four levels at most.
-fn executable_identity(path: &Path) -> Option<(u64, u64)> {
+/// The device, inode, and wrapper environment assignments of what `path` runs: links
+/// resolved, then a wrapper script's one `exec` target followed, four levels at most.
+/// Different assignments to one launcher (e.g. `TOOL=cargo` vs `TOOL=rustup`,
+/// hgl-ai#627) produce distinct identities.
+fn executable_identity(path: &Path) -> Option<(u64, u64, Vec<String>)> {
     use std::os::unix::fs::MetadataExt;
     let mut path = path.canonicalize().ok()?;
+    let mut env = Vec::new();
     for _ in 0..4 {
         // A regular file only: opening a FIFO would block.
         let m = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
         match wrapper_target(&path) {
-            Some(next) => path = next.canonicalize().ok()?,
-            None => return Some((m.dev(), m.ino())),
+            Some((next, assignments)) => {
+                env.extend(assignments);
+                path = next.canonicalize().ok()?;
+            }
+            None => return Some((m.dev(), m.ino(), env)),
         }
     }
     None
 }
 
-/// A wrapper script's target, where the script only forwards to it, as Homebrew's do: a
-/// `#!` text file of at most 4 KiB whose one command is
-/// `[NAME=VALUE ...] exec "ABSOLUTE" "$@"`, other lines blank or comments. Anything
+/// A wrapper script's target and leading environment assignments, where the script only
+/// forwards to it, as Homebrew's do: a `#!` text file of at most 4 KiB whose one command
+/// is `[NAME=VALUE ...] exec "ABSOLUTE" "$@"`, other lines blank or comments. Anything
 /// else (a binary, a launcher such as `exec "/usr/bin/env" cargo "$@"` that picks its
 /// tool by argument, any other script) is its own executable (hgl-ai#617).
-fn wrapper_target(path: &Path) -> Option<PathBuf> {
+fn wrapper_target(path: &Path) -> Option<(PathBuf, Vec<String>)> {
     use std::io::Read as _;
     let mut head = Vec::new();
     std::fs::File::open(path)
@@ -201,15 +207,22 @@ fn wrapper_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let (assignments, rest) = line.split_once("exec \"")?;
+    if !assignments.is_empty() && !assignments.ends_with(char::is_whitespace) {
+        return None;
+    }
     let (target, args) = rest.split_once('"')?;
-    let forwards = args.trim() == "\"$@\""
-        && assignments.split_whitespace().all(|a| {
-            a.split_once('=').is_some_and(|(name, _)| {
-                name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-        });
-    Some(PathBuf::from(target)).filter(|p| forwards && p.is_absolute())
+    if args.trim() != "\"$@\"" {
+        return None;
+    }
+    let env: Vec<String> = assignments.split_whitespace().map(str::to_string).collect();
+    let valid_env = env.iter().all(|a| {
+        a.split_once('=').is_some_and(|(name, _)| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    });
+    let path = PathBuf::from(target);
+    (valid_env && path.is_absolute()).then_some((path, env))
 }
 
 /// The toolchain name `rustup show active-toolchain` prints first: a bounded run of
@@ -313,7 +326,21 @@ pub(crate) enum Outcome {
     TimedOut,
 }
 
-/// Wait for `child` at most `limit`; a child still running then is killed.
+const MAX_OUTPUT: usize = 1 << 20;
+
+fn kill_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    // SAFETY: `child` was spawned in its own process group (`process_group(0)`)
+    // and has not been reaped yet, so `child.id()` is its valid PGID.
+    unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Wait for `child` at most `limit`; a child still running then is killed (along with its
+/// process group, where spawned with `process_group(0)`).
 pub(crate) fn wait_bounded(
     child: &mut std::process::Child,
     limit: Duration,
@@ -328,28 +355,113 @@ pub(crate) fn wait_bounded(
             });
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_child(child);
             return Ok(Outcome::TimedOut);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
-/// Run `cmd` at most `limit`, with its stdout (at most 1 MiB).
-pub(crate) fn bounded_output(cmd: &mut Command, limit: Duration) -> io::Result<(Outcome, Vec<u8>)> {
+fn set_nonblocking(fd: &impl std::os::fd::AsRawFd) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    // SAFETY: `raw` is a valid open pipe fd owned by the caller.
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: setting `O_NONBLOCK` on the read end of our pipe does not affect the child.
+    if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn drain_pipe(pipe: &mut Option<std::process::ChildStdout>, out: &mut Vec<u8>) {
     use std::io::Read as _;
-    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
-    let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(1 << 20).read_to_end(&mut out);
+    let Some(s) = pipe.as_mut() else {
+        return;
+    };
+    let mut buf = [0u8; 8192];
+    while out.len() < MAX_OUTPUT {
+        let cap = (MAX_OUTPUT - out.len()).min(buf.len());
+        match s.read(&mut buf[..cap]) {
+            Ok(0) => {
+                *pipe = None;
+                return;
+            }
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
+            Err(_) => {
+                *pipe = None;
+                return;
+            }
         }
-        out
-    });
-    let outcome = wait_bounded(&mut child, limit)?;
-    Ok((outcome, reader.join().unwrap_or_default()))
+    }
+    *pipe = None;
+}
+
+fn wait_pipe_or_sleep(pipe: Option<&std::process::ChildStdout>, wait: Duration) -> io::Result<()> {
+    let Some(s) = pipe else {
+        std::thread::sleep(wait);
+        return Ok(());
+    };
+    use std::os::fd::AsRawFd as _;
+    let mut pfd = libc::pollfd {
+        fd: s.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = wait.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+    // SAFETY: `pfd` points to one valid `pollfd` for an open pipe fd.
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Run `cmd` at most `limit`, with its stdout (at most 1 MiB). Both the wait and the
+/// stdout pipe are bounded by `limit`, so a descendant holding stdout open cannot block
+/// past exit or timeout (hgl-ai#627).
+pub(crate) fn bounded_output(cmd: &mut Command, limit: Duration) -> io::Result<(Outcome, Vec<u8>)> {
+    let deadline = Instant::now() + limit;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let mut stdout = child.stdout.take();
+    if let Some(ref s) = stdout {
+        set_nonblocking(s)?;
+    }
+    let mut out = Vec::new();
+    loop {
+        drain_pipe(&mut stdout, &mut out);
+        if let Some(status) = child.try_wait()? {
+            drain_pipe(&mut stdout, &mut out);
+            let outcome = if status.success() {
+                Outcome::Passed
+            } else {
+                Outcome::Failed
+            };
+            return Ok((outcome, out));
+        }
+        let now = Instant::now();
+        let Some(remaining) = deadline
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+        else {
+            kill_child(&mut child);
+            drain_pipe(&mut stdout, &mut out);
+            return Ok((Outcome::TimedOut, out));
+        };
+        wait_pipe_or_sleep(stdout.as_ref(), remaining.min(Duration::from_millis(10)))?;
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +568,30 @@ mod tests {
             &bin.join("env-rustup")
         ));
         assert_eq!(wrapper_target(&bin.join("env-cargo")), None);
+        // Different `TOOL` assignments to one shared launcher run different tools (hgl-ai#627).
+        let launcher = bin.join("launcher");
+        std::fs::write(&launcher, b"\x7fELF launcher").unwrap();
+        for tool in ["cargo", "rustup"] {
+            let body = format!(
+                "#!/bin/sh\nTOOL={tool} exec \"{}\" \"$@\"\n",
+                launcher.display()
+            );
+            std::fs::write(bin.join(format!("tool-{tool}")), body).unwrap();
+        }
+        assert!(!is_rustup_proxy(
+            &bin.join("tool-cargo"),
+            &bin.join("tool-rustup")
+        ));
+        // An un-assigned wrapper vs an assigned wrapper on one launcher also differ.
+        std::fs::write(
+            bin.join("tool-default"),
+            format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", launcher.display()),
+        )
+        .unwrap();
+        assert!(!is_rustup_proxy(
+            &bin.join("tool-cargo"),
+            &bin.join("tool-default")
+        ));
         // Homebrew's form, with a comment, is followed; extra commands are not.
         let target = bin.join("rustup");
         let wrapper = |body: &str| {
@@ -468,7 +604,11 @@ mod tests {
             wrapper(&format!(
                 "#!/bin/bash\n# brew\nA_B=\"/x\" exec \"{t}\"  \"$@\"\n"
             )),
-            Some(target.clone())
+            Some((target.clone(), vec!["A_B=\"/x\"".to_string()]))
+        );
+        assert_eq!(
+            wrapper(&format!("#!/bin/sh\nA=1exec \"{t}\" \"$@\"\n")),
+            None
         );
         assert_eq!(
             wrapper(&format!("#!/bin/sh\nset -e\nexec \"{t}\" \"$@\"\n")),
