@@ -132,7 +132,11 @@ hgl=$(sed -n 's/^HGL_BIN=//p' "$env_file" | head -n 1)
 "$hgl" test hgl tests/conformance --rejections-only
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "tests/conformance/rejections/**/*.hgl", "recipes/**"]
+paths = [
+  "hgl/**",
+  "tests/conformance/language/rejected/**/*.hgl",
+  "recipes/**",
+]
 memcap_gb = 32
 time = "20m"
 parser = "hgl-test"
@@ -170,7 +174,14 @@ export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
 "$hgl" test hgl tests/conformance --target hgraph
 '''
 platforms = ["linux"]
-paths = ["hgl/**", "native/**", "tests/conformance/*.hgl", "recipes/**"]
+paths = [
+  "hgl/**",
+  "native/**",
+  "tests/conformance/language/accepted/**/*.hgl",
+  "tests/conformance/language/rejected/**/*.hgl",
+  "tests/conformance/runtime/*.hgl",
+  "recipes/**",
+]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 memcap_gb = 64
 time = "40m"
