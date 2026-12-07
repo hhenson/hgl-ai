@@ -11,7 +11,7 @@
 use std::ffi::CString;
 use std::hash::Hash;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustc_stable_hash::StableSipHasher128;
 use rustix::fs::FileType;
@@ -32,6 +32,10 @@ pub struct CargoGaps {
     /// `name version` of each locked package the home lacks: no archive with the
     /// lockfile's checksum, or no usable checkout of its locked commit.
     pub missing: Vec<String>,
+    /// Relative paths under `cargo_home` of locked-registry `.crate` entries that exist
+    /// for a missing registry package (corrupt, wrong checksum, or non-regular entry)
+    /// to remove under the Fetch profile before retrying `cargo fetch` (hgl-ai#572).
+    pub corrupt: Vec<PathBuf>,
 }
 
 impl CargoGaps {
@@ -414,23 +418,35 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
     for (name, version, source, checksum, registries) in wanted {
         let label = format!("{name} {version}");
         if let Some(registries) = registries {
-            let file = CString::new(format!("{name}-{version}.crate")).expect("validated");
+            let file_name = format!("{name}-{version}.crate");
+            let file = CString::new(file_name.as_str()).expect("validated");
+            let mut bad_paths = Vec::new();
             let good = registries.iter().any(|registry| {
                 let Some(home) = home.as_ref() else {
                     return false;
                 };
-                let Ok(r) = at::open_dir(home, &Path::new("registry/cache").join(registry)) else {
+                let reg_rel = Path::new("registry/cache").join(registry);
+                let Ok(r) = at::open_dir(home, &reg_rel) else {
                     return false;
                 };
-                match checksum {
+                let ok = match checksum {
                     // An old lockfile without checksums: presence is all there is to check.
                     None => at::open_file(&r, &file).is_some(),
                     Some(want) => at::sha256(&r, &file, ARCHIVE_BYTES)
                         .is_some_and(|h| h.eq_ignore_ascii_case(want)),
+                };
+                if !ok
+                    && let Ok(st) =
+                        rustix::fs::statat(&r, &file, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                {
+                    bad_paths.push(reg_rel.join(&file_name));
                 }
+                ok
             });
             if !good {
                 gaps.missing.push(label);
+                gaps.corrupt.extend(bad_paths);
             }
         } else if let Some((_, rev)) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#'))
         {
@@ -524,6 +540,7 @@ mod tests {
         checkout(home.path(), REV);
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
         assert_eq!(gaps.missing, ["itoa 1.0.19"]);
+        assert_eq!(gaps.corrupt, [PathBuf::from(REG).join("itoa-1.0.19.crate")]);
         // Nothing is removed: the tampered copy is just not counted.
         assert_eq!(
             fs::read(reg.join("itoa-1.0.19.crate")).unwrap(),
@@ -555,6 +572,16 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(fs::read(other.join("itoa-1.0.19.crate")).unwrap(), ITOA);
+        // Only the locked registry's damaged archive is reported; the other registry is
+        // never named.
+        fs::remove_file(ours.join("itoa-1.0.19.crate")).unwrap();
+        fs::write(other.join("itoa-1.0.19.crate"), b"tampered").unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .corrupt
+                .is_empty()
+        );
     }
 
     #[test]
