@@ -286,6 +286,16 @@ class StructureTest(unittest.TestCase):
         })
         self.assertFails("edge: total 1 rises above 0 at the merge base")
 
+    def test_an_edge_from_release_is_refused_once_none_is_baselined(self):
+        self.write("crates/gh/src/bump.rs", "pub fn bad() { crate::gate::gate(); }\n")
+        self.assertFails("release>gate: edge counted 1 with no baseline entry (crates/gh/src/bump->crates/gh/src/gate)")
+        self.baseline({
+            ("link-header", "crates/gh/src/forge/a.rs"): (1, "parser a"),
+            ("link-header", "crates/gh/src/forge/b.rs"): (1, "parser b"),
+            ("edge", "release>gate"): (1, "back edge"),
+        })
+        self.assertFails("edge: total 1 rises above 0 at the merge base")
+
     def test_a_module_without_a_group_fails(self):
         self.write("crates/gh/src/lib.rs", "pub mod forge;\npub mod gate;\npub mod coord;\npub mod bump;\npub mod new;\n")
         self.write("crates/gh/src/new.rs", "pub fn new() {}\n")

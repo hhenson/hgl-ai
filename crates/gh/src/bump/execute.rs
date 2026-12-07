@@ -12,14 +12,55 @@ use super::{
     files, get, plan_snapshot, publish,
 };
 use crate::{
-    Error, Result, Settings, bot_request,
+    Error, Result, Settings,
     exec::{self, Gh},
     forge::ForgeProvider,
     guard::Guard,
     invalid,
-    lock::{LandLock, holder},
-    release,
+    release::{self, LockAcquire, ReleaseLock},
 };
+
+/// Reads delegated landing progress and `landed.log` from the hub for [`execute`].
+pub trait LandingProgress {
+    /// Head of an active landing record for `repo#pr`, if one exists (`HGL_STATE/landing.<repo>.<pr>`).
+    fn active_landing_head<'a>(
+        &'a self,
+        bus: &'a Bus,
+        repo: &'a str,
+        pr: u64,
+    ) -> impl std::future::Future<Output = Result<Option<String>>> + Send + 'a;
+
+    /// Merge commits recorded in `landed.log` for `repo#pr`, oldest first.
+    fn logged_merges<'a>(
+        &'a self,
+        bus: &'a Bus,
+        repo: &'a str,
+        pr: u64,
+    ) -> impl std::future::Future<Output = Result<Vec<String>>> + Send + 'a;
+}
+
+/// Flow-crate hooks supplied to [`execute`].
+pub struct Hooks<'a, L, P, R, F> {
+    pub locks: &'a L,
+    pub progress: &'a P,
+    pub request_review: R,
+    pub land: F,
+}
+
+impl<'a, L, P, R, F> Hooks<'a, L, P, R, F> {
+    pub fn new(locks: &'a L, progress: &'a P, request_review: R, land: F) -> Self
+    where
+        R: AsyncFn(Guard<'_>, u64, &str) -> Result<()>,
+        F: AsyncFn(u64, &str) -> Result<bool>,
+    {
+        Self {
+            locks,
+            progress,
+            request_review,
+            land,
+        }
+    }
+}
 
 struct Author<'a, G> {
     gh: &'a G,
@@ -230,13 +271,19 @@ fn check_bound_token<G: Gh>(gh: &G, target_host: &str, role: &str) -> Result<()>
     Ok(())
 }
 
-pub async fn execute<G: Gh>(
+pub async fn execute<G: Gh, L: LockAcquire, P: LandingProgress>(
     gh: &G,
     fleet: &G,
     s: &Settings,
     bus: &Bus,
     opts: Execution<'_>,
-    land: impl AsyncFn(u64, &str) -> Result<bool>,
+    hooks: Hooks<
+        '_,
+        L,
+        P,
+        impl AsyncFn(Guard<'_>, u64, &str) -> Result<()>,
+        impl AsyncFn(u64, &str) -> Result<bool>,
+    >,
 ) -> Result<Report> {
     let repo = opts.plan.repo;
     super::check_repo(repo)?;
@@ -259,13 +306,16 @@ pub async fn execute<G: Gh>(
         .ok_or_else(|| {
             invalid("github.token_file must authenticate a non-owner fleet login listed in github.note_authors")
         })?;
-    let lock = LandLock::acquire_named(
-        bus,
-        &format!("lock.bump.{repo}"),
-        &holder(s, "release"),
-        Duration::ZERO,
-    )
-    .await?;
+    let lock = hooks
+        .locks
+        .acquire_named(
+            bus,
+            s,
+            &format!("lock.bump.{repo}"),
+            "release",
+            Duration::ZERO,
+        )
+        .await?;
     let guard = Guard::new(Some(bus), Some(&lock));
     let checked = crate::guard::Checked::new(gh, guard);
     let fleet = crate::guard::Checked::new(fleet, guard);
@@ -273,13 +323,13 @@ pub async fn execute<G: Gh>(
         gh: &fleet,
         login: login.to_owned(),
     };
-    let result = Box::pin(run(&checked, &author, &target, s, bus, guard, opts, land)).await;
+    let result = Box::pin(run(&checked, &author, &target, s, bus, guard, opts, hooks)).await;
     lock.release().await;
     result
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run<G: Gh>(
+async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
     gh: &G,
     author: &Author<'_, G>,
     target: &BumpRepo,
@@ -287,7 +337,13 @@ async fn run<G: Gh>(
     bus: &Bus,
     guard: Guard<'_>,
     opts: Execution<'_>,
-    land: impl AsyncFn(u64, &str) -> Result<bool>,
+    hooks: Hooks<
+        '_,
+        L,
+        P,
+        impl AsyncFn(Guard<'_>, u64, &str) -> Result<()>,
+        impl AsyncFn(u64, &str) -> Result<bool>,
+    >,
 ) -> Result<Report> {
     let req = opts.plan;
     let configuration_revision = req.revision;
@@ -509,9 +565,20 @@ async fn run<G: Gh>(
             interval: opts.interval,
         };
         let merged = operation
-            .await_landing(&mut journal, &mut r, pr, land)
+            .await_landing(
+                &mut journal,
+                &mut r,
+                pr,
+                hooks.progress,
+                hooks.request_review,
+                hooks.land,
+            )
             .await?;
-        r.report = Some(operation.publish(&mut journal, &mut r, pr, merged).await?);
+        r.report = Some(
+            operation
+                .publish(&mut journal, &mut r, pr, merged, hooks.locks)
+                .await?,
+        );
         r.status_after = Some(
             bus.owner_event_last(&hgl_ai_owner::event::status_subject())
                 .await?
@@ -559,17 +626,18 @@ impl<G: Gh> Operation<'_, G> {
             .ok_or_else(|| invalid("invalid release timeout"))
     }
 
-    async fn await_landing(
+    async fn await_landing<P: LandingProgress>(
         &self,
         journal: &mut Journal<'_>,
         r: &mut Record,
         pr: u64,
+        progress: &P,
+        request_review: impl AsyncFn(Guard<'_>, u64, &str) -> Result<()>,
         land: impl AsyncFn(u64, &str) -> Result<bool>,
     ) -> Result<String> {
         let Self {
             gh,
             target,
-            s,
             bus,
             guard,
             repo,
@@ -598,8 +666,8 @@ impl<G: Gh> Operation<'_, G> {
                     ));
                 }
                 if r.landed.as_deref() != Some(&merged) {
-                    if let Some(progress) = crate::progress::read(bus, repo, pr).await? {
-                        if progress.head != head {
+                    if let Some(active_head) = progress.active_landing_head(bus, repo, pr).await? {
+                        if active_head != head {
                             return Err(invalid("landing record names another bump head"));
                         }
                         guard.check("finishing delegated landing").await?;
@@ -612,7 +680,7 @@ impl<G: Gh> Operation<'_, G> {
                         .await?;
                         continue;
                     }
-                    if crate::progress::logged_merges(bus, repo, pr).await? != [merged.as_str()] {
+                    if progress.logged_merges(bus, repo, pr).await? != [merged.as_str()] {
                         return Err(invalid(
                             "missing delegated landing for the merged bump PR; tag refused",
                         ));
@@ -627,7 +695,7 @@ impl<G: Gh> Operation<'_, G> {
             }
             fresh(gh, target, r, bus, repo).await?;
             guard.check("requesting bump review").await?;
-            bot_request::request(gh, s, bus, repo, pr, head)
+            request_review(guard, pr, head)
                 .await
                 .map_err(crate::redacted_gh_error(
                     "could not request the exact-head bot review",
@@ -667,12 +735,13 @@ impl<G: Gh> Operation<'_, G> {
         }
     }
 
-    async fn publish(
+    async fn publish<L: LockAcquire>(
         &self,
         journal: &mut Journal<'_>,
         r: &mut Record,
         pr: u64,
         merged: String,
+        locks: &L,
     ) -> Result<Report> {
         let Self {
             gh,
@@ -693,13 +762,9 @@ impl<G: Gh> Operation<'_, G> {
             )));
         }
         let deadline = self.deadline()?;
-        let tag_lock = LandLock::acquire(
-            bus,
-            repo,
-            &holder(s, "release tag and workflows"),
-            Duration::ZERO,
-        )
-        .await?;
+        let tag_lock = locks
+            .acquire_landing(bus, s, repo, "release tag and workflows", Duration::ZERO)
+            .await?;
         let release_guard = Guard::new(Some(bus), Some(&tag_lock));
         let result = async {
             guard.check("authorising the release tag").await?;

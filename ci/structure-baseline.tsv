@@ -100,9 +100,7 @@ gh-bound	crates/hgl-ai/src/cmd/precheck/judgement/evaluate.rs	3	command layer ho
 edge	coord>gate	14	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	coord>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	gate>coord	18	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
-edge	gate>release	2	a flow on release; allowed down the crate map (CRATE-4)
+edge	gate>release	5	a flow on release; allowed down the crate map (CRATE-4)
 edge	gate>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
-edge	release>coord	1	release group's edges into the flows; step 6 (#952) cuts them
-edge	release>gate	6	release group's edges into the flows; step 6 (#952) cuts them
 edge	train>coord	8	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>gate	20	coord, gate and train stay one crate; the count shows their direction (CRATE-4)

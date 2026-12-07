@@ -9,7 +9,7 @@ use hgl_ai_gh::exec::{GhCli, GhLaunch, ReadOnly};
 use hgl_ai_gh::gate::GateBuilds;
 use hgl_ai_gh::gate::{Kind, Opts};
 use hgl_ai_gh::land::{LandOpts, Landing};
-use hgl_ai_gh::{Settings, batch, coord, land, pins, release, tap, tier, verdict};
+use hgl_ai_gh::{Settings, batch, bot, coord, land, lock, pins, release, tap, tier, verdict};
 use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
@@ -1651,10 +1651,10 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 dry_run,
             };
             let (text, green) = if dry_run {
-                release::watch(&ReadOnly(gh), &s, None, &sha, &o).await
+                release::watch(&ReadOnly(gh), &s, None, &lock::HubLocks, &sha, &o).await
             } else {
                 let bus = Bus::connect(&cfg).await?;
-                release::watch(&gh, &s, Some(&bus), &sha, &o).await
+                release::watch(&gh, &s, Some(&bus), &lock::HubLocks, &sha, &o).await
             }
             .map_err(lift)?;
             print!("{text}");
@@ -1684,9 +1684,9 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 ..tap::TapOpts::default()
             };
             let r = if dry_run {
-                tap::release(&ReadOnly(gh), &s, &version, &o).await
+                tap::release(&ReadOnly(gh), &s, &bot::CodexBot, &version, &o).await
             } else {
-                tap::release(&gh, &s, &version, &o).await
+                tap::release(&gh, &s, &bot::CodexBot, &version, &o).await
             }
             .map_err(lift)?;
             match r {

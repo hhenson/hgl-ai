@@ -329,6 +329,29 @@ fn options(entry: &release::Entry, rev: u64) -> bump::Execution<'_> {
     }
 }
 
+async fn run_bump<G: Gh>(
+    gh: &G,
+    fleet: &G,
+    s: &crate::Settings,
+    bus: &hgl_ai_bus::Bus,
+    opts: bump::Execution<'_>,
+    land: impl AsyncFn(u64, &str) -> Result<bool>,
+) -> Result<bump::Report> {
+    let repo = opts.plan.repo;
+    let hooks = bump::Hooks::new(
+        &crate::lock::HubLocks,
+        &crate::progress::HubProgress,
+        async |guard, pr, head| {
+            let checked = crate::guard::Checked::new(gh, guard);
+            crate::bot_request::request(&checked, s, bus, repo, pr, head)
+                .await
+                .map(|_| ())
+        },
+        land,
+    );
+    Box::pin(bump::execute(gh, fleet, s, bus, opts, hooks)).await
+}
+
 #[tokio::test]
 async fn owner_release_recovers_lost_replies_without_duplicate_refs_pr_tag_tap_or_status() {
     // The asynchronous landing gate normally lives in its own process.
@@ -352,14 +375,9 @@ async fn recover() {
     let fleet = Github(gh.0.clone(), "octo");
     for wrong in ["hhenson", "foreign"] {
         let wrong = Github(gh.0.clone(), wrong);
-        let error = Box::pin(bump::execute(
-            &gh,
-            &wrong,
-            &s,
-            &b,
-            options(entry, rev),
-            async |_, _| panic!("unauthenticated landing"),
-        ))
+        let error = run_bump(&gh, &wrong, &s, &b, options(entry, rev), async |_, _| {
+            panic!("unauthenticated landing")
+        })
         .await
         .unwrap_err();
         assert!(error.to_string().contains("non-owner fleet login"));
@@ -367,14 +385,14 @@ async fn recover() {
     }
     for msg in ["creating bump branch", "opening bump PR"] {
         let client = bus(&h).await;
-        let error = Box::pin(bump::execute(
+        let error = run_bump(
             &gh,
             &fleet,
             &s,
             &client,
             options(entry, rev),
             async |_, _| panic!("early landing"),
-        ))
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -391,14 +409,9 @@ async fn recover() {
         r.main_moved = true;
         r.orphan_closed = true;
     }
-    let error = Box::pin(bump::execute(
-        &gh,
-        &fleet,
-        &s,
-        &b,
-        options(entry, rev),
-        async |_, _| panic!("closed orphan landing"),
-    ))
+    let error = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |_, _| {
+        panic!("closed orphan landing")
+    })
     .await
     .unwrap_err();
     assert!(
@@ -413,14 +426,9 @@ async fn recover() {
     gh.0.lock().unwrap().orphan_closed = false;
     // A different main before the gate must stop with both writes still singular.
     gh.0.lock().unwrap().main_moved = true;
-    let error = Box::pin(bump::execute(
-        &gh,
-        &fleet,
-        &s,
-        &b,
-        options(entry, rev),
-        async |_, _| panic!("stale landing"),
-    ))
+    let error = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |_, _| {
+        panic!("stale landing")
+    })
     .await
     .unwrap_err();
     assert!(error.to_string().contains("main advanced"), "{error}");
@@ -429,7 +437,7 @@ async fn recover() {
     let acquired = tokio::sync::Notify::new();
     let resume = tokio::sync::Notify::new();
     let other = bus(&h).await;
-    let winner = bump::execute(&gh, &fleet, &s, &b, options(entry, rev), async |n, head| {
+    let winner = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |n, head| {
         assert_eq!((n, head), (7, HEAD));
         acquired.notify_one();
         resume.notified().await;
@@ -469,14 +477,14 @@ async fn recover() {
         result=&mut winner=>panic!("first caller stopped before landing: {result:?}"),
         ()=acquired.notified()=>{}
     }
-    let busy = Box::pin(bump::execute(
+    let busy = run_bump(
         &gh,
         &fleet,
         &s,
         &other,
         options(entry, rev),
         async |_, _| panic!("second landing"),
-    ))
+    )
     .await;
     assert!(matches!(busy, Err(Error::Locked(_))), "{busy:?}");
     resume.notify_one();
@@ -505,14 +513,14 @@ async fn recover() {
     };
     for _ in 0..2 {
         let client = bus(&h).await;
-        let error = Box::pin(bump::execute(
+        let error = run_bump(
             &gh,
             &fleet,
             &released_back,
             &client,
             options(entry, rev),
             never_land,
-        ))
+        )
         .await
         .unwrap_err()
         .to_string();
@@ -543,30 +551,16 @@ async fn recover() {
             r.wrong_formula = bad_formula;
         }
         let client = bus(&h).await;
-        let error = Box::pin(bump::execute(
-            &gh,
-            &fleet,
-            &s,
-            &client,
-            options(entry, rev),
-            never_land,
-        ))
-        .await
-        .unwrap_err()
-        .to_string();
+        let error = run_bump(&gh, &fleet, &s, &client, options(entry, rev), never_land)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(msg), "{error}");
         assert!(!error.contains("ghp_"));
     }
-    let report = Box::pin(bump::execute(
-        &gh,
-        &fleet,
-        &s,
-        &b,
-        options(entry, rev),
-        never_land,
-    ))
-    .await
-    .unwrap();
+    let report = run_bump(&gh, &fleet, &s, &b, options(entry, rev), never_land)
+        .await
+        .unwrap();
     assert_eq!(report.commit, MERGE);
     assert_eq!(
         report.assets,
@@ -588,16 +582,9 @@ async fn recover() {
         .unwrap();
     let restarted = bus(&h).await;
     assert_eq!(
-        Box::pin(bump::execute(
-            &gh,
-            &fleet,
-            &s,
-            &restarted,
-            options(entry, rev),
-            never_land
-        ))
-        .await
-        .unwrap(),
+        run_bump(&gh, &fleet, &s, &restarted, options(entry, rev), never_land)
+            .await
+            .unwrap(),
         report
     );
     let subject = hgl_ai_owner::event::status_subject();
@@ -636,14 +623,9 @@ async fn refused() {
     let gh = Github(Arc::default(), "hhenson");
     let fleet = Github(gh.0.clone(), "octo");
     gh.0.lock().unwrap().missing_vars = true;
-    let error = Box::pin(bump::execute(
-        &gh,
-        &fleet,
-        &s,
-        &b,
-        options(entry, rev),
-        async |_, _| panic!("no landing before the preflight"),
-    ))
+    let error = run_bump(&gh, &fleet, &s, &b, options(entry, rev), async |_, _| {
+        panic!("no landing before the preflight")
+    })
     .await
     .unwrap_err()
     .to_string();
