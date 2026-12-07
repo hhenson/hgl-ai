@@ -1867,9 +1867,12 @@ fn snapshot(seat: &Path, index: &Path) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
     let Some(r) = Rig::start().await else { return };
-    let seat = r.root.join("seat");
+    // A source is a path without links: the temporary directory may sit behind one (macOS's
+    // `/var`), which B2b's submission resolves before it sends the job.
+    let root = r.root.canonicalize().unwrap();
+    let seat = root.join("seat");
     git(
-        &r.root,
+        &root,
         &[
             "clone",
             "--quiet",
@@ -1878,7 +1881,7 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
         ],
     );
     let source = seat.join(".git");
-    let index = r.root.join("private-index");
+    let index = root.join("private-index");
     let before = git(&seat, &["for-each-ref"]);
     // The recipe's step needs f.txt: a snapshot that adds a file passes.
     std::fs::write(seat.join("added.txt"), "x\n").unwrap();
@@ -1886,7 +1889,7 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
     let job = worktree_job(&r, "20261207-120000-aaaaaa", &snap, &source);
     send_pr(&r, &job).await;
     let s = r.receipt(&job.id).await;
-    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?} {s:?}", s.reason);
     assert!(s.worktree && s.dirty, "{s:?}");
     assert_eq!(s.head.as_deref(), Some(snap.as_str()));
     assert!(s.queued_ms.is_some(), "queue time is measured: {s:?}");
@@ -1917,7 +1920,7 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
         &r,
         "20261207-120000-eeeeee",
         &snap,
-        &r.root.join("a/../seat/.git"),
+        &root.join("a/../seat/.git"),
     );
     let mut option = worktree_job(&r, "20261207-120000-ffffff", &snap, &source);
     option.source = Some("--upload-pack=touch pwned".into());
@@ -1940,6 +1943,35 @@ async fn a_worktree_build_runs_an_unpushed_snapshot_and_gives_no_verdict() {
     }
     assert!(r.bus.verdict_keys("verdict.").await.unwrap().is_empty());
     assert!(!r.root.join("pwned").exists());
+
+    // No verdict event either (the durable event stream): the passing and failing worktree
+    // builds above published none. A pushed build after them does, which proves the stream
+    // is read; its event is published after the builds before it, so no worktree event can
+    // still be on its way when it shows.
+    let pushed = r.job("20261207-120000-333333", &r.heads[1]);
+    r.send(&pushed).await;
+    assert_eq!(r.receipt(&pushed.id).await.status, BuildStatus::Pass);
+    let verdict_events = || async {
+        let rows = r
+            .bus
+            .history(
+                hgl_ai_proto::STREAM_EVENTS,
+                &hgl_ai_proto::EventKind::Verdict.subject(),
+                chrono::DateTime::UNIX_EPOCH,
+                100,
+            )
+            .await
+            .unwrap();
+        rows.into_iter()
+            .map(|m| serde_json::from_slice::<hgl_ai_proto::Event>(&m.payload).unwrap())
+            .filter_map(|e| e.progress)
+            .collect::<Vec<_>>()
+    };
+    until("the pushed build's verdict event", || async {
+        verdict_events().await.contains(&pushed.id)
+    })
+    .await;
+    assert_eq!(verdict_events().await, std::slice::from_ref(&pushed.id));
     r.stop().await;
 }
 
