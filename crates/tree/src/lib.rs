@@ -8,6 +8,7 @@
 pub mod clean;
 pub mod git;
 pub mod layout;
+mod remove;
 pub mod slug;
 pub mod stale;
 pub mod work;
@@ -38,6 +39,12 @@ pub enum TreeError {
     Io {
         path: PathBuf,
         source: std::io::Error,
+    },
+    #[error("cannot remove {path}, owned by uid {uid}: {detail}")]
+    Remove {
+        path: PathBuf,
+        uid: u32,
+        detail: String,
     },
     #[error("git {args} failed ({code:?}): {stderr}")]
     Git {
@@ -1802,22 +1809,7 @@ impl Trees {
     }
 
     fn remove_dir(&self, dir: &Path) -> Result<()> {
-        let dir = self.layout.confine(dir)?;
-        match std::fs::symlink_metadata(&dir) {
-            Ok(m) if m.file_type().is_symlink() => return Err(TreeError::Escape(dir)),
-            Ok(_) => {}
-            Err(_) => return Ok(()),
-        }
-        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-            return Err(TreeError::Invalid(format!(
-                "cannot remove directory {}",
-                dir.display()
-            )));
-        };
-        let parent_fd = std::fs::File::open(parent).map_err(|e| TreeError::io(parent, e))?;
-        let name = std::ffi::CString::new(name.as_bytes())
-            .map_err(|e| TreeError::io(&dir, std::io::Error::other(e)))?;
-        hgl_ai_seatbelt::remove_at(&parent_fd, &name).map_err(|e| TreeError::io(&dir, e.into()))
+        remove::remove_dir(&self.layout, dir)
     }
 }
 
