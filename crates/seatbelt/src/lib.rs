@@ -172,11 +172,18 @@ pub struct RemoveError {
     pub errno: rustix::io::Errno,
     pub path: PathBuf,
     pub uid: u32,
+    /// The denial was in the requested root's parent, not at `path` inside the root.
+    pub parent: bool,
 }
 
 impl RemoveError {
     fn at(errno: rustix::io::Errno, path: PathBuf, uid: u32) -> Self {
-        Self { errno, path, uid }
+        Self {
+            errno,
+            path,
+            uid,
+            parent: false,
+        }
     }
 
     fn in_dir(errno: rustix::io::Errno, path: PathBuf, dir: &impl std::os::fd::AsFd) -> Self {
@@ -184,6 +191,12 @@ impl RemoveError {
             .map(|st| st.st_uid)
             .unwrap_or(u32::MAX);
         Self::at(errno, path, uid)
+    }
+
+    fn in_parent(errno: rustix::io::Errno, dir: &impl std::os::fd::AsFd) -> Self {
+        let mut error = Self::in_dir(errno, PathBuf::new(), dir);
+        error.parent = true;
+        error
     }
 }
 
@@ -213,13 +226,11 @@ pub fn remove_at_detailed(
     name: &std::ffi::CStr,
 ) -> Result<(), RemoveError> {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
-    use std::os::unix::ffi::OsStrExt as _;
-    let path = PathBuf::from(OsStr::from_bytes(name.to_bytes()));
-    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|e| RemoveError::in_dir(e, PathBuf::new(), dir))?;
+    let path = PathBuf::new();
+    let st =
+        statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| RemoveError::in_parent(e, dir))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return unlinkat(dir, name, AtFlags::empty())
-            .map_err(|e| RemoveError::in_dir(e, PathBuf::new(), dir));
+        return unlinkat(dir, name, AtFlags::empty()).map_err(|e| RemoveError::in_parent(e, dir));
     }
     let top =
         open_owned(dir, name, &st).map_err(|e| RemoveError::at(e, path.clone(), st.st_uid))?;
@@ -233,7 +244,7 @@ pub fn remove_at_detailed(
             clear(&top, &top, &n, 1, &mut moved, &path)?;
         }
     }
-    unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(|e| RemoveError::in_dir(e, PathBuf::new(), dir))
+    unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(|e| RemoveError::in_parent(e, dir))
 }
 
 fn open_subdir(
@@ -367,7 +378,9 @@ fn clear(
             match renameat(dir, name, top, &to) {
                 // The name is an entry still to be removed: take the next.
                 Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => continue,
-                Err(e) => return Err(RemoveError::at(e, path, st.st_uid)),
+                Err(e) => {
+                    return Err(RemoveError::in_dir(e, parent.to_path_buf(), dir));
+                }
                 Ok(()) => return Ok(()),
             }
         }

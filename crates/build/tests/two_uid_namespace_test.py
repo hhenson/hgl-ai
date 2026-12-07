@@ -1,5 +1,7 @@
 import importlib.util
+import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -27,7 +29,6 @@ class FixtureCleanupTest(unittest.TestCase):
         def run(command, **kwargs):
             self.commands.append(command)
             if command[:4] == ["podman", "unshare", "sh", "-c"]:
-                import shutil
                 shutil.rmtree(self.scratch)
             return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
 
@@ -87,6 +88,58 @@ class FixtureCleanupTest(unittest.TestCase):
                     )
                 self.assertEqual(caught.exception.signum, signum)
                 self.assertFalse(self.scratch.exists())
+
+    def test_cleanup_before_storage_or_home_exists_removes_scratch(self):
+        shutil.rmtree(self.scratch / "storage")
+        shutil.rmtree(self.scratch / "run")
+        fixture.cleanup(self.scratch, self.env)
+        self.assertFalse(self.scratch.exists())
+        self.mock_run.assert_not_called()
+
+    def test_signal_during_cleanup_is_delivered_after_scratch_is_gone(self):
+        with mock.patch.object(
+            fixture,
+            "cleanup_confined",
+            side_effect=lambda _scratch, _env: shutil.rmtree(self.scratch),
+        ) as confined:
+            with mock.patch.object(
+                fixture.signal,
+                "pthread_sigmask",
+                side_effect=[set(), fixture.ReceivedSignal(signal.SIGINT)],
+            ) as mask:
+                with self.assertRaises(fixture.ReceivedSignal) as caught:
+                    fixture.run_fixture(self.scratch, self.env, lambda: None)
+        self.assertEqual(caught.exception.signum, signal.SIGINT)
+        confined.assert_called_once()
+        self.assertEqual(mask.call_count, 2)
+        self.assertFalse(self.scratch.exists())
+
+    def test_main_cleans_early_signal_and_reraises_the_received_signal(self):
+        task = Path(self.temp.name) / "task"
+        (task / "src").mkdir(parents=True)
+        handlers = {}
+
+        def install(signum, handler):
+            previous = handlers.get(signum, signal.SIG_DFL)
+            handlers[signum] = handler
+            return previous
+
+        def interrupt(*_args):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+
+        with mock.patch.dict(os.environ, {"HGL_AI_TASK_DIR": str(task)}):
+            with mock.patch.object(fixture.signal, "signal", side_effect=install):
+                with mock.patch.object(fixture.signal, "raise_signal") as raised:
+                    with mock.patch.object(fixture, "run_fixture", side_effect=interrupt):
+                        with mock.patch.object(fixture.shutil, "which", return_value="/tool"):
+                            with mock.patch.object(
+                                fixture.subprocess,
+                                "check_output",
+                                return_value="/toolchain\n",
+                            ):
+                                fixture.main()
+        raised.assert_called_once_with(signal.SIGTERM)
+        self.assertEqual(list((task / "tmp").glob("two-uid-*")), [])
 
     def test_failed_confined_removal_is_an_error(self):
         self.mock_run.side_effect = lambda command, **kwargs: subprocess.CompletedProcess(

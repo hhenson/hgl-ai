@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and run the two-UID worktree acceptance in a disposable rootless container."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
@@ -18,6 +19,18 @@ class ReceivedSignal(BaseException):
 
 class CleanupError(Exception):
     pass
+
+
+HANDLED_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+@contextmanager
+def defer_signals():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def exercise(scratch, env, src, sysroot, image, containerfile):
@@ -72,6 +85,24 @@ def exercise(scratch, env, src, sysroot, image, containerfile):
 
 
 def cleanup(scratch, env):
+    with defer_signals():
+        cleanup_confined(scratch, env)
+
+
+def cleanup_confined(scratch, env):
+    if not scratch.exists():
+        return
+    if not (scratch / "storage").exists():
+        shutil.rmtree(scratch)
+        return
+    for name in ["home", "tmp", "xdg", "run"]:
+        (scratch / name).mkdir(exist_ok=True)
+    (scratch / "xdg").chmod(0o700)
+    storage = scratch / "storage.toml"
+    if not storage.exists():
+        storage.write_text(
+            f'[storage]\ndriver = "overlay"\ngraphroot = "{scratch}/storage"\nrunroot = "{scratch}/run"\n'
+        )
     script = """
 podman --cgroup-manager=cgroupfs --root "$1/storage" --runroot "$1/run" system reset --force
 umount -R "$1/storage" 2>/dev/null
@@ -113,8 +144,9 @@ def main():
     def receive(signum, _frame):
         raise ReceivedSignal(signum)
 
-    handled = [signal.SIGTERM, signal.SIGINT]
-    previous = {signum: signal.signal(signum, receive) for signum in handled}
+    previous = {signum: signal.signal(signum, receive) for signum in HANDLED_SIGNALS}
+    scratch = None
+    env = {}
     try:
         task = Path(os.environ["HGL_AI_TASK_DIR"]).resolve()
         src = task / "src"
@@ -130,7 +162,8 @@ def main():
             subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
         )
         (task / "tmp").mkdir(exist_ok=True)
-        scratch = Path(tempfile.mkdtemp(prefix="two-uid-", dir=task / "tmp"))
+        with defer_signals():
+            scratch = Path(tempfile.mkdtemp(prefix="two-uid-", dir=task / "tmp"))
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(scratch / "home"),
@@ -156,9 +189,17 @@ def main():
             exercise(scratch, env, src, sysroot, image, containerfile)
 
         run_fixture(scratch, env, run)
-    except ReceivedSignal as caught:
-        signal.signal(caught.signum, signal.SIG_DFL)
-        signal.raise_signal(caught.signum)
+    except BaseException as caught:
+        if scratch is not None and scratch.exists():
+            try:
+                cleanup(scratch, env)
+            except BaseException as error:
+                print(f"cleanup failed: {error}", file=sys.stderr)
+        if isinstance(caught, ReceivedSignal):
+            signal.signal(caught.signum, signal.SIG_DFL)
+            signal.raise_signal(caught.signum)
+        else:
+            raise
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)

@@ -1,7 +1,7 @@
 #[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
 
@@ -23,11 +23,26 @@ impl UidRange {
 }
 
 pub(crate) fn remove_dir(layout: &Layout, dir: &Path) -> Result<()> {
+    let Some(dir) = existing_dir(layout, dir)? else {
+        return Ok(());
+    };
+    let parent = dir.parent().expect("a confined directory has a parent");
+    let name = dir.file_name().expect("a confined directory has a name");
+    let parent_fd = std::fs::File::open(parent).map_err(|e| TreeError::io(parent, e))?;
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|e| TreeError::io(&dir, io::Error::other(e)))?;
+    let removed = hgl_ai_seatbelt::remove_at_detailed(&parent_fd, &name);
+    finish(layout, &dir, removed)
+}
+
+fn existing_dir(layout: &Layout, dir: &Path) -> Result<Option<PathBuf>> {
     let dir = layout.confine(dir)?;
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.file_type().is_symlink() => return Err(TreeError::Escape(dir)),
         Ok(_) => {}
-        Err(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(TreeError::io(&dir, e)),
     }
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Err(TreeError::Invalid(format!(
@@ -35,12 +50,29 @@ pub(crate) fn remove_dir(layout: &Layout, dir: &Path) -> Result<()> {
             dir.display()
         )));
     };
-    let parent_fd = std::fs::File::open(parent).map_err(|e| TreeError::io(parent, e))?;
-    use std::os::unix::ffi::OsStrExt as _;
-    let name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|e| TreeError::io(&dir, io::Error::other(e)))?;
-    let removed = hgl_ai_seatbelt::remove_at_detailed(&parent_fd, &name);
-    finish(layout, &dir, removed)
+    let parent = if parent == layout.root() {
+        parent.to_path_buf()
+    } else {
+        layout.confine_existing(parent)?
+    };
+    Ok(Some(parent.join(name)))
+}
+
+fn blocked_path(
+    layout: &Layout,
+    dir: &Path,
+    error: &hgl_ai_seatbelt::RemoveError,
+) -> Result<PathBuf> {
+    if error.parent {
+        let parent = dir.parent().expect("a confined directory has a parent");
+        if parent == layout.root() {
+            Ok(parent.to_path_buf())
+        } else {
+            layout.confine(parent)
+        }
+    } else {
+        layout.confine(&dir.join(&error.path))
+    }
 }
 
 fn finish(
@@ -51,8 +83,9 @@ fn finish(
     match removed {
         Ok(()) => Ok(()),
         Err(e) if matches!(e.errno, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => {
+            let path = blocked_path(layout, dir, &e)?;
             let ranges = configured_ranges().map_err(|source| TreeError::Remove {
-                path: dir.join(&e.path),
+                path,
                 uid: e.uid,
                 detail: format!("{}; reading /etc/subuid: {source}", removal_error(&e)),
             })?;
@@ -74,7 +107,8 @@ fn finish_with(
         Err(e) if matches!(e.errno, rustix::io::Errno::ACCESS | rustix::io::Errno::PERM) => e,
         Err(e) => return Err(TreeError::io(dir, e.errno.into())),
     };
-    let path = layout.confine(&dir.join(&e.path))?;
+    let dir = layout.confine(dir)?;
+    let path = blocked_path(layout, &dir, &e)?;
     if !ranges.iter().any(|range| range.contains(e.uid)) {
         return Err(TreeError::Remove {
             path,
@@ -85,25 +119,22 @@ fn finish_with(
             ),
         });
     }
-    match std::fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() => return Err(TreeError::Escape(dir.to_path_buf())),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(TreeError::io(dir, e)),
-    }
-    unshare(dir).map_err(|source| TreeError::Remove {
+    let Some(dir) = existing_dir(layout, &dir)? else {
+        return Ok(());
+    };
+    unshare(&dir).map_err(|source| TreeError::Remove {
         path: path.clone(),
         uid: e.uid,
         detail: format!("{}; podman unshare: {source}", removal_error(&e)),
     })?;
-    match std::fs::symlink_metadata(dir) {
+    match std::fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Ok(_) => Err(TreeError::Remove {
             path,
             uid: e.uid,
             detail: "podman unshare returned success but the tree remains".into(),
         }),
-        Err(source) => Err(TreeError::io(dir, source)),
+        Err(source) => Err(TreeError::io(&dir, source)),
     }
 }
 
@@ -114,15 +145,41 @@ fn removal_error(e: &hgl_ai_seatbelt::RemoveError) -> String {
 #[cfg(target_os = "linux")]
 fn configured_ranges() -> io::Result<Vec<UidRange>> {
     let uid = unsafe { libc::geteuid() };
-    let username = unsafe {
-        let entry = libc::getpwuid(uid);
-        (!entry.is_null() && !(*entry).pw_name.is_null()).then(|| {
-            std::ffi::CStr::from_ptr((*entry).pw_name)
-                .to_string_lossy()
-                .into_owned()
-        })
-    };
+    let username = current_username(uid)?;
     read_ranges(Path::new("/etc/subuid"), uid, username.as_deref())
+}
+
+#[cfg(target_os = "linux")]
+fn current_username(uid: u32) -> io::Result<Option<String>> {
+    let mut len = 1024usize;
+    loop {
+        let mut buf = vec![0u8; len];
+        let mut entry = unsafe { std::mem::zeroed::<libc::passwd>() };
+        let mut result = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() || entry.pw_name.is_null() {
+                return Ok(None);
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+            return Ok(Some(name.to_string_lossy().into_owned()));
+        }
+        if rc != libc::ERANGE {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if len >= 1024 * 1024 {
+            return Err(io::Error::other("passwd entry exceeds 1 MiB"));
+        }
+        len *= 2;
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -196,13 +253,13 @@ mod tests {
     use rustix::io::Errno;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::PathBuf;
 
     fn blocked(_root: &Path, errno: Errno, uid: u32) -> hgl_ai_seatbelt::RemoveError {
         hgl_ai_seatbelt::RemoveError {
             errno,
             path: PathBuf::from("storage/overlay"),
             uid,
+            parent: false,
         }
     }
 
@@ -250,6 +307,22 @@ mod tests {
                 len: 1
             }]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reentrant_uid_lookup_is_consistent_across_threads() {
+        let uid = unsafe { libc::geteuid() };
+        let expected = current_username(uid).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..50 {
+                        assert_eq!(current_username(uid).unwrap(), expected);
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -301,6 +374,58 @@ mod tests {
             );
             std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
+    }
+
+    #[test]
+    fn real_parent_denial_reports_parent_without_duplicating_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(temp.path().join("work")).unwrap();
+        let parent = layout.root().join("seat");
+        let dir = parent.join("tree");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = remove_dir(&layout, &dir).unwrap_err();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&parent).unwrap());
+        assert!(matches!(
+            &err,
+            TreeError::Remove { path, uid: actual, .. } if *path == parent && *actual == uid
+        ));
+        assert!(!err.to_string().contains("tree/tree"), "{err}");
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn symlinked_ancestor_and_work_root_are_not_removal_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(temp.path().join("work")).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(outside.join("seat/tree")).unwrap();
+        std::fs::write(outside.join("seat/tree/kept"), "yes").unwrap();
+        std::os::unix::fs::symlink(&outside, layout.root().join("seat-link")).unwrap();
+        let escaped = layout.root().join("seat-link/seat/tree");
+        assert!(matches!(
+            remove_dir(&layout, &escaped),
+            Err(TreeError::Escape(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("seat/tree/kept")).unwrap(),
+            "yes"
+        );
+
+        let err = finish_with(
+            &layout,
+            layout.root(),
+            Err(blocked(layout.root(), Errno::ACCESS, 1100)),
+            &[UidRange {
+                start: 1000,
+                len: 200,
+            }],
+            |_| panic!("work_root must not be passed to podman"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, TreeError::Escape(_)));
+        assert!(layout.root().exists());
     }
 
     #[test]
