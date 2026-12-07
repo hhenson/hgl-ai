@@ -483,7 +483,10 @@ fn a_reused_container_id_is_not_signalled() {
                 nonce: "0123456789abcdef0123456789abcdef".into(),
                 what: "step".into(),
                 owner: 1,
-                container: Container::Session { sid: Some(sid) },
+                container: Container::Session {
+                    sid: Some(sid),
+                    leader: None,
+                },
                 roots: roots.clone(),
             })
             .unwrap(),
@@ -501,8 +504,24 @@ fn a_reused_container_id_is_not_signalled() {
             })
             .unwrap(),
     );
+    // One naming that session's leader with a start token not its own: a leader that
+    // had the pid before.
+    drop(
+        records
+            .create(Record {
+                nonce: "00112233445566778899aabbccddeeff".into(),
+                what: "step".into(),
+                owner: 1,
+                container: Container::Session {
+                    sid: Some(sid),
+                    leader: Some(procs::Process::open(sid).unwrap().start_token().unwrap() ^ 1),
+                },
+                roots: vec![root.join("jobs.1").display().to_string()],
+            })
+            .unwrap(),
+    );
     let t = lane(&root, Method::Rlimit).take_over().unwrap();
-    assert_eq!(t.records, 2, "{t:?}");
+    assert_eq!(t.records, 3, "{t:?}");
     assert_eq!(t.killed, 0, "{t:?}");
     assert!(alive(sid), "the unrelated process is not signalled");
     kill(sid);
@@ -725,4 +744,30 @@ fn a_profiled_step_runs_the_lanes_own_toolchain() {
         Some(toolchain.as_path()),
         "{said}"
     );
+}
+
+/// BUILD-19 on a session executor: a command that exits leaving a worker in its session
+/// with no trace of its nonce (macOS shows no other process's environment): the worker
+/// is killed before the leader is reaped, while the session id is still the leader's.
+#[test]
+fn a_session_commands_left_worker_is_killed_before_its_leader_is_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let local = lane(&root, Method::Rlimit);
+    let ws = job(&local, "20261207-000000-000009");
+    let worker = dir.path().join("worker");
+    let script = format!(
+        "/usr/bin/env -i /bin/sleep 600 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+        worker.display()
+    );
+    let r = local.run_step(
+        &ws,
+        &step(&script),
+        &dir.path().join("step.log"),
+        &Cancel::default(),
+    );
+    assert_eq!(r.exit, Some(0), "{r:?}");
+    let pid = pid_in(&worker);
+    assert!(!alive(pid), "the worker left in the session is killed");
+    assert_eq!(record_files(&root), 0);
 }

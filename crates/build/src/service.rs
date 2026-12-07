@@ -637,23 +637,6 @@ async fn lane_loop(
         }
     };
     tracing::info!(builder = %lane.label, "serving the label");
-    // BUILD-19: the commands former holders of this executor left, killed, and the roots
-    // they may still write replaced, before anything is cleaned or a job is taken. The
-    // `flock` and the lease are this process's now: a holder of this host is gone, or is
-    // the outgoing builder, whose live records are left alone (hgl-ai#1122).
-    let taken = {
-        let l = lane.clone();
-        blocking(move || take_over(&l)).await
-    };
-    if let Err(e) = taken {
-        let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
-        drop(flock);
-        return Err(ServiceError::Other(format!(
-            "builder {}: {}",
-            lane.label,
-            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
-        )));
-    }
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
@@ -742,6 +725,30 @@ async fn lane_loop(
             }
         })
     };
+    // BUILD-19: the commands former holders of this executor left, killed, and the roots
+    // they may still write replaced (a session lane's rustup home provisioned again),
+    // before anything is cleaned or a job is taken. The `flock` and the lease are this
+    // process's now: a holder of this host is gone, or is the outgoing builder, whose
+    // live records are left alone (hgl-ai#1122). After the refresher starts: a
+    // provisioning can outlast half the lease's `max_age`.
+    let taken = {
+        let l = lane.clone();
+        blocking(move || take_over(&l)).await
+    };
+    if let Err(e) = taken {
+        refresher.abort();
+        let _ = refresher.await;
+        forward.abort();
+        if let Some(l) = lease.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
+        }
+        drop(flock);
+        return Err(ServiceError::Other(format!(
+            "builder {}: {}",
+            lane.label,
+            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+        )));
+    }
     let (conn_stop_tx, conn_stop) = watch::channel(false);
     let mut supervisor = match (&lane.conn, &lane.kick) {
         (Some(c), Some(k)) => Some(tokio::spawn(ssh::supervise(

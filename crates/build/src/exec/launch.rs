@@ -109,7 +109,10 @@ impl Launcher {
                 let (unit, slice) = container::record_scope(&nonce);
                 Container::Scope { unit, slice }
             }
-            Method::Rlimit => Container::Session { sid: None },
+            Method::Rlimit => Container::Session {
+                sid: None,
+                leader: None,
+            },
         };
         let held = r.records.create(Record {
             nonce,
@@ -156,9 +159,14 @@ impl Launcher {
                         s.unproven.push(Some(record.roots.clone()));
                     }
                 }
-                Container::Session { sid } => {
+                Container::Session { sid, leader } => {
                     if let Some(sid) = sid {
-                        s.killed += container::empty_session(*sid, &record.nonce, GRACE);
+                        let session = container::Session {
+                            sid: *sid,
+                            leader: *leader,
+                            nonce: &record.nonce,
+                        };
+                        s.killed += container::empty_session(&session, GRACE);
                     }
                     s.unproven.push(Some(record.roots.clone()));
                     dead.remove()?;
@@ -445,7 +453,7 @@ impl Launch {
                     Container::Scope { unit, slice } => {
                         cap.container_scope(unit.clone(), slice.clone())
                     }
-                    Container::Session { .. } => cap.new_session(),
+                    Container::Session { .. } => cap.container_session(),
                 }
             }
         }
@@ -455,7 +463,13 @@ impl Launch {
     fn started(&mut self, pid: u32) {
         if let Some((held, _)) = &mut self.recorded
             && matches!(held.record().container, Container::Session { .. })
-            && let Err(e) = held.set_container(Container::Session { sid: Some(pid) })
+            && let Err(e) = held.set_container(Container::Session {
+                sid: Some(pid),
+                // Read now, while the child cannot have been reaped.
+                leader: hgl_ai_cap::procs::Process::open(pid)
+                    .and_then(|p| p.start_token())
+                    .ok(),
+            })
         {
             tracing::warn!("recording the session of {}: {e}", held.record().what);
         }
@@ -484,9 +498,14 @@ impl Launch {
                     Ok(())
                 }
             }
-            Container::Session { sid } => {
+            Container::Session { sid, leader } => {
                 if let Some(sid) = sid {
-                    container::empty_session(*sid, &record.nonce, GRACE);
+                    let session = container::Session {
+                        sid: *sid,
+                        leader: *leader,
+                        nonce: &record.nonce,
+                    };
+                    container::empty_session(&session, GRACE);
                 }
                 held.remove()
             }

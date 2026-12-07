@@ -535,6 +535,8 @@ pub struct CapCommand {
     unit: Option<String>,
     group: bool,
     session: bool,
+    /// The session is a recorded command's container ([`CapCommand::container_session`]).
+    drain_session: bool,
 }
 
 impl CapCommand {
@@ -558,6 +560,7 @@ impl CapCommand {
             unit: None,
             group: false,
             session: false,
+            drain_session: false,
         }
     }
 
@@ -605,6 +608,14 @@ impl CapCommand {
         self.session = true;
         self.group = true;
         self
+    }
+
+    /// [`CapCommand::new_session`] for a recorded command's container ([`container`]):
+    /// when the command exits, before it is reaped (its pid, and so its session id, still
+    /// its own), every process left in its session is signalled: TERM, the grace, KILL.
+    pub fn container_session(mut self) -> Self {
+        self.drain_session = true;
+        self.new_session()
     }
 
     /// Use `method` instead of the detected one.
@@ -768,6 +779,7 @@ impl CapCommand {
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
             pgid,
+            session: self.drain_session,
         })
     }
 }
@@ -820,6 +832,9 @@ pub struct CapChild {
     /// The turn slice this run made, stopped when it ends.
     slice: Option<String>,
     pgid: Option<u32>,
+    /// It leads a session that is a recorded command's container: what is left in it is
+    /// signalled when it exits, before it is reaped.
+    session: bool,
 }
 
 /// How a capped run ended.
@@ -982,6 +997,11 @@ impl CapChild {
         let mut scope_cg: Option<PathBuf> = None;
         let pgid = self.pgid;
         let status = loop {
+            if self.session && exited_unreaped(me) {
+                // Unreaped, the leader holds its pid and so its session id: every
+                // process in the session is this command's (docs/build.md BUILD-19).
+                drain_session(me, self.spec.kill_after);
+            }
             if let Some(status) = self.child.try_wait()? {
                 break status;
             }
@@ -1201,6 +1221,65 @@ fn cgroup_procs(dir: &Path) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Whether child `pid` has exited, without reaping it.
+fn exited_unreaped(pid: u32) -> bool {
+    let id: libc::id_t = pid;
+    // SAFETY: a zeroed siginfo_t is valid; waitid only writes it, and WNOWAIT leaves the
+    // child to be reaped.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        ) != 0
+        {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        let exited = info.si_pid;
+        #[cfg(not(target_os = "macos"))]
+        let exited = info.si_pid();
+        exited != 0
+    }
+}
+
+/// TERM to every live process in session `sid` but its leader, KILL to those left after
+/// `grace`. The caller holds the leader unreaped, so the session is its own.
+fn drain_session(sid: u32, grace: Duration) {
+    let members = || -> Vec<procs::Process> {
+        procs::list()
+            .into_iter()
+            .filter(|p| p.pid != sid && !p.zombie)
+            .filter_map(|p| procs::Process::open(p.pid).ok())
+            .filter(|h| h.session().is_ok_and(|s| s == sid))
+            .collect()
+    };
+    let first = members();
+    if first.is_empty() {
+        return;
+    }
+    for p in &first {
+        let _ = p.signal(libc::SIGTERM);
+    }
+    let end = Instant::now() + grace;
+    while Instant::now() < end && !members().is_empty() {
+        std::thread::sleep(POLL);
+    }
+    let end = Instant::now() + SHELL_GRACE;
+    loop {
+        let left = members();
+        if left.is_empty() || Instant::now() >= end {
+            break;
+        }
+        for p in &left {
+            let _ = p.signal(libc::SIGKILL);
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 fn send(pid: u32, sig: libc::c_int) {

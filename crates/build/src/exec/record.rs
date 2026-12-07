@@ -23,8 +23,14 @@ pub enum Container {
     /// A transient scope in `slice`, whose cgroup proves it empty (Linux): any other
     /// command's.
     Scope { unit: String, slice: String },
-    /// The session the command leads; `None` until it started.
-    Session { sid: Option<u32> },
+    /// The session the command leads; `None` until it started. `leader` is the
+    /// leader's start token ([`hgl_ai_cap::procs::Process::start_token`]): while that
+    /// process lives, its session is the command's.
+    Session {
+        sid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        leader: Option<u64>,
+    },
 }
 
 /// One recorded command.
@@ -200,7 +206,10 @@ mod tests {
             nonce: nonce.into(),
             what: "git".into(),
             owner: std::process::id(),
-            container: Container::Session { sid: None },
+            container: Container::Session {
+                sid: None,
+                leader: None,
+            },
             roots: vec!["/w/jobs.1".into()],
         }
     }
@@ -214,8 +223,11 @@ mod tests {
         let records = Records::new(dir.path().join("records"));
         assert!(records.dead().unwrap().is_empty());
         let mut a = records.create(record(A)).unwrap();
-        a.set_container(Container::Session { sid: Some(42) })
-            .unwrap();
+        a.set_container(Container::Session {
+            sid: Some(42),
+            leader: Some(7),
+        })
+        .unwrap();
         let b = records.create(record(B)).unwrap();
         assert_eq!(records.live().unwrap(), 2);
         assert!(records.dead().unwrap().is_empty(), "held records are live");
@@ -227,7 +239,13 @@ mod tests {
         let dead = records.dead().unwrap();
         assert_eq!(dead.len(), 1);
         let r = dead[0].record.clone().unwrap();
-        assert_eq!(r.container, Container::Session { sid: Some(42) });
+        assert_eq!(
+            r.container,
+            Container::Session {
+                sid: Some(42),
+                leader: Some(7)
+            }
+        );
         assert_eq!(r.roots, ["/w/jobs.1"]);
         // Held by the taker: no second taker sees it meanwhile.
         assert!(records.dead().unwrap().is_empty());

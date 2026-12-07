@@ -96,7 +96,18 @@ impl Process {
         u32::try_from(sid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))
     }
 
-    /// Whether this process's environment, as it was at its exec, has `key=value`. `ESRCH`
+    /// A number fixed for this process's life that a later process with its pid does not
+    /// share: its start time in clock ticks since boot (Linux), its unique id (macOS).
+    /// `ESRCH` when it exited or its pid moved to another process while it was read.
+    pub fn start_token(&self) -> io::Result<u64> {
+        let token = imp::start_token(self.pid)?;
+        self.handle.still(self.pid)?;
+        Ok(token)
+    }
+
+    /// Whether this process's environment, as it was at its exec, has `key=value`.
+    /// macOS withholds another process's environment from a caller that is not root:
+    /// there this is `false` for every process but this one. `ESRCH`
     /// when it exited or its pid moved to another process while it was read.
     pub fn carries(&self, key: &str, value: &str) -> io::Result<bool> {
         let want = format!("{key}={value}");
@@ -163,6 +174,17 @@ mod imp {
                 .collect()
         };
         Ok(Identity { exe, args })
+    }
+
+    pub fn start_token(pid: u32) -> io::Result<u64> {
+        let bad = || io::Error::from_raw_os_error(libc::ESRCH);
+        let stat = crate::read_limited(format!("/proc/{pid}/stat"), crate::SMALL_READ)?;
+        let rest = &stat[stat.rfind(')').ok_or_else(bad)? + 1..];
+        // Field 22, `starttime`: the 20th after the command name.
+        rest.split_whitespace()
+            .nth(19)
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(bad)
     }
 
     pub fn environ(pid: u32) -> io::Result<Vec<OsString>> {
@@ -316,6 +338,10 @@ mod imp {
     pub fn environ(pid: u32) -> io::Result<Vec<OsString>> {
         let p = c_int::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
         Ok(procargs(p)?.1)
+    }
+
+    pub fn start_token(pid: u32) -> io::Result<u64> {
+        Ok(generation(pid)?.1)
     }
 
     /// `KERN_PROCARGS2`: `argc`, the exec path, NUL padding, then `argc` NUL-terminated
@@ -493,6 +519,9 @@ mod imp {
     pub fn environ(_pid: u32) -> io::Result<Vec<std::ffi::OsString>> {
         Err(none())
     }
+    pub fn start_token(_pid: u32) -> io::Result<u64> {
+        Err(none())
+    }
     pub struct Handle;
     impl Handle {
         pub fn open(_pid: u32) -> io::Result<Handle> {
@@ -665,14 +694,24 @@ mod integration {
             i64::from(h.session().unwrap()),
             i64::from(unsafe { libc::getsid(0) })
         );
-        assert!(h.carries("HGL_AI_PROBE_NONCE", "n1").unwrap());
+        // macOS withholds another process's environment: there it is never carried.
+        assert_eq!(
+            h.carries("HGL_AI_PROBE_NONCE", "n1").unwrap(),
+            cfg!(target_os = "linux")
+        );
         assert!(!h.carries("HGL_AI_PROBE_NONCE", "n2").unwrap());
         // A whole entry only: not a prefix of the name, nor its value split elsewhere.
         assert!(!h.carries("HGL_AI_PROBE_NONC", "E=n1").unwrap());
+        // Its start token is its own: not this process's, the same each time.
+        let token = h.start_token().unwrap();
+        assert_eq!(h.start_token().unwrap(), token);
+        let me = Process::open(std::process::id()).unwrap();
+        assert_ne!(me.start_token().unwrap(), token);
         exit_unreaped(child.id());
         child.wait().unwrap();
         assert!(h.carries("HGL_AI_PROBE_NONCE", "n1").is_err());
         assert!(h.session().is_err());
+        assert!(h.start_token().is_err());
     }
 
     /// The pid moved to another process between the lookup and the signal: that process

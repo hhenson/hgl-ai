@@ -142,27 +142,59 @@ pub fn stop_slice(name: &str) {
     }
 }
 
-/// The processes positively of the recorded command `nonce` whose session is `sid`: in
-/// that session and carrying its nonce. Each handle reaches that process only.
-pub fn session_members(sid: u32, nonce: &str) -> Vec<Process> {
-    if sid <= 1 || !valid_nonce(nonce) {
-        return Vec::new();
-    }
-    let me = std::process::id();
-    procs::list()
-        .into_iter()
-        .filter(|p| p.pid != me && !p.zombie)
-        .filter_map(|p| Process::open(p.pid).ok())
-        .filter(|h| {
-            h.session().is_ok_and(|s| s == sid) && h.carries(NONCE_ENV, nonce).unwrap_or(false)
+/// The session a recorded command leads: its id (the leader's pid), the leader's
+/// [`Process::start_token`] where it was read, and the command's nonce.
+#[derive(Debug, Clone, Copy)]
+pub struct Session<'a> {
+    pub sid: u32,
+    pub leader: Option<u64>,
+    pub nonce: &'a str,
+}
+
+impl Session<'_> {
+    /// Whether the recorded leader lives: the process with pid `sid` and its start
+    /// token. A session id is not reused while its leader lives, nor while any process
+    /// is in the session, so every process in it is then the command's.
+    fn leader_lives(&self) -> bool {
+        self.leader.is_some_and(|token| {
+            Process::open(self.sid)
+                .and_then(|p| p.start_token())
+                .is_ok_and(|t| t == token)
         })
-        .collect()
+    }
+
+    /// The processes positively the command's: in its session, and either the recorded
+    /// leader lived when the session was first looked at (`ours`) or the process carries
+    /// the nonce (where the environment can be read: not on macOS). Each handle reaches
+    /// that process only.
+    fn members(&self, ours: bool) -> Vec<Process> {
+        if self.sid <= 1 || !valid_nonce(self.nonce) {
+            return Vec::new();
+        }
+        let me = std::process::id();
+        procs::list()
+            .into_iter()
+            .filter(|p| p.pid != me && !p.zombie)
+            .filter_map(|p| Process::open(p.pid).ok())
+            .filter(|h| {
+                h.session().is_ok_and(|s| s == self.sid)
+                    && (ours || h.carries(NONCE_ENV, self.nonce).unwrap_or(false))
+            })
+            .collect()
+    }
+}
+
+/// The processes positively of the recorded command (see [`Session`]) now.
+pub fn session_members(session: &Session) -> Vec<Process> {
+    session.members(session.leader_lives())
 }
 
 /// TERM to [`session_members`], KILL to those still there after `grace`. How many
 /// processes were signalled. It proves nothing about a process that left the session.
-pub fn empty_session(sid: u32, nonce: &str, grace: Duration) -> usize {
-    let first = session_members(sid, nonce);
+pub fn empty_session(session: &Session, grace: Duration) -> usize {
+    // Decided once: the leader's TERM does not make its session another's.
+    let ours = session.leader_lives();
+    let first = session.members(ours);
     if first.is_empty() {
         return 0;
     }
@@ -171,12 +203,12 @@ pub fn empty_session(sid: u32, nonce: &str, grace: Duration) -> usize {
         let _ = p.signal(libc::SIGTERM);
     }
     let end = Instant::now() + grace;
-    while Instant::now() < end && !session_members(sid, nonce).is_empty() {
+    while Instant::now() < end && !session.members(ours).is_empty() {
         std::thread::sleep(crate::POLL);
     }
     let end = Instant::now() + crate::SHELL_GRACE;
     loop {
-        let left = session_members(sid, nonce);
+        let left = session.members(ours);
         if left.is_empty() || Instant::now() >= end {
             break;
         }
@@ -235,10 +267,13 @@ mod tests {
         let nonce = "0123456789abcdef0123456789abcdef";
         // SAFETY: getsid(0) has no preconditions.
         let own = u32::try_from(unsafe { libc::getsid(0) }).unwrap();
-        assert!(session_members(0, nonce).is_empty());
-        assert!(session_members(1, nonce).is_empty());
-        assert!(session_members(own, "not a nonce").is_empty());
-        // This process's session holds no process with a fresh nonce.
-        assert!(session_members(own, nonce).is_empty());
+        let session = |sid, nonce, leader| Session { sid, leader, nonce };
+        assert!(session_members(&session(0, nonce, None)).is_empty());
+        assert!(session_members(&session(1, nonce, None)).is_empty());
+        assert!(session_members(&session(own, "not a nonce", None)).is_empty());
+        // This process's session holds no process with a fresh nonce, and a leader whose
+        // start token is not the recorded one is not the command's.
+        assert!(session_members(&session(own, nonce, None)).is_empty());
+        assert!(session_members(&session(own, nonce, Some(u64::MAX))).is_empty());
     }
 }

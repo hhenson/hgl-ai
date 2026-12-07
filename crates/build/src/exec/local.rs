@@ -1439,7 +1439,10 @@ mod tests {
             nonce: nonce.into(),
             what: "step".into(),
             owner: 1,
-            container: crate::exec::record::Container::Session { sid: None },
+            container: crate::exec::record::Container::Session {
+                sid: None,
+                leader: None,
+            },
             roots: roots.iter().map(|r| r.display().to_string()).collect(),
         }
     }
