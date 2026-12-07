@@ -69,6 +69,14 @@ impl Seat {
     pub fn screen_subject(&self) -> String {
         format!("{SCREEN_NOTES_PREFIX}.{}", self.0)
     }
+    /// `hgl.notes.builder.<seat>`: builder execution receipts and refusal alerts (hgl-ai#1362).
+    pub fn builder_subject(&self) -> String {
+        format!("{BUILDER_NOTES_PREFIX}.{}", self.0)
+    }
+    /// `hgl.notes.build-recovery.<seat>`: coordinator build-recovery notices (hgl-ai#1362).
+    pub fn build_recovery_subject(&self) -> String {
+        format!("{BUILD_RECOVERY_NOTES_PREFIX}.{}", self.0)
+    }
     /// Durable consumer name `inbox-<seat>`.
     pub fn consumer(&self) -> String {
         format!("inbox-{}", self.0)

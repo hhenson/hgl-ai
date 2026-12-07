@@ -1,4 +1,4 @@
-use hgl_ai_proto::build::KV_BUILD;
+use hgl_ai_proto::build::{COMPLETION_KEYS, KV_BUILD};
 use hgl_ai_proto::{KV_CONSOLE, KV_METRICS};
 
 use super::{Access, Row, all, keys, row};
@@ -10,6 +10,12 @@ pub(super) fn rows() -> Vec<Row> {
         // Build runs and the repository configuration that builders and releases use.
         row(all(KV_BUILD), [R, R, R, R, No, No, No, No, No]),
         row(keys(KV_BUILD, "run.>"), [W, W, W, No, No, No, No, No, No]),
+        // Durable builder completion evidence (hgl-ai#1362): only builders write it;
+        // existing bucket readers keep read access through `all(KV_BUILD)`.
+        row(
+            keys(KV_BUILD, COMPLETION_KEYS),
+            [No, No, W, No, No, No, No, No, No],
+        ),
         Row {
             lander: W,
             ..row(keys(KV_BUILD, "recipe.>"), [No; 9])

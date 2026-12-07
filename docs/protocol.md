@@ -105,7 +105,7 @@ before hub users takes one shared token until it moves.
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Events | stream `HGL_EVENTS`, one subject per kind, `hgl.events.<kind>` | file storage, `max_age` 14 d, dedup window 24 h: one JSON event per subject, no receiver; one provisioned durable per responder (§12) |
-| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
+| Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept), `completion.<delivery>` (builder completion evidence, `builder` writes) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
 Screen records use `rule.<id>` for the rule and `rule._ids` for discovery.
@@ -321,6 +321,13 @@ standing Ready while it is retained.
   and issue notes without a recent complete non-security label observation.
   For notes without an issue, the follow-up window is ten minutes for the
   same sender and repository.
+
+  Builder execution receipts and refusal alerts travel on
+  `hgl.notes.builder.<recipient>` (published only by the builder role), and
+  coordinator build-recovery notices travel on
+  `hgl.notes.build-recovery.<recipient>` (published only by the coordinator role);
+  `HGL_NOTES` (`hgl.notes.>`) covers both subjects. Restricted clients use the
+  role-account layout for JetStream isolation (`docs/install-profiles.md`, Hub users).
 ## 5. Worktrees
 
 - **PROTO-12 — The bridge owns worktrees.** On `assign` or `review` the
