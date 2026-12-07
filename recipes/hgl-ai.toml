@@ -90,6 +90,23 @@ parser = "cargo"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "test-workspace"
+# The parallel workspace test runner: unit tests and binary-stability regression (#1335).
+run = """
+if [ -f ci/test_test_workspace.py ]; then
+  python3 -B -m unittest ci/test_test_workspace.py
+else
+  echo 'skipped: no workspace test runner regression in this checkout'
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["ci/test-workspace.py", "ci/test_test_workspace.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:cargo"]
+
+[[step]]
 name = "test"
 # The live tests use nats-server from PATH and skip without it.
 # Builders also run this imported recipe against checkouts predating the runner.

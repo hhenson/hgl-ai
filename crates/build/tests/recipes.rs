@@ -31,8 +31,10 @@ fn hgraph() -> Recipe {
 /// hgl-ai#978: a compiler step runs the plugin's tracked compiler script and
 /// leaves `HGL_TEST_CLI`, `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` for the Gradle
 /// step, which is what makes the four opt-in process classes run.
+/// hgl-ai#1331: two more steps regenerate the parser and documentation fixtures
+/// and reject stale tracked outputs, with documentation reusing that compiler.
 #[test]
-fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
+fn jetbrains_plugin_recipe_runs_the_linux_gate() {
     use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -42,7 +44,12 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
     let plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         plan.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-        ["compiler", "gradle"]
+        [
+            "compiler",
+            "parser-fixtures",
+            "documentation-fixture",
+            "gradle"
+        ]
     );
 
     let compiler = plan[0].run_for(Platform::Linux).unwrap();
@@ -55,6 +62,10 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
         compiler.contains("HGL_AI_BUILD_DIR/hgl-test-compiler.env"),
         "{compiler}"
     );
+    assert!(
+        compiler.contains(r#"CARGO_TARGET_DIR="$dest/target""#),
+        "{compiler}"
+    );
     let needs = plan[0].needs();
     for tool in ["cargo", "git", "g++-15", "micromamba"] {
         assert!(
@@ -65,7 +76,41 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
         );
     }
 
-    let run = plan[1].run_for(Platform::Linux).unwrap();
+    let parser = plan[1].run_for(Platform::Linux).unwrap();
+    assert!(parser.contains("tools/refresh_test_data.sh"), "{parser}");
+    assert!(
+        parser.contains(r#"test -z "$(git status --porcelain -- src/test/testData/parser)""#),
+        "{parser}"
+    );
+    for tool in ["python3", "git"] {
+        assert!(
+            plan[1]
+                .needs()
+                .iter()
+                .any(|n| matches!(n, Need::Tool(t) if t == tool)),
+            "parser-fixtures does not need tool:{tool}"
+        );
+    }
+
+    let documentation = plan[2].run_for(Platform::Linux).unwrap();
+    assert!(
+        documentation
+            .contains(r#"python3 tools/refresh_doc_fixture.py "$HGL_AI_BUILD_DIR/test-compiler""#),
+        "{documentation}"
+    );
+    assert!(
+        documentation.contains("git diff --exit-code -- src/test/testData/documentation"),
+        "{documentation}"
+    );
+    assert!(
+        plan[2]
+            .needs()
+            .iter()
+            .any(|n| matches!(n, Need::Step(s) if s == "compiler")),
+        "documentation-fixture does not need the compiler step"
+    );
+
+    let run = plan[3].run_for(Platform::Linux).unwrap();
     assert!(
         run.contains(r#"JAVA_HOME="${HGL_SDK_JAVA:-$HOME/.jdks/temurin-25}""#),
         "{run}"
@@ -87,7 +132,7 @@ fn jetbrains_plugin_recipe_runs_the_gradle_gate_on_jdk_25() {
         "{run}"
     );
     assert!(
-        plan[1]
+        plan[3]
             .needs()
             .iter()
             .any(|n| matches!(n, Need::Step(s) if s == "compiler")),

@@ -14,11 +14,14 @@
 # and HglDebugTestSuiteTest run with the rest of each test task. The IDE bundle
 # supplies the LLDB DAP adapter on Linux; where a builder has none, the debugger
 # classes are a validation limit and the other classes still run.
+# Fixture checks (hgl-ai#1331) regenerate the parser corpus from the pinned spec
+# submodules and the documentation model from the same pinned compiler, then fail
+# if their tracked outputs differ.
 # Wrapper, IDE and verifier downloads use the builder's network and stay in its
 # Gradle home. The compiler checkout, SDK and dependency prefix live in the build
 # directory, so a builder job starts without them and makes them once.
-# Both steps cap at 64G because each includes a C++ build: the SDK in the compiler
-# step, and the tests' native fixtures in the Gradle step.
+# The compiler and Gradle steps cap at 64G because each includes a C++ build: the
+# SDK in the compiler step, and the tests' native fixtures in the Gradle step.
 repo = "hgl_jetbrains_plugin"
 env = { CXX = "g++-15" }
 
@@ -34,7 +37,8 @@ env_file="$HGL_AI_BUILD_DIR/hgl-test-compiler.env"
 pin=$(cat -- tools/test-compiler.pin)
 echo "hgl_jetbrains_plugin test compiler pin $pin"
 # The script prints one line, HGL_TEST_CLI=<path>; its progress goes to stderr.
-line=$(HGL_HGRAPH_SDK="$sdk" HGL_HGRAPH_DEPS="$deps" tools/build_test_compiler.sh "$dest")
+# Keep hgl where refresh_doc_fixture.py expects it: <checkout>/target/debug/hgl.
+line=$(CARGO_TARGET_DIR="$dest/target" HGL_HGRAPH_SDK="$sdk" HGL_HGRAPH_DEPS="$deps" tools/build_test_compiler.sh "$dest")
 case $line in
   HGL_TEST_CLI=/*) ;;
   *) echo "compiler: tools/build_test_compiler.sh printed no HGL_TEST_CLI path" >&2; exit 1 ;;
@@ -51,6 +55,32 @@ time = "60m"
 parser = "lines"
 patterns = { error = ['^error(\[[A-Za-z0-9]+\])?: .+$', '^CMake Error.*$', '^cargo: error: .+$'], warning = ['^warning: .+$', '^CMake Warning.*$'] }
 needs = ["tool:cargo", "tool:git", "tool:g++-15", "tool:micromamba"]
+
+[[step]]
+name = "parser-fixtures"
+run = '''
+set -eu
+tools/refresh_test_data.sh
+test -z "$(git status --porcelain -- src/test/testData/parser)"
+'''
+platforms = ["linux"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
+name = "documentation-fixture"
+run = '''
+set -eu
+python3 tools/refresh_doc_fixture.py "$HGL_AI_BUILD_DIR/test-compiler"
+git diff --exit-code -- src/test/testData/documentation
+'''
+platforms = ["linux"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git", "step:compiler"]
 
 [[step]]
 name = "gradle"
