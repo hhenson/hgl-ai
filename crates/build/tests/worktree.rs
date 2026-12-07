@@ -83,7 +83,7 @@ fn snapshot(seat: &Path, private_index: &Path) -> String {
 }
 
 struct Rig {
-    _tmp: tempfile::TempDir,
+    _tmp: Option<tempfile::TempDir>,
     root: PathBuf,
     origin: PathBuf,
     seat: PathBuf,
@@ -96,6 +96,13 @@ impl Rig {
     fn new() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
+        let mut rig = Self::at(root);
+        rig._tmp = Some(tmp);
+        rig
+    }
+
+    fn at(root: PathBuf) -> Rig {
+        let root = root.canonicalize().unwrap();
         let origin = root.join("origin.git");
         std::fs::create_dir_all(&origin).unwrap();
         git(&origin, &["init", "--quiet", "--bare", "-b", "main"]);
@@ -116,7 +123,7 @@ impl Rig {
         git(&seat, &["add", "staged.txt"]);
         let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
         Rig {
-            _tmp: tmp,
+            _tmp: None,
             root,
             origin,
             seat,
@@ -544,32 +551,39 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
     assert_eq!(worktree_fingerprint(&rig.seat), files_before);
 }
 
-/// The required two-effective-UID acceptance (hgl-ai#1322). The outer seat stages through
-/// production code in a subprocess with umask 077. Its live builder recipe re-enters this
-/// test as hgl_build, fetches the staged bundle through production checkout, proves a direct
-/// write is denied, and leaves a marker owned by that second UID.
+fn become_unprivileged(uid: u32, command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: the namespace root has CAP_SETUID/CAP_SETGID. No allocation or shared state
+    // is touched between fork and exec beyond these direct credential syscalls.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setresgid(uid, uid, uid) != 0
+                || libc::setresuid(uid, uid, uid) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
+/// `two_uid_namespace.py`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
+/// and the still-running seat then proves its HEAD, refs, index and files are unchanged.
 #[test]
 fn separate_builder_user_fetches_seat_snapshot_read_only() {
+    use std::io::{BufRead as _, Read as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    const BUILDER: &str = "HGL_TEST_SNAPSHOT_BUILDER";
-    const SEAT: &str = "HGL_TEST_SNAPSHOT_SEAT";
-    const ROOT: &str = "HGL_TEST_SNAPSHOT_ROOT";
-    const HEAD: &str = "HGL_TEST_SNAPSHOT_HEAD";
+    const ROLE: &str = "HGL_TEST_TWO_UID_ROLE";
+    const ROOT: &str = "HGL_TEST_TWO_UID_ROOT";
+    const HEAD: &str = "HGL_TEST_TWO_UID_HEAD";
     let name = "separate_builder_user_fetches_seat_snapshot_read_only";
-    if std::env::var_os(BUILDER).is_some() {
-        let params = std::env::var_os("HGL_TEST_SNAPSHOT_PARAMS")
-            .map(|path| std::fs::read_to_string(path).unwrap())
-            .unwrap_or_default();
-        let mut embedded_lines = params.lines();
-        let root = std::env::var_os(ROOT)
-            .map(PathBuf::from)
-            .or_else(|| embedded_lines.next().map(PathBuf::from))
-            .unwrap();
-        let head = std::env::var(HEAD)
-            .ok()
-            .or_else(|| embedded_lines.next().map(String::from))
-            .unwrap();
+    let role = std::env::var(ROLE).unwrap_or_default();
+    if role == "builder" {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let head = std::env::var(HEAD).unwrap();
         let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
         let ex = Local::new(root.join("builder-user"), BTreeMap::new(), Git::default());
         let checkout = Checkout {
@@ -602,15 +616,19 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         ex.cleanup(&ws).unwrap();
         std::fs::write(root.join("builder-ok"), std::process::id().to_string()).unwrap();
+        println!("builder uid 1001: fetch passed; direct write denied");
         return;
     }
-    if std::env::var_os(SEAT).is_some() {
+    if role == "seat" {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let rig = Rig::at(root);
+        let before = rig.seat_state();
+        let files_before = worktree_fingerprint(&rig.seat);
         // SAFETY: this dedicated subprocess changes only its own umask.
         unsafe { libc::umask(0o077) };
-        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
         let snapshot = hgl_ai_build::worktree::stage(
-            &root.join("seat"),
-            &root.join("work"),
+            &rig.seat,
+            &rig.root.join("work"),
             "20261207-120000-abcdef",
         )
         .unwrap();
@@ -619,107 +637,72 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
             0o444
         );
         println!("snapshot={}", snapshot.head);
+        std::io::stdout().flush().unwrap();
+        let mut go = [0];
+        std::io::stdin().read(&mut go).unwrap();
+        assert_eq!(rig.seat_state(), before, "HEAD, refs, status, stash, index");
+        assert_eq!(worktree_fingerprint(&rig.seat), files_before);
+        println!("seat uid 1000: HEAD, refs, index and working files unchanged");
         return;
     }
-    let Some(config) = std::env::var_os("HGL_TEST_LIVE_CONFIG") else {
+    if std::env::var_os("HGL_TEST_TWO_UID").is_none() {
         eprintln!(
-            "skipped: set HGL_TEST_LIVE_CONFIG and HGL_TEST_LIVE_BUILDER for the real second-UID run"
+            "skipped: run `python3 crates/build/tests/two_uid_namespace.py` for the isolated two-UID case"
         );
         return;
-    };
-    let builder = std::env::var("HGL_TEST_LIVE_BUILDER").unwrap();
-    let rig = Rig::new();
-    assert!(
-        Command::new("chmod")
-            .args(["-R", "a+rX"])
-            .arg(&rig.root)
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::fs::set_permissions(&rig.root, std::fs::Permissions::from_mode(0o777)).unwrap();
-    let before = rig.seat_state();
-    let files_before = worktree_fingerprint(&rig.seat);
-    let staged = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(SEAT, "1")
-        .env(ROOT, &rig.root)
-        .output()
-        .unwrap();
-    assert!(
-        staged.status.success(),
-        "{}",
-        String::from_utf8_lossy(&staged.stderr)
-    );
-    let staged_out = String::from_utf8_lossy(&staged.stdout);
-    let snapshot = staged_out
-        .lines()
-        .find_map(|line| line.strip_prefix("snapshot="))
-        .unwrap()
-        .to_string();
-    let source = rig
-        .root
-        .join("work/snapshots/20261207-120000-abcdef.bundle");
-    assert_eq!(std::fs::metadata(&source).unwrap().uid(), unsafe {
-        libc::geteuid()
-    });
-    assert_eq!(rig.seat_state(), before, "HEAD, refs, status, stash, index");
-    assert_eq!(worktree_fingerprint(&rig.seat), files_before);
-
-    struct Remove(Vec<PathBuf>);
-    impl Drop for Remove {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = std::fs::remove_file(path);
-            }
-        }
     }
-    let params_path = std::env::var_os("HGL_TEST_SNAPSHOT_PARAMS")
-        .map(PathBuf::from)
-        .expect("the review recipe names its parameter file");
-    std::fs::write(
-        &params_path,
-        format!("{}\n{snapshot}\n", rig.root.display()),
-    )
-    .unwrap();
-    let _remove = Remove(vec![source.clone(), params_path]);
-    let current = git(
-        Path::new(env!("CARGO_MANIFEST_DIR")),
-        &["rev-parse", "HEAD"],
-    );
-    let revision = std::env::var("HGL_TEST_LIVE_RECIPE_REV").unwrap();
-    let result = Command::new("hgl-ai")
-        .arg("--config")
-        .arg(&config)
-        .args([
-            "build",
-            "run",
-            "hgl-ai",
-            "--platform",
-            "linux",
-            "--builder",
-            &builder,
-            "--head",
-            &current,
-            "--recipe-rev",
-            &revision,
-            "--steps",
-            "separate-builder-probe",
-            "--timeout",
-            "5m",
-        ])
-        .env_remove("HGL_AI_TURN")
-        .output()
-        .unwrap();
+    assert_eq!(unsafe { libc::geteuid() }, 0, "the namespace maps root");
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let root = tmp.path().join("case");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::fs::create_dir(root.join("work")).unwrap();
+    std::fs::set_permissions(root.join("work"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let test = std::env::current_exe().unwrap();
+    let command = |role: &str| {
+        let mut c = Command::new(&test);
+        c.args(["--exact", name, "--nocapture"])
+            .env(ROLE, role)
+            .env(ROOT, &root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    let mut seat = command("seat");
+    become_unprivileged(1000, &mut seat);
+    let mut seat = seat.spawn().unwrap();
+    let mut stdout = std::io::BufReader::new(seat.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let snapshot = line
+        .strip_prefix("snapshot=")
+        .map(str::trim)
+        .unwrap_or_else(|| panic!("seat failed before staging: {line}"))
+        .to_string();
+    let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
+    assert_eq!(std::fs::metadata(&source).unwrap().uid(), 1000);
+
+    let mut builder = command("builder");
+    builder.env(HEAD, &snapshot);
+    become_unprivileged(1001, &mut builder);
+    let built = builder.output().unwrap();
+    seat.stdin.as_mut().unwrap().write_all(b"go").unwrap();
+    let seated = seat.wait_with_output().unwrap();
     assert!(
-        result.status.success(),
-        "stdout {}\nstderr {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
     );
-    let marker = std::fs::metadata(rig.root.join("builder-ok")).unwrap();
-    assert_ne!(marker.uid(), unsafe { libc::geteuid() });
-    assert_eq!(rig.seat_state(), before, "after the builder fetch");
-    assert_eq!(worktree_fingerprint(&rig.seat), files_before);
-    std::fs::remove_file(source).unwrap();
+    assert!(
+        seated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seated.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(root.join("builder-ok")).unwrap().uid(),
+        1001
+    );
+    println!("two distinct unprivileged effective UIDs: seat 1000, builder 1001");
 }
