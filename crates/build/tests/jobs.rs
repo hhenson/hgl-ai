@@ -2247,11 +2247,16 @@ async fn a_lost_lease_ends_the_service_with_an_error() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     let thief = "lab9 pid 1 (builder) id 00000000";
-    let _thief = r
-        .bus
-        .lock_take_over("builder.lab1", thief, &held)
-        .await
-        .unwrap();
+    let _thief = loop {
+        match r.bus.lock_take_over("builder.lab1", thief, &held).await {
+            Ok(lease) => break lease,
+            Err(hgl_ai_bus::BusError::Held { holder, .. }) if holder == held => {
+                assert!(Instant::now() < deadline, "lease renewal kept winning");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("taking over the lease: {e}"),
+        }
+    };
     assert_eq!(
         r.bus
             .lock_get("builder.lab1")
