@@ -1861,6 +1861,7 @@ fn missing_detached_status_reports_dead_process() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn local_task_builds_seed_and_reuse_an_isolated_cargo_home() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1977,6 +1978,7 @@ run = 'printf new > "$CARGO_HOME/registry/cache/demo/$HGL_AI_BUILD_ID.crate"'
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn local_task_builds_use_the_inherited_config_relative_wrapper() {
     use std::os::unix::fs::PermissionsExt;

@@ -1808,7 +1808,16 @@ impl Trees {
             Ok(_) => {}
             Err(_) => return Ok(()),
         }
-        std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Err(TreeError::Invalid(format!(
+                "cannot remove directory {}",
+                dir.display()
+            )));
+        };
+        let parent_fd = std::fs::File::open(parent).map_err(|e| TreeError::io(parent, e))?;
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|e| TreeError::io(&dir, std::io::Error::other(e)))?;
+        hgl_ai_seatbelt::remove_at(&parent_fd, &name).map_err(|e| TreeError::io(&dir, e.into()))
     }
 }
 

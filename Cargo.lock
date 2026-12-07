@@ -1718,6 +1718,7 @@ dependencies = [
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-proto",
+ "hgl-ai-seatbelt",
  "libc",
  "regex",
  "serde",
