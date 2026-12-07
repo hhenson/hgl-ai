@@ -977,7 +977,14 @@ async fn a_builder_receipt_resumes_the_existing_task_session() {
 async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
     let mut h = harness();
     h.cfg.builder.worktree = true;
-    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let root = h.root.join("work/snapshots");
+    let write = cfg!(target_os = "macos")
+        .then(|| format!("printf granted > '{}/probe'\n", root.display()))
+        .unwrap_or_default();
+    h.script(
+        "codex",
+        &format!("{write}cat '{}'", fixture("codex-ok.jsonl")),
+    );
     let (tx, j) = h.start(&["w1"]);
     let assigned = h.bus.push(
         "w1",
@@ -988,10 +995,18 @@ async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
     let expected = format!("\"{}\"=\"write\"", root.display());
     let calls = h.calls("codex");
     assert_eq!(calls.len(), 1);
-    assert!(
-        calls[0].args.iter().any(|arg| arg.contains(&expected)),
-        "missing {expected}: {:?}",
-        calls[0].args
-    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            std::fs::read_to_string(root.join("probe")).unwrap(),
+            "granted",
+            "the Seatbelt seat really wrote the snapshot root"
+        );
+    } else {
+        assert!(
+            calls[0].args.iter().any(|arg| arg.contains(&expected)),
+            "missing {expected}: {:?}",
+            calls[0].args
+        );
+    }
     stop(tx, j).await;
 }

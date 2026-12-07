@@ -89,7 +89,11 @@ struct Call {
 }
 
 /// Scripted turns share call counters, gates and a local bare remote across tasks.
-pub(super) fn scripted_seat(work: &Path, root: &Path) -> std::io::Result<hgl_ai_seatbelt::Launch> {
+pub(super) fn scripted_seat(
+    work: &Path,
+    root: &Path,
+    writable: &[PathBuf],
+) -> std::io::Result<hgl_ai_seatbelt::Launch> {
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
     // Use only the test's shared state and canned CLI output, including when the
     // developer running the suite has no service account or runtime logins.
@@ -107,6 +111,9 @@ pub(super) fn scripted_seat(work: &Path, root: &Path) -> std::io::Result<hgl_ai_
         work,
         None,
     )?;
+    for path in writable.iter().skip(1) {
+        run.grant(path, true)?;
+    }
     run.grant(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures"),
         false,

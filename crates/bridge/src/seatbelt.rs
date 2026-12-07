@@ -97,7 +97,7 @@ fn profile(
 ) -> io::Result<Launch> {
     #[cfg(test)]
     if let Some(root) = &opts.scripted_cli_root {
-        return crate::tests::scripted_seat(work, root);
+        return crate::tests::scripted_seat(work, root, writable);
     }
     let home = service_home()?;
     let (key, default) = match runtime {
