@@ -257,11 +257,17 @@ impl Bus {
         seat: &Seat,
         info: Option<&jetstream::consumer::Info>,
     ) -> Vec<(String, Option<time::OffsetDateTime>)> {
-        [seat.subject(), seat.owner_subject(), seat.screen_subject()]
-            .into_iter()
-            .map(|s| (s, None))
-            .chain(info.map(|i| (Seat::broadcast().subject(), Some(i.created))))
-            .collect()
+        [
+            seat.subject(),
+            seat.owner_subject(),
+            seat.screen_subject(),
+            seat.builder_subject(),
+            seat.build_recovery_subject(),
+        ]
+        .into_iter()
+        .map(|s| (s, None))
+        .chain(info.map(|i| (Seat::broadcast().subject(), Some(i.created))))
+        .collect()
     }
 
     /// The first note at or after `from` that the inbox would accept.

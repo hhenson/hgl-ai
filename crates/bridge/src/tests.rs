@@ -706,6 +706,7 @@ mod trees;
 mod turns;
 mod work;
 
+mod build_receipts;
 mod priority;
 
 #[cfg(feature = "integration-tests")]

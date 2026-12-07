@@ -96,6 +96,7 @@ pub(super) fn mandatory(
     note.sender.is_reserved()
         || note.sender.as_str() == cfg.github.controller
         || note.sender.as_str() == cfg.github.coord_seat && landed.is_none()
+        || hgl_ai_proto::build::is_build_address(&note.sender)
         || !matches!(
             note.kind,
             Kind::Note | Kind::Done | Kind::Question | Kind::Blocked

@@ -49,7 +49,11 @@ impl Bus {
             .stream_raw(STREAM_NOTES, &stream, source.seq, None)
             .await?;
         let signer = stored.and_then(|m| {
-            if parse_note(m.subject.as_str(), &m.payload).ok().as_ref() != Some(&source.note) {
+            if parse_note(m.subject.as_str(), &m.payload, self.coord_seat())
+                .ok()
+                .as_ref()
+                != Some(&source.note)
+            {
                 return None;
             }
             note_auth::original_signer(&m.headers, &m.payload, m.time.unix_timestamp())
@@ -77,6 +81,10 @@ impl Bus {
         if cfg.max_ack_pending != 1
             || !cfg.filter_subjects.contains(&controller.subject())
             || !cfg.filter_subjects.contains(&controller.owner_subject())
+            || !cfg.filter_subjects.contains(&controller.builder_subject())
+            || !cfg
+                .filter_subjects
+                .contains(&controller.build_recovery_subject())
             || shadow_start(cfg).is_none()
         {
             return Err(nats(
@@ -171,14 +179,15 @@ impl Bus {
             .await
     }
 
-    /// Read unicast history even for seats absent from the current configuration.
+    /// Read note history across ordinary and protected subjects, even for seats absent
+    /// from the current configuration.
     pub async fn read_note_history_page(
         &self,
         from: u64,
         max: usize,
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
         self.read(
-            vec![format!("{SUBJECT_PREFIX}.*")],
+            vec![format!("{SUBJECT_PREFIX}.>")],
             from,
             max,
             Duration::ZERO,
@@ -195,7 +204,7 @@ impl Bus {
         max: usize,
     ) -> Result<(Vec<(StreamNote, Option<String>)>, Option<u64>)> {
         self.read_ids(
-            vec![format!("{SUBJECT_PREFIX}.*")],
+            vec![format!("{SUBJECT_PREFIX}.>")],
             from,
             max,
             Duration::ZERO,
@@ -220,18 +229,49 @@ impl Bus {
     }
 
     /// Recover a publish by its retained ID after the JetStream deduplication window.
-    /// A missing recipient searches all regular note subjects.
+    /// A missing recipient searches all note subjects; a named recipient searches its
+    /// ordinary and protected subjects. The returned [`StreamNote`] preserves its actual
+    /// stored broker `subject` and `msg_id`.
     pub async fn retained_note(
         &self,
         recipient: Option<&Seat>,
+        from: u64,
+        msg_id: &str,
+    ) -> Result<Option<StreamNote>> {
+        let subjects = match recipient {
+            Some(seat) => vec![
+                seat.subject(),
+                seat.owner_subject(),
+                seat.screen_subject(),
+                seat.builder_subject(),
+                seat.build_recovery_subject(),
+            ],
+            None => vec![format!("{SUBJECT_PREFIX}.>")],
+        };
+        Box::pin(self.retained_note_subjects(subjects, from, msg_id)).await
+    }
+
+    /// Recover a publish by its retained ID on exact `subject` only, so a colliding ID
+    /// stored on another subject cannot satisfy an authenticated lookup.
+    pub async fn retained_note_on(
+        &self,
+        subject: &str,
+        from: u64,
+        msg_id: &str,
+    ) -> Result<Option<StreamNote>> {
+        Box::pin(self.retained_note_subjects(vec![subject.to_owned()], from, msg_id)).await
+    }
+
+    async fn retained_note_subjects(
+        &self,
+        subjects: Vec<String>,
         mut from: u64,
         msg_id: &str,
     ) -> Result<Option<StreamNote>> {
-        let subject = recipient.map_or_else(|| format!("{SUBJECT_PREFIX}.*"), Seat::subject);
         loop {
             let (notes, last) = self
                 .read(
-                    vec![subject.clone()],
+                    subjects.clone(),
                     from,
                     READ_BATCH,
                     Duration::ZERO,
@@ -257,7 +297,13 @@ impl Bus {
             .get_stream(STREAM_NOTES)
             .await
             .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
-        let mut subjects = vec![seat.subject(), seat.owner_subject(), seat.screen_subject()];
+        let mut subjects = vec![
+            seat.subject(),
+            seat.owner_subject(),
+            seat.screen_subject(),
+            seat.builder_subject(),
+            seat.build_recovery_subject(),
+        ];
         let (from, broadcast_start) = match stream.consumer_info(seat.consumer()).await {
             Ok(i) => {
                 subjects.push(Seat::broadcast().subject());
@@ -395,9 +441,24 @@ impl Delivery {
     /// A delivery not bound to the hub, for tests of code that consumes deliveries.
     /// Its `ack`, `nak`, `in_progress` and `term` succeed and do nothing.
     pub fn detached(seq: u64, delivered: u64, note: Note) -> Delivery {
+        let subject = note.subject();
+        Self::detached_with(seq, delivered, subject, None, note)
+    }
+
+    /// A detached delivery with explicit broker `subject` and `msg_id`, for tests of
+    /// protected builder and build-recovery deliveries.
+    pub fn detached_with(
+        seq: u64,
+        delivered: u64,
+        subject: String,
+        msg_id: Option<String>,
+        note: Note,
+    ) -> Delivery {
         Delivery {
             seq,
             delivered,
+            subject,
+            msg_id,
             note,
             published_at: chrono::Utc::now(),
             handle: None,
