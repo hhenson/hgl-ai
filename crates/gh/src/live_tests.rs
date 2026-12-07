@@ -28,10 +28,6 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    pub(crate) fn url_for_test(&self) -> &str {
-        &self.url
-    }
-
     /// Stop the server for good and keep its port silent: connections wait in the
     /// backlog and are never answered, as a hub that is down.
     fn kill(&mut self) {
