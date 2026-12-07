@@ -1104,6 +1104,13 @@ under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
 
+For the one-host-first worktree-builder trial, set `worktree = true` in that host's seat
+configuration's `[builder]`, and use the same absolute `paths.work_root` in the seat and
+builder configurations so both name `<work_root>/snapshots`. Leave it false on every other
+host. On an opted-in host with seats, doctor fails unless the builder's effective UID differs
+from the seat's and its explicitly configured credential is a regular mode-0600 file owned by
+the builder UID. The existing service check proves that this configured builder is running.
+
 #### Builder handover (Linux)
 
 The Linux builder service alternates between `hgl-ai-builder.service` and

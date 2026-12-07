@@ -511,7 +511,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         } else if n.sender.is_screen() {
             s.push_str("From the screen, not a ruling.\n");
         }
-        s.push_str(&truncate(n.body.trim_end(), budget));
+        let rendered = crate::completion::render_receipt(n);
+        s.push_str(&truncate(
+            rendered.as_deref().unwrap_or_else(|| n.body.trim_end()),
+            budget,
+        ));
         s.push('\n');
     }
     s
@@ -786,6 +790,35 @@ mod tests {
         assert!(p.contains("answer from screen to w1"));
         assert!(p.contains("From the screen, not a ruling.\nSee #184."));
         assert!(!p.contains("Post a ruling"));
+    }
+
+    #[test]
+    fn a_builder_receipt_is_rendered_as_a_concise_summary() {
+        let s = seat("w1");
+        let summary = serde_json::json!({
+            "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
+            "head": "a".repeat(40), "host": "build-1", "platform": "linux",
+            "executor": "local", "status": "fail", "worktree": true,
+            "started_at": "", "log_dir": "",
+            "steps": [{"name": "test", "status": "fail", "wall_ms": 1}],
+            "errors": [{"step": "test", "file": "src/lib.rs", "line": 9,
+                "message": "mismatch", "count": 1, "start": 0, "end": 1}],
+        });
+        let n = Note::new(
+            seat("builder-build-1"),
+            s.clone(),
+            Kind::Receipt,
+            summary.to_string(),
+        );
+        let p = build(&ctx(None, &s), &[(1, 1, &n)]);
+        for expected in [
+            "Build 20261207-120000-abcdef demo at aaaaaaaaaaaa on build-1 (linux): FAIL (worktree; no verdict)",
+            "test: fail",
+            "src/lib.rs:9: mismatch [test]",
+        ] {
+            assert!(p.contains(expected), "missing {expected:?} in {p}");
+        }
+        assert!(!p.contains("\"steps\""), "raw transport JSON leaked: {p}");
     }
 
     #[test]

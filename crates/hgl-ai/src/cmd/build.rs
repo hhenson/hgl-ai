@@ -19,7 +19,7 @@ use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_proto::Seat;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, COLD_BUILD_VERSION, Platform, StepStatus, Summary,
-    VerdictValue, VerdictWord, check_build_id, new_build_id, reply_seat,
+    VerdictValue, VerdictWord, WORKTREE_BUILD_VERSION, check_build_id, new_build_id, reply_seat,
 };
 use hgl_ai_tree::Git;
 use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
@@ -261,6 +261,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Run(a) => {
             if a.platform.is_some() {
                 run_remote(ctx, *a).await
+            } else if worktree_enabled(ctx)? {
+                run_worktree(ctx, *a).await
             } else {
                 run_local(ctx, *a).await
             }
@@ -429,6 +431,17 @@ async fn connect(ctx: &Ctx) -> anyhow::Result<(Config, Bus)> {
     let cfg = ctx.load_config()?;
     let bus = Bus::connect(&cfg).await?;
     Ok((cfg, bus))
+}
+
+fn worktree_enabled(ctx: &Ctx) -> anyhow::Result<bool> {
+    if !ctx.config_path()?.try_exists()? {
+        return Ok(false);
+    }
+    Ok(ctx.load_config()?.builder.worktree)
+}
+
+fn in_turn() -> bool {
+    std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty())
 }
 
 fn print_summary(ctx: &Ctx, s: &Summary) {
@@ -638,7 +651,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     super::raise_nofile("build");
     // The bridge ends a turn with every process of its slice and every process that
     // carries its marker: a build detached here would end with the turn.
-    let in_turn = std::env::var_os("HGL_AI_TURN").is_some_and(|v| !v.is_empty());
+    let in_turn = in_turn();
     if a.detach && a.id.is_none() && in_turn {
         let p = Platform::current().map_or("linux", Platform::as_str);
         return Err(NotReady(format!(
@@ -860,8 +873,115 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
 
 pub use hgl_ai_build::request::choose;
 
+async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
+    for (given, what) in [
+        (a.recipe.is_some(), "--recipe"),
+        (a.head.is_some(), "--head"),
+        (a.base.is_some(), "--base"),
+        (a.pr_base.is_some(), "--pr-base"),
+        (a.log_dir.is_some(), "--log-dir"),
+        (a.build_dir.is_some(), "--build-dir"),
+        (a.timeout.is_some(), "--timeout"),
+    ] {
+        if given {
+            bail!("{what} is not used by a host-builder worktree run");
+        }
+    }
+    let (cfg, bus) = connect(ctx).await?;
+    let platform = Platform::current().context("this host has no builder platform")?;
+    let src = source_dir(a.dir.clone())?.canonicalize()?;
+    let repo = repo_name(a.repo.clone(), &src)?;
+    if store::recipe_get(&bus, &repo, a.recipe_rev)
+        .await?
+        .is_none()
+    {
+        return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
+    }
+    let seat = sender(&cfg)?;
+    let task = task_dir().context("a worktree build needs HGL_AI_TASK_DIR")?;
+    let task = hgl_ai_tree::read_task(&task)?;
+    if task.repo != repo {
+        bail!("the task is for {}, not {repo}", task.repo);
+    }
+    if a.issue != 0 && a.issue != task.issue {
+        bail!(
+            "--issue {} differs from the task's #{}",
+            a.issue,
+            task.issue
+        );
+    }
+    let issue = task.issue;
+    let builders = bus.builders().await?;
+    let Some(b) = choose(&builders, platform, Some(&cfg.host), None) else {
+        return Err(NotReady(format!(
+            "no {platform} builder {} is registered on the hub",
+            cfg.host
+        ))
+        .into());
+    };
+    if !b.reachable {
+        eprintln!(
+            "hgl-ai: builder {} is unreachable ({}); the job waits for it",
+            b.label,
+            b.reason.as_deref().unwrap_or("no reason given")
+        );
+    }
+    let id = match &a.id {
+        Some(id) => {
+            check_build_id(id)?;
+            id.clone()
+        }
+        None => new_build_id(),
+    };
+    let snapshot =
+        hgl_ai_build::worktree::stage(&src, &cfg.work_root()?, &id).map_err(anyhow::Error::msg)?;
+    let job = BuildJob {
+        train_base: Vec::new(),
+        v: WORKTREE_BUILD_VERSION,
+        id: id.clone(),
+        repo: repo.clone(),
+        head: snapshot.head.clone(),
+        base: None,
+        issue,
+        steps: a.steps.clone(),
+        recipe_rev: a.recipe_rev,
+        keep_going: a.keep_going,
+        cold: false,
+        worktree: true,
+        source: Some(snapshot.source.display().to_string()),
+        verdict: None,
+        full: false,
+        reply_to: reply_seat(&id)?,
+        notify: Some(seat.clone()),
+        requester: seat.to_string(),
+    };
+    if let Err(e) = hgl_ai_build::request::send(&bus, seat, &b, &job).await {
+        let _ = std::fs::remove_file(&snapshot.source);
+        return Err(e.into());
+    }
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "id": id,
+                "builder": b.label,
+                "head": snapshot.head,
+                "worktree": true,
+            })
+        );
+    } else {
+        println!("{id}");
+        eprintln!(
+            "worktree sent to {}; its receipt will resume this task's session",
+            b.label
+        );
+    }
+    Ok(EXIT_OK)
+}
+
 async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let platform = a.platform.expect("checked");
+    let turn = in_turn();
     let (cfg, bus) = connect(ctx).await?;
     let src = source_dir(a.dir.clone())?;
     let repo = repo_name(a.repo.clone(), &src)?;
@@ -938,19 +1058,30 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         verdict: None,
         full: false,
         reply_to: reply.clone(),
-        notify: a.notify.clone(),
+        notify: if turn {
+            Some(sender(&cfg)?)
+        } else {
+            a.notify.clone()
+        },
         requester: requester(Some(&cfg)),
     };
     hgl_ai_build::request::send(&bus, sender(&cfg)?, &b, &job).await?;
-    if a.detach {
+    if a.detach || turn {
         if ctx.json {
             println!("{}", serde_json::json!({ "id": id, "builder": b.label }));
         } else {
             println!("{id}");
-            eprintln!(
-                "sent to {}; `hgl-ai build wait {id}` prints the summary",
-                b.label
-            );
+            if turn {
+                eprintln!(
+                    "sent to {}; its receipt will resume this task's session",
+                    b.label
+                );
+            } else {
+                eprintln!(
+                    "sent to {}; `hgl-ai build wait {id}` prints the summary",
+                    b.label
+                );
+            }
         }
         return Ok(EXIT_OK);
     }
@@ -1136,7 +1267,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     notify: None,
                     requester: requester.clone(),
                 };
-                hgl_ai_build::request::send(&bus, sender.clone(), &b, &job).await?;
+                hgl_ai_build::request::send_recorded(&bus, sender.clone(), &b, &job).await?;
                 (id, b.label)
             }
         };

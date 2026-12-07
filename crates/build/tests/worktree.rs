@@ -463,3 +463,263 @@ fn a_worktree_source_that_cannot_be_trusted_is_not_run() {
     assert!(m.contains("not on origin"), "{m}");
     assert!(!pwned.exists());
 }
+
+fn worktree_fingerprint(dir: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            if e.path().parent() == Some(base) && e.file_name() == ".git" {
+                continue;
+            }
+            let m = e.metadata().unwrap();
+            let rel = e.path().strip_prefix(base).unwrap().to_path_buf();
+            if m.is_dir() {
+                walk(base, &e.path(), out);
+            } else {
+                out.insert(
+                    rel,
+                    (
+                        m.len(),
+                        m.modified().unwrap(),
+                        std::fs::read(e.path()).unwrap(),
+                    ),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Production staging exports tracked, untracked and staged changes, but no ignored file,
+/// without changing the seat's HEAD, refs, real index or working files.
+#[test]
+fn production_snapshot_stages_the_worktree_without_changing_it() {
+    let rig = Rig::new();
+    std::fs::write(rig.seat.join(".git/info/exclude"), "ignored\n").unwrap();
+    std::fs::write(rig.seat.join("ignored"), "not in the snapshot\n").unwrap();
+    let before = rig.seat_state();
+    let files_before = worktree_fingerprint(&rig.seat);
+    let snapshot =
+        hgl_ai_build::worktree::stage(&rig.seat, &rig.root.join("work"), "20261207-120000-abcdef")
+            .unwrap();
+    assert!(
+        !snapshot
+            .source
+            .parent()
+            .unwrap()
+            .join(format!(
+                ".20261207-120000-abcdef.{}.tmp",
+                std::process::id()
+            ))
+            .exists()
+    );
+    let ws = rig
+        .ex
+        .prepare(&rig.checkout(&snapshot.head, Some(&snapshot.source)))
+        .unwrap();
+    let slot = Path::new(&ws.src);
+    assert_eq!(
+        std::fs::read_to_string(slot.join("edit.txt")).unwrap(),
+        "edited, not committed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(slot.join("new.txt")).unwrap(),
+        "new, untracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(slot.join("staged.txt")).unwrap(),
+        "staged\n"
+    );
+    assert!(!slot.join("ignored").exists());
+    assert_eq!(git(slot, &["rev-parse", "HEAD"]), snapshot.head);
+    assert_eq!(git(slot, &["rev-parse", "HEAD^"]), before.0);
+    rig.ex.cleanup(&ws).unwrap();
+    assert_eq!(rig.seat_state(), before);
+    assert_eq!(worktree_fingerprint(&rig.seat), files_before);
+}
+
+/// The required two-effective-UID acceptance (hgl-ai#1322). The outer seat stages through
+/// production code in a subprocess with umask 077. Its live builder recipe re-enters this
+/// test as hgl_build, fetches the staged bundle through production checkout, proves a direct
+/// write is denied, and leaves a marker owned by that second UID.
+#[test]
+fn separate_builder_user_fetches_seat_snapshot_read_only() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    const BUILDER: &str = "HGL_TEST_SNAPSHOT_BUILDER";
+    const SEAT: &str = "HGL_TEST_SNAPSHOT_SEAT";
+    const ROOT: &str = "HGL_TEST_SNAPSHOT_ROOT";
+    const HEAD: &str = "HGL_TEST_SNAPSHOT_HEAD";
+    let name = "separate_builder_user_fetches_seat_snapshot_read_only";
+    if std::env::var_os(BUILDER).is_some() {
+        let params = std::env::var_os("HGL_TEST_SNAPSHOT_PARAMS")
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .unwrap_or_default();
+        let mut embedded_lines = params.lines();
+        let root = std::env::var_os(ROOT)
+            .map(PathBuf::from)
+            .or_else(|| embedded_lines.next().map(PathBuf::from))
+            .unwrap();
+        let head = std::env::var(HEAD)
+            .ok()
+            .or_else(|| embedded_lines.next().map(String::from))
+            .unwrap();
+        let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
+        let ex = Local::new(root.join("builder-user"), BTreeMap::new(), Git::default());
+        let checkout = Checkout {
+            train_base: Vec::new(),
+            id: "20261207-120000-abcdef".into(),
+            repo: "demo".into(),
+            url: root.join("origin.git").display().to_string(),
+            head: head.clone(),
+            base: None,
+            issue: 7,
+            shell: false,
+            slot: Some(root.join("builder-slot").display().to_string()),
+            worktree: Some(source.display().to_string()),
+        };
+        let ws = ex.prepare(&checkout).unwrap();
+        let slot = Path::new(&ws.src);
+        assert_eq!(
+            std::fs::read_to_string(slot.join("edit.txt")).unwrap(),
+            "edited, not committed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot.join("new.txt")).unwrap(),
+            "new, untracked\n"
+        );
+        assert_eq!(git(slot, &["rev-parse", "HEAD"]), head);
+        let error = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        ex.cleanup(&ws).unwrap();
+        std::fs::write(root.join("builder-ok"), std::process::id().to_string()).unwrap();
+        return;
+    }
+    if std::env::var_os(SEAT).is_some() {
+        // SAFETY: this dedicated subprocess changes only its own umask.
+        unsafe { libc::umask(0o077) };
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let snapshot = hgl_ai_build::worktree::stage(
+            &root.join("seat"),
+            &root.join("work"),
+            "20261207-120000-abcdef",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&snapshot.source).unwrap().mode() & 0o777,
+            0o444
+        );
+        println!("snapshot={}", snapshot.head);
+        return;
+    }
+    let Some(config) = std::env::var_os("HGL_TEST_LIVE_CONFIG") else {
+        eprintln!(
+            "skipped: set HGL_TEST_LIVE_CONFIG and HGL_TEST_LIVE_BUILDER for the real second-UID run"
+        );
+        return;
+    };
+    let builder = std::env::var("HGL_TEST_LIVE_BUILDER").unwrap();
+    let rig = Rig::new();
+    assert!(
+        Command::new("chmod")
+            .args(["-R", "a+rX"])
+            .arg(&rig.root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&rig.root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let before = rig.seat_state();
+    let files_before = worktree_fingerprint(&rig.seat);
+    let staged = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(SEAT, "1")
+        .env(ROOT, &rig.root)
+        .output()
+        .unwrap();
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    let staged_out = String::from_utf8_lossy(&staged.stdout);
+    let snapshot = staged_out
+        .lines()
+        .find_map(|line| line.strip_prefix("snapshot="))
+        .unwrap()
+        .to_string();
+    let source = rig
+        .root
+        .join("work/snapshots/20261207-120000-abcdef.bundle");
+    assert_eq!(std::fs::metadata(&source).unwrap().uid(), unsafe {
+        libc::geteuid()
+    });
+    assert_eq!(rig.seat_state(), before, "HEAD, refs, status, stash, index");
+    assert_eq!(worktree_fingerprint(&rig.seat), files_before);
+
+    struct Remove(Vec<PathBuf>);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let params_path = std::env::var_os("HGL_TEST_SNAPSHOT_PARAMS")
+        .map(PathBuf::from)
+        .expect("the review recipe names its parameter file");
+    std::fs::write(
+        &params_path,
+        format!("{}\n{snapshot}\n", rig.root.display()),
+    )
+    .unwrap();
+    let _remove = Remove(vec![source.clone(), params_path]);
+    let current = git(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &["rev-parse", "HEAD"],
+    );
+    let revision = std::env::var("HGL_TEST_LIVE_RECIPE_REV").unwrap();
+    let result = Command::new("hgl-ai")
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "build",
+            "run",
+            "hgl-ai",
+            "--platform",
+            "linux",
+            "--builder",
+            &builder,
+            "--head",
+            &current,
+            "--recipe-rev",
+            &revision,
+            "--steps",
+            "separate-builder-probe",
+            "--timeout",
+            "5m",
+        ])
+        .env_remove("HGL_AI_TURN")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let marker = std::fs::metadata(rig.root.join("builder-ok")).unwrap();
+    assert_ne!(marker.uid(), unsafe { libc::geteuid() });
+    assert_eq!(rig.seat_state(), before, "after the builder fetch");
+    assert_eq!(worktree_fingerprint(&rig.seat), files_before);
+    std::fs::remove_file(source).unwrap();
+}

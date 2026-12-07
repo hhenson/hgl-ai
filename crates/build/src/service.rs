@@ -86,6 +86,7 @@ pub struct Lane {
     pub kick: Option<Arc<Notify>>,
     /// Local directory of this lane's build logs.
     pub logs: PathBuf,
+    snapshot_root: Option<PathBuf>,
     busy: AtomicU32,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
@@ -164,7 +165,13 @@ impl Lane {
             expired: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
             logs,
+            snapshot_root: None,
         }
+    }
+
+    pub fn with_snapshots(mut self, root: PathBuf) -> Self {
+        self.snapshot_root = Some(root);
+        self
     }
 
     /// Publish this lane's captured work. Full wake confirms the exact builder acquisition.
@@ -1435,6 +1442,25 @@ async fn run_job(
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
 ) -> JobOutcome {
+    let snapshot = crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), job);
+    let outcome = run_job_inner(bus, lane, settings, job, cancel, seq, run, enqueued).await;
+    if matches!(outcome, JobOutcome::Retry) {
+        snapshot.retain();
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_job_inner(
+    bus: &Arc<Bus>,
+    lane: &Arc<Lane>,
+    settings: &Settings,
+    job: &BuildJob,
+    cancel: &Cancel,
+    seq: u64,
+    run: &Arc<Mutex<live::Run>>,
+    enqueued: &str,
+) -> JobOutcome {
     let meta = Meta {
         builder_job: true,
         id: job.id.clone(),
@@ -2121,7 +2147,8 @@ where
             )
             .with_power(sleep_grace, cfg)
             .with_host_id(host_id.clone())
-            .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib),
+            .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
+            .with_snapshots(work_root.join("snapshots")),
         ));
     }
     let mut refused = false;
@@ -2354,6 +2381,22 @@ mod tests {
         let q = lane.record().queue.unwrap();
         assert_eq!(q.jobs as usize, QUEUE_WINDOW);
         assert_eq!(q.max_ms, 10, "the old waits are out of the window");
+    }
+
+    #[test]
+    fn a_local_lane_knows_the_shared_snapshot_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.paths.work_root = dir.path().join("work").display().to_string();
+        cfg.paths.data_dir = dir.path().join("data").display().to_string();
+        let lanes = configured_lanes(&cfg, "ssh".into(), false, |_, _, _, _, _| {
+            unreachable!("no remote")
+        })
+        .unwrap();
+        assert_eq!(
+            lanes[0].snapshot_root.as_deref(),
+            Some(dir.path().join("work/snapshots").as_path())
+        );
     }
 
     /// hgl-ai#1321: a job's queue time runs from its note's stamp to the start of its

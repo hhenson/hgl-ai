@@ -1326,6 +1326,9 @@ pub async fn run_with(
         if let Some(con) = &c.console {
             out.extend(console_checks(sys, con));
         }
+        if c.builder.worktree && !c.seats.is_empty() && client_user.is_none() {
+            out.extend(worktree_builder_checks(sys, c, me.as_deref()));
+        }
         out.extend(separation_checks(
             sys,
             c,
@@ -1557,6 +1560,85 @@ struct CredentialMeta {
     is_file: bool,
     mode: u32,
     uid: u32,
+}
+
+fn separate_credential_check(
+    credential: &str,
+    meta: Option<CredentialMeta>,
+    me_uid: Option<u32>,
+    builder_uid: Option<u32>,
+) -> Check {
+    match (meta, me_uid, builder_uid) {
+        (Some(meta), Some(me_uid), Some(builder_uid))
+            if meta.is_file
+                && meta.mode & 0o7777 == 0o600
+                && meta.uid == builder_uid
+                && me_uid != builder_uid =>
+        {
+            Check::ok(
+                "builder credential separation",
+                format!("{credential} is private to the builder and unreadable by seats"),
+            )
+        }
+        _ => Check::fail(
+            "builder credential separation",
+            format!("{credential} must be a regular mode-0600 file owned by the builder user"),
+            "install this host's builder as a separate user with a private credential",
+        ),
+    }
+}
+
+fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> Vec<Check> {
+    let fix = "install this host's builder as a separate user with a private credential";
+    let user = cfg.builder.user.as_deref();
+    let uid = |user: Option<&str>| {
+        let cmd = match user {
+            Some(user) => Cmd::new("id").args(["-u", user]),
+            None => Cmd::new("id").arg("-u"),
+        };
+        sys.query(&cmd.timeout(PROBE))
+            .ok()
+            .filter(|o| o.ok())
+            .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+    };
+    let me_uid = uid(None);
+    let builder_uid = user.and_then(|user| uid(Some(user)));
+    let separated = match (user, me, me_uid, builder_uid) {
+        (Some(user), Some(me), Some(me_uid), Some(builder_uid))
+            if user != me && me_uid != builder_uid =>
+        {
+            Check::ok(
+                "builder user separation",
+                format!(
+                    "seats run as {me} (uid {me_uid}); the builder as {user} (uid {builder_uid})"
+                ),
+            )
+        }
+        _ => Check::fail(
+            "builder user separation",
+            "worktree routing needs a running builder user distinct from the seat user",
+            fix,
+        ),
+    };
+    let credential_check = match cfg.builder.credential.as_deref() {
+        Some(credential) => {
+            let path = sys.env().expand(credential);
+            let meta = std::fs::symlink_metadata(&path)
+                .ok()
+                .map(|meta| CredentialMeta {
+                    is_file: meta.is_file(),
+                    mode: meta.mode(),
+                    uid: meta.uid(),
+                });
+            separate_credential_check(credential, meta, me_uid, builder_uid)
+        }
+        None => Check::fail(
+            "builder credential separation",
+            "worktree routing needs [builder] credential, private to its separate user",
+            fix,
+        ),
+    };
+    vec![separated, credential_check]
 }
 
 /// Evaluates the `builder credential` check from `symlink_metadata` fields and the current UID.
@@ -2927,6 +3009,44 @@ Max locked memory         8388608              8388608              bytes
             assert_eq!(res.name, "builder credential", "{case}");
             assert_eq!(res.level, Level::Fail, "{case}: {res:?}");
         }
+    }
+
+    #[test]
+    fn worktree_builder_credential_is_private_to_a_distinct_uid() {
+        let file = |mode: u32, uid: u32| {
+            Some(CredentialMeta {
+                is_file: true,
+                mode: 0o100000 | mode,
+                uid,
+            })
+        };
+        let check = |meta, me, builder| {
+            separate_credential_check("builder.cred", meta, Some(me), Some(builder))
+        };
+        assert_eq!(check(file(0o600, 997), 1002, 997).level, Level::Ok);
+        for (case, meta, me, builder) in [
+            ("same uid", file(0o600, 1002), 1002, 1002),
+            ("seat-owned", file(0o600, 1002), 1002, 997),
+            ("group-readable", file(0o640, 997), 1002, 997),
+            ("world-readable", file(0o644, 997), 1002, 997),
+            ("setuid", file(0o4600, 997), 1002, 997),
+            ("missing", None, 1002, 997),
+        ] {
+            assert_eq!(check(meta, me, builder).level, Level::Fail, "{case}");
+        }
+        assert_eq!(
+            check(
+                Some(CredentialMeta {
+                    is_file: false,
+                    mode: 0o120600,
+                    uid: 997,
+                }),
+                1002,
+                997,
+            )
+            .level,
+            Level::Fail
+        );
     }
 
     #[tokio::test]

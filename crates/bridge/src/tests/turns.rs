@@ -930,3 +930,40 @@ async fn a_turn_that_cannot_run_is_never_shown_running() {
     drop(held);
     stop(tx, j).await;
 }
+
+/// A worktree build receipt resumes its existing task session with a rendered summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_builder_receipt_resumes_the_existing_task_session() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let assigned = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
+    let summary = serde_json::json!({
+        "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
+        "head": "a".repeat(40), "host": "build-1", "platform": "linux",
+        "executor": "local", "status": "pass", "worktree": true,
+        "started_at": "", "log_dir": "",
+        "steps": [{"name": "test", "status": "pass", "wall_ms": 1}],
+    });
+    let mut receipt = note(Kind::Receipt, "w1", 7, &summary.to_string());
+    receipt.sender = seat("builder-build-1");
+    receipt.head = Some("a".repeat(40));
+    let received = h.bus.push("w1", receipt);
+    eventually("receipt acked", || h.bus.events(received) == [Ev::Ack]).await;
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(&calls[1].args[..2], ["exec", "resume"]);
+    assert!(calls[1].args.contains(&THREAD.to_string()));
+    assert_eq!(
+        calls[1].cwd,
+        h.work().join("w1/demo-7/src").display().to_string()
+    );
+    assert!(calls[1].stdin.contains("Build 20261207-120000-abcdef"));
+    assert!(calls[1].stdin.contains("test: pass"));
+    assert!(!calls[1].stdin.contains("\"steps\""));
+    stop(tx, j).await;
+}

@@ -189,6 +189,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
+  Every `--platform P` request inside a turn returns after submission and notifies that seat;
+  its receipt resumes the existing task session with a rendered summary. Outside a turn the
+  existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
@@ -210,6 +213,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `upload-pack` applies no `safe.directory` check). It builds in the change's slot like any job, and never gives
   a verdict: `verdict` and `full` are refused, no `HGL_VERDICTS` key is written, and the
   summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
+  With `[builder] worktree = true` on a seat host, `build run` without `--platform` uses this
+  path through the host builder whose label is exactly `cfg.host`; false preserves the
+  in-process default. Production submission uses a temporary index for `read-tree`, `add -A`,
+  `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
+  `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.
+  The staging directory is traversable and the published bundle mode 0444 regardless of the
+  seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
+  outcome, retaining it across retries. Submission returns immediately and notifies the
+  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder's
+  claim CAS creates it. The coordinator/lander comparison path still records its queued run.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.
