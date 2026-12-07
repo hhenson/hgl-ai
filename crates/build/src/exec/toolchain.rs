@@ -1083,6 +1083,25 @@ mod tests {
         assert!(!default_channel_ok("--force"));
     }
 
+    /// hgl-ai#778 r5 7237: a default the host names by its channel (`RUSTUP_TOOLCHAIN=
+    /// stable`) or in full is the toolchain provisioning installed under its full name; another
+    /// channel or host is not.
+    #[test]
+    fn a_host_default_named_short_or_in_full_is_the_provisioned_one() {
+        let named = "stable-aarch64-apple-darwin";
+        for host in ["stable", "stable-aarch64-apple-darwin"] {
+            assert!(toolchain_listed(named, host), "{host}");
+        }
+        assert!(toolchain_listed("1.100.1-aarch64-apple-darwin", "1.100.1"));
+        assert!(toolchain_listed(
+            "nightly-2026-11-01-aarch64-apple-darwin",
+            "nightly-2026-11-01"
+        ));
+        for other in ["beta", "stable-x86_64-apple-darwin", "1.100", "stabl"] {
+            assert!(!toolchain_listed(named, other), "{other}");
+        }
+    }
+
     #[test]
     fn a_failed_or_incomplete_install_is_named() {
         let mut fake = Fake::warm();
@@ -1367,6 +1386,12 @@ exit 1
         }
 
         /// The account's default toolchain: the fallback a lane copies.
+        /// Whether a provisioned default is the host's: the same toolchain, whether the host
+        /// names it by its channel (`RUSTUP_TOOLCHAIN=stable`) or in full.
+        fn is_host_default(named: &str) -> bool {
+            toolchain_listed(named, &host_default())
+        }
+
         /// As the lane reads it (`Local::provision`): `RUSTUP_TOOLCHAIN`, else what the
         /// rustup home's settings name.
         fn host_default() -> String {
@@ -1643,7 +1668,7 @@ exit 1
             if let Some(channel) = &default {
                 assert!(toolchain_listed(&named, channel), "{named} is {channel}");
             } else {
-                assert_eq!(named, host_default());
+                assert!(is_host_default(&named), "{named} is {}", host_default());
             }
             assert!(
                 toolchain.join(INSTALL_LOCK).exists(),
@@ -1704,10 +1729,8 @@ exit 1
             let new = successor.toolchain_dir().unwrap();
             assert_ne!(new, old);
             assert!(new.join(INSTALL_LOCK).exists());
-            assert_eq!(
-                default_toolchain(&new).as_deref(),
-                Some(host_default().as_str())
-            );
+            let named = default_toolchain(&new).expect("provisioned");
+            assert!(is_host_default(&named), "{named} is {}", host_default());
             successor.clean_all(&Default::default()).unwrap();
             assert!(!old.exists());
             let ws = unpinned_job(&successor, "20261207-000000-000103");
