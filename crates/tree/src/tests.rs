@@ -468,6 +468,72 @@ fn removal_deletes_read_only_go_caches_without_following_links() {
     std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
+#[test]
+fn removal_uses_rootless_podman_for_subordinate_uid_storage() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    struct UnshareCleanup(PathBuf);
+    impl Drop for UnshareCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("podman")
+                .args(["unshare", "rm", "-rf", "--"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(1361), &implement("Rootless storage"))
+        .unwrap();
+    let _cleanup = UnshareCleanup(c.dir.clone());
+    let storage = c.dir.join("tmp/two-uid-test/storage");
+    let overlay = storage.join("overlay");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::write(overlay.join("layer"), "rootless").unwrap();
+    let outside = e.root.join("outside-subordinate");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "keep me").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::os::unix::fs::symlink(&outside, storage.join("external")).unwrap();
+    let chown = Command::new("podman")
+        .args(["unshare", "chown", "-R", "1:1", "--"])
+        .arg(&storage)
+        .output()
+        .unwrap();
+    assert!(
+        chown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chown.stderr)
+    );
+    let chmod = Command::new("podman")
+        .args(["unshare", "chmod", "0555", "--"])
+        .arg(&overlay)
+        .output()
+        .unwrap();
+    assert!(
+        chmod.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chmod.stderr)
+    );
+
+    e.trees.remove(&seat("w1"), &task(1361), false).unwrap();
+
+    assert!(!c.dir.exists());
+    assert_eq!(
+        std::fs::read_to_string(outside.join("kept")).unwrap(),
+        "keep me"
+    );
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[test]
 fn dirty_removal_salvages_a_patch() {
     let e = env();

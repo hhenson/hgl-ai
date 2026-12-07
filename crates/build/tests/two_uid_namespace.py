@@ -4,9 +4,20 @@
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+
+
+class ReceivedSignal(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+        super().__init__(signal.Signals(signum).name)
+
+
+class CleanupError(Exception):
+    pass
 
 
 def exercise(scratch, env, src, sysroot, image, containerfile):
@@ -60,60 +71,97 @@ def exercise(scratch, env, src, sysroot, image, containerfile):
     )
 
 
-def main():
-    task = Path(os.environ["HGL_AI_TASK_DIR"]).resolve()
-    src = task / "src"
-    status = subprocess.run(
-        ["git", "-C", src, "status", "--porcelain"], capture_output=True, check=True
-    )
-    if status.stdout:
-        raise SystemExit("commit the complete fixture first; the checkout must be clean")
-    for tool in ["podman", "rustc"]:
-        if shutil.which(tool) is None:
-            raise SystemExit(f"missing isolated-runner prerequisite: {tool}")
-    sysroot = Path(
-        subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
-    )
-    (task / "tmp").mkdir(exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix="two-uid-", dir=task / "tmp"))
-    scratch.chmod(0o777)
-    for name in ["tmp", "task", "target", "cargo", "home", "xdg", "storage", "run"]:
-        (scratch / name).mkdir()
-    (scratch / "xdg").chmod(0o700)
-    storage = scratch / "storage.toml"
-    storage.write_text(
-        f'[storage]\ndriver = "overlay"\ngraphroot = "{scratch}/storage"\nrunroot = "{scratch}/run"\n'
-    )
-    image = "hgl-two-uid-fixture"
-    base = "docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
-    containerfile = scratch / "Containerfile"
-    containerfile.write_text(
-        f"FROM {base}\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential ca-certificates git && rm -rf /var/lib/apt/lists/*\n"
-    )
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(scratch / "home"),
-        "TMPDIR": str(scratch / "tmp"),
-        "XDG_RUNTIME_DIR": str(scratch / "xdg"),
-        "CONTAINERS_STORAGE_CONF": str(storage),
-    }
+def cleanup(scratch, env):
+    script = """
+podman --cgroup-manager=cgroupfs --root "$1/storage" --runroot "$1/run" system reset --force
+umount -R "$1/storage" 2>/dev/null
+chmod -R u+rwX "$1"
+rm -rf "$1"
+"""
+    command = ["podman", "unshare", "sh", "-c", script, "sh", str(scratch)]
     try:
-        exercise(scratch, env, src, sysroot, image, containerfile)
-    finally:
-        reset = subprocess.run(
-            ["podman", "--cgroup-manager=cgroupfs", "system", "reset", "--force"],
-            env=env,
-            capture_output=True,
+        result = subprocess.run(command, env=env, capture_output=True)
+    except Exception as error:
+        raise CleanupError(f"{command}: {error}") from error
+    if result.returncode != 0:
+        stderr = result.stderr.decode(errors="replace").strip()
+        raise CleanupError(
+            f"cleanup of {scratch} failed with exit {result.returncode}: {stderr}"
         )
-        if reset.returncode != 0:
-            print(reset.stderr.decode(errors="replace"), file=sys.stderr)
-        subprocess.run(
-            ["podman", "unshare", "rm", "-rf", str(scratch / "storage"), str(scratch / "run")],
-            env=env,
-            capture_output=True,
-        )
+    try:
         shutil.rmtree(scratch)
-        print(f"cleaned: {scratch}")
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise CleanupError(f"cleanup of {scratch} failed: {error}") from error
+
+
+def run_fixture(scratch, env, run):
+    try:
+        run()
+    except BaseException:
+        try:
+            cleanup(scratch, env)
+        except BaseException as error:
+            print(f"cleanup failed: {error}", file=sys.stderr)
+        raise
+    cleanup(scratch, env)
+    print(f"cleaned: {scratch}")
+
+
+def main():
+    def receive(signum, _frame):
+        raise ReceivedSignal(signum)
+
+    handled = [signal.SIGTERM, signal.SIGINT]
+    previous = {signum: signal.signal(signum, receive) for signum in handled}
+    try:
+        task = Path(os.environ["HGL_AI_TASK_DIR"]).resolve()
+        src = task / "src"
+        status = subprocess.run(
+            ["git", "-C", src, "status", "--porcelain"], capture_output=True, check=True
+        )
+        if status.stdout:
+            raise SystemExit("commit the complete fixture first; the checkout must be clean")
+        for tool in ["podman", "rustc"]:
+            if shutil.which(tool) is None:
+                raise SystemExit(f"missing isolated-runner prerequisite: {tool}")
+        sysroot = Path(
+            subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+        )
+        (task / "tmp").mkdir(exist_ok=True)
+        scratch = Path(tempfile.mkdtemp(prefix="two-uid-", dir=task / "tmp"))
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(scratch / "home"),
+            "TMPDIR": str(scratch / "tmp"),
+            "XDG_RUNTIME_DIR": str(scratch / "xdg"),
+            "CONTAINERS_STORAGE_CONF": str(scratch / "storage.toml"),
+        }
+
+        def run():
+            scratch.chmod(0o777)
+            for name in ["tmp", "task", "target", "cargo", "home", "xdg", "storage", "run"]:
+                (scratch / name).mkdir()
+            (scratch / "xdg").chmod(0o700)
+            (scratch / "storage.toml").write_text(
+                f'[storage]\ndriver = "overlay"\ngraphroot = "{scratch}/storage"\nrunroot = "{scratch}/run"\n'
+            )
+            image = "hgl-two-uid-fixture"
+            base = "docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
+            containerfile = scratch / "Containerfile"
+            containerfile.write_text(
+                f"FROM {base}\nRUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends build-essential ca-certificates git && rm -rf /var/lib/apt/lists/*\n"
+            )
+            exercise(scratch, env, src, sysroot, image, containerfile)
+
+        run_fixture(scratch, env, run)
+    except ReceivedSignal as caught:
+        signal.signal(caught.signum, signal.SIG_DFL)
+        signal.raise_signal(caught.signum)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 if __name__ == "__main__":

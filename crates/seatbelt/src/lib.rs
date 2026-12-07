@@ -166,6 +166,35 @@ pub fn remove_run_dir(layout: &FetchLayout, run_dir: &Path) -> io::Result<()> {
 /// Directory levels [`remove_at`] holds open at once.
 const REMOVE_OPEN: usize = 32;
 
+/// A failed confined removal, with its path relative to the requested root and owner.
+#[derive(Debug)]
+pub struct RemoveError {
+    pub errno: rustix::io::Errno,
+    pub path: PathBuf,
+    pub uid: u32,
+}
+
+impl RemoveError {
+    fn at(errno: rustix::io::Errno, path: PathBuf, uid: u32) -> Self {
+        Self { errno, path, uid }
+    }
+
+    fn in_dir(errno: rustix::io::Errno, path: PathBuf, dir: &impl std::os::fd::AsFd) -> Self {
+        let uid = rustix::fs::fstat(dir)
+            .map(|st| st.st_uid)
+            .unwrap_or(u32::MAX);
+        Self::at(errno, path, uid)
+    }
+}
+
+impl std::fmt::Display for RemoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (uid {})", self.errno, self.uid)
+    }
+}
+
+impl std::error::Error for RemoveError {}
+
 /// Remove `name` in `dir` and everything below it, through directory handles only:
 /// no path is resolved, no link followed, so nothing outside `dir` is reached. Any
 /// depth is removed (hgl-ai#863): a directory [`REMOVE_OPEN`] levels down is moved up
@@ -175,23 +204,36 @@ const REMOVE_OPEN: usize = 32;
 /// opened at all (mode 0000) is changed only where the change binds to its inode
 /// (Linux); elsewhere its removal fails with `EACCES`.
 pub fn remove_at(dir: &impl std::os::fd::AsFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
+    remove_at_detailed(dir, name).map_err(|e| e.errno)
+}
+
+/// [`remove_at`], retaining the exact confined path and owner that denied removal.
+pub fn remove_at_detailed(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+) -> Result<(), RemoveError> {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
-    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = PathBuf::from(OsStr::from_bytes(name.to_bytes()));
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| RemoveError::in_dir(e, PathBuf::new(), dir))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return unlinkat(dir, name, AtFlags::empty());
+        return unlinkat(dir, name, AtFlags::empty())
+            .map_err(|e| RemoveError::in_dir(e, PathBuf::new(), dir));
     }
-    let top = open_owned(dir, name, &st)?;
+    let top =
+        open_owned(dir, name, &st).map_err(|e| RemoveError::at(e, path.clone(), st.st_uid))?;
     let mut moved = 0usize;
     loop {
-        let names = dir_names(&top)?;
+        let names = dir_names(&top).map_err(|e| RemoveError::at(e, path.clone(), st.st_uid))?;
         if names.is_empty() {
             break;
         }
         for n in names {
-            clear(&top, &top, &n, 1, &mut moved)?;
+            clear(&top, &top, &n, 1, &mut moved, &path)?;
         }
     }
-    unlinkat(dir, name, AtFlags::REMOVEDIR)
+    unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(|e| RemoveError::in_dir(e, PathBuf::new(), dir))
 }
 
 fn open_subdir(
@@ -301,15 +343,21 @@ fn clear(
     name: &std::ffi::CStr,
     depth: usize,
     moved: &mut usize,
-) -> rustix::io::Result<()> {
+    parent: &Path,
+) -> Result<(), RemoveError> {
     use rustix::fs::{AtFlags, FileType, renameat, statat, unlinkat};
     use rustix::io::Errno;
-    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = parent.join(OsStr::from_bytes(name.to_bytes()));
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| RemoveError::in_dir(e, parent.to_path_buf(), dir))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return unlinkat(dir, name, AtFlags::empty());
+        return unlinkat(dir, name, AtFlags::empty())
+            .map_err(|e| RemoveError::in_dir(e, parent.to_path_buf(), dir));
     }
     // Moving a directory to another parent can need write access to it, too.
-    let sub = open_owned(dir, name, &st)?;
+    let sub =
+        open_owned(dir, name, &st).map_err(|e| RemoveError::at(e, path.clone(), st.st_uid))?;
     if depth >= REMOVE_OPEN {
         drop(sub);
         loop {
@@ -319,14 +367,16 @@ fn clear(
             match renameat(dir, name, top, &to) {
                 // The name is an entry still to be removed: take the next.
                 Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => continue,
-                r => return r,
+                Err(e) => return Err(RemoveError::at(e, path, st.st_uid)),
+                Ok(()) => return Ok(()),
             }
         }
     }
-    for n in dir_names(&sub)? {
-        clear(top, &sub, &n, depth + 1, moved)?;
+    for n in dir_names(&sub).map_err(|e| RemoveError::at(e, path.clone(), st.st_uid))? {
+        clear(top, &sub, &n, depth + 1, moved, &path)?;
     }
     unlinkat(dir, name, AtFlags::REMOVEDIR)
+        .map_err(|e| RemoveError::in_dir(e, parent.to_path_buf(), dir))
 }
 
 /// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/`, `npm/` and
