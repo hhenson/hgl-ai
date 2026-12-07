@@ -14,7 +14,7 @@ process	crates/build/tests/local.rs	1	local builder tests launch scripted child 
 process	crates/build/tests/recipes.rs	1	the changed-path selection test runs git in a temporary repository (hgl-ai#1104)
 clock	crates/cap/src/lib.rs	1	a signal test measures elapsed wall time
 sleep	crates/cap/tests/cap.rs	2	process tests sleep to hold and to let the stopper act
-clock	crates/cap/tests/cap.rs	4	process tests measure elapsed wall time and poll deadlines
+clock	crates/cap/tests/cap.rs	2	process tests measure elapsed wall time and poll deadlines
 process	crates/cap/tests/cap.rs	6	process tests launch helper children
 clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
 sleep	crates/console/tests/tls.rs	1	the TLS binary polls with a real sleep
