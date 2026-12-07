@@ -25,7 +25,7 @@ future at its await or move its bulky state onto the heap.
 
 - **BUILD-1 — A recipe per repository.** A recipe names the steps that build and test a
   repository on each platform. It lives on the hub (`HGL_BUILD/recipe.<repo>`, versioned)
-  so every host runs the same one; `hgl-ai build recipe show|edit|import|export` manage it.
+  so every host runs the same one; `hgl-ai build recipe show|edit|import|export|activate|check` manage it.
 - **BUILD-2 — Steps.** Each step has a name, a command, its working directory, environment,
   the platforms it runs on, a memory cap and a time limit (`hgl-ai cap`), what it needs
   first (an SDK, a toolchain, an earlier step), and a **parser** for its output:
@@ -135,9 +135,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   first ones. A repository's recipe is a file in its own `recipes/` directory (the drafts
   for others start in this repository's), changed by pull request. The dedicated
   lander imports changed `recipes/<repo>.toml` from the merge commit when its
-  content is still on main. The landed note gives the active revision. Admins
-  can import explicitly with `hgl-ai build recipe import FILE`. Seats read recipes and runs;
-  builders keep `run.*`, with queued records still written by the coordinator/lander paths.
+  content is still on main. The landed note gives the active revision. A landing hook
+  with the lander or admin hub credential can invoke the same commit-scoped activation
+  directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
+  each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
+  explicitly with `hgl-ai build recipe import FILE`. `hgl-ai build recipe check [REPO] [--json]`
+  compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
+  port (exiting `0` when all match and `1` on drift or missing files, naming the `main`
+  commit SHA); active-hub `hgl-ai build run` invocations also run a best-effort fail-open
+  drift check and warn on stderr if the active recipe differs from `main`. Seats read recipes
+  and runs; builders keep `run.*`, with queued records still written by the coordinator/lander paths.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and

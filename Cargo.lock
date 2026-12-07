@@ -1664,10 +1664,12 @@ version = "2026.12.6"
 dependencies = [
  "hex",
  "libc",
+ "rustc-stable-hash",
  "rustix",
  "sha2 0.10.9",
  "tempfile",
  "toml 0.8.23",
+ "url",
 ]
 
 [[package]]
@@ -3065,6 +3067,12 @@ dependencies = [
  "spki 0.8.1",
  "zeroize",
 ]
+
+[[package]]
+name = "rustc-stable-hash"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "781442f29170c5c93b7185ad559492601acdc71d5bb0706f5868094f45cfcd08"
 
 [[package]]
 name = "rustc_version"

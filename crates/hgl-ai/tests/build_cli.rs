@@ -2912,3 +2912,409 @@ fn a_sighup_hands_the_builder_over_to_its_ready_replacement() {
         incoming.0.try_wait().unwrap().is_some()
     });
 }
+
+#[cfg(feature = "integration-tests")]
+mod recipe_activation_and_drift {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    type RouteMap = BTreeMap<String, (u16, String, Vec<(String, String)>)>;
+
+    struct LoopbackForge {
+        routes: Arc<Mutex<RouteMap>>,
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for LoopbackForge {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl LoopbackForge {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let routes = Arc::new(Mutex::new(RouteMap::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let routes_bg = Arc::clone(&routes);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body, headers) = routes_bg
+                        .lock()
+                        .unwrap()
+                        .get(path)
+                        .cloned()
+                        .unwrap_or_else(|| (404, "{}".into(), Vec::new()));
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Internal Server Error",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&body);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            Self {
+                routes,
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn set(&self, path: &str, status: u16, body: impl Into<String>) {
+            self.routes
+                .lock()
+                .unwrap()
+                .insert(path.into(), (status, body.into(), Vec::new()));
+        }
+
+        fn clear(&self) {
+            self.routes.lock().unwrap().clear();
+        }
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn file_json(blob_sha: &str, text: &str) -> String {
+        serde_json::json!({
+            "type": "file",
+            "encoding": "base64",
+            "sha": blob_sha,
+            "content": base64_encode(text.as_bytes()),
+        })
+        .to_string()
+    }
+
+    fn configure_forge(hub: &Hub, port: u16) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let token = hub.dir.0.join("forge.token");
+        std::fs::write(&token, "fixture-token\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        let base = format!("http://127.0.0.1:{port}/forge");
+        cfg.github.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+        cfg.github.owner = "owner".into();
+        cfg.github.clone_url = format!("{base}/{{owner}}/{{repo}}.git");
+        cfg.github.legacy_presence = Default::default();
+        cfg.github
+            .profile_tokens
+            .insert("local".into(), token.display().to_string());
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("local".into()),
+            profiles: BTreeMap::from([(
+                "local".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "owner".into(),
+                    web_base: base.clone(),
+                    api_base: format!("{base}/api/v1"),
+                    clone_url: format!("{base}/{{owner}}/{{repo}}.git"),
+                },
+            )]),
+            ..Default::default()
+        });
+        cfg.save(&hub.config).unwrap();
+    }
+
+    #[test]
+    fn build_recipe_check_and_activate_cli_and_json() {
+        let Some(hub) = Hub::start("recipe-check-activate") else {
+            return;
+        };
+        let o = hub.run(&["init"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let forge = LoopbackForge::start();
+        configure_forge(&hub, forge.port);
+
+        let alpha_v1 = "repo = \"alpha\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
+        let beta_v1 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
+        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\n";
+        let alpha_override = "repo = \"alpha\"\n[[step]]\nname = \"override\"\nrun = \"true\"\n";
+
+        let alpha_file = hub.dir.0.join("alpha.toml");
+        let beta_file = hub.dir.0.join("beta.toml");
+        std::fs::write(&alpha_file, alpha_override).unwrap();
+        std::fs::write(&beta_file, beta_v1).unwrap();
+        let o = hub.run(&["build", "recipe", "import", alpha_file.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = hub.run(&["build", "recipe", "import", beta_file.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let parent_sha = "1".repeat(40);
+        let merge_sha = "2222222233333333444444445555555566666666";
+        let unchanged_sha = "3333333344444444555555556666666677777777";
+        let blob_a = "a".repeat(40);
+        let blob_b1 = "b".repeat(40);
+        let blob_b2 = "c".repeat(40);
+
+        // Initial main matches active recipes (alpha matches override on main too for clean check).
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{parent_sha}"}}}}"#),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_override),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={parent_sha}"
+            ),
+            200,
+            file_json(&blob_b1, beta_v1),
+        );
+
+        let o = hub.run(&["--json", "build", "recipe", "check"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], parent_sha);
+
+        // Now hgl-ai main moves to merge_sha where beta changed to beta_v2, alpha unchanged.
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{merge_sha}"}}}}"#),
+        );
+        let beta_main_sha = "9".repeat(40);
+        forge.set(
+            "/forge/api/v1/repos/owner/beta/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
+        );
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{merge_sha}?stat=false&verification=false&files=false"),
+            200,
+            format!(r#"{{"sha":"{merge_sha}","parents":[{{"sha":"{parent_sha}"}}]}}"#),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={merge_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_v1),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_v1),
+        );
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={merge_sha}"),
+            200,
+            file_json(&blob_b2, beta_v2),
+        );
+
+        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains("recipe.beta"), "{out}");
+        assert!(out.contains("hgl-ai main (22222222)"), "{out}");
+
+        let o = hub.run(&["--json", "build", "recipe", "check", "beta"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["recipes"][0]["status"], "different");
+        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], merge_sha);
+
+        // Activate changed recipes from merge_sha: imports only beta, leaves alpha override untouched.
+        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        assert!(o.status.success(), "{}", text(&o));
+        let act_out = String::from_utf8_lossy(&o.stdout);
+        assert!(act_out.contains("recipe.beta revision "), "{act_out}");
+        assert!(act_out.contains("22222222"), "{act_out}");
+        assert!(!act_out.contains("recipe.alpha"), "{act_out}");
+
+        // Beta now matches on main; alpha still holds its override.
+        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = hub.run(&["build", "recipe", "show", "alpha"]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), alpha_override);
+
+        // Unchanged merge reports unchanged.
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{unchanged_sha}?stat=false&verification=false&files=false"),
+            200,
+            format!(r#"{{"sha":"{unchanged_sha}","parents":[{{"sha":"{merge_sha}"}}]}}"#),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={unchanged_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_v1),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={unchanged_sha}"
+            ),
+            200,
+            file_json(&blob_b2, beta_v2),
+        );
+        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", unchanged_sha]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stdout).starts_with("unchanged"),
+            "{}",
+            text(&o)
+        );
+
+        // Unreadable forge never leaks reply body.
+        forge.clear();
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            500,
+            "secret-in-forge-body",
+        );
+        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(!text(&o).contains("secret-in-forge-body"), "{}", text(&o));
+    }
+
+    #[test]
+    fn build_run_emits_stderr_drift_warning_and_fails_open_when_forge_unreachable() {
+        let Some(hub) = Hub::start("build-run-drift") else {
+            return;
+        };
+        let o = hub.run(&["init"]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let src = hub.dir.0.join("beta-src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-b", "main"]);
+        std::fs::write(src.join("README.md"), "hi\n").unwrap();
+        git(&src, &["add", "README.md"]);
+        git(&src, &["commit", "-m", "init"]);
+
+        let active_recipe = "repo = \"beta\"\n[[step]]\nname = \"ok\"\nrun = \"true\"\n";
+        let main_recipe = "repo = \"beta\"\n[[step]]\nname = \"ok\"\nrun = \"echo drifted\"\n";
+        let recipe_file = hub.dir.0.join("beta.toml");
+        std::fs::write(&recipe_file, active_recipe).unwrap();
+        let o = hub.run(&["build", "recipe", "import", recipe_file.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let forge = LoopbackForge::start();
+        configure_forge(&hub, forge.port);
+        let main_sha = "4444444455555555666666667777777788888888";
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{main_sha}"}}}}"#),
+        );
+        let beta_main_sha = "9".repeat(40);
+        forge.set(
+            "/forge/api/v1/repos/owner/beta/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
+        );
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={main_sha}"),
+            200,
+            file_json(&"d".repeat(40), main_recipe),
+        );
+
+        let o = hub.run(&[
+            "--json",
+            "build",
+            "run",
+            "beta",
+            "--dir",
+            src.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{}", text(&o));
+        let summary: serde_json::Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("json stdout polluted ({e}): {}", text(&o)));
+        assert_eq!(summary["status"], "pass");
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            stderr.contains("recipe.beta")
+                && stderr.contains("differs")
+                && stderr.contains("hgl-ai main (44444444)"),
+            "expected drift warning on stderr: {}",
+            text(&o)
+        );
+
+        // Fail-open when forge is unreachable: build still passes cleanly.
+        drop(forge);
+        let o = hub.run(&[
+            "--json",
+            "build",
+            "run",
+            "beta",
+            "--dir",
+            src.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{}", text(&o));
+        let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(summary["status"], "pass");
+        assert!(
+            !String::from_utf8_lossy(&o.stderr).contains("differs"),
+            "{}",
+            text(&o)
+        );
+    }
+}

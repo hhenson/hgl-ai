@@ -113,7 +113,10 @@ pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod recipes;
 use recipes::checks as recipe_checks;
-pub use recipes::{ForgeFiles, MainFile};
+pub use recipes::{
+    ForgeFiles, MainBlob, MainFile, RecipeCheck, RecipeSourceCheck, RecipeSourceOutcome,
+    RecipeStatus, check_active_recipe,
+};
 mod separation;
 mod single_user;
 mod train;
@@ -4564,7 +4567,12 @@ base = "https://api.kimi.example.test/coding/v1"
                 path: &'a str,
             ) -> MainFile<'a> {
                 let out = (repo, path) == ("hgl-ai", "recipes/hgl-ai.toml");
-                Box::pin(async move { Ok(out.then(|| b"active\n".to_vec())) })
+                Box::pin(async move {
+                    Ok(MainBlob {
+                        head: "0123456789abcdef0123456789abcdef01234567".into(),
+                        content: out.then(|| b"active\n".to_vec()),
+                    })
+                })
             }
         }
         let d = tempfile::tempdir().unwrap();

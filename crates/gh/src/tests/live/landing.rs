@@ -4278,3 +4278,206 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
     assert_eq!(posts(&gh.gh, "merge-async"), 1);
     r.stop().await;
 }
+
+#[tokio::test]
+async fn activate_recipes_imports_only_touched_recipes_and_preserves_overrides() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let override_rev = b
+        .build_put("recipe.alpha", b"intentional-override")
+        .await
+        .unwrap();
+    let old_beta_rev = b.build_put("recipe.beta", b"old-beta").await.unwrap();
+    let beta_recipe = "repo = 'beta'\n[[step]]\nname = 'test'\nrun = 'true'\n";
+    let mut s = settings();
+    s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+    let parent = "a".repeat(40);
+    let gh = FakeGh::default()
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('1', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={parent}"),
+            &config_file('1', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/beta.toml?ref={MERGE}"),
+            &config_file('2', beta_recipe),
+        )
+        .on(
+            &format!("contents/recipes/beta.toml?ref={parent}"),
+            &config_file('3', "old-beta"),
+        );
+
+    let forge = crate::forge::for_repo(&gh, &s, "hgl-ai").unwrap();
+    let report = crate::repo_config::activate_recipes(&forge, &s, &b, "hgl-ai", MERGE)
+        .await
+        .unwrap();
+    assert!(!report.unchanged);
+    assert_eq!(report.main.as_deref(), Some(MERGE));
+    assert_eq!(report.imported.len(), 1);
+    assert_eq!(report.imported[0].repo, "beta");
+    assert_eq!(report.imported[0].key, "recipe.beta");
+    assert!(report.imported[0].revision > old_beta_rev);
+
+    let alpha = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(alpha.revision, override_rev);
+    assert_eq!(alpha.value, b"intentional-override");
+
+    let beta = b.build_get("recipe.beta").await.unwrap().unwrap();
+    assert_eq!(beta.value, beta_recipe.as_bytes());
+    assert_eq!(beta.revision, report.imported[0].revision);
+}
+
+#[tokio::test]
+async fn activate_recipes_skips_unchanged_and_superseded_main_without_rollback() {
+    for unchanged in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let active = b
+            .build_put("recipe.alpha", b"active-override")
+            .await
+            .unwrap();
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        let parent = "a".repeat(40);
+        let main = "f".repeat(40);
+        let gh = FakeGh::default()
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":main}}).to_string(),
+            )
+            .on(
+                &format!("git/commits/{MERGE}"),
+                &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+                &config_file('b', LAND_RECIPE),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={parent}"),
+                &config_file(if unchanged { 'b' } else { 'c' }, LAND_RECIPE),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={main}"),
+                &config_file('d', "newer recipe"),
+            )
+            .on(
+                &format!("compare/{MERGE}...{main}"),
+                r#"{"status":"ahead"}"#,
+            );
+
+        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+        let report = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE)
+            .await
+            .unwrap();
+        assert!(report.unchanged);
+        assert!(report.imported.is_empty());
+        let current = b.build_get("recipe.alpha").await.unwrap().unwrap();
+        assert_eq!(current.revision, active);
+        assert_eq!(current.value, b"active-override");
+    }
+}
+
+#[tokio::test]
+async fn activate_recipes_fails_closed_on_invalid_toml_wrong_repo_and_cas_conflict() {
+    use crate::exec::{Gh, Output};
+
+    for bad_body in [
+        "repo = 'alpha'\n[[step",
+        "repo = 'other'\n[[step]]\nname = 'test'\nrun = 'true'\n",
+    ] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let rev = b.build_put("recipe.alpha", b"original").await.unwrap();
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        let parent = "a".repeat(40);
+        let gh = FakeGh::default()
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
+            )
+            .on(
+                &format!("git/commits/{MERGE}"),
+                &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+                &config_file('b', bad_body),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={parent}"),
+                &config_file('c', "old"),
+            );
+        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+        assert!(
+            crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE)
+                .await
+                .is_err()
+        );
+        let current = b.build_get("recipe.alpha").await.unwrap().unwrap();
+        assert_eq!(current.revision, rev);
+        assert_eq!(current.value, b"original");
+    }
+
+    struct ConcurrentWrite<'a> {
+        gh: FakeGh,
+        other: &'a Bus,
+    }
+    impl Gh for ConcurrentWrite<'_> {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
+            if args.join(" ").contains(CONFIG_MAIN_REQUEST) {
+                self.other
+                    .build_put("recipe.alpha", b"concurrent-writer")
+                    .await
+                    .unwrap();
+            }
+            self.gh.exec(args, stdin).await
+        }
+    }
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    b.build_put("recipe.alpha", b"original").await.unwrap();
+    let other = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let parent = "a".repeat(40);
+    let gh = FakeGh::default()
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={parent}"),
+            &config_file('c', "old"),
+        );
+    let gh = ConcurrentWrite { gh, other: &other };
+    let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+    assert!(
+        crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE)
+            .await
+            .is_err()
+    );
+    let current = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(current.value, b"concurrent-writer");
+}

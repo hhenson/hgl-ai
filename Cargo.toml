@@ -51,6 +51,7 @@ regex = "1"
 jiff = "1"
 tempfile = "3"
 rustix = { version = "1", features = ["fs"] }
+rustc-stable-hash = "0.1.2"
 base64 = "0.22"
 libc = "0.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
