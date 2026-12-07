@@ -231,6 +231,22 @@ class TestTimeTest(unittest.TestCase):
         )
         self.assertPasses()
 
+    def test_inline_mod_resolves_nested_test_modules(self):
+        self.write(
+            "crates/gh/src/lib.rs",
+            "pub mod forge {\n    #[cfg(test)]\n    mod tests;\n}\n",
+        )
+        self.write(
+            "crates/gh/src/forge/tests.rs",
+            "#[test]\nfn runs_cli() { std::process::Command::new(\"gh\"); }\n",
+        )
+        self.assertFails("crates/gh/src/forge/tests.rs:2: process counted 1 with no baseline entry")
+        self.baseline({
+            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
+            ("process", "crates/gh/src/forge/tests.rs"): (1, "nested test module launches cli"),
+        })
+        self.assertPasses()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -61,12 +61,12 @@ fn unattended_cli_spawn_sites_use_the_launcher() {
             "Command::new(prog)",
         ),
         (
-            "gh/src/exec.rs",
+            "forge/src/exec.rs",
             "unattended::command(",
             "Command::new(&self.program)",
         ),
         (
-            "gh/src/exec/controller_merge.rs",
+            "forge/src/exec/controller_merge.rs",
             "unattended::command(",
             "Command::new(&gh.program)",
         ),

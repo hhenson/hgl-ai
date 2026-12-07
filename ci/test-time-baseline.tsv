@@ -19,11 +19,11 @@ clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
 sleep	crates/console/tests/tls.rs	1	the TLS binary polls with a real sleep
 sleep	crates/console/tests/common/mod.rs	1	the shared `until` helper sleeps between polls
 hub	crates/console/tests/common/mod.rs	1	`start_hub_with` starts the test hub (skips without nats-server in the unit tier)
+process	crates/forge/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
+process	crates/forge/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
 process	crates/gh/src/batch/git.rs	2	inline batch tests run scripted git CLIs
 process	crates/gh/src/batch/tests.rs	1	batch tests run scripted git CLIs
 process	crates/gh/src/bump/publish.rs	1	the doctor-entry test launches a scripted gh CLI (hgl-ai#1198)
-process	crates/gh/src/exec/conditional.rs	1	an inline test launches a scripted gh CLI
-process	crates/gh/src/exec/controller_merge.rs	1	an inline test launches a scripted gh CLI
 sleep	crates/gh/src/forge/tests.rs	1	a credential test bounds a FIFO open with a real timeout
 process	crates/gh/src/forge/tests.rs	1	a real-process test launches a recording gh CLI
 process	crates/gh/src/forge/tests/forgejo_land.rs	4	land tests run scripted forge CLIs
