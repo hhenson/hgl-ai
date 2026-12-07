@@ -119,6 +119,13 @@ pub struct Lane {
     outgoing: Mutex<Option<(u32, u32)>>,
     /// This process handed the lane over: it takes no job and writes no record.
     handed_over: AtomicBool,
+    /// Incoming remote lane waiting for in-flight builds under an adopted same-host
+    /// handover marker to drain before promoting to its own lease marker (hgl-ai#779, #1122).
+    promoting: AtomicBool,
+    /// Serializes remote owner marker promotion (write lock) against active builds (read
+    /// lock) so `set_owner` + `take_over` never overlaps a build that already left
+    /// `inbox.fetch` (hgl-ai#779, #1122).
+    owner_gate: Arc<tokio::sync::RwLock<()>>,
     /// The handover deadline passed: builds stopped now end `stopped`, not queued again.
     expired: AtomicBool,
     /// How long the last [`QUEUE_WINDOW`] jobs waited to start, in milliseconds, oldest first.
@@ -162,6 +169,8 @@ impl Lane {
             runs: Live::new(&logs),
             outgoing: Mutex::new(None),
             handed_over: AtomicBool::new(false),
+            promoting: AtomicBool::new(false),
+            owner_gate: Arc::new(tokio::sync::RwLock::new(())),
             expired: AtomicBool::new(false),
             queue: Mutex::new(std::collections::VecDeque::new()),
             logs,
@@ -663,6 +672,18 @@ async fn lane_loop(
         }
     };
     tracing::info!(builder = %lane.label, "serving the label");
+    let (own_locks, own_gen) = (lease.identity(), lease.generation());
+    // Bind the hub lease's `(locks, generation)` to a remote executor for its
+    // `owner/<locks>.<generation>` marker before takeover (BUILD-19).
+    if let Err(e) = lane.exec.set_owner(own_locks, own_gen) {
+        let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
+        drop(flock);
+        return Err(ServiceError::Other(format!(
+            "builder {}: {}",
+            lane.label,
+            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+        )));
+    }
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
@@ -759,46 +780,53 @@ async fn lane_loop(
     // provisioning can outlast half the lease's `max_age`.
     // A shutdown, a handover or a lost lease meanwhile stops it where it waits or runs a
     // child: a provisioning can take minutes (hgl-ai#778 r3 7203).
-    let cancel = Cancel::default();
-    let stopping = {
-        let (c, mut stop) = (cancel.clone(), shutdown.clone());
-        tokio::spawn(async move {
-            if stop.wait_for(|s| *s).await.is_ok() {
-                c.cancel();
-            }
-        })
-    };
-    let taken = {
-        let (l, c) = (lane.clone(), cancel.clone());
-        blocking(move || take_over(&l, &c)).await
-    };
-    stopping.abort();
-    if let Err(e) = taken {
-        refresher.abort();
-        let _ = refresher.await;
-        forward.abort();
-        if let Some(l) = lease.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
-        }
-        drop(flock);
-        if cancel.is_cancelled() {
-            // Stopped before it served: a lost lease is still an error, a shutdown not.
-            return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                Some(why) => Err(ServiceError::Other(format!(
-                    "builder {}: the lease {why}",
-                    lane.label
-                ))),
-                None => {
-                    tracing::info!(builder = %lane.label, "stopped during its takeover");
-                    Ok(())
+    //
+    // A remote lane (`lane.conn.is_some()`) connects through `ssh::supervise` first (it
+    // may start unreachable and advertise `reachable = false`) and runs its remote
+    // takeover in the heartbeat loop once reachable and any outgoing same-host builder
+    // has finished, before `clean_leftovers`, `probe`, or any job.
+    if lane.conn.is_none() {
+        let cancel = Cancel::default();
+        let stopping = {
+            let (c, mut stop) = (cancel.clone(), shutdown.clone());
+            tokio::spawn(async move {
+                if stop.wait_for(|s| *s).await.is_ok() {
+                    c.cancel();
                 }
-            };
+            })
+        };
+        let taken = {
+            let (l, c) = (lane.clone(), cancel.clone());
+            blocking(move || take_over(&l, &c)).await
+        };
+        stopping.abort();
+        if let Err(e) = taken {
+            refresher.abort();
+            let _ = refresher.await;
+            forward.abort();
+            if let Some(l) = lease.lock().await.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
+            }
+            drop(flock);
+            if cancel.is_cancelled() {
+                // Stopped before it served: a lost lease is still an error, a shutdown not.
+                return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(why) => Err(ServiceError::Other(format!(
+                        "builder {}: the lease {why}",
+                        lane.label
+                    ))),
+                    None => {
+                        tracing::info!(builder = %lane.label, "stopped during its takeover");
+                        Ok(())
+                    }
+                };
+            }
+            return Err(ServiceError::Other(format!(
+                "builder {}: {}",
+                lane.label,
+                hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+            )));
         }
-        return Err(ServiceError::Other(format!(
-            "builder {}: {}",
-            lane.label,
-            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
-        )));
     }
     let (conn_stop_tx, conn_stop) = watch::channel(false);
     let mut supervisor = match (&lane.conn, &lane.kick) {
@@ -810,24 +838,166 @@ async fn lane_loop(
         ))),
         _ => None,
     };
-    // Heartbeat: gate, probe, record.
+    let takeover_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
         let lease = lease.clone();
-        let (bus, lane, settings, mut stop, lost) = (
+        let (bus, lane, settings, mut stop, lost, stop_tx, takeover_error) = (
             bus.clone(),
             lane.clone(),
             settings.clone(),
             shutdown.clone(),
             lost.clone(),
+            stop_tx.clone(),
+            takeover_error.clone(),
         );
         tokio::spawn(async move {
             let mut beat = 0u32;
             let mut was_reachable = false;
+            let mut probed = false;
             let mut recovered = false;
+            let mut taken_over = lane.conn.is_none();
+            let mut adopted = false;
             loop {
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
+                lane.refresh_outgoing(false);
                 let reachable = lane.reachable();
+                if !taken_over && reachable {
+                    if lane.outgoing().is_some() {
+                        // Cooperative same-host handover (hgl-ai#1122): share the live
+                        // outgoing builder's active remote marker while it finishes its
+                        // in-flight builds, verifying it is still the highest on the remote.
+                        if let Some((out_locks, out_gen, out_root_gen)) =
+                            read_remote_owner(&lane.logs)
+                        {
+                            let l = lane.clone();
+                            let res = blocking(move || {
+                                l.exec.adopt_owner(out_locks, out_gen, out_root_gen)
+                            })
+                            .await;
+                            match res {
+                                Ok(()) => {
+                                    if let Some(cache) = &lane.cargo_cache {
+                                        cache.set_generation(out_root_gen);
+                                    }
+                                    taken_over = true;
+                                    adopted = true;
+                                }
+                                Err(HostError::Unreachable(why)) => {
+                                    tracing::warn!(builder = %lane.label, "remote handover adopt deferred (unreachable): {why}");
+                                }
+                                Err(HostError::Failed(why)) => {
+                                    let why = hgl_ai_proto::redact::single_line(&why, 300);
+                                    tracing::error!(builder = %lane.label, "remote handover adopt failed: {why}; stopping this builder");
+                                    *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(why);
+                                    let _ = stop_tx.send(true);
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let cancel = Cancel::default();
+                        let stopping = {
+                            let (c, mut s) = (cancel.clone(), stop.clone());
+                            tokio::spawn(async move {
+                                if s.wait_for(|v| *v).await.is_ok() {
+                                    c.cancel();
+                                }
+                            })
+                        };
+                        let l = lane.clone();
+                        let c = cancel.clone();
+                        let res = blocking(move || {
+                            l.exec.set_owner(own_locks, own_gen)?;
+                            take_over(&l, &c)
+                        })
+                        .await;
+                        stopping.abort();
+                        match res {
+                            Ok(root_gen) => {
+                                if let Some(rg) = root_gen {
+                                    write_remote_owner(&lane.logs, own_locks, own_gen, rg);
+                                }
+                                taken_over = true;
+                                adopted = false;
+                            }
+                            Err(HostError::Unreachable(why)) => {
+                                tracing::warn!(builder = %lane.label, "remote takeover deferred (unreachable): {why}");
+                            }
+                            Err(HostError::Failed(_))
+                                if cancel.is_cancelled() || *stop.borrow() =>
+                            {
+                                break;
+                            }
+                            Err(HostError::Failed(why)) => {
+                                let why = hgl_ai_proto::redact::single_line(&why, 300);
+                                tracing::error!(builder = %lane.label, "remote takeover failed: {why}; stopping this builder");
+                                *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(why);
+                                let _ = stop_tx.send(true);
+                                break;
+                            }
+                        }
+                    }
+                } else if adopted && reachable && lane.outgoing().is_none() {
+                    // The same-host outgoing builder has exited: drain any local build
+                    // running under the adopted marker, then promote to our own lease
+                    // marker (`owner/<own_locks>.<own_gen>`). Holding `owner_gate`'s write
+                    // lock ensures no build that already returned from `inbox.fetch` runs
+                    // concurrently with `set_owner` / `take_over` / old-generation cleanup.
+                    lane.promoting.store(true, Ordering::SeqCst);
+                    let gate = tokio::select! {
+                        g = lane.owner_gate.clone().write_owned() => g,
+                        _ = stop.changed() => break,
+                    };
+                    let cancel = Cancel::default();
+                    let stopping = {
+                        let (c, mut s) = (cancel.clone(), stop.clone());
+                        tokio::spawn(async move {
+                            if s.wait_for(|v| *v).await.is_ok() {
+                                c.cancel();
+                            }
+                        })
+                    };
+                    let l = lane.clone();
+                    let c = cancel.clone();
+                    let res = blocking(move || {
+                        l.exec.set_owner(own_locks, own_gen)?;
+                        take_over(&l, &c)
+                    })
+                    .await;
+                    stopping.abort();
+                    match res {
+                        Ok(root_gen) => {
+                            if let Some(rg) = root_gen {
+                                write_remote_owner(&lane.logs, own_locks, own_gen, rg);
+                            }
+                            adopted = false;
+                            let l = lane.clone();
+                            let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
+                            lane.cleaned.store(cleaned, Ordering::SeqCst);
+                            lane.promoting.store(false, Ordering::SeqCst);
+                        }
+                        Err(HostError::Unreachable(why)) => {
+                            tracing::warn!(builder = %lane.label, "remote marker promotion deferred (unreachable): {why}");
+                        }
+                        Err(HostError::Failed(_)) if cancel.is_cancelled() || *stop.borrow() => {
+                            drop(gate);
+                            break;
+                        }
+                        Err(HostError::Failed(why)) => {
+                            let why = hgl_ai_proto::redact::single_line(&why, 300);
+                            tracing::error!(builder = %lane.label, "remote marker promotion failed: {why}; stopping this builder");
+                            *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                            let _ = stop_tx.send(true);
+                            drop(gate);
+                            break;
+                        }
+                    }
+                    drop(gate);
+                }
                 if !recovered {
                     match abandon_runs(&bus, &lane, &lease).await {
                         Ok(()) => recovered = true,
@@ -836,7 +1006,7 @@ async fn lane_loop(
                         }
                     }
                 }
-                if recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
+                if taken_over && recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
                     // Leftovers of an earlier run of this builder. Jobs wait for the first
                     // pass only: a leftover that cannot be removed (a file a stray process
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
@@ -865,7 +1035,8 @@ async fn lane_loop(
                         Some(_) => {}
                     }
                     lane.swept.store(true, Ordering::SeqCst);
-                } else if reachable
+                } else if taken_over
+                    && reachable
                     && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
                 {
                     let (cache, ex) = (cache.clone(), lane.exec.clone());
@@ -873,13 +1044,17 @@ async fn lane_loop(
                         tracing::warn!(builder = %lane.label, "retrying Cargo cache cleanup: {e:?}");
                     }
                 }
-                if reachable {
+                if taken_over && reachable {
                     retry_stale(&lane).await;
                 }
-                if reachable && (beat.is_multiple_of(PROBE_EVERY) || !was_reachable) {
+                if taken_over
+                    && reachable
+                    && (!probed || !was_reachable || beat.is_multiple_of(PROBE_EVERY))
+                {
                     let (ex, tools) = (lane.exec.clone(), settings.toolchains.clone());
                     if let Ok(p) = blocking(move || ex.probe(&tools)).await {
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                        probed = true;
                     }
                 }
                 if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
@@ -957,6 +1132,7 @@ async fn lane_loop(
         // With the outgoing builder's running builds: `concurrency` for both processes.
         let open = lane.power_awake.load(Ordering::SeqCst)
             && lane.swept.load(Ordering::SeqCst)
+            && !lane.promoting.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
             && lane.reachable()
             && lane.load() < lane.slots;
@@ -1115,6 +1291,7 @@ async fn lane_loop(
                 let out = match claim {
                     Claim::Saved(s) => JobOutcome::Publish(s),
                     Claim::Run => {
+                        let _owner_guard = lane.owner_gate.clone().read_owned().await;
                         let at = d.note.created_at.clone();
                         run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
                     }
@@ -1240,6 +1417,16 @@ async fn lane_loop(
     if let Some(why) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(ServiceError::Other(format!(
             "builder {}: the lease {why}",
+            lane.label
+        )));
+    }
+    if let Some(why) = takeover_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        return Err(ServiceError::Other(format!(
+            "builder {}: {why}",
             lane.label
         )));
     }
@@ -1442,8 +1629,8 @@ async fn retry_stale(lane: &Arc<Lane>) {
 }
 
 /// Take the executor over from its former holders (BUILD-19); where its roots are
-/// replaced, the lane's build slots are too.
-fn take_over(lane: &Lane, cancel: &Cancel) -> Result<(), HostError> {
+/// replaced, the lane's build slots are too. Returns the executor's root generation.
+fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
     let t = lane.exec.take_over(cancel)?;
     if let (Some(n), Some(cache)) = (t.generation, &lane.cargo_cache) {
         cache.set_generation(n);
@@ -1468,7 +1655,33 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<(), HostError> {
             "took the executor over"
         );
     }
-    Ok(())
+    Ok(t.generation)
+}
+
+fn remote_owner_path(logs: &Path) -> PathBuf {
+    logs.with_extension("remote-owner")
+}
+
+/// Record this host's active remote owner `(locks, lease_gen, root_gen)` for a
+/// cooperative same-host handover (hgl-ai#1122).
+fn write_remote_owner(logs: &Path, locks: i128, lease_gen: u64, root_gen: u64) {
+    let path = remote_owner_path(logs);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("remote-owner.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, format!("{locks} {lease_gen} {root_gen}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
+    let text = std::fs::read_to_string(remote_owner_path(logs)).ok()?;
+    let mut parts = text.split_whitespace();
+    let locks = parts.next()?.parse().ok()?;
+    let lease_gen = parts.next()?.parse().ok()?;
+    let root_gen = parts.next()?.parse().ok()?;
+    Some((locks, lease_gen, root_gen))
 }
 
 /// One pass over the leftovers of an earlier run of this builder: the job directories no
@@ -2249,7 +2462,8 @@ where
             &r.work_dir,
             r.sdk.clone(),
             conn.clone(),
-        );
+        )
+        .recorded();
         let kick = exec.kick();
         out.push(Arc::new(
             Lane::new(

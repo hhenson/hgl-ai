@@ -9,6 +9,7 @@ pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
 pub mod record;
+pub(crate) mod remote_owner;
 pub mod route;
 pub(crate) mod source;
 pub mod ssh;
@@ -263,6 +264,23 @@ pub trait Executor: Send + Sync {
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
+    /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
+    /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
+    /// not use remote owner markers.
+    fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// During a cooperative same-host handover (hgl-ai#1122), temporarily adopt the live
+    /// outgoing builder's active remote owner marker and root generation while it finishes
+    /// its in-flight builds, verifying that marker is still the highest on the remote.
+    fn adopt_owner(
+        &self,
+        _locks: i128,
+        _generation: u64,
+        _root_generation: u64,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
     /// Take over what former holders of the executor left running, before anything is
     /// cleaned (BUILD-19): kill each recorded command, and replace the roots no
     /// container proves free of a writer. An executor that records nothing takes nothing
