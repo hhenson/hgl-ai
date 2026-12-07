@@ -278,9 +278,20 @@ fn dispatch(
                 "fetch" => Role::Fetch,
                 _ => anyhow::bail!("unknown Seatbelt role"),
             };
-            // The doctor's probe also requires a permitted connection (fetch only).
-            let probed =
-                hgl_ai_seatbelt::probe::run(role, console_uid, true, step_path.as_deref())?;
+            // The doctor's probe also requires a permitted connection (fetch only), on the
+            // builder lane's current roots where it has them (BUILD-19).
+            let roots = ctx
+                .load_config()
+                .ok()
+                .and_then(|c| c.work_root().ok())
+                .and_then(|w| hgl_ai_build::exec::local::lane_probe_roots(&w.join("builder")));
+            let probed = hgl_ai_seatbelt::probe::run_on(
+                role,
+                console_uid,
+                true,
+                step_path.as_deref(),
+                roots.as_ref(),
+            )?;
             println!("Seatbelt {} verified", role.name());
             if let Some(node) = probed.node {
                 println!("{}", node.line());

@@ -713,6 +713,41 @@ mod integration {
         assert!(h.start_token().is_err());
     }
 
+    /// hgl-ai#778 r3 7180 F1: a recorded command's session is drained before its leader
+    /// is reaped, however fast the leader exits: a command that exits at once, leaving a
+    /// worker with a cleared environment in its session, never leaves the worker alive
+    /// once `wait` returns.
+    #[test]
+    fn a_container_session_is_drained_before_its_leader_is_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            let pidfile = dir.path().join(format!("worker.{i}"));
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(format!(
+                "/usr/bin/env -i /bin/sleep 600 >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+                pidfile.display()
+            ));
+            let spec =
+                crate::CapSpec::new(1 << 30).with_kill_after(std::time::Duration::from_secs(1));
+            let child = crate::CapCommand::new(spec, &cmd)
+                .method(crate::Method::Rlimit)
+                .container_session()
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            child.wait().unwrap();
+            let pid: u32 = std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(
+                get(pid).is_none_or(|p| p.zombie),
+                "iteration {i}: the worker {pid} lives"
+            );
+        }
+    }
+
     /// The pid moved to another process between the lookup and the signal: that process
     /// gets nothing (macOS: a token of the pid's previous holder).
     #[cfg(target_os = "macos")]

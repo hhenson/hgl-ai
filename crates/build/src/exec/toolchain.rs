@@ -538,9 +538,6 @@ pub(crate) fn provision_default(p: &Provision<'_>, cancel: &Cancel) -> Result<St
     let logs = p.rustup_home.join(PROVISION_LOGS);
     std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
     let _lock = lock(&p.rustup_home.join(INSTALL_LOCK), cancel)?;
-    if let Some(named) = default_toolchain(p.rustup_home) {
-        return Ok(named);
-    }
     let rustup = RustupRun {
         rustup: p.rustup,
         home: p.home,
@@ -549,75 +546,104 @@ pub(crate) fn provision_default(p: &Provision<'_>, cancel: &Cancel) -> Result<St
         log_dir: &logs,
         launcher: p.launcher,
     };
-    let failed = |label: &str| {
+    let failed = |what: &str, label: &str| {
         format!(
-            "rustup could not provision {} in {} (log: {}/rustup-{label}.log)",
+            "rustup could not provision {} in {}: {what} (log: {}/rustup-{label}.log)",
             p.channel,
             p.rustup_home.display(),
             logs.display()
         )
     };
-    // The host's own install, copied: a copy no former holder ever had (APFS clones it).
-    if let Some(name) = p.host.and_then(|h| installed_in(h, p.channel)) {
-        let source = p
-            .host
-            .unwrap_or(p.rustup_home)
-            .join("toolchains")
-            .join(&name);
-        let toolchains = p.rustup_home.join("toolchains");
-        std::fs::create_dir_all(&toolchains)
-            .map_err(|e| format!("{}: {e}", toolchains.display()))?;
-        let target = toolchains.join(&name);
-        let copy = |label: &str, clone: bool| -> Result<bool, String> {
-            let _ = std::fs::remove_dir_all(&target);
-            let mut args: Vec<String> = Vec::new();
-            if clone {
-                args.push(
-                    if cfg!(target_os = "macos") {
-                        "-c"
-                    } else {
-                        "--reflink=auto"
-                    }
-                    .into(),
-                );
-            }
-            args.extend([
-                "-R".to_owned(),
-                source.display().to_string(),
-                target.display().to_string(),
-            ]);
-            Ok(rustup
-                .run_program(Path::new("/bin/cp"), label, &args, cancel)?
-                .ok)
+    // The base components `ensure` adds to a pin, checked on what is there and added
+    // where missing; a toolchain rustup cannot read fails here (hgl-ai#778 r3 7180 F3).
+    let complete = |channel: &str| -> Result<(), String> {
+        let pin = Pin {
+            channel: channel.to_owned(),
+            components: BASE_COMPONENTS.map(String::from).to_vec(),
+            targets: Vec::new(),
         };
-        if !(copy("seed", true)? || copy("seed-copy", false)?) {
-            let _ = std::fs::remove_dir_all(&target);
-            return Err(failed("seed-copy"));
+        provision(&pin, &mut |label, args| rustup.run(label, args, cancel))
+            .map(drop)
+            .map_err(|f| failed(&f.msg, f.label.unwrap_or("install")))
+    };
+    if let Some(named) = default_toolchain(p.rustup_home) {
+        complete(&named)?;
+        return Ok(named);
+    }
+    // The host's own install, copied: a copy no former holder ever had (APFS clones it).
+    let seeded = match p
+        .host
+        .and_then(|h| installed_in(h, p.channel).map(|n| (h, n)))
+    {
+        Some((host, name)) => {
+            let source = host.join("toolchains").join(&name);
+            let toolchains = p.rustup_home.join("toolchains");
+            std::fs::create_dir_all(&toolchains)
+                .map_err(|e| format!("{}: {e}", toolchains.display()))?;
+            let target = toolchains.join(&name);
+            let copy = |label: &str, clone: bool| -> Result<bool, String> {
+                // What a failed attempt left goes first, whatever its modes: a copy into
+                // an existing directory would nest the source inside it.
+                remove_tree(&toolchains, &name)?;
+                let mut args: Vec<String> = Vec::new();
+                if clone {
+                    args.push(
+                        if cfg!(target_os = "macos") {
+                            "-c"
+                        } else {
+                            "--reflink=auto"
+                        }
+                        .into(),
+                    );
+                }
+                args.extend([
+                    "-R".to_owned(),
+                    source.display().to_string(),
+                    target.display().to_string(),
+                ]);
+                Ok(rustup
+                    .run_program(Path::new("/bin/cp"), label, &args, cancel)?
+                    .ok)
+            };
+            if !(copy("seed", true)? || copy("seed-copy", false)?) {
+                remove_tree(&toolchains, &name)?;
+                return Err(failed(
+                    "the host's toolchain could not be copied",
+                    "seed-copy",
+                ));
+            }
+            Some(name)
         }
-        if !rustup
-            .run("default", &["default".to_owned(), name.clone()], cancel)?
-            .ok
-        {
-            return Err(failed("default"));
-        }
-        return default_toolchain(p.rustup_home).ok_or_else(|| failed("default"));
-    }
-    let mut install: Vec<String> = ["toolchain", "install", p.channel]
-        .into_iter()
-        .chain(["--profile", "minimal", "--no-self-update"])
-        .map(String::from)
-        .collect();
-    for c in BASE_COMPONENTS {
-        install.extend(["-c".to_owned(), c.to_owned()]);
-    }
-    if !rustup.run("install", &install, cancel)?.ok {
-        return Err(failed("install"));
-    }
-    let default = ["default".to_owned(), p.channel.to_owned()];
+        None => None,
+    };
+    // A seeded toolchain is completed; otherwise the channel is installed.
+    let channel = seeded.unwrap_or_else(|| p.channel.to_owned());
+    complete(&channel)?;
+    let default = ["default".to_owned(), channel.clone()];
     if !rustup.run("default", &default, cancel)?.ok {
-        return Err(failed("default"));
+        return Err(failed("rustup default failed", "default"));
     }
-    default_toolchain(p.rustup_home).ok_or_else(|| failed("default"))
+    default_toolchain(p.rustup_home).ok_or_else(|| failed("no default is named", "default"))
+}
+
+/// Remove `parent/name` and everything below it through directory handles, whatever
+/// modes a copy left on it.
+fn remove_tree(parent: &Path, name: &str) -> Result<(), String> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let failed =
+        |e: &dyn std::fmt::Display| format!("removing {}: {e}", parent.join(name).display());
+    let dir = openat(
+        CWD,
+        parent,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| failed(&e))?;
+    let name = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match hgl_ai_seatbelt::remove_at(&dir, &name) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(failed(&e)),
+    }
 }
 
 fn read_log(log: &Path) -> String {
@@ -1032,13 +1058,13 @@ mod live {
 echo "$PWD|$HOME|$RUSTUP_AUTO_INSTALL|$*" >> "$RUSTUP_HOME/calls"
 case "$1 $2" in
 "toolchain list") cat "$RUSTUP_HOME/list" 2>/dev/null; exit 0;;
-"toolchain install") [ -e "$RUSTUP_HOME/fail" ] && { echo "install refused" >&2; exit 1; }; echo "$3-aarch64-apple-darwin" > "$RUSTUP_HOME/list"
+"toolchain install") [ -e "$RUSTUP_HOME/fail" ] && { echo "install refused" >&2; exit 1; }; case "$3" in *-apple-darwin) t=$3;; *) t=$3-aarch64-apple-darwin;; esac; echo "$t" > "$RUSTUP_HOME/list"
   printf 'rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n' > "$RUSTUP_HOME/comps"; exit 0;;
 "component list") cat "$RUSTUP_HOME/comps"; exit 0;;
 esac
 case "$1" in
 default) [ -e "$RUSTUP_HOME/lock-seen" ] || ls -a "$RUSTUP_HOME" > "$RUSTUP_HOME/lock-seen"
-  echo "default_toolchain = \"$2-x86_64-unknown-linux-gnu\"" > "$RUSTUP_HOME/settings.toml"; exit 0;;
+  echo "default_toolchain = \"$2-aarch64-apple-darwin\"" > "$RUSTUP_HOME/settings.toml"; exit 0;;
 esac
 exit 1
 "#;
@@ -1201,7 +1227,7 @@ exit 1
         let b = Builder::new();
         let root = b.dir.path().join("lane/toolchain.3");
         let named = b.provision(&root, "1.92.0").unwrap();
-        assert_eq!(named, "1.92.0-x86_64-unknown-linux-gnu");
+        assert_eq!(named, "1.92.0-aarch64-apple-darwin");
         let calls = fs::read_to_string(root.join("calls")).unwrap();
         let calls: Vec<&str> = calls
             .lines()
@@ -1210,7 +1236,10 @@ exit 1
         assert_eq!(
             calls,
             [
+                "toolchain list",
                 "toolchain install 1.92.0 --profile minimal --no-self-update -c clippy -c rustfmt",
+                "toolchain list",
+                "component list --installed --toolchain 1.92.0",
                 "default 1.92.0",
             ]
         );
@@ -1219,15 +1248,24 @@ exit 1
             seen.lines().any(|l| l == INSTALL_LOCK),
             "the lock is inside the root: {seen}"
         );
-        // Provisioned: nothing runs again.
+        // Provisioned: its components are looked at, nothing is installed again.
         assert_eq!(b.provision(&root, "1.92.0").unwrap(), named);
-        assert_eq!(
+        let installs = || {
             fs::read_to_string(root.join("calls"))
                 .unwrap()
                 .lines()
-                .count(),
-            2
-        );
+                .filter(|l| l.contains("toolchain install"))
+                .count()
+        };
+        assert_eq!(installs(), 1);
+        // A named default missing a base component is completed (hgl-ai#778 r3 7180 F3).
+        fs::write(
+            root.join("comps"),
+            "rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\n",
+        )
+        .unwrap();
+        assert_eq!(b.provision(&root, "1.92.0").unwrap(), named);
+        assert_eq!(installs(), 2);
         let failing = b.dir.path().join("lane/toolchain.4");
         fs::create_dir_all(&failing).unwrap();
         fs::write(failing.join("fail"), "").unwrap();
@@ -1632,6 +1670,30 @@ exit 1
             assert!(!run.exists());
         }
 
+        /// hgl-ai#778 r3 7180 F2: a configured default with nothing in the host's rustup
+        /// home: the takeover installs it, and the Seatbelt fetch probe, on the lane's own
+        /// roots, passes before the lane serves; the first step runs it.
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn a_configured_default_serves_without_a_host_default() {
+            let (_dir, root) = canonical_dir();
+            let empty = root.join("empty-rustup");
+            fs::create_dir_all(&empty).unwrap();
+            let channel = channel_of(&host_default());
+            let local = Local::new(root.join("builder"), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .rust_default(Some(channel.clone()))
+                .toolchain_host(std::env::var_os("PATH").unwrap_or_default(), Some(empty))
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let t = local.take_over().unwrap();
+            assert!(t.replaced, "{t:?}");
+            let named = default_toolchain(&local.toolchain_dir().unwrap()).unwrap();
+            assert!(toolchain_listed(&named, &channel), "{named}");
+            let ws = unpinned_job(&local, "20261207-000000-000104");
+            first_step_in(&local, &ws, &root.join("step.log"));
+        }
+
         /// A profiled lane does not serve without a default to provision, nor with a
         /// toolchain root that is not its own.
         #[test]
@@ -1657,7 +1719,7 @@ exit 1
             let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
             std::os::unix::fs::symlink(&host, unowned.join("toolchain.2")).unwrap();
             let e = format!("{:?}", lane(&unowned, None).take_over().unwrap_err());
-            assert!(e.contains("not a directory of its own"), "{e}");
+            assert!(e.contains("toolchain.2 is a link"), "{e}");
         }
     }
 }

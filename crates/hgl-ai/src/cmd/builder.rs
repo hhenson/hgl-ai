@@ -309,10 +309,9 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             );
         }
         // The dependency fetch runs before every build's steps (hgl-ai#555), with the real
-        // fetchers (hgl-ai#611): a failing tool stops the builder, named.
-        for line in hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Fetch)?.skipped {
-            tracing::warn!("Seatbelt: {line}");
-        }
+        // fetchers (hgl-ai#611): each local lane probes it on its own fetch cache and
+        // rustup home once its takeover provisioned them, and a failing tool stops the
+        // lane, named (docs/build.md BUILD-19, hgl-ai#778).
     }
     let cfg = ctx.load_config()?;
     if matches!(args.cmd, Cmd::Run { .. }) {

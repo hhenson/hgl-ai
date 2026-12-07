@@ -173,6 +173,68 @@ impl Local {
             .unwrap_or_else(|| self.root.join("sources"))
     }
 
+    /// The lane's writable roots of its current generation: the lane's directory, its
+    /// records, job directories, clones, build slots, fetch cache, step cache, source
+    /// archives and, where it owns one, rustup home. Each is made where missing, one
+    /// level at a time below the lane's directory, and must be a directory, not a link,
+    /// of this process's user: else the lane does not serve.
+    fn own_roots(&self) -> Result<(), HostError> {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        let refuse = |p: &Path, why: &str| {
+            HostError::Failed(format!("this lane does not serve: {} {why}", p.display()))
+        };
+        let own = |p: &Path, make: bool| -> Result<(), HostError> {
+            match std::fs::symlink_metadata(p) {
+                Ok(m) if m.file_type().is_symlink() => Err(refuse(p, "is a link")),
+                Ok(m) if !m.is_dir() => Err(refuse(p, "is not a directory")),
+                Ok(m) if m.uid() != me => Err(refuse(p, "belongs to another user")),
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && make => {
+                    match std::fs::create_dir(p) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                        Err(e) => Err(refuse(p, &format!("cannot be made: {e}"))),
+                    }
+                    .and_then(|()| match std::fs::symlink_metadata(p) {
+                        Ok(m) if m.is_dir() && !m.file_type().is_symlink() && m.uid() == me => {
+                            Ok(())
+                        }
+                        _ => Err(refuse(p, "is not a directory of its own")),
+                    })
+                }
+                Err(e) => Err(refuse(p, &format!("cannot be read: {e}"))),
+            }
+        };
+        std::fs::create_dir_all(&self.root)
+            .map_err(|e| refuse(&self.root, &format!("cannot be made: {e}")))?;
+        own(&self.root, false)?;
+        let mut roots = vec![
+            self.root.join("records"),
+            self.jobs_dir(),
+            self.clones_dir(),
+            self.cargo_cache_dir(),
+        ];
+        roots.extend(
+            ["fetch", "stepcache", "sources"]
+                .iter()
+                .filter_map(|k| self.generation_dir(k)),
+        );
+        roots.extend(self.toolchain_dir());
+        for r in &roots {
+            let rel = r
+                .strip_prefix(&self.root)
+                .map_err(|_| refuse(r, "is outside the lane"))?;
+            let mut p = self.root.clone();
+            for part in rel.components() {
+                p.push(part);
+                own(&p, true)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Provision the lane's own rustup home before it takes a job (BUILD-19): refused
     /// when the root is not the lane's (a link, another user's), or when there is no
     /// default to give it.
@@ -1398,9 +1460,28 @@ cargo fetch --offline --locked --target "$host""#;
             generation.store(n + 1, Ordering::SeqCst);
             self.hold_generation(n + 1).map_err(failed)?;
         }
+        // Every writable root of this generation is a directory of the lane's own before
+        // anything is made in it (hgl-ai#778 r3 7180 F4).
+        self.own_roots()?;
         // A new toolchain root gets its default before the lane takes a job.
         if let Some(default) = self.provision()? {
             tracing::info!(toolchain = %default, root = ?self.toolchain_dir(), "the lane's rustup home");
+        }
+        // A profiled lane's fetch canaries run on its own roots, once provisioned: the
+        // fetch cache and rustup home its fetches use (hgl-ai#778 r3 7180 F2).
+        if self.require_seatbelt && self.platform == Platform::Macos {
+            let home = hgl_ai_seatbelt::service_home().map_err(failed)?;
+            let roots = self.seatbelt_roots(&home);
+            let probed =
+                hgl_ai_seatbelt::probe::require_on(hgl_ai_seatbelt::Role::Fetch, Some(&roots))
+                    .map_err(|e| {
+                        HostError::Failed(format!(
+                            "this lane does not serve: the Seatbelt fetch probe on its roots: {e}"
+                        ))
+                    })?;
+            for line in probed.skipped {
+                tracing::warn!("Seatbelt: {line}");
+            }
         }
         Ok(Takeover {
             replaced,
@@ -1487,6 +1568,24 @@ fn remove_root(root: &Path, name: &str) -> Result<(), HostError> {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
         Err(e) => Err(failed(&e)),
     }
+}
+
+/// The roots `seatbelt-probe fetch` (and so `doctor`) checks for the builder whose lane
+/// directory is `builder`: its current generation's fetch cache, step cache and rustup
+/// home (its own where provisioned, else the account's); `None` before a lane has one.
+pub fn lane_probe_roots(builder: &Path) -> Option<hgl_ai_seatbelt::StepRoots> {
+    let text = std::fs::read_to_string(builder.join(GENERATION)).ok()?;
+    let n: u64 = text.trim().parse().ok()?;
+    let home = hgl_ai_seatbelt::service_home().ok()?;
+    let toolchain = builder.join(format!("toolchain.{n}"));
+    Some(hgl_ai_seatbelt::StepRoots {
+        cache: builder.join(format!("stepcache.{n}")),
+        fetch: builder.join(format!("fetch.{n}")),
+        rustup_home: match toolchain.canonicalize() {
+            Ok(dir) if dir.is_dir() => Some(dir),
+            _ => hgl_ai_seatbelt::fetch_env::rustup_home(&home),
+        },
+    })
 }
 
 /// A recorded lane's generation of roots under `root`: 1 when none was written.
@@ -1782,6 +1881,25 @@ mod tests {
         successor.clean_all(&Default::default()).unwrap();
         assert!(!old_clone.exists());
         assert!(!root.join("generation.1.lock").exists());
+    }
+
+    /// hgl-ai#778 r3 7180 F2: `seatbelt-probe fetch` (doctor) probes the lane's current
+    /// generation: its fetch cache and step cache, and its own rustup home once there.
+    #[test]
+    fn the_probe_reads_the_lanes_current_roots() {
+        let fixture = tempfile::tempdir().unwrap();
+        let builder = fixture.path().join("builder");
+        assert!(lane_probe_roots(&builder).is_none(), "no lane yet");
+        write_generation(&builder, 3).unwrap();
+        let roots = lane_probe_roots(&builder).unwrap();
+        assert_eq!(roots.fetch, builder.join("fetch.3"));
+        assert_eq!(roots.cache, builder.join("stepcache.3"));
+        std::fs::create_dir_all(builder.join("toolchain.3")).unwrap();
+        let roots = lane_probe_roots(&builder).unwrap();
+        assert_eq!(
+            roots.rustup_home,
+            Some(builder.join("toolchain.3").canonicalize().unwrap())
+        );
     }
 
     #[test]

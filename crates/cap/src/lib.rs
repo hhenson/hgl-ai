@@ -997,12 +997,16 @@ impl CapChild {
         let mut scope_cg: Option<PathBuf> = None;
         let pgid = self.pgid;
         let status = loop {
-            if self.session && exited_unreaped(me) {
-                // Unreaped, the leader holds its pid and so its session id: every
-                // process in the session is this command's (docs/build.md BUILD-19).
-                drain_session(me, self.spec.kill_after);
-            }
-            if let Some(status) = self.child.try_wait()? {
+            if self.session {
+                // A session's leader is reaped only here, once it has exited and its
+                // session is drained: unreaped, it holds its pid and so its session id,
+                // and every process in the session is this command's (docs/build.md
+                // BUILD-19, hgl-ai#778 r3 7180 F1).
+                if exited_unreaped(me)? {
+                    drain_session(me, self.spec.kill_after);
+                    break self.child.wait()?;
+                }
+            } else if let Some(status) = self.child.try_wait()? {
                 break status;
             }
             let now = Instant::now();
@@ -1224,26 +1228,32 @@ fn cgroup_procs(dir: &Path) -> Vec<u32> {
 }
 
 /// Whether child `pid` has exited, without reaping it.
-fn exited_unreaped(pid: u32) -> bool {
+fn exited_unreaped(pid: u32) -> io::Result<bool> {
     let id: libc::id_t = pid;
-    // SAFETY: a zeroed siginfo_t is valid; waitid only writes it, and WNOWAIT leaves the
-    // child to be reaped.
-    unsafe {
-        let mut info: libc::siginfo_t = std::mem::zeroed();
-        if libc::waitid(
-            libc::P_PID,
-            id,
-            &mut info,
-            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-        ) != 0
-        {
-            return false;
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid; waitid only writes it, and WNOWAIT leaves
+        // the child to be reaped.
+        let (r, exited) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            );
+            #[cfg(target_os = "macos")]
+            let exited = info.si_pid;
+            #[cfg(not(target_os = "macos"))]
+            let exited = info.si_pid();
+            (r, exited)
+        };
+        if r == 0 {
+            return Ok(exited != 0);
         }
-        #[cfg(target_os = "macos")]
-        let exited = info.si_pid;
-        #[cfg(not(target_os = "macos"))]
-        let exited = info.si_pid();
-        exited != 0
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINTR) {
+            return Err(e);
+        }
     }
 }
 

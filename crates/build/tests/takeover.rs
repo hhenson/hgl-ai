@@ -55,19 +55,25 @@ fn lane_with(root: &Path, method: Method, git: Git) -> Local {
 /// `which`, `show active-toolchain` and `cargo --version` answer from `RUSTUP_HOME`.
 const RUSTUP: &str = r#"#!/bin/sh
 default() { sed -n 's/^default_toolchain = "\(.*\)"$/\1/p' "$RUSTUP_HOME/settings.toml" 2>/dev/null; }
+full() { case "$1" in *-unknown-*) echo "$1";; *) echo "$1-x86_64-unknown-linux-gnu";; esac; }
 if [ "$(basename "$0")" = cargo ]; then
   echo "cargo from $RUSTUP_HOME toolchain $(default)"; exit 0
 fi
 echo "$*" >> "$RUSTUP_HOME/calls"
 lane=$(dirname "$RUSTUP_HOME")
-case "$1" in
-toolchain)
+case "$1 $2" in
+"toolchain list") ls "$RUSTUP_HOME/toolchains" 2>/dev/null; exit 0;;
+"toolchain install")
   if [ -e "$lane/install.hang" ]; then echo $$ > "$lane/install.pid"; exec sleep 600; fi
-  mkdir -p "$RUSTUP_HOME/toolchains/$3-x86_64-unknown-linux-gnu"; exit 0;;
+  t=$(full "$3"); mkdir -p "$RUSTUP_HOME/toolchains/$t"
+  for c in rustc clippy rustfmt; do : > "$RUSTUP_HOME/toolchains/$t/component-$c"; done; exit 0;;
+"component list")
+  t=$(full "$5")
+  for f in "$RUSTUP_HOME/toolchains/$t"/component-*; do [ -e "$f" ] && echo "${f##*/component-}-x86_64-unknown-linux-gnu"; done; exit 0;;
+esac
+case "$1" in
 default)
-  case "$2" in *-unknown-*) n=$2;; *) n=$2-x86_64-unknown-linux-gnu;; esac
-  printf 'default_toolchain = "%s"
-' "$n" > "$RUSTUP_HOME/settings.toml"; exit 0;;
+  printf 'default_toolchain = "%s"\n' "$(full "$2")" > "$RUSTUP_HOME/settings.toml"; exit 0;;
 which) echo "$RUSTUP_HOME/toolchains/$(default)/bin/$2"; exit 0;;
 show) echo "$(default) (default)"; exit 0;;
 esac
@@ -580,7 +586,12 @@ fn a_takeover_during_a_toolchain_install_provisions_another_root() {
         "its own lock, inside it"
     );
     let calls = std::fs::read_to_string(toolchain.join("calls")).unwrap();
-    assert!(calls.starts_with("toolchain install 1.92.0 "), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|l| l.starts_with("toolchain install 1.92.0 ")),
+        "{calls}"
+    );
     successor.clean_all(&Default::default()).unwrap();
     assert!(!old_toolchain.exists() && !old_fetch.exists());
 
@@ -605,8 +616,9 @@ fn a_takeover_during_a_toolchain_install_provisions_another_root() {
 
 /// BUILD-20: an unpinned checkout (a `Cargo.lock`, no `rust-toolchain`) on a fresh
 /// toolchain root: the fetch's planning resolves, and the first step runs, with the
-/// provisioned default. With none in the host's rustup home, the host's installed one
-/// is copied, not installed.
+/// provisioned default. With none configured, the host's installed default is copied,
+/// and a base component it lacks (`rustfmt`) is added to the copy (hgl-ai#778 r3 7180
+/// F3), never to the host's.
 #[test]
 fn an_unpinned_checkout_on_a_fresh_root_uses_the_provisioned_default() {
     let dir = tempfile::tempdir().unwrap();
@@ -616,15 +628,35 @@ fn an_unpinned_checkout_on_a_fresh_root_uses_the_provisioned_default() {
     let installed = host.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin");
     std::fs::create_dir_all(&installed).unwrap();
     std::fs::write(installed.join("rustc"), "host rustc").unwrap();
+    for c in ["rustc", "clippy"] {
+        std::fs::write(installed.join(format!("../component-{c}")), "").unwrap();
+    }
     std::fs::write(
         host.join("settings.toml"),
         "default_toolchain = \"1.91.0-x86_64-unknown-linux-gnu\"\n",
     )
     .unwrap();
+    // What a cut-off copy left where the seed goes: a directory without write
+    // permission, which a copy into it would nest the source under.
+    let partial = root.join("toolchain.2/toolchains/1.91.0-x86_64-unknown-linux-gnu/stale");
+    std::fs::create_dir_all(&partial).unwrap();
+    std::fs::write(partial.join("file"), "").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o500)).unwrap();
     let lane = toolchain_lane(&root, &bin, &host, None);
     let t = lane.take_over().unwrap();
     assert!(t.replaced, "{t:?}");
     let toolchain = lane.toolchain_dir().unwrap();
+    assert_eq!(toolchain, root.join("toolchain.2"));
+    let copied = toolchain.join("toolchains/1.91.0-x86_64-unknown-linux-gnu");
+    assert!(
+        !copied.join("stale").exists(),
+        "the partial copy went first"
+    );
+    assert!(
+        !copied.join("1.91.0-x86_64-unknown-linux-gnu").exists(),
+        "not nested"
+    );
     assert_eq!(
         std::fs::read_to_string(
             toolchain.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin/rustc")
@@ -633,10 +665,30 @@ fn an_unpinned_checkout_on_a_fresh_root_uses_the_provisioned_default() {
         "host rustc"
     );
     let calls = std::fs::read_to_string(toolchain.join("calls")).unwrap();
+    let tc = "1.91.0-x86_64-unknown-linux-gnu";
     assert_eq!(
-        calls.trim(),
-        "default 1.91.0-x86_64-unknown-linux-gnu",
-        "copied, not installed"
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "toolchain list".to_owned(),
+            format!("component list --installed --toolchain {tc}"),
+            format!(
+                "toolchain install {tc} --profile minimal --no-self-update -c clippy -c rustfmt"
+            ),
+            "toolchain list".to_owned(),
+            format!("component list --installed --toolchain {tc}"),
+            format!("default {tc}"),
+        ],
+        "copied, then completed"
+    );
+    assert!(
+        toolchain
+            .join(format!("toolchains/{tc}/component-rustfmt"))
+            .is_file()
+    );
+    assert!(
+        !host
+            .join(format!("toolchains/{tc}/component-rustfmt"))
+            .exists()
     );
     assert!(
         host.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin/rustc")
@@ -704,7 +756,7 @@ fn a_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
     std::fs::create_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(&host, root.join("toolchain.2")).unwrap();
     let e = refused(&root, Some("1.92.0"));
-    assert!(e.contains("not a directory of its own"), "{e}");
+    assert!(e.contains("toolchain.2 is a link"), "{e}");
     assert!(
         !host.join("calls").exists(),
         "nothing ran in the host's rustup home"
@@ -815,4 +867,47 @@ fn a_command_still_starting_is_killed_before_its_absent_cgroup_is_trusted() {
     );
     let _ = starting.wait();
     assert_eq!(record_files(&root), 0);
+}
+
+/// hgl-ai#778 r3 7180 F4: every writable root of the lane's generation is checked at
+/// the takeover, with or without rustup: a root planted as a link, or a file in a
+/// root's place, and the lane does not serve before anything is made there.
+#[test]
+fn a_lane_refuses_a_writable_root_that_is_not_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    for (kind, plant) in [
+        ("jobs.2", "link"),
+        ("clone.2", "link"),
+        ("fetch.2", "file"),
+        ("stepcache.2", "link"),
+        ("sources.2", "file"),
+        ("records", "link"),
+    ] {
+        let root = dir.path().join(format!("lane-{kind}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let at = root.join(kind);
+        match plant {
+            "link" => std::os::unix::fs::symlink(&elsewhere, &at).unwrap(),
+            _ => std::fs::write(&at, "").unwrap(),
+        }
+        // No `cargo` where the lane looks: rustup plays no part.
+        let lane = lane(&root, Method::Rlimit);
+        let e = format!("{:?}", lane.take_over().unwrap_err());
+        let why = if plant == "link" {
+            "is a link"
+        } else {
+            "is not a directory"
+        };
+        assert!(
+            e.contains("does not serve") && e.contains(&format!("{kind} {why}")),
+            "{kind}: {e}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&elsewhere).unwrap().count(),
+            0,
+            "{kind}: nothing made through it"
+        );
+    }
 }

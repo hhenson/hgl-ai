@@ -138,11 +138,23 @@ pub struct Probed {
 /// builder steps inherit; for the fetch role, the tool canaries under it, which the
 /// fetch inherits.
 pub fn require(role: Role) -> io::Result<Probed> {
+    require_on(role, None)
+}
+
+/// [`require`] on a builder lane's own roots (docs/build.md BUILD-19): the fetch probe
+/// uses the lane's fetch cache and rustup home, as its fetches do.
+pub fn require_on(role: Role, roots: Option<&crate::StepRoots>) -> io::Result<Probed> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
     }
-    run(role, fs::metadata("/dev/console")?.uid(), false, None)
+    run_on(
+        role,
+        fs::metadata("/dev/console")?.uid(),
+        false,
+        None,
+        roots,
+    )
 }
 
 /// Invoked in the role account, outside the profile. A new canary, peer process
@@ -155,8 +167,20 @@ pub fn run(
     network: bool,
     step_path: Option<&OsStr>,
 ) -> io::Result<Probed> {
+    run_on(role, console_uid, network, step_path, None)
+}
+
+/// [`run`] on a builder lane's own roots where given (the fetch role reads them);
+/// else on the account's.
+pub fn run_on(
+    role: Role,
+    console_uid: u32,
+    network: bool,
+    step_path: Option<&OsStr>,
+    roots: Option<&crate::StepRoots>,
+) -> io::Result<Probed> {
     if role == Role::Fetch {
-        return run_fetch(console_uid, network, step_path).map(|skipped| Probed {
+        return run_fetch(console_uid, network, step_path, roots).map(|skipped| Probed {
             node: None,
             skipped,
         });
@@ -320,10 +344,23 @@ pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
 /// `.git`, a home canary, a listener on `127.0.0.1:443` and a builder-owned toolchain
 /// file to hard-link. The observer must write its positive marker, and every denial
 /// must hold.
-fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Result<Vec<String>> {
+fn run_fetch(
+    console_uid: u32,
+    network: bool,
+    path: Option<&OsStr>,
+    roots: Option<&crate::StepRoots>,
+) -> io::Result<Vec<String>> {
     let deadline = Instant::now() + FETCH_DEADLINE;
     let home = service_home()?;
-    let layout = crate::fetch_layout(&home)?;
+    // The lane's fetch cache and rustup home where given (BUILD-19), else the account's.
+    let layout = match roots {
+        Some(r) => crate::fetch_layout_at(&r.fetch)?,
+        None => crate::fetch_layout(&home)?,
+    };
+    let rustup_home = match roots {
+        Some(r) => r.rustup_home.clone(),
+        None => crate::fetch_env::rustup_home(&home),
+    };
     let run_dir = crate::new_run_dir(&layout)?;
     let other = crate::new_run_dir(&layout)?;
     let result = (|| {
@@ -361,7 +398,7 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
             })?;
         fs::remove_file(&alias)?;
         let exe = std::env::current_exe()?.canonicalize()?;
-        let rustup_home = crate::fetch_env::rustup_home(&home);
+        let rustup_home = rustup_home.clone();
         let mut launch = crate::fetch_launch(
             &home,
             checkout.path(),
@@ -420,7 +457,7 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    tool_canaries(&home, &layout, network, &path, deadline)
+    tool_canaries(&home, &layout, rustup_home, network, &path, deadline)
 }
 
 /// One source observer under [`crate::source_launch`] in a fresh run directory, with
@@ -577,6 +614,7 @@ pub const FAILED: &str = "Seatbelt probe failed:";
 fn tool_canaries(
     home: &Path,
     layout: &crate::FetchLayout,
+    rustup_home: Option<PathBuf>,
     network: bool,
     path: &OsStr,
     deadline: Instant,
@@ -598,7 +636,6 @@ fn tool_canaries(
         fs::write(stage.join("canary/package.json"), NPM_CANARY)?;
         // One rustup home for the grant and Cargo's environment (hgl-ai#617).
         let cargo = tool("cargo");
-        let rustup_home = fetch_env::rustup_home(home);
         let rust = match &cargo {
             // Bounded by what remains of the deadline; none left, rustup is not run.
             Some(cargo) => {

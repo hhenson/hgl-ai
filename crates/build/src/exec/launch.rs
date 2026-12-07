@@ -499,13 +499,17 @@ impl Launch {
             .spawn()?;
         let pid = child.id();
         let recorded = match &mut self.recorded {
-            Some((held, _)) => held.set_container(Container::Session {
-                sid: Some(pid),
-                // The gate cannot have exited: it waits for this process.
-                leader: hgl_ai_cap::procs::Process::open(pid)
-                    .and_then(|p| p.start_token())
-                    .ok(),
-            }),
+            // The gate cannot have exited: it waits for this process. Without the
+            // leader's start token the session could not be proven at a takeover (macOS
+            // shows no nonce): the gate is not released (hgl-ai#778 r3 7180 F1).
+            Some((held, _)) => hgl_ai_cap::procs::Process::open(pid)
+                .and_then(|p| p.start_token())
+                .and_then(|token| {
+                    held.set_container(Container::Session {
+                        sid: Some(pid),
+                        leader: Some(token),
+                    })
+                }),
             None => Ok(()),
         };
         let released = recorded.and_then(|()| {
