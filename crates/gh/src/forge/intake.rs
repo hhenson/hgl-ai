@@ -6,44 +6,44 @@ use chrono::{DateTime, Utc};
 use super::RateLimit;
 
 #[derive(Clone, Copy)]
-pub(crate) enum ItemKind {
+pub enum ItemKind {
     Issue,
     Pr,
 }
 
 /// An opening of an item: its creation, or a reopening.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Event {
+pub struct Event {
     /// The forge's stable id of the opening, unique across items.
-    pub(crate) id: String,
-    pub(crate) at: DateTime<Utc>,
+    pub id: String,
+    pub at: DateTime<Utc>,
 }
 
 /// An open issue or pull request as intake reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Node {
-    pub(crate) created: Event,
+pub struct Node {
+    pub created: Event,
     /// The latest reopening, if any.
-    pub(crate) reopened: Option<Event>,
-    pub(crate) number: u64,
-    pub(crate) title: String,
-    pub(crate) updated_at: DateTime<Utc>,
-    pub(crate) labels: Vec<String>,
-    pub(crate) assigned: bool,
-    pub(crate) review_requested: bool,
-    pub(crate) author: Option<String>,
-    pub(crate) cross_repository: bool,
-    pub(crate) head_branch: Option<String>,
+    pub reopened: Option<Event>,
+    pub number: u64,
+    pub title: String,
+    pub updated_at: DateTime<Utc>,
+    pub labels: Vec<String>,
+    pub assigned: bool,
+    pub review_requested: bool,
+    pub author: Option<String>,
+    pub cross_repository: bool,
+    pub head_branch: Option<String>,
 }
 
-pub(crate) struct Item {
-    pub(crate) repo: String,
-    pub(crate) kind: ItemKind,
-    pub(crate) node: Node,
+pub struct Item {
+    pub repo: String,
+    pub kind: ItemKind,
+    pub node: Node,
 }
 
-pub(crate) struct Reading {
-    pub(crate) rate: RateLimit,
+pub struct Reading {
+    pub rate: RateLimit,
     /// No complete scan when the allowance ran low mid-pagination.
-    pub(crate) items: Option<Vec<Item>>,
+    pub items: Option<Vec<Item>>,
 }
