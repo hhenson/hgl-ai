@@ -1736,6 +1736,51 @@ exit 1
             first_step_in(&local, &ws, &root.join("step.log"));
         }
 
+        /// A session lane provisions its rustup home from the host's default at its
+        /// takeover, from its installed copy where it has one: within a bound a builder's
+        /// start can afford. Runs confined (no profile is applied); a failure carries the
+        /// provisioning's logs.
+        #[test]
+        fn a_session_lane_provisions_the_hosts_default_promptly() {
+            let (_dir, root) = canonical_dir();
+            let local = Local::new(root.join("builder"), Default::default(), Default::default())
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let started = Instant::now();
+            let taken = local.take_over();
+            let took = started.elapsed();
+            let toolchain = local.toolchain_dir().unwrap();
+            let logs = || {
+                let mut out = format!(
+                    "RUSTUP_TOOLCHAIN={:?} host={:?} toolchains={:?}\n",
+                    std::env::var("RUSTUP_TOOLCHAIN").ok(),
+                    hgl_ai_seatbelt::fetch_env::rustup_home(&home()),
+                    hgl_ai_seatbelt::fetch_env::rustup_home(&home())
+                        .and_then(|h| fs::read_dir(h.join("toolchains")).ok())
+                        .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>()),
+                );
+                if let Ok(rd) = fs::read_dir(toolchain.join(PROVISION_LOGS)) {
+                    for e in rd.flatten() {
+                        let text = fs::read_to_string(e.path()).unwrap_or_default();
+                        out.push_str(&format!(
+                            "--- {:?}\n{}\n",
+                            e.file_name(),
+                            text.chars().take(2000).collect::<String>()
+                        ));
+                    }
+                }
+                out
+            };
+            let t = taken.unwrap_or_else(|e| panic!("{e:?}\n{}", logs()));
+            assert!(t.replaced, "{t:?}");
+            assert!(default_toolchain(&toolchain).is_some(), "{}", logs());
+            assert!(
+                took < Duration::from_secs(60),
+                "provisioning took {took:?}\n{}",
+                logs()
+            );
+        }
+
         /// A profiled lane does not serve without a default to provision, nor with a
         /// toolchain root that is not its own.
         #[test]
