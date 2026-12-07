@@ -1202,7 +1202,11 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["worktree"], true);
     assert_eq!(summary["head"], snapshot);
-    let staged = hub.dir.0.join("work/snapshots").join(format!("{id}.bundle"));
+    let staged = hub
+        .dir
+        .0
+        .join("work/snapshots")
+        .join(format!("{id}.bundle"));
     assert!(
         !staged.exists(),
         "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
