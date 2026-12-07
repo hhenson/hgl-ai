@@ -261,7 +261,8 @@ async fn late_verdict_after_return_to_the_same_builder_cannot_judge_or_skip_the_
             .unwrap(),
     );
     let (reply, _) = bus
-        .next_build_reply(&job.reply_to, third, Duration::from_secs(30))
+        // A watchdog: the builder provisions its lane before it takes the job (BUILD-19).
+        .next_build_reply(&job.reply_to, third, Duration::from_secs(120))
         .await
         .unwrap()
         .expect("replacement receipt");
@@ -432,7 +433,9 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
     };
     let mut builder = start_builder();
     let failure = format!("writing run {}:", job.id);
-    tokio::time::timeout(Duration::from_secs(15), async {
+    // A watchdog, not a deadline: a macOS session lane provisions its own rustup home at
+    // its start before it takes the job (BUILD-19).
+    tokio::time::timeout(Duration::from_secs(120), async {
         while std::fs::read_to_string(&log)
             .unwrap()
             .matches(&failure)

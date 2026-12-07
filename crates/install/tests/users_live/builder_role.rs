@@ -78,6 +78,8 @@ async fn a_lane_serves_only_as_a_builder_user() {
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
         cfg.builder.toolchains = vec!["git".into()];
+        // The rig builds no Rust: a macOS session lane seeds no toolchain (hgl-ai#778).
+        cfg.builder.rust = false;
 
         // A seat's credential: doctor's probe names the refused grant, and no lane
         // starts nor takes the label.

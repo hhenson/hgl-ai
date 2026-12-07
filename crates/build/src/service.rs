@@ -751,6 +751,55 @@ async fn lane_loop(
             }
         })
     };
+    // BUILD-19: the commands former holders of this executor left, killed, and the roots
+    // they may still write replaced (a session lane's rustup home provisioned again),
+    // before anything is cleaned or a job is taken. The `flock` and the lease are this
+    // process's now: a holder of this host is gone, or is the outgoing builder, whose
+    // live records are left alone (hgl-ai#1122). After the refresher starts: a
+    // provisioning can outlast half the lease's `max_age`.
+    // A shutdown, a handover or a lost lease meanwhile stops it where it waits or runs a
+    // child: a provisioning can take minutes (hgl-ai#778 r3 7203).
+    let cancel = Cancel::default();
+    let stopping = {
+        let (c, mut stop) = (cancel.clone(), shutdown.clone());
+        tokio::spawn(async move {
+            if stop.wait_for(|s| *s).await.is_ok() {
+                c.cancel();
+            }
+        })
+    };
+    let taken = {
+        let (l, c) = (lane.clone(), cancel.clone());
+        blocking(move || take_over(&l, &c)).await
+    };
+    stopping.abort();
+    if let Err(e) = taken {
+        refresher.abort();
+        let _ = refresher.await;
+        forward.abort();
+        if let Some(l) = lease.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
+        }
+        drop(flock);
+        if cancel.is_cancelled() {
+            // Stopped before it served: a lost lease is still an error, a shutdown not.
+            return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                Some(why) => Err(ServiceError::Other(format!(
+                    "builder {}: the lease {why}",
+                    lane.label
+                ))),
+                None => {
+                    tracing::info!(builder = %lane.label, "stopped during its takeover");
+                    Ok(())
+                }
+            };
+        }
+        return Err(ServiceError::Other(format!(
+            "builder {}: {}",
+            lane.label,
+            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
+        )));
+    }
     let (conn_stop_tx, conn_stop) = watch::channel(false);
     let mut supervisor = match (&lane.conn, &lane.kick) {
         (Some(c), Some(k)) => Some(tokio::spawn(ssh::supervise(
@@ -1390,6 +1439,36 @@ async fn retry_stale(lane: &Arc<Lane>) {
                 .push((ws, lease, keep));
         }
     }
+}
+
+/// Take the executor over from its former holders (BUILD-19); where its roots are
+/// replaced, the lane's build slots are too.
+fn take_over(lane: &Lane, cancel: &Cancel) -> Result<(), HostError> {
+    let t = lane.exec.take_over(cancel)?;
+    if let (Some(n), Some(cache)) = (t.generation, &lane.cargo_cache) {
+        cache.set_generation(n);
+    }
+    let mut slots = 0;
+    if t.replaced
+        && let Some(cache) = &lane.cargo_cache
+    {
+        slots = cache
+            .discard_unheld()
+            .map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
+    }
+    if t.records > 0 || t.replaced {
+        tracing::info!(
+            builder = %lane.label,
+            records = t.records,
+            killed = t.killed,
+            live = t.live,
+            replaced = t.replaced,
+            generation = ?t.generation,
+            slots,
+            "took the executor over"
+        );
+    }
+    Ok(())
 }
 
 /// One pass over the leftovers of an earlier run of this builder: the job directories no
@@ -2112,13 +2191,23 @@ where
                 cfg.builder.sdk.clone(),
             ))
         } else {
+            // Every child recorded, its roots replaceable (BUILD-19).
             Arc::new(
                 crate::exec::local::Local::new(
                     root.clone(),
                     cfg.builder.sdk.clone(),
                     hgl_ai_tree::Git::default(),
                 )
-                .require_seatbelt(require_seatbelt),
+                .require_seatbelt(require_seatbelt)
+                .rust_default(cfg.builder.rust_default.clone())
+                .rust(cfg.builder.rust)
+                .recorded()
+                .map_err(|e| {
+                    err(&format!(
+                        "the builder's records under {}: {e}",
+                        root.display()
+                    ))
+                })?,
             )
         };
         out.push(Arc::new(

@@ -77,6 +77,16 @@ pub fn fetch_cache(home: &Path) -> PathBuf {
     home.join(".cache/hgl-ai/seatbelt-fetch")
 }
 
+/// The roots a builder step's profile is composed on: the step cache (the profile's
+/// `CACHE`, the steps' Cargo home), the fetch cache whose downloads it reads, and the
+/// rustup home it reads its toolchains from.
+#[derive(Debug, Clone)]
+pub struct StepRoots {
+    pub cache: PathBuf,
+    pub fetch: PathBuf,
+    pub rustup_home: Option<PathBuf>,
+}
+
 /// The fetch cache's layout (hgl-ai#559 invariants A1, A5). Fetch-writable: `cargo/`,
 /// `npm/`, and one run's `runs/<random>/`. The supervisor's: the root, `runs/` itself,
 /// `control/` (the npm global configuration, empty and read only to the fetch) and
@@ -97,10 +107,23 @@ pub struct FetchLayout {
 /// planted link redirects the supervisor (A3's one exception). An entry that is not a
 /// real directory is an error: only the supervisor can write the root.
 pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
+    fetch_layout_at(&fetch_cache(home))
+}
+
+/// [`fetch_layout`] at `root`: a builder lane's own fetch cache, `fetch.<n>`, which it
+/// replaces at a takeover (docs/build.md BUILD-19).
+pub fn fetch_layout_at(root: &Path) -> io::Result<FetchLayout> {
     use rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
     use rustix::io::Errno;
-    let root = fetch_cache(home);
-    let parent = root.parent().expect("the fetch cache has a parent");
+    let root = root.to_path_buf();
+    let parent = root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("the fetch cache has no parent"))?;
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("the fetch cache has no name"))?;
     fs::create_dir_all(parent)?;
     let dir = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let made = |at: &dyn std::os::fd::AsFd, name: &str| -> io::Result<std::os::fd::OwnedFd> {
@@ -111,7 +134,7 @@ pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
         Ok(openat(at, name, dir, Mode::empty())?)
     };
     let parent_fd = openat(CWD, parent, dir, Mode::empty())?;
-    let root_fd = made(&parent_fd, "seatbelt-fetch")?;
+    let root_fd = made(&parent_fd, name)?;
     for name in ["cargo", "npm", "runs", "sources"] {
         made(&root_fd, name)?;
     }
@@ -902,26 +925,44 @@ impl Launch {
     /// grants: the builder's run_step and the startup probe's node canary.
     /// `log` is the step's stdout and stderr.
     pub fn builder_step(work: &Path, scratch: &Path, home: &Path, log: &Path) -> io::Result<Self> {
-        let cache = builder_cache(home);
-        fs::create_dir_all(&cache)?;
+        let roots = StepRoots {
+            cache: builder_cache(home),
+            fetch: fetch_cache(home),
+            rustup_home: fetch_env::rustup_home(home),
+        };
+        Self::builder_step_in(work, scratch, home, log, &roots)
+    }
+
+    /// [`Launch::builder_step`] on a builder lane's own roots (docs/build.md BUILD-19):
+    /// its step cache, fetch cache and rustup home, each of which it replaces at a
+    /// takeover.
+    pub fn builder_step_in(
+        work: &Path,
+        scratch: &Path,
+        home: &Path,
+        log: &Path,
+        roots: &StepRoots,
+    ) -> io::Result<Self> {
+        fs::create_dir_all(&roots.cache)?;
         Self::new(
             Role::BuilderStep,
             Network::Local,
             Mode::MultiUser,
             work,
-            &cache,
+            &roots.cache,
             scratch,
             None,
         )?
-        .builder_step_base(home, &cache, log)
+        .builder_step_base(home, roots, log)
     }
 
-    fn builder_step_base(mut self, home: &Path, cache: &Path, log: &Path) -> io::Result<Self> {
-        self.toolchain(home)?;
+    fn builder_step_base(mut self, home: &Path, roots: &StepRoots, log: &Path) -> io::Result<Self> {
+        let cache = roots.cache.as_path();
+        self.toolchain_with(home, roots.rustup_home.as_deref())?;
         // The fetch's downloads, read-only (hgl-ai#559 A6): `cargo/` and `npm/` only, not
         // the fetch cache's root (its `runs/` hold other builds' staged checkouts). The
         // steps' Cargo home links to them, and npm reads them as its cache.
-        let fetched = fetch_layout(home)?;
+        let fetched = fetch_layout_at(&roots.fetch)?;
         grant_fetch_downloads(&mut self, &fetched)?;
         self.stdio_file(log)?;
         self.set_env("CARGO_HOME", cache.join("cargo"));
@@ -1122,6 +1163,38 @@ mod tests {
         assert!(run.grant_resolved(&planned.join("../moved")).is_err());
     }
 
+    /// hgl-ai#778 r3 7223: the fetch probe's observer is the `hgl-ai` it was given, granted
+    /// in the fetch profile (which grants only this process's own executable), and run as
+    /// `seatbelt-observe-fetch`.
+    #[test]
+    fn the_fetch_probe_grants_its_observer() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        let exe = dir.join("bin/hgl-ai");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, []).unwrap();
+        let mut run = fixture(&dir, Role::Fetch, Mode::MultiUser);
+        let granted = |run: &Launch| {
+            run.params
+                .iter()
+                .any(|(k, v)| k.starts_with("ROOT") && *v == exe.as_os_str())
+        };
+        assert!(!granted(&run));
+        let launcher = std::env::current_exe().unwrap();
+        let cmd =
+            probe::fetch_observer_via(&mut run, &launcher, &dir.join("bin/../bin/hgl-ai")).unwrap();
+        assert!(granted(&run), "{:?}", run.params);
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_str().unwrap().to_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| *a == exe.display().to_string())
+            .unwrap();
+        assert_eq!(args[at + 1], "seatbelt-observe-fetch");
+    }
+
     #[test]
     fn shared_prefix_grants_only_the_runtime_and_supervisor_executables() {
         let root = tempfile::tempdir().unwrap();
@@ -1234,13 +1307,63 @@ mod tests {
         assert!(run.stdio_file(&tmp.path().join("absent/web.log")).is_err());
     }
 
+    /// BUILD-19: a lane's step reads its toolchains from the lane's rustup home and its
+    /// downloads from the lane's fetch cache, and its Cargo home is the lane's step
+    /// cache: none of the account's own.
+    #[test]
+    fn a_lane_step_is_composed_on_the_lanes_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let lane = root.join("builder");
+        let roots = StepRoots {
+            cache: lane.join("stepcache.4"),
+            fetch: lane.join("fetch.4"),
+            rustup_home: Some(lane.join("toolchain.4")),
+        };
+        fs::create_dir_all(roots.rustup_home.as_ref().unwrap()).unwrap();
+        fs::create_dir_all(&roots.cache).unwrap();
+        let log = root.join("step.log");
+        let step = fixture(&root, Role::BuilderStep, Mode::MultiUser)
+            .builder_step_base(&root, &roots, &log)
+            .unwrap();
+        let env = |key: &str| {
+            step.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        assert_eq!(env("RUSTUP_HOME"), roots.rustup_home.clone());
+        assert_eq!(env("CARGO_HOME"), Some(roots.cache.join("cargo")));
+        assert_eq!(env("npm_config_cache"), Some(roots.fetch.join("npm")));
+        let granted: Vec<_> = step.params.iter().map(|(_, v)| PathBuf::from(v)).collect();
+        for read in [
+            "fetch.4/cargo",
+            "fetch.4/npm",
+            "fetch.4/sources",
+            "toolchain.4",
+        ] {
+            assert!(granted.contains(&lane.join(read)), "{read}: {granted:?}");
+        }
+        assert!(!granted.contains(&lane.join("fetch.4/runs")), "{granted:?}");
+        assert!(
+            !granted.iter().any(|g| g.starts_with(fetch_cache(&root))),
+            "{granted:?}"
+        );
+    }
+
     #[test]
     fn node_canary_runs_under_the_step_profile_with_no_grant_of_its_own() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let log = root.join("canary.log");
+        let roots = StepRoots {
+            cache: root.join("cache"),
+            fetch: fetch_cache(&root),
+            rustup_home: fetch_env::rustup_home(&root),
+        };
         let step = fixture(&root, Role::BuilderStep, Mode::MultiUser)
-            .builder_step_base(&root, &root.join("cache"), &log)
+            .builder_step_base(&root, &roots, &log)
             .unwrap();
         let launcher = std::env::current_exe().unwrap();
         let plain: Vec<_> = step

@@ -516,6 +516,8 @@ impl GateRig {
             cfg.paths.work_root = root.join("work").display().to_string();
             cfg.paths.data_dir = root.join("data").display().to_string();
             cfg.builder.concurrency = slots;
+            // The rig builds no Rust: a macOS session lane seeds no toolchain (hgl-ai#778).
+            cfg.builder.rust = false;
             let lanes = service::lanes(&cfg, std::path::PathBuf::from("ssh")).unwrap();
             let origin = bare.display().to_string();
             let settings = Settings {

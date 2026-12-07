@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use hgl_ai_cap::CapSpec;
 
-use super::{Cancel, local};
+use super::Cancel;
+use super::launch::Launcher;
 
 /// The largest toolchain file read.
 const PIN_BYTES: u64 = 64 << 10;
@@ -344,9 +345,13 @@ pub(crate) struct Ensure<'a> {
     pub rustup_home: Option<&'a Path>,
     /// The builder's `PATH`, where its `rustup` is found.
     pub path: &'a std::ffi::OsStr,
-    /// The fetch cache's root: rustup's working directory, and the lock's directory.
+    /// The fetch cache's root: rustup's working directory.
     pub root: &'a Path,
+    /// The install lock: inside a lane's own rustup home (BUILD-19), else in `root`.
+    pub lock: &'a Path,
     pub log_dir: &'a Path,
+    /// Starts each rustup invocation, recorded (BUILD-19).
+    pub launcher: &'a Launcher,
 }
 
 /// The builder's install of the checkout's pin, before the first step: nothing when
@@ -361,7 +366,9 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         rustup_home,
         path,
         root,
+        lock: lock_path,
         log_dir,
+        launcher,
     } = *e;
     let Some(cargo) = cargo else {
         return Ok(());
@@ -376,22 +383,68 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         "cargo is a rustup proxy, and no rustup home resolves (RUSTUP_HOME, else ~/.rustup)"
             .to_owned()
     })?;
-    let _lock = lock(&root.join("rustup-toolchain.lock"), cancel)?;
-    let mut run = |label: &str, args: &[String]| -> Result<Ran, String> {
+    let _lock = lock(lock_path, cancel)?;
+    let rustup = RustupRun {
+        rustup: &rustup,
+        home,
+        rustup_home,
+        cwd: root,
+        log_dir,
+        launcher,
+    };
+    let mut run = |label: &str, args: &[String]| rustup.run(label, args, cancel);
+    let how = provision(&pin, &mut run).map_err(|f| match f.label {
+        Some(label) => format!("{} (log: rustup-{label}.log)", f.msg),
+        None => f.msg,
+    })?;
+    tracing::info!(channel = %pin.channel, ?how, "the pinned Rust toolchain");
+    Ok(())
+}
+
+/// How the builder runs rustup on one rustup home: each invocation a recorded, capped
+/// child, its output in `log_dir`.
+struct RustupRun<'a> {
+    rustup: &'a Path,
+    home: &'a Path,
+    rustup_home: &'a Path,
+    cwd: &'a Path,
+    log_dir: &'a Path,
+    launcher: &'a Launcher,
+}
+
+impl RustupRun<'_> {
+    fn run(&self, label: &str, args: &[String], cancel: &Cancel) -> Result<Ran, String> {
+        self.run_program(self.rustup, label, args, cancel)
+    }
+
+    /// `program` with `args`, as a rustup invocation: in the rustup home's environment,
+    /// recorded, capped, logged as `rustup-LABEL.log`.
+    fn run_program(
+        &self,
+        program: &Path,
+        label: &str,
+        args: &[String],
+        cancel: &Cancel,
+    ) -> Result<Ran, String> {
         let vars = [
-            ("HOME", home.as_os_str().to_owned()),
-            ("RUSTUP_HOME", rustup_home.as_os_str().to_owned()),
+            ("HOME", self.home.as_os_str().to_owned()),
+            ("RUSTUP_HOME", self.rustup_home.as_os_str().to_owned()),
             ("RUSTUP_AUTO_INSTALL", "0".into()),
         ];
-        let mut cmd = hgl_ai_seatbelt::fetch_env::command(&rustup, root, &vars);
+        let mut cmd = hgl_ai_seatbelt::fetch_env::command(program, self.cwd, &vars);
         cmd.args(args);
-        let time = if label == "install" {
+        let time = if matches!(label, "install" | "default" | "seed" | "seed-copy") {
             INSTALL_TIME
         } else {
             QUERY_TIME
         };
-        let log = log_dir.join(format!("rustup-{label}.log"));
-        let r = local::run_capped_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
+        let log = self.log_dir.join(format!("rustup-{label}.log"));
+        // What the installer writes: the rustup home (its lock is inside a lane's own).
+        let launch = self
+            .launcher
+            .start("toolchain", &[self.rustup_home, self.cwd])
+            .map_err(|e| format!("rustup {label}: recording it: {e}"))?;
+        let r = launch.run_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
         if let Some(e) = r.error {
             return Err(format!("rustup {label}: {e}"));
         }
@@ -401,16 +454,242 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         let ok = r.exit == Some(0) && r.limit.is_none();
         let text = read_log(&log);
         if !ok && label == "install" {
-            tracing::warn!(log = %log.display(), "the pinned toolchain's install failed");
+            tracing::warn!(log = %log.display(), "a toolchain's install failed");
         }
         Ok(Ran { ok, text })
+    }
+}
+
+/// The install lock inside a lane's own rustup home (docs/build.md BUILD-19): a new
+/// root has a new lock over a new installation.
+pub(crate) const INSTALL_LOCK: &str = ".hgl-ai-install.lock";
+
+/// Where a lane's provisioning logs go: inside the root, which goes with them.
+const PROVISION_LOGS: &str = ".hgl-ai-provision";
+
+/// [`default_toolchain`] with why there is none, for a refusal to name: the settings
+/// file missing or unreadable, no default in it, or one of an unexpected form.
+pub(crate) fn host_default(rustup_home: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = rustup_home.join("settings.toml");
+    let shown = file.display();
+    let mut text = String::new();
+    std::fs::File::open(&file)
+        .and_then(|f| f.take(PIN_BYTES).read_to_string(&mut text))
+        .map_err(|e| format!("names no default: {shown}: {e}"))?;
+    let doc: toml::Table =
+        toml::from_str(&text).map_err(|_| format!("names no default: {shown} is not TOML"))?;
+    let name = doc
+        .get("default_toolchain")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("names no default: {shown} has no default_toolchain"))?;
+    if toolchain_name_ok(name) {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "names no default of a usable form: {shown} names {:?}",
+            hgl_ai_proto::redact::single_line(name, 64)
+        ))
+    }
+}
+
+/// The toolchain a rustup home names as its default (`settings.toml`), read without
+/// running rustup; `None` when it names none, or one of an unexpected form.
+pub(crate) fn default_toolchain(rustup_home: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(rustup_home.join("settings.toml"))
+        .ok()?
+        .take(PIN_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let doc: toml::Table = toml::from_str(&text).ok()?;
+    let name = doc.get("default_toolchain")?.as_str()?;
+    toolchain_name_ok(name).then(|| name.to_owned())
+}
+
+/// A toolchain name as rustup lists one: a channel, with or without a host triple.
+pub(crate) fn toolchain_name_ok(name: &str) -> bool {
+    name_ok(name)
+        && (channel_ok(name)
+            || ["stable-", "beta-", "nightly-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+            || name
+                .split_once('-')
+                .is_some_and(|(release, _)| channel_ok(release)))
+}
+
+/// Whether `channel` may be `[builder] rust_default`.
+pub(crate) fn default_channel_ok(channel: &str) -> bool {
+    channel_ok(channel)
+}
+
+/// What [`provision_default`] installs into.
+pub(crate) struct Provision<'a> {
+    /// The builder's `rustup`.
+    pub rustup: &'a Path,
+    pub home: &'a Path,
+    /// The lane's own rustup home, `toolchain.<n>`.
+    pub rustup_home: &'a Path,
+    /// The toolchain to make its default.
+    pub channel: &'a str,
+    /// The host's own rustup home, read only: a toolchain of `channel` installed there
+    /// is copied in place of an install.
+    pub host: Option<&'a Path>,
+    pub launcher: &'a Launcher,
+}
+
+/// The toolchain of `channel` installed in rustup home `host`, as a directory of its own
+/// (a linked custom toolchain is not one): its name, `channel` alone or with the host
+/// triple.
+fn installed_in(host: &Path, channel: &str) -> Option<String> {
+    let dir = host.join("toolchains");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| toolchain_name_ok(n) && toolchain_listed(n, channel))
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+/// Provision a lane's new rustup home before it takes a job (docs/build.md BUILD-19):
+/// `channel`, with the base components `ensure` adds to a pin, installed and set as its
+/// default, under the root's own install lock. A root that names a default already is
+/// left as it is. The default it names now.
+pub(crate) fn provision_default(p: &Provision<'_>, cancel: &Cancel) -> Result<String, String> {
+    let logs = p.rustup_home.join(PROVISION_LOGS);
+    std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
+    let _lock = lock(&p.rustup_home.join(INSTALL_LOCK), cancel)?;
+    let rustup = RustupRun {
+        rustup: p.rustup,
+        home: p.home,
+        rustup_home: p.rustup_home,
+        cwd: p.rustup_home,
+        log_dir: &logs,
+        launcher: p.launcher,
     };
-    let how = provision(&pin, &mut run).map_err(|f| match f.label {
-        Some(label) => format!("{} (log: rustup-{label}.log)", f.msg),
-        None => f.msg,
-    })?;
-    tracing::info!(channel = %pin.channel, ?how, "the pinned Rust toolchain");
-    Ok(())
+    let failed = |what: &str, label: &str| {
+        format!(
+            "rustup could not provision {} in {}: {what} (log: {}/rustup-{label}.log)",
+            p.channel,
+            p.rustup_home.display(),
+            logs.display()
+        )
+    };
+    // The base components `ensure` adds to a pin, checked on what is there and added
+    // where missing; a toolchain rustup cannot read fails here (hgl-ai#778 r3 7180 F3).
+    let complete = |channel: &str| -> Result<(), String> {
+        let pin = Pin {
+            channel: channel.to_owned(),
+            components: BASE_COMPONENTS.map(String::from).to_vec(),
+            targets: Vec::new(),
+        };
+        provision(&pin, &mut |label, args| rustup.run(label, args, cancel))
+            .map(drop)
+            .map_err(|f| failed(&f.msg, f.label.unwrap_or("install")))
+    };
+    if let Some(named) = default_toolchain(p.rustup_home) {
+        complete(&named)?;
+        return Ok(named);
+    }
+    // The host's own install, copied: a copy no former holder ever had (APFS clones it).
+    let seeded = match p
+        .host
+        .and_then(|h| installed_in(h, p.channel).map(|n| (h, n)))
+    {
+        Some((host, name)) => {
+            let source = host.join("toolchains").join(&name);
+            let toolchains = p.rustup_home.join("toolchains");
+            std::fs::create_dir_all(&toolchains)
+                .map_err(|e| format!("{}: {e}", toolchains.display()))?;
+            let target = toolchains.join(&name);
+            let copy = |label: &str, clone: bool| -> Result<bool, String> {
+                // What a failed attempt left goes first, whatever its modes: a copy into
+                // an existing directory would nest the source inside it.
+                remove_tree(&toolchains, &name)?;
+                let mut args: Vec<String> = Vec::new();
+                if clone && !cfg!(target_os = "macos") {
+                    args.push("--reflink=auto".into());
+                }
+                args.extend([
+                    "-R".to_owned(),
+                    source.display().to_string(),
+                    target.display().to_string(),
+                ]);
+                Ok(rustup
+                    .run_program(Path::new("/bin/cp"), label, &args, cancel)?
+                    .ok)
+            };
+            // On APFS one clonefile(2) clones the whole tree, whatever its size (a default
+            // profile's docs are tens of thousands of files: a copy of each took 27 s on a
+            // builder); elsewhere, cp.
+            remove_tree(&toolchains, &name)?;
+            let cloned = clone_tree(&source, &target).is_ok();
+            if !(cloned || copy("seed", true)? || copy("seed-copy", false)?) {
+                remove_tree(&toolchains, &name)?;
+                return Err(failed(
+                    "the host's toolchain could not be copied",
+                    "seed-copy",
+                ));
+            }
+            Some(name)
+        }
+        None => None,
+    };
+    // A seeded toolchain is completed; otherwise the channel is installed.
+    let channel = seeded.unwrap_or_else(|| p.channel.to_owned());
+    complete(&channel)?;
+    let default = ["default".to_owned(), channel.clone()];
+    if !rustup.run("default", &default, cancel)?.ok {
+        return Err(failed("rustup default failed", "default"));
+    }
+    default_toolchain(p.rustup_home).ok_or_else(|| failed("no default is named", "default"))
+}
+
+/// `source`'s whole tree at `target` (which must not exist) in one `clonefile(2)`,
+/// sharing its blocks: APFS only.
+#[cfg(target_os = "macos")]
+fn clone_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    /// `CLONE_NOFOLLOW`: a link at `source` is cloned as a link, not followed.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let source = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let target = std::ffi::CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: both are valid C strings for the call's duration.
+    if unsafe { libc::clonefile(source.as_ptr(), target.as_ptr(), CLONE_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_tree(_source: &Path, _target: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
+/// Remove `parent/name` and everything below it through directory handles, whatever
+/// modes a copy left on it.
+fn remove_tree(parent: &Path, name: &str) -> Result<(), String> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let failed =
+        |e: &dyn std::fmt::Display| format!("removing {}: {e}", parent.join(name).display());
+    let dir = openat(
+        CWD,
+        parent,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| failed(&e))?;
+    let name = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match hgl_ai_seatbelt::remove_at(&dir, &name) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(failed(&e)),
+    }
 }
 
 fn read_log(log: &Path) -> String {
@@ -755,6 +1034,74 @@ mod tests {
         with_target.targets.clear();
     }
 
+    /// BUILD-19: the default a rustup home names is read from its settings, never by
+    /// running rustup; a name of an unexpected form is none.
+    #[test]
+    fn a_rustup_homes_default_is_read_from_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(default_toolchain(dir.path()), None);
+        let settings = dir.path().join("settings.toml");
+        for (text, want) in [
+            (
+                "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+                Some("stable-aarch64-apple-darwin"),
+            ),
+            (
+                "version = \"12\"\ndefault_toolchain = \"1.92.0-x86_64-unknown-linux-gnu\"\n",
+                Some("1.92.0-x86_64-unknown-linux-gnu"),
+            ),
+            (
+                "default_toolchain = \"nightly-2026-11-01\"\n",
+                Some("nightly-2026-11-01"),
+            ),
+            ("default_toolchain = \"../../elsewhere\"\n", None),
+            ("default_toolchain = \"my-custom\"\n", None),
+            ("profile = \"minimal\"\n", None),
+            ("not toml", None),
+        ] {
+            std::fs::write(&settings, text).unwrap();
+            assert_eq!(default_toolchain(dir.path()).as_deref(), want, "{text}");
+        }
+        // A refusal names why there is none.
+        let why = |text: Option<&str>| {
+            match text {
+                Some(t) => std::fs::write(&settings, t).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&settings);
+                }
+            }
+            host_default(dir.path()).unwrap_err()
+        };
+        assert!(why(None).contains("settings.toml: "), "{}", why(None));
+        assert!(why(Some("[x")).contains("is not TOML"));
+        assert!(why(Some("version = \"12\"\n")).contains("has no default_toolchain"));
+        assert!(why(Some("default_toolchain = \"my-custom\"\n")).contains("names \"my-custom\""));
+        std::fs::write(&settings, "default_toolchain = \"stable\"\n").unwrap();
+        assert_eq!(host_default(dir.path()).unwrap(), "stable");
+        assert!(default_channel_ok("1.92.0") && default_channel_ok("stable"));
+        assert!(!default_channel_ok("stable-x86_64-unknown-linux-gnu"));
+        assert!(!default_channel_ok("--force"));
+    }
+
+    /// hgl-ai#778 r5 7237: a default the host names by its channel (`RUSTUP_TOOLCHAIN=
+    /// stable`) or in full is the toolchain provisioning installed under its full name; another
+    /// channel or host is not.
+    #[test]
+    fn a_host_default_named_short_or_in_full_is_the_provisioned_one() {
+        let named = "stable-aarch64-apple-darwin";
+        for host in ["stable", "stable-aarch64-apple-darwin"] {
+            assert!(toolchain_listed(named, host), "{host}");
+        }
+        assert!(toolchain_listed("1.100.1-aarch64-apple-darwin", "1.100.1"));
+        assert!(toolchain_listed(
+            "nightly-2026-11-01-aarch64-apple-darwin",
+            "nightly-2026-11-01"
+        ));
+        for other in ["beta", "stable-x86_64-apple-darwin", "1.100", "stabl"] {
+            assert!(!toolchain_listed(named, other), "{other}");
+        }
+    }
+
     #[test]
     fn a_failed_or_incomplete_install_is_named() {
         let mut fake = Fake::warm();
@@ -792,9 +1139,13 @@ mod live {
 echo "$PWD|$HOME|$RUSTUP_AUTO_INSTALL|$*" >> "$RUSTUP_HOME/calls"
 case "$1 $2" in
 "toolchain list") cat "$RUSTUP_HOME/list" 2>/dev/null; exit 0;;
-"toolchain install") [ -e "$RUSTUP_HOME/fail" ] && { echo "install refused" >&2; exit 1; }; echo "$3-aarch64-apple-darwin" > "$RUSTUP_HOME/list"
+"toolchain install") [ -e "$RUSTUP_HOME/fail" ] && { echo "install refused" >&2; exit 1; }; case "$3" in *-apple-darwin) t=$3;; *) t=$3-aarch64-apple-darwin;; esac; echo "$t" > "$RUSTUP_HOME/list"
   printf 'rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n' > "$RUSTUP_HOME/comps"; exit 0;;
 "component list") cat "$RUSTUP_HOME/comps"; exit 0;;
+esac
+case "$1" in
+default) [ -e "$RUSTUP_HOME/lock-seen" ] || ls -a "$RUSTUP_HOME" > "$RUSTUP_HOME/lock-seen"
+  echo "default_toolchain = \"$2-aarch64-apple-darwin\"" > "$RUSTUP_HOME/settings.toml"; exit 0;;
 esac
 exit 1
 "#;
@@ -836,9 +1187,25 @@ exit 1
                 rustup_home: Some(&d.join("rustup")),
                 path: &self.path,
                 root: &d.join("root"),
+                lock: &d.join("root/rustup-toolchain.lock"),
                 log_dir: &d.join("logs"),
+                launcher: &Launcher::unrecorded(),
             };
             ensure(&e, &Cancel::default())
+        }
+
+        fn provision(&self, root: &Path, channel: &str) -> Result<String, String> {
+            let d = self.dir.path();
+            fs::create_dir_all(root).unwrap();
+            let p = Provision {
+                rustup: &d.join("bin/rustup"),
+                home: &d.join("home"),
+                rustup_home: root,
+                channel,
+                host: None,
+                launcher: &Launcher::unrecorded(),
+            };
+            provision_default(&p, &Cancel::default())
         }
 
         fn calls(&self) -> Vec<String> {
@@ -925,9 +1292,644 @@ exit 1
             rustup_home: Some(&d.join("rustup")),
             path: &b.path,
             root: &d.join("root"),
+            lock: &d.join("root/rustup-toolchain.lock"),
             log_dir: &d.join("logs"),
+            launcher: &Launcher::unrecorded(),
         };
         ensure(&e, &Cancel::default()).unwrap();
         assert!(b.calls().is_empty(), "{:?}", b.calls());
+    }
+
+    /// BUILD-19: a lane's new rustup home gets its default before the lane takes a job:
+    /// the channel with the base components, installed and set there, under the root's
+    /// own lock. A root that names a default is left alone; a failed install is named.
+    #[test]
+    fn a_new_toolchain_root_is_provisioned_with_its_default() {
+        let b = Builder::new();
+        let root = b.dir.path().join("lane/toolchain.3");
+        let named = b.provision(&root, "1.92.0").unwrap();
+        assert_eq!(named, "1.92.0-aarch64-apple-darwin");
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        let calls: Vec<&str> = calls
+            .lines()
+            .map(|l| l.rsplit('|').next().unwrap())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "toolchain list",
+                "toolchain install 1.92.0 --profile minimal --no-self-update -c clippy -c rustfmt",
+                "toolchain list",
+                "component list --installed --toolchain 1.92.0",
+                "default 1.92.0",
+            ]
+        );
+        let seen = fs::read_to_string(root.join("lock-seen")).unwrap();
+        assert!(
+            seen.lines().any(|l| l == INSTALL_LOCK),
+            "the lock is inside the root: {seen}"
+        );
+        // Provisioned: its components are looked at, nothing is installed again.
+        assert_eq!(b.provision(&root, "1.92.0").unwrap(), named);
+        let installs = || {
+            fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .filter(|l| l.contains("toolchain install"))
+                .count()
+        };
+        assert_eq!(installs(), 1);
+        // A named default missing a base component is completed (hgl-ai#778 r3 7180 F3).
+        fs::write(
+            root.join("comps"),
+            "rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\n",
+        )
+        .unwrap();
+        assert_eq!(b.provision(&root, "1.92.0").unwrap(), named);
+        assert_eq!(installs(), 2);
+        let failing = b.dir.path().join("lane/toolchain.4");
+        fs::create_dir_all(&failing).unwrap();
+        fs::write(failing.join("fail"), "").unwrap();
+        let err = b.provision(&failing, "1.92.0").unwrap_err();
+        assert!(
+            err.contains("could not provision 1.92.0") && err.contains("rustup-install.log"),
+            "{err}"
+        );
+        assert_eq!(default_toolchain(&failing), None);
+    }
+
+    /// BUILD-20 on a profiled macOS builder (docs/build.md §2b, hgl-ai#778): real
+    /// Seatbelt profiles and the real rustup. Needs rustup's `cargo` on `PATH` with a
+    /// default toolchain in this account's rustup home, `/usr/bin/perl`, and the network
+    /// for the interrupted install. A former holder is this binary again, killed.
+    ///
+    /// Native only, as the builder account outside any Seatbelt profile (as the builder
+    /// service runs): profiles do not nest, and a confined process may not read or
+    /// signal a process that is not its child. Run as that account:
+    /// `cargo test -p hgl-ai-build --features integration-tests --lib exec::toolchain::live::mac -- --include-ignored`.
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use super::*;
+        use crate::exec::local::{FetchChild, Local};
+        use crate::exec::{Executor, StepSpec, Workspace};
+        use hgl_ai_cap::Method;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const HELPER: &str = "HGL_AI_MAC_TAKEOVER";
+        const HELPER_ROOT: &str = "HGL_AI_MAC_TAKEOVER_ROOT";
+        const WATCHDOG: Duration = Duration::from_secs(180);
+
+        fn home() -> PathBuf {
+            hgl_ai_seatbelt::service_home().unwrap()
+        }
+
+        /// The account's default toolchain: the fallback a lane copies.
+        /// Whether a provisioned default is the host's: the same toolchain, whether the host
+        /// names it by its channel (`RUSTUP_TOOLCHAIN=stable`) or in full.
+        fn is_host_default(named: &str) -> bool {
+            toolchain_listed(named, &host_default())
+        }
+
+        /// As the lane reads it (`Local::provision`): `RUSTUP_TOOLCHAIN`, else what the
+        /// rustup home's settings name.
+        fn host_default() -> String {
+            if let Some(t) = std::env::var("RUSTUP_TOOLCHAIN")
+                .ok()
+                .filter(|t| toolchain_name_ok(t))
+            {
+                return t;
+            }
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home())
+                .expect("prerequisite: a rustup home");
+            default_toolchain(&host).expect(
+                "prerequisite: a default toolchain (RUSTUP_TOOLCHAIN or the rustup home's settings)",
+            )
+        }
+
+        /// The channel a toolchain name is of (`stable-aarch64-apple-darwin`: `stable`).
+        fn channel_of(name: &str) -> String {
+            let parts: Vec<&str> = name.split('-').collect();
+            (1..=parts.len())
+                .map(|i| parts[..i].join("-"))
+                .find(|c| channel_ok(c) && toolchain_listed(name, c))
+                .expect("a channel")
+        }
+
+        /// The built `hgl-ai` the lane's Seatbelt fetch probe runs its observer as
+        /// (`HGL_AI_TEST_HGL_AI_BIN`): this test binary is not `hgl-ai`.
+        fn hgl_ai() -> Option<PathBuf> {
+            std::env::var_os("HGL_AI_TEST_HGL_AI_BIN").map(PathBuf::from)
+        }
+
+        /// What a native case needs before it starts.
+        fn native() {
+            let exe = hgl_ai().expect(
+                "set HGL_AI_TEST_HGL_AI_BIN to the built hgl-ai (cargo build -p hgl-ai --locked): \
+                 a profiled lane's takeover runs the Seatbelt fetch probe, whose observer is hgl-ai",
+            );
+            assert!(exe.is_file(), "{}: no such file", exe.display());
+        }
+
+        fn lane(root: &Path, default: Option<String>) -> Local {
+            let local = Local::new(root.to_path_buf(), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .rust_default(default);
+            match hgl_ai() {
+                Some(exe) => local.probe_observer(exe),
+                None => local,
+            }
+            .recorded_with(Method::Rlimit)
+            .unwrap()
+        }
+
+        fn canonical_dir() -> (tempfile::TempDir, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            (dir, root)
+        }
+
+        /// A job of `local`'s generation whose checkout is unpinned: a `Cargo.lock`, no
+        /// `rust-toolchain`.
+        fn unpinned_job(local: &Local, id: &str) -> Workspace {
+            let job = local.jobs_dir().join(id);
+            let src = job.join("src");
+            for d in [src.join("src"), job.join("build"), job.join("tmp")] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(
+                src.join("Cargo.toml"),
+                "[package]\nname = \"unpinned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            fs::write(
+                src.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"unpinned\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(src.join("src/lib.rs"), "").unwrap();
+            Workspace {
+                src: src.display().to_string(),
+                build: job.join("build").display().to_string(),
+                tmp: job.join("tmp").display().to_string(),
+                job: Some(job.display().to_string()),
+                clone: None,
+                base_sha: None,
+                slot: false,
+            }
+        }
+
+        fn step(script: &str) -> StepSpec {
+            StepSpec {
+                cargo: None,
+                name: "s".into(),
+                script: script.into(),
+                cwd: ".".into(),
+                env: Vec::new(),
+                mem_bytes: 4 << 30,
+                time: Duration::from_secs(600),
+                address_limit: false,
+            }
+        }
+
+        fn until(what: &str, mut f: impl FnMut() -> bool) {
+            let end = Instant::now() + WATCHDOG;
+            while !f() {
+                assert!(Instant::now() < end, "waited too long for {what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        fn alive(pid: u32) -> bool {
+            hgl_ai_cap::procs::get(pid).is_some_and(|p| !p.zombie)
+        }
+
+        fn pid_in(file: &Path) -> u32 {
+            until(&file.display().to_string(), || {
+                fs::read_to_string(file).is_ok_and(|t| t.trim().parse::<u32>().is_ok())
+            });
+            fs::read_to_string(file).unwrap().trim().parse().unwrap()
+        }
+
+        fn records(root: &Path, what: &str) -> usize {
+            fs::read_dir(root.join("records"))
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                        .filter(|e| {
+                            fs::read_to_string(e.path())
+                                .is_ok_and(|t| t.contains(&format!("\"what\":\"{what}\"")))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+
+        /// A former holder and where its output goes.
+        struct Holder {
+            child: std::process::Child,
+            log: PathBuf,
+        }
+
+        impl Holder {
+            /// Until `f` holds, failing at once, with its output, if the holder ended.
+            fn until(&mut self, what: &str, mut f: impl FnMut() -> bool) {
+                let end = Instant::now() + WATCHDOG;
+                while !f() {
+                    if let Ok(Some(status)) = self.child.try_wait() {
+                        panic!(
+                            "the former holder ended ({status}) before {what}: {}",
+                            fs::read_to_string(&self.log).unwrap_or_default()
+                        );
+                    }
+                    assert!(Instant::now() < end, "waited too long for {what}");
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+
+            fn kill(mut self) {
+                self.child.kill().unwrap();
+                self.child.wait().unwrap();
+            }
+        }
+
+        fn former_holder(mode: &str, root: &Path, envs: &[(&str, &str)]) -> Holder {
+            fs::create_dir_all(root.parent().unwrap()).unwrap();
+            let log = root.with_extension("holder.log");
+            let out = fs::File::create(&log).unwrap();
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args([
+                "--exact",
+                "exec::toolchain::live::mac::helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HELPER, mode)
+            .env(HELPER_ROOT, root)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out);
+            for (k, v) in envs {
+                c.env(k, v);
+            }
+            Holder {
+                child: c.spawn().unwrap(),
+                log,
+            }
+        }
+
+        /// What [`former_holder`] runs; nothing in an ordinary run.
+        #[test]
+        fn helper() {
+            let Ok(mode) = std::env::var(HELPER) else {
+                return;
+            };
+            let root = PathBuf::from(std::env::var_os(HELPER_ROOT).unwrap());
+            match mode.as_str() {
+                // Its new rustup home provisioned with a channel the host lacks: an install
+                // from the network, cut off.
+                "install" => {
+                    let channel = std::env::var("HGL_AI_MAC_CHANNEL").unwrap();
+                    let r = lane(&root, Some(channel)).take_over(&Cancel::default());
+                    panic!("the install ended: {r:?}");
+                }
+                // A fetch child under the fetch profile that leaves a worker out of its
+                // session, then waits; cut off.
+                "fetch" => {
+                    let local = lane(&root, None);
+                    if let Err(e) = local.take_over(&Cancel::default()) {
+                        panic!("the former holder's takeover: {e:?}");
+                    }
+                    let ws = unpinned_job(&local, "20261207-000000-000101");
+                    let layout = local.fetch_layout().unwrap();
+                    let run = hgl_ai_seatbelt::new_run_dir(&layout).unwrap();
+                    fs::write(root.join("run.path"), run.display().to_string()).unwrap();
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.arg("-c")
+                        .arg(concat!(
+                            "echo $$ > leader; ",
+                            "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh -c ",
+                            "'echo $$ > worker; while [ ! -e go ]; do sleep 0.1; done; echo late > out' ",
+                            ">/dev/null 2>&1 & exec /bin/sleep 600"
+                        ))
+                        .current_dir(&run);
+                    let rustup_home = local.toolchain_dir().and_then(|d| d.canonicalize().ok());
+                    let child = FetchChild {
+                        home: &home(),
+                        src: Path::new(&ws.src),
+                        layout: &layout,
+                        run: &run,
+                        rustup_home: rustup_home.as_deref(),
+                    };
+                    let log = root.join("fetch.log");
+                    let r = local.fetch_child(&child, &cmd, &log, &Cancel::default());
+                    panic!(
+                        "the fetch child ended: {r:?}: {}",
+                        fs::read_to_string(&log).unwrap_or_default()
+                    );
+                }
+                other => panic!("no helper mode {other}"),
+            }
+        }
+
+        /// The first step of a fresh lane: its rustup home is the lane's, `rustup which`
+        /// resolves inside it.
+        fn first_step_in(local: &Local, ws: &Workspace, log: &Path) -> PathBuf {
+            let toolchain = local.toolchain_dir().unwrap().canonicalize().unwrap();
+            let r = local.run_step(
+                ws,
+                &step("rustup which rustc && echo \"$RUSTUP_HOME\" && rustc --version"),
+                log,
+                &Cancel::default(),
+            );
+            let said = fs::read_to_string(log).unwrap_or_default();
+            assert_eq!(r.exit, Some(0), "{r:?}: {said}");
+            let mut lines = said.lines();
+            let rustc = PathBuf::from(lines.next().unwrap_or_default());
+            assert!(rustc.starts_with(&toolchain), "{said}");
+            assert_eq!(
+                lines.next().map(Path::new),
+                Some(toolchain.as_path()),
+                "{said}"
+            );
+            toolchain
+        }
+
+        /// An unpinned checkout on a fresh toolchain root, through the profiled fetch and
+        /// the first step, with the provisioned default: configured, or the host's.
+        fn unpinned_checkout_on_a_fresh_root(default: Option<String>) {
+            let (_dir, root) = canonical_dir();
+            let local = lane(&root.join("builder"), default.clone());
+            let t = local.take_over(&Cancel::default()).unwrap();
+            assert!(t.replaced, "{t:?}");
+            let toolchain = local.toolchain_dir().unwrap();
+            let named = default_toolchain(&toolchain).expect("provisioned");
+            if let Some(channel) = &default {
+                assert!(toolchain_listed(&named, channel), "{named} is {channel}");
+            } else {
+                assert!(is_host_default(&named), "{named} is {}", host_default());
+            }
+            assert!(
+                toolchain.join(INSTALL_LOCK).exists(),
+                "its lock is inside it"
+            );
+            let ws = unpinned_job(&local, "20261207-000000-000102");
+            let logs = root.join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            local
+                .fetch_dependencies(&ws, None, &[], &logs, &Cancel::default())
+                .unwrap();
+            assert!(local.fetch_dir().unwrap().join("cargo").is_dir());
+            first_step_in(&local, &ws, &root.join("step.log"));
+        }
+
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn an_unpinned_checkout_runs_on_the_host_default_copied_into_a_fresh_root() {
+            native();
+            unpinned_checkout_on_a_fresh_root(None);
+        }
+
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn an_unpinned_checkout_runs_on_the_configured_default_in_a_fresh_root() {
+            native();
+            unpinned_checkout_on_a_fresh_root(Some(channel_of(&host_default())));
+        }
+
+        /// A takeover during the installation of a lane's toolchain: the successor kills
+        /// it, provisions another `toolchain.<n>` under that root's own lock, and its first
+        /// step runs that root's toolchain; cleanup deletes the interrupted root.
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn a_takeover_during_an_install_provisions_another_root() {
+            native();
+            let (_dir, root) = canonical_dir();
+            let root = root.join("builder");
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
+            let channel = ["1.70.0", "1.69.0", "1.68.2"]
+                .into_iter()
+                .find(|c| installed_in(&host, c).is_none())
+                .expect("a channel the host lacks");
+            let mut holder = former_holder("install", &root, &[("HGL_AI_MAC_CHANNEL", channel)]);
+            holder.until("the install's record", || records(&root, "toolchain") >= 1);
+            holder.kill();
+            let interrupted = Local::new(root.clone(), Default::default(), Default::default())
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let old = interrupted.toolchain_dir().unwrap();
+            drop(interrupted);
+            assert_eq!(default_toolchain(&old), None, "interrupted");
+
+            let successor = lane(&root, None);
+            let t = successor.take_over(&Cancel::default()).unwrap();
+            assert!(t.replaced && t.killed >= 1, "{t:?}");
+            assert_eq!(records(&root, "toolchain"), 0);
+            let new = successor.toolchain_dir().unwrap();
+            assert_ne!(new, old);
+            assert!(new.join(INSTALL_LOCK).exists());
+            let named = default_toolchain(&new).expect("provisioned");
+            assert!(is_host_default(&named), "{named} is {}", host_default());
+            successor.clean_all(&Default::default()).unwrap();
+            assert!(!old.exists());
+            let ws = unpinned_job(&successor, "20261207-000000-000103");
+            first_step_in(&successor, &ws, &root.join("step.log"));
+        }
+
+        /// A fetch cut off by a takeover, having left a worker out of its session (no
+        /// scan finds it): the successor fetches into another `fetch.<n>`, and the
+        /// worker's late write lands in the replaced root.
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn a_cut_off_fetch_leaves_its_late_write_in_the_replaced_root() {
+            native();
+            let (_dir, root) = canonical_dir();
+            let root = root.join("builder");
+            let mut holder = former_holder("fetch", &root, &[]);
+            holder.until("the run directory", || root.join("run.path").is_file());
+            let run = PathBuf::from(fs::read_to_string(root.join("run.path")).unwrap());
+            holder.until("the leader", || run.join("leader").is_file());
+            holder.until("the worker", || run.join("worker").is_file());
+            let leader = pid_in(&run.join("leader"));
+            let worker = pid_in(&run.join("worker"));
+            holder.until("the fetch's record", || records(&root, "fetch") == 1);
+            holder.kill();
+            assert!(alive(leader) && alive(worker));
+
+            let successor = lane(&root, None);
+            let t = successor.take_over(&Cancel::default()).unwrap();
+            assert!(t.replaced, "{t:?}");
+            assert!(!alive(leader), "the fetch is killed: {t:?}");
+            assert!(alive(worker), "a worker out of the session is not found");
+            let fetch = successor.fetch_dir().unwrap();
+            assert!(!run.starts_with(&fetch), "another fetch.<n>");
+            let layout = successor.fetch_layout().unwrap();
+            fs::write(run.join("go"), "").unwrap();
+            until("the late write", || run.join("out").is_file());
+            assert!(layout.root.is_dir());
+            let mut stack = vec![fetch.clone()];
+            while let Some(d) = stack.pop() {
+                for e in fs::read_dir(&d).unwrap().flatten() {
+                    assert_ne!(
+                        e.file_name(),
+                        "out",
+                        "nothing lands in the successor's root"
+                    );
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push(e.path());
+                    }
+                }
+            }
+            if let Ok(p) = hgl_ai_cap::procs::Process::open(worker) {
+                let _ = p.signal(libc::SIGKILL);
+            }
+            successor.clean_all(&Default::default()).unwrap();
+            assert!(!run.exists());
+        }
+
+        /// hgl-ai#778 r3 7180 F2: a configured default with nothing in the host's rustup
+        /// home: the takeover installs it, and the Seatbelt fetch probe, on the lane's own
+        /// roots, passes before the lane serves; the first step runs it.
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn a_configured_default_serves_without_a_host_default() {
+            let (_dir, root) = canonical_dir();
+            let empty = root.join("empty-rustup");
+            fs::create_dir_all(&empty).unwrap();
+            let channel = channel_of(&host_default());
+            native();
+            let local = Local::new(root.join("builder"), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .probe_observer(hgl_ai().unwrap())
+                .rust_default(Some(channel.clone()))
+                .toolchain_host(std::env::var_os("PATH").unwrap_or_default(), Some(empty))
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let t = local.take_over(&Cancel::default()).unwrap();
+            assert!(t.replaced, "{t:?}");
+            let named = default_toolchain(&local.toolchain_dir().unwrap()).unwrap();
+            assert!(toolchain_listed(&named, &channel), "{named}");
+            let ws = unpinned_job(&local, "20261207-000000-000104");
+            first_step_in(&local, &ws, &root.join("step.log"));
+        }
+
+        /// A session lane provisions its rustup home from the host's default at its
+        /// takeover, from its installed copy where it has one: within a bound a builder's
+        /// start can afford. Runs confined (no profile is applied); a failure carries the
+        /// provisioning's logs.
+        #[test]
+        fn a_session_lane_provisions_the_hosts_default_promptly() {
+            let (_dir, root) = canonical_dir();
+            let local = Local::new(root.join("builder"), Default::default(), Default::default())
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let started = Instant::now();
+            let taken = local.take_over(&Cancel::default());
+            let took = started.elapsed();
+            let toolchain = local.toolchain_dir().unwrap();
+            let logs = || {
+                let mut out = format!(
+                    "RUSTUP_TOOLCHAIN={:?} host={:?} toolchains={:?}\n",
+                    std::env::var("RUSTUP_TOOLCHAIN").ok(),
+                    hgl_ai_seatbelt::fetch_env::rustup_home(&home()),
+                    hgl_ai_seatbelt::fetch_env::rustup_home(&home())
+                        .and_then(|h| fs::read_dir(h.join("toolchains")).ok())
+                        .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>()),
+                );
+                if let Ok(rd) = fs::read_dir(toolchain.join(PROVISION_LOGS)) {
+                    for e in rd.flatten() {
+                        let text = fs::read_to_string(e.path()).unwrap_or_default();
+                        out.push_str(&format!(
+                            "--- {:?}\n{}\n",
+                            e.file_name(),
+                            text.chars().take(2000).collect::<String>()
+                        ));
+                    }
+                }
+                out
+            };
+            let t = taken.unwrap_or_else(|e| panic!("{e:?}\n{}", logs()));
+            assert!(t.replaced, "{t:?}");
+            assert!(default_toolchain(&toolchain).is_some(), "{}", logs());
+            // With the host's default installed, it is copied: no install, quickly.
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
+            let default = std::env::var("RUSTUP_TOOLCHAIN")
+                .ok()
+                .filter(|t| toolchain_name_ok(t))
+                .or_else(|| super::super::host_default(&host).ok());
+            let installed = default.as_deref().and_then(|d| installed_in(&host, d));
+            let downloaded = toolchain
+                .join(PROVISION_LOGS)
+                .join("rustup-install.log")
+                .exists();
+            assert!(
+                installed.is_none() || (!downloaded && took < Duration::from_secs(20)),
+                "default {default:?}, installed {installed:?}: provisioning took {took:?}, downloaded {downloaded}\n{}",
+                logs()
+            );
+            assert!(
+                took < Duration::from_secs(60),
+                "provisioning took {took:?}\n{}",
+                logs()
+            );
+        }
+
+        /// hgl-ai#778 r3 7223: a profiled lane of a builder that builds no Rust
+        /// (`[builder] rust = false`) serves: its rustup home is owned and left empty, and
+        /// its Seatbelt fetch probe skips the Cargo canary, named.
+        #[test]
+        #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+        fn a_profiled_lane_that_builds_no_rust_serves() {
+            native();
+            let (_dir, root) = canonical_dir();
+            let local = Local::new(root.join("builder"), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .probe_observer(hgl_ai().unwrap())
+                .rust(false)
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let t = local.take_over(&Cancel::default()).unwrap();
+            assert!(t.replaced, "{t:?}");
+            let toolchain = local.toolchain_dir().unwrap();
+            assert_eq!(
+                fs::read_dir(&toolchain).unwrap().count(),
+                0,
+                "nothing seeded"
+            );
+        }
+
+        /// A profiled lane does not serve without a default to provision, nor with a
+        /// toolchain root that is not its own.
+        #[test]
+        fn a_profiled_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
+            let (_dir, root) = canonical_dir();
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let empty = root.join("empty-rustup");
+            fs::create_dir_all(&empty).unwrap();
+            let e = Local::new(root.join("a"), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .toolchain_host(path, Some(empty))
+                .recorded_with(Method::Rlimit)
+                .unwrap()
+                .take_over(&Cancel::default())
+                .unwrap_err();
+            let e = format!("{e:?}");
+            assert!(
+                e.contains("does not serve") && e.contains("rust_default is not set"),
+                "{e}"
+            );
+            let unowned = root.join("b");
+            fs::create_dir_all(&unowned).unwrap();
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
+            std::os::unix::fs::symlink(&host, unowned.join("toolchain.2")).unwrap();
+            let e = format!(
+                "{:?}",
+                lane(&unowned, None)
+                    .take_over(&Cancel::default())
+                    .unwrap_err()
+            );
+            assert!(e.contains("toolchain.2 is a link"), "{e}");
+        }
     }
 }

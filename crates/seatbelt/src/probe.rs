@@ -138,11 +138,46 @@ pub struct Probed {
 /// builder steps inherit; for the fetch role, the tool canaries under it, which the
 /// fetch inherits.
 pub fn require(role: Role) -> io::Result<Probed> {
+    require_on(role, None)
+}
+
+/// [`require`] on a builder lane's own roots (docs/build.md BUILD-19): the fetch probe
+/// uses the lane's fetch cache and rustup home, as its fetches do.
+pub fn require_on(role: Role, roots: Option<&crate::StepRoots>) -> io::Result<Probed> {
+    require_with(
+        role,
+        &FetchProbe {
+            roots,
+            ..FetchProbe::default()
+        },
+    )
+}
+
+/// What a fetch probe checks against (docs/build.md BUILD-19): a builder lane's own
+/// roots, else the account's; the `hgl-ai` its observer runs as (`seatbelt-observe-fetch`),
+/// else this process's own, as the builder service is (a test binary is not `hgl-ai`);
+/// and whether the builder builds no Rust (`[builder] rust = false`), whose own rustup
+/// home is left without a default, so the Cargo canary is skipped, named.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FetchProbe<'a> {
+    pub roots: Option<&'a crate::StepRoots>,
+    pub observer: Option<&'a Path>,
+    pub no_rust: bool,
+}
+
+/// [`require_on`] with what [`FetchProbe`] says.
+pub fn require_with(role: Role, probe: &FetchProbe) -> io::Result<Probed> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
     }
-    run(role, fs::metadata("/dev/console")?.uid(), false, None)
+    run_on(
+        role,
+        fs::metadata("/dev/console")?.uid(),
+        false,
+        None,
+        probe,
+    )
 }
 
 /// Invoked in the role account, outside the profile. A new canary, peer process
@@ -155,8 +190,25 @@ pub fn run(
     network: bool,
     step_path: Option<&OsStr>,
 ) -> io::Result<Probed> {
+    run_on(
+        role,
+        console_uid,
+        network,
+        step_path,
+        &FetchProbe::default(),
+    )
+}
+
+/// [`run`] with what [`FetchProbe`] says (the fetch role reads it).
+pub fn run_on(
+    role: Role,
+    console_uid: u32,
+    network: bool,
+    step_path: Option<&OsStr>,
+    probe: &FetchProbe,
+) -> io::Result<Probed> {
     if role == Role::Fetch {
-        return run_fetch(console_uid, network, step_path).map(|skipped| Probed {
+        return run_fetch(console_uid, network, step_path, probe).map(|skipped| Probed {
             node: None,
             skipped,
         });
@@ -320,10 +372,28 @@ pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
 /// `.git`, a home canary, a listener on `127.0.0.1:443` and a builder-owned toolchain
 /// file to hard-link. The observer must write its positive marker, and every denial
 /// must hold.
-fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Result<Vec<String>> {
+fn run_fetch(
+    console_uid: u32,
+    network: bool,
+    path: Option<&OsStr>,
+    probe: &FetchProbe,
+) -> io::Result<Vec<String>> {
+    let FetchProbe {
+        roots,
+        observer,
+        no_rust,
+    } = *probe;
     let deadline = Instant::now() + FETCH_DEADLINE;
     let home = service_home()?;
-    let layout = crate::fetch_layout(&home)?;
+    // The lane's fetch cache and rustup home where given (BUILD-19), else the account's.
+    let layout = match roots {
+        Some(r) => crate::fetch_layout_at(&r.fetch)?,
+        None => crate::fetch_layout(&home)?,
+    };
+    let rustup_home = match roots {
+        Some(r) => r.rustup_home.clone(),
+        None => crate::fetch_env::rustup_home(&home),
+    };
     let run_dir = crate::new_run_dir(&layout)?;
     let other = crate::new_run_dir(&layout)?;
     let result = (|| {
@@ -360,8 +430,11 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
                 io::Error::other(format!("fetch probe: the link canary's preflight: {e}"))
             })?;
         fs::remove_file(&alias)?;
-        let exe = std::env::current_exe()?.canonicalize()?;
-        let rustup_home = crate::fetch_env::rustup_home(&home);
+        let exe = match observer {
+            Some(exe) => exe.canonicalize()?,
+            None => std::env::current_exe()?.canonicalize()?,
+        };
+        let rustup_home = rustup_home.clone();
         let mut launch = crate::fetch_launch(
             &home,
             checkout.path(),
@@ -371,9 +444,8 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
         )?;
         // Readable inside, as a toolchain file is: the canary then tests the link alone.
         launch.grant(&link_source, false)?;
-        let mut observer = launch.command(&exe)?;
+        let mut observer = fetch_observer(&mut launch, &exe)?;
         observer
-            .arg("seatbelt-observe-fetch")
             .arg(canary.path())
             .arg(home.join("Library/Keychains/login.keychain-db"))
             .arg(peer.0.id().to_string())
@@ -420,7 +492,34 @@ fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Resul
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    tool_canaries(&home, &layout, network, &path, deadline)
+    tool_canaries(
+        &home,
+        &layout,
+        rustup_home,
+        !no_rust,
+        network,
+        &path,
+        deadline,
+    )
+}
+
+/// The fetch probe's observer: `exe` (`hgl-ai`) granted read in `launch`, whose fetch
+/// profile grants only this process's own executable (hgl-ai#778 r3 7223), as
+/// `seatbelt-observe-fetch`.
+pub(crate) fn fetch_observer(launch: &mut crate::Launch, exe: &Path) -> io::Result<Command> {
+    fetch_observer_via(launch, Path::new(crate::EXEC), exe)
+}
+
+/// [`fetch_observer`] under the Seatbelt `launcher`.
+pub(crate) fn fetch_observer_via(
+    launch: &mut crate::Launch,
+    launcher: &Path,
+    exe: &Path,
+) -> io::Result<Command> {
+    let exe = launch.grant(exe, false)?;
+    let mut observer = launch.with_launcher(launcher, exe.as_os_str())?;
+    observer.arg("seatbelt-observe-fetch");
+    Ok(observer)
 }
 
 /// One source observer under [`crate::source_launch`] in a fresh run directory, with
@@ -577,6 +676,8 @@ pub const FAILED: &str = "Seatbelt probe failed:";
 fn tool_canaries(
     home: &Path,
     layout: &crate::FetchLayout,
+    rustup_home: Option<PathBuf>,
+    builds_rust: bool,
     network: bool,
     path: &OsStr,
     deadline: Instant,
@@ -597,8 +698,8 @@ fn tool_canaries(
         fs::write(stage.join("package-lock.json"), NPM_LOCK)?;
         fs::write(stage.join("canary/package.json"), NPM_CANARY)?;
         // One rustup home for the grant and Cargo's environment (hgl-ai#617).
-        let cargo = tool("cargo");
-        let rustup_home = fetch_env::rustup_home(home);
+        // A builder that builds no Rust has no default in its own rustup home: no Cargo.
+        let cargo = tool("cargo").filter(|_| builds_rust);
         let rust = match &cargo {
             // Bounded by what remains of the deadline; none left, rustup is not run.
             Some(cargo) => {
@@ -681,6 +782,9 @@ fn tool_canaries(
                         check("cargo-registry", &cargo, &run_dir, &vars, &search)?;
                     }
                 }
+                None if !builds_rust => skipped.push(format!(
+                    "{SKIPPED} cargo: this builder builds no Rust ([builder] rust = false)"
+                )),
                 None => skipped.push(format!("{SKIPPED} cargo not on PATH")),
             }
             match tool("npm") {

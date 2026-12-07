@@ -39,6 +39,7 @@
 //! it, and call the blocking [`CapChild::wait`] (from async code, inside
 //! `spawn_blocking`); [`Stopper::stop`] ends a run early from any thread.
 
+pub mod container;
 pub mod nofile;
 pub mod procs;
 
@@ -527,8 +528,15 @@ pub struct CapCommand {
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
     slice: Option<String>,
+    /// The slice is the command's recorded container ([`container`]): `systemd-run`
+    /// makes it, and the recorder empties and stops it.
+    container_slice: bool,
+    /// The scope's unit name, a recorded command's container ([`container`]).
+    unit: Option<String>,
     group: bool,
     session: bool,
+    /// The session is a recorded command's container ([`CapCommand::container_session`]).
+    drain_session: bool,
 }
 
 impl CapCommand {
@@ -548,8 +556,11 @@ impl CapCommand {
             stdout: None,
             stderr: None,
             slice: None,
+            container_slice: false,
+            unit: None,
             group: false,
             session: false,
+            drain_session: false,
         }
     }
 
@@ -558,6 +569,29 @@ impl CapCommand {
     /// The slice is stopped when the run ends. Ignored by [`Method::Rlimit`].
     pub fn slice(mut self, name: impl Into<String>) -> CapCommand {
         self.slice = Some(name.into());
+        self
+    }
+
+    /// [`Method::Scope`]: run in the slice `name`, a recorded command's container
+    /// ([`container::record_slice`]), which the command's tree joins with its own caps
+    /// ([`SLICE_ENV`]). `systemd-run` makes it with the scope; no limit is set on it, and
+    /// it is left for the recorder to empty and stop. Ignored by [`Method::Rlimit`].
+    pub fn container_slice(mut self, name: impl Into<String>) -> CapCommand {
+        self.slice = Some(name.into());
+        self.container_slice = true;
+        self
+    }
+
+    /// [`Method::Scope`]: the scope's unit name and the slice it is in, a recorded
+    /// command's container ([`container::record_scope`]). Ignored by [`Method::Rlimit`].
+    pub fn container_scope(
+        mut self,
+        unit: impl Into<String>,
+        slice: impl Into<String>,
+    ) -> CapCommand {
+        self.unit = Some(unit.into());
+        self.slice = Some(slice.into());
+        self.container_slice = true;
         self
     }
 
@@ -574,6 +608,14 @@ impl CapCommand {
         self.session = true;
         self.group = true;
         self
+    }
+
+    /// [`CapCommand::new_session`] for a recorded command's container ([`container`]):
+    /// when the command exits, before it is reaped (its pid, and so its session id, still
+    /// its own), every process left in its session is signalled: TERM, the grace, KILL.
+    pub fn container_session(mut self) -> Self {
+        self.drain_session = true;
+        self.new_session()
     }
 
     /// Use `method` instead of the detected one.
@@ -616,6 +658,15 @@ impl CapCommand {
                     .prefix("hgl-ai-cap-")
                     .tempfile_in(report_dir(&self.envs))?;
                 let join_slice = match &self.slice {
+                    // A recorded command's container: it runs there or not at all.
+                    Some(s) if self.container_slice => {
+                        if !valid_slice(s) {
+                            return Err(io::Error::other(format!(
+                                "{PREFIX}: not a slice name: {s}"
+                            )));
+                        }
+                        Some(s.clone())
+                    }
                     Some(s) if valid_slice(s) && make_slice(s, &self.spec) => {
                         own_slice = Some(s.clone());
                         Some(s.clone())
@@ -633,6 +684,9 @@ impl CapCommand {
                     .args(scope_probe().unwrap_or_default());
                 if let Some(s) = &join_slice {
                     c.arg(format!("--slice={s}"));
+                }
+                if let Some(u) = &self.unit {
+                    c.arg(format!("--unit={u}"));
                 }
                 c.arg(format!("--property=MemoryMax={}", self.spec.mem_bytes))
                     .args([
@@ -672,6 +726,13 @@ impl CapCommand {
         }
         if let Some(s) = &own_slice {
             // The tree's own caps join the turn's slice.
+            cmd.env(SLICE_ENV, s);
+        } else if self.method == Method::Scope
+            && self.container_slice
+            && self.unit.is_none()
+            && let Some(s) = &self.slice
+        {
+            // And a recorded command's container slice.
             cmd.env(SLICE_ENV, s);
         }
         if self.session {
@@ -718,6 +779,7 @@ impl CapCommand {
             stop: Arc::new(AtomicBool::new(false)),
             slice: own_slice,
             pgid,
+            session: self.drain_session,
         })
     }
 }
@@ -770,6 +832,9 @@ pub struct CapChild {
     /// The turn slice this run made, stopped when it ends.
     slice: Option<String>,
     pgid: Option<u32>,
+    /// It leads a session that is a recorded command's container: what is left in it is
+    /// signalled when it exits, before it is reaped.
+    session: bool,
 }
 
 /// How a capped run ended.
@@ -932,7 +997,16 @@ impl CapChild {
         let mut scope_cg: Option<PathBuf> = None;
         let pgid = self.pgid;
         let status = loop {
-            if let Some(status) = self.child.try_wait()? {
+            if self.session {
+                // A session's leader is reaped only here, once it has exited and its
+                // session is drained: unreaped, it holds its pid and so its session id,
+                // and every process in the session is this command's (docs/build.md
+                // BUILD-19, hgl-ai#778 r3 7180 F1).
+                if exited_unreaped(me)? {
+                    drain_session(me, self.spec.kill_after);
+                    break self.child.wait()?;
+                }
+            } else if let Some(status) = self.child.try_wait()? {
                 break status;
             }
             let now = Instant::now();
@@ -1151,6 +1225,71 @@ fn cgroup_procs(dir: &Path) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Whether child `pid` has exited, without reaping it.
+fn exited_unreaped(pid: u32) -> io::Result<bool> {
+    let id: libc::id_t = pid;
+    loop {
+        // SAFETY: a zeroed siginfo_t is valid; waitid only writes it, and WNOWAIT leaves
+        // the child to be reaped.
+        let (r, exited) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let r = libc::waitid(
+                libc::P_PID,
+                id,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            );
+            #[cfg(target_os = "macos")]
+            let exited = info.si_pid;
+            #[cfg(not(target_os = "macos"))]
+            let exited = info.si_pid();
+            (r, exited)
+        };
+        if r == 0 {
+            return Ok(exited != 0);
+        }
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EINTR) {
+            return Err(e);
+        }
+    }
+}
+
+/// TERM to every live process in session `sid` but its leader, KILL to those left after
+/// `grace`. The caller holds the leader unreaped, so the session is its own.
+fn drain_session(sid: u32, grace: Duration) {
+    let members = || -> Vec<procs::Process> {
+        procs::list()
+            .into_iter()
+            .filter(|p| p.pid != sid && !p.zombie)
+            .filter_map(|p| procs::Process::open(p.pid).ok())
+            .filter(|h| h.session().is_ok_and(|s| s == sid))
+            .collect()
+    };
+    let first = members();
+    if first.is_empty() {
+        return;
+    }
+    for p in &first {
+        let _ = p.signal(libc::SIGTERM);
+    }
+    let end = Instant::now() + grace;
+    while Instant::now() < end && !members().is_empty() {
+        std::thread::sleep(POLL);
+    }
+    let end = Instant::now() + SHELL_GRACE;
+    loop {
+        let left = members();
+        if left.is_empty() || Instant::now() >= end {
+            break;
+        }
+        for p in &left {
+            let _ = p.signal(libc::SIGKILL);
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 fn send(pid: u32, sig: libc::c_int) {

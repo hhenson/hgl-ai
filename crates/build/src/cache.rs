@@ -36,6 +36,9 @@ pub(crate) struct Cache {
     /// The last reconciliation ([`Cache::clean`]) left slot directories no record names:
     /// no slot is lent until one succeeds.
     unreconciled: AtomicBool,
+    /// The executor's generation of roots (docs/build.md BUILD-19): a slot recorded in
+    /// another is never lent, and goes once no process holds it (hgl-ai#778 r3 F2).
+    generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -50,6 +53,13 @@ struct Record {
     /// deletion succeeds. Older records with no byte count are also unusable.
     #[serde(default)]
     discard: bool,
+    /// The executor's generation of roots it was written in.
+    #[serde(default = "first_generation")]
+    generation: u64,
+}
+
+fn first_generation() -> u64 {
+    1
 }
 
 impl Record {
@@ -90,7 +100,14 @@ impl Cache {
             pruning: Mutex::default(),
             retry: AtomicBool::default(),
             unreconciled: AtomicBool::default(),
+            generation: std::sync::atomic::AtomicU64::new(first_generation()),
         }
+    }
+
+    /// The executor's generation of roots after its takeover: slots of another are no
+    /// longer lent, and are evicted once unheld.
+    pub fn set_generation(&self, n: u64) {
+        self.generation.store(n, Ordering::SeqCst);
     }
 
     /// The slot of `change` of `repo`, or a new one when it has none idle: a change
@@ -228,10 +245,18 @@ impl Cache {
             {
                 continue;
             }
+            let generation = self.generation.load(Ordering::SeqCst);
+            let record = serde_json::from_slice::<Record>(&fs::read(&path)?)
+                .ok()
+                .map(|mut r| {
+                    // A slot of another generation is as one being deleted.
+                    r.discard |= r.generation != generation;
+                    r
+                });
             entries.push(Entry {
                 id: id.into(),
                 modified: item.metadata()?.modified()?,
-                record: serde_json::from_slice(&fs::read(&path)?).ok(),
+                record,
             });
         }
         entries.sort_by(|a, b| (a.modified, &a.id).cmp(&(b.modified, &b.id)));
@@ -254,6 +279,7 @@ impl Cache {
             change: Some(change.to_string()),
             bytes,
             discard,
+            generation: self.generation.load(Ordering::SeqCst),
         };
         fs::write(&tmp, serde_json::to_vec(&record)?)?;
         fs::rename(tmp, path)
@@ -317,6 +343,30 @@ impl Cache {
             removed?;
         }
         Ok(())
+    }
+
+    /// Replace every slot (docs/build.md §2b, BUILD-19): at a takeover that cannot prove
+    /// a former holder's writers gone, each slot no live process holds loses its record,
+    /// so it is never lent again and [`Cache::clean`] deletes it, at this start and each
+    /// later one. New slots get new ids. How many slots were discarded.
+    pub fn discard_unheld(&self) -> io::Result<usize> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let _index = self.lock_index()?;
+        let mut discarded = 0;
+        for e in self.entries()? {
+            if live.contains(&e.id) {
+                continue;
+            }
+            let Some(held) = self.try_slot(&e.id)? else {
+                continue;
+            };
+            fs::remove_file(self.record_path(&e.id))?;
+            // Still held, under the index lock: nobody else has it open.
+            let _ = fs::remove_file(self.slot_lock_path(&e.id));
+            drop(held);
+            discarded += 1;
+        }
+        Ok(discarded)
     }
 
     pub fn needs_retry(&self) -> bool {
@@ -896,6 +946,7 @@ mod tests {
                     change: Some("pr/1".into()),
                     bytes: Some(1),
                     discard: i == 400,
+                    generation: 1,
                 }),
             })
             .collect();
@@ -1025,6 +1076,73 @@ mod tests {
         );
         let lent = cache.reserve("demo", "pr/1", &ex).unwrap();
         assert!(lent.is_some(), "lent again once reconciled");
+    }
+
+    /// BUILD-19: a takeover that replaces the roots discards every warm slot no live
+    /// process holds; the startup cleanup deletes them, and the change's next build gets
+    /// a new slot. A slot another process holds (an outgoing builder's) stays.
+    #[test]
+    fn a_replacing_takeover_discards_every_unheld_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let index = dir.path().join("index");
+        let namespace = format!("host.{}", ex.platform());
+        let cache = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        let warm = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        fill(&warm, 1);
+        let warm_path = warm.path.clone();
+        warm.finish(&ex, true);
+        let outgoing = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        let held = outgoing.reserve("demo", "pr/2", &ex).unwrap().unwrap();
+        fill(&held, 1);
+
+        let successor = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        assert_eq!(successor.discard_unheld().unwrap(), 1);
+        successor.clean(&ex).unwrap();
+        assert!(
+            !Path::new(&warm_path).exists(),
+            "a replaced slot is deleted"
+        );
+        assert!(Path::new(&held.path).exists(), "a held slot is left alone");
+        let next = successor.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        assert!(!next.warm());
+        assert_ne!(next.path, warm_path, "the change builds in a new slot");
+        drop(next);
+        held.finish(&ex, true);
+    }
+
+    /// hgl-ai#778 r3 F2: an outgoing builder's slot, released after a successor's
+    /// takeover replaced the roots, is of the former generation: never lent warm, and
+    /// evicted once released.
+    #[test]
+    fn a_slot_released_into_a_former_generation_is_not_lent() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = executor(dir.path());
+        let index = dir.path().join("index");
+        let namespace = format!("host.{}", ex.platform());
+        let outgoing = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        let held = outgoing.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        fill(&held, 1);
+        let old_path = held.path.clone();
+        let successor = Arc::new(Cache::new(&index, namespace.clone(), 1));
+        successor.set_generation(2);
+        assert_eq!(successor.discard_unheld().unwrap(), 0, "held: left alone");
+        // The outgoing build ends and keeps its slot, in its own generation.
+        held.finish(&ex, true);
+        assert!(successor.change_slots().is_empty(), "not advertised");
+        let next = successor.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        assert!(!next.warm());
+        assert_ne!(next.path, old_path, "not lent");
+        successor.prune(&ex).unwrap();
+        assert!(!Path::new(&old_path).exists(), "evicted once unheld");
+        fill(&next, 1);
+        let new_path = next.path.clone();
+        next.finish(&ex, true);
+        let again = successor.reserve("demo", "pr/1", &ex).unwrap().unwrap();
+        assert!(
+            again.warm() && again.path == new_path,
+            "its own generation's is lent"
+        );
     }
 
     #[test]

@@ -423,7 +423,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ## 2b. Builder ownership (hgl-ai#766)
 
 Status: proposed. Rules BUILD-16 to BUILD-20. Implemented: BUILD-16's `builder` role
-prerequisite (slice 2, hgl-ai#775).
+prerequisite (slice 2, hgl-ai#775); BUILD-19 on the local executor (slice 5, hgl-ai#778):
+the launcher (`exec/launch.rs`), records, scope, slice and session containers, the
+replaceable roots (`jobs.<n>`, `clone.<n>`, `fetch.<n>`, `toolchain.<n>`,
+`stepcache.<n>`, `sources.<n>`, build slots), a session lane's own rustup home
+provisioned at its start (copied from the host's installed default where it has one),
+the takeover before cleanup. Not yet: the remote (hgl-ai#779).
 
 **What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
 serving process (BUILD-6). A job moved to another builder is fenced by its delivery

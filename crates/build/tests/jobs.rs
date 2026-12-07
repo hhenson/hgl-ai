@@ -106,6 +106,8 @@ struct Opts {
     verdict_write_denial: Option<String>,
     /// The pull requests "GitHub" reports merged or closed; the rest are open.
     ended: Option<Vec<u64>>,
+    /// The rig's builder builds Rust: a macOS session lane provisions its rustup home.
+    rust: bool,
 }
 
 fn fake_ssh() -> PathBuf {
@@ -216,6 +218,9 @@ impl Rig {
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
         cfg.builder.toolchains = vec!["git".into()];
+        // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
+        // them (hgl-ai#778).
+        cfg.builder.rust = o.rust;
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -638,7 +643,13 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
         eprintln!("skipped: Cargo 1.91 is needed for separate build and target dirs");
         return;
     }
-    let Some(r) = Rig::start().await else {
+    // Its steps build Rust: the lane provisions its own rustup home.
+    let Some(r) = Rig::start_with(Opts {
+        rust: true,
+        ..Opts::default()
+    })
+    .await
+    else {
         return;
     };
     // A workspace: `app` uses `leaf` and a vendored registry crate; `other` is apart.
@@ -851,7 +862,11 @@ time = "30s"
         }
     });
     watchdog.await.expect("the builder record lists both slots");
-    let jobs = r.root.join("work/builder/jobs");
+    // The lane's job directories are its generation's (BUILD-19).
+    let builder = r.root.join("work/builder");
+    let generation = std::fs::read_to_string(builder.join("generation"))
+        .map_or_else(|_| "1".to_owned(), |n| n.trim().to_owned());
+    let jobs = builder.join(format!("jobs.{generation}"));
     assert!(
         std::fs::read_dir(jobs).is_ok_and(|mut entries| entries.next().is_none()),
         "slot-backed jobs never used jobs/, and the explicit cold job was cleaned up"
@@ -2231,7 +2246,9 @@ async fn a_lost_lease_ends_the_service_with_an_error() {
     let Some(mut r) = Rig::start().await else {
         return;
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // A watchdog: a macOS session lane provisions its rustup home before its first record
+    // (BUILD-19).
+    let deadline = Instant::now() + Duration::from_secs(120);
     let held = loop {
         if let Some(h) = r.bus.lock_get("builder.lab1").await.unwrap()
             && r.bus
@@ -2626,8 +2643,10 @@ time = "2m"
             .and_then(|b| std::fs::read_to_string(b.join("trace")).ok())
             .unwrap_or_default()
     };
+    // A watchdog: the first word waits for a lane's start, which on a macOS session lane
+    // provisions its rustup home (BUILD-19).
     let wait = async |word: &str| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while !trace().contains(word) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
