@@ -736,6 +736,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
                 steps: None,
                 recipe_rev: None,
                 keep_going: false,
+                cold: false,
                 verdict: Some("linux".into()),
                 full: false,
                 reply_to: hgl_ai_proto::build::reply_seat(&id).unwrap(),

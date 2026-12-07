@@ -285,7 +285,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
     match s.slot {
         Some(SlotUse::Warm) => o.push_str("  warm: in the change's build slot\n"),
         Some(SlotUse::Cold) => {
-            o.push_str("  cold: no idle build slot of the change on this builder\n");
+            o.push_str("  cold: from scratch, without using the change's warm slot\n");
         }
         None => {}
     }
@@ -580,7 +580,7 @@ pub(crate) mod tests {
         assert!(!render(&s).contains("cold") && !render(&s).contains("warm"));
         s.slot = Some(SlotUse::Cold);
         assert!(
-            render(&s).contains("\n  cold: no idle build slot of the change on this builder\n")
+            render(&s).contains("\n  cold: from scratch, without using the change's warm slot\n")
         );
         assert!(crate::store::receipt_body(&s).contains(r#""slot":"cold""#));
         s.slot = Some(SlotUse::Warm);

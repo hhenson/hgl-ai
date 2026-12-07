@@ -201,6 +201,91 @@ fn text(o: &Output) -> String {
     )
 }
 
+/// hgl-ai#1066: the nightly comparison reads the separate cold and warm verdicts of the
+/// exact head, main and recipe, reports a difference, and agrees when their words agree.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn nightly_cold_comparison_reports_a_difference() {
+    let Some(hub) = Hub::start("cold-compare") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect_url(
+        &cfg.hub.url,
+        Some(token.trim().to_string()),
+    ));
+    let bus = bus.unwrap();
+    runtime
+        .block_on(hgl_ai_build::store::recipe_put(
+            &bus,
+            "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"true\"\n",
+            None,
+        ))
+        .unwrap();
+    let (head, main) = ("1".repeat(40), "2".repeat(40));
+    for (pr, cold_word) in [(7, "fail"), (8, "pass")] {
+        let warm_key = hgl_ai_proto::build::verdict_key("demo", pr, platform(), &head, &main, 1);
+        let cold_key =
+            hgl_ai_proto::build::cold_verdict_key("demo", pr, platform(), &head, &main, 1);
+        runtime.block_on(async {
+            bus.verdict_put(
+                &warm_key,
+                &format!("{head} {main} pass 20261206-230000-000001 lab1 r1"),
+            )
+            .await
+            .unwrap();
+            bus.verdict_put(
+                &cold_key,
+                &format!("{head} {main} {cold_word} 20261206-230000-000002 lab1 r1"),
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    let o = hub.run(&[
+        "build",
+        "compare",
+        "demo",
+        "7",
+        platform(),
+        "--head",
+        &head,
+        "--base",
+        &main,
+    ]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains(&format!("demo #7 {}: DIFFERENT", platform())),
+        "{out}"
+    );
+    assert!(out.contains("warm:") && out.contains(" pass "), "{out}");
+    assert!(out.contains("cold:") && out.contains(" fail "), "{out}");
+
+    let o = hub.run(&[
+        "--json",
+        "build",
+        "compare",
+        "demo",
+        "8",
+        platform(),
+        "--head",
+        &head,
+        "--base",
+        &main,
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(report["different"], false);
+    assert!(report["warm"].as_str().unwrap().contains(" pass "));
+    assert!(report["cold"].as_str().unwrap().contains(" pass "));
+}
+
 #[cfg(feature = "integration-tests")]
 #[test]
 fn build_log_finds_retained_run_from_another_task() {
@@ -428,6 +513,40 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(e["message"], "unknown type name ‘widget’");
     assert_eq!(s["warnings"]["-Wunused-variable"], 1);
     let id = s["id"].as_str().unwrap().to_string();
+
+    // The comparison command dispatches both missing gate builds and waits for them.
+    // This fixture fails both ways, so equal failures are a match (hgl-ai#1066).
+    git(
+        &seed,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("{head}:refs/pull/7/head"),
+        ],
+    );
+    let o = hub
+        .cmd(&[
+            "build",
+            "compare",
+            "demo",
+            "7",
+            platform(),
+            "--head",
+            &head,
+            "--base",
+            &head,
+            "--timeout",
+            "2m",
+        ])
+        .current_dir(&seed)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let comparison = String::from_utf8_lossy(&o.stdout);
+    assert!(comparison.contains(": MATCH"), "{comparison}");
+    assert!(comparison.contains("warm:") && comparison.contains("cold:"));
+
     assert_eq!(s["log_dir"], "");
     assert!(
         s["steps"]
@@ -538,6 +657,48 @@ fn builder_runs_a_remote_build_through_the_hub() {
         ))
         .unwrap();
 
+    // hgl-ai#1066 review: an interrupted cold build leaves an expired running value.
+    // The next comparison treats it as missing and really dispatches a replacement.
+    let expired_id = "20261127-140000-aabbcc";
+    let cold_key = hgl_ai_proto::build::cold_verdict_key("demo", 7, platform(), &head, &head, 1);
+    let expired = format!("{head} {head} running {expired_id} lab1 r1 until=20260101T000000Z");
+    runtime.block_on(async {
+        bus.state_put(&cold_key, &expired).await.unwrap();
+        bus.verdict_put(&cold_key, &expired).await.unwrap();
+    });
+    let o = hub
+        .cmd(&[
+            "build",
+            "compare",
+            "demo",
+            "7",
+            platform(),
+            "--head",
+            &head,
+            "--base",
+            &head,
+            "--timeout",
+            "2m",
+        ])
+        .current_dir(&seed)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains(": MATCH"));
+    let verdict = runtime
+        .block_on(hgl_ai_build::store::recorded_verdict(
+            &bus, &cold_key, &head, &head,
+        ))
+        .unwrap()
+        .unwrap();
+    let replacement = verdict.id.unwrap();
+    assert_ne!(replacement, expired_id);
+    let run = runtime
+        .block_on(hgl_ai_build::store::run_get(&bus, &replacement))
+        .unwrap()
+        .expect("the replacement cold build ran");
+    assert_eq!(run.slot, Some(hgl_ai_proto::build::SlotUse::Cold));
+
     // Cleanup is part of done: no checkout left, the clone kept.
     let work = hub.dir.0.join("work/builder");
     assert!(!work.join("jobs").join(&id).exists());
@@ -562,7 +723,9 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert!(t.len() <= 4096);
     let o = hub.run(&["build", "list", "--repo", "demo", "--failed"]);
     assert!(
-        String::from_utf8_lossy(&o.stdout).starts_with(&id),
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|line| line.starts_with(&format!("{id} "))),
         "{}",
         text(&o)
     );

@@ -135,6 +135,7 @@ async fn a_lane_serves_only_as_a_builder_user() {
             steps: None,
             recipe_rev: None,
             keep_going: false,
+            cold: false,
             verdict: None,
             full: false,
             reply_to: reply_seat(id).unwrap(),
