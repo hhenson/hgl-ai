@@ -591,12 +591,13 @@ impl Trees {
         {
             let p = dir.join(name);
             match std::fs::symlink_metadata(&p) {
-                Ok(m) if *is_dir && m.is_dir() => std::fs::remove_dir_all(&p),
-                Ok(m) if !*is_dir && m.is_file() => std::fs::remove_file(&p),
+                Ok(m) if *is_dir && m.is_dir() => self.remove_dir(&p),
+                Ok(m) if !*is_dir && m.is_file() => {
+                    std::fs::remove_file(&p).map_err(|e| TreeError::io(&p, e))
+                }
                 Ok(_) => return kept(format!("{name} beside src is not the bridge's")),
                 Err(_) => continue,
-            }
-            .map_err(|e| TreeError::io(&p, e))?;
+            }?;
         }
         let key = hgl_ai_proto::tree_key(&self.host, &f.seat, &f.task(), f.review);
         Ok(Clean::Removed(
