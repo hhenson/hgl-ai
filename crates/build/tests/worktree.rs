@@ -551,11 +551,6 @@ fn production_snapshot_stages_the_worktree_without_changing_it() {
     assert_eq!(worktree_fingerprint(&rig.seat), files_before);
 }
 
-fn become_unprivileged(uid: u32, command: &mut Command) {
-    use std::os::unix::process::CommandExt as _;
-    command.gid(uid).uid(uid);
-}
-
 /// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
 /// `two_uid_namespace.py`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
 /// and the still-running seat then proves its HEAD, refs, index and files are unchanged.
@@ -648,9 +643,12 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
     std::fs::create_dir(root.join("work")).unwrap();
     std::fs::set_permissions(root.join("work"), std::fs::Permissions::from_mode(0o777)).unwrap();
     let test = std::env::current_exe().unwrap();
-    let command = |role: &str| {
-        let mut c = Command::new(&test);
-        c.args(["--exact", name, "--nocapture"])
+    let command = |role: &str, uid: u32| {
+        let mut c = Command::new("chroot");
+        c.arg(format!("--userspec={uid}:{uid}"))
+            .arg("/")
+            .arg(&test)
+            .args(["--exact", name, "--nocapture"])
             .env(ROLE, role)
             .env(ROOT, &root)
             .stdin(std::process::Stdio::piped())
@@ -658,9 +656,7 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
             .stderr(std::process::Stdio::piped());
         c
     };
-    let mut seat = command("seat");
-    become_unprivileged(1000, &mut seat);
-    let mut seat = seat.spawn().unwrap();
+    let mut seat = command("seat", 1000).spawn().unwrap();
     let mut stdout = std::io::BufReader::new(seat.stdout.take().unwrap());
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
@@ -672,9 +668,8 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
     let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
     assert_eq!(std::fs::metadata(&source).unwrap().uid(), 1000);
 
-    let mut builder = command("builder");
+    let mut builder = command("builder", 1001);
     builder.env(HEAD, &snapshot);
-    become_unprivileged(1001, &mut builder);
     let built = builder.output().unwrap();
     seat.stdin.as_mut().unwrap().write_all(b"go").unwrap();
     let seated = seat.wait_with_output().unwrap();
