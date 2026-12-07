@@ -1,0 +1,465 @@
+//! A worktree job's checkout (hgl-ai#1321): the local executor fetches a commit object that
+//! is on no branch and not on `origin` from a host-local git directory or bundle into the
+//! change's build slot, and leaves the requester's worktree, index and branches as they
+//! were. Real git processes: integration tier only (hgl-ai#305).
+
+#![cfg(feature = "integration-tests")]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use hgl_ai_build::exec::local::Local;
+use hgl_ai_build::exec::{Checkout, Executor, Prep};
+use hgl_ai_tree::Git;
+
+fn git_env(dir: &Path, env: &[(&str, &Path)], args: &[&str]) -> String {
+    let mut c = Command::new("git");
+    c.args([
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+    ])
+    .args(args)
+    .current_dir(dir);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    git_env(dir, &[], args)
+}
+
+/// Every file under `dir` with its size, modification time and content: what a read-only
+/// fetch must leave as it found it.
+fn fingerprint(dir: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            let rel = e.path().strip_prefix(base).unwrap().to_path_buf();
+            if m.is_dir() {
+                walk(base, &e.path(), out);
+            } else {
+                let body = std::fs::read(e.path()).unwrap();
+                out.insert(rel, (m.len(), m.modified().unwrap(), body));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// A commit of `seat`'s worktree as it stands (tracked, changed and new files), made with
+/// a private index and no ref: no branch moves, and the real index is not read or written.
+fn snapshot(seat: &Path, private_index: &Path) -> String {
+    let env: &[(&str, &Path)] = &[("GIT_INDEX_FILE", private_index)];
+    git_env(seat, env, &["read-tree", "HEAD"]);
+    git_env(seat, env, &["add", "-A"]);
+    let tree = git_env(seat, env, &["write-tree"]);
+    git(
+        seat,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            "HEAD",
+            "-m",
+            "worktree snapshot",
+        ],
+    )
+}
+
+struct Rig {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    origin: PathBuf,
+    seat: PathBuf,
+    ex: Local,
+}
+
+impl Rig {
+    /// A pushed `main` of two files, and a seat's clone of it with a changed file, a new
+    /// file and a staged change that no commit has.
+    fn new() -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let origin = root.join("origin.git");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "--bare", "-b", "main"]);
+        git(
+            &root,
+            &["clone", "--quiet", origin.to_str().unwrap(), "seat"],
+        );
+        let seat = root.join("seat");
+        git(&seat, &["checkout", "--quiet", "-b", "main"]);
+        std::fs::write(seat.join("keep.txt"), "kept\n").unwrap();
+        std::fs::write(seat.join("edit.txt"), "pushed\n").unwrap();
+        git(&seat, &["add", "."]);
+        git(&seat, &["commit", "--quiet", "-m", "pushed"]);
+        git(&seat, &["push", "--quiet", "origin", "main"]);
+        std::fs::write(seat.join("edit.txt"), "edited, not committed\n").unwrap();
+        std::fs::write(seat.join("new.txt"), "new, untracked\n").unwrap();
+        std::fs::write(seat.join("staged.txt"), "staged\n").unwrap();
+        git(&seat, &["add", "staged.txt"]);
+        let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+        Rig {
+            _tmp: tmp,
+            root,
+            origin,
+            seat,
+            ex,
+        }
+    }
+
+    /// The builder as another OS user: git there treats every repository the builder does
+    /// not own as foreign (`GIT_TEST_ASSUME_DIFFERENT_OWNER`), the seat's among them, and
+    /// trusts only its own tree (`safe.directory`), as a builder user's global config does.
+    /// The seat itself still reads its repository as its own.
+    fn foreign(mut self) -> Rig {
+        let config = self.root.join("builder-gitconfig");
+        let builder = self.root.join("builder");
+        std::fs::write(
+            &config,
+            format!("[safe]\n\tdirectory = {}/*\n", builder.display()),
+        )
+        .unwrap();
+        let git = Git {
+            program: "git".into(),
+            env: vec![
+                ("GIT_TEST_ASSUME_DIFFERENT_OWNER".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), config.into_os_string()),
+            ],
+        };
+        self.ex = Local::new(builder, BTreeMap::new(), git);
+        self
+    }
+
+    /// Proof that the seat's repository is foreign to the builder's git: it will not even
+    /// run `status` in it.
+    fn assert_foreign(&self) {
+        let o = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.seat)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_CONFIG_GLOBAL", self.root.join("builder-gitconfig"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && err.contains("dubious ownership"),
+            "{err}"
+        );
+    }
+
+    /// A bundle of `snap` in a directory of its own, made in a copy of the seat's
+    /// repository, so no ref of the seat's own moves.
+    fn bundle(&self, snap: &str) -> PathBuf {
+        let copy = self.root.join("copy.git");
+        git(
+            &self.root,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                self.seat.to_str().unwrap(),
+                "copy.git",
+            ],
+        );
+        git(
+            &copy,
+            &[
+                "fetch",
+                "--quiet",
+                self.seat.join(".git").to_str().unwrap(),
+                snap,
+            ],
+        );
+        git(&copy, &["update-ref", "refs/hgl/snapshot", snap]);
+        let bundles = self.root.join("bundles");
+        std::fs::create_dir(&bundles).unwrap();
+        let bundle = bundles.join("snapshot.bundle");
+        git(
+            &copy,
+            &[
+                "bundle",
+                "create",
+                bundle.to_str().unwrap(),
+                "refs/hgl/snapshot",
+            ],
+        );
+        bundle
+    }
+
+    fn checkout(&self, head: &str, source: Option<&Path>) -> Checkout {
+        Checkout {
+            train_base: Vec::new(),
+            id: "20261207-120000-000001".into(),
+            repo: "demo".into(),
+            url: self.origin.display().to_string(),
+            head: head.into(),
+            base: None,
+            issue: 7,
+            shell: false,
+            slot: Some(
+                self.root
+                    .join("builder/slots/demo-pr7")
+                    .display()
+                    .to_string(),
+            ),
+            worktree: source.map(|p| p.display().to_string()),
+        }
+    }
+
+    /// The seat's state a worktree build must not change.
+    fn seat_state(&self) -> (String, String, String, String, Vec<u8>) {
+        (
+            git(&self.seat, &["rev-parse", "HEAD"]),
+            git(&self.seat, &["for-each-ref"]),
+            git(
+                &self.seat,
+                &["status", "--porcelain=v1", "--untracked-files=all"],
+            ),
+            git(&self.seat, &["stash", "list"]),
+            std::fs::read(self.seat.join(".git/index")).unwrap(),
+        )
+    }
+}
+
+/// Restore write access so the temporary directory can go.
+struct Writable(PathBuf);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        let _ = Command::new("chmod")
+            .args(["-R", "u+w"])
+            .arg(&self.0)
+            .status();
+    }
+}
+
+fn read_only(path: &Path) -> Writable {
+    assert!(
+        Command::new("chmod")
+            .args(["-R", "a-w"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    Writable(path.to_path_buf())
+}
+
+/// The commit of a worktree that no branch and no `origin` has is checked out into the
+/// change's slot from the seat's git directory, read-only; the seat's HEAD, refs, index,
+/// stash, working tree and git directory are as they were.
+#[test]
+fn an_unpushed_snapshot_is_checked_out_from_a_read_only_git_directory() {
+    let rig = Rig::new();
+    let snap = snapshot(&rig.seat, &rig.root.join("private-index"));
+    let before = rig.seat_state();
+    assert!(
+        before.2.contains("edit.txt") && before.2.contains("new.txt"),
+        "{before:?}"
+    );
+    let tree_before = fingerprint(&rig.seat);
+    let source = rig.seat.join(".git");
+    let guard = read_only(&source);
+    // The object is on no branch of the seat or of origin.
+    assert!(
+        !Command::new("git")
+            .args(["cat-file", "-e", &snap])
+            .current_dir(&rig.origin)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(git(&rig.seat, &["branch", "--contains", &snap]), "");
+
+    let ws = rig.ex.prepare(&rig.checkout(&snap, Some(&source))).unwrap();
+    assert!(ws.slot);
+    let src = Path::new(&ws.src);
+    assert_eq!(
+        std::fs::read_to_string(src.join("edit.txt")).unwrap(),
+        "edited, not committed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("new.txt")).unwrap(),
+        "new, untracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.join("staged.txt")).unwrap(),
+        "staged\n"
+    );
+    assert_eq!(git(src, &["rev-parse", "HEAD"]), snap);
+    // Fetched by object name only: no ref, and no FETCH_HEAD line, names it in the clone.
+    let clone = rig.root.join("builder/clones/demo");
+    let fetched = std::fs::read_to_string(clone.join("FETCH_HEAD")).unwrap_or_default();
+    assert!(!fetched.contains(&snap), "{fetched}");
+    assert!(!git(&clone, &["for-each-ref"]).contains(&snap));
+    assert_eq!(git(&rig.origin, &["for-each-ref"]).lines().count(), 1);
+    drop(guard);
+    // Before anything else reads the seat: `git status` itself refreshes its index.
+    let tree_after = fingerprint(&rig.seat);
+    let changed: Vec<_> = tree_before
+        .keys()
+        .chain(tree_after.keys())
+        .filter(|k| tree_before.get(*k) != tree_after.get(*k))
+        .collect();
+    assert!(changed.is_empty(), "files of the seat changed: {changed:?}");
+    assert_eq!(
+        rig.seat_state(),
+        before,
+        "HEAD, refs, status, stash and index"
+    );
+    rig.ex.cleanup(&ws).unwrap();
+}
+
+/// A second snapshot of the same change is checked out over the first in place: a file it
+/// did not change keeps its time, so Cargo and CMake rebuild only what changed.
+#[test]
+fn the_next_snapshot_of_a_change_updates_the_slot_in_place() {
+    let rig = Rig::new();
+    let first = snapshot(&rig.seat, &rig.root.join("private-index"));
+    let source = rig.seat.join(".git");
+    let ws = rig
+        .ex
+        .prepare(&rig.checkout(&first, Some(&source)))
+        .unwrap();
+    let kept = Path::new(&ws.src).join("keep.txt");
+    let kept_time = std::fs::metadata(&kept).unwrap().modified().unwrap();
+    rig.ex.cleanup(&ws).unwrap();
+    std::fs::write(rig.seat.join("edit.txt"), "edited again\n").unwrap();
+    let second = snapshot(&rig.seat, &rig.root.join("private-index"));
+    assert_ne!(first, second);
+    let ws = rig
+        .ex
+        .prepare(&rig.checkout(&second, Some(&source)))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&ws.src).join("edit.txt")).unwrap(),
+        "edited again\n"
+    );
+    assert_eq!(git(Path::new(&ws.src), &["rev-parse", "HEAD"]), second);
+    assert_eq!(
+        std::fs::metadata(&kept).unwrap().modified().unwrap(),
+        kept_time
+    );
+    rig.ex.cleanup(&ws).unwrap();
+}
+
+/// A bundle is read as a file: a builder of another OS user needs no ownership of it, only
+/// to read it. Unwritable here, it still gives the commit.
+#[test]
+fn an_unpushed_snapshot_is_checked_out_from_a_read_only_bundle() {
+    let rig = Rig::new();
+    let snap = snapshot(&rig.seat, &rig.root.join("private-index"));
+    let bundle = rig.bundle(&snap);
+    let before = rig.seat_state();
+    let guard = read_only(bundle.parent().unwrap());
+    let ws = rig.ex.prepare(&rig.checkout(&snap, Some(&bundle))).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&ws.src).join("new.txt")).unwrap(),
+        "new, untracked\n"
+    );
+    assert_eq!(git(Path::new(&ws.src), &["rev-parse", "HEAD"]), snap);
+    drop(guard);
+    assert_eq!(rig.seat_state(), before);
+    rig.ex.cleanup(&ws).unwrap();
+}
+
+/// The builder as a different OS user (hgl-ai#1321): git there sees the seat's repository
+/// and the bundle's directory as foreign, and trusts only its own tree. Both transports
+/// still give the commit, read-only, and the seat's HEAD, refs, index, stash and files are
+/// as they were. (Git's ownership model is simulated; a second real OS user is not.)
+#[test]
+fn a_builder_of_another_owner_reads_a_snapshot_read_only() {
+    let rig = Rig::new().foreign();
+    rig.assert_foreign();
+    let snap = snapshot(&rig.seat, &rig.root.join("private-index"));
+    let bundle = rig.bundle(&snap);
+    let before = rig.seat_state();
+    let tree_before = fingerprint(&rig.seat);
+    let bundles_before = fingerprint(bundle.parent().unwrap());
+    let git_dir = rig.seat.join(".git");
+    let guards = [read_only(&git_dir), read_only(bundle.parent().unwrap())];
+    for source in [&git_dir, &bundle] {
+        let ws = rig.ex.prepare(&rig.checkout(&snap, Some(source))).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&ws.src).join("edit.txt")).unwrap(),
+            "edited, not committed\n",
+            "{source:?}"
+        );
+        assert_eq!(git(Path::new(&ws.src), &["rev-parse", "HEAD"]), snap);
+        rig.ex.cleanup(&ws).unwrap();
+    }
+    drop(guards);
+    assert_eq!(fingerprint(&rig.seat), tree_before, "files of the seat");
+    assert_eq!(fingerprint(bundle.parent().unwrap()), bundles_before);
+    assert_eq!(rig.seat_state(), before);
+}
+
+/// What a worktree job's source may not be, and what git may not be made to do with it:
+/// every refusal is a build that did not run, before anything is fetched or run.
+#[test]
+fn a_worktree_source_that_cannot_be_trusted_is_not_run() {
+    let rig = Rig::new();
+    let snap = snapshot(&rig.seat, &rig.root.join("private-index"));
+    let pwned = rig.root.join("pwned");
+    let not_run = |c: Checkout| match rig.ex.prepare(&c) {
+        Err(Prep::NotRun(m)) => m,
+        other => panic!("{:?}", other.map(|w| w.src)),
+    };
+    let with = |s: &str| Checkout {
+        worktree: Some(s.to_string()),
+        ..rig.checkout(&snap, None)
+    };
+    // Option injection and git's other transports: never an absolute host path.
+    for s in [
+        format!("--upload-pack=touch {}", pwned.display()),
+        format!("ext::sh -c touch% {}", pwned.display()),
+        "file:///etc/passwd".to_string(),
+        "relative/.git".to_string(),
+        format!("{}/../seat/.git", rig.root.display()),
+    ] {
+        not_run(with(&s));
+    }
+    // A link to the seat's repository, at the end of the path and on the way.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(rig.seat.join(".git"), rig.root.join("link.git")).unwrap();
+        symlink(&rig.seat, rig.root.join("via")).unwrap();
+        for s in [rig.root.join("link.git"), rig.root.join("via/.git")] {
+            let m = not_run(with(&s.display().to_string()));
+            assert!(m.contains("link"), "{m}");
+        }
+    }
+    // A repository that does not hold the commit, and a commit nobody has.
+    let other = rig.root.join("other");
+    git(
+        &rig.root,
+        &["clone", "--quiet", rig.origin.to_str().unwrap(), "other"],
+    );
+    let m = not_run(rig.checkout(&snap, Some(&other.join(".git"))));
+    assert!(m.contains("is not in its source"), "{m}");
+    let m = not_run(rig.checkout(&"0".repeat(40), Some(&rig.seat.join(".git"))));
+    assert!(m.contains("is not in its source"), "{m}");
+    // A worktree job names its source: without one, a commit that is not on origin is as
+    // missing as it always was.
+    let m = not_run(rig.checkout(&snap, None));
+    assert!(m.contains("not on origin"), "{m}");
+    assert!(!pwned.exists());
+}

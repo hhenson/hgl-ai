@@ -42,6 +42,10 @@ pub struct Meta {
     pub recipe_rev: Option<u64>,
     /// A builder job's start, warm or cold (hgl-ai#1065).
     pub slot: Option<hgl_ai_proto::build::SlotUse>,
+    /// A worktree build (hgl-ai#1321): a snapshot of a role's worktree, no verdict.
+    pub worktree: bool,
+    /// The job's wait before it started, in milliseconds (hgl-ai#1321).
+    pub queued_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +70,8 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
     Summary {
         builder_job: meta.builder_job,
         slot: meta.slot,
+        worktree: meta.worktree,
+        queued_ms: meta.queued_ms,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -74,7 +80,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         head: meta.head.clone(),
         base: meta.base.clone(),
         base_sha: meta.base_sha.clone(),
-        dirty: meta.dirty,
+        dirty: meta.dirty || meta.worktree,
         host: meta.host.clone(),
         platform: exec.platform(),
         executor: exec.kind().to_string(),

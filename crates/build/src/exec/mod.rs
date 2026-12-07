@@ -101,6 +101,9 @@ pub struct Checkout {
     /// The build slot to check out in (hgl-ai#1064): its directory, whose checkout is
     /// updated in place, so that only the files that differ get a new time.
     pub slot: Option<String>,
+    /// A worktree build (hgl-ai#1321): where `head`, a commit object that is on no branch
+    /// and not on `origin`, is read from on this host (a git directory or a bundle).
+    pub worktree: Option<String>,
 }
 
 /// Where a build runs: paths on the executor's host (`/`-separated).
@@ -312,6 +315,13 @@ pub(crate) trait HostOps: Executor {
     fn is_dir(&self, path: &str) -> Result<bool, HostError>;
     fn mkdirs(&self, path: &str) -> Result<(), HostError>;
     fn remove(&self, path: &str) -> Result<(), HostError>;
+    /// Check a worktree job's host-local `source` and return what git is handed to read the
+    /// commit object from. Only a local executor has one.
+    fn worktree_source(&self, _source: &str) -> Result<String, HostError> {
+        Err(HostError::Failed(
+            "a worktree build reads a host-local source; this executor has none".into(),
+        ))
+    }
 }
 
 const MERGE_IDENTITY: [&str; 6] = [
@@ -441,6 +451,11 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
                 .ok,
         )
     };
+    if !has(&c.head)?
+        && let Some(source) = &c.worktree
+    {
+        fetch_worktree(h, &clone, source, &c.head)?;
+    }
     if !has(&c.head)? && c.issue > 0 {
         let r = format!("+refs/pull/{0}/head:refs/remotes/origin/pr/{0}", c.issue);
         h.git(&clone, &["fetch", "--quiet", "origin", &r])?;
@@ -557,6 +572,46 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
         }
     }
     Ok(ws)
+}
+
+/// Fetch the worktree job's commit object `head` into the shared `clone` from the host-local
+/// `source` (a git directory or a bundle, checked by [`HostOps::worktree_source`]). Git only
+/// reads the source: it writes no ref, no `FETCH_HEAD` and nothing in the requester's
+/// worktree, index or branches, and takes no option from the path (it follows `--`). Only
+/// the `file` transport is allowed, so no path is read as a remote or a helper. A builder of
+/// another OS user needs only read access to the source, a git directory or a bundle: the
+/// fetch runs `upload-pack`, which does not apply the ownership check of `safe.directory`
+/// (tested with a simulated foreign owner).
+fn fetch_worktree(h: &dyn HostOps, clone: &str, source: &str, head: &str) -> Result<(), Prep> {
+    let path = h.worktree_source(source)?;
+    let o = h.git(
+        clone,
+        &[
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--",
+            &path,
+            head,
+        ],
+    )?;
+    let has = h
+        .git(clone, &["cat-file", "-e", &format!("{head}^{{commit}}")])?
+        .ok;
+    if !o.ok || !has {
+        return Err(Prep::NotRun(format!(
+            "worktree commit {} is not in its source: {}",
+            &head[..head.len().min(12)],
+            first_line(&o.stderr)
+        )));
+    }
+    Ok(())
 }
 
 /// Move a slot's existing checkout to `start` (the first of `next`, the commits the

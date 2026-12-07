@@ -33,6 +33,8 @@ async fn setup(tag: &str) -> (Hub, Bus, BuildJob) {
         recipe_rev: None,
         keep_going: false,
         cold: false,
+        worktree: false,
+        source: None,
         verdict: None,
         full: false,
         notify: None,

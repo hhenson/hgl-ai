@@ -12,7 +12,7 @@ pub(crate) use git::{push_owner_tag, resolved_git_url};
 mod publish;
 mod version_port;
 pub(crate) use execute::allowed_bump_author;
-pub use execute::{Execution, Report, execute};
+pub use execute::{Execution, Hooks, LandingProgress, Report, execute};
 #[cfg(test)]
 pub(crate) use files::version_only;
 pub use version_port::GhVersionPort;
@@ -148,10 +148,12 @@ pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
 
 /// The admin-written bump journal binds the tool's PR to the head and base it prepared.
 /// A branch name, tier label or request from the landing client cannot supply that proof.
-pub(crate) async fn recorded_landing(
+pub async fn recorded_landing(
     bus: &hgl_ai_bus::Bus,
     repo: &str,
-    pr: &crate::gate::Pr,
+    pr: u64,
+    head: &str,
+    branch: &str,
     main: &str,
 ) -> Result<bool> {
     #[derive(Deserialize)]
@@ -168,10 +170,10 @@ pub(crate) async fn recorded_landing(
     let intent = entry.and_then(|e| serde_json::from_slice::<Intent>(&e.value).ok());
     Ok(intent.is_some_and(|i| {
         !i.done
-            && i.pr == Some(pr.number)
-            && i.head.as_deref() == Some(pr.head.as_str())
+            && i.pr == Some(pr)
+            && i.head.as_deref() == Some(head)
             && i.base == main
-            && pr.branch == format!("release-bump/{}/{}/{}", i.name, i.next, i.base)
+            && branch == format!("release-bump/{}/{}/{}", i.name, i.next, i.base)
     }))
 }
 

@@ -432,6 +432,29 @@ pub fn ready_signers(comments: &[Comment]) -> Vec<String> {
     out
 }
 
+/// Review-bot implementation backed by the Codex review comment format.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodexBot;
+
+impl crate::tap::ReviewBot for CodexBot {
+    fn review_of(&self, comments: &[Comment], bot_login: &str, sha: &str) -> Option<bool> {
+        let v = BotView::of(bot_login, comments, &[]);
+        if v.clean_on(sha) {
+            return Some(true);
+        }
+        let findings = v
+            .comments
+            .iter()
+            .flat_map(|c| state_records(&c.body))
+            .any(|r| r.commit_sha.as_deref() == Some(sha) && r.has_any_findings == Some(true));
+        if findings { Some(false) } else { None }
+    }
+
+    fn request_phrase(&self) -> &'static str {
+        REQUEST
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,5 +739,42 @@ mod tests {
         assert!(!is_note_author("fleet-bot-2", &fleet));
         assert!(!is_note_author("", &fleet));
         assert!(!is_note_author("fleet-bot", &[]));
+    }
+
+    #[test]
+    fn review_before_the_bottle() {
+        use crate::tap::ReviewBot as _;
+
+        let c: Vec<Comment> = json("comments-clean.json")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Comment::from_rest)
+            .collect();
+        let bot = "chatgpt-codex-connector";
+        assert_eq!(
+            CodexBot.review_of(&c, bot, "1f461fa77bba922fe81383df4c475feb58b7c233"),
+            Some(true)
+        );
+        assert_eq!(CodexBot.review_of(&c, bot, &"0".repeat(40)), None);
+        let f: Vec<Comment> = json("comments-running.json")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Comment::from_rest)
+            .collect();
+        assert_eq!(
+            CodexBot.review_of(&f, bot, "9a8b7c6d5e4f30211203f4e5d6c7b8a9a0b1c2d3"),
+            None
+        );
+        let mut g = f.clone();
+        g[1].body = g[1]
+            .body
+            .replace("\"has_any_findings\":null", "\"has_any_findings\":true");
+        assert_eq!(
+            CodexBot.review_of(&g, bot, "9a8b7c6d5e4f30211203f4e5d6c7b8a9a0b1c2d3"),
+            Some(false)
+        );
+        assert_eq!(CodexBot.request_phrase(), REQUEST);
     }
 }
