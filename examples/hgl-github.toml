@@ -203,7 +203,7 @@ tier3_paths = [
   "crates/gh/src/gate.rs", "crates/gh/src/land.rs", "crates/gh/src/merge.rs",
   "crates/gh/src/lock.rs", "crates/gh/src/verdict.rs", "crates/gh/src/coord.rs",
   "crates/gh/src/state.rs", "crates/gh/src/store.rs", "crates/gh/src/pins.rs",
-  "crates/gh/src/release.rs", "crates/gh/src/tap.rs", "crates/console/src/auth.rs",
+  "crates/release/src/release.rs", "crates/release/src/tap.rs", "crates/console/src/auth.rs",
   "crates/console/src/jwt.rs", "crates/console/src/api.rs", "crates/owner/",
   "crates/install/src/token.rs", "crates/install/src/users.rs", "crates/install/src/users/",
   "crates/install/src/nats.rs", "crates/install/src/hub.rs", "crates/bus/src/cred.rs",

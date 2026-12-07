@@ -28,7 +28,8 @@ no GitHub or git library.
 | `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, usage scheduling, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus`, `forge` |
 | `forge` | Forge port (`Forge`, `ForgeWrite`, release-back ports), shared HTTP and paging layer (`http`), GitHub and Forgejo providers, `gh` runner (`exec`), request ledger (`meter`), landing guard (`guard`), shared `Settings` and `Error`. | `proto`, `config`, `bus`, `usage` |
-| `gh` | Coordinator service, merge gate, landing, pin sync, release watch, tap release; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus`, `forge`, `build`, `owner` |
+| `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew tap formula and bottle flows. | `proto`, `config`, `bus`, `forge`, `owner` |
+| `gh` | Coordinator service, merge gate, landing, pin sync; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus`, `forge`, `release`, `build`, `owner` |
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
 | `usage` | Runtime usage sources, account fingerprints and the `usage show` table (PROTO-23). | `proto` |
@@ -2079,7 +2080,7 @@ duplicate pushes.
     and the train's `pending` make a restarted bridge finish it once, as today.
   - `release watch` may be detached (`--detach`, then `gh wait ID`) and then
     outlives its turn. Today its deadline is in memory and its result goes to its
-    caller (crates/gh/src/release.rs), so it gets a record. Before the command is
+    caller (crates/release/src/release.rs), so it gets a record. Before the command is
     answered the bridge writes `op.<user>.<id>` as `started`, with the repository,
     the commit, the deadline as an absolute time and its own instance as runner,
     and adds the id to `run.<user>`, the list of that user's running actions.
