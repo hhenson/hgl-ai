@@ -145,6 +145,9 @@ impl Launcher {
             match &record.container {
                 Container::Slice { .. } | Container::Scope { .. } => {
                     let (slice, unit) = cgroup_of(&record.container);
+                    // A command still starting is not in its cgroup yet: what carries its
+                    // nonce goes first, so an absent cgroup proves it empty.
+                    s.killed += container::kill_carriers(&record.nonce);
                     let members = container::members(slice, unit).map_or(0, |m| m.len());
                     let (empty, _) = container::empty(slice, unit, GRACE);
                     if unit.is_none() {
@@ -345,14 +348,7 @@ impl Launch {
     ) -> StepRun {
         let started = Instant::now();
         let before = children_cpu();
-        let cmd = self.tag(cmd);
-        let child = self
-            .contain(CapCommand::new(spec, &cmd))
-            .stdin(Stdio::null())
-            .stdout(stdout)
-            .stderr(stderr)
-            .spawn();
-        let child = match child {
+        let child = match self.spawn(cmd, spec, stdout, stderr) {
             Ok(c) => c,
             Err(e) => {
                 self.ended();
@@ -360,7 +356,6 @@ impl Launch {
                 return r;
             }
         };
-        self.started(child.id());
         let stopper = child.stopper();
         let _hook = cancel.hook(move || stopper.stop());
         match child.wait() {
@@ -398,22 +393,14 @@ impl Launch {
                     .output()
             });
         }
-        let cmd = self.tag(cmd);
         let spec = CapSpec::new(CAPTURE_MEM).with_address_limit(false);
-        let child = self
-            .contain(CapCommand::new(spec, &cmd))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match child {
+        let mut child = match self.spawn(cmd, spec, Stdio::piped(), Stdio::piped()) {
             Ok(c) => c,
             Err(e) => {
                 self.ended();
                 return Err(e);
             }
         };
-        self.started(child.id());
         let read = |s: Option<Box<dyn io::Read + Send>>| {
             std::thread::spawn(move || {
                 let mut out = Vec::new();
@@ -431,6 +418,26 @@ impl Launch {
         let o = waited?;
         let stdout = stdout.join().unwrap_or_default();
         let stderr = stderr.join().unwrap_or_default();
+        // The launcher's failure, or a limit, is not the command's answer: a caller that
+        // reads an exit code as a negative query must not see one (hgl-ai#778 r3 F4).
+        let program = Path::new(cmd.get_program()).display().to_string();
+        if !o.started {
+            return Err(io::Error::other(format!(
+                "{program} did not start: {}",
+                o.report(&spec).join("; ")
+            )));
+        }
+        if o.memory_limit || o.time_limit || o.stopped {
+            let why = o.report(&spec);
+            return Err(io::Error::other(format!(
+                "{program} was stopped{}",
+                if why.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", why.join("; "))
+                }
+            )));
+        }
         // The status as an exit code: a signal's death is 128 and its number, as the cap
         // reports it.
         use std::os::unix::process::ExitStatusExt as _;
@@ -459,19 +466,62 @@ impl Launch {
         }
     }
 
-    /// The command started as process `pid`: a session is named by its leader.
-    fn started(&mut self, pid: u32) {
-        if let Some((held, _)) = &mut self.recorded
-            && matches!(held.record().container, Container::Session { .. })
-            && let Err(e) = held.set_container(Container::Session {
+    /// Start `cmd`, tagged, in its container. A session's leader starts as a gate that
+    /// waits on its stdin: its session and identity are recorded, whole, before the gate
+    /// lets the command run, and a gate whose owner died first exits without running it
+    /// (hgl-ai#778 r3 F3). Its stdin is then `/dev/null`, as every recorded command's.
+    fn spawn(
+        &mut self,
+        cmd: &Command,
+        spec: CapSpec,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> io::Result<hgl_ai_cap::CapChild> {
+        let tagged = self.tag(cmd);
+        let session = matches!(
+            &self.recorded,
+            Some((held, _)) if matches!(held.record().container, Container::Session { .. })
+        );
+        if !session {
+            return self
+                .contain(CapCommand::new(spec, &tagged))
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn();
+        }
+        let (reader, mut writer) = std::io::pipe()?;
+        let child = self
+            .contain(CapCommand::new(spec, &gate(&tagged)))
+            .stdin(reader)
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn()?;
+        let pid = child.id();
+        let recorded = match &mut self.recorded {
+            Some((held, _)) => held.set_container(Container::Session {
                 sid: Some(pid),
-                // Read now, while the child cannot have been reaped.
+                // The gate cannot have exited: it waits for this process.
                 leader: hgl_ai_cap::procs::Process::open(pid)
                     .and_then(|p| p.start_token())
                     .ok(),
-            })
-        {
-            tracing::warn!("recording the session of {}: {e}", held.record().what);
+            }),
+            None => Ok(()),
+        };
+        let released = recorded.and_then(|()| {
+            use std::io::Write as _;
+            writer.write_all(b"go\n")
+        });
+        drop(writer);
+        match released {
+            Ok(()) => Ok(child),
+            Err(e) => {
+                // Not released: the gate reads end of file and exits.
+                let _ = child.wait();
+                Err(io::Error::other(format!(
+                    "recording the command's session: {e}"
+                )))
+            }
         }
     }
 
@@ -525,6 +575,31 @@ impl Drop for Launch {
             tracing::warn!("removing an unused record: {e}");
         }
     }
+}
+
+/// What a session's leader runs first: it waits for its owner's word on stdin, then
+/// becomes the command; on end of file (the owner gone) it runs nothing.
+const GATE: &str =
+    r#"IFS= read -r go || exit 125; [ "$go" = go ] || exit 125; exec "$@" </dev/null"#;
+
+/// `cmd` behind [`GATE`]: the same program, arguments, environment and directory.
+fn gate(cmd: &Command) -> Command {
+    let mut g = Command::new("/bin/sh");
+    g.arg("-c")
+        .arg(GATE)
+        .arg("hgl-ai-gate")
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => g.env(k, v),
+            None => g.env_remove(k),
+        };
+    }
+    if let Some(d) = cmd.get_current_dir() {
+        g.current_dir(d);
+    }
+    g
 }
 
 /// A program exec'd while it is open for writing fails with ETXTBSY before it runs

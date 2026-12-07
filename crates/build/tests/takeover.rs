@@ -298,8 +298,9 @@ fn a_session_successor_replaces_the_root_a_hidden_worker_writes() {
     assert!(alive(pid), "a worker that left the session is not found");
     assert_eq!(record_files(&root), 0);
 
-    // The start's order: takeover, cleanup (the former generation goes as a whole),
-    // then the job.
+    // The former holder is gone. The start's order: takeover, cleanup (the former
+    // generation goes as a whole), then the job.
+    drop(local);
     let successor = lane(&root, Method::Rlimit);
     let t = successor.take_over().unwrap();
     assert!(t.replaced, "{t:?}");
@@ -561,6 +562,7 @@ fn a_takeover_during_a_toolchain_install_provisions_another_root() {
         interrupted.toolchain_dir().unwrap(),
         interrupted.fetch_dir().unwrap(),
     );
+    drop(interrupted);
     assert!(
         !old_toolchain.join("settings.toml").exists(),
         "the interrupted root has no default"
@@ -769,5 +771,85 @@ fn a_session_commands_left_worker_is_killed_before_its_leader_is_reaped() {
     assert_eq!(r.exit, Some(0), "{r:?}");
     let pid = pid_in(&worker);
     assert!(!alive(pid), "the worker left in the session is killed");
+    assert_eq!(record_files(&root), 0);
+}
+
+/// hgl-ai#778 r3 F3: a session command's record is complete, its session and leader
+/// named, before the command runs its first instruction: the gate lets it run only
+/// once its owner has recorded them.
+#[test]
+fn a_session_command_runs_only_once_its_session_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let local = lane(&root, Method::Rlimit);
+    let ws = job(&local, "20261207-000000-000010");
+    let seen = dir.path().join("seen.json");
+    let script = format!(
+        "cat '{}/records/'\"$HGL_AI_RECORD\"'.json' > '{}'; echo $$ >> '{}.pid'",
+        root.display(),
+        seen.display(),
+        seen.display()
+    );
+    let r = local.run_step(
+        &ws,
+        &step(&script),
+        &dir.path().join("step.log"),
+        &Cancel::default(),
+    );
+    assert_eq!(r.exit, Some(0), "{r:?}");
+    let record: Record = serde_json::from_slice(&std::fs::read(&seen).unwrap()).unwrap();
+    let pid: u32 = std::fs::read_to_string(format!("{}.pid", seen.display()))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    match record.container {
+        Container::Session { sid, leader } => {
+            assert_eq!(
+                sid,
+                Some(pid),
+                "the step is its session's leader, as recorded"
+            );
+            assert!(leader.is_some(), "{record:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// hgl-ai#778 r3 F3, Linux: a former holder's command still starting (a `systemd-run`
+/// before its scope exists) carries the record's nonce: the takeover kills it before it
+/// trusts the absent cgroup, so nothing of it runs in the kept roots.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_command_still_starting_is_killed_before_its_absent_cgroup_is_trusted() {
+    proving();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (unit, slice) = hgl_ai_cap::container::record_scope(nonce);
+    let records = Records::new(root.join("records"));
+    drop(
+        records
+            .create(Record {
+                nonce: nonce.into(),
+                what: "git".into(),
+                owner: 1,
+                container: Container::Scope { unit, slice },
+                roots: vec![root.join("clone.1").display().to_string()],
+            })
+            .unwrap(),
+    );
+    let mut starting = Command::new("sleep")
+        .arg("600")
+        .env(hgl_ai_cap::container::NONCE_ENV, nonce)
+        .spawn()
+        .unwrap();
+    let t = lane(&root, Method::Scope).take_over().unwrap();
+    assert!(t.killed >= 1, "{t:?}");
+    assert!(
+        !t.replaced,
+        "proven empty once nothing of it is left: {t:?}"
+    );
+    let _ = starting.wait();
     assert_eq!(record_files(&root), 0);
 }

@@ -142,6 +142,43 @@ pub fn stop_slice(name: &str) {
     }
 }
 
+/// The processes that carry the recorded command's nonce in their environment: its,
+/// wherever they are (the nonce is random and only its descendants have it). None on
+/// macOS, which shows no other process's environment.
+pub fn nonce_carriers(nonce: &str) -> Vec<Process> {
+    if !valid_nonce(nonce) {
+        return Vec::new();
+    }
+    let me = std::process::id();
+    procs::list()
+        .into_iter()
+        .filter(|p| p.pid != me && !p.zombie)
+        .filter_map(|p| Process::open(p.pid).ok())
+        .filter(|h| h.carries(NONCE_ENV, nonce).unwrap_or(false))
+        .collect()
+}
+
+/// KILL to every [`nonce_carriers`] until none is left (bounded). How many were
+/// signalled. At a takeover this reaches a command still starting: a `systemd-run`
+/// whose scope does not exist yet carries the nonce and has run nothing (hgl-ai#778 r3
+/// F3).
+pub fn kill_carriers(nonce: &str) -> usize {
+    let mut signalled = std::collections::BTreeSet::new();
+    let end = Instant::now() + crate::SHELL_GRACE;
+    loop {
+        let left = nonce_carriers(nonce);
+        if left.is_empty() || Instant::now() >= end {
+            break;
+        }
+        for p in &left {
+            signalled.insert(p.pid());
+            let _ = p.signal(libc::SIGKILL);
+        }
+        std::thread::sleep(crate::POLL);
+    }
+    signalled.len()
+}
+
 /// The session a recorded command leads: its id (the leader's pid), the leader's
 /// [`Process::start_token`] where it was read, and the command's nonce.
 #[derive(Debug, Clone, Copy)]

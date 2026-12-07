@@ -1238,4 +1238,377 @@ exit 1
         );
         assert_eq!(default_toolchain(&failing), None);
     }
+
+    /// BUILD-20 on a profiled macOS builder (docs/build.md §2b, hgl-ai#778): real
+    /// Seatbelt profiles and the real rustup. Needs rustup's `cargo` on `PATH` with a
+    /// default toolchain in this account's rustup home, `/usr/bin/perl`, and the network
+    /// for the interrupted install. A former holder is this binary again, killed.
+    #[cfg(target_os = "macos")]
+    mod mac {
+        use super::*;
+        use crate::exec::local::{FetchChild, Local};
+        use crate::exec::{Executor, StepSpec, Workspace};
+        use hgl_ai_cap::Method;
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        const HELPER: &str = "HGL_AI_MAC_TAKEOVER";
+        const HELPER_ROOT: &str = "HGL_AI_MAC_TAKEOVER_ROOT";
+        const WATCHDOG: Duration = Duration::from_secs(600);
+
+        fn home() -> PathBuf {
+            hgl_ai_seatbelt::service_home().unwrap()
+        }
+
+        /// The account's default toolchain: the fallback a lane copies.
+        fn host_default() -> String {
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home())
+                .expect("prerequisite: a rustup home");
+            default_toolchain(&host).expect("prerequisite: a default toolchain in the rustup home")
+        }
+
+        /// The channel a toolchain name is of (`stable-aarch64-apple-darwin`: `stable`).
+        fn channel_of(name: &str) -> String {
+            let parts: Vec<&str> = name.split('-').collect();
+            (1..=parts.len())
+                .map(|i| parts[..i].join("-"))
+                .find(|c| channel_ok(c) && toolchain_listed(name, c))
+                .expect("a channel")
+        }
+
+        fn lane(root: &Path, default: Option<String>) -> Local {
+            Local::new(root.to_path_buf(), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .rust_default(default)
+                .recorded_with(Method::Rlimit)
+                .unwrap()
+        }
+
+        fn canonical_dir() -> (tempfile::TempDir, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            (dir, root)
+        }
+
+        /// A job of `local`'s generation whose checkout is unpinned: a `Cargo.lock`, no
+        /// `rust-toolchain`.
+        fn unpinned_job(local: &Local, id: &str) -> Workspace {
+            let job = local.jobs_dir().join(id);
+            let src = job.join("src");
+            for d in [src.join("src"), job.join("build"), job.join("tmp")] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::write(
+                src.join("Cargo.toml"),
+                "[package]\nname = \"unpinned\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .unwrap();
+            fs::write(
+                src.join("Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"unpinned\"\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::write(src.join("src/lib.rs"), "").unwrap();
+            Workspace {
+                src: src.display().to_string(),
+                build: job.join("build").display().to_string(),
+                tmp: job.join("tmp").display().to_string(),
+                job: Some(job.display().to_string()),
+                clone: None,
+                base_sha: None,
+                slot: false,
+            }
+        }
+
+        fn step(script: &str) -> StepSpec {
+            StepSpec {
+                cargo: None,
+                name: "s".into(),
+                script: script.into(),
+                cwd: ".".into(),
+                env: Vec::new(),
+                mem_bytes: 4 << 30,
+                time: Duration::from_secs(600),
+                address_limit: false,
+            }
+        }
+
+        fn until(what: &str, mut f: impl FnMut() -> bool) {
+            let end = Instant::now() + WATCHDOG;
+            while !f() {
+                assert!(Instant::now() < end, "waited too long for {what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        fn alive(pid: u32) -> bool {
+            hgl_ai_cap::procs::get(pid).is_some_and(|p| !p.zombie)
+        }
+
+        fn pid_in(file: &Path) -> u32 {
+            until(&file.display().to_string(), || {
+                fs::read_to_string(file).is_ok_and(|t| t.trim().parse::<u32>().is_ok())
+            });
+            fs::read_to_string(file).unwrap().trim().parse().unwrap()
+        }
+
+        fn records(root: &Path, what: &str) -> usize {
+            fs::read_dir(root.join("records"))
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+                        .filter(|e| {
+                            fs::read_to_string(e.path())
+                                .is_ok_and(|t| t.contains(&format!("\"what\":\"{what}\"")))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+
+        fn former_holder(mode: &str, root: &Path, envs: &[(&str, &str)]) -> std::process::Child {
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args([
+                "--exact",
+                "exec::toolchain::live::mac::helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HELPER, mode)
+            .env(HELPER_ROOT, root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            for (k, v) in envs {
+                c.env(k, v);
+            }
+            c.spawn().unwrap()
+        }
+
+        /// What [`former_holder`] runs; nothing in an ordinary run.
+        #[test]
+        fn helper() {
+            let Ok(mode) = std::env::var(HELPER) else {
+                return;
+            };
+            let root = PathBuf::from(std::env::var_os(HELPER_ROOT).unwrap());
+            match mode.as_str() {
+                // Its new rustup home provisioned with a channel the host lacks: an install
+                // from the network, cut off.
+                "install" => {
+                    let channel = std::env::var("HGL_AI_MAC_CHANNEL").unwrap();
+                    let _ = lane(&root, Some(channel)).take_over();
+                }
+                // A fetch child under the fetch profile that leaves a worker out of its
+                // session, then waits; cut off.
+                "fetch" => {
+                    let local = lane(&root, None);
+                    local.take_over().unwrap();
+                    let ws = unpinned_job(&local, "20261207-000000-000101");
+                    let layout = local.fetch_layout().unwrap();
+                    let run = hgl_ai_seatbelt::new_run_dir(&layout).unwrap();
+                    fs::write(root.join("run.path"), run.display().to_string()).unwrap();
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.arg("-c")
+                        .arg(concat!(
+                            "echo $$ > leader; ",
+                            "/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh -c ",
+                            "'echo $$ > worker; while [ ! -e go ]; do sleep 0.1; done; echo late > out' ",
+                            ">/dev/null 2>&1 & exec /bin/sleep 600"
+                        ))
+                        .current_dir(&run);
+                    let rustup_home = local.toolchain_dir().and_then(|d| d.canonicalize().ok());
+                    let child = FetchChild {
+                        home: &home(),
+                        src: Path::new(&ws.src),
+                        layout: &layout,
+                        run: &run,
+                        rustup_home: rustup_home.as_deref(),
+                    };
+                    let log = root.join("fetch.log");
+                    let _ = local.fetch_child(&child, &cmd, &log, &Cancel::default());
+                }
+                other => panic!("no helper mode {other}"),
+            }
+            std::thread::sleep(WATCHDOG);
+        }
+
+        /// The first step of a fresh lane: its rustup home is the lane's, `rustup which`
+        /// resolves inside it.
+        fn first_step_in(local: &Local, ws: &Workspace, log: &Path) -> PathBuf {
+            let toolchain = local.toolchain_dir().unwrap().canonicalize().unwrap();
+            let r = local.run_step(
+                ws,
+                &step("rustup which rustc && echo \"$RUSTUP_HOME\" && rustc --version"),
+                log,
+                &Cancel::default(),
+            );
+            let said = fs::read_to_string(log).unwrap_or_default();
+            assert_eq!(r.exit, Some(0), "{r:?}: {said}");
+            let mut lines = said.lines();
+            let rustc = PathBuf::from(lines.next().unwrap_or_default());
+            assert!(rustc.starts_with(&toolchain), "{said}");
+            assert_eq!(
+                lines.next().map(Path::new),
+                Some(toolchain.as_path()),
+                "{said}"
+            );
+            toolchain
+        }
+
+        /// An unpinned checkout on a fresh toolchain root, through the profiled fetch and
+        /// the first step, with the provisioned default: configured, or the host's.
+        fn unpinned_checkout_on_a_fresh_root(default: Option<String>) {
+            let (_dir, root) = canonical_dir();
+            let local = lane(&root.join("builder"), default.clone());
+            let t = local.take_over().unwrap();
+            assert!(t.replaced, "{t:?}");
+            let toolchain = local.toolchain_dir().unwrap();
+            let named = default_toolchain(&toolchain).expect("provisioned");
+            if let Some(channel) = &default {
+                assert!(toolchain_listed(&named, channel), "{named} is {channel}");
+            } else {
+                assert_eq!(named, host_default());
+            }
+            assert!(
+                toolchain.join(INSTALL_LOCK).exists(),
+                "its lock is inside it"
+            );
+            let ws = unpinned_job(&local, "20261207-000000-000102");
+            let logs = root.join("logs");
+            fs::create_dir_all(&logs).unwrap();
+            local
+                .fetch_dependencies(&ws, None, &[], &logs, &Cancel::default())
+                .unwrap();
+            assert!(local.fetch_dir().unwrap().join("cargo").is_dir());
+            first_step_in(&local, &ws, &root.join("step.log"));
+        }
+
+        #[test]
+        fn an_unpinned_checkout_runs_on_the_host_default_copied_into_a_fresh_root() {
+            unpinned_checkout_on_a_fresh_root(None);
+        }
+
+        #[test]
+        fn an_unpinned_checkout_runs_on_the_configured_default_in_a_fresh_root() {
+            unpinned_checkout_on_a_fresh_root(Some(channel_of(&host_default())));
+        }
+
+        /// A takeover during the installation of a lane's toolchain: the successor kills
+        /// it, provisions another `toolchain.<n>` under that root's own lock, and its first
+        /// step runs that root's toolchain; cleanup deletes the interrupted root.
+        #[test]
+        fn a_takeover_during_an_install_provisions_another_root() {
+            let (_dir, root) = canonical_dir();
+            let root = root.join("builder");
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
+            let channel = ["1.70.0", "1.69.0", "1.68.2"]
+                .into_iter()
+                .find(|c| installed_in(&host, c).is_none())
+                .expect("a channel the host lacks");
+            let mut holder = former_holder("install", &root, &[("HGL_AI_MAC_CHANNEL", channel)]);
+            until("the install's record", || records(&root, "toolchain") >= 1);
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            let interrupted = Local::new(root.clone(), Default::default(), Default::default())
+                .recorded_with(Method::Rlimit)
+                .unwrap();
+            let old = interrupted.toolchain_dir().unwrap();
+            drop(interrupted);
+            assert_eq!(default_toolchain(&old), None, "interrupted");
+
+            let successor = lane(&root, None);
+            let t = successor.take_over().unwrap();
+            assert!(t.replaced && t.killed >= 1, "{t:?}");
+            assert_eq!(records(&root, "toolchain"), 0);
+            let new = successor.toolchain_dir().unwrap();
+            assert_ne!(new, old);
+            assert!(new.join(INSTALL_LOCK).exists());
+            assert_eq!(
+                default_toolchain(&new).as_deref(),
+                Some(host_default().as_str())
+            );
+            successor.clean_all(&Default::default()).unwrap();
+            assert!(!old.exists());
+            let ws = unpinned_job(&successor, "20261207-000000-000103");
+            first_step_in(&successor, &ws, &root.join("step.log"));
+        }
+
+        /// A fetch cut off by a takeover, having left a worker out of its session (no
+        /// scan finds it): the successor fetches into another `fetch.<n>`, and the
+        /// worker's late write lands in the replaced root.
+        #[test]
+        fn a_cut_off_fetch_leaves_its_late_write_in_the_replaced_root() {
+            let (_dir, root) = canonical_dir();
+            let root = root.join("builder");
+            let mut holder = former_holder("fetch", &root, &[]);
+            until("the run directory", || root.join("run.path").is_file());
+            let run = PathBuf::from(fs::read_to_string(root.join("run.path")).unwrap());
+            let leader = pid_in(&run.join("leader"));
+            let worker = pid_in(&run.join("worker"));
+            until("the fetch's record", || records(&root, "fetch") == 1);
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            assert!(alive(leader) && alive(worker));
+
+            let successor = lane(&root, None);
+            let t = successor.take_over().unwrap();
+            assert!(t.replaced, "{t:?}");
+            assert!(!alive(leader), "the fetch is killed: {t:?}");
+            assert!(alive(worker), "a worker out of the session is not found");
+            let fetch = successor.fetch_dir().unwrap();
+            assert!(!run.starts_with(&fetch), "another fetch.<n>");
+            let layout = successor.fetch_layout().unwrap();
+            fs::write(run.join("go"), "").unwrap();
+            until("the late write", || run.join("out").is_file());
+            assert!(layout.root.is_dir());
+            let mut stack = vec![fetch.clone()];
+            while let Some(d) = stack.pop() {
+                for e in fs::read_dir(&d).unwrap().flatten() {
+                    assert_ne!(
+                        e.file_name(),
+                        "out",
+                        "nothing lands in the successor's root"
+                    );
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        stack.push(e.path());
+                    }
+                }
+            }
+            if let Ok(p) = hgl_ai_cap::procs::Process::open(worker) {
+                let _ = p.signal(libc::SIGKILL);
+            }
+            successor.clean_all(&Default::default()).unwrap();
+            assert!(!run.exists());
+        }
+
+        /// A profiled lane does not serve without a default to provision, nor with a
+        /// toolchain root that is not its own.
+        #[test]
+        fn a_profiled_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
+            let (_dir, root) = canonical_dir();
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let empty = root.join("empty-rustup");
+            fs::create_dir_all(&empty).unwrap();
+            let e = Local::new(root.join("a"), Default::default(), Default::default())
+                .require_seatbelt(true)
+                .toolchain_host(path, Some(empty))
+                .recorded_with(Method::Rlimit)
+                .unwrap()
+                .take_over()
+                .unwrap_err();
+            let e = format!("{e:?}");
+            assert!(
+                e.contains("does not serve") && e.contains("rust_default is not set"),
+                "{e}"
+            );
+            let unowned = root.join("b");
+            fs::create_dir_all(&unowned).unwrap();
+            let host = hgl_ai_seatbelt::fetch_env::rustup_home(&home()).unwrap();
+            std::os::unix::fs::symlink(&host, unowned.join("toolchain.2")).unwrap();
+            let e = format!("{:?}", lane(&unowned, None).take_over().unwrap_err());
+            assert!(e.contains("not a directory of its own"), "{e}");
+        }
+    }
 }

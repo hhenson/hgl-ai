@@ -1410,6 +1410,9 @@ async fn retry_stale(lane: &Arc<Lane>) {
 /// replaced, the lane's build slots are too.
 fn take_over(lane: &Lane) -> Result<(), HostError> {
     let t = lane.exec.take_over()?;
+    if let (Some(n), Some(cache)) = (t.generation, &lane.cargo_cache) {
+        cache.set_generation(n);
+    }
     let mut slots = 0;
     if t.replaced
         && let Some(cache) = &lane.cargo_cache

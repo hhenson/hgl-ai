@@ -83,6 +83,22 @@ impl FileLock {
         }
     }
 
+    /// A shared hold, waited for: any number of processes hold it at once, and an
+    /// exclusive [`FileLock::try_lock_existing`] fails while one does.
+    pub fn shared(path: &Path) -> std::io::Result<FileLock> {
+        let f = open(path)?;
+        loop {
+            // SAFETY: a valid descriptor.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH) } == 0 {
+                return Ok(FileLock(f));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) {
+                return Err(e);
+            }
+        }
+    }
+
     /// Wait for it.
     pub fn lock(path: &Path) -> std::io::Result<FileLock> {
         let f = open(path)?;

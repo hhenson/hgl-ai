@@ -34,6 +34,10 @@ pub struct Local {
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
+    /// A shared hold on the current generation (`generation.<n>.lock`) for this process's
+    /// life: cleanup deletes a generation's roots only when no process holds it, so an
+    /// outgoing builder's clone outlives a replacing takeover (hgl-ai#1122, #778 r3 F2).
+    generation_hold: std::sync::Mutex<Option<crate::lock::FileLock>>,
     /// `[builder] rust_default`: the default of each toolchain root the lane owns.
     rust_default: Option<String>,
     /// Where the lane finds `cargo` and `rustup`, and the host's own rustup home, to
@@ -56,6 +60,7 @@ impl Local {
             source_holds: Default::default(),
             launcher: Launcher::unrecorded(),
             generation: None,
+            generation_hold: Default::default(),
             rust_default: None,
             toolchain_host: None,
         }
@@ -78,6 +83,7 @@ impl Local {
         let n = read_generation(&self.root)?;
         self.launcher = Launcher::recorded(self.root.join("records"), method);
         self.generation = Some(AtomicU64::new(n));
+        self.hold_generation(n)?;
         Ok(self)
     }
 
@@ -101,6 +107,16 @@ impl Local {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Hold generation `n` (shared) in place of the one held.
+    fn hold_generation(&self, n: u64) -> std::io::Result<()> {
+        let hold = crate::lock::FileLock::shared(&generation_lock(&self.root, n))?;
+        *self
+            .generation_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hold);
+        Ok(())
     }
 
     /// The lane's root `<kind>.<n>` of its current generation, when recorded.
@@ -263,7 +279,7 @@ impl Local {
     /// before them: `jobs.<k>`, `clone.<k>`, `fetch.<k>`, `toolchain.<k>`,
     /// `stepcache.<k>`, `sources.<k>` and `jobs` (not `clones`, which `build shell` uses). Never a newer one: a former holder that survives its takeover never reaches
     /// its successor's roots.
-    fn older_generations(&self) -> Result<Vec<(String, PathBuf)>, HostError> {
+    fn older_generations(&self) -> Result<Vec<(String, u64, PathBuf)>, HostError> {
         let Some(current) = self.generation() else {
             return Ok(Vec::new());
         };
@@ -281,7 +297,7 @@ impl Local {
             name.strip_prefix(prefix)
                 .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
                 .and_then(|n| n.parse::<u64>().ok())
-                .is_some_and(|k| k < current)
+                .filter(|k| *k < current)
         };
         Ok(rd
             .flatten()
@@ -296,17 +312,12 @@ impl Local {
                     "sources.",
                 ]
                 .iter()
-                .any(|kind| older(&name, kind));
-                (name == "jobs" || lane_root).then(|| (name, e.path()))
+                .find_map(|kind| older(&name, kind));
+                // `jobs/`, from before generations, is generation 0.
+                let k = if name == "jobs" { Some(0) } else { lane_root };
+                k.map(|k| (name, k, e.path()))
             })
             .collect())
-    }
-
-    /// Records live processes hold: an outgoing builder's commands (hgl-ai#1122).
-    fn live_records(&self) -> usize {
-        self.launcher
-            .records()
-            .map_or(0, |r| r.live().unwrap_or(usize::MAX))
     }
 
     /// What a Git command may write: the clones, and the job directories and build slots
@@ -465,8 +476,7 @@ impl Local {
     ) -> Result<Vec<(String, String)>, String> {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
         let roots = self.seatbelt_roots(&home);
-        let layout = hgl_ai_seatbelt::fetch_layout_at(&roots.fetch)
-            .map_err(|e| format!("the fetch cache: {e}"))?;
+        let layout = self.fetch_layout()?;
         let src = PathBuf::from(&ws.src);
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
@@ -522,26 +532,14 @@ impl Local {
         // A fresh fetch profile for every child, scoped to its run directory; its
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
-            let rustup_home = paths.rust.rustup_home.as_deref();
-            // What a fetch writes: the fetch cache's `cargo/` and `npm/`, and its run
-            // directory.
-            let roots = [layout.cargo.as_path(), layout.npm.as_path(), run];
-            let launched = self.launcher.start("fetch", &roots).and_then(|recorded| {
-                let cmd = recorded.tag(cmd);
-                hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run, rustup_home)
-                    .and_then(|launch| launch.wrap(&cmd).map(|w| (recorded, launch, w)))
-            });
-            match launched {
-                Ok((recorded, launch, wrapped)) => {
-                    let r = recorded.run_piped(&wrapped, fetch_cap(), log, cancel);
-                    launch.keep_scratch();
-                    r
-                }
-                Err(e) => StepRun {
-                    error: Some(format!("Seatbelt fetch: {e}")),
-                    ..StepRun::default()
-                },
-            }
+            let fetch = FetchChild {
+                home: &home,
+                src: &src,
+                layout: &layout,
+                run,
+                rustup_home: paths.rust.rustup_home.as_deref(),
+            };
+            self.fetch_child(&fetch, cmd, log, cancel)
         };
         let mut runs = super::fetch::LayoutRuns(&layout);
         if !fetches.is_empty() {
@@ -590,6 +588,42 @@ impl Local {
             cancel,
             &mut source_runner,
         )
+    }
+
+    /// One fetch child (`cmd`, a fetcher) under a fresh fetch profile scoped to its run
+    /// directory, recorded with what it writes: the fetch cache's `cargo/` and `npm/`, and
+    /// its run directory. Its scratch is kept and goes with the run directory (A3).
+    pub(crate) fn fetch_child(
+        &self,
+        f: &FetchChild<'_>,
+        cmd: &Command,
+        log: &Path,
+        cancel: &Cancel,
+    ) -> StepRun {
+        let roots = [f.layout.cargo.as_path(), f.layout.npm.as_path(), f.run];
+        let launched = self.launcher.start("fetch", &roots).and_then(|recorded| {
+            let cmd = recorded.tag(cmd);
+            hgl_ai_seatbelt::fetch_launch(f.home, f.src, f.layout, f.run, f.rustup_home)
+                .and_then(|launch| launch.wrap(&cmd).map(|w| (recorded, launch, w)))
+        });
+        match launched {
+            Ok((recorded, launch, wrapped)) => {
+                let r = recorded.run_piped(&wrapped, fetch_cap(), log, cancel);
+                launch.keep_scratch();
+                r
+            }
+            Err(e) => StepRun {
+                error: Some(format!("Seatbelt fetch: {e}")),
+                ..StepRun::default()
+            },
+        }
+    }
+
+    /// The lane's fetch layout: its own `fetch.<n>`, else the account's.
+    pub(crate) fn fetch_layout(&self) -> Result<hgl_ai_seatbelt::FetchLayout, String> {
+        let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
+        hgl_ai_seatbelt::fetch_layout_at(&self.seatbelt_roots(&home).fetch)
+            .map_err(|e| format!("the fetch cache: {e}"))
     }
 
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
@@ -643,6 +677,16 @@ impl Local {
             .push((ws.build.clone(), claim.hold));
         Ok(staged)
     }
+}
+
+/// What a profiled fetch child runs in: the builder's home, the checkout, the fetch
+/// layout, the child's run directory, and the rustup home it names.
+pub(crate) struct FetchChild<'a> {
+    pub home: &'a Path,
+    pub src: &'a Path,
+    pub layout: &'a hgl_ai_seatbelt::FetchLayout,
+    pub run: &'a Path,
+    pub rustup_home: Option<&'a Path>,
 }
 
 /// The Cargo home a profiled step uses: the task's, else the builder cache's.
@@ -1239,13 +1283,37 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError> {
         let current = self.jobs_dir();
+        let older = self.older_generations()?;
+        // An older generation another process holds (an outgoing builder's, hgl-ai#1122)
+        // is left whole until it ends: its slot-backed builds use its clones between their
+        // commands (#778 r3 F2). The cleanup is then retried.
+        let mut busy = std::collections::BTreeSet::new();
+        let mut held = Vec::new();
+        for k in older.iter().map(|(_, k, _)| *k).filter(|k| *k > 0) {
+            if held.iter().any(|(h, _)| *h == k) || busy.contains(&k) {
+                continue;
+            }
+            let path = generation_lock(&self.root, k);
+            match crate::lock::FileLock::try_lock_existing(&path) {
+                Ok(Some(l)) => held.push((k, l)),
+                Ok(None) if path.exists() => {
+                    busy.insert(k);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(HostError::Failed(format!("{}: {e}", path.display())));
+                }
+            }
+        }
         // The job directories of this generation and older ones but those `keep` names;
         // older generations (and `jobs/` from before them) go as a whole once emptied,
-        // and their clones with them when no older job directory is kept and no live
-        // process records a command.
+        // and their other roots with them when no older job directory is kept.
         let mut jobs_dirs = vec![current.clone()];
         let mut old_roots = Vec::new();
-        for (name, path) in self.older_generations()? {
+        for (name, k, path) in older {
+            if busy.contains(&k) {
+                continue;
+            }
             if name == "jobs" || name.starts_with("jobs.") {
                 jobs_dirs.push(path);
             } else {
@@ -1273,11 +1341,16 @@ cargo fetch --offline --locked --target "$host""#;
                 }
             }
         }
-        if !kept_old && self.live_records() == 0 {
+        if !kept_old {
             // Through directory handles: a fetch's or an install's files may have left
             // their modes as they made them (hgl-ai#863).
             for name in &old_roots {
                 remove_root(&self.root, name)?;
+            }
+            for (k, hold) in held {
+                // Still held: nobody else has it open.
+                let _ = std::fs::remove_file(generation_lock(&self.root, k));
+                drop(hold);
             }
         }
         // Worktrees of removed job directories.
@@ -1286,7 +1359,12 @@ cargo fetch --offline --locked --target "$host""#;
                 let _ = self.git(&e.path().display().to_string(), &["worktree", "prune"]);
             }
         }
-        Ok(())
+        match busy.first() {
+            None => Ok(()),
+            Some(k) => Err(HostError::Failed(format!(
+                "generation {k} of this builder's roots is still used by another builder process; it is removed once that ends"
+            ))),
+        }
     }
 
     fn take_over(&self) -> Result<Takeover, HostError> {
@@ -1318,6 +1396,7 @@ cargo fetch --offline --locked --target "$host""#;
         if replaced {
             write_generation(&self.root, n + 1).map_err(failed)?;
             generation.store(n + 1, Ordering::SeqCst);
+            self.hold_generation(n + 1).map_err(failed)?;
         }
         // A new toolchain root gets its default before the lane takes a job.
         if let Some(default) = self.provision()? {
@@ -1422,6 +1501,11 @@ fn read_generation(root: &Path) -> std::io::Result<u64> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
         Err(e) => Err(e),
     }
+}
+
+/// The lock a process holds shared while it uses generation `n` of `root`.
+fn generation_lock(root: &Path, n: u64) -> PathBuf {
+    root.join(format!("{GENERATION}.{n}.lock"))
 }
 
 /// Write generation `n` under `root`, whole.
@@ -1669,6 +1753,35 @@ mod tests {
         assert!(!exists("jobs.1") && !exists("clone.1"));
         assert!(older.iter().all(|d| !exists(d)), "older lane roots go");
         assert!(newer.iter().all(|d| exists(d)) && exists("clones/demo"));
+    }
+
+    /// hgl-ai#778 r3 F2: a replacing takeover beside an outgoing builder: the outgoing
+    /// generation's roots (its clone, used by its slot-backed build between commands)
+    /// stay while that process holds the generation, and go at the next cleanup after.
+    #[test]
+    fn an_older_generation_in_use_is_kept_until_its_process_ends() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("builder");
+        let outgoing = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        std::fs::create_dir_all(outgoing.clones_dir().join("demo")).unwrap();
+        let old_clone = outgoing.clones_dir();
+        let successor = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(root.join("no-tools").into_os_string(), None)
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        assert!(successor.take_over().unwrap().replaced);
+        let e = successor.clean_all(&Default::default()).unwrap_err();
+        assert!(format!("{e:?}").contains("generation 1"), "{e:?}");
+        assert!(
+            old_clone.join("demo").is_dir(),
+            "the outgoing builder's clone stays"
+        );
+        drop(outgoing);
+        successor.clean_all(&Default::default()).unwrap();
+        assert!(!old_clone.exists());
+        assert!(!root.join("generation.1.lock").exists());
     }
 
     #[test]

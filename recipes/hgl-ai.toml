@@ -183,11 +183,14 @@ needs = ["tool:cargo", "tool:git", "tool:perl"]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
 # Recipe sources with the host's real tar, bsdtar or GNU tar (hgl-ai#636).
+# macOS: the profiled lane's takeover (exec::toolchain::live::mac, hgl-ai#778): real
+# Seatbelt and rustup; needs rustup's cargo on PATH with a default toolchain in the
+# builder account's rustup home, /usr/bin/perl, and the network for an install.
 run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
-time = "10m"
+time = "20m"
 parser = "lines"
 needs = ["tool:cargo"]
 

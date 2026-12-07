@@ -1,11 +1,12 @@
-//! The records of the commands a lane starts (docs/build.md §2b, BUILD-19): one file for
-//! each command that can change the executor, `<records>/<nonce>.json`, written before
-//! the command starts and removed once it has ended and its container is empty.
+//! The records of the commands a lane starts (docs/build.md §2b, BUILD-19): one record for
+//! each command that can change the executor, written before the command starts and
+//! removed once it has ended and its container is empty.
 //!
-//! The process that started the command holds the file with `flock` until then, so a
-//! record nobody holds is a former holder's: its owner is gone and its command may live
-//! on. A record appears whole: it is written beside its final name, locked, and renamed
-//! into place.
+//! A record is two files: `<nonce>.lock`, which the process that started the command
+//! holds with `flock` until then, and `<nonce>.json`, the record itself, only ever
+//! replaced whole (written beside it and renamed), so a reader never sees a torn one. A
+//! lock nobody holds is a former holder's: its owner is gone and its command may live
+//! on. A lock with no record is a command that never started.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,21 +58,32 @@ pub struct Records {
 /// when dropped.
 pub struct Held {
     lock: FileLock,
-    path: PathBuf,
+    dir: PathBuf,
     record: Record,
 }
 
 /// A record whose owner is gone, held by this process now.
 pub struct Dead {
     lock: FileLock,
-    path: PathBuf,
-    /// `None` when it could not be read (its owner stopped while writing it): its
-    /// command and roots are unknown.
+    dir: PathBuf,
+    nonce: String,
+    /// `None` when it could not be read: its command and roots are unknown.
     pub record: Option<Record>,
 }
 
 /// Bound on a record's size.
 const RECORD_BYTES: u64 = 64 << 10;
+
+fn file(dir: &Path, nonce: &str, ext: &str) -> PathBuf {
+    dir.join(format!("{nonce}.{ext}"))
+}
+
+/// Write `record` as `<nonce>.json`, whole: beside it, then renamed into place.
+fn publish(dir: &Path, record: &Record) -> io::Result<()> {
+    let part = file(dir, &record.nonce, "part");
+    std::fs::write(&part, serde_json::to_vec(record)?)?;
+    std::fs::rename(&part, file(dir, &record.nonce, "json"))
+}
 
 impl Records {
     pub fn new(dir: PathBuf) -> Records {
@@ -82,7 +94,7 @@ impl Records {
         &self.dir
     }
 
-    /// Write `record` and hold it.
+    /// Hold a new record and write it.
     pub fn create(&self, record: Record) -> io::Result<Held> {
         if !hgl_ai_cap::container::valid_nonce(&record.nonce) {
             return Err(io::Error::other(
@@ -90,51 +102,62 @@ impl Records {
             ));
         }
         std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join(format!("{}.json", record.nonce));
-        let part = self.dir.join(format!("{}.part", record.nonce));
-        let lock = FileLock::try_lock(&part)?
+        let lock = FileLock::try_lock(&file(&self.dir, &record.nonce, "lock"))?
             .ok_or_else(|| io::Error::other("a new record is held by another process"))?;
-        lock.rewrite(&serde_json::to_vec(&record)?)?;
-        // The lock is the file's, and goes with it to its name.
-        if let Err(e) = std::fs::rename(&part, &path) {
-            let _ = std::fs::remove_file(&part);
+        if let Err(e) = publish(&self.dir, &record) {
+            let _ = std::fs::remove_file(file(&self.dir, &record.nonce, "part"));
+            let _ = std::fs::remove_file(file(&self.dir, &record.nonce, "lock"));
             return Err(e);
         }
-        Ok(Held { lock, path, record })
+        Ok(Held {
+            lock,
+            dir: self.dir.clone(),
+            record,
+        })
     }
 
-    /// The records whose owner is gone, each held now; a part file a gone owner left
-    /// before its command could start is removed.
+    /// The records whose owner is gone, each held now. What a gone owner left before its
+    /// command could start (a lock with no record, a part file) is removed.
     pub fn dead(&self) -> io::Result<Vec<Dead>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut dead = Vec::new();
+        let mut nonces = std::collections::BTreeSet::new();
         for entry in entries {
             let path = entry?.path();
             let ext = path.extension().and_then(|e| e.to_str());
-            if !matches!(ext, Some("json" | "part")) {
-                continue;
+            if let (Some("lock" | "json" | "part"), Some(stem)) =
+                (ext, path.file_stem().and_then(|s| s.to_str()))
+                && hgl_ai_cap::container::valid_nonce(stem)
+            {
+                nonces.insert(stem.to_owned());
             }
-            let Some(lock) = FileLock::try_lock_existing(&path)? else {
-                continue;
-            };
-            if !lock.is_at(&path) {
-                // Removed (or renamed into place) since it was listed.
-                continue;
-            }
-            if ext == Some("part") {
-                std::fs::remove_file(&path)?;
-                continue;
-            }
-            let record = read(&path)
-                .ok()
-                .filter(|r: &Record| hgl_ai_cap::container::valid_nonce(&r.nonce));
-            dead.push(Dead { lock, path, record });
         }
-        dead.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut dead = Vec::new();
+        for nonce in nonces {
+            let lock_path = file(&self.dir, &nonce, "lock");
+            let lock = match FileLock::try_lock(&lock_path)? {
+                Some(l) if l.is_at(&lock_path) => l,
+                // Held by its live owner, or removed and made again meanwhile.
+                _ => continue,
+            };
+            let _ = std::fs::remove_file(file(&self.dir, &nonce, "part"));
+            let json = file(&self.dir, &nonce, "json");
+            if !json.exists() {
+                // Its command never started.
+                std::fs::remove_file(&lock_path)?;
+                continue;
+            }
+            let record = read(&json).ok().filter(|r: &Record| r.nonce == nonce);
+            dead.push(Dead {
+                lock,
+                dir: self.dir.clone(),
+                nonce,
+                record,
+            });
+        }
         Ok(dead)
     }
 
@@ -148,9 +171,10 @@ impl Records {
         let mut n = 0;
         for entry in entries {
             let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "json")
+            if path.extension().is_some_and(|e| e == "lock")
                 && path.exists()
                 && FileLock::try_lock_existing(&path)?.is_none()
+                && path.exists()
             {
                 n += 1;
             }
@@ -168,32 +192,42 @@ fn read(path: &Path) -> io::Result<Record> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
+/// Remove a record, its lock last: a reader never takes a lock whose record is going.
+fn remove(dir: &Path, nonce: &str, lock: FileLock) -> io::Result<()> {
+    match std::fs::remove_file(file(dir, nonce, "json")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::remove_file(file(dir, nonce, "lock"))?;
+    drop(lock);
+    Ok(())
+}
+
 impl Held {
     pub fn record(&self) -> &Record {
         &self.record
     }
 
-    /// Name the container once it is known (a session's id).
+    /// Name the container once it is known (a session's id), the record replaced whole.
     pub fn set_container(&mut self, container: Container) -> io::Result<()> {
-        self.record.container = container;
-        self.lock.rewrite(&serde_json::to_vec(&self.record)?)
+        let mut next = self.record.clone();
+        next.container = container;
+        publish(&self.dir, &next)?;
+        self.record = next;
+        Ok(())
     }
 
     /// The command has ended and its container is empty.
     pub fn remove(self) -> io::Result<()> {
-        // Removed while held: a successor never takes a record that is being removed.
-        std::fs::remove_file(&self.path)?;
-        drop(self.lock);
-        Ok(())
+        remove(&self.dir, &self.record.nonce, self.lock)
     }
 }
 
 impl Dead {
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(self) -> io::Result<()> {
-        std::fs::remove_file(&self.path)?;
-        drop(self.lock);
-        Ok(())
+        remove(&self.dir, &self.nonce, self.lock)
     }
 }
 
