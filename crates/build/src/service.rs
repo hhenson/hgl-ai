@@ -1748,6 +1748,7 @@ async fn run_job(
         host: lane.label.clone(),
         proxy: lane.proxy.clone(),
         requester: Some(job.requester.clone()),
+        issue: (job.issue > 0).then_some(job.issue),
         recipe_rev: None,
         slot: None,
         worktree: job.worktree,

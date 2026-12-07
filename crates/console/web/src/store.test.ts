@@ -552,3 +552,225 @@ describe("host records", () => {
     expect(s.rows("hosts").map((r) => r.id)).toEqual(["lab1"]);
   });
 });
+
+describe("builders and seat waiting telemetry", () => {
+  it("projects builders with nested running builds, queue depth and legacy compatibility", () => {
+    const { s } = store();
+    s.setContext({
+      forgeLinks: LINKS,
+      buildersSnapshot: {
+        builders: [
+          {
+            label: "linux192",
+            platform: "linux",
+            arch: "x86_64",
+            executor: "local",
+            proxy: null,
+            state: "active",
+            advertised_state: "active",
+            reachable: true,
+            reason: null,
+            power: "awake",
+            busy: 1,
+            slots: 7,
+            queue_depth: 2,
+            free_gb: 500,
+            toolchains: { cargo: "1.98" },
+            updated_at: "20261128T095900Z",
+            running: [
+              {
+                id: "20261128-171823-a2aad9",
+                repo: "alpha",
+                issue: 23,
+                pr: 1389,
+                title: null,
+                head: "abcdef1234567890",
+                base: null,
+                host: "linux192",
+                platform: "linux",
+                status: "running",
+                started_at: "20261128T095500Z",
+                requester: "w20",
+                current_step: "fmt",
+                step_index: 1,
+                total_steps: 59,
+              },
+            ],
+          },
+          {
+            label: "mac192",
+            platform: "macos",
+            arch: "arm64",
+            executor: "ssh",
+            proxy: "linux192",
+            state: "draining",
+            advertised_state: "draining",
+            reachable: true,
+            reason: null,
+            power: "awake",
+            busy: 0,
+            slots: 4,
+            queue_depth: 1,
+            free_gb: 200,
+            toolchains: {},
+            updated_at: "20261128T095900Z",
+            running: [],
+          },
+          {
+            label: "win1",
+            platform: "windows",
+            arch: "x86_64",
+            executor: "ssh",
+            proxy: "linux192",
+            state: "unreachable",
+            advertised_state: "active",
+            reachable: false,
+            reason: "ssh timeout",
+            power: "awake",
+            busy: 0,
+            slots: 2,
+            queue_depth: 0,
+            free_gb: null,
+            toolchains: {},
+            updated_at: "20261128T095000Z",
+            running: [],
+          },
+        ],
+        queued: [],
+      },
+    });
+    // Live HGL_BUILD watch advances the running build from step 1 to step 9 without waiting on the snapshot poll.
+    s.put("HGL_BUILD", "run.20261128-171823-a2aad9", JSON.stringify({
+      v: 1,
+      id: "20261128-171823-a2aad9",
+      repo: "alpha",
+      head: "abcdef1234567890",
+      host: "linux192",
+      platform: "linux",
+      executor: "local",
+      requester: "w20",
+      status: "running",
+      started_at: "20261128T095500Z",
+      steps: [
+        ...Array.from({ length: 8 }, (_, i) => ({ name: `s${i + 1}`, status: "pass" })),
+        { name: "test", status: "running" },
+      ],
+    }));
+    // Legacy running build without issue or total_steps, matched via # car job id.
+    s.put("HGL_BUILD", "run.20261128-171900-legacy", JSON.stringify({
+      v: 1,
+      id: "20261128-171900-legacy",
+      repo: "alpha",
+      head: "1111222233334444",
+      host: "linux192",
+      platform: "linux",
+      executor: "local",
+      requester: "controller",
+      status: "running",
+      started_at: "20261128T095600Z",
+      steps: [{ name: "clippy", status: "running" }],
+    }));
+    s.put("HGL_STATE", "prs",
+      `# car\t${JSON.stringify({ repo: "alpha", pr: 42, position: 1, car: true, head: "1111222233334444", base: "main", state: "waiting for build", since: "20261128T095600Z", builds: [{ platform: "linux", state: "building", builder: "linux192", job: "20261128-171900-legacy" }] })}\n`);
+    s.flush();
+
+    const builders = s.rows("builders");
+    expect(builders.map((b) => [b.builder, b.state, b.busy_slots, b.queue_depth])).toEqual([
+      ["linux192", "active", "1/7", 2],
+      ["mac192", "draining", "0/4", 1],
+      ["win1", "unreachable", "0/2", 0],
+    ]);
+    expect(builders[0].running).toEqual([
+      {
+        id: "20261128-171823-a2aad9",
+        short_id: "171823-a2aad9",
+        repo: "alpha",
+        issue: 23,
+        pr: 1389,
+        title: null,
+        label: "alpha#1389",
+        url: "https://forge.example/o/alpha/issues/1389",
+        head_short: "abcdef12",
+        head_url: "https://forge.example/o/alpha/commit/abcdef1234567890",
+        step_text: "test 9/59",
+        started_at: "20261128T095500Z",
+        requester: "w20",
+        status: "running",
+      },
+      {
+        id: "20261128-171900-legacy",
+        short_id: "171900-legacy",
+        repo: "alpha",
+        issue: null,
+        pr: 42,
+        title: null,
+        label: "alpha#42",
+        url: "https://forge.example/o/alpha/issues/42",
+        head_short: "11112222",
+        head_url: "https://forge.example/o/alpha/commit/1111222233334444",
+        step_text: "clippy #1",
+        started_at: "20261128T095600Z",
+        requester: "controller",
+        status: "running",
+      },
+    ]);
+  });
+
+  it("shows waiting-on states for task-holding seats not in a turn", () => {
+    const { s } = store();
+    s.setContext({ forgeLinks: LINKS });
+    s.put("HGL_HOSTS", "lab1", JSON.stringify({
+      host: "lab1",
+      memcap_gb: 64,
+      work_root_free_gb: 500,
+      updated_at: "20261128T095900Z",
+      seats: [
+        { seat: "w1", role: "implementor", runtime: "agy", family: "gemini", model: "m", turn: { task: { repo: "alpha", issue: 10 }, started_at: "20261128T095500Z" } },
+        { seat: "w2", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
+        { seat: "w3", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
+        { seat: "w4", role: "implementor", runtime: "agy", family: "gemini", model: "m" },
+        { seat: "r13", role: "reviewer", runtime: "kimi", family: "kimi", model: "k" },
+      ],
+    }));
+    s.put("HGL_STATE", "tasks",
+      tree("w1", 10, false, "assign\tcontroller\tw1\t20261128T095000Z") +
+      tree("w2", 23, false, "assign\tcontroller\tw2\t20261128T095000Z") +
+      tree("w3", 30, false, "ready\tw3\tcontroller\t20261128T095100Z") +
+      tree("r13", 300, true, "review\tcontroller\tr13\t20261128T095200Z") +
+      tree("w4", 40, false, "landed\tcontroller\tall\t20261128T090000Z"));
+    s.put("HGL_STATE", "prs", "# taskpr\talpha\t23\t230\n# taskpr\talpha\t30\t300\n");
+    s.put("HGL_BUILD", "run.20261128-171823-a2aad9", JSON.stringify({
+      v: 1,
+      id: "20261128-171823-a2aad9",
+      repo: "alpha",
+      head: "abcdef12",
+      host: "linux192",
+      platform: "linux",
+      executor: "local",
+      requester: "w2",
+      issue: 23,
+      status: "running",
+      started_at: "20261128T095500Z",
+      steps: [{ name: "test", status: "running" }],
+      total_steps: 59,
+    }));
+    s.flush();
+
+    const bySeat = Object.fromEntries(s.rows("hosts").map((r) => [r.seat, r]));
+    expect(bySeat.w1).toMatchObject({ state: "in a turn", doing: "alpha #10" });
+    expect(bySeat.w2).toMatchObject({
+      state: "waiting",
+      doing: "waiting: build 171823-a2aad9 (linux192)",
+      doing_url: "https://forge.example/o/alpha/issues/23",
+      doing_pr: "PR #230",
+    });
+    expect(bySeat.w3).toMatchObject({
+      state: "waiting",
+      doing: "waiting: review r13",
+      doing_url: "https://forge.example/o/alpha/issues/30",
+      doing_pr: "PR #300",
+    });
+    expect(bySeat.r13).toMatchObject({ state: "waiting", doing: "waiting: turn" });
+    expect(bySeat.w4).toMatchObject({ state: "idle", doing: "idle" });
+  });
+});

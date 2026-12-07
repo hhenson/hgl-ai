@@ -39,6 +39,7 @@ pub struct Meta {
     pub host: String,
     pub proxy: Option<String>,
     pub requester: Option<String>,
+    pub issue: Option<u64>,
     pub recipe_rev: Option<u64>,
     /// A builder job's start, warm or cold (hgl-ai#1065).
     pub slot: Option<hgl_ai_proto::build::SlotUse>,
@@ -86,6 +87,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         executor: exec.kind().to_string(),
         proxy: meta.proxy.clone(),
         requester: meta.requester.clone(),
+        issue: meta.issue,
         status,
         reason: None,
         not_run_cause: None,
@@ -95,6 +97,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         wall_ms: 0,
         log_dir: log_dir.display().to_string(),
         steps: Vec::new(),
+        total_steps: None,
         errors: Vec::new(),
         errors_total: 0,
         tests: Tests::default(),
@@ -367,6 +370,7 @@ pub fn drive(
         build_env.push(("CARGO_HOME".into(), home.display().to_string()));
     }
     let planned = selection::plan(exec, ws, plan, &opts.trigger);
+    s.total_steps = u32::try_from(planned.len()).ok();
     // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
     // fetch that fails is the builder's, not the change's: the build is not run.
     let runs_a_step = planned

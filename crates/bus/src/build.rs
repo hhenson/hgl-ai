@@ -254,6 +254,12 @@ impl Bus {
         Ok(records)
     }
 
+    /// Pending (undelivered) notes waiting in `inbox`'s durable consumer, if provisioned.
+    pub async fn builder_pending(&self, inbox: &Seat) -> Result<Option<u64>> {
+        let (_, info) = self.inbox_consumer(inbox).await?;
+        Ok(info.map(|i| i.num_pending))
+    }
+
     /// The last note sent to `address` (an address no inbox serves, such as a build's
     /// reply address), waiting up to `wait` for one. A note that does not parse is an error.
     pub async fn reply_wait(&self, address: &Seat, wait: Duration) -> Result<Option<Note>> {
