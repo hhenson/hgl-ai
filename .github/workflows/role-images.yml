@@ -17,6 +17,7 @@ on:
       - skill/SKILL.md
       - skill/controller-runbook.md
       - packaging/**
+      - docs/roles.md
   workflow_dispatch:
 
 permissions:
