@@ -181,9 +181,12 @@ hgl-ai build recipe import recipes/<repo>.toml
 Run it as the server user with the admin hub credential
 (`HGL_AI_HUB_CREDENTIAL`). See [recipes](build.md#1-recipes).
 
-- When a pull request changes a recipe, the lander activates only the landing
-  repository's own. A recipe for another repository, kept in `recipes/` here, is
-  imported by an admin after it lands (#702).
+- When a pull request changes a recipe, the lander activates changed recipes from the
+  merge commit (including configured and active repositories' `recipes/<repo>.toml`
+  when `hgl-ai` lands). A forge landing script can run `hgl-ai build recipe activate
+  <SOURCE_REPO> <MERGE_SHA>` with the lander/admin hub credential, and `hgl-ai build
+  recipe check [REPO]` verifies active hub recipes against `main` (reporting the `main`
+  commit SHA on drift).
 - `build recipe import --review` publishes a proposed recipe as a revision
   without running it; `hgl-ai build run REPO --recipe-rev REV --steps STEP`
   then tests it. The import also needs the admin credential, so a seat asks the

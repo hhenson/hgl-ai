@@ -69,20 +69,26 @@ async fn superseded<F: Forge>(
     )))
 }
 
-/// Compare the merge against its first parent, then import only content still on main.
-/// An hgl-ai merge also activates configured and currently active repositories' recipes
-/// kept in its `recipes/` directory. Missing files leave existing hub configuration in place.
-/// Every read is the repository's forge's (FORGE-13, #926).
-pub(crate) async fn activate<F: Forge>(
-    forge: &F,
-    settings: &Settings,
-    bus: &Bus,
-    lock: &LandLock,
-    repo: &str,
-    merge: &LandedMerge,
-) -> Result<Vec<(String, u64)>> {
-    let mut parent = None;
-    let mut imports = Vec::new();
+/// One active recipe revision written or confirmed by [`activate_recipes`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ActivatedRecipe {
+    pub repo: String,
+    pub key: String,
+    pub revision: u64,
+}
+
+/// Result of commit-scoped recipe activation for one landed merge commit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecipeActivation {
+    pub source_repo: String,
+    pub merge: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main: Option<String>,
+    pub unchanged: bool,
+    pub imported: Vec<ActivatedRecipe>,
+}
+
+async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<String>> {
     let mut target_repos = vec![repo.to_string()];
     if repo == "hgl-ai" {
         target_repos.extend(
@@ -101,18 +107,39 @@ pub(crate) async fn activate<F: Forge>(
             }
         }
     }
+    Ok(target_repos)
+}
+
+struct ActivationOutcome {
+    main: Option<String>,
+    imports: Vec<(String, String, u64)>,
+}
+
+async fn activate_configs<F: Forge>(
+    forge: &F,
+    settings: &Settings,
+    bus: &Bus,
+    lock: Option<&LandLock>,
+    repo: &str,
+    merge_sha: &str,
+    include_release: bool,
+) -> Result<ActivationOutcome> {
+    let mut parent = None;
+    let mut last_main = None;
+    let mut imports = Vec::new();
+    let target_repos = target_repos(settings, bus, repo).await?;
     let configs = target_repos
         .into_iter()
         .map(|repo| (repo, ConfigFile::Recipe))
-        .chain(std::iter::once((repo.to_string(), ConfigFile::Release)));
+        .chain(include_release.then(|| (repo.to_string(), ConfigFile::Release)));
     for (target_repo, config) in configs {
         let (path, key) = config.location(&target_repo);
-        let Some(file) = forge.file_at(repo, &path, merge.merge()).await? else {
+        let Some(file) = forge.file_at(repo, &path, merge_sha).await? else {
             continue;
         };
         let parent = match &parent {
             Some(parent) => parent,
-            None => parent.insert(first_parent(forge, repo, merge.merge()).await?),
+            None => parent.insert(first_parent(forge, repo, merge_sha).await?),
         };
         if forge
             .file_at(repo, &path, parent)
@@ -125,13 +152,14 @@ pub(crate) async fn activate<F: Forge>(
         // check the forge cannot then be overwritten from this snapshot.
         let active = bus.build_get(&key).await?;
         let main = forge.config_main_head(repo).await?;
-        if main != merge.merge()
+        last_main = Some(main.clone());
+        if main != merge_sha
             && !forge
                 .file_at(repo, &path, &main)
                 .await?
                 .is_some_and(|tip| tip.blob == file.blob)
         {
-            superseded(forge, settings, repo, merge.merge(), &main).await?;
+            superseded(forge, settings, repo, merge_sha, &main).await?;
             continue;
         }
         let bytes = file.content;
@@ -143,8 +171,10 @@ pub(crate) async fn activate<F: Forge>(
         let text =
             std::str::from_utf8(&bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
         config.validate(&target_repo, text)?;
-        lock.confirm("activating the landed repository configuration")
-            .await?;
+        if let Some(lock) = lock {
+            lock.confirm("activating the landed repository configuration")
+                .await?;
+        }
         let revision = if let Some(entry) = active.as_ref().filter(|entry| entry.value == bytes) {
             // A retry may find the write already durable. Verify the revision is
             // still active before recording it as the result of this landing.
@@ -164,7 +194,66 @@ pub(crate) async fn activate<F: Forge>(
             bus.build_update(&key, &bytes, active.map_or(0, |entry| entry.revision))
                 .await?
         };
-        imports.push((key, revision));
+        imports.push((target_repo, key, revision));
     }
-    Ok(imports)
+    Ok(ActivationOutcome {
+        main: last_main,
+        imports,
+    })
+}
+
+/// Compare the merge against its first parent, then import only content still on main.
+/// An hgl-ai merge also activates configured and currently active repositories' recipes
+/// kept in its `recipes/` directory. Missing files leave existing hub configuration in place.
+/// Every read is the repository's forge's (FORGE-13, #926).
+pub(crate) async fn activate<F: Forge>(
+    forge: &F,
+    settings: &Settings,
+    bus: &Bus,
+    lock: &LandLock,
+    repo: &str,
+    merge: &LandedMerge,
+) -> Result<Vec<(String, u64)>> {
+    let outcome =
+        activate_configs(forge, settings, bus, Some(lock), repo, merge.merge(), true).await?;
+    Ok(outcome
+        .imports
+        .into_iter()
+        .map(|(_, key, revision)| (key, revision))
+        .collect())
+}
+
+/// Commit-scoped recipe activation for a landed `merge_sha` on `source_repo` (no `Release`
+/// config and no landing lock). Shares target-repo discovery, `first_parent` blob comparison,
+/// `config_main_head` / `superseded` guard, recipe validation, and CAS `bus.build_update`
+/// with [`activate`].
+pub async fn activate_recipes<F: Forge>(
+    forge: &F,
+    settings: &Settings,
+    bus: &Bus,
+    source_repo: &str,
+    merge_sha: &str,
+) -> Result<RecipeActivation> {
+    hgl_ai_proto::build::check_repo(source_repo)
+        .map_err(|e| invalid(format!("invalid repository name: {e}")))?;
+    hgl_ai_proto::check_head(merge_sha)
+        .map_err(|e| invalid(format!("invalid merge commit SHA: {e}")))?;
+    let outcome =
+        activate_configs(forge, settings, bus, None, source_repo, merge_sha, false).await?;
+    let imported: Vec<ActivatedRecipe> = outcome
+        .imports
+        .into_iter()
+        .map(|(repo, key, revision)| ActivatedRecipe {
+            repo,
+            key,
+            revision,
+        })
+        .collect();
+    Ok(RecipeActivation {
+        source_repo: source_repo.to_string(),
+        merge: merge_sha.to_string(),
+        main: outcome.main,
+        unchanged: imported.is_empty(),
+        imported,
+    })
 }

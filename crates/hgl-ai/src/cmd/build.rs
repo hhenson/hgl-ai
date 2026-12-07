@@ -254,6 +254,17 @@ enum RecipeCmd {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
     },
+    /// Activate changed recipes from a merged commit on `main`.
+    Activate {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        source_repo: String,
+        merge_sha: String,
+    },
+    /// Check active hub recipes against `recipes/<repo>.toml` on `main`.
+    Check {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: Option<String>,
+    },
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
@@ -678,6 +689,48 @@ fn detach(id: &str, run_dir: &Path, log_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+const ADVISORY_DRIFT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Best-effort advisory check for active-hub-recipe `build run` invocations: warns on
+/// stderr if the active hub recipe differs from `main`, and fails open silently on any
+/// missing forge config/credentials, unreachable forge, timeout, or error.
+async fn warn_if_recipe_drifted(cfg: &Config, repo: &str, revision: u64, content: &[u8]) {
+    let _ = tokio::time::timeout(
+        ADVISORY_DRIFT_TIMEOUT,
+        warn_if_recipe_drifted_with(cfg, repo, revision, content, &super::doctor::PortFiles),
+    )
+    .await;
+}
+
+async fn advisory_drift_warning(
+    cfg: &Config,
+    repo: &str,
+    revision: u64,
+    content: &[u8],
+    files: &dyn hgl_ai_install::doctor::ForgeFiles,
+) -> Option<String> {
+    let active = hgl_ai_install::hub::ActiveRecipe {
+        repo: repo.to_string(),
+        content: content.to_vec(),
+        revision,
+    };
+    let check = hgl_ai_install::doctor::check_active_recipe(cfg, &active, files).await;
+    (check.status == hgl_ai_install::doctor::RecipeStatus::Different)
+        .then(|| format!("hgl-ai: warning: {}", check.detail))
+}
+
+async fn warn_if_recipe_drifted_with(
+    cfg: &Config,
+    repo: &str,
+    revision: u64,
+    content: &[u8],
+    files: &dyn hgl_ai_install::doctor::ForgeFiles,
+) {
+    if let Some(warning) = advisory_drift_warning(cfg, repo, revision, content, files).await {
+        eprintln!("{warning}");
+    }
+}
+
 async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // A local build runs its steps through CapCommand in this process (hgl-ai#1157).
     super::raise_nofile("build");
@@ -728,23 +781,30 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             Err(e) => return Err(e.into()),
         }
     }
-    let (recipe, rev) = match &a.recipe {
+    let (recipe, rev, active_bytes) = match &a.recipe {
         Some(f) => {
             let text = std::fs::read_to_string(f).with_context(|| format!("{}", f.display()))?;
-            (Recipe::parse(&text)?, None)
+            (Recipe::parse(&text)?, None, None)
         }
         None => {
             let Some(b) = &bus else {
                 bail!("no configuration to reach the hub; give --recipe FILE");
             };
             match store::recipe_get(b, &repo, a.recipe_rev).await? {
-                Some(s) => (s.recipe, Some(s.revision)),
+                Some(s) => (s.recipe, Some(s.revision), Some(s.text.into_bytes())),
                 None => {
                     return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
                 }
             }
         }
     };
+    if a.recipe.is_none()
+        && a.recipe_rev.is_none()
+        && a.id.is_none()
+        && let (Some(c), Some(rev), Some(bytes)) = (&cfg, rev, active_bytes.as_deref())
+    {
+        warn_if_recipe_drifted(c, &repo, rev, bytes).await;
+    }
     let head = git_out(&src, &["rev-parse", "--verify", "HEAD^{commit}"]);
     if a.recipe_rev.is_some() && head.is_none() {
         return Err(NotReady("a review build needs a checkout commit".into()).into());
@@ -926,11 +986,11 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let platform = Platform::current().context("this host has no builder platform")?;
     let src = source_dir(a.dir.clone())?.canonicalize()?;
     let repo = repo_name(a.repo.clone(), &src)?;
-    if store::recipe_get(&bus, &repo, a.recipe_rev)
-        .await?
-        .is_none()
-    {
+    let Some(stored) = store::recipe_get(&bus, &repo, a.recipe_rev).await? else {
         return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
+    };
+    if a.recipe.is_none() && a.recipe_rev.is_none() {
+        warn_if_recipe_drifted(&cfg, &repo, stored.revision, stored.text.as_bytes()).await;
     }
     let seat = sender(&cfg)?;
     let task = task_dir().context("a worktree build needs HGL_AI_TASK_DIR")?;
@@ -1033,11 +1093,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             &head[..12]
         );
     }
-    if store::recipe_get(&bus, &repo, a.recipe_rev)
-        .await?
-        .is_none()
-    {
+    let Some(stored) = store::recipe_get(&bus, &repo, a.recipe_rev).await? else {
         return Err(NotReady(store::missing_recipe(&repo, a.recipe_rev)).into());
+    };
+    if a.recipe.is_none() && a.recipe_rev.is_none() {
+        warn_if_recipe_drifted(&cfg, &repo, stored.revision, stored.text.as_bytes()).await;
     }
     // The task's pull request, so a `--notify` receipt resumes the seat's task.
     let issue = match (
@@ -1927,6 +1987,133 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 println!("{rev} {when}");
             }
         }
+        RecipeCmd::Activate {
+            source_repo,
+            merge_sha,
+        } => {
+            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            anyhow::ensure!(
+                settings.repos.contains(&source_repo),
+                "expected a configured repository: {source_repo}"
+            );
+            let gh = super::gh::repo_gh(&cfg, &settings, &source_repo, GhLaunch::Unattended)?;
+            let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, &source_repo)
+                .map_err(super::gh::lift)?;
+            let report = hgl_ai_gh::repo_config::activate_recipes(
+                &forge,
+                &settings,
+                &bus,
+                &source_repo,
+                &merge_sha,
+            )
+            .await
+            .map_err(super::gh::lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if report.imported.is_empty() {
+                println!(
+                    "unchanged ({} {})",
+                    report.source_repo,
+                    hgl_ai_gh::short(&report.merge)
+                );
+            } else {
+                let main_suffix = report
+                    .main
+                    .as_deref()
+                    .map(|m| format!(", main {}", hgl_ai_gh::short(m)))
+                    .unwrap_or_default();
+                for item in &report.imported {
+                    println!(
+                        "{} revision {} (merge {}{main_suffix})",
+                        item.key,
+                        item.revision,
+                        hgl_ai_gh::short(&report.merge),
+                    );
+                }
+            }
+        }
+        RecipeCmd::Check { repo } => {
+            let active = match repo {
+                Some(repo) => {
+                    let key = hgl_ai_proto::build::recipe_key(&repo);
+                    let Some(entry) = bus.build_get(&key).await? else {
+                        if ctx.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": false,
+                                    "error": format!("no active recipe for {repo}"),
+                                }))?
+                            );
+                        } else {
+                            eprintln!("hgl-ai: no recipe for {repo}");
+                        }
+                        return Ok(EXIT_FAIL);
+                    };
+                    vec![hgl_ai_install::hub::ActiveRecipe {
+                        repo,
+                        content: entry.value,
+                        revision: entry.revision,
+                    }]
+                }
+                None => {
+                    let mut recipes = Vec::new();
+                    for key in bus.build_keys("recipe.").await? {
+                        let Some(entry) = bus.build_get(&key).await? else {
+                            continue;
+                        };
+                        recipes.push(hgl_ai_install::hub::ActiveRecipe {
+                            repo: key["recipe.".len()..].to_string(),
+                            content: entry.value,
+                            revision: entry.revision,
+                        });
+                    }
+                    recipes
+                }
+            };
+            if active.is_empty() {
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "recipes": [],
+                        }))?
+                    );
+                } else {
+                    println!("no active recipes");
+                }
+                return Ok(EXIT_OK);
+            }
+            let mut results = Vec::with_capacity(active.len());
+            for item in &active {
+                results.push(
+                    hgl_ai_install::doctor::check_active_recipe(
+                        &cfg,
+                        item,
+                        &super::doctor::PortFiles,
+                    )
+                    .await,
+                );
+            }
+            let all_ok = results
+                .iter()
+                .all(|r| r.status == hgl_ai_install::doctor::RecipeStatus::Match);
+            if ctx.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": all_ok,
+                        "recipes": results,
+                    }))?
+                );
+            } else {
+                for r in &results {
+                    println!("{}", r.into_doctor_check().line());
+                }
+            }
+            return Ok(if all_ok { EXIT_OK } else { EXIT_FAIL });
+        }
     }
     Ok(EXIT_OK)
 }
@@ -2304,5 +2491,75 @@ mod tests {
         assert_eq!(s.status, BuildStatus::Stopped);
         assert_eq!(s.steps[1].status, StepStatus::Stopped);
         assert_eq!(s.reason.as_deref(), Some("the build's process is gone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn advisory_drift_check_handles_match_drift_error_and_timeout_without_failing() {
+        use hgl_ai_install::doctor::{ForgeFiles, MainBlob, MainFile};
+
+        enum Mode {
+            Match,
+            Drift,
+            Error,
+            Hang,
+        }
+        struct MockFiles(Mode);
+        impl ForgeFiles for MockFiles {
+            fn main_file<'a>(&'a self, _: &'a Config, _: &'a str, _: &'a str) -> MainFile<'a> {
+                match self.0 {
+                    Mode::Match => Box::pin(async {
+                        Ok(MainBlob {
+                            head: "1111111122222222333333334444444455555555".into(),
+                            content: Some(b"repo = 'alpha'\n".to_vec()),
+                        })
+                    }),
+                    Mode::Drift => Box::pin(async {
+                        Ok(MainBlob {
+                            head: "1111111122222222333333334444444455555555".into(),
+                            content: Some(b"repo = 'alpha'\n# changed\n".to_vec()),
+                        })
+                    }),
+                    Mode::Error => Box::pin(async { Err("secret-in-reply".into()) }),
+                    Mode::Hang => Box::pin(async { std::future::pending().await }),
+                }
+            }
+        }
+
+        let mut cfg = Config::new("test");
+        cfg.github.repos = vec!["hgl-ai".into(), "alpha".into()];
+        let active = b"repo = 'alpha'\n";
+
+        assert_eq!(
+            advisory_drift_warning(&cfg, "alpha", 7, active, &MockFiles(Mode::Match)).await,
+            None
+        );
+        let warning = advisory_drift_warning(&cfg, "alpha", 7, active, &MockFiles(Mode::Drift))
+            .await
+            .expect("drift emits warning");
+        assert!(warning.contains("recipe.alpha revision 7 differs"));
+        assert!(warning.contains("hgl-ai main (11111111)"));
+
+        assert_eq!(
+            advisory_drift_warning(&cfg, "alpha", 7, active, &MockFiles(Mode::Error)).await,
+            None
+        );
+        assert_eq!(
+            advisory_drift_warning(
+                &Config::new("unconfigured"),
+                "alpha",
+                7,
+                active,
+                &MockFiles(Mode::Drift)
+            )
+            .await,
+            None
+        );
+        // Timeout branch on paused Tokio clock: fails open with None.
+        let timed = tokio::time::timeout(
+            ADVISORY_DRIFT_TIMEOUT,
+            advisory_drift_warning(&cfg, "alpha", 7, active, &MockFiles(Mode::Hang)),
+        )
+        .await;
+        assert!(timed.is_err());
     }
 }
