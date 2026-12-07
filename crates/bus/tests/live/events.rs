@@ -528,8 +528,8 @@ async fn an_event_is_read_forward_by_sequence(layout: Layout) {
 /// E2: a confirmed note or usage record has one matching event; an ordinary note has none,
 /// a retry is deduplicated, and a refused event publish is counted without undoing the note.
 async fn sidecars_match_notes_and_usage_and_fail_best_effort(layout: Layout) {
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serial = SERIAL.lock().unwrap();
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serial = SERIAL.lock().await;
     let Some(hub) = Hub::start(layout) else {
         return;
     };
