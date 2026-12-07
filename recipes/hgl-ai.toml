@@ -156,7 +156,7 @@ name = "build-jobs-integration"
 # Real nats-server, git and fake-ssh processes: the builder service's job handling and
 # the proxy lane's checkouts, kills, reconnects and shutdown (hgl-ai#940, hgl-ai#305).
 # Fails without nats-server.
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree"
 platforms = ["linux", "macos"]
 paths = ["crates/build/**", "crates/bridge/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64

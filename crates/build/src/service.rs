@@ -20,7 +20,8 @@ use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, BuilderRecord, SlotUse, StepStatus, Summary, verdict_platform,
+    BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, SlotUse, StepStatus, Summary,
+    verdict_platform,
 };
 use hgl_ai_proto::{Kind, Seat, utc_now_stamp};
 use tokio::sync::{Notify, watch};
@@ -119,6 +120,8 @@ pub struct Lane {
     handed_over: AtomicBool,
     /// The handover deadline passed: builds stopped now end `stopped`, not queued again.
     expired: AtomicBool,
+    /// How long the last [`QUEUE_WINDOW`] jobs waited to start, in milliseconds, oldest first.
+    queue: Mutex<std::collections::VecDeque<u64>>,
 }
 
 impl Lane {
@@ -159,6 +162,7 @@ impl Lane {
             outgoing: Mutex::new(None),
             handed_over: AtomicBool::new(false),
             expired: AtomicBool::new(false),
+            queue: Mutex::new(std::collections::VecDeque::new()),
             logs,
         }
     }
@@ -303,6 +307,20 @@ impl Lane {
         self.busy() + self.outgoing().map_or(0, |(_, jobs)| jobs)
     }
 
+    /// Count a job that waited `ms` to start in the queue time its record shows.
+    fn note_queue(&self, ms: u64) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= QUEUE_WINDOW {
+            q.pop_front();
+        }
+        q.push_back(ms);
+    }
+
+    fn queue_time(&self) -> Option<QueueTime> {
+        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        QueueTime::of(&q.iter().copied().collect::<Vec<_>>())
+    }
+
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         BuilderRecord {
@@ -336,6 +354,7 @@ impl Lane {
             .to_string(),
             slots: self.slots,
             busy: self.load(),
+            queue: self.queue_time(),
             change_slots: self
                 .cargo_cache
                 .as_ref()
@@ -1037,7 +1056,10 @@ async fn lane_loop(
                 // publish that result, build nothing again.
                 let out = match claim {
                     Claim::Saved(s) => JobOutcome::Publish(s),
-                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run).await,
+                    Claim::Run => {
+                        let at = d.note.created_at.clone();
+                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                    }
                 };
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
@@ -1402,6 +1424,7 @@ enum JobOutcome {
 }
 
 /// Arbitrate with cancellations before doing any checkout or executing steps.
+#[allow(clippy::too_many_arguments)]
 async fn run_job(
     bus: &Arc<Bus>,
     lane: &Arc<Lane>,
@@ -1410,6 +1433,7 @@ async fn run_job(
     cancel: &Cancel,
     seq: u64,
     run: &Arc<Mutex<live::Run>>,
+    enqueued: &str,
 ) -> JobOutcome {
     let meta = Meta {
         builder_job: true,
@@ -1424,6 +1448,8 @@ async fn run_job(
         requester: Some(job.requester.clone()),
         recipe_rev: None,
         slot: None,
+        worktree: job.worktree,
+        queued_ms: queued_ms(enqueued, chrono::Utc::now()),
     };
     if !lane.await_wake(bus, cancel).await {
         return JobOutcome::Retry;
@@ -1485,6 +1511,9 @@ async fn run_job(
             return JobOutcome::Retry;
         }
     }
+    if let Some(ms) = meta.queued_ms {
+        lane.note_queue(ms);
+    }
     match execute_job(bus, lane, settings, job, cancel, meta, s0, seq, run).await {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
         None => JobOutcome::Retry,
@@ -1505,6 +1534,10 @@ async fn execute_job(
     run: &Arc<Mutex<live::Run>>,
 ) -> Option<Summary> {
     let log_dir = lane.logs.join(&job.id);
+    // A worktree build never gives a verdict (hgl-ai#1321), whatever the job says.
+    if job.worktree && (job.verdict.is_some() || job.full) {
+        return Some(driver::not_run(s0, "a worktree build gives no verdict"));
+    }
     let expected_recipe = s0.recipe_rev.take();
     let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
         Ok(Some(r)) => r,
@@ -1552,6 +1585,7 @@ async fn execute_job(
         issue: job.issue,
         shell: false,
         slot: None,
+        worktree: job.worktree.then(|| job.source.clone()).flatten(),
     };
     let mut retried = false;
     // The first attempt's steps, while a retry waits for the remote.
@@ -1770,6 +1804,13 @@ async fn execute_job(
         }
         return Some(driven.summary);
     }
+}
+
+/// How long a job waited, from its note's stamp (whole seconds) to `now`, in milliseconds:
+/// zero when the clocks disagree, `None` for a stamp that is none (hgl-ai#1321).
+fn queued_ms(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let at = hgl_ai_proto::parse_stamp(created_at)?;
+    Some(u64::try_from((now - at).num_milliseconds()).unwrap_or(0))
 }
 
 /// The build ended by itself, passed, failed or not run, with no step stopped part way: its
@@ -2280,5 +2321,50 @@ mod tests {
         let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
         assert_eq!(again.path, path, "kept for the change's next build");
         assert!(again.warm());
+    }
+
+    /// hgl-ai#1321: a builder's record shows the wait of its last jobs and no more than a
+    /// window of them; it shows none before a job ran.
+    #[test]
+    fn the_record_shows_the_recent_queue_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            Default::default(),
+            Default::default(),
+        );
+        let lane = Lane::new(
+            "lab1".into(),
+            hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            Arc::new(ex),
+            1,
+            dir.path().join("logs"),
+        );
+        assert_eq!(lane.record().queue, None);
+        lane.note_queue(4000);
+        lane.note_queue(2000);
+        let q = lane.record().queue.unwrap();
+        assert_eq!(
+            (q.jobs, q.last_ms, q.mean_ms, q.max_ms),
+            (2, 2000, 3000, 4000)
+        );
+        for _ in 0..QUEUE_WINDOW {
+            lane.note_queue(10);
+        }
+        let q = lane.record().queue.unwrap();
+        assert_eq!(q.jobs as usize, QUEUE_WINDOW);
+        assert_eq!(q.max_ms, 10, "the old waits are out of the window");
+    }
+
+    /// hgl-ai#1321: a job's queue time runs from its note's stamp to the start of its
+    /// execution; a bad stamp has none and a clock behind the stamp gives zero.
+    #[test]
+    fn queue_time_runs_from_the_notes_stamp() {
+        let now = hgl_ai_proto::parse_stamp("20261207T101530Z").unwrap();
+        assert_eq!(queued_ms("20261207T101500Z", now), Some(30_000));
+        assert_eq!(queued_ms("20261207T101530Z", now), Some(0));
+        assert_eq!(queued_ms("20261207T101600Z", now), Some(0));
+        assert_eq!(queued_ms("yesterday", now), None);
+        assert_eq!(queued_ms("", now), None);
     }
 }

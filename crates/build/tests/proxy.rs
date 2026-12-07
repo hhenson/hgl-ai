@@ -136,6 +136,7 @@ impl World {
             issue: 0,
             shell: false,
             slot: None,
+            worktree: None,
         }
     }
 
@@ -583,6 +584,8 @@ fn job(id: &str, head: &str) -> (Note, Seat) {
         recipe_rev: None,
         keep_going: false,
         cold: false,
+        worktree: false,
+        source: None,
         verdict: None,
         full: false,
         reply_to: reply.clone(),
