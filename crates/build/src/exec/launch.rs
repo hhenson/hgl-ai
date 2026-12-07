@@ -502,14 +502,12 @@ impl Launch {
             // The gate cannot have exited: it waits for this process. Without the
             // leader's start token the session could not be proven at a takeover (macOS
             // shows no nonce): the gate is not released (hgl-ai#778 r3 7180 F1).
-            Some((held, _)) => hgl_ai_cap::procs::Process::open(pid)
-                .and_then(|p| p.start_token())
-                .and_then(|token| {
-                    held.set_container(Container::Session {
-                        sid: Some(pid),
-                        leader: Some(token),
-                    })
-                }),
+            Some((held, _)) => leader_token(pid).and_then(|token| {
+                held.set_container(Container::Session {
+                    sid: Some(pid),
+                    leader: Some(token),
+                })
+            }),
             None => Ok(()),
         };
         let released = recorded.and_then(|()| {
@@ -577,6 +575,23 @@ impl Drop for Launch {
             && let Err(e) = held.remove()
         {
             tracing::warn!("removing an unused record: {e}");
+        }
+    }
+}
+
+/// The start token of a session's leader that waits behind its gate. macOS can answer
+/// `ESRCH` for a child in the moment after it started (seen on a builder): the gate
+/// cannot exit before it is released, so the read is tried again for a short while.
+fn leader_token(pid: u32) -> io::Result<u64> {
+    let mut tries = 0;
+    loop {
+        match hgl_ai_cap::procs::Process::open(pid).and_then(|p| p.start_token()) {
+            Ok(token) => return Ok(token),
+            Err(e) if tries < 200 && e.raw_os_error() == Some(libc::ESRCH) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
         }
     }
 }
