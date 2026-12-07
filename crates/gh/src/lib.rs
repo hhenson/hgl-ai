@@ -142,13 +142,14 @@ esac
 pub mod forge {
     pub use hgl_ai_forge::forge::*;
 
+    #[path = "../tests/forge"]
     pub mod write {
         #[cfg(test)]
         use hgl_ai_forge::forge::Forge;
         pub use hgl_ai_forge::forge::write::*;
 
         #[cfg(test)]
-        #[path = "../../tests/forge/write_tests.rs"]
+        #[path = "write_tests.rs"]
         pub(crate) mod tests;
     }
 

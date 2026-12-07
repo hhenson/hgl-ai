@@ -264,14 +264,18 @@ def test_texts(root: Path, files: list[str]) -> tuple[dict[str, str], set[str]]:
 
 
 def inline_mod_spans(raw: str) -> list[tuple[int, int, str]]:
-    """Spans `(open_brace, close_brace, name)` of inline `mod name { ... }` blocks."""
+    """Spans `(open_brace, close_brace, dir_segment)` of inline `mod name { ... }` blocks."""
     code = _literals.rust_code(raw)
     spans = []
     for match in INLINE_MOD.finditer(code):
         opening = match.end() - 1
         closing = matching_delimiter(code, opening, "{", "}")
         if closing is not None:
-            spans.append((opening, closing, match.group(1)))
+            line_start = raw.rfind("\n", 0, match.start()) + 1
+            previous = raw[:line_start].rstrip()
+            attr = PATH_ATTR.search(previous[previous.rfind("\n") + 1:])
+            segment = attr.group(1) if attr else match.group(1)
+            spans.append((opening, closing, segment))
     spans.sort(key=lambda item: item[0])
     return spans
 
@@ -290,7 +294,7 @@ def test_graph(texts: dict[str, str], raw_texts: dict[str, str]) -> dict[str, li
         for match in MOD_DECL.finditer(text):
             name = match.group(1)
             enclosing = [mod for start, end, mod in inline if start < match.start() < end]
-            mod_base = "/".join([base, *enclosing]) if enclosing else base
+            mod_base = os.path.normpath("/".join([base, *enclosing])) if enclosing else base
             line_start = text.rfind("\n", 0, match.start()) + 1
             previous = text[:line_start].rstrip()
             attr = PATH_ATTR.search(previous[previous.rfind("\n") + 1:])
