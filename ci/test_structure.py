@@ -338,6 +338,20 @@ class StructureTest(unittest.TestCase):
         self.write("crates/gh/src/lib.rs", "pub mod forge;\npub mod coord;\npub mod bump;\n")
         self.assertFails("entry crates/gh/src/gate.rs is left for a path this change removed")
 
+    def test_forge_crate_providers_and_gh_bounds_follow_crate1(self):
+        self.write("crates/forge/src/lib.rs", "pub mod forge;\n")
+        self.write(
+            "crates/forge/src/forge.rs",
+            "pub mod github;\n#[cfg(any(test, feature = \"test-util\"))]\npub mod fake;\n"
+            "pub fn run<G: Gh>(_g: &G) {}\n",
+        )
+        self.write(
+            "crates/forge/src/forge/github.rs",
+            "pub fn f<G: Gh>(_g: &G) { let _ = ForgeProvider::Github; }\n",
+        )
+        self.write("crates/forge/src/forge/fake.rs", PARSER)
+        self.assertPasses()
+
 
 
 RECIPE = Path(__file__).resolve().parent.parent / "recipes" / "hgl-ai.toml"

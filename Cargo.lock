@@ -1476,6 +1476,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "hgl-ai-forge"
+version = "2026.12.5"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "hgl-ai-bus",
+ "hgl-ai-config",
+ "hgl-ai-proto",
+ "hgl-ai-usage",
+ "libc",
+ "regex",
+ "reqwest",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "toml_edit",
+ "tracing",
+]
+
+[[package]]
 name = "hgl-ai-gh"
 version = "2026.12.5"
 dependencies = [
@@ -1486,11 +1514,11 @@ dependencies = [
  "hgl-ai-build",
  "hgl-ai-bus",
  "hgl-ai-config",
+ "hgl-ai-forge",
  "hgl-ai-install",
  "hgl-ai-owner",
  "hgl-ai-proto",
  "hgl-ai-test-hub",
- "hgl-ai-usage",
  "libc",
  "regex",
  "reqwest",

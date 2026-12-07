@@ -381,6 +381,29 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
     ])
 }
 
+/// Recorded pre-move origins of relocated repository paths (docs/design.md §13, CRATE-6).
+///
+/// A fleet's configured `tier3_paths` replaces the built-in list and may still name a
+/// path's origin from before a move or split; the classifier matches `tier3_paths`
+/// against every recorded origin as well.
+pub fn recorded_path_origins(path: &str) -> Vec<&'static str> {
+    let mut origins = Vec::new();
+    let mut current = path;
+    while let Some(origin) = include_str!("tier3-origins.tsv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(dest, src)| (dest == current).then_some(src))
+    {
+        if origins.contains(&origin) || origin == path {
+            break;
+        }
+        origins.push(origin);
+        current = origin;
+    }
+    origins
+}
+
 /// A path in a sensitive hgl-ai crate stays tier 3 until it is explicitly cleared.
 ///
 /// `crates/forge/` and `crates/release/` take files from `crates/gh` (docs/design.md §13,

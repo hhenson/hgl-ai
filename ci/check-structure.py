@@ -32,11 +32,16 @@ KINDS = ("group", *COUNTS)
 # The provider modules and `config` may name the provider (CRATE-1).
 PROVIDER_PATHS = (
     "crates/config/",
+    "crates/forge/src/forge/github.rs",
+    "crates/forge/src/forge/github/",
+    "crates/forge/src/forge/forgejo.rs",
+    "crates/forge/src/forge/forgejo/",
     "crates/gh/src/forge/github.rs",
     "crates/gh/src/forge/github/",
     "crates/gh/src/forge/forgejo.rs",
     "crates/gh/src/forge/forgejo/",
 )
+FORGE_CRATE = "crates/forge/"
 
 HTTP_LIBRARY = re.compile(r"\b(?:reqwest|hyper|ureq|isahc|surf|attohttpc)\b")
 HTTP_CLIENT = re.compile(
@@ -51,12 +56,15 @@ LINK_HEADER = re.compile(
     r"|\"link\s*:|\brel\s*=\s*\\?\"?next\b|\bfn\s+\w*next_links?\b)"
 )
 PROVIDER = re.compile(r"\bForgeProvider\s*::")
-GH_PATH = r"(?:(?:crate|hgl_ai_gh)\s*::\s*)?(?:exec\s*::\s*)?Gh\b(?!\s*::)"
+GH_PATH = r"(?:(?:crate|hgl_ai_gh|hgl_ai_forge)\s*::\s*)?(?:exec\s*::\s*)?Gh\b(?!\s*::)"
 GH_BOUND = re.compile(
     r"(?:\b[A-Za-z_]\w*\s*:\s*(?:\?Sized\s*\+\s*)?|\bimpl\s+|\bdyn\s+|\+\s*)" + GH_PATH
 )
 MOD_DECL = re.compile(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;")
 PATH_ATTR = re.compile(r"#\s*\[\s*path\s*=\s*\"([^\"]+)\"\s*\]\s*$")
+TEST_UTIL_ATTR = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*any\s*\(\s*test\s*,\s*feature\s*=\s*\"test-util\"\s*\)\s*\)\s*\]"
+)
 MODULE_PATH = re.compile(r"\b(crate|super|self)\b((?:\s*::\s*super\b)*)\s*::\s*")
 IDENT = re.compile(r"[A-Za-z_]\w*")
 
@@ -229,6 +237,18 @@ def production_files(root: Path, files: list[str]) -> dict[str, tuple[str, str]]
             name = match.group(1)
             line_start = no_comments.rfind("\n", 0, match.start()) + 1
             previous = no_comments[:line_start].rstrip()
+            # Skip test-only helper modules exported solely for cross-crate dev-dependencies.
+            attrs_block = []
+            cursor = previous
+            while cursor:
+                nl = cursor.rfind("\n")
+                line = cursor[nl + 1:].strip()
+                if not line.startswith("#["):
+                    break
+                attrs_block.append(line)
+                cursor = cursor[:nl].rstrip() if nl >= 0 else ""
+            if any(TEST_UTIL_ATTR.search(a) for a in attrs_block):
+                continue
             attr = PATH_ATTR.search(previous[previous.rfind("\n") + 1:])
             if attr:
                 parent = PurePosixPath(path).parent
@@ -322,7 +342,7 @@ def scan(root: Path, groups: dict[str, str]) -> Scan:
         if not path.startswith(PROVIDER_PATHS):
             count("provider-branch", path, list(PROVIDER.finditer(code)), code)
         source = group_key(groups, path)
-        if source is None or groups[source] != "forge":
+        if not path.startswith(FORGE_CRATE) and (source is None or groups[source] != "forge"):
             count("gh-bound", path, list(GH_BOUND.finditer(code)), code)
         crate = crate_of(path)
         if crate not in grouped_crates or not module_of(path):

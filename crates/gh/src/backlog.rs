@@ -25,17 +25,14 @@
 //! open issues, issues opened and closed that day, open issues per label. Every round rewrites
 //! it, so the day's last round is the day's sample.
 
-use std::time::{Duration, Instant};
-
 use crate::{Result, state, store};
 use hgl_ai_bus::Bus;
 
-pub use crate::forge::backlog::{Backlog, QueueRow, Reading, TITLE_MAX, clean_title, prioritise};
+pub use crate::forge::backlog::{
+    BACKLOG_EVERY, Backlog, QueueRow, Reading, TITLE_MAX, clean_title, due, prioritise,
+};
 #[allow(unused_imports)]
 pub(crate) use crate::forge::backlog::{Candidate, order};
-
-/// How often the backlog round runs (docs/owner.md §3).
-pub const BACKLOG_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Write a reading to the hub: `backlog`, then each repository's sample of the day.
 pub async fn publish(b: &Bus, r: &Reading) -> Result<()> {
@@ -44,9 +41,4 @@ pub async fn publish(b: &Bus, r: &Reading) -> Result<()> {
         b.metrics_put(m).await?;
     }
     Ok(())
-}
-
-/// Whether a backlog round is due at `now`: none has run, or `every` has passed since the last.
-pub fn due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
-    last.is_none_or(|t| now.saturating_duration_since(t) >= every)
 }
