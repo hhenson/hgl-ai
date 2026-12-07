@@ -966,20 +966,25 @@ mod tests {
             .arg("main"));
         run(git(&src).args(["remote", "add", "origin"]).arg(&clone));
 
+        let snapshots = base.join("snapshots");
+        std::fs::create_dir_all(&snapshots).unwrap();
         let program = std::env::var_os("HGL_AI_CODEX").unwrap_or_else(|| "codex".into());
         let mut c = Command::new(program);
         c.args(["sandbox", "-P", CODEX_PROFILE, "-C"]).arg(&src);
-        for o in codex_profile(&[task.clone(), clone.clone()]) {
+        for o in codex_profile(&[task.clone(), clone.clone(), snapshots.clone()]) {
             c.arg("-c").arg(o);
         }
         let script = format!(
             "echo x > f && git add f && git -c user.name=t -c user.email=t@t commit -qm t \
              && git push -q origin HEAD:refs/heads/t && echo GIT-OK; \
-             touch '{}/f' 2>/dev/null && echo OUTSIDE-WRITTEN; true",
+             echo snapshot > '{0}/f' && echo SNAPSHOT-OK; \
+             touch '{1}/f' 2>/dev/null && echo OUTSIDE-WRITTEN; true",
+            snapshots.display(),
             outside.display()
         );
         let out = run(c.args(["--", "sh", "-c", &script]));
         assert!(out.contains("GIT-OK"), "{out}");
+        assert!(out.contains("SNAPSHOT-OK"), "{out}");
         assert!(!out.contains("OUTSIDE-WRITTEN"), "{out}");
         assert!(!outside.join("f").exists());
         let pushed = run(git(&clone).args(["log", "--format=%s", "-1", "t"]));

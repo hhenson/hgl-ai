@@ -83,7 +83,7 @@ fn snapshot(seat: &Path, private_index: &Path) -> String {
 }
 
 struct Rig {
-    _tmp: tempfile::TempDir,
+    _tmp: Option<tempfile::TempDir>,
     root: PathBuf,
     origin: PathBuf,
     seat: PathBuf,
@@ -96,6 +96,13 @@ impl Rig {
     fn new() -> Rig {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
+        let mut rig = Self::at(root);
+        rig._tmp = Some(tmp);
+        rig
+    }
+
+    fn at(root: PathBuf) -> Rig {
+        let root = root.canonicalize().unwrap();
         let origin = root.join("origin.git");
         std::fs::create_dir_all(&origin).unwrap();
         git(&origin, &["init", "--quiet", "--bare", "-b", "main"]);
@@ -116,7 +123,7 @@ impl Rig {
         git(&seat, &["add", "staged.txt"]);
         let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
         Rig {
-            _tmp: tmp,
+            _tmp: None,
             root,
             origin,
             seat,
@@ -158,12 +165,19 @@ impl Rig {
             .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
             .env("GIT_CONFIG_GLOBAL", self.root.join("builder-gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(
             !o.status.success() && err.contains("dubious ownership"),
-            "{err}"
+            "status {:?}, uid {}, stderr {err}",
+            o.status.code(),
+            unsafe { libc::geteuid() }
         );
     }
 
@@ -465,4 +479,255 @@ fn a_worktree_source_that_cannot_be_trusted_is_not_run() {
     let m = not_run(rig.checkout(&snap, None));
     assert!(m.contains("not on origin"), "{m}");
     assert!(!pwned.exists());
+}
+
+fn worktree_fingerprint(dir: &Path) -> BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<PathBuf, (u64, std::time::SystemTime, Vec<u8>)>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            if e.path().parent() == Some(base) && e.file_name() == ".git" {
+                continue;
+            }
+            let m = e.metadata().unwrap();
+            let rel = e.path().strip_prefix(base).unwrap().to_path_buf();
+            if m.is_dir() {
+                walk(base, &e.path(), out);
+            } else {
+                out.insert(
+                    rel,
+                    (
+                        m.len(),
+                        m.modified().unwrap(),
+                        std::fs::read(e.path()).unwrap(),
+                    ),
+                );
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Production staging exports tracked, untracked and staged changes, but no ignored file,
+/// without changing the seat's HEAD, refs, real index or working files.
+#[test]
+fn production_snapshot_stages_the_worktree_without_changing_it() {
+    let rig = Rig::new();
+    std::fs::write(rig.seat.join(".git/info/exclude"), "ignored\n").unwrap();
+    std::fs::write(rig.seat.join("ignored"), "not in the snapshot\n").unwrap();
+    let before = rig.seat_state();
+    let files_before = worktree_fingerprint(&rig.seat);
+    let snapshot =
+        hgl_ai_build::worktree::stage(&rig.seat, &rig.root.join("work"), "20261207-120000-abcdef")
+            .unwrap();
+    assert!(
+        !snapshot
+            .source
+            .parent()
+            .unwrap()
+            .join(format!(
+                ".20261207-120000-abcdef.{}.tmp",
+                std::process::id()
+            ))
+            .exists()
+    );
+    let ws = rig
+        .ex
+        .prepare(&rig.checkout(&snapshot.head, Some(&snapshot.source)))
+        .unwrap();
+    let slot = Path::new(&ws.src);
+    assert_eq!(
+        std::fs::read_to_string(slot.join("edit.txt")).unwrap(),
+        "edited, not committed\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(slot.join("new.txt")).unwrap(),
+        "new, untracked\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(slot.join("staged.txt")).unwrap(),
+        "staged\n"
+    );
+    assert!(!slot.join("ignored").exists());
+    assert_eq!(git(slot, &["rev-parse", "HEAD"]), snapshot.head);
+    assert_eq!(git(slot, &["rev-parse", "HEAD^"]), before.0);
+    rig.ex.cleanup(&ws).unwrap();
+    assert_eq!(rig.seat_state(), before);
+    assert_eq!(worktree_fingerprint(&rig.seat), files_before);
+}
+
+/// The required two-effective-UID acceptance (hgl-ai#1322), in the user namespace made by
+/// `two_uid_namespace.py`: seat 1000 stages under umask 077, builder 1001 fetches read-only,
+/// and the still-running seat then proves its HEAD, refs, index and files are unchanged.
+#[test]
+fn separate_builder_user_fetches_seat_snapshot_read_only() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    const ROLE: &str = "HGL_TEST_TWO_UID_ROLE";
+    const ROOT: &str = "HGL_TEST_TWO_UID_ROOT";
+    const HEAD: &str = "HGL_TEST_TWO_UID_HEAD";
+    let name = "separate_builder_user_fetches_seat_snapshot_read_only";
+    let role = std::env::var(ROLE).unwrap_or_default();
+    if role == "builder" {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let head = std::env::var(HEAD).unwrap();
+        let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
+        let ex = Local::new(root.join("builder-user"), BTreeMap::new(), Git::default());
+        let checkout = Checkout {
+            train_base: Vec::new(),
+            id: "20261207-120000-abcdef".into(),
+            repo: "demo".into(),
+            url: root.join("origin.git").display().to_string(),
+            head: head.clone(),
+            base: None,
+            issue: 7,
+            shell: false,
+            slot: Some(root.join("builder-slot").display().to_string()),
+            worktree: Some(source.display().to_string()),
+        };
+        let ws = ex.prepare(&checkout).unwrap();
+        let slot = Path::new(&ws.src);
+        assert_eq!(
+            std::fs::read_to_string(slot.join("edit.txt")).unwrap(),
+            "edited, not committed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(slot.join("new.txt")).unwrap(),
+            "new, untracked\n"
+        );
+        assert_eq!(git(slot, &["rev-parse", "HEAD"]), head);
+        let error = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        ex.cleanup(&ws).unwrap();
+        std::fs::write(root.join("builder-ok"), std::process::id().to_string()).unwrap();
+        println!("builder uid 1001: fetch passed; direct write denied");
+        return;
+    }
+    if role == "seat" {
+        let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        let rig = Rig::at(root);
+        let before = rig.seat_state();
+        let files_before = worktree_fingerprint(&rig.seat);
+        // SAFETY: this dedicated subprocess changes only its own umask.
+        unsafe { libc::umask(0o077) };
+        let snapshot = hgl_ai_build::worktree::stage(
+            &rig.seat,
+            &rig.root.join("work"),
+            "20261207-120000-abcdef",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&snapshot.source).unwrap().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            std::fs::metadata(rig.root.join("work")).unwrap().mode() & 0o777,
+            0o755
+        );
+        println!("snapshot={}", snapshot.head);
+        std::io::stdout().flush().unwrap();
+        let mut go = [0];
+        std::io::stdin().read_exact(&mut go).unwrap();
+        assert_eq!(rig.seat_state(), before, "HEAD, refs, status, stash, index");
+        assert_eq!(worktree_fingerprint(&rig.seat), files_before);
+        let second = hgl_ai_build::worktree::stage(
+            &rig.seat,
+            &rig.root.join("work"),
+            "20261207-120000-abcdee",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(second.source).unwrap().mode() & 0o777,
+            0o444
+        );
+        println!(
+            "seat uid 1000: existing foreign-owned snapshot root accepted; HEAD, refs, index and working files unchanged"
+        );
+        return;
+    }
+    if std::env::var_os("HGL_TEST_TWO_UID").is_none() {
+        eprintln!(
+            "skipped: run `python3 crates/build/tests/two_uid_namespace.py` for the isolated two-UID case"
+        );
+        return;
+    }
+    assert_eq!(unsafe { libc::geteuid() }, 0, "the namespace maps root");
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let root = tmp.path().join("case");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        !root.join("work").exists(),
+        "production creates the absent work root"
+    );
+    let test = std::env::current_exe().unwrap();
+    let command = |role: &str, uid: u32| {
+        let mut c = Command::new("chroot");
+        c.arg(format!("--userspec={uid}:{uid}"))
+            .arg("/")
+            .arg(&test)
+            .args(["--exact", name, "--nocapture"])
+            .env(ROLE, role)
+            .env(ROOT, &root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        c
+    };
+    let mut seat = command("seat", 1000).spawn().unwrap();
+    let mut stdout = std::io::BufReader::new(seat.stdout.take().unwrap());
+    let snapshot = loop {
+        let mut line = String::new();
+        let bytes = stdout.read_line(&mut line).unwrap();
+        if let Some(snapshot) = line.strip_prefix("snapshot=").map(str::trim) {
+            break snapshot.to_string();
+        }
+        if bytes == 0 {
+            drop(seat.stdin.take());
+            let output = seat.wait_with_output().unwrap();
+            panic!(
+                "seat failed before staging: {line}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
+    assert_eq!(std::fs::metadata(&source).unwrap().uid(), 1000);
+
+    let mut builder = command("builder", 1001);
+    builder.env(HEAD, &snapshot);
+    let built = builder.output().unwrap();
+    let chowned = Command::new("chown")
+        .args(["0:0"])
+        .arg(root.join("work/snapshots"))
+        .status()
+        .unwrap();
+    assert!(chowned.success());
+    seat.stdin.as_mut().unwrap().write_all(b"go").unwrap();
+    let seated = seat.wait_with_output().unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(
+        seated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seated.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(root.join("builder-ok")).unwrap().uid(),
+        1001
+    );
+    println!("two distinct unprivileged effective UIDs: seat 1000, builder 1001");
 }

@@ -511,7 +511,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         } else if n.sender.is_screen() {
             s.push_str("From the screen, not a ruling.\n");
         }
-        s.push_str(&truncate(n.body.trim_end(), budget));
+        let rendered = crate::completion::render_receipt(n);
+        s.push_str(&truncate(
+            rendered.as_deref().unwrap_or_else(|| n.body.trim_end()),
+            budget,
+        ));
         s.push('\n');
     }
     s
@@ -786,6 +790,45 @@ mod tests {
         assert!(p.contains("answer from screen to w1"));
         assert!(p.contains("From the screen, not a ruling.\nSee #184."));
         assert!(!p.contains("Post a ruling"));
+    }
+
+    #[test]
+    fn a_builder_receipt_is_rendered_as_a_concise_summary() {
+        let s = seat("w1");
+        let summary = serde_json::json!({
+            "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
+            "head": "a".repeat(40), "host": "build-1", "platform": "linux",
+            "executor": "local", "status": "fail", "worktree": true,
+            "started_at": "", "log_dir": "",
+            "steps": [{"name": "test", "status": "fail", "wall_ms": 1,
+                "exit": 7, "limit": "time", "reason": "deadline", "log": "test.log"}],
+            "errors_total": 1,
+            "errors": [{"step": "test", "file": "src/lib.rs", "line": 9,
+                "message": "mismatch", "count": 1, "start": 0, "end": 1}],
+            "tests": {"passed": 4, "failed": 1, "skipped": 2,
+                "failures": [{"step": "test", "name": "parser::bad",
+                    "message": "assertion", "start": 2, "end": 3}]},
+        });
+        let n = Note::new(
+            seat("builder-build-1"),
+            s.clone(),
+            Kind::Receipt,
+            summary.to_string(),
+        );
+        let p = build(&ctx(None, &s), &[(1, 1, &n)]);
+        for expected in [
+            "build 20261207-120000-abcdef demo at aaaaaaaaaaaa+worktree on build-1 (linux): FAIL in 0.0s",
+            "worktree build: the role's tree as it stands, not a pushed commit; no verdict",
+            "exit 7 time limit: deadline",
+            "steps: 0 passed, 1 failed, 0 skipped",
+            "src/lib.rs:9 mismatch  [test.log 0-1]",
+            "tests: 4 passed, 1 failed, 2 skipped",
+            "FAILED parser::bad: assertion  [test.log 2-3]",
+            "hgl-ai build log 20261207-120000-abcdef STEP|REPORT --bytes START-END",
+        ] {
+            assert!(p.contains(expected), "missing {expected:?} in {p}");
+        }
+        assert!(!p.contains("\"steps\""), "raw transport JSON leaked: {p}");
     }
 
     #[test]

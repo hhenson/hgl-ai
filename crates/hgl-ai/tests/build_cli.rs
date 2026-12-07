@@ -1079,6 +1079,208 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
 }
 
+/// B2b's opt-in path: a dirty task snapshot goes only to its own host builder, returns an
+/// id without waiting, and ends with a task-addressed receipt after the bundle is consumed.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
+    let Some(hub) = Hub::start("worktree-submit") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.builder.worktree = true;
+    cfg.save(&hub.config).unwrap();
+
+    let remotes = hub.dir.0.join("remotes");
+    std::fs::create_dir_all(&remotes).unwrap();
+    git(
+        &remotes,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let src = hub.dir.0.join("seat");
+    git(
+        &hub.dir.0,
+        &[
+            "clone",
+            "--quiet",
+            &remotes.join("demo.git").display().to_string(),
+            "seat",
+        ],
+    );
+    std::fs::write(src.join("tracked"), "committed\n").unwrap();
+    git(&src, &["add", "tracked"]);
+    git(&src, &["commit", "--quiet", "-m", "initial"]);
+    git(&src, &["push", "--quiet", "origin", "main"]);
+    let pushed = git(&src, &["rev-parse", "HEAD"]);
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'snapshot'\nrun = 'test \"$(cat tracked)\" = dirty && test -f untracked'\n[[step]]\nname = 'pushed'\nrun = 'true'\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", &recipe.display().to_string()]);
+    assert!(o.status.success(), "{}", text(&o));
+    let _builder = Proc(
+        hub.cmd(&["builder", "run"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(hub.dir.0.join("builder.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let o = hub.run(&["--json", "builder", "list"]);
+        let ready = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<BuilderRecord>(line).ok())
+            .any(|b| b.label == "lab1" && b.ready());
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "builder not ready");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let task = hub.dir.0.join("work/w1/demo-7");
+    std::fs::create_dir_all(&task).unwrap();
+    hgl_ai_tree::write_task(
+        &task,
+        &hgl_ai_tree::TaskFile {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            repo: "demo".into(),
+            issue: 7,
+            review: false,
+            head: None,
+            branch: Some("task".into()),
+            base: "origin/main".into(),
+            main: Some(pushed.clone()),
+            start: pushed.clone(),
+            created_at: "20261207T000000Z".into(),
+            conflicts: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            handoff_seq: None,
+            assign_done_seq: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            local_branch: None,
+        },
+    )
+    .unwrap();
+    std::fs::write(src.join("tracked"), "dirty\n").unwrap();
+    std::fs::write(src.join("untracked"), "snapshot me\n").unwrap();
+    let refs = git(&src, &["for-each-ref"]);
+    let index = std::fs::read(src.join(".git/index")).unwrap();
+
+    let o = hub
+        .cmd(&[
+            "--json", "build", "run", "demo", "--steps", "snapshot", "--dir",
+        ])
+        .arg(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let submitted: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(submitted["builder"], "lab1");
+    assert_eq!(submitted["worktree"], true);
+    let snapshot = submitted["head"].as_str().unwrap();
+    assert_ne!(snapshot, pushed);
+    let id = submitted["id"].as_str().unwrap();
+    assert!(git(&src, &["branch", "--contains", snapshot]).is_empty());
+    assert_eq!(git(&src, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(git(&src, &["for-each-ref"]), refs);
+    assert_eq!(std::fs::read(src.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(src.join("tracked")).unwrap(),
+        "dirty\n"
+    );
+    assert!(src.join("untracked").is_file());
+
+    let o = hub.run(&["--json", "build", "wait", id, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["worktree"], true);
+    assert_eq!(summary["head"], snapshot);
+    let staged = hub
+        .dir
+        .0
+        .join("work/snapshots")
+        .join(format!("{id}.bundle"));
+    assert!(
+        !staged.exists(),
+        "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
+        staged.display(),
+        std::fs::read_to_string(
+            hub.dir
+                .0
+                .join("work/builder/logs/lab1")
+                .join(id)
+                .join("request.json")
+        )
+        .unwrap_or_default(),
+        std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+    );
+
+    // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
+    let o = hub
+        .cmd(&[
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--platform",
+            platform(),
+            "--head",
+            &pushed,
+            "--steps",
+            "pushed",
+        ])
+        .current_dir(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-2")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let submitted: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(submitted["builder"], "lab1");
+    assert!(submitted.get("status").is_none(), "not a waited summary");
+    let second = submitted["id"].as_str().unwrap();
+    let o = hub.run(&["--json", "build", "wait", second, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
+    let bus = runtime.block_on(async {
+        hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
+            .await
+            .unwrap()
+    });
+    let notes = runtime
+        .block_on(bus.read_notes(
+            &[hgl_ai_proto::Seat::new("w1").unwrap()],
+            1,
+            10,
+            Duration::ZERO,
+        ))
+        .unwrap();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for note in notes {
+        let note = note.note;
+        assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
+        assert_eq!(note.issue, 7);
+        assert_eq!(note.repo.as_deref(), Some("demo"));
+        assert_eq!(note.sender.as_str(), "builder-lab1");
+    }
+}
+
 /// Carbon's finding 7 on #12: a detached build inside an agent turn would end with the
 /// turn (its slice and marker are the turn's), so it is refused with the way that
 /// outlives the turn.
@@ -2382,6 +2584,9 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     let token = run.grant(&dir.join("hub.token"), false).unwrap();
     run.set_env("HGL_AI_HUB_CREDENTIAL", token);
     run.set_env("CARGO_HOME", cache.join("cargo"));
+    let snapshots = dir.join("work/snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    run.grant(&snapshots, true).unwrap();
     let mut cmd = run
         .command(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
         .unwrap();
@@ -2412,23 +2617,48 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["status"], "pass");
     assert_eq!(s["requester"], "w1");
+
+    // The B2b snapshot root is outside the task directory and clone. The same seat profile
+    // permits its write once the bridge grants the provisioned directory.
+    let o = run
+        .command(Path::new("/bin/sh"))
+        .unwrap()
+        .args(["-c", "printf snapshot > \"$HGL_AI_SNAPSHOT_ROOT/probe\""])
+        .env("HGL_AI_SNAPSHOT_ROOT", &snapshots)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_to_string(snapshots.join("probe")).unwrap(),
+        "snapshot"
+    );
 }
 
 #[test]
 fn build_watch_wrapper_omits_a_blank_watermark() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let scratch = Scratch::new("watch-watermark");
     let data = scratch.0.join("hgl-ai");
     std::fs::create_dir(&data).unwrap();
     let bin = scratch.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let stub = bin.join("hgl-ai");
-    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths = vec![bin];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let path = std::env::join_paths(paths).unwrap();
-    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/hgl-buildwatch");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stub_src = manifest_dir.join("tests/build_cli/hgl-ai-stub");
+    // Symlink a tracked, pre-existing stub and only `cat` into `bin`, then keep
+    // `PATH` restricted to `bin`: writing a fresh `#!` stub inside a multi-threaded
+    // test process lets concurrent `fork()`/`spawn()` calls inherit its write fd and
+    // fail `execve` with `ETXTBSY`, causing `dash` to fall through `PATH` to a real
+    // `hgl-ai`.
+    symlink(&stub_src, bin.join("hgl-ai")).unwrap();
+    let cat = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cat"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .expect("executable cat on PATH");
+    symlink(&cat, bin.join("cat")).unwrap();
+    let wrapper = manifest_dir.join("../../packaging/hgl-buildwatch");
     for (contents, expected) in [
         (None, "build\nwatch\n"),
         (Some(""), "build\nwatch\n"),
@@ -2444,11 +2674,16 @@ fn build_watch_wrapper_omits_a_blank_watermark() {
         }
         let output = Command::new(&wrapper)
             .env("XDG_DATA_HOME", &scratch.0)
-            .env("PATH", &path)
+            .env("PATH", &bin)
             .output()
             .unwrap();
-        assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{}",
+            text(&output)
+        );
     }
 }
 

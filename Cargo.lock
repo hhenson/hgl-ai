@@ -1624,6 +1624,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hex",
+ "hgl-ai-cap",
  "nkeys",
  "regex",
  "serde",
