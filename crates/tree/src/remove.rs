@@ -130,6 +130,7 @@ fn configured_ranges() -> io::Result<Vec<UidRange>> {
     Ok(Vec::new())
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn read_ranges(path: &Path, uid: u32, username: Option<&str>) -> io::Result<Vec<UidRange>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(parse_ranges(&text, uid, username)),
@@ -138,6 +139,7 @@ fn read_ranges(path: &Path, uid: u32, username: Option<&str>) -> io::Result<Vec<
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn parse_ranges(text: &str, uid: u32, username: Option<&str>) -> Vec<UidRange> {
     let numeric = uid.to_string();
     text.lines()
