@@ -124,6 +124,85 @@ impl Rig {
         }
     }
 
+    /// The builder as another OS user: git there treats every repository the builder does
+    /// not own as foreign (`GIT_TEST_ASSUME_DIFFERENT_OWNER`), the seat's among them, and
+    /// trusts only its own tree (`safe.directory`), as a builder user's global config does.
+    /// The seat itself still reads its repository as its own.
+    fn foreign(mut self) -> Rig {
+        let config = self.root.join("builder-gitconfig");
+        let builder = self.root.join("builder");
+        std::fs::write(
+            &config,
+            format!("[safe]\n\tdirectory = {}/*\n", builder.display()),
+        )
+        .unwrap();
+        let git = Git {
+            program: "git".into(),
+            env: vec![
+                ("GIT_TEST_ASSUME_DIFFERENT_OWNER".into(), "1".into()),
+                ("GIT_CONFIG_GLOBAL".into(), config.into_os_string()),
+            ],
+        };
+        self.ex = Local::new(builder, BTreeMap::new(), git);
+        self
+    }
+
+    /// Proof that the seat's repository is foreign to the builder's git: it will not even
+    /// run `status` in it.
+    fn assert_foreign(&self) {
+        let o = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&self.seat)
+            .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+            .env("GIT_CONFIG_GLOBAL", self.root.join("builder-gitconfig"))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            !o.status.success() && err.contains("dubious ownership"),
+            "{err}"
+        );
+    }
+
+    /// A bundle of `snap` in a directory of its own, made in a copy of the seat's
+    /// repository, so no ref of the seat's own moves.
+    fn bundle(&self, snap: &str) -> PathBuf {
+        let copy = self.root.join("copy.git");
+        git(
+            &self.root,
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                self.seat.to_str().unwrap(),
+                "copy.git",
+            ],
+        );
+        git(
+            &copy,
+            &[
+                "fetch",
+                "--quiet",
+                self.seat.join(".git").to_str().unwrap(),
+                snap,
+            ],
+        );
+        git(&copy, &["update-ref", "refs/hgl/snapshot", snap]);
+        let bundles = self.root.join("bundles");
+        std::fs::create_dir(&bundles).unwrap();
+        let bundle = bundles.join("snapshot.bundle");
+        git(
+            &copy,
+            &[
+                "bundle",
+                "create",
+                bundle.to_str().unwrap(),
+                "refs/hgl/snapshot",
+            ],
+        );
+        bundle
+    }
+
     fn checkout(&self, head: &str, source: Option<&Path>) -> Checkout {
         Checkout {
             train_base: Vec::new(),
@@ -287,43 +366,9 @@ fn the_next_snapshot_of_a_change_updates_the_slot_in_place() {
 fn an_unpushed_snapshot_is_checked_out_from_a_read_only_bundle() {
     let rig = Rig::new();
     let snap = snapshot(&rig.seat, &rig.root.join("private-index"));
-    // The bundle needs a ref to name the commit; it is made in a copy of the seat's
-    // repository, so no ref of the seat's own moves.
-    let copy = rig.root.join("copy.git");
-    git(
-        &rig.root,
-        &[
-            "clone",
-            "--quiet",
-            "--bare",
-            rig.seat.to_str().unwrap(),
-            "copy.git",
-        ],
-    );
-    git(
-        &copy,
-        &[
-            "fetch",
-            "--quiet",
-            rig.seat.join(".git").to_str().unwrap(),
-            &snap,
-        ],
-    );
-    git(&copy, &["update-ref", "refs/hgl/snapshot", &snap]);
-    let bundles = rig.root.join("bundles");
-    std::fs::create_dir(&bundles).unwrap();
-    let bundle = bundles.join("snapshot.bundle");
-    git(
-        &copy,
-        &[
-            "bundle",
-            "create",
-            bundle.to_str().unwrap(),
-            "refs/hgl/snapshot",
-        ],
-    );
+    let bundle = rig.bundle(&snap);
     let before = rig.seat_state();
-    let guard = read_only(&bundles);
+    let guard = read_only(bundle.parent().unwrap());
     let ws = rig.ex.prepare(&rig.checkout(&snap, Some(&bundle))).unwrap();
     assert_eq!(
         std::fs::read_to_string(Path::new(&ws.src).join("new.txt")).unwrap(),
@@ -333,6 +378,37 @@ fn an_unpushed_snapshot_is_checked_out_from_a_read_only_bundle() {
     drop(guard);
     assert_eq!(rig.seat_state(), before);
     rig.ex.cleanup(&ws).unwrap();
+}
+
+/// The builder as a different OS user (hgl-ai#1321): git there sees the seat's repository
+/// and the bundle's directory as foreign, and trusts only its own tree. Both transports
+/// still give the commit, read-only, and the seat's HEAD, refs, index, stash and files are
+/// as they were. (Git's ownership model is simulated; a second real OS user is not.)
+#[test]
+fn a_builder_of_another_owner_reads_a_snapshot_read_only() {
+    let rig = Rig::new().foreign();
+    rig.assert_foreign();
+    let snap = snapshot(&rig.seat, &rig.root.join("private-index"));
+    let bundle = rig.bundle(&snap);
+    let before = rig.seat_state();
+    let tree_before = fingerprint(&rig.seat);
+    let bundles_before = fingerprint(bundle.parent().unwrap());
+    let git_dir = rig.seat.join(".git");
+    let guards = [read_only(&git_dir), read_only(bundle.parent().unwrap())];
+    for source in [&git_dir, &bundle] {
+        let ws = rig.ex.prepare(&rig.checkout(&snap, Some(source))).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&ws.src).join("edit.txt")).unwrap(),
+            "edited, not committed\n",
+            "{source:?}"
+        );
+        assert_eq!(git(Path::new(&ws.src), &["rev-parse", "HEAD"]), snap);
+        rig.ex.cleanup(&ws).unwrap();
+    }
+    drop(guards);
+    assert_eq!(fingerprint(&rig.seat), tree_before, "files of the seat");
+    assert_eq!(fingerprint(bundle.parent().unwrap()), bundles_before);
+    assert_eq!(rig.seat_state(), before);
 }
 
 /// What a worktree job's source may not be, and what git may not be made to do with it:

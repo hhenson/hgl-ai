@@ -206,8 +206,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `source`, the absolute path of a git directory or a `.bundle` file on that host (no `..`,
   no link on the path, no option or remote form). Git only reads the source and writes the
   object into the builder's clone, so the requester's worktree, index and refs are
-  untouched; a bundle needs only read access, a git directory must pass git's ownership
-  check for the builder's user. It builds in the change's slot like any job, and never gives
+  untouched; a builder of another OS user needs only read access to the source (git
+  `upload-pack` applies no `safe.directory` check). It builds in the change's slot like any job, and never gives
   a verdict: `verdict` and `full` are refused, no `HGL_VERDICTS` key is written, and the
   summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the

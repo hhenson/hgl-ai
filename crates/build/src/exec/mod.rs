@@ -545,10 +545,10 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
 /// `source` (a git directory or a bundle, checked by [`HostOps::worktree_source`]). Git only
 /// reads the source: it writes no ref, no `FETCH_HEAD` and nothing in the requester's
 /// worktree, index or branches, and takes no option from the path (it follows `--`). Only
-/// the `file` transport is allowed, so no path is read as a remote or a helper. A bundle is
-/// read as a file, so a builder of another OS user needs no ownership of it; a git directory
-/// of another owner is refused by git's own ownership check unless the builder's own
-/// `safe.directory` allows it.
+/// the `file` transport is allowed, so no path is read as a remote or a helper. A builder of
+/// another OS user needs only read access to the source, a git directory or a bundle: the
+/// fetch runs `upload-pack`, which does not apply the ownership check of `safe.directory`
+/// (tested with a simulated foreign owner).
 fn fetch_worktree(h: &dyn HostOps, clone: &str, source: &str, head: &str) -> Result<(), Prep> {
     let path = h.worktree_source(source)?;
     let o = h.git(
