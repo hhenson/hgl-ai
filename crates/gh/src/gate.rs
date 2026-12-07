@@ -206,9 +206,9 @@ pub struct Facts {
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     pub tier: Option<LandingTier>,
     /// Declared closing issues resolved for this PR (`--closes`, ledger, trees, branch, `Closes-task:`).
-    pub declared_closing: Option<Vec<IssueRef>>,
+    pub declared_closing: Option<Box<[IssueRef]>>,
     /// Any PR-body/title closing-keyword refusal (`Some(None)`: clear).
-    pub closing_block: Option<Option<String>>,
+    pub closing_block: Option<Option<Box<str>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1898,15 +1898,16 @@ async fn fill<F: Forge>(
             f.receipt_carry = Some(from);
         }
         Need::ClosingKeywords => {
-            let declared = declared_closing_tasks(s, bus, repo, &f.pr, closes).await?;
+            let declared = Box::pin(declared_closing_tasks(s, bus, repo, &f.pr, closes)).await?;
             let full = s.full(repo);
             let block = crate::forge::closing::check_pr_closing_keywords(
                 &full,
                 &f.pr.body,
                 Some(&f.pr.title),
                 &declared,
-            );
-            f.declared_closing = Some(declared);
+            )
+            .map(String::into_boxed_str);
+            f.declared_closing = Some(declared.into_boxed_slice());
             f.closing_block = Some(block);
         }
     }
@@ -2040,9 +2041,9 @@ pub async fn evaluate_with_forge<F: Forge>(
                 ));
             }
         }
-        evaluate_with(
+        Box::pin(evaluate_with(
             forge, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
-        )
+        ))
         .await
     }
     .await;
@@ -2125,7 +2126,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
         train: true,
         ..Opts::default()
     };
-    evaluate_with(
+    Box::pin(evaluate_with(
         &forge,
         s,
         Some(bus),
@@ -2138,7 +2139,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
         builds.map(|(_, lock)| lock),
         builds.map(|(builds, _)| builds),
         Some(position),
-    )
+    ))
     .await
 }
 
@@ -2231,7 +2232,7 @@ async fn evaluate_with<F: Forge>(
                 if opts.pinned_main.is_some() && n == Need::Verdicts {
                     eprintln!("landing helper checking or requesting build verdicts");
                 }
-                let read = fill(
+                let read = Box::pin(fill(
                     forge,
                     s,
                     bus,
@@ -2242,7 +2243,7 @@ async fn evaluate_with<F: Forge>(
                     opts.closes,
                     requests,
                     position,
-                );
+                ));
                 match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
                         return Ok(intent::held(repo, number, &f.pr.head, &until).approve());
@@ -2445,7 +2446,7 @@ async fn evaluate_with<F: Forge>(
                     ));
                 }
                 // Every outcome of the merge step is the approved gate's.
-                let merging = merge_step(
+                let merging = Box::pin(merge_step(
                     forge,
                     s,
                     bus,
@@ -2458,7 +2459,7 @@ async fn evaluate_with<F: Forge>(
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
-                );
+                ));
                 let r = crate::land::report_wait(
                     merging,
                     opts.pinned_main.is_some(),
@@ -2614,7 +2615,7 @@ async fn merge_step<F: Forge>(
     }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = LandingTarget::new(s, repo, number, head)?;
-    let (submission, approval_id) = match merge::approved_request_with(
+    let (submission, approval_id) = match Box::pin(merge::approved_request_with(
         forge,
         &target,
         main,
@@ -2622,8 +2623,8 @@ async fn merge_step<F: Forge>(
         lock,
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
-        declared_closing.to_vec(),
-    )
+        declared_closing,
+    ))
     .await
     {
         Ok(a) => a,
@@ -2865,7 +2866,7 @@ mod tests {
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
             tier: Some(LandingTier::Labeled(3)),
-            declared_closing: Some(Vec::new()),
+            declared_closing: Some(Box::new([])),
             closing_block: Some(None),
         }
     }

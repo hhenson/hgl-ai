@@ -339,7 +339,8 @@ impl ForgejoForge<'_> {
         if let Some(why) = self.check_closing_keywords(target, &confirmed, &declared) {
             return refused(why);
         }
-        let merged = self.stage_and_move(target, main, guard, &declared).await?;
+        drop(confirmed);
+        let merged = Box::pin(self.stage_and_move(target, main, guard, &declared)).await?;
         done(merged)
     }
 
@@ -433,9 +434,11 @@ impl ForgejoForge<'_> {
         }
         // 2. The exact head, then `main` from exactly the base the gate saw (PC-1, PC-11).
         self.admitted(repo, guard, "moving main").await?;
-        let confirmed = self.confirm_target_with_pull(target, main).await?;
-        if let Some(why) = self.check_closing_keywords(target, &confirmed, declared) {
-            return Ok(Merge::Refused { why, stop: None });
+        {
+            let confirmed = self.confirm_target_with_pull(target, main).await?;
+            if let Some(why) = self.check_closing_keywords(target, &confirmed, declared) {
+                return Ok(Merge::Refused { why, stop: None });
+            }
         }
         if let Err(e) =
             r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))

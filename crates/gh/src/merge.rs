@@ -84,7 +84,7 @@ struct GateLandingChecks<'a, F> {
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
-    declared_closing: Vec<IssueRef>,
+    declared_closing: &'a [IssueRef],
 }
 
 impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
@@ -151,7 +151,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
     }
 
     async fn declared_closing_issues(&self) -> Result<Vec<IssueRef>> {
-        Ok(self.declared_closing.clone())
+        Ok(self.declared_closing.to_vec())
     }
 }
 
@@ -166,17 +166,7 @@ pub(crate) async fn approved_request<F: Forge>(
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
 ) -> Result<(Submission, LandingAttempt)> {
-    approved_request_with(
-        forge,
-        target,
-        main,
-        bus,
-        lock,
-        automatic,
-        review_bot,
-        Vec::new(),
-    )
-    .await
+    approved_request_with(forge, target, main, bus, lock, automatic, review_bot, &[]).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,7 +178,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
     lock: Option<&crate::lock::LandLock>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
-    declared_closing: Vec<IssueRef>,
+    declared_closing: &[IssueRef],
 ) -> Result<(Submission, LandingAttempt)> {
     let guard = Guard::new(bus, lock.map(|l| l as _));
     let checks = GateLandingChecks {
@@ -200,7 +190,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
         review_bot,
         declared_closing,
     };
-    forge.merge_at_head(target, main, guard, &checks).await
+    Box::pin(forge.merge_at_head(target, main, guard, &checks)).await
 }
 
 pub(crate) async fn retire_stale_approval<F: Forge>(
