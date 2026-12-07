@@ -660,11 +660,17 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
     let mut stdout = std::io::BufReader::new(seat.stdout.take().unwrap());
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
-    let snapshot = line
-        .strip_prefix("snapshot=")
-        .map(str::trim)
-        .unwrap_or_else(|| panic!("seat failed before staging: {line}"))
-        .to_string();
+    let snapshot = match line.strip_prefix("snapshot=").map(str::trim) {
+        Some(snapshot) => snapshot.to_string(),
+        None => {
+            drop(seat.stdin.take());
+            let output = seat.wait_with_output().unwrap();
+            panic!(
+                "seat failed before staging: {line}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
     let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
     assert_eq!(std::fs::metadata(&source).unwrap().uid(), 1000);
 
