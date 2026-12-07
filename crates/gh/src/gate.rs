@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::Gh;
-use crate::forge::{self, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
+use crate::forge::{self, Guarded, IssueRef, LandingTarget, ReviewThread, ReviewThreadComment};
 pub use crate::forge::{
     ChangedPath, CheckRun, FileList, PrFile, PullRequest as Pr,
     github::{commit_statuses, compare_files, latest_checks, pr_files},
@@ -205,6 +205,10 @@ pub struct Facts {
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     pub tier: Option<LandingTier>,
+    /// Declared closing issues resolved for this PR (`--closes`, ledger, trees, branch, `Closes-task:`).
+    pub declared_closing: Option<Vec<IssueRef>>,
+    /// Any PR-body/title closing-keyword refusal (`Some(None)`: clear).
+    pub closing_block: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +230,7 @@ pub enum Need {
     OwnerQuestion,
     Authors,
     ReceiptCarry,
+    ClosingKeywords,
 }
 
 pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
@@ -1143,6 +1148,9 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         );
         return done(Kind::Blocked, line, false);
     }
+    if let Some(why) = need!(f.closing_block, Need::ClosingKeywords) {
+        return done(Kind::Blocked, format!("{line} {why} BLOCKED"), false);
+    }
     Step::Merge(line)
 }
 
@@ -1889,8 +1897,48 @@ async fn fill<F: Forge>(
             };
             f.receipt_carry = Some(from);
         }
+        Need::ClosingKeywords => {
+            let declared = declared_closing_tasks(s, bus, repo, &f.pr, closes).await?;
+            let full = s.full(repo);
+            let block = crate::forge::closing::check_pr_closing_keywords(
+                &full,
+                &f.pr.body,
+                Some(&f.pr.title),
+                &declared,
+            );
+            f.declared_closing = Some(declared);
+            f.closing_block = Some(block);
+        }
     }
     Ok(())
+}
+
+async fn declared_closing_tasks(
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    pr: &Pr,
+    closes: Option<u64>,
+) -> Result<Vec<IssueRef>> {
+    let full = s.full(repo);
+    let mut declared = crate::forge::closing::parse_closes_task_fields(&full, &pr.body);
+    if let Some(n) = closes {
+        declared.push(IssueRef::new(&full, n));
+    }
+    if pr.head_is_on(&full) {
+        if let Some(n) = state::issue_from_branch(&pr.branch, &s.branch_prefix) {
+            declared.push(IssueRef::new(&full, n));
+        }
+        if let Some(b) = bus {
+            let ledger = crate::authors::read(b, repo, pr.number).await?;
+            declared.extend(ledger.tasks.into_iter().map(|n| IssueRef::new(&full, n)));
+            let trees = b.trees().await?;
+            for tree in state::registered_pr_tasks(&trees, repo, &pr.branch, pr.number) {
+                declared.push(IssueRef::new(&full, tree.task.issue));
+            }
+        }
+    }
+    Ok(declared)
 }
 
 /// Confirm the tier and its comparison base before a forge write.
@@ -2409,6 +2457,7 @@ async fn evaluate_with<F: Forge>(
                     advisory.as_deref(),
                     opts,
                     lock,
+                    f.declared_closing.as_deref().unwrap_or(&[]),
                 );
                 let r = crate::land::report_wait(
                     merging,
@@ -2446,6 +2495,7 @@ async fn merge_step<F: Forge>(
     advisory: Option<&str>,
     opts: &Opts,
     lock: Option<&LandLock>,
+    declared_closing: &[IssueRef],
 ) -> Result<Outcome> {
     let head = pr.head.as_str();
     let g = Guard::new(bus, lock.map(|l| l as _));
@@ -2564,7 +2614,7 @@ async fn merge_step<F: Forge>(
     }
     let until = merge::until(tokio::time::Instant::now(), opts.merge_until, lease);
     let target = LandingTarget::new(s, repo, number, head)?;
-    let (submission, approval_id) = match merge::approved_request(
+    let (submission, approval_id) = match merge::approved_request_with(
         forge,
         &target,
         main,
@@ -2572,6 +2622,7 @@ async fn merge_step<F: Forge>(
         lock,
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
+        declared_closing.to_vec(),
     )
     .await
     {
@@ -2814,6 +2865,8 @@ mod tests {
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
             tier: Some(LandingTier::Labeled(3)),
+            declared_closing: Some(Vec::new()),
+            closing_block: Some(None),
         }
     }
 
@@ -5060,5 +5113,89 @@ mod tests {
             decide(&f, repo, HEAD, &rules, &opts),
             Step::Need(Need::Signoff)
         ));
+    }
+
+    #[tokio::test]
+    async fn gate_blocks_negated_and_undeclared_closing_keywords_and_allows_declared() {
+        let mut s = settings();
+        s.owner = "hhenson".into();
+        let mut rules = s.gate_rules("alpha");
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+
+        let eval = |pr: Pr, closes: Option<u64>| {
+            let mut f = allowed();
+            f.pr = pr;
+            f.closing_block = None;
+            f.declared_closing = None;
+            let opts = Opts {
+                closes,
+                ..Opts::default()
+            };
+            let s = s.clone();
+            let rules = rules.clone();
+            async move {
+                let gh = FakeGh::default();
+                let forge = forge::for_repo(&gh, &s, REPO).unwrap();
+                let mut f = f;
+                loop {
+                    match decide(&f, REPO, HEAD, &rules, &opts) {
+                        Step::Need(n) | Step::NeedApproved(n) => {
+                            let mut rules_mut = rules.clone();
+                            fill(
+                                &forge,
+                                &s,
+                                None,
+                                REPO,
+                                &mut f,
+                                &mut rules_mut,
+                                n,
+                                opts.closes,
+                                Requests::Landing(None),
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        other => return other,
+                    }
+                }
+            }
+        };
+
+        let mut base_pr = Pr::from_rest(&json("pr-open.json")).unwrap();
+        base_pr.head_repo = Some("hhenson/alpha".into());
+
+        // Negated closing keyword is refused with the phrase quoted.
+        let mut pr = base_pr.clone();
+        pr.body = "does not close #980".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("\"does not close #980\""), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        // Cross-repo closing keyword is refused.
+        let mut pr = base_pr.clone();
+        pr.body = "Fixes other/repo#980".into();
+        match eval(pr, None).await {
+            Step::Done(o) => {
+                assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
+                assert!(o.line.contains("\"Fixes other/repo#980\""), "{}", o.line);
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+
+        // Declared task via branch (`codex/980-format-patterns`) passes.
+        let mut pr = base_pr.clone();
+        pr.body = "Closes #980".into();
+        assert!(matches!(eval(pr, None).await, Step::Merge(_)));
+
+        // Declared task via `opts.closes` passes.
+        let mut pr = base_pr;
+        pr.body = "Closes #42".into();
+        assert!(matches!(eval(pr, Some(42)).await, Step::Merge(_)));
     }
 }

@@ -238,6 +238,7 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         base,
         draft,
         title: s(&["title"]).unwrap_or_default(),
+        body: s(&["body"]).unwrap_or_default(),
         merge_commit,
         url: s(&["html_url"]).unwrap_or_default(),
         review_tier: super::label_tier(v),

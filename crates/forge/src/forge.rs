@@ -9,6 +9,7 @@
 //! GraphQL cursors, transport flags) cross this boundary.
 
 pub mod backlog;
+pub mod closing;
 pub mod forgejo;
 pub mod git;
 pub mod github;
@@ -169,6 +170,7 @@ pub struct PullRequest {
     pub base: String,
     pub draft: bool,
     pub title: String,
+    pub body: String,
     pub merge_commit: Option<String>,
     pub url: String,
     pub review_tier: Option<u8>,
@@ -489,6 +491,13 @@ pub trait LandingChecks: Sync {
     /// gate's read just before, need not call it.
     fn check_findings(&self) -> impl Future<Output = Result<Option<String>>> + Send {
         async { Ok(None) }
+    }
+
+    /// Task issues the pull request is declared to close (from `--closes`, PR/task
+    /// ledgers, registered trees, or configured branch prefix), in addition to any
+    /// `Closes-task:` field in the pull request body.
+    fn declared_closing_issues(&self) -> impl Future<Output = Result<Vec<IssueRef>>> + Send {
+        async { Ok(Vec::new()) }
     }
 }
 

@@ -239,6 +239,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 struct Pull {
     merged: Option<String>,
     comments: Vec<Value>,
+    body: Option<String>,
+    branch: Option<String>,
 }
 
 struct State {
@@ -357,12 +359,20 @@ impl Fake {
         let head = self.repos.head(n);
         let main = self.repos.main();
         let merged = s.pulls[&n].merged.clone();
+        let body = s.pulls[&n]
+            .body
+            .clone()
+            .unwrap_or_else(|| "A change.".to_owned());
+        let branch = s.pulls[&n]
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("codex/q{n}"));
         json!({
             "number": n, "state": if merged.is_some() { "closed" } else { "open" },
             "merged": merged.is_some(), "mergeable": true, "draft": false,
-            "merge_commit_sha": merged, "title": "A change", "body": "A change.",
+            "merge_commit_sha": merged, "title": "A change", "body": body,
             "html_url": format!("{WEB}/{}/alpha/pulls/{n}", s.owner),
-            "head": {"ref": format!("codex/q{n}"), "sha": head,
+            "head": {"ref": branch, "sha": head,
                      "repo": {"full_name": format!("{}/alpha", s.owner)}},
             "base": {"ref": "main", "sha": main,
                      "repo": {"full_name": format!("{}/alpha", s.owner)}},
@@ -2033,4 +2043,104 @@ async fn a_second_host_failure_alerts_the_controller_once_across_attempts() {
     std::fs::remove_file(&lock).unwrap();
     assert!(f.resume_landing(&target, guard).await.unwrap());
     assert_landed_once(&fx, 7, &base);
+}
+
+/// hgl-ai#1380: refuse merges whose PR body has negated or undeclared closing keywords
+/// (including cross-repo references and the hgl-compiler#1364/#1039 evidence), while
+/// preserving declared task closures (`Closes #N` for its task or `Closes-task:`).
+#[tokio::test]
+async fn pr_body_closing_keywords_guard_land_at_head() {
+    for (branch, body, expected_quote) in [
+        (None, "does not close #1039", "\"does not close #1039\""),
+        (None, "does not close #7", "\"does not close #7\""),
+        (
+            Some("codex/q1039-type-calls-without-speculative-re"),
+            "Implements **#1039 F1 step 1 only**. This is the first Chain A change; it does not close #1039 and deliberately leaves callback memoization unchanged.",
+            "\"it does not close #1039\"",
+        ),
+        (None, "Closes #1039", "\"Closes #1039\""),
+        (None, "Fixes other/repo#7", "\"Fixes other/repo#7\""),
+        (
+            None,
+            "Resolves hgl-compiler#7",
+            "\"Resolves hgl-compiler#7\"",
+        ),
+        (
+            None,
+            "Closes https://forge.example.test/forge/other/repo/issues/7",
+            "\"Closes https://forge.example.test/forge/other/repo/issues/7\"",
+        ),
+    ] {
+        let fx = Fx::new();
+        fx.fake.set(|s| {
+            let p = s.pulls.get_mut(&7).unwrap();
+            p.body = Some(body.to_owned());
+            p.branch = branch.map(str::to_owned);
+        });
+        let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        match m {
+            Merge::Refused { why, stop: None } => {
+                assert!(why.contains(expected_quote), "{body:?} -> {why}");
+            }
+            other => panic!("expected refusal for {body:?}, got {other:?}"),
+        }
+        assert_eq!(fx.repos.main(), fx.repos.base);
+        assert_eq!(fx.repos.staged(7), None);
+        assert_eq!(fx.fake.merged(7), None);
+    }
+
+    // Declared task closure (`Closes #7` on branch `codex/q7`) passes.
+    let fx = Fx::new();
+    fx.fake.set(|s| {
+        s.pulls.get_mut(&7).unwrap().body = Some("Closes #7".into());
+    });
+    assert_eq!(
+        merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap(),
+        Merge::Merged { uuid: None }
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
+
+    // Explicit `Closes-task:` passes.
+    let fx = Fx::new();
+    fx.fake.set(|s| {
+        s.pulls.get_mut(&7).unwrap().body =
+            Some("Closes-task: #1039\nCloses #1039\nPart of other/repo#1.".into());
+    });
+    assert_eq!(
+        merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap(),
+        Merge::Merged { uuid: None }
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
+}
+
+/// PC-1: a PR body edited to introduce an undeclared closing keyword between the initial
+/// check and moving `main` is still refused before `main` moves.
+#[tokio::test]
+async fn pr_body_edited_after_check_refuses_before_moving_main() {
+    let fx = Fx::new();
+    let fake_for_hook = fx.fake.clone();
+    fx.fake.set(|s| {
+        s.on_repo_read.push((
+            2,
+            Box::new(move || {
+                let mut guard = fake_for_hook.state.lock().unwrap();
+                guard.pulls.get_mut(&7).unwrap().body = Some("does not close #1039".into());
+            }),
+        ));
+    });
+    let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+        .await
+        .unwrap();
+    assert!(
+        matches!(m, Merge::Refused { ref why, .. } if why.contains("\"does not close #1039\"")),
+        "{m:?}"
+    );
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.fake.merged(7), None);
 }

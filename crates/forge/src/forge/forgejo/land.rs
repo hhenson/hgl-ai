@@ -38,7 +38,8 @@ use crate::forge::git::{GitEndpoint, GitWorkspace};
 use crate::forge::http::Method;
 use crate::forge::release_back::basic_git_auth;
 use crate::forge::{
-    Asked, Forge, LandingAttempt, LandingChecks, LandingTarget, Merge, ReviewState, Submission,
+    Asked, Forge, IssueRef, LandingAttempt, LandingChecks, LandingTarget, Merge, ReviewState,
+    Submission, closing,
 };
 use crate::guard::Guard;
 use crate::{Error, Result, invalid};
@@ -112,6 +113,21 @@ struct Remotes {
     ws: GitWorkspace,
     forge: GitEndpoint,
     mirror: GitEndpoint,
+}
+
+struct ConfirmedPull {
+    body: String,
+    title: String,
+    branch: String,
+    head_repo: Option<String>,
+}
+
+fn opt_text(v: &Value, key: &str) -> Result<String> {
+    match v.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(Value::Null) => Ok(String::new()),
+        _ => Err(invalid(format!("unreadable pull request {key}"))),
+    }
 }
 
 impl ForgejoForge<'_> {
@@ -217,23 +233,78 @@ impl ForgejoForge<'_> {
     }
 
     /// The pull request open, not a draft, on `main`, at `target.head`, and the forge's
-    /// `main` at `main` (PC-1).
-    async fn confirm_target(&self, target: &LandingTarget, main: &str) -> Result<()> {
-        let pr = self.landing_pull(target).await?;
-        if pr.number != target.number
-            || !pr.open
-            || pr.draft
-            || pr.base != "main"
-            || !pr.head.eq_ignore_ascii_case(&target.head)
+    /// `main` at `main` (PC-1), returning its live body, title and source branch.
+    async fn confirm_target_with_pull(
+        &self,
+        target: &LandingTarget,
+        main: &str,
+    ) -> Result<ConfirmedPull> {
+        let pr = self
+            .pr_value(&target.repo, target.number, 512 * 1024)
+            .await
+            .map_err(|e| match e {
+                Error::Response { .. } => invalid("unreadable landing target"),
+                e => e,
+            })?;
+        let number = pr["number"].as_u64().unwrap_or(0);
+        let open = pr["state"] == "open";
+        let draft = pr["draft"] != false;
+        let base = pr["base"]["ref"].as_str().unwrap_or_default();
+        let head = pr["head"]["sha"].as_str().unwrap_or_default();
+        if number != target.number
+            || !open
+            || draft
+            || base != "main"
+            || !head.eq_ignore_ascii_case(&target.head)
             || self.landing_main_head(&target.repo).await? != main
         {
             return Err(invalid(CHANGED));
         }
-        Ok(())
+        let body = opt_text(&pr, "body")?;
+        let title = match pr.get("title") {
+            Some(Value::String(s)) => s.clone(),
+            _ => String::new(),
+        };
+        let branch = pr["head"]["ref"].as_str().unwrap_or_default().to_owned();
+        let head_repo = pr
+            .pointer("/head/repo/full_name")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase());
+        Ok(ConfirmedPull {
+            body,
+            title,
+            branch,
+            head_repo,
+        })
+    }
+
+    fn check_closing_keywords(
+        &self,
+        target: &LandingTarget,
+        confirmed: &ConfirmedPull,
+        extra_declared: &[IssueRef],
+    ) -> Option<String> {
+        let full = self.full(&target.repo);
+        let mut declared = extra_declared.to_vec();
+        if let Some(task) = closing::branch_task_issue(
+            &full,
+            &confirmed.branch,
+            "codex/",
+            confirmed.head_repo.as_deref(),
+        ) {
+            declared.push(task);
+        }
+        declared.extend(closing::parse_closes_task_fields(&full, &confirmed.body));
+        closing::check_pr_closing_keywords(
+            &full,
+            &confirmed.body,
+            Some(&confirmed.title),
+            &declared,
+        )
     }
 
     /// [`Forge::merge_at_head`]: the owner's word, the caller's checks, the target confirmed,
-    /// the findings read now, then the merge staged and `main` moved.
+    /// the findings and closing keywords read now, then the merge staged and `main` moved.
     pub(super) async fn land_at_head<C: LandingChecks>(
         &self,
         target: &LandingTarget,
@@ -256,7 +327,7 @@ impl ForgejoForge<'_> {
             return refused(why);
         }
         guard.check_hold("confirming the landing target").await?;
-        self.confirm_target(target, main).await?;
+        let confirmed = self.confirm_target_with_pull(target, main).await?;
         guard.confirm_lock("merging the gated head").await?;
         if let Some(why) = checks.check_automatic().await? {
             return refused(why);
@@ -264,7 +335,11 @@ impl ForgejoForge<'_> {
         if let Some(why) = checks.check_findings().await? {
             return refused(why);
         }
-        let merged = self.stage_and_move(target, main, guard).await?;
+        let declared = checks.declared_closing_issues().await?;
+        if let Some(why) = self.check_closing_keywords(target, &confirmed, &declared) {
+            return refused(why);
+        }
+        let merged = self.stage_and_move(target, main, guard, &declared).await?;
         done(merged)
     }
 
@@ -273,6 +348,7 @@ impl ForgejoForge<'_> {
         target: &LandingTarget,
         main: &str,
         guard: Guard<'_>,
+        declared: &[IssueRef],
     ) -> Result<Merge> {
         let repo = target.repo.as_str();
         let head = target.head.to_ascii_lowercase();
@@ -357,7 +433,10 @@ impl ForgejoForge<'_> {
         }
         // 2. The exact head, then `main` from exactly the base the gate saw (PC-1, PC-11).
         self.admitted(repo, guard, "moving main").await?;
-        self.confirm_target(target, main).await?;
+        let confirmed = self.confirm_target_with_pull(target, main).await?;
+        if let Some(why) = self.check_closing_keywords(target, &confirmed, declared) {
+            return Ok(Merge::Refused { why, stop: None });
+        }
         if let Err(e) =
             r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))
                 .await
