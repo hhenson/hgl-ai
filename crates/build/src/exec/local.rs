@@ -1742,22 +1742,41 @@ mod tests {
     }
 
     /// BUILD-19: a session proves nothing, so every start replaces every root: the job
-    /// directories and clones of the next generation, which a new process reads back.
+    /// directories, clones, caches, and toolchain root of the next generation, which a
+    /// new process reads back without reading the host account's Rust default (hgl-ai#1373).
     #[test]
     fn a_session_executor_replaces_its_roots_at_each_start() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("builder");
+        let no_tools = root.join("no-tools");
         let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(no_tools.clone().into_os_string(), None)
             .recorded_with(Method::Rlimit)
             .unwrap();
         assert_eq!(local.generation(), Some(1));
         assert_eq!(local.jobs_dir(), root.join("jobs.1"));
         assert_eq!(local.clones_dir(), root.join("clone.1"));
+        assert_eq!(local.fetch_dir(), Some(root.join("fetch.1")));
+        assert_eq!(local.toolchain_dir(), Some(root.join("toolchain.1")));
         let t = local.take_over(&Cancel::default()).unwrap();
         assert!(t.replaced && t.records == 0, "{t:?}");
         assert_eq!(t.generation, Some(2));
         assert_eq!(local.jobs_dir(), root.join("jobs.2"));
+        assert_eq!(local.clones_dir(), root.join("clone.2"));
+        assert_eq!(local.fetch_dir(), Some(root.join("fetch.2")));
+        assert_eq!(local.toolchain_dir(), Some(root.join("toolchain.2")));
+        for dir in [
+            "jobs.2",
+            "clone.2",
+            "fetch.2",
+            "stepcache.2",
+            "sources.2",
+            "toolchain.2",
+        ] {
+            assert!(root.join(dir).is_dir(), "missing {dir}");
+        }
         let next = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(no_tools.into_os_string(), None)
             .recorded_with(Method::Rlimit)
             .unwrap();
         assert_eq!(next.generation(), Some(2));
@@ -1765,15 +1784,62 @@ mod tests {
             next.take_over(&Cancel::default()).unwrap().generation,
             Some(3)
         );
+        assert_eq!(next.jobs_dir(), root.join("jobs.3"));
+        assert_eq!(next.toolchain_dir(), Some(root.join("toolchain.3")));
+        assert!(root.join("toolchain.3").is_dir());
         // Unrecorded: the layout a foreground build and `build shell` use.
         let plain = Local::new(root.clone(), BTreeMap::new(), Git::default());
         assert_eq!(plain.generation(), None);
         assert_eq!(plain.jobs_dir(), root.join("jobs"));
         assert_eq!(plain.clones_dir(), root.join("clones"));
+        assert_eq!(plain.fetch_dir(), None);
+        assert_eq!(plain.toolchain_dir(), None);
         assert_eq!(
             plain.take_over(&Cancel::default()).unwrap(),
             Takeover::default()
         );
+    }
+
+    /// hgl-ai#1373: an injected `toolchain_host` isolates session takeover from the
+    /// builder account's `RUSTUP_TOOLCHAIN` and rustup home, so a host with no default
+    /// refuses when Rust provisioning is active and serves when `rust = false`.
+    #[test]
+    fn a_session_takeover_without_host_rust_default_is_isolated_from_host_env() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bin = fixture.path().join("tools");
+        let empty_host = fixture.path().join("empty-rustup");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&empty_host).unwrap();
+        std::fs::write(bin.join("rustup"), b"").unwrap();
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+
+        let refusing = Local::new(
+            fixture.path().join("refusing"),
+            BTreeMap::new(),
+            Git::default(),
+        )
+        .toolchain_host(bin.clone().into_os_string(), Some(empty_host.clone()))
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+        let err = refusing.take_over(&Cancel::default()).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("no toolchain to provision") && msg.contains("rust_default is not set"),
+            "{msg}"
+        );
+
+        let no_rust_root = fixture.path().join("no-rust");
+        let no_rust = Local::new(no_rust_root.clone(), BTreeMap::new(), Git::default())
+            .toolchain_host(bin.into_os_string(), Some(empty_host))
+            .rust(false)
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+        let t = no_rust.take_over(&Cancel::default()).unwrap();
+        assert!(t.replaced && t.generation == Some(2), "{t:?}");
+        let toolchain = no_rust.toolchain_dir().unwrap();
+        assert_eq!(toolchain, no_rust_root.join("toolchain.2"));
+        assert!(toolchain.is_dir());
+        assert_eq!(std::fs::read_dir(&toolchain).unwrap().count(), 0);
     }
 
     /// BUILD-19: a proving executor keeps its roots unless a record it cannot prove
