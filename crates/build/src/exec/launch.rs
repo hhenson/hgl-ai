@@ -3,7 +3,9 @@
 //! `prepare` and on the shared clone, the toolchain installer, the dependency fetch, a
 //! recipe source's children and recipe steps. A test reads the executor's modules for
 //! any other start (`direct_spawn_is_only_in_the_launcher`). `build shell` (BUILD-14) and
-//! read-only probes are not builder commands and are not recorded.
+//! read-only probes are not builder commands and are not recorded. The local lane's
+//! cleanup, cache eviction and kills are its own file system calls and signals, not
+//! children: they end with the process.
 //!
 //! A recorded launcher ([`Launcher::recorded`], the builder service's lanes) writes a
 //! [`Record`] before the command starts: its container, a nonce that is also in its

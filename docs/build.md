@@ -397,7 +397,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ## 2b. Builder ownership (hgl-ai#766)
 
 Status: proposed. Rules BUILD-16 to BUILD-20. Implemented: BUILD-16's `builder` role
-prerequisite (slice 2, hgl-ai#775).
+prerequisite (slice 2, hgl-ai#775); BUILD-19 on the local executor (slice 5, hgl-ai#778):
+the launcher (`exec/launch.rs`), records, slice and session containers, `jobs.<n>`,
+`clone.<n>` and build slot replacement, the takeover before cleanup. Not yet: the
+profiled macOS builder's `fetch.<n>` and `toolchain.<n>` (hgl-ai#1328), the remote
+(hgl-ai#779).
 
 **What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
 serving process (BUILD-6). A job moved to another builder is fenced by its delivery
