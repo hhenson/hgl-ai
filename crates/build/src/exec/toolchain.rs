@@ -1791,7 +1791,7 @@ exit 1
                 logs()
             );
             assert!(
-                took < Duration::from_secs(60),
+                took < Duration::from_secs(1),
                 "provisioning took {took:?}\n{}",
                 logs()
             );
