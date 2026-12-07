@@ -120,12 +120,17 @@ impl Repos {
 
     /// As [`Self::pull`], `file` holding `text` (`file` may be in a directory).
     fn pull_with(&self, n: u64, file: &str, text: &str) -> String {
+        self.pull_with_message(n, file, text, &format!("change {n}"))
+    }
+
+    /// As [`Self::pull_with`], with an explicit commit message.
+    fn pull_with_message(&self, n: u64, file: &str, text: &str, message: &str) -> String {
         git(&self.work, &["checkout", "-q", "--detach", &self.base]);
         let at = self.work.join(file);
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
         std::fs::write(at, text).unwrap();
         git(&self.work, &["add", "."]);
-        git(&self.work, &["commit", "-q", "-m", &format!("change {n}")]);
+        git(&self.work, &["commit", "-q", "-m", message]);
         let head = git(&self.work, &["rev-parse", "HEAD"]);
         let spec = format!("{head}:refs/pull/{n}/head");
         git(
@@ -239,6 +244,8 @@ type Hook = Box<dyn FnOnce() + Send>;
 struct Pull {
     merged: Option<String>,
     comments: Vec<Value>,
+    body: Option<String>,
+    branch: Option<String>,
 }
 
 struct State {
@@ -357,12 +364,20 @@ impl Fake {
         let head = self.repos.head(n);
         let main = self.repos.main();
         let merged = s.pulls[&n].merged.clone();
+        let body = s.pulls[&n]
+            .body
+            .clone()
+            .unwrap_or_else(|| "A change.".to_owned());
+        let branch = s.pulls[&n]
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("codex/q{n}"));
         json!({
             "number": n, "state": if merged.is_some() { "closed" } else { "open" },
             "merged": merged.is_some(), "mergeable": true, "draft": false,
-            "merge_commit_sha": merged, "title": "A change", "body": "A change.",
+            "merge_commit_sha": merged, "title": "A change", "body": body,
             "html_url": format!("{WEB}/{}/alpha/pulls/{n}", s.owner),
-            "head": {"ref": format!("codex/q{n}"), "sha": head,
+            "head": {"ref": branch, "sha": head,
                      "repo": {"full_name": format!("{}/alpha", s.owner)}},
             "base": {"ref": "main", "sha": main,
                      "repo": {"full_name": format!("{}/alpha", s.owner)}},
@@ -373,10 +388,15 @@ impl Fake {
         })
     }
 
-    /// A commit as Forgejo gives it: its ID and parents.
+    /// A commit as Forgejo gives it: its ID, commit message, and parents.
     fn commit_json(&self, sha: &str) -> Value {
         let parents = self.repos.parents(&self.repos.forge, sha);
-        json!({"sha": sha, "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>()})
+        let msg = git(&self.repos.forge, &["log", "-1", "--format=%B", sha]);
+        json!({
+            "sha": sha,
+            "commit": {"message": msg.trim_end_matches('\n')},
+            "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>(),
+        })
     }
 
     fn read(&self, url: &str) -> Reply {
@@ -646,7 +666,8 @@ impl Fx {
                 landing_token_file: Some(self.tok.clone()),
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_branch_prefix("codex/");
         if mirror {
             f.with_landing_mirror(&self.repos.mirror.display().to_string())
         } else {
@@ -1386,6 +1407,14 @@ impl Forge for Split<'_> {
     async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
         self.stub.commits_behind(repo, head, base).await
     }
+    async fn landing_commit_messages(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.real.landing_commit_messages(repo, base, head).await
+    }
     async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
         self.stub.compare_files(repo, base, head).await
     }
@@ -2033,4 +2062,312 @@ async fn a_second_host_failure_alerts_the_controller_once_across_attempts() {
     std::fs::remove_file(&lock).unwrap();
     assert!(f.resume_landing(&target, guard).await.unwrap());
     assert_landed_once(&fx, 7, &base);
+}
+
+/// hgl-ai#1380: refuse merges whose PR body has negated or undeclared closing keywords
+/// (including cross-repo references and the hgl-compiler#1364/#1039 evidence), while
+/// preserving declared task closures (`Closes #N` for its task or `Closes-task:`).
+#[tokio::test]
+async fn pr_body_closing_keywords_guard_land_at_head() {
+    for (branch, body, expected_quote) in [
+        (None, "does not close #1039", "\"does not close #1039\""),
+        (None, "does not close #7", "\"does not close #7\""),
+        (
+            Some("codex/q1039-type-calls-without-speculative-re"),
+            "Implements **#1039 F1 step 1 only**. This is the first Chain A change; it does not close #1039 and deliberately leaves callback memoization unchanged.",
+            "\"it does not close #1039\"",
+        ),
+        (None, "Closes #1039", "\"Closes #1039\""),
+        (None, "Fixes other/repo#7", "\"Fixes other/repo#7\""),
+        (
+            None,
+            "Resolves hgl-compiler#7",
+            "\"Resolves hgl-compiler#7\"",
+        ),
+        (
+            None,
+            "Closes https://forge.example.test/forge/other/repo/issues/7",
+            "\"Closes https://forge.example.test/forge/other/repo/issues/7\"",
+        ),
+    ] {
+        let fx = Fx::new();
+        fx.fake.set(|s| {
+            let p = s.pulls.get_mut(&7).unwrap();
+            p.body = Some(body.to_owned());
+            p.branch = branch.map(str::to_owned);
+        });
+        let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        match m {
+            Merge::Refused { why, stop: None } => {
+                assert!(why.contains(expected_quote), "{body:?} -> {why}");
+            }
+            other => panic!("expected refusal for {body:?}, got {other:?}"),
+        }
+        assert_eq!(fx.repos.main(), fx.repos.base);
+        assert_eq!(fx.repos.staged(7), None);
+        assert_eq!(fx.fake.merged(7), None);
+    }
+
+    // Declared task closure (`Closes #7` on branch `codex/q7`) passes.
+    let fx = Fx::new();
+    fx.fake.set(|s| {
+        s.pulls.get_mut(&7).unwrap().body = Some("Closes #7".into());
+    });
+    assert_eq!(
+        merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap(),
+        Merge::Merged { uuid: None }
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
+
+    // Explicit `Closes-task:` passes.
+    let fx = Fx::new();
+    fx.fake.set(|s| {
+        s.pulls.get_mut(&7).unwrap().body =
+            Some("Closes-task: #1039\nCloses #1039\nPart of other/repo#1.".into());
+    });
+    assert_eq!(
+        merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap(),
+        Merge::Merged { uuid: None }
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
+}
+
+/// PC-1: a PR body edited to introduce an undeclared closing keyword between the initial
+/// check and moving `main` is still refused before `main` moves.
+#[tokio::test]
+async fn pr_body_edited_after_check_refuses_before_moving_main() {
+    let fx = Fx::new();
+    let fake_for_hook = fx.fake.clone();
+    fx.fake.set(|s| {
+        s.on_repo_read.push((
+            2,
+            Box::new(move || {
+                let mut guard = fake_for_hook.state.lock().unwrap();
+                guard.pulls.get_mut(&7).unwrap().body = Some("does not close #1039".into());
+            }),
+        ));
+    });
+    let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+        .await
+        .unwrap();
+    assert!(
+        matches!(m, Merge::Refused { ref why, .. } if why.contains("\"does not close #1039\"")),
+        "{m:?}"
+    );
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
+/// hgl-ai#1380: commit messages entering `main` (`main..head`) with closing/reopen keywords are
+/// checked before staging and on the exact-head pre-move check, and `branch_prefix` matches config.
+#[tokio::test]
+async fn commit_messages_and_configured_branch_prefix_guard_land_at_head() {
+    for (commit_msg, expected_substr) in [
+        ("Implement part 1\n\nCloses #1039.", "undeclared issue"),
+        (
+            "We are not planning right now to fix #7 in this PR.",
+            "has negated closing keyword",
+        ),
+        ("Reopens #7.", "would reopen issue"),
+    ] {
+        let fx = Fx::new();
+        fx.repos
+            .pull_with_message(7, "b.txt", "updated\n", commit_msg);
+        fx.fake.set(|s| {
+            s.pulls.get_mut(&7).unwrap().body = Some("Clean PR body".into());
+        });
+        let m = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        match m {
+            Merge::Refused { why, stop: None } => {
+                assert!(why.contains("commit "), "{commit_msg:?} -> {why}");
+                assert!(why.contains(expected_substr), "{commit_msg:?} -> {why}");
+            }
+            other => panic!("expected refusal for {commit_msg:?}, got {other:?}"),
+        }
+        assert_eq!(fx.repos.main(), fx.repos.base);
+        assert_eq!(fx.repos.staged(7), None);
+        assert_eq!(fx.fake.merged(7), None);
+    }
+
+    // Legitimate `Closes #7` inside a commit on `agent/q7` passes when configured prefix is `agent/`.
+    let fx = Fx::new();
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Implement #7\n\nCloses #7.");
+    fx.fake.set(|s| {
+        let p = s.pulls.get_mut(&7).unwrap();
+        p.body = Some("Summary".into());
+        p.branch = Some("agent/q7-task".into());
+    });
+    let forge_agent = fx.forge().with_branch_prefix("agent/");
+    assert_eq!(
+        merge(&forge_agent, &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap(),
+        Merge::Merged { uuid: None }
+    );
+    assert_landed_once(&fx, 7, &fx.repos.base);
+}
+
+/// hgl-ai#1380: an empty configured branch prefix (`""`) disables branch-derived task
+/// declarations consistently at direct Forgejo landing.
+#[tokio::test]
+async fn empty_branch_prefix_does_not_declare_branch_task_at_land_at_head() {
+    let fx = Fx::new();
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Docs update\n\nCloses #42.");
+    fx.fake.set(|s| {
+        let p = s.pulls.get_mut(&7).unwrap();
+        p.branch = Some("q42-docs".into());
+        p.body = Some("Summary only".into());
+    });
+    let forge_empty = fx.forge().with_branch_prefix("");
+    let m = merge(&forge_empty, &fx.target(7), &fx.repos.base)
+        .await
+        .unwrap();
+    match m {
+        Merge::Refused { why, stop: None } => {
+            assert!(why.contains("undeclared issue"), "{why}");
+        }
+        other => panic!("expected refusal under empty prefix, got {other:?}"),
+    }
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.repos.staged(7), None);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
+/// hgl-ai#1380 end-to-end gate -> landing: removing a PR's sole `Closes-task:` declaration
+/// between gating and moving `main` refuses before `main` moves because body-derived
+/// declarations do not cross the gate/lander boundary.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn gate_to_lander_refuses_when_sole_body_declaration_is_removed_before_main_move() {
+    let mut s = without_receipts(settings(), &["alpha"]);
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    let fx = Fx::owned(&s.owner);
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Fix follow-up\n\nCloses #1039.");
+    let fake_for_hook = fx.fake.clone();
+    fx.fake.set(|st| {
+        let p = st.pulls.get_mut(&7).unwrap();
+        p.branch = Some("feature/no-task".into());
+        p.body = Some("Closes-task: #1039\nSummary.".into());
+        st.on_repo_read.push((
+            2,
+            Box::new(move || {
+                fake_for_hook
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pulls
+                    .get_mut(&7)
+                    .unwrap()
+                    .body = Some("Summary.".into());
+            }),
+        ));
+    });
+    let split_forge = split_over(&fx, fx.forge());
+    split_forge
+        .stub
+        .pr_res
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .branch = "feature/no-task".into();
+    let head = fx.repos.head(7);
+    let pr = split_forge.fetch_pr("alpha", 7).await.unwrap();
+    let out = crate::gate::evaluate_with_forge(
+        &split_forge,
+        &s,
+        None,
+        "alpha",
+        7,
+        &head,
+        pr,
+        &crate::gate::Opts::default(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.kind(), crate::gate::Kind::Blocked, "{}", out.line);
+    assert!(out.line.contains("undeclared issue"), "{}", out.line);
+    assert!(out.line.contains("#1039"), "{}", out.line);
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
+/// hgl-ai#1380 end-to-end gate -> landing: an empty configured `branch_prefix` refuses a
+/// same-repo `q42-docs` branch closing `#42` consistently across warning, gate, and landing.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn empty_branch_prefix_consistently_refuses_across_warning_gate_and_landing() {
+    let mut s = without_receipts(settings(), &["alpha"]);
+    s.repos = vec!["alpha".into()];
+    s.pins.clear();
+    s.branch_prefix = "".into();
+    let full = s.full("alpha");
+
+    let fx = Fx::owned(&s.owner);
+    fx.repos
+        .pull_with_message(7, "b.txt", "updated\n", "Docs update\n\nCloses #42.");
+    fx.fake.set(|st| {
+        let p = st.pulls.get_mut(&7).unwrap();
+        p.branch = Some("q42-docs".into());
+        p.body = Some("Summary.".into());
+    });
+
+    // 1. Write-time warning refuses `#42` under empty prefix.
+    let warn = crate::forge::closing::pr_write_warning(
+        &full,
+        "q42-docs",
+        &s.branch_prefix,
+        "Closes #42.",
+        "Docs",
+    )
+    .unwrap();
+    assert!(warn.contains("undeclared issue"), "{warn}");
+
+    // 2. End-to-end gate -> landing refuses commit `Closes #42` on `q42-docs` under empty prefix.
+    let split_forge = split_over(&fx, fx.forge().with_branch_prefix(&s.branch_prefix));
+    split_forge
+        .stub
+        .pr_res
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .branch = "q42-docs".into();
+    let head = fx.repos.head(7);
+    let pr = split_forge.fetch_pr("alpha", 7).await.unwrap();
+    let out = crate::gate::evaluate_with_forge(
+        &split_forge,
+        &s,
+        None,
+        "alpha",
+        7,
+        &head,
+        pr,
+        &crate::gate::Opts::default(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.kind(), crate::gate::Kind::Blocked, "{}", out.line);
+    assert!(out.line.contains("undeclared issue"), "{}", out.line);
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.repos.staged(7), None);
+    assert_eq!(fx.fake.merged(7), None);
 }

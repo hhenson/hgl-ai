@@ -615,6 +615,11 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         request: &NewPullRequest,
     ) -> Result<OpenedPullRequest> {
         input_branch(&request.branch)?;
+        crate::forge::closing::warn_pr_open(
+            &self.full(repo),
+            self.branch_prefix.as_deref().unwrap_or(""),
+            request,
+        );
         let mut body = json!({
             "title": request.title,
             "body": request.body,
@@ -646,6 +651,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
     }
 
     async fn retitle_pull_request(&self, repo: &str, number: u64, title: &str) -> Result<()> {
+        crate::forge::closing::warn_pr_retitle(&self.full(repo), number, title);
         self.write_json(
             "PATCH",
             &format!("repos/{}/pulls/{number}", self.full(repo)),

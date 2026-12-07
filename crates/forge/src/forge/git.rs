@@ -303,6 +303,28 @@ impl GitWorkspace {
         Ok(())
     }
 
+    /// Commits reachable from `head` and not from `base`, as `(sha, message)`.
+    pub async fn commit_messages(&self, base: &str, head: &str) -> Result<Vec<(String, String)>> {
+        hgl_ai_proto::check_head(base)?;
+        hgl_ai_proto::check_head(head)?;
+        let range = format!("{base}..{head}");
+        let raw = self
+            .run_checked(&["log", "-z", "--format=%H%n%B", &range], None, None)
+            .await?;
+        let mut out = Vec::new();
+        for record in raw.split('\0') {
+            if record.is_empty() {
+                continue;
+            }
+            let (sha, msg) = record
+                .split_once('\n')
+                .ok_or_else(|| invalid("malformed git log commit record"))?;
+            hgl_ai_proto::check_head(sha)?;
+            out.push((sha.to_owned(), msg.trim_end_matches('\n').to_owned()));
+        }
+        Ok(out)
+    }
+
     pub async fn run_checked(
         &self,
         args: &[&str],

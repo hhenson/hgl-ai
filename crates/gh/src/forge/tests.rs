@@ -441,6 +441,7 @@ impl StubForge {
             base: "main".into(),
             draft: false,
             title: "Test PR".into(),
+            body: String::new(),
             merge_commit: None,
             url: format!("https://forge-a.example.test/prefix-a/org-alpha/alpha/pull/{number}"),
             review_tier: None,
