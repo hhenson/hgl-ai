@@ -164,7 +164,7 @@ pub fn remove_run_dir(layout: &FetchLayout, run_dir: &Path) -> io::Result<()> {
 }
 
 /// Directory levels [`remove_at`] holds open at once.
-const REMOVE_OPEN: usize = 32;
+pub const REMOVE_OPEN: usize = 32;
 
 /// A failed confined removal, with its path relative to the requested root and owner.
 #[derive(Debug)]

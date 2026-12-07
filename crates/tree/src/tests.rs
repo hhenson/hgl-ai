@@ -561,16 +561,16 @@ fn deep_rename_retries_for_subordinate_parent_or_child() {
             .unwrap();
         let _cleanup = UnshareCleanup(c.dir.clone());
         let mut chain = Vec::new();
-        let mut path = c.dir.join("tmp/deep");
-        for depth in 0..=32 {
+        let mut path = c.dir.clone();
+        for depth in 1..=hgl_ai_seatbelt::REMOVE_OPEN {
             path.push(format!("d{depth}"));
             chain.push(path.clone());
         }
-        std::fs::create_dir_all(&chain[31]).unwrap();
+        std::fs::create_dir_all(&chain[hgl_ai_seatbelt::REMOVE_OPEN - 1]).unwrap();
         let blocked = if subordinate_parent {
-            &chain[30]
+            &chain[hgl_ai_seatbelt::REMOVE_OPEN - 2]
         } else {
-            &chain[31]
+            &chain[hgl_ai_seatbelt::REMOVE_OPEN - 1]
         };
         let chown = Command::new("podman")
             .args(["unshare", "chown", "1:1", "--"])
@@ -582,6 +582,15 @@ fn deep_rename_retries_for_subordinate_parent_or_child() {
             "{}",
             String::from_utf8_lossy(&chown.stderr)
         );
+        let parent = std::fs::File::open(c.dir.parent().unwrap()).unwrap();
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::CString::new(c.dir.file_name().unwrap().as_bytes()).unwrap();
+        let error = hgl_ai_seatbelt::remove_at_detailed(&parent, &name).unwrap_err();
+        assert_eq!(error.errno, rustix::io::Errno::ACCESS);
+        assert!(!error.parent);
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(error.uid, std::fs::metadata(blocked).unwrap().uid());
+        assert_eq!(error.path, blocked.strip_prefix(&c.dir).unwrap());
 
         e.trees
             .remove(&seat("w1"), &task(13_630 + case as u64), false)
