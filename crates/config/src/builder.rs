@@ -48,6 +48,11 @@ pub struct Builder {
     /// Readable only by the OS user that runs `builder run`, never by the agents'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// The Rust toolchain a lane provisions as the default of each new toolchain root it
+    /// owns (docs/build.md BUILD-19): a channel (`stable`, `1.92.0`, `nightly-YYYY-MM-DD`).
+    /// Unset: the default the host's own rustup home names, read once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_default: Option<String>,
 }
 
 impl Default for Builder {
@@ -62,6 +67,7 @@ impl Default for Builder {
             remote: Vec::new(),
             credential: None,
             user: None,
+            rust_default: None,
         }
     }
 }

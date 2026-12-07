@@ -542,7 +542,8 @@ mod tests {
     use super::*;
 
     /// The modules of the local executor and of the lane that drives it, each read for
-    /// a child started other than through this launcher (BUILD-19). Code under
+    /// a child started, or a process signalled, other than through this launcher and its
+    /// records' containers (BUILD-19). Code under
     /// `#[cfg(test)]` is not read.
     const MODULES: [(&str, &str); 11] = [
         ("exec/mod.rs", include_str!("mod.rs")),
@@ -558,8 +559,10 @@ mod tests {
         ("lock.rs", include_str!("../lock.rs")),
     ];
 
-    /// What starts a process, or runs one through a runner that records nothing.
-    const STARTS: [&str; 10] = [
+    /// What starts a process, or runs one through a runner that records nothing, and
+    /// what signals one other than through its record's container (BUILD-19: signals
+    /// need ownership).
+    const STARTS: [&str; 15] = [
         ".spawn(",
         ".output(",
         ".status(",
@@ -570,6 +573,11 @@ mod tests {
         "posix_spawn",
         "run_capped(",
         "run_capped_piped(",
+        "libc::kill(",
+        "killpg(",
+        ".kill()",
+        ".signal(",
+        "Process::open(",
     ];
 
     /// Starts that are not builder commands: `build shell` (BUILD-14), which is never
@@ -652,6 +660,9 @@ pub(crate) fn evict(c: &Command) {
     run_capped(&c, spec, log, cancel);
     tasks.spawn(async move { lane_loop().await });
 }
+fn stop(pid: i32) {
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
 pub fn run_capped(cmd: &Command) -> StepRun {
     launch.run(cmd)
 }
@@ -665,10 +676,14 @@ mod tests {
 "#;
         let found = direct_starts("exec/local.rs", text);
         let functions: Vec<_> = found.iter().map(|(_, f, _)| f.as_str()).collect();
-        assert_eq!(functions, ["checkout", "evict", "evict"], "{found:#?}");
+        assert_eq!(
+            functions,
+            ["checkout", "evict", "evict", "stop"],
+            "{found:#?}"
+        );
         assert_eq!(
             direct_starts("exec/mod.rs", text).len(),
-            4,
+            5,
             "shell is allowed in local.rs only"
         );
     }

@@ -2113,6 +2113,7 @@ where
                     hgl_ai_tree::Git::default(),
                 )
                 .require_seatbelt(require_seatbelt)
+                .rust_default(cfg.builder.rust_default.clone())
                 .recorded()
                 .map_err(|e| {
                     err(&format!(

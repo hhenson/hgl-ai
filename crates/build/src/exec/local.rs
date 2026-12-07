@@ -34,6 +34,12 @@ pub struct Local {
     /// A recorded lane's generation of replaceable roots: `jobs.<n>` and `clone.<n>`.
     /// `None`: `jobs/` and `clones/`, as a foreground build and `build shell` use them.
     generation: Option<AtomicU64>,
+    /// `[builder] rust_default`: the default of each toolchain root the lane owns.
+    rust_default: Option<String>,
+    /// Where the lane finds `cargo` and `rustup`, and the host's own rustup home, to
+    /// provision its own; `None`: this process's `PATH` and `RUSTUP_HOME` (else
+    /// the home's rustup home).
+    toolchain_host: Option<(std::ffi::OsString, Option<PathBuf>)>,
 }
 
 /// The file naming a recorded lane's generation of roots.
@@ -50,6 +56,8 @@ impl Local {
             source_holds: Default::default(),
             launcher: Launcher::unrecorded(),
             generation: None,
+            rust_default: None,
+            toolchain_host: None,
         }
     }
 
@@ -73,8 +81,161 @@ impl Local {
         Ok(self)
     }
 
+    /// `[builder] rust_default`: the toolchain provisioned as the default of each
+    /// toolchain root the lane owns (BUILD-19).
+    pub fn rust_default(mut self, channel: Option<String>) -> Self {
+        self.rust_default = channel;
+        self
+    }
+
+    /// The `PATH` where the lane finds `cargo` and `rustup` to provision its rustup
+    /// home, and the host's own rustup home it may copy the default from (read only).
+    pub fn toolchain_host(
+        mut self,
+        path: std::ffi::OsString,
+        rustup_home: Option<PathBuf>,
+    ) -> Self {
+        self.toolchain_host = Some((path, rustup_home));
+        self
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The lane's root `<kind>.<n>` of its current generation, when recorded.
+    fn generation_dir(&self, kind: &str) -> Option<PathBuf> {
+        self.generation()
+            .map(|n| self.root.join(format!("{kind}.{n}")))
+    }
+
+    /// The lane's own rustup home, `toolchain.<n>`, when it owns one: a recorded lane
+    /// whose containers prove nothing. A descendant of a step or an install may outlive
+    /// it there, so the lane replaces the rustup home with its other roots, and never
+    /// lets its children write one it does not own (BUILD-19). A proving lane uses the
+    /// account's: no writer of a former holder is left at its takeover.
+    pub fn toolchain_dir(&self) -> Option<PathBuf> {
+        (self.launcher.proves_empty() == Some(false))
+            .then(|| self.generation_dir("toolchain"))
+            .flatten()
+    }
+
+    /// The lane's own fetch cache, `fetch.<n>`, when recorded.
+    pub fn fetch_dir(&self) -> Option<PathBuf> {
+        self.generation_dir("fetch")
+    }
+
+    /// The rustup home this lane's children use: its own, canonical (as the profiles
+    /// grant it), else the account's (`RUSTUP_HOME`, else the home's).
+    fn children_rustup_home(&self, home: &Path) -> Option<PathBuf> {
+        match self.toolchain_dir() {
+            Some(dir) => dir.canonicalize().ok(),
+            None => hgl_ai_seatbelt::fetch_env::rustup_home(home),
+        }
+    }
+
+    /// The roots a profiled step and fetch are composed on: the lane's own generation
+    /// when recorded, else the builder account's.
+    fn seatbelt_roots(&self, home: &Path) -> hgl_ai_seatbelt::StepRoots {
+        match (self.generation_dir("stepcache"), self.fetch_dir()) {
+            (Some(cache), Some(fetch)) => hgl_ai_seatbelt::StepRoots {
+                cache,
+                fetch,
+                rustup_home: self.children_rustup_home(home),
+            },
+            _ => hgl_ai_seatbelt::StepRoots {
+                cache: hgl_ai_seatbelt::builder_cache(home),
+                fetch: hgl_ai_seatbelt::fetch_cache(home),
+                rustup_home: hgl_ai_seatbelt::fetch_env::rustup_home(home),
+            },
+        }
+    }
+
+    /// Where verified recipe source archives are kept: `sources.<n>`, or `sources`.
+    fn sources_dir(&self) -> PathBuf {
+        self.generation_dir("sources")
+            .unwrap_or_else(|| self.root.join("sources"))
+    }
+
+    /// Provision the lane's own rustup home before it takes a job (BUILD-19): refused
+    /// when the root is not the lane's (a link, another user's), or when there is no
+    /// default to give it.
+    fn provision(&self) -> Result<Option<String>, HostError> {
+        let Some(dir) = self.toolchain_dir() else {
+            return Ok(None);
+        };
+        let refuse = |why: String| HostError::Failed(format!("this lane does not serve: {why}"));
+        let home = hgl_ai_seatbelt::service_home().map_err(|e| refuse(e.to_string()))?;
+        let (path, host) = match &self.toolchain_host {
+            Some((path, host)) => (path.clone(), host.clone()),
+            None => (
+                std::env::var_os("PATH").unwrap_or_default(),
+                hgl_ai_seatbelt::fetch_env::rustup_home(&home),
+            ),
+        };
+        let Some(rustup) = hgl_ai_seatbelt::fetch_env::find_on_path(&path, "cargo")
+            .and_then(|cargo| hgl_ai_seatbelt::fetch_env::rustup_proxy(&cargo, &path))
+        else {
+            // No rustup: no child writes a rustup home.
+            return Ok(None);
+        };
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) => {
+                use std::os::unix::fs::MetadataExt as _;
+                // SAFETY: geteuid has no preconditions.
+                let me = unsafe { libc::geteuid() };
+                if !m.is_dir() || m.file_type().is_symlink() || m.uid() != me {
+                    return Err(refuse(format!(
+                        "its rustup home {} is not a directory of its own",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| refuse(format!("{}: {e}", dir.display())))?;
+            }
+            Err(e) => return Err(refuse(format!("{}: {e}", dir.display()))),
+        }
+        if host
+            .as_deref()
+            .is_some_and(|h| dir.canonicalize().is_ok_and(|d| d == h))
+        {
+            return Err(refuse(format!(
+                "its rustup home {} is the host's own",
+                dir.display()
+            )));
+        }
+        let channel = match &self.rust_default {
+            Some(c) if super::toolchain::default_channel_ok(c) => c.clone(),
+            Some(c) => {
+                return Err(refuse(format!(
+                    "[builder] rust_default {:?} is not a channel",
+                    hgl_ai_proto::redact::single_line(c, 64)
+                )));
+            }
+            None => host
+                .as_deref()
+                .and_then(super::toolchain::default_toolchain)
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "no toolchain to provision: [builder] rust_default is not set, and the host's rustup home ({}) names no default",
+                        host.as_deref()
+                            .map_or_else(|| "none".to_owned(), |h| h.display().to_string())
+                    ))
+                })?,
+        };
+        let p = super::toolchain::Provision {
+            rustup: &rustup,
+            home: &home,
+            rustup_home: &dir,
+            channel: &channel,
+            host: host.as_deref(),
+            launcher: &self.launcher,
+        };
+        super::toolchain::provision_default(&p, &Cancel::default())
+            .map(Some)
+            .map_err(refuse)
     }
 
     /// The lane's current generation of roots, when recorded.
@@ -99,8 +260,8 @@ impl Local {
     }
 
     /// The root directories of generations older than the current one, and of the layout
-    /// before them: `jobs.<k>`, `clone.<k>` and `jobs` (not `clones`, which `build shell`
-    /// uses). Never a newer one: a former holder that survives its takeover never reaches
+    /// before them: `jobs.<k>`, `clone.<k>`, `fetch.<k>`, `toolchain.<k>`,
+    /// `stepcache.<k>`, `sources.<k>` and `jobs` (not `clones`, which `build shell` uses). Never a newer one: a former holder that survives its takeover never reaches
     /// its successor's roots.
     fn older_generations(&self) -> Result<Vec<(String, PathBuf)>, HostError> {
         let Some(current) = self.generation() else {
@@ -126,8 +287,17 @@ impl Local {
             .flatten()
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
-                (name == "jobs" || older(&name, "jobs.") || older(&name, "clone."))
-                    .then(|| (name, e.path()))
+                let lane_root = [
+                    "jobs.",
+                    "clone.",
+                    "fetch.",
+                    "toolchain.",
+                    "stepcache.",
+                    "sources.",
+                ]
+                .iter()
+                .any(|kind| older(&name, kind));
+                (name == "jobs" || lane_root).then(|| (name, e.path()))
             })
             .collect())
     }
@@ -200,7 +370,8 @@ impl Local {
             Path::new(&ws.tmp)
         };
         // run_capped gives the step `log` as stdout and stderr.
-        let mut run = Launch::builder_step(work, scratch, &home, log)?;
+        let mut run =
+            Launch::builder_step_in(work, scratch, &home, log, &self.seatbelt_roots(&home))?;
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
@@ -293,8 +464,9 @@ impl Local {
         cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
-        let layout =
-            hgl_ai_seatbelt::fetch_layout(&home).map_err(|e| format!("the fetch cache: {e}"))?;
+        let roots = self.seatbelt_roots(&home);
+        let layout = hgl_ai_seatbelt::fetch_layout_at(&roots.fetch)
+            .map_err(|e| format!("the fetch cache: {e}"))?;
         let src = PathBuf::from(&ws.src);
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
@@ -302,7 +474,12 @@ impl Local {
         };
         // The checkout's pinned toolchain, installed here, unconfined and as the builder
         // user, so that no step's profile needs to write the rustup home (hgl-ai#703).
-        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
+        let rustup_home = roots.rustup_home.clone();
+        // A lane's own rustup home holds its lock: a new root, a new lock (BUILD-19).
+        let lock = match self.toolchain_dir() {
+            Some(dir) => dir.join(super::toolchain::INSTALL_LOCK),
+            None => layout.root.join("rustup-toolchain.lock"),
+        };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let ensure = super::toolchain::Ensure {
             src: &src,
@@ -311,6 +488,7 @@ impl Local {
             rustup_home: rustup_home.as_deref(),
             path: &path,
             root: &layout.root,
+            lock: &lock,
             log_dir,
             launcher: &self.launcher,
         };
@@ -374,7 +552,7 @@ impl Local {
             super::fetch::run(fetches, &paths, &mut runs, log_dir, cancel, &mut runner)?;
         }
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
-        let step_home = step_cargo_home(&hgl_ai_seatbelt::builder_cache(&home), cargo);
+        let step_home = step_cargo_home(&roots.cache, cargo);
         super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
         // Recipe sources (hgl-ai#636): each child under a fetch profile that grants
         // only its run directory, the download with network and the extraction without.
@@ -434,7 +612,7 @@ impl Local {
             profiled: false,
             limits: super::source::LIMITS,
         };
-        let archives = super::source::archive_dir(&self.root)?;
+        let archives = super::source::archive_dir(&self.sources_dir())?;
         // This build's own directory, beside any other build sharing the build directory.
         let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
         let mut runner = |cmd: &Command, log: &Path, run: &Path, _| match self
@@ -562,11 +740,17 @@ fn inherited_step(
     cwd: &Path,
     tmp: &Path,
     nonce: Option<&str>,
+    rustup_home: Option<&Path>,
 ) -> std::io::Result<Command> {
     let mut paths = ["HOME", "CARGO_HOME", "RUSTUP_HOME"]
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(|val| (key.into(), val)))
         .collect::<Vec<_>>();
+    if let Some(dir) = rustup_home {
+        // The lane's own (BUILD-19), never the account's.
+        paths.retain(|(k, _)| k != "RUSTUP_HOME");
+        paths.push(("RUSTUP_HOME".into(), dir.as_os_str().to_owned()));
+    }
     paths.push(("TMPDIR".into(), tmp.as_os_str().to_owned()));
     let mut cmd = Command::new("/usr/bin/env");
     step_environment(&mut cmd, step, &paths, nonce)?;
@@ -851,7 +1035,15 @@ cargo fetch --offline --locked --target "$host""#;
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
-        let direct = |_: Option<&str>| Ok(direct_step(ws, step));
+        // A lane that owns its rustup home names it to every step (BUILD-19).
+        let rustup = self.toolchain_dir();
+        let direct = |_: Option<&str>| {
+            let mut cmd = direct_step(ws, step);
+            if let Some(dir) = &rustup {
+                cmd.env("RUSTUP_HOME", dir);
+            }
+            Ok(cmd)
+        };
         if self.platform != Platform::Macos {
             return self
                 .run_step_cmd(ws, step, direct, spec, log, cancel)
@@ -873,6 +1065,7 @@ cargo fetch --offline --locked --target "$host""#;
                                 &Path::new(&ws.src).join(&step.cwd),
                                 Path::new(&ws.tmp),
                                 nonce,
+                                rustup.as_deref(),
                             )
                         };
                         self.run_step_cmd(ws, step, inherited, spec, log, cancel)
@@ -987,12 +1180,12 @@ cargo fetch --offline --locked --target "$host""#;
         // and their clones with them when no older job directory is kept and no live
         // process records a command.
         let mut jobs_dirs = vec![current.clone()];
-        let mut old_clones = Vec::new();
+        let mut old_roots = Vec::new();
         for (name, path) in self.older_generations()? {
             if name == "jobs" || name.starts_with("jobs.") {
                 jobs_dirs.push(path);
             } else {
-                old_clones.push(path);
+                old_roots.push(name);
             }
         }
         let mut kept_old = false;
@@ -1017,8 +1210,10 @@ cargo fetch --offline --locked --target "$host""#;
             }
         }
         if !kept_old && self.live_records() == 0 {
-            for clone in &old_clones {
-                self.remove(&clone.display().to_string())?;
+            // Through directory handles: a fetch's or an install's files may have left
+            // their modes as they made them (hgl-ai#863).
+            for name in &old_roots {
+                remove_root(&self.root, name)?;
             }
         }
         // Worktrees of removed job directories.
@@ -1039,7 +1234,12 @@ cargo fetch --offline --locked --target "$host""#;
         let survey = self.launcher.take_over().map_err(failed)?;
         let proves = self.launcher.proves_empty() == Some(true);
         let n = generation.load(Ordering::SeqCst);
-        let current = [self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()];
+        let mut current = vec![self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()];
+        current.extend(
+            ["fetch", "toolchain", "stepcache", "sources"]
+                .iter()
+                .filter_map(|k| self.generation_dir(k)),
+        );
         let touches = |roots: &Option<Vec<String>>| match roots {
             None => true,
             Some(roots) => roots.iter().any(|r| {
@@ -1054,6 +1254,10 @@ cargo fetch --offline --locked --target "$host""#;
         if replaced {
             write_generation(&self.root, n + 1).map_err(failed)?;
             generation.store(n + 1, Ordering::SeqCst);
+        }
+        // A new toolchain root gets its default before the lane takes a job.
+        if let Some(default) = self.provision()? {
+            tracing::info!(toolchain = %default, root = ?self.toolchain_dir(), "the lane's rustup home");
         }
         Ok(Takeover {
             replaced,
@@ -1101,8 +1305,10 @@ cargo fetch --offline --locked --target "$host""#;
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };
+        // The tools of the lane's own rustup home, never installing (BUILD-19).
+        let rustup = self.toolchain_dir();
         for t in tools {
-            if let Some(v) = version(t) {
+            if let Some(v) = version(t, rustup.as_deref()) {
                 p.toolchains.insert(t.clone(), v);
             }
         }
@@ -1117,6 +1323,26 @@ cargo fetch --offline --locked --target "$host""#;
             c.env(k, v);
         }
         Ok(c.status()?.code().unwrap_or(1))
+    }
+}
+
+/// Remove `root/name` and everything below it, through directory handles.
+fn remove_root(root: &Path, name: &str) -> Result<(), HostError> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let failed = |e: &dyn std::fmt::Display| {
+        HostError::Failed(format!("removing {}: {e}", root.join(name).display()))
+    };
+    let dir = openat(
+        CWD,
+        root,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| failed(&e))?;
+    let name = std::ffi::CString::new(name).map_err(|e| failed(&e))?;
+    match hgl_ai_seatbelt::remove_at(&dir, &name) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(failed(&e)),
     }
 }
 
@@ -1149,13 +1375,14 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// The first line of `tool --version`.
-fn version(tool: &str) -> Option<String> {
+fn version(tool: &str, rustup_home: Option<&Path>) -> Option<String> {
     find_on_path(tool)?;
-    let o = Command::new(tool)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(tool);
+    cmd.arg("--version").stdin(Stdio::null());
+    if let Some(dir) = rustup_home {
+        cmd.env("RUSTUP_HOME", dir).env("RUSTUP_AUTO_INSTALL", "0");
+    }
+    let o = cmd.output().ok()?;
     let text = if o.stdout.is_empty() {
         o.stderr
     } else {
@@ -1313,6 +1540,19 @@ mod tests {
     fn cleanup_removes_older_generations_and_never_a_newer_one() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("builder");
+        let older = [
+            "fetch.1/cargo",
+            "toolchain.1/toolchains",
+            "stepcache.1/cargo",
+            "sources.1/archives",
+        ];
+        let newer = [
+            "jobs.3/next",
+            "clone.3/demo",
+            "fetch.3/cargo",
+            "toolchain.3",
+            "sources.3",
+        ];
         for dir in [
             "jobs/old",
             "jobs.1/a",
@@ -1320,31 +1560,48 @@ mod tests {
             "clone.1/demo",
             "jobs.2/c",
             "clones/demo",
-            "jobs.3/next",
-            "clone.3/demo",
-        ] {
+            "sources/archives",
+        ]
+        .iter()
+        .chain(&older)
+        .chain(&newer)
+        {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
+        // A fetched file its fetcher left without write permission (hgl-ai#863).
+        let locked = root.join("fetch.1/cargo/registry");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("crate"), "x").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
         write_generation(&root, 2).unwrap();
         let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
             .recorded_with(Method::Scope)
             .unwrap();
+        assert_eq!(local.sources_dir(), root.join("sources.2"));
+        assert_eq!(local.fetch_dir(), Some(root.join("fetch.2")));
+        assert_eq!(
+            local.toolchain_dir(),
+            None,
+            "a proving lane uses the account's rustup home"
+        );
         let keep = std::collections::BTreeSet::from(["b".to_owned()]);
         local.clean_all(&keep).unwrap();
         let exists = |p: &str| root.join(p).exists();
         assert!(!exists("jobs") && !exists("jobs.1/a") && !exists("jobs.2/c"));
         assert!(
-            exists("jobs.1/b") && exists("clone.1/demo"),
+            exists("jobs.1/b") && exists("clone.1/demo") && exists("fetch.1/cargo"),
             "kept for the outgoing builder"
         );
-        assert!(exists("jobs.2") && exists("clones/demo"));
+        assert!(exists("jobs.2") && exists("clones/demo") && exists("sources/archives"));
         assert!(
-            exists("jobs.3/next") && exists("clone.3/demo"),
+            newer.iter().all(|d| exists(d)),
             "a newer generation is not reached"
         );
         local.clean_all(&Default::default()).unwrap();
         assert!(!exists("jobs.1") && !exists("clone.1"));
-        assert!(exists("jobs.3/next") && exists("clone.3/demo") && exists("clones/demo"));
+        assert!(older.iter().all(|d| !exists(d)), "older lane roots go");
+        assert!(newer.iter().all(|d| exists(d)) && exists("clones/demo"));
     }
 
     #[test]
@@ -1405,7 +1662,7 @@ touch "$TMPDIR/proof""#
         };
         // The recorded command's nonce reaches the step through `env -i` (BUILD-19).
         let nonce = "0123456789abcdef0123456789abcdef";
-        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce)).unwrap();
+        let mut cmd = inherited_step(&step, &cwd, &tmp, Some(nonce), None).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
@@ -1456,7 +1713,7 @@ touch "$TMPDIR/proof""#
                     cmd.current_dir(&root);
                     cmd
                 }
-                MacStepMode::Inherited => inherited_step(&step, &root, &root, None).unwrap(),
+                MacStepMode::Inherited => inherited_step(&step, &root, &root, None, None).unwrap(),
                 MacStepMode::ConsoleUser => direct_step(&ws, &step),
             };
             for (name, expected) in [

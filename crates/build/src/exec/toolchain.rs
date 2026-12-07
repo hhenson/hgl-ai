@@ -345,8 +345,10 @@ pub(crate) struct Ensure<'a> {
     pub rustup_home: Option<&'a Path>,
     /// The builder's `PATH`, where its `rustup` is found.
     pub path: &'a std::ffi::OsStr,
-    /// The fetch cache's root: rustup's working directory, and the lock's directory.
+    /// The fetch cache's root: rustup's working directory.
     pub root: &'a Path,
+    /// The install lock: inside a lane's own rustup home (BUILD-19), else in `root`.
+    pub lock: &'a Path,
     pub log_dir: &'a Path,
     /// Starts each rustup invocation, recorded (BUILD-19).
     pub launcher: &'a Launcher,
@@ -364,6 +366,7 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         rustup_home,
         path,
         root,
+        lock: lock_path,
         log_dir,
         launcher,
     } = *e;
@@ -380,24 +383,66 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         "cargo is a rustup proxy, and no rustup home resolves (RUSTUP_HOME, else ~/.rustup)"
             .to_owned()
     })?;
-    let _lock = lock(&root.join("rustup-toolchain.lock"), cancel)?;
-    let mut run = |label: &str, args: &[String]| -> Result<Ran, String> {
+    let _lock = lock(lock_path, cancel)?;
+    let rustup = RustupRun {
+        rustup: &rustup,
+        home,
+        rustup_home,
+        cwd: root,
+        log_dir,
+        launcher,
+    };
+    let mut run = |label: &str, args: &[String]| rustup.run(label, args, cancel);
+    let how = provision(&pin, &mut run).map_err(|f| match f.label {
+        Some(label) => format!("{} (log: rustup-{label}.log)", f.msg),
+        None => f.msg,
+    })?;
+    tracing::info!(channel = %pin.channel, ?how, "the pinned Rust toolchain");
+    Ok(())
+}
+
+/// How the builder runs rustup on one rustup home: each invocation a recorded, capped
+/// child, its output in `log_dir`.
+struct RustupRun<'a> {
+    rustup: &'a Path,
+    home: &'a Path,
+    rustup_home: &'a Path,
+    cwd: &'a Path,
+    log_dir: &'a Path,
+    launcher: &'a Launcher,
+}
+
+impl RustupRun<'_> {
+    fn run(&self, label: &str, args: &[String], cancel: &Cancel) -> Result<Ran, String> {
+        self.run_program(self.rustup, label, args, cancel)
+    }
+
+    /// `program` with `args`, as a rustup invocation: in the rustup home's environment,
+    /// recorded, capped, logged as `rustup-LABEL.log`.
+    fn run_program(
+        &self,
+        program: &Path,
+        label: &str,
+        args: &[String],
+        cancel: &Cancel,
+    ) -> Result<Ran, String> {
         let vars = [
-            ("HOME", home.as_os_str().to_owned()),
-            ("RUSTUP_HOME", rustup_home.as_os_str().to_owned()),
+            ("HOME", self.home.as_os_str().to_owned()),
+            ("RUSTUP_HOME", self.rustup_home.as_os_str().to_owned()),
             ("RUSTUP_AUTO_INSTALL", "0".into()),
         ];
-        let mut cmd = hgl_ai_seatbelt::fetch_env::command(&rustup, root, &vars);
+        let mut cmd = hgl_ai_seatbelt::fetch_env::command(program, self.cwd, &vars);
         cmd.args(args);
-        let time = if label == "install" {
+        let time = if matches!(label, "install" | "default" | "seed" | "seed-copy") {
             INSTALL_TIME
         } else {
             QUERY_TIME
         };
-        let log = log_dir.join(format!("rustup-{label}.log"));
-        // What the installer writes: the rustup home, and the lock's directory.
-        let launch = launcher
-            .start("toolchain", &[rustup_home, root])
+        let log = self.log_dir.join(format!("rustup-{label}.log"));
+        // What the installer writes: the rustup home (its lock is inside a lane's own).
+        let launch = self
+            .launcher
+            .start("toolchain", &[self.rustup_home, self.cwd])
             .map_err(|e| format!("rustup {label}: recording it: {e}"))?;
         let r = launch.run_piped(&cmd, CapSpec::new(8 << 30).with_time(time), &log, cancel);
         if let Some(e) = r.error {
@@ -409,16 +454,170 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         let ok = r.exit == Some(0) && r.limit.is_none();
         let text = read_log(&log);
         if !ok && label == "install" {
-            tracing::warn!(log = %log.display(), "the pinned toolchain's install failed");
+            tracing::warn!(log = %log.display(), "a toolchain's install failed");
         }
         Ok(Ran { ok, text })
+    }
+}
+
+/// The install lock inside a lane's own rustup home (docs/build.md BUILD-19): a new
+/// root has a new lock over a new installation.
+pub(crate) const INSTALL_LOCK: &str = ".hgl-ai-install.lock";
+
+/// Where a lane's provisioning logs go: inside the root, which goes with them.
+const PROVISION_LOGS: &str = ".hgl-ai-provision";
+
+/// The toolchain a rustup home names as its default (`settings.toml`), read without
+/// running rustup; `None` when it names none, or one of an unexpected form.
+pub(crate) fn default_toolchain(rustup_home: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    std::fs::File::open(rustup_home.join("settings.toml"))
+        .ok()?
+        .take(PIN_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    let doc: toml::Table = toml::from_str(&text).ok()?;
+    let name = doc.get("default_toolchain")?.as_str()?;
+    toolchain_name_ok(name).then(|| name.to_owned())
+}
+
+/// A toolchain name as rustup lists one: a channel, with or without a host triple.
+pub(crate) fn toolchain_name_ok(name: &str) -> bool {
+    name_ok(name)
+        && (channel_ok(name)
+            || ["stable-", "beta-", "nightly-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+            || name
+                .split_once('-')
+                .is_some_and(|(release, _)| channel_ok(release)))
+}
+
+/// Whether `channel` may be `[builder] rust_default`.
+pub(crate) fn default_channel_ok(channel: &str) -> bool {
+    channel_ok(channel)
+}
+
+/// What [`provision_default`] installs into.
+pub(crate) struct Provision<'a> {
+    /// The builder's `rustup`.
+    pub rustup: &'a Path,
+    pub home: &'a Path,
+    /// The lane's own rustup home, `toolchain.<n>`.
+    pub rustup_home: &'a Path,
+    /// The toolchain to make its default.
+    pub channel: &'a str,
+    /// The host's own rustup home, read only: a toolchain of `channel` installed there
+    /// is copied in place of an install.
+    pub host: Option<&'a Path>,
+    pub launcher: &'a Launcher,
+}
+
+/// The toolchain of `channel` installed in rustup home `host`, as a directory of its own
+/// (a linked custom toolchain is not one): its name, `channel` alone or with the host
+/// triple.
+fn installed_in(host: &Path, channel: &str) -> Option<String> {
+    let dir = host.join("toolchains");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| toolchain_name_ok(n) && toolchain_listed(n, channel))
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+/// Provision a lane's new rustup home before it takes a job (docs/build.md BUILD-19):
+/// `channel`, with the base components `ensure` adds to a pin, installed and set as its
+/// default, under the root's own install lock. A root that names a default already is
+/// left as it is. The default it names now.
+pub(crate) fn provision_default(p: &Provision<'_>, cancel: &Cancel) -> Result<String, String> {
+    let logs = p.rustup_home.join(PROVISION_LOGS);
+    std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
+    let _lock = lock(&p.rustup_home.join(INSTALL_LOCK), cancel)?;
+    if let Some(named) = default_toolchain(p.rustup_home) {
+        return Ok(named);
+    }
+    let rustup = RustupRun {
+        rustup: p.rustup,
+        home: p.home,
+        rustup_home: p.rustup_home,
+        cwd: p.rustup_home,
+        log_dir: &logs,
+        launcher: p.launcher,
     };
-    let how = provision(&pin, &mut run).map_err(|f| match f.label {
-        Some(label) => format!("{} (log: rustup-{label}.log)", f.msg),
-        None => f.msg,
-    })?;
-    tracing::info!(channel = %pin.channel, ?how, "the pinned Rust toolchain");
-    Ok(())
+    let failed = |label: &str| {
+        format!(
+            "rustup could not provision {} in {} (log: {}/rustup-{label}.log)",
+            p.channel,
+            p.rustup_home.display(),
+            logs.display()
+        )
+    };
+    // The host's own install, copied: a copy no former holder ever had (APFS clones it).
+    if let Some(name) = p.host.and_then(|h| installed_in(h, p.channel)) {
+        let source = p
+            .host
+            .unwrap_or(p.rustup_home)
+            .join("toolchains")
+            .join(&name);
+        let toolchains = p.rustup_home.join("toolchains");
+        std::fs::create_dir_all(&toolchains)
+            .map_err(|e| format!("{}: {e}", toolchains.display()))?;
+        let target = toolchains.join(&name);
+        let copy = |label: &str, clone: bool| -> Result<bool, String> {
+            let _ = std::fs::remove_dir_all(&target);
+            let mut args: Vec<String> = Vec::new();
+            if clone {
+                args.push(
+                    if cfg!(target_os = "macos") {
+                        "-c"
+                    } else {
+                        "--reflink=auto"
+                    }
+                    .into(),
+                );
+            }
+            args.extend([
+                "-R".to_owned(),
+                source.display().to_string(),
+                target.display().to_string(),
+            ]);
+            Ok(rustup
+                .run_program(Path::new("/bin/cp"), label, &args, cancel)?
+                .ok)
+        };
+        if !(copy("seed", true)? || copy("seed-copy", false)?) {
+            let _ = std::fs::remove_dir_all(&target);
+            return Err(failed("seed-copy"));
+        }
+        if !rustup
+            .run("default", &["default".to_owned(), name.clone()], cancel)?
+            .ok
+        {
+            return Err(failed("default"));
+        }
+        return default_toolchain(p.rustup_home).ok_or_else(|| failed("default"));
+    }
+    let mut install: Vec<String> = ["toolchain", "install", p.channel]
+        .into_iter()
+        .chain(["--profile", "minimal", "--no-self-update"])
+        .map(String::from)
+        .collect();
+    for c in BASE_COMPONENTS {
+        install.extend(["-c".to_owned(), c.to_owned()]);
+    }
+    if !rustup.run("install", &install, cancel)?.ok {
+        return Err(failed("install"));
+    }
+    let default = ["default".to_owned(), p.channel.to_owned()];
+    if !rustup.run("default", &default, cancel)?.ok {
+        return Err(failed("default"));
+    }
+    default_toolchain(p.rustup_home).ok_or_else(|| failed("default"))
 }
 
 fn read_log(log: &Path) -> String {
@@ -763,6 +962,39 @@ mod tests {
         with_target.targets.clear();
     }
 
+    /// BUILD-19: the default a rustup home names is read from its settings, never by
+    /// running rustup; a name of an unexpected form is none.
+    #[test]
+    fn a_rustup_homes_default_is_read_from_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(default_toolchain(dir.path()), None);
+        let settings = dir.path().join("settings.toml");
+        for (text, want) in [
+            (
+                "default_toolchain = \"stable-aarch64-apple-darwin\"\n",
+                Some("stable-aarch64-apple-darwin"),
+            ),
+            (
+                "version = \"12\"\ndefault_toolchain = \"1.92.0-x86_64-unknown-linux-gnu\"\n",
+                Some("1.92.0-x86_64-unknown-linux-gnu"),
+            ),
+            (
+                "default_toolchain = \"nightly-2026-11-01\"\n",
+                Some("nightly-2026-11-01"),
+            ),
+            ("default_toolchain = \"../../elsewhere\"\n", None),
+            ("default_toolchain = \"my-custom\"\n", None),
+            ("profile = \"minimal\"\n", None),
+            ("not toml", None),
+        ] {
+            std::fs::write(&settings, text).unwrap();
+            assert_eq!(default_toolchain(dir.path()).as_deref(), want, "{text}");
+        }
+        assert!(default_channel_ok("1.92.0") && default_channel_ok("stable"));
+        assert!(!default_channel_ok("stable-x86_64-unknown-linux-gnu"));
+        assert!(!default_channel_ok("--force"));
+    }
+
     #[test]
     fn a_failed_or_incomplete_install_is_named() {
         let mut fake = Fake::warm();
@@ -804,6 +1036,10 @@ case "$1 $2" in
   printf 'rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n' > "$RUSTUP_HOME/comps"; exit 0;;
 "component list") cat "$RUSTUP_HOME/comps"; exit 0;;
 esac
+case "$1" in
+default) [ -e "$RUSTUP_HOME/lock-seen" ] || ls -a "$RUSTUP_HOME" > "$RUSTUP_HOME/lock-seen"
+  echo "default_toolchain = \"$2-x86_64-unknown-linux-gnu\"" > "$RUSTUP_HOME/settings.toml"; exit 0;;
+esac
 exit 1
 "#;
 
@@ -844,10 +1080,25 @@ exit 1
                 rustup_home: Some(&d.join("rustup")),
                 path: &self.path,
                 root: &d.join("root"),
+                lock: &d.join("root/rustup-toolchain.lock"),
                 log_dir: &d.join("logs"),
                 launcher: &Launcher::unrecorded(),
             };
             ensure(&e, &Cancel::default())
+        }
+
+        fn provision(&self, root: &Path, channel: &str) -> Result<String, String> {
+            let d = self.dir.path();
+            fs::create_dir_all(root).unwrap();
+            let p = Provision {
+                rustup: &d.join("bin/rustup"),
+                home: &d.join("home"),
+                rustup_home: root,
+                channel,
+                host: None,
+                launcher: &Launcher::unrecorded(),
+            };
+            provision_default(&p, &Cancel::default())
         }
 
         fn calls(&self) -> Vec<String> {
@@ -934,10 +1185,57 @@ exit 1
             rustup_home: Some(&d.join("rustup")),
             path: &b.path,
             root: &d.join("root"),
+            lock: &d.join("root/rustup-toolchain.lock"),
             log_dir: &d.join("logs"),
             launcher: &Launcher::unrecorded(),
         };
         ensure(&e, &Cancel::default()).unwrap();
         assert!(b.calls().is_empty(), "{:?}", b.calls());
+    }
+
+    /// BUILD-19: a lane's new rustup home gets its default before the lane takes a job:
+    /// the channel with the base components, installed and set there, under the root's
+    /// own lock. A root that names a default is left alone; a failed install is named.
+    #[test]
+    fn a_new_toolchain_root_is_provisioned_with_its_default() {
+        let b = Builder::new();
+        let root = b.dir.path().join("lane/toolchain.3");
+        let named = b.provision(&root, "1.92.0").unwrap();
+        assert_eq!(named, "1.92.0-x86_64-unknown-linux-gnu");
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        let calls: Vec<&str> = calls
+            .lines()
+            .map(|l| l.rsplit('|').next().unwrap())
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "toolchain install 1.92.0 --profile minimal --no-self-update -c clippy -c rustfmt",
+                "default 1.92.0",
+            ]
+        );
+        let seen = fs::read_to_string(root.join("lock-seen")).unwrap();
+        assert!(
+            seen.lines().any(|l| l == INSTALL_LOCK),
+            "the lock is inside the root: {seen}"
+        );
+        // Provisioned: nothing runs again.
+        assert_eq!(b.provision(&root, "1.92.0").unwrap(), named);
+        assert_eq!(
+            fs::read_to_string(root.join("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        let failing = b.dir.path().join("lane/toolchain.4");
+        fs::create_dir_all(&failing).unwrap();
+        fs::write(failing.join("fail"), "").unwrap();
+        let err = b.provision(&failing, "1.92.0").unwrap_err();
+        assert!(
+            err.contains("could not provision 1.92.0") && err.contains("rustup-install.log"),
+            "{err}"
+        );
+        assert_eq!(default_toolchain(&failing), None);
     }
 }

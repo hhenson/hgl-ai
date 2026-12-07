@@ -43,9 +43,64 @@ fn lane(root: &Path, method: Method) -> Local {
 }
 
 fn lane_with(root: &Path, method: Method, git: Git) -> Local {
+    // No `cargo` where the lane looks for one: a session lane provisions no toolchain.
     Local::new(root.to_path_buf(), BTreeMap::new(), git)
+        .toolchain_host(root.join("no-tools").into_os_string(), None)
         .recorded_with(method)
         .unwrap()
+}
+
+/// A scripted `rustup` and its `cargo` proxy (a link to it): an install hangs while
+/// `<lane>/install.hang` exists, `default` names the toolchain in `settings.toml`, and
+/// `which`, `show active-toolchain` and `cargo --version` answer from `RUSTUP_HOME`.
+const RUSTUP: &str = r#"#!/bin/sh
+default() { sed -n 's/^default_toolchain = "\(.*\)"$/\1/p' "$RUSTUP_HOME/settings.toml" 2>/dev/null; }
+if [ "$(basename "$0")" = cargo ]; then
+  echo "cargo from $RUSTUP_HOME toolchain $(default)"; exit 0
+fi
+echo "$*" >> "$RUSTUP_HOME/calls"
+lane=$(dirname "$RUSTUP_HOME")
+case "$1" in
+toolchain)
+  if [ -e "$lane/install.hang" ]; then echo $$ > "$lane/install.pid"; exec sleep 600; fi
+  mkdir -p "$RUSTUP_HOME/toolchains/$3-x86_64-unknown-linux-gnu"; exit 0;;
+default)
+  case "$2" in *-unknown-*) n=$2;; *) n=$2-x86_64-unknown-linux-gnu;; esac
+  printf 'default_toolchain = "%s"
+' "$n" > "$RUSTUP_HOME/settings.toml"; exit 0;;
+which) echo "$RUSTUP_HOME/toolchains/$(default)/bin/$2"; exit 0;;
+show) echo "$(default) (default)"; exit 0;;
+esac
+exit 1
+"#;
+
+/// A directory with the scripted `rustup` and `cargo`, and an empty host rustup home.
+fn fake_rustup(dir: &Path) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = dir.join("tools");
+    let host = dir.join("host-rustup");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&host).unwrap();
+    std::fs::write(bin.join("rustup"), RUSTUP).unwrap();
+    std::fs::set_permissions(bin.join("rustup"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+    (bin, host)
+}
+
+/// A session lane that provisions its rustup home with the scripted rustup.
+fn toolchain_lane(root: &Path, bin: &Path, host: &Path, default: Option<&str>) -> Local {
+    Local::new(root.to_path_buf(), BTreeMap::new(), Git::default())
+        .toolchain_host(bin.as_os_str().to_owned(), Some(host.to_path_buf()))
+        .rust_default(default.map(str::to_owned))
+        .recorded_with(Method::Rlimit)
+        .unwrap()
+}
+
+/// A step's environment with the scripted tools first on `PATH`.
+fn with_tools(mut s: StepSpec, bin: &Path) -> StepSpec {
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    s.env.push(("PATH".into(), path));
+    s
 }
 
 /// A job directory of `local`'s current generation, with its checkout directory.
@@ -160,6 +215,12 @@ fn helper() {
                 &clone.display().to_string(),
                 &["fetch", "--quiet", "origin"],
             );
+        }
+        // The lane's rustup home provisioned at its takeover, the install cut off.
+        "provision-session" => {
+            let bin = PathBuf::from(std::env::var_os("HGL_AI_TAKEOVER_BIN").unwrap());
+            let host = PathBuf::from(std::env::var_os("HGL_AI_TAKEOVER_HOST").unwrap());
+            let _ = toolchain_lane(&root, &bin, &host, Some("1.92.0")).take_over();
         }
         // A step that waits, cut off by the takeover.
         "step-session" | "step-proving" => {
@@ -446,4 +507,222 @@ fn a_reused_container_id_is_not_signalled() {
     assert!(alive(sid), "the unrelated process is not signalled");
     kill(sid);
     let _ = unrelated.wait();
+}
+
+/// BUILD-20: a takeover during a toolchain installation (the lane's rustup home being
+/// provisioned at its start): the successor kills the install under its record,
+/// provisions another `toolchain.<n>` under that root's own lock, and its first step
+/// runs that root's toolchain (`rustup which`), not the interrupted one. The fetch cache
+/// is another `fetch.<n>` too, and cleanup deletes the interrupted roots.
+#[test]
+fn a_takeover_during_a_toolchain_install_provisions_another_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let (bin, host) = fake_rustup(dir.path());
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("install.hang"), "").unwrap();
+    let mut holder = former_holder(
+        "provision-session",
+        &root,
+        &[
+            ("HGL_AI_TAKEOVER_BIN", &bin),
+            ("HGL_AI_TAKEOVER_HOST", &host),
+        ],
+    );
+    let install = pid_in(&root.join("install.pid"));
+    until("the install's record", || record_files(&root) == 1);
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert!(alive(install), "the install outlives its service");
+    std::fs::remove_file(root.join("install.hang")).unwrap();
+    let interrupted = Local::new(root.clone(), BTreeMap::new(), Git::default())
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+    let (old_toolchain, old_fetch) = (
+        interrupted.toolchain_dir().unwrap(),
+        interrupted.fetch_dir().unwrap(),
+    );
+    assert!(
+        !old_toolchain.join("settings.toml").exists(),
+        "the interrupted root has no default"
+    );
+
+    let successor = toolchain_lane(&root, &bin, &host, Some("1.92.0"));
+    let t = successor.take_over().unwrap();
+    assert!(!alive(install), "the install is killed: {t:?}");
+    assert!(t.replaced && t.killed >= 1, "{t:?}");
+    let toolchain = successor.toolchain_dir().unwrap();
+    assert_ne!(toolchain, old_toolchain);
+    assert_ne!(successor.fetch_dir().unwrap(), old_fetch);
+    assert!(
+        toolchain.join(".hgl-ai-install.lock").exists(),
+        "its own lock, inside it"
+    );
+    let calls = std::fs::read_to_string(toolchain.join("calls")).unwrap();
+    assert!(calls.starts_with("toolchain install 1.92.0 "), "{calls}");
+    successor.clean_all(&Default::default()).unwrap();
+    assert!(!old_toolchain.exists() && !old_fetch.exists());
+
+    let ws = job(&successor, "20261207-000000-000006");
+    let log = dir.path().join("which.log");
+    let r = successor.run_step(
+        &ws,
+        &with_tools(step("rustup which rustc"), &bin),
+        &log,
+        &Cancel::default(),
+    );
+    assert_eq!(r.exit, Some(0), "{r:?}");
+    let which = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        which.trim(),
+        toolchain
+            .join("toolchains/1.92.0-x86_64-unknown-linux-gnu/bin/rustc")
+            .display()
+            .to_string()
+    );
+}
+
+/// BUILD-20: an unpinned checkout (a `Cargo.lock`, no `rust-toolchain`) on a fresh
+/// toolchain root: the fetch's planning resolves, and the first step runs, with the
+/// provisioned default. With none in the host's rustup home, the host's installed one
+/// is copied, not installed.
+#[test]
+fn an_unpinned_checkout_on_a_fresh_root_uses_the_provisioned_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("builder");
+    let (bin, host) = fake_rustup(dir.path());
+    // The host's own default, installed there: copied into the lane's new root.
+    let installed = host.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::write(installed.join("rustc"), "host rustc").unwrap();
+    std::fs::write(
+        host.join("settings.toml"),
+        "default_toolchain = \"1.91.0-x86_64-unknown-linux-gnu\"\n",
+    )
+    .unwrap();
+    let lane = toolchain_lane(&root, &bin, &host, None);
+    let t = lane.take_over().unwrap();
+    assert!(t.replaced, "{t:?}");
+    let toolchain = lane.toolchain_dir().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(
+            toolchain.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin/rustc")
+        )
+        .unwrap(),
+        "host rustc"
+    );
+    let calls = std::fs::read_to_string(toolchain.join("calls")).unwrap();
+    assert_eq!(
+        calls.trim(),
+        "default 1.91.0-x86_64-unknown-linux-gnu",
+        "copied, not installed"
+    );
+    assert!(
+        host.join("toolchains/1.91.0-x86_64-unknown-linux-gnu/bin/rustc")
+            .is_file(),
+        "the host's is read only"
+    );
+
+    // The fetch's planning: `rustup show active-toolchain` in the lane's root.
+    let ws = job(&lane, "20261207-000000-000007");
+    std::fs::write(Path::new(&ws.src).join("Cargo.lock"), "version = 4\n").unwrap();
+    let rust = hgl_ai_seatbelt::fetch_env::resolve_rust(
+        dir.path(),
+        Some(toolchain.canonicalize().unwrap()),
+        &bin.join("cargo"),
+        bin.as_os_str(),
+        dir.path(),
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(
+        rust.toolchain.as_deref(),
+        Some("1.91.0-x86_64-unknown-linux-gnu")
+    );
+    let log = dir.path().join("cargo.log");
+    let r = lane.run_step(
+        &ws,
+        &with_tools(step("cargo --version"), &bin),
+        &log,
+        &Cancel::default(),
+    );
+    assert_eq!(r.exit, Some(0), "{r:?}");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        format!(
+            "cargo from {} toolchain 1.91.0-x86_64-unknown-linux-gnu",
+            toolchain.display()
+        )
+    );
+}
+
+/// BUILD-19: a lane does not serve with toolchain state it does not own or cannot
+/// provision: no `[builder] rust_default` and no default in the host's rustup home, a
+/// default that is not a channel, or a toolchain root that is a link elsewhere.
+#[test]
+fn a_lane_refuses_unowned_or_unprovisioned_toolchain_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, host) = fake_rustup(dir.path());
+    let refused = |root: &Path, default: Option<&str>| {
+        let e = toolchain_lane(root, &bin, &host, default)
+            .take_over()
+            .unwrap_err();
+        format!("{e:?}")
+    };
+    let e = refused(&dir.path().join("a"), None);
+    assert!(
+        e.contains("does not serve")
+            && e.contains("rust_default is not set")
+            && e.contains("names no default"),
+        "{e}"
+    );
+    let e = refused(&dir.path().join("b"), Some("--force"));
+    assert!(e.contains("is not a channel"), "{e}");
+    // The next generation's root, planted as a link to the host's rustup home.
+    let root = dir.path().join("c");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&host, root.join("toolchain.2")).unwrap();
+    let e = refused(&root, Some("1.92.0"));
+    assert!(e.contains("not a directory of its own"), "{e}");
+    assert!(
+        !host.join("calls").exists(),
+        "nothing ran in the host's rustup home"
+    );
+}
+
+/// BUILD-20 on a profiled macOS builder: a step under the builder-step profile composed
+/// on the lane's roots reads its toolchain from the lane's own rustup home, provisioned
+/// (copied from the host's default) at the takeover. Needs rustup with a default
+/// toolchain in this account's rustup home, or `HGL_AI_TEST_RUST_DEFAULT` (installed).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_profiled_step_runs_the_lanes_own_toolchain() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("builder");
+    let lane = Local::new(root.clone(), BTreeMap::new(), Git::default())
+        .require_seatbelt(true)
+        .rust_default(std::env::var("HGL_AI_TEST_RUST_DEFAULT").ok())
+        .recorded_with(Method::Rlimit)
+        .unwrap();
+    let t = lane.take_over().unwrap();
+    assert!(t.replaced, "{t:?}");
+    let toolchain = lane.toolchain_dir().unwrap().canonicalize().unwrap();
+    let ws = job(&lane, "20261207-000000-000008");
+    let log = dir.path().join("which.log");
+    let r = lane.run_step(
+        &ws,
+        &step("rustup which rustc && echo \"$RUSTUP_HOME\""),
+        &log,
+        &Cancel::default(),
+    );
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(r.exit, Some(0), "{r:?}: {said}");
+    let mut lines = said.lines();
+    let rustc = lines.next().unwrap_or_default();
+    assert!(Path::new(rustc).starts_with(&toolchain), "{said}");
+    assert_eq!(
+        lines.next().map(Path::new),
+        Some(toolchain.as_path()),
+        "{said}"
+    );
 }
