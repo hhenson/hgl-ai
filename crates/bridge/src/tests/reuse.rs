@@ -245,6 +245,13 @@ async fn a_conflicting_unpushed_change_blocks_the_handoff() {
     let told = blocked();
     assert_eq!(told.len(), 1, "told once");
     assert_eq!(told[0].recipient.as_str(), "claude", "the controller");
+    let sidecars: Vec<_> = h
+        .bus
+        .events_published()
+        .into_iter()
+        .filter(|event| event.kind == hgl_ai_proto::EventKind::Blocked)
+        .collect();
+    assert_eq!(sidecars, [hgl_ai_proto::Event::for_note(&told[0]).unwrap()]);
     let body = &told[0].body;
     assert!(body.contains(&dir1.display().to_string()), "{body}");
     assert!(
@@ -349,7 +356,37 @@ async fn a_failed_blocked_send_is_sent_again() {
     paused_until("blocked told", || blocked_told(&h) == 1).await;
     settle(Duration::from_millis(1500)).await;
     assert_eq!(blocked_told(&h), 1, "told once");
+    let sidecars: Vec<_> = h
+        .bus
+        .events_published()
+        .into_iter()
+        .filter(|event| event.kind == hgl_ai_proto::EventKind::Blocked)
+        .collect();
+    assert_eq!(sidecars.len(), 1, "the failed note had no event");
     assert!(h.bus.events(b).is_empty(), "held: {:?}", h.bus.events(b));
+    stop_paused(tx, j).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_blocked_event_does_not_fail_the_note() {
+    let Moved { h, dir1, .. } = moved_to_w2().await;
+    commit(
+        &h.git,
+        &dir1.join("src"),
+        "w2.txt",
+        "w1's own\n",
+        "w1 unpushed",
+    );
+    h.bus.fail_event_publishes(1);
+    let (tx, j) = start_w1(&h).await;
+    back(&h);
+    paused_until("blocked told", || blocked_told(&h) == 1).await;
+    assert!(
+        h.bus
+            .events_published()
+            .into_iter()
+            .all(|event| event.kind != hgl_ai_proto::EventKind::Blocked)
+    );
     stop_paused(tx, j).await;
 }
 

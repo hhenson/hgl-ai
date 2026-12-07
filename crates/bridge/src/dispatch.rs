@@ -919,7 +919,12 @@ impl<B: BusApi> Bridge<B> {
             n.issue = t.issue;
         }
         match self.bus.send(&n).await {
-            Ok(()) => true,
+            Ok(()) => {
+                if let Some(event) = hgl_ai_proto::Event::for_note(&n) {
+                    self.bus.publish_event_best_effort(event).await;
+                }
+                true
+            }
             Err(e) => {
                 tracing::warn!(
                     target: "hgl_ai_bridge",

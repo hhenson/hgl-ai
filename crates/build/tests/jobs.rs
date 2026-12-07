@@ -2003,6 +2003,35 @@ async fn a_finished_id_is_not_replayed_for_another_request() {
     r.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_and_notify_share_one_verdict_event() {
+    let Some(r) = Rig::start().await else { return };
+    let mut job = r.job("20261127-110100-aaaaaa", &r.heads[0]);
+    job.notify = Some(Seat::new("w5").unwrap());
+    r.send(&job).await;
+    assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
+    until("notify receipt", || async {
+        r.last_seq("w5").await.is_some()
+    })
+    .await;
+    let events = r
+        .bus
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Verdict.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "reply_to and notify share one event");
+    let event: hgl_ai_proto::Event = serde_json::from_slice(&events[0].payload).unwrap();
+    assert_eq!(event.pr, None);
+    assert_eq!(event.progress.as_deref(), Some(job.id.as_str()));
+    assert!(!event.id.contains("w5") && !event.id.contains("r-"));
+    r.stop().await;
+}
+
 /// Finding 5: a second builder for the same label (a second `builder run`) refuses to
 /// start, and its startup cleanup never touches the running build's checkout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

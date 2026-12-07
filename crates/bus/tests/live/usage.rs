@@ -134,6 +134,16 @@ async fn usage_labels_come_off_and_history_catches_up(layout: Layout) {
         ));
     }
     assert_eq!(count().await, 2, "sent once, the second deduplicated");
+    let events = bus
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Usage.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2, "history repair also publishes its event");
 }
 
 /// Quota refusals share the observation's subject. Recollecting an equal observation
@@ -157,6 +167,17 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
         .clone();
     cfg.duplicate_window = Duration::from_millis(200);
     js.update_stream(&cfg).await.unwrap();
+    let mut events_cfg = js
+        .get_stream(hgl_ai_proto::STREAM_EVENTS)
+        .await
+        .unwrap()
+        .info()
+        .await
+        .unwrap()
+        .config
+        .clone();
+    events_cfg.duplicate_window = Duration::from_millis(200);
+    js.update_stream(&events_cfg).await.unwrap();
     let rec = usage("host-1", "20261127T100000Z");
     let refusal = QuotaRefusal {
         profile: None,
@@ -211,6 +232,20 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
             refusal
         );
     }
+    let events = bus
+        .history(
+            hgl_ai_proto::STREAM_EVENTS,
+            &hgl_ai_proto::EventKind::Usage.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        events.len(),
+        1,
+        "stale polls do not republish after the event dedup window"
+    );
 }
 
 /// hgl-ai#1219: a host's report of its current login marks its other logins of the runtime

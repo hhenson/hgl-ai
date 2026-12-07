@@ -610,6 +610,7 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
         kind: hgl_ai_proto::EventKind::Failed,
         repo: Some("demo".into()),
         commit: None,
+        pr: None,
         task: Some(hgl_ai_proto::EventTask {
             repo: "demo".into(),
             issue: 40,
@@ -623,6 +624,8 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
         progress: Some("two files edited, nothing pushed".into()),
         retry: None,
         tick: None,
+        usage: None,
+        refusal: None,
     };
     h.bus.push_event(failed);
     let (tx, j) = h.start(&["claude"]);
@@ -752,6 +755,7 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             kind: hgl_ai_proto::EventKind::Failed,
             repo: Some("demo".into()),
             commit: None,
+            pr: None,
             task: Some(hgl_ai_proto::EventTask {
                 repo: "demo".into(),
                 issue,
@@ -761,6 +765,8 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             progress: Some("two files edited".into()),
             retry: None,
             tick: None,
+            usage: None,
+            refusal: None,
         });
     }
     let (tx, j) = h.start(&["claude"]);

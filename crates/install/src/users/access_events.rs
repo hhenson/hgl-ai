@@ -4,10 +4,10 @@ use super::{Access, Row, Target, row, subj};
 
 /// Reading and publishing `HGL_EVENTS` (hgl-ai#1006, hub.md's events table): one publish
 /// row per kind per hub role. The rows bind once the hub's per-role accounts are cut
-/// over (#147); the producers publish beside their notes with E2 (#1007). `tick` is
-/// published by the scheduler (S1, hgl-ai#1018). `merged` and the forge's own kinds
-/// (`issue`, `comment`, `review`, `push`) have no row yet: their publisher (the forge
-/// adaptor, A1) comes later, so for now every role is refused for them.
+/// over (#147); E2's producers publish beside their notes (#1007). `tick` is
+/// published by the scheduler (S1, hgl-ai#1018). The lander publishes `merged` until the
+/// forge adaptor (A1) takes over. The forge's own kinds (`issue`, `comment`, `review`,
+/// `push`) have no row yet, so for now every role is refused for them.
 pub(super) fn rows() -> Vec<Row> {
     use Access::{No, R, W};
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
@@ -41,21 +41,31 @@ pub(super) fn rows() -> Vec<Row> {
         // receipt, a blocked or a question, a run that failed, hit a soft limit or spent
         // its allowance, every run and a host's usage, and triage's escaped defect
         // (design/components/review.md). The lander and the controller keep the seat
-        // column's rights.
+        // column's rights; coordinators and builders also ask owner questions and report
+        // host usage, and a coordinator publishes a displaced build's not-run.
         one(0, EventKind::Ready),
         one(0, EventKind::Receipt),
         one(0, EventKind::Blocked),
-        one(0, EventKind::Question),
+        row(
+            subj(EventKind::Question.subject()),
+            [W, W, W, No, No, No, No, No, No],
+        ),
         one(0, EventKind::Failed),
         one(0, EventKind::SoftLimit),
         one(0, EventKind::AllowanceSpent),
         one(0, EventKind::Run),
-        one(0, EventKind::Usage),
+        row(
+            subj(EventKind::Usage.subject()),
+            [W, W, W, No, No, No, No, No, No],
+        ),
         one(0, EventKind::Escaped),
-        // Only a builder publishes a build's verdict and its not-run (BUILD-15,
-        // design/components/builder.md).
+        // Only a builder publishes a verdict (BUILD-15); the coordinator may publish
+        // the not-run of a build whose sleeping builder expired (design/components/builder.md).
         one(2, EventKind::Verdict),
-        one(2, EventKind::NotRun),
+        row(
+            subj(EventKind::NotRun.subject()),
+            [No, W, W, No, No, No, No, No, No],
+        ),
         // The watcher's stall and the coordinator's routing decisions
         // (design/components/coordinator.md).
         one(1, EventKind::Stall),
@@ -66,6 +76,10 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             lander: W,
             ..row(subj(EventKind::Gate.subject()), [No; 9])
+        },
+        Row {
+            lander: W,
+            ..row(subj(EventKind::Merged.subject()), [No; 9])
         },
         Row {
             controller: W,
