@@ -1631,7 +1631,8 @@ fn worktree_builder_checks(sys: &dyn System, cfg: &Config, me: Option<&str>) -> 
     let credential_path = match cfg.builder.credential.as_deref() {
         Some(path) => Some(sys.env().expand(path)),
         None => user.and_then(|user| {
-            crate::system::home_of(sys, user).map(|home| home.join(".config/hgl-ai/hub.token"))
+            crate::system::home_of(sys, user)
+                .map(|home| crate::system::Layout { home }.client_cred())
         }),
     };
     let credential_check = match credential_path {
