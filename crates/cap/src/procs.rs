@@ -702,11 +702,10 @@ mod integration {
         assert!(!h.carries("HGL_AI_PROBE_NONCE", "n2").unwrap());
         // A whole entry only: not a prefix of the name, nor its value split elsewhere.
         assert!(!h.carries("HGL_AI_PROBE_NONC", "E=n1").unwrap());
-        // Its start token is its own: not this process's, the same each time.
+        // Its start token is fixed for its life (with its pid, it names this process: two
+        // processes started in one clock tick share a Linux start time).
         let token = h.start_token().unwrap();
         assert_eq!(h.start_token().unwrap(), token);
-        let me = Process::open(std::process::id()).unwrap();
-        assert_ne!(me.start_token().unwrap(), token);
         exit_unreaped(child.id());
         child.wait().unwrap();
         assert!(h.carries("HGL_AI_PROBE_NONCE", "n1").is_err());
