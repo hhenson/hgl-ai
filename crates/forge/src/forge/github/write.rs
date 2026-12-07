@@ -17,6 +17,10 @@ use crate::forge::{
 
 use crate::{Error, Result, invalid, short};
 
+const RESOLVE_THREAD: &str = "mutation ResolveThread($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } }
+}";
+
 /// The first twelve characters of a commit ID, for a temporary branch name.
 fn short12(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
@@ -80,6 +84,46 @@ impl<G: Gh> GithubForge<'_, G> {
     ) -> Result<Value> {
         let scoped = self.scoped_gh();
         exec::write_json(&scoped, method, &self.endpoint(relative), body).await
+    }
+
+    /// The review thread `thread` on this pull request: whether it is resolved and its opening
+    /// comment's REST ID. Another pull request's thread is not found.
+    async fn find_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        thread: &str,
+    ) -> Result<Option<(bool, Option<u64>)>> {
+        let threads = self.review_threads(repo, number).await?;
+        Ok(threads.iter().find(|t| t.id == thread).map(|t| {
+            let comment = t
+                .first_comment
+                .as_ref()
+                .and_then(|c| c.discussion_url.as_deref())
+                .and_then(|url| url.rsplit_once("#discussion_r"))
+                .and_then(|(_, id)| id.parse::<u64>().ok())
+                .filter(|id| *id != 0);
+            (t.resolved, comment)
+        }))
+    }
+
+    /// A thread write is complete only at the head checked before it. GitHub cannot combine
+    /// the write and this read, so a move between them is an error that retains the write.
+    async fn check_thread_head_after(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        operation: &'static str,
+    ) -> Result<()> {
+        let current = self.fetch_pr(repo, number).await?;
+        if current.head != expected_head {
+            return Err(Error::ThreadWriteHeadMoved {
+                operation,
+                head: current.head,
+            });
+        }
+        Ok(())
     }
 
     /// The tip of `branch` when it is the commit a sync would make now: one commit on `main`
@@ -676,38 +720,88 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         })
     }
 
-    /// GitHub has no mutation of a review thread that is conditional on the pull request's
-    /// head: a push between any check and the mutation would resolve a finding of a head the
-    /// caller never judged. FORGE-2: a provider that cannot meet an entry returns the typed
-    /// error before writing, and the caller fails closed.
     async fn resolve_review_thread(
         &self,
-        _repo: &str,
-        _number: u64,
+        repo: &str,
+        number: u64,
         expected_head: &str,
-        _thread: &str,
-        _fence: &Fence<'_>,
+        thread: &str,
+        fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
         input_head(expected_head)?;
-        Err(Error::Unsupported(
-            "resolve_review_thread (GitHub cannot hold the head at the mutation)".into(),
-        ))
+        let current = self.fetch_pr(repo, number).await?;
+        if current.head != expected_head {
+            return Ok(ThreadResolution::HeadMoved { head: current.head });
+        }
+        let Some((resolved, _)) = self.find_thread(repo, number, thread).await? else {
+            return Ok(ThreadResolution::NotFound);
+        };
+        if resolved {
+            return Ok(ThreadResolution::AlreadyResolved);
+        }
+        fence.check("resolving the review thread").await?;
+        let scoped = self.scoped_gh();
+        let endpoint = self.graphql_endpoint()?;
+        let answer = exec::write(
+            &scoped,
+            "POST",
+            endpoint.as_str(),
+            &[("query", RESOLVE_THREAD), ("threadId", thread)],
+        )
+        .await?;
+        if answer.get("errors").is_some()
+            || answer
+                .pointer("/data/resolveReviewThread/thread/isResolved")
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return Err(resp("resolve review thread", "the thread is not resolved"));
+        }
+        self.check_thread_head_after(repo, number, expected_head, "resolve_review_thread")
+            .await?;
+        Ok(ThreadResolution::Resolved)
     }
 
-    /// As [`Self::resolve_review_thread`]: no reply on GitHub is conditional on the head.
     async fn reply_to_review_thread(
         &self,
-        _repo: &str,
-        _number: u64,
+        repo: &str,
+        number: u64,
         expected_head: &str,
-        _thread: &str,
-        _body: &str,
-        _fence: &Fence<'_>,
+        thread: &str,
+        body: &str,
+        fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         input_head(expected_head)?;
-        Err(Error::Unsupported(
-            "reply_to_review_thread (GitHub cannot hold the head at the reply)".into(),
-        ))
+        let current = self.fetch_pr(repo, number).await?;
+        if current.head != expected_head {
+            return Ok(ThreadReply::HeadMoved { head: current.head });
+        }
+        let comment = match self.find_thread(repo, number, thread).await? {
+            None => return Ok(ThreadReply::NotFound),
+            Some((_, Some(comment))) => comment,
+            Some((_, None)) => {
+                return Err(resp("review threads", "thread without an opening comment"));
+            }
+        };
+        fence.check("replying on the review thread").await?;
+        let posted = self
+            .write_json(
+                "POST",
+                &format!(
+                    "repos/{}/pulls/{number}/comments/{comment}/replies",
+                    self.full(repo)
+                ),
+                &json!({"body": body}),
+            )
+            .await?;
+        self.check_thread_head_after(repo, number, expected_head, "reply_to_review_thread")
+            .await?;
+        Ok(ThreadReply::Posted(PostedComment {
+            created_at: posted["created_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }))
     }
 
     async fn submit_review(

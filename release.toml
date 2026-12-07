@@ -9,8 +9,8 @@ sources = [
   { kind = "cargo-lock", path = "Cargo.lock", packages = [
     "hgl-ai", "hgl-ai-bridge", "hgl-ai-build", "hgl-ai-bus", "hgl-ai-cap",
     "hgl-ai-config", "hgl-ai-console", "hgl-ai-forge", "hgl-ai-gh", "hgl-ai-install",
-    "hgl-ai-lan", "hgl-ai-notify", "hgl-ai-owner", "hgl-ai-proto", "hgl-ai-slack",
-    "hgl-ai-seatbelt", "hgl-ai-test-hub", "hgl-ai-tree", "hgl-ai-usage",
+    "hgl-ai-lan", "hgl-ai-notify", "hgl-ai-owner", "hgl-ai-proto", "hgl-ai-release",
+    "hgl-ai-slack", "hgl-ai-seatbelt", "hgl-ai-test-hub", "hgl-ai-tree", "hgl-ai-usage",
   ] },
   { kind = "toml-key", path = "containers/versions.toml", key = "hgl_ai" },
 ]

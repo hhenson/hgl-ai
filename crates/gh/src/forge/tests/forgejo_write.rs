@@ -574,9 +574,19 @@ struct ForgejoRun {
     /// The thread the harness opened, if any.
     thread: u64,
     resolved_before: usize,
+    record_revision_before: Option<u64>,
 }
 
 impl ForgejoRun {
+    fn record_revision(&self) -> Option<u64> {
+        self.store
+            .entries
+            .lock()
+            .unwrap()
+            .get(&key(self.thread).key())
+            .map(|(_, revision)| *revision)
+    }
+
     fn resolved(&self) -> usize {
         self.store
             .entries
@@ -598,6 +608,10 @@ impl Run for ForgejoRun {
     /// Forge writes, and closings of the provider's own record: a resolution is the record.
     fn writes(&self) -> usize {
         self.fx.fake.writes().len() + self.resolved() - self.resolved_before
+    }
+
+    fn resolution_writes(&self) -> usize {
+        usize::from(self.record_revision() != self.record_revision_before)
     }
 
     fn branch_moves(&self) -> usize {
@@ -688,12 +702,13 @@ impl Harness for Forgejo {
                 record(&store, thread, false);
                 fx.fake.set(|s| s.head = wc::OTHER.into());
             }
-            Fact::ThreadHeadMovesAfterRead => {
+            Fact::ThreadHeadMovesAfterWrite => {
                 thread = open_thread(&fx);
                 record(&store, thread, false);
-                // The pull request reads at HEAD once; a push lands before the next read.
+                // Resolve: head before (1), immediately before the closure (2), after it (3).
+                // Reply: head before (1), after the claim (2), after the post (3).
                 fx.fake.set(|s| {
-                    s.on_pull_read = Some((2, Box::new(|s: &mut State| s.head = wc::OTHER.into())))
+                    s.on_pull_read = Some((3, Box::new(|s: &mut State| s.head = wc::OTHER.into())))
                 });
             }
             Fact::ReviewRecorded(_) => {}
@@ -739,18 +754,24 @@ impl Harness for Forgejo {
             Fact::CheckMissing => {}
             other => panic!("not a fact of a Forgejo run: {other:?}"),
         }
-        let resolved_before = store
-            .entries
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|(v, _)| v.contains("\"resolved\""))
-            .count();
+        let (resolved_before, record_revision_before) = {
+            let entries = store.entries.lock().unwrap();
+            (
+                entries
+                    .values()
+                    .filter(|(v, _)| v.contains("\"resolved\""))
+                    .count(),
+                entries
+                    .get(&key(thread).key())
+                    .map(|(_, revision)| *revision),
+            )
+        };
         ForgejoRun {
             fx,
             store,
             thread,
             resolved_before,
+            record_revision_before,
         }
     }
 }
@@ -1672,8 +1693,8 @@ async fn a_reply_lost_at_one_head_is_settled_before_a_reply_at_another() {
     assert_eq!(record.resolved.unwrap().head, OTHER_HEAD);
 }
 
-/// 5912.3: a push while the thread is being resolved leaves it open: before the closure
-/// (nothing written) or right after it (the closure is undone), reported as HeadMoved.
+/// 5912.3: a push while the thread is being resolved leaves it open. Before the closure it
+/// writes nothing; after it the closure is undone and the typed error says it was written.
 #[tokio::test]
 async fn a_push_during_resolution_leaves_the_thread_open() {
     // Pull reads in a resolve: the head check (1), right before the closure (2), right
@@ -1694,15 +1715,26 @@ async fn a_push_during_resolution_leaves_the_thread_open() {
         let got = fx
             .forge(Some(&store))
             .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
-            .await
-            .unwrap();
-        assert_eq!(
-            got,
-            ThreadResolution::HeadMoved {
-                head: OTHER_HEAD.into()
-            },
-            "push at read {at}"
-        );
+            .await;
+        if at == 2 {
+            assert_eq!(
+                got.unwrap(),
+                ThreadResolution::HeadMoved {
+                    head: OTHER_HEAD.into()
+                }
+            );
+        } else {
+            assert!(
+                matches!(
+                    got,
+                    Err(Error::ThreadWriteHeadMoved {
+                        operation: "resolve_review_thread",
+                        ref head,
+                    }) if head == OTHER_HEAD
+                ),
+                "{got:?}"
+            );
+        }
         assert!(
             !fx.forge(Some(&store))
                 .review_threads("alpha", 7)
