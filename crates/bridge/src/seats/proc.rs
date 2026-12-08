@@ -28,10 +28,21 @@ use hgl_ai_usage::{auth::ProbeCredentials, unattended};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+#[cfg(all(test, feature = "integration-tests"))]
 use crate::lock::FileLock;
 
 /// The environment marker of a turn's processes.
 pub const MARKER: &str = "HGL_AI_TURN";
+
+/// Input held open by the agent for the lifetime of a turn.
+pub trait TurnLock: Sync {
+    /// Write the prompt and return an input descriptor that keeps the lock held.
+    fn input(&self, input: &[u8]) -> std::io::Result<std::fs::File>;
+    /// The device and inode used to find processes holding the lock.
+    fn id(&self) -> Option<(u64, u64)>;
+    /// The lock path for diagnostics and systems that find holders by name.
+    fn path(&self) -> &std::path::Path;
+}
 
 /// A command to start.
 #[derive(Clone, PartialEq, Eq)]
@@ -241,7 +252,7 @@ pub async fn run_agent(
     launch: AgentLaunch<'_>,
     limits: Limits,
     stop: watch::Receiver<Stop>,
-    lock: Option<&FileLock>,
+    lock: Option<&dyn TurnLock>,
     marker: &str,
     slot: Option<&TreeSlot>,
     on_line: impl FnMut(&str) + Send,
@@ -387,7 +398,7 @@ pub async fn run(
     spec: &CmdSpec,
     limits: Limits,
     stop: watch::Receiver<Stop>,
-    lock: Option<&FileLock>,
+    lock: Option<&dyn TurnLock>,
     marker: &str,
     slot: Option<&TreeSlot>,
     on_line: impl FnMut(&str) + Send,
@@ -496,7 +507,7 @@ async fn run_with_env(
     masker: &Masker,
     limits: Limits,
     mut stop: watch::Receiver<Stop>,
-    lock: Option<&FileLock>,
+    lock: Option<&dyn TurnLock>,
     marker: &str,
     slot: Option<&TreeSlot>,
     mut on_line: impl FnMut(&str) + Send,
@@ -589,7 +600,7 @@ async fn run_with_env(
     }
     let mut tree = TreeId {
         cgroup: None,
-        lock: lock.and_then(FileLock::id),
+        lock: lock.and_then(TurnLock::id),
         lock_path: lock.map(|l| l.path().to_path_buf()),
         marker: Some(marker.to_string()),
         pgid: None,
@@ -1909,7 +1920,7 @@ exec sleep 60
             spec,
             limits(10_000, Method::Rlimit),
             no_stop(),
-            lock,
+            lock.map(|held| held as &dyn TurnLock),
             &marker("t8"),
             None,
             |_| {},

@@ -14,12 +14,9 @@ use hgl_ai_proto::Runtime;
 use hgl_ai_usage::auth::ProbeCredentials;
 use tokio::sync::watch;
 
-use crate::Options;
-use crate::lock::FileLock;
-
 use self::adapter::capture::{Capture, Captured};
 use self::adapter::{Parsed, Parser, TurnInput};
-use self::proc::{AgentLaunch, Auth, CmdSpec, Limits, Run, Stop, TreeSlot};
+use self::proc::{AgentLaunch, Auth, CmdSpec, Limits, Run, Stop, TreeSlot, TurnLock};
 
 pub(crate) fn runtime_program(runtime: Runtime) -> PathBuf {
     if runtime == Runtime::Kimi
@@ -107,7 +104,7 @@ impl TurnAuth {
 pub(crate) struct TurnRun<'a> {
     pub limits: Limits,
     pub stop: watch::Receiver<Stop>,
-    pub lock: &'a FileLock,
+    pub lock: &'a dyn TurnLock,
     pub marker: &'a str,
     pub slot: &'a TreeSlot,
     pub out_log: Option<File>,
@@ -142,7 +139,7 @@ impl<'a> Turn<'a> {
     pub(crate) fn sandbox(
         &self,
         cfg: &Config,
-        opts: &Options,
+        opts: &seatbelt::LaunchOptions<'_>,
         work: &Path,
         writable: &[PathBuf],
     ) -> std::io::Result<Option<hgl_ai_seatbelt::Launch>> {
