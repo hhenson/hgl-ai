@@ -86,13 +86,25 @@ stat() {
     if [ "$2" = %l ]; then perl -e 'print((lstat($ARGV[0]))[3])' "$3"
     elif [ "${3%.log}" != "$3" ]; then id -u "$(cat "$fixture/log-owner.${3##*/}")"
     elif [ "$3" = /dev/console ]; then echo 501
-    else id -u "${3##*/}"
+    elif [ "$2" = %Lp ]; then echo 755
+    else
+        for record in "$fixture"/home.*; do
+            if [ -f "$record" ] && [ "$(cat "$record")" = "$3" ]; then
+                id -u "${record##*/home.}"
+                return
+            fi
+        done
+        echo 0
     fi
 }
 plutil() {
     case "$2" in
         EnvironmentVariables.HGL_AI_CLIENT_OWNER) echo owner ;;
-        UserName) case "$6" in *hub.plist|*coord.plist|*console.plist|*slack.plist) echo server.role ;; *bridge.plist) echo _bot ;; *builder.plist|*builder-next.plist) echo _build ;; *) return 1 ;; esac ;;
+        UserName)
+            case "$6" in
+                *hub.plist|*coord.plist|*console.plist|*slack.plist) echo server.role ;;
+                *) awk '/<key>UserName<\/key>/ { getline; sub(/^ *<string>/, ""); sub(/<\/string>$/, ""); print; exit }' "$6" ;;
+            esac ;;
         *) return 1 ;;
     esac
 }
@@ -156,7 +168,7 @@ fixture_configure() (
     if [ "$file" = - ]; then input=$(cat); else input=$(cat "$file"); fi
     [ "$input" = "$expected" ] || exit 1
     if ! "$check"; then
-        private_dir=$fixture/Library/$role/.config/hgl-ai
+        private_dir=$role_home/.config/hgl-ai
         mkdir -p "$private_dir"
         printf %s "$input" > "$private_dir/hub.token"
         printf %s "$input" > "$fixture/input.$role"
@@ -170,10 +182,8 @@ sudo() {
                 /bin/sh) test "$role" != owner ;; # owner home access probe
                 chmod|test|cat|rm) "$@" ;;
                 /usr/bin/env)
-                    case " $* " in
-                        *" HOME=$fixture/Library/$role "*" fixture_configure "*) ;;
-                        *) return 1 ;;
-                    esac
+                    role_home=$(cat "$fixture/home.$role")
+                    until [ "$1" = "HOME=$role_home" ]; do shift; done
                     while [ "$1" != fixture_configure ]; do shift; done
                     "$@" ;;
                 *) return 1 ;;

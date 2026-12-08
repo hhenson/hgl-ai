@@ -1149,8 +1149,10 @@ pub async fn run_with(
                                 &s.unit(),
                                 "hgl-ai-builder-next.service",
                             ]),
-                            crate::Os::MacOs => Cmd::new("launchctl")
-                                .args(["print", &format!("gui/{uid}/{}", s.label())]),
+                            crate::Os::MacOs => Cmd::new("launchctl").args([
+                                "print",
+                                &format!("gui/{uid}/{}", service::launchd_label(sys, s, false)),
+                            ]),
                         };
                         sys.query(&cmd.timeout(PROBE)).ok().filter(|o| o.ok())
                     });
@@ -1216,7 +1218,10 @@ pub async fn run_with(
             let hint = if use_system {
                 let start = match env.os {
                     crate::Os::Linux => format!("`sudo systemctl start {}`", s.unit()),
-                    crate::Os::MacOs => format!("`sudo launchctl kickstart system/{}`", s.label()),
+                    crate::Os::MacOs => format!(
+                        "`sudo launchctl kickstart system/{}`",
+                        service::daemon_label(sys, s)
+                    ),
                 };
                 format!("{start}; logs: {}", service::system_log_hint(env.os, s))
             } else {
@@ -1269,7 +1274,7 @@ pub async fn run_with(
                     "installed, not loaded",
                     format!(
                         "`sudo launchctl bootstrap system {}`",
-                        service::system_unit_path(env.os, s).display()
+                        service::system_unit_path(sys, s).display()
                     ),
                 ),
                 State::NotInstalled if s == Service::Coord => {
@@ -1718,7 +1723,7 @@ fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
         .args([
             "-n",
             "-u",
-            "hgl-lander",
+            &sys.env().install.lander_user,
             "--",
             crate::LANDING_HELPER,
             "--check-train",
@@ -2309,7 +2314,9 @@ Max locked memory         8388608              8388608              bytes
                         [
                             "-n",
                             "-u",
-                            "hgl-lander",
+                            hgl_ai_config::install::InstallProfile::legacy()
+                                .lander_user
+                                .as_str(),
                             "--",
                             crate::LANDING_HELPER,
                             "--check-train",
@@ -2339,7 +2346,7 @@ Max locked memory         8388608              8388608              bytes
         let dir = d.path().join("git-bin");
         let git = f.tool_at("git", &dir);
         std::fs::write(
-            service::unit_path(&f.env, Service::Bridge),
+            service::unit_path(&f, Service::Bridge),
             format!(
                 "[Service]\nEnvironment=\"PATH={dir}:/usr/bin:/bin\"\n",
                 dir = dir.display()
@@ -3177,7 +3184,7 @@ Max locked memory         8388608              8388608              bytes
         let mut f = healthy(d.path());
         f.env.os = Os::MacOs;
         let svc = Service::Bridge;
-        f.write(&service::unit_path(&f.env, svc), b"old agent", 0o644)
+        f.write(&service::unit_path(&f, svc), b"old agent", 0o644)
             .unwrap();
         for (loaded, level, detail) in [
             (true, Level::Ok, "running (system, user agents)"),
@@ -3241,7 +3248,7 @@ Max locked memory         8388608              8388608              bytes
             client_user: None,
         });
         crate::save_config(&f, &f.env, &cfg).unwrap();
-        let plist = service::system_unit_path(Os::MacOs, Service::Hub);
+        let plist = service::system_unit_path(&f, Service::Hub);
         f.present.borrow_mut().insert(plist.clone());
         f.on(|cmd| match cmd.program.as_str() {
             "id" => Output::success("501\n"),
@@ -4169,7 +4176,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 let (a_up, b_up) = (a_state == "active", b_state == "active");
                 let d = tempfile::tempdir().unwrap();
                 let f = healthy(d.path());
-                let unit = service::unit_path(&f.env, Service::Bridge);
+                let unit = service::unit_path(&f, Service::Bridge);
                 f.write(&unit.with_file_name(next), b"", 0o644).unwrap();
                 f.write(
                     &unit.with_file_name("hgl-ai-bridge.slot"),
@@ -4793,7 +4800,7 @@ base = "https://api.kimi.example.test/coding/v1"
     fn bridge_doctor_identifies_the_selected_unit_and_outgoing_seats() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), crate::Os::Linux);
-        let unit = service::unit_path(&f.env, Service::Bridge);
+        let unit = service::unit_path(&f, Service::Bridge);
         f.write(&unit.with_file_name("hgl-ai-bridge.slot"), b"b\n", 0o600)
             .unwrap();
         f.on(|cmd| {
@@ -4844,7 +4851,7 @@ base = "https://api.kimi.example.test/coding/v1"
         f.tool_at("claude", Path::new("/opt/claude/bin"));
         f.tool_at("codex", Path::new("/usr/bin"));
         let used = [Runtime::Claude, Runtime::Codex];
-        let unit = service::unit_path(&f.env, Service::Bridge);
+        let unit = service::unit_path(&f, Service::Bridge);
         let next = unit.with_file_name("hgl-ai-bridge-next.service");
         let slot = unit.with_file_name("hgl-ai-bridge.slot");
         let base = "[Service]\nEnvironment=\"PATH=/usr/bin\"\n";

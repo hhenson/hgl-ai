@@ -2884,7 +2884,10 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         return;
     }
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
-    let mode = match hgl_ai_seatbelt::is_console_developer() {
+    let mode = match hgl_ai_config::install::InstallProfile::load()
+        .map_err(std::io::Error::other)
+        .and_then(|profile| hgl_ai_seatbelt::is_console_developer(profile.namespaces()))
+    {
         Ok(true) => Mode::SingleUser,
         Ok(false) => Mode::MultiUser,
         Err(e) => {
