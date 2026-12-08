@@ -419,6 +419,7 @@ pub fn unlisted_sensitive_path(path: &str) -> bool {
         "crates/install/",
         "crates/bus/",
         "crates/bridge/",
+        "crates/seats/",
         "crates/watchers/",
         "crates/proto/",
         "crates/config/",

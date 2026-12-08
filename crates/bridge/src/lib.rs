@@ -14,13 +14,15 @@ mod dispatch_hold;
 mod ended;
 mod failure;
 pub mod holder;
+#[cfg(all(test, feature = "integration-tests"))]
+mod launch_tests;
 pub mod lock;
 pub mod note_send;
 pub mod precheck;
 mod reload;
 mod roles;
 mod screen;
-mod seats;
+mod seat_usage;
 mod service;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,6 +35,7 @@ use futures::FutureExt;
 use hgl_ai_bus::BusError;
 use hgl_ai_config::{Binding, Config, SeatConfig};
 use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
+use hgl_ai_seats as seats;
 use hgl_ai_tree::{Create, IsClosed, Trees};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};

@@ -1,13 +1,4 @@
 crates/bridge/Cargo.toml
-crates/bridge/fixtures/agy-crash.synthetic.jsonl
-crates/bridge/fixtures/agy-ok.jsonl
-crates/bridge/fixtures/agy-quota.synthetic.jsonl
-crates/bridge/fixtures/claude-crash.synthetic.jsonl
-crates/bridge/fixtures/claude-ok.jsonl
-crates/bridge/fixtures/claude-quota.synthetic.jsonl
-crates/bridge/fixtures/codex-crash.synthetic.jsonl
-crates/bridge/fixtures/codex-ok.jsonl
-crates/bridge/fixtures/codex-quota.synthetic.jsonl
 crates/bridge/src/bus.rs
 crates/bridge/src/disk.rs
 crates/bridge/src/dispatch.rs
@@ -21,8 +12,6 @@ crates/bridge/src/roles/completion.rs
 crates/bridge/src/roles/prompt.rs
 crates/bridge/src/roles/turn.rs
 crates/bridge/src/seat_lease.rs
-crates/bridge/src/seats/adapter.rs
-crates/bridge/src/seats/proc.rs
 crates/bridge/src/service.rs
 crates/bridge/src/tests.rs
 crates/bridge/src/tests/class.rs
@@ -218,3 +207,14 @@ crates/proto/src/seat.rs
 crates/proto/src/usage.rs
 crates/release/src/release.rs
 crates/release/src/tap.rs
+crates/seats/fixtures/agy-crash.synthetic.jsonl
+crates/seats/fixtures/agy-ok.jsonl
+crates/seats/fixtures/agy-quota.synthetic.jsonl
+crates/seats/fixtures/claude-crash.synthetic.jsonl
+crates/seats/fixtures/claude-ok.jsonl
+crates/seats/fixtures/claude-quota.synthetic.jsonl
+crates/seats/fixtures/codex-crash.synthetic.jsonl
+crates/seats/fixtures/codex-ok.jsonl
+crates/seats/fixtures/codex-quota.synthetic.jsonl
+crates/seats/src/adapter.rs
+crates/seats/src/proc.rs

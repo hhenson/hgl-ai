@@ -6,12 +6,34 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
-pub(crate) struct LaunchOptions<'a> {
-    pub required: bool,
-    pub program: &'a Path,
-    pub config_path: Option<&'a Path>,
-    #[cfg(test)]
-    pub scripted_root: Option<&'a Path>,
+#[cfg(feature = "test-util")]
+type ProfileFactory = fn(&Path, &Path, &[PathBuf]) -> io::Result<Launch>;
+
+pub struct LaunchOptions<'a> {
+    required: bool,
+    program: &'a Path,
+    config_path: Option<&'a Path>,
+    #[cfg(feature = "test-util")]
+    test_profile: Option<(&'a Path, ProfileFactory)>,
+}
+
+impl<'a> LaunchOptions<'a> {
+    pub fn new(required: bool, program: &'a Path, config_path: Option<&'a Path>) -> Self {
+        Self {
+            required,
+            program,
+            config_path,
+            #[cfg(feature = "test-util")]
+            test_profile: None,
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn with_test_profile(mut self, root: Option<&'a Path>, factory: ProfileFactory) -> Self {
+        self.test_profile = root.map(|root| (root, factory));
+        self
+    }
 }
 
 pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
@@ -30,7 +52,7 @@ pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
+pub fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
     if !cfg!(target_os = "linux") {
         return Err("Claude login profiles require Linux");
     }
@@ -45,7 +67,7 @@ pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'s
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn seat(
+pub fn seat(
     cfg: &Config,
     opts: &LaunchOptions<'_>,
     runtime: Runtime,
@@ -97,9 +119,9 @@ fn profile(
     screen: bool,
     provider_state: Option<&Path>,
 ) -> io::Result<Launch> {
-    #[cfg(test)]
-    if let Some(root) = opts.scripted_root {
-        return crate::tests::scripted_seat(work, root, writable);
+    #[cfg(feature = "test-util")]
+    if let Some((root, factory)) = opts.test_profile {
+        return factory(work, root, writable);
     }
     let home = service_home()?;
     let (key, default) = match runtime {

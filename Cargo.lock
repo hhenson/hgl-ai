@@ -1344,6 +1344,7 @@ dependencies = [
  "hgl-ai-config",
  "hgl-ai-proto",
  "hgl-ai-seatbelt",
+ "hgl-ai-seats",
  "hgl-ai-test-hub",
  "hgl-ai-tree",
  "hgl-ai-usage",
@@ -1677,6 +1678,22 @@ dependencies = [
  "tempfile",
  "toml 0.8.23",
  "url",
+]
+
+[[package]]
+name = "hgl-ai-seats"
+version = "2026.12.6"
+dependencies = [
+ "hgl-ai-cap",
+ "hgl-ai-config",
+ "hgl-ai-proto",
+ "hgl-ai-seatbelt",
+ "hgl-ai-usage",
+ "libc",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -170,10 +170,9 @@ class TimerLoopsTest(unittest.TestCase):
         self.assertPasses()
 
     def test_usage_allows_reactive_earliest_but_counts_periodic_and_interval(self):
-        self.write("crates/bridge/src/lib.rs", "pub mod service;\npub mod seats;\n")
-        self.write("crates/bridge/src/seats.rs", "pub mod usage;\n")
+        self.write("crates/seats/src/lib.rs", "pub mod usage;\n")
         self.write(
-            "crates/bridge/src/seats/usage.rs",
+            "crates/seats/src/usage.rs",
             """
             use tokio::time::{Instant, sleep_until};
             pub async fn run(periodic: Instant, earliest: Instant) {
@@ -187,13 +186,13 @@ class TimerLoopsTest(unittest.TestCase):
         )
         self.baseline({
             ("loop", "crates/bridge/src/service.rs"): (1, "S4e"),
-            ("loop", "crates/bridge/src/seats/usage.rs"): (2, "S4e"),
+            ("loop", "crates/seats/src/usage.rs"): (2, "S4e"),
         })
         self.assertPasses()
 
         # Removing periodic + interval leaves only reactive `sleep_until(earliest)` -> count drops 2 -> 0.
         self.write(
-            "crates/bridge/src/seats/usage.rs",
+            "crates/seats/src/usage.rs",
             """
             use tokio::time::{Instant, sleep_until};
             pub async fn run(earliest: Instant) {
@@ -201,7 +200,7 @@ class TimerLoopsTest(unittest.TestCase):
             }
             """,
         )
-        self.assertFails("crates/bridge/src/seats/usage.rs: baseline loop entry 2 is stale (counted 0); delete it")
+        self.assertFails("crates/seats/src/usage.rs: baseline loop entry 2 is stale (counted 0); delete it")
         self.baseline({("loop", "crates/bridge/src/service.rs"): (1, "S4e")})
         self.assertPasses()
 

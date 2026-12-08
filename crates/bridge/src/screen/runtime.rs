@@ -48,13 +48,16 @@ impl Screen<'_> {
                 kill_grace: self.bridge.opts.kill_grace,
                 method: self.bridge.opts.cap_method,
             };
-            let launch = crate::seatbelt::LaunchOptions {
-                required: self.bridge.opts.require_seatbelt,
-                program: bin,
-                config_path: self.bridge.opts.config_path.as_deref(),
-                #[cfg(test)]
-                scripted_root: self.bridge.opts.scripted_cli_root.as_deref(),
-            };
+            let launch = crate::seatbelt::LaunchOptions::new(
+                self.bridge.opts.require_seatbelt,
+                bin,
+                self.bridge.opts.config_path.as_deref(),
+            );
+            #[cfg(test)]
+            let launch = launch.with_test_profile(
+                self.bridge.opts.scripted_cli_root.as_deref(),
+                crate::tests::scripted_seat,
+            );
             let sandbox = match crate::seatbelt::seat(
                 &self.bridge.cfg,
                 &launch,

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use super::proc::CmdSpec;
 
-pub(crate) mod capture;
+pub mod capture;
 pub(crate) mod kimi;
 
 /// What one turn needs from its seat and task.
@@ -525,18 +525,18 @@ mod tests {
     use super::*;
     use hgl_ai_proto::Family;
 
-    const CLAUDE_OK: &str = include_str!("../../fixtures/claude-ok.jsonl");
-    const CODEX_OK: &str = include_str!("../../fixtures/codex-ok.jsonl");
-    const AGY_OK: &str = include_str!("../../fixtures/agy-ok.jsonl");
-    const CLAUDE_QUOTA: &str = include_str!("../../fixtures/claude-quota.synthetic.jsonl");
-    const CODEX_QUOTA: &str = include_str!("../../fixtures/codex-quota.synthetic.jsonl");
-    const AGY_QUOTA: &str = include_str!("../../fixtures/agy-quota.synthetic.jsonl");
-    const CODEX_CRASH: &str = include_str!("../../fixtures/codex-crash.synthetic.jsonl");
-    const CLAUDE_CRASH: &str = include_str!("../../fixtures/claude-crash.synthetic.jsonl");
-    const AGY_CRASH: &str = include_str!("../../fixtures/agy-crash.synthetic.jsonl");
+    const CLAUDE_OK: &str = include_str!("../fixtures/claude-ok.jsonl");
+    const CODEX_OK: &str = include_str!("../fixtures/codex-ok.jsonl");
+    const AGY_OK: &str = include_str!("../fixtures/agy-ok.jsonl");
+    const CLAUDE_QUOTA: &str = include_str!("../fixtures/claude-quota.synthetic.jsonl");
+    const CODEX_QUOTA: &str = include_str!("../fixtures/codex-quota.synthetic.jsonl");
+    const AGY_QUOTA: &str = include_str!("../fixtures/agy-quota.synthetic.jsonl");
+    const CODEX_CRASH: &str = include_str!("../fixtures/codex-crash.synthetic.jsonl");
+    const CLAUDE_CRASH: &str = include_str!("../fixtures/claude-crash.synthetic.jsonl");
+    const AGY_CRASH: &str = include_str!("../fixtures/agy-crash.synthetic.jsonl");
     /// A real agy refusal of a Claude model (2 Dec 2026), trimmed, ids and paths replaced.
-    const AGY_THIRD_PARTY: &str = include_str!("../../fixtures/agy-third-party-quota.jsonl");
-    const AGY_THIRD_PARTY_ERR: &str = include_str!("../../fixtures/agy-third-party-quota.stderr");
+    const AGY_THIRD_PARTY: &str = include_str!("../fixtures/agy-third-party-quota.jsonl");
+    const AGY_THIRD_PARTY_ERR: &str = include_str!("../fixtures/agy-third-party-quota.stderr");
 
     fn parse(rt: Runtime, text: &str, exited_ok: bool, stderr: &str) -> Parsed {
         let mut p = Parser::new(rt);
@@ -916,7 +916,7 @@ mod tests {
 
     /// Live: a task tree's git writes under the profile a turn gets, through
     /// `codex sandbox` (no model call). Needs `codex` on `PATH` (or `HGL_AI_CODEX`) and
-    /// `git`; run by hand: `cargo test -p hgl-ai-bridge codex_profile_live -- --ignored`.
+    /// `git`; run by hand: `cargo test -p hgl-ai-seats codex_profile_live -- --ignored`.
     /// `codex sandbox` cannot apply the legacy `workspace-write` policy, so this does not
     /// show the old failure; for that, run one `codex exec` turn in a worktree with the
     /// arguments of [`command`], asking it to `git commit`: the legacy arguments give
