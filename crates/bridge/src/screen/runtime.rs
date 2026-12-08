@@ -56,7 +56,6 @@ impl Screen<'_> {
                 &[],
                 true,
                 None,
-                None,
             ) {
                 Ok(sandbox) => sandbox,
                 Err(e) => {

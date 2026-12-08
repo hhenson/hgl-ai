@@ -91,8 +91,8 @@ mod tests {
     use super::super::Parser;
     use hgl_ai_proto::Runtime;
 
-    const OK: &str = include_str!("../../fixtures/kimi-ok.jsonl");
-    const QUOTA: &str = include_str!("../../fixtures/kimi-quota.synthetic.jsonl");
+    const OK: &str = include_str!("../../../fixtures/kimi-ok.jsonl");
+    const QUOTA: &str = include_str!("../../../fixtures/kimi-quota.synthetic.jsonl");
     const TERMINAL: &str =
         "error: failed to run prompt: provider.rate_limit: fixture secret\nSee log: hidden\n";
 

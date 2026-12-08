@@ -102,7 +102,7 @@ hgl-ai usage forget ACCOUNT               delete an account's records (not its l
 hgl-ai tree list [--stale] [--local] [--json]   HGL_TREES, or this host's work_root
 hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`, by hand; deregister if the directory is gone
 hgl-ai tree forget --host H SEAT REPO ISSUE [--review]  admin: deregister an exact record on a retired host
-hgl-ai tree set-branch TREE BRANCH            re-point this host's tree at the branch its checkout is on
+hgl-ai tree set-branch TREE BRANCH            register the checked-out branch or restore the registered branch when detached
 
 hgl-ai cap SIZE [--time DUR] [--no-address-limit] -- CMD ...   memory and time cap for a command tree
 
@@ -1793,7 +1793,7 @@ experiment (ACCESS-28), not part of either phase.
 | `hgl-ai` commands run in a turn (`gh pick-worker`, `gh tier`, `gh precheck`, `build gate`) | the turn's sign-in, through `GhCli` | issue, open pull requests and comments; changed files, renames and line counts of a head; label events; a pull request's head |
 | Console | OAuth sign-in of its users | who is signed in |
 
-- `AgentEnv::Seat` and `AgentEnv::Provider` (crates/bridge/src/proc.rs) allow `GH_TOKEN`
+- `AgentEnv::Seat` and `AgentEnv::Provider` (crates/bridge/src/seats/proc.rs) allow `GH_TOKEN`
   and `GITHUB_TOKEN`. On Linux a turn that is neither Kimi nor a provider profile is not
   filtered at all and inherits the bridge's whole environment.
 - Only macOS confines a turn (Seatbelt), and that profile grants the `gh` configuration
@@ -2549,7 +2549,7 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 
   In `deny`, for that role's turns:
   - The environment is an allowlist for every launch, on Linux too. Today
-    `AgentEnv::Provider` on Linux is a denylist (crates/bridge/src/proc.rs) and a
+    `AgentEnv::Provider` on Linux is a denylist (crates/bridge/src/seats/proc.rs) and a
     plain `Seat` turn there is not filtered at all, so removing named variables
     would still pass `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `XDG_CONFIG_HOME`,
     `HGL_AI_HUB_CREDENTIAL` and whatever else the bridge holds. `Provider` becomes

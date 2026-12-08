@@ -7,7 +7,6 @@
 //! enforced by the directory's turn lock. Beside the seats: a heartbeat (`HGL_HOSTS`, and
 //! the seat leases' refresh) and a daily report of stale trees and disk use.
 
-pub mod adapter;
 mod assign_drops;
 pub mod bus;
 mod cleanup;
@@ -20,15 +19,13 @@ pub mod holder;
 pub mod lock;
 pub mod note_send;
 pub mod precheck;
-pub mod proc;
 pub mod prompt;
 pub mod reclaim;
 mod record;
 mod screen;
-mod seatbelt;
+mod seats;
 mod service;
 mod turn;
-mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -48,6 +45,8 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
+pub use seats::{adapter, proc};
+use seats::{seatbelt, usage};
 
 use crate::assign_drops::AssignDrops;
 use crate::cleanup::Cleanup;
@@ -160,7 +159,7 @@ impl Options {
             disk_alert_every: cfg.disk_alert_every(),
             usage_every: Duration::from_secs(15 * 60),
             usage_min_every: Duration::from_secs(60),
-            usage_sources: hgl_ai_usage::Sources::from_env().with_kimi(cfg.usage.kimi.clone()),
+            usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),
             turn_timeout: cfg.turn_timeout(),
             shutdown_grace: Duration::from_secs(30),
@@ -173,25 +172,11 @@ impl Options {
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()
-                .map(|&r| (r, runtime_program(r)))
+                .map(|&r| (r, seats::runtime_program(r)))
                 .collect(),
             cap_method: None,
         }
     }
-}
-
-fn runtime_program(runtime: Runtime) -> PathBuf {
-    if runtime == Runtime::Kimi
-        && let Ok(home) = hgl_ai_seatbelt::service_home()
-    {
-        let program = home
-            .join(hgl_ai_config::KIMI_BIN_DIR)
-            .join(runtime.as_str());
-        if proc::executable(&program) {
-            return program;
-        }
-    }
-    runtime.as_str().into()
 }
 
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);
@@ -609,25 +594,17 @@ impl<B: BusApi> Bridge<B> {
     /// The seats to serve: the named ones, or every configured seat but interactive
     /// controllers (PROTO-6); a controller with `headless = true` is served (OWN-7).
     pub fn select(&self, only: &[Seat]) -> Result<Vec<SeatConfig>> {
-        if only.is_empty() {
-            return Ok(self.cfg.default_bridge_seats().cloned().collect());
-        }
-        only.iter()
-            .map(|n| {
-                self.cfg.seat(n.as_str()).cloned().ok_or_else(|| {
-                    BridgeError::Invalid(format!("no seat {n} in the configuration"))
+        let seats: Vec<_> = if only.is_empty() {
+            self.cfg.default_bridge_seats().cloned().collect()
+        } else {
+            only.iter()
+                .map(|n| {
+                    self.cfg.seat(n.as_str()).cloned().ok_or_else(|| {
+                        BridgeError::Invalid(format!("no seat {n} in the configuration"))
+                    })
                 })
-            })
-            .collect()
-    }
-
-    /// Serve `only` (or the default seats) until shutdown or handover.
-    pub async fn run(
-        self: Arc<Self>,
-        only: &[Seat],
-        mut control: watch::Receiver<RunState>,
-    ) -> Result<()> {
-        let seats = self.select(only)?;
+                .collect::<Result<_>>()?
+        };
         // hgl-ai#942: without [usage.kimi] the bridge reports a Kimi seat not
         // signed in and every one of its turns fails. Refuse to start
         // so the missing deployment value is fixed, not discovered by turns.
@@ -645,6 +622,16 @@ impl<B: BusApi> Bridge<B> {
                 kimi_seats.join(", ")
             )));
         }
+        Ok(seats)
+    }
+
+    /// Serve `only` (or the default seats) until shutdown or handover.
+    pub async fn run(
+        self: Arc<Self>,
+        only: &[Seat],
+        mut control: watch::Receiver<RunState>,
+    ) -> Result<()> {
+        let seats = self.select(only)?;
         if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(
                 "no seats to serve; add one with `hgl-ai seat add`".into(),

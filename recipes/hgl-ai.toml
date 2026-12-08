@@ -181,6 +181,19 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "detached-recovery-integration"
+run = """
+cargo test --locked -p hgl-ai-tree -p hgl-ai-bridge --features integration-tests --lib detached_recovery &&
+cargo test --locked -p hgl-ai --features integration-tests --test bridge_cli tree_set_branch_refuses_until_it_names_the_checked_out_branch -- --exact
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/tree/**", "crates/bridge/**", "crates/hgl-ai/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "Cargo.*", ".cargo/config.toml", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
 name = "cap-integration"
 # Real child processes: the process table, zombies, and signals bound to one process.
 run = "cargo test -p hgl-ai-cap --locked --features integration-tests --lib procs::"
@@ -297,6 +310,16 @@ memcap_gb = 64
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "macos-client-handover-fixture"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib client::macos::tests::bridge_install_and_handover_preview_migrate_the_incumbent_and_recover -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:perl"]
 
 [[step]]
 name = "author-ledger-integration"
@@ -457,7 +480,7 @@ needs = ["tool:cargo"]
 name = "seatbelt-launch"
 run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests fake_launcher_refusal_never_executes_payload"
 platforms = ["linux", "macos"]
-paths = ["crates/seatbelt/**", "crates/bridge/src/seatbelt.rs", "crates/build/src/exec/local.rs"]
+paths = ["crates/seatbelt/**", "crates/bridge/src/seats/seatbelt.rs", "crates/build/src/exec/local.rs"]
 memcap_gb = 4
 time = "10m"
 parser = "lines"
@@ -497,7 +520,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "bridge-controller-integration"
 run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::controller"
 platforms = ["linux", "macos"]
-paths = ["crates/bridge/src/prompt.rs", "crates/bridge/src/turn.rs", "crates/bridge/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/bridge/src/prompt.rs", "crates/bridge/src/turn.rs", "crates/bridge/src/seats.rs", "crates/bridge/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"
@@ -732,7 +755,7 @@ name = "bridge-proc-integration"
 # Real child processes: agent runs, time limits, process groups and signals (hgl-ai#940,
 # hgl-ai#305). No hub is needed.
 run = """
-cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- proc::tests:: &&
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- seats::proc::tests:: &&
 cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed --exact &&
 cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- tests::turns::a_hang_is_killed_and_turns_never_overlap --exact
 """

@@ -154,7 +154,7 @@ impl Spec {
 }
 
 /// On macOS keep the namespace of an existing job, including an unloaded
-/// plist or a loaded job whose plist is missing. The builder slots are one family.
+/// plist or a loaded job whose plist is missing. Both slots share a namespace.
 pub(crate) fn launchd_label(sys: &dyn System, service: Service, system: bool) -> String {
     let labels = launchd_labels(sys, service, system);
     labels.active.into_iter().next().unwrap_or(labels.preferred)
@@ -198,7 +198,9 @@ fn launchd_labels(sys: &dyn System, service: Service, system: bool) -> LaunchdLa
         .map(|ns| service.label_in(ns))
         .filter(|label| {
             installed(label)
-                || (system && service == Service::Builder && installed(&format!("{label}-next")))
+                || (system
+                    && daemon_pair::paired(service)
+                    && installed(&daemon_pair::label(label, Slot::B)))
         })
         .collect();
     LaunchdLabels { preferred, active }
@@ -361,23 +363,26 @@ pub(crate) fn render_launchd_daemon_as(
     )
 }
 
-/// A macOS client daemon's launchd label: the builder's selected daemon (hgl-ai#1122).
+/// A macOS system daemon's launchd label, following the selection journal for a pair.
 pub(crate) fn daemon_label(sys: &dyn System, s: Service) -> String {
-    match s {
-        Service::Builder => {
-            daemon_pair::label(&launchd_label(sys, s, true), daemon_pair::selected(sys))
-        }
-        _ => launchd_label(sys, s, true),
+    let base = launchd_label(sys, s, true);
+    if daemon_pair::paired(s) {
+        daemon_pair::label(&base, daemon_pair::selected(sys, s))
+    } else {
+        base
     }
 }
 
-/// A macOS daemon's plist: the builder's selected daemon's (hgl-ai#1122).
+/// The selected macOS daemon's plist.
 pub(crate) fn daemon_plist(sys: &dyn System, s: Service) -> PathBuf {
     daemon_path(&daemon_label(sys, s))
 }
 
 pub(crate) fn daemon_property(sys: &dyn System, s: Service, key: &str) -> Option<String> {
-    let plist = daemon_plist(sys, s);
+    plist_property(sys, &daemon_plist(sys, s), key)
+}
+
+pub(crate) fn plist_property(sys: &dyn System, plist: &Path, key: &str) -> Option<String> {
     sys.query(
         &Cmd::new("plutil")
             .args(["-extract", key, "raw", "-o", "-"])
