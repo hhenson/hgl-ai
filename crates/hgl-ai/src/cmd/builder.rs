@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hgl_ai_build::preflight::{self, BuilderMissingTools};
 use hgl_ai_build::service::{self, Settings, gate_key};
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::exec::GhLaunch;
@@ -52,7 +53,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// The fleet's builders and their health.
+    /// The fleet's builders, their health and tools missing for active recipes.
     List,
     /// Take no new jobs on builder LABEL; running ones finish.
     Drain { label: String },
@@ -60,6 +61,14 @@ enum Cmd {
     Retire { label: String },
     /// Take jobs again.
     Resume { label: String },
+}
+
+#[derive(serde::Serialize)]
+struct BuilderListing<'a> {
+    #[serde(flatten)]
+    builder: &'a hgl_ai_proto::build::BuilderRecord,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_tools: Vec<BuilderMissingTools>,
 }
 
 fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
@@ -465,9 +474,33 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             }
         }
         Cmd::List => {
-            for b in bus.builders().await? {
+            let builders = bus.builders().await?;
+            let mut missing_by_builder: std::collections::BTreeMap<
+                String,
+                Vec<BuilderMissingTools>,
+            > = std::collections::BTreeMap::new();
+            for gap in preflight::active_tool_gaps_for_builders(
+                &bus,
+                &builders,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?
+            {
+                missing_by_builder
+                    .entry(gap.builder.clone())
+                    .or_default()
+                    .push(gap);
+            }
+            for b in builders {
+                let missing_tools = missing_by_builder.remove(&b.label).unwrap_or_default();
                 if ctx.json {
-                    println!("{}", serde_json::to_string(&b)?);
+                    println!(
+                        "{}",
+                        serde_json::to_string(&BuilderListing {
+                            builder: &b,
+                            missing_tools,
+                        })?
+                    );
                     continue;
                 }
                 let via = b
@@ -501,8 +534,20 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     .as_ref()
                     .map(|o| format!(" handover: outgoing PID {} has {} jobs left", o.pid, o.jobs))
                     .unwrap_or_default();
+                let missing = if missing_tools.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; missing tools for active recipes: {}",
+                        missing_tools
+                            .iter()
+                            .map(preflight::detail)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                };
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{free}{queue}{handover}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,
