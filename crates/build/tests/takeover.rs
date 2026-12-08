@@ -279,7 +279,7 @@ wait"#,
         assert!(
             result.stopped,
             "{result:?}: {}",
-            std::fs::read_to_string(log).unwrap_or_default()
+            std::fs::read_to_string(&log).unwrap_or_default()
         );
         assert!(!alive(pid_in(&worker)));
     });
