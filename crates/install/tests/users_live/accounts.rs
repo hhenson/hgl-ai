@@ -242,18 +242,21 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .get_consumer_from_stream(consumer, stream)
                             .await
                             .expect(&what);
-                        let got = pull(&c, 2).await;
-                        assert_eq!(got.len(), 2, "{what}");
                         // The screen's inbox delivers the screen's notes; the event
                         // responders' durables the seeded events.
-                        let want = if role == Role::ForgeBackup {
+                        let release_back = hgl_ai_proto::responder_consumer(
+                            hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK,
+                        );
+                        let want = if role == Role::ForgeBackup || *consumer == release_back {
                             hgl_ai_proto::EventKind::Tick.subject()
                         } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()
                         } else {
                             Seat::screen().subject()
                         };
-                        for m in got {
+                        // Some durables wait for the current ACK before delivering the next item.
+                        for _ in 0..2 {
+                            let m = pull(&c, 1).await.pop().expect(&what);
                             assert_eq!(m.subject.as_str(), want, "{what}");
                             m.double_ack().await.expect(&what);
                         }

@@ -196,6 +196,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                     format!("$KV.{KV_BUILD}.recipe.>"),
                     format!("$KV.{KV_BUILD}.review-recipe.>"),
                     format!("$KV.{KV_BUILD}.release.>"),
+                    format!("$KV.{KV_BUILD}.release-back.>"),
+                    format!("$KV.{KV_BUILD}.release-back-epoch.>"),
                 ]);
             }
             if role == Role::Controller {
@@ -351,7 +353,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     };
     match role {
         Role::Coord => allow.extend(events_feeds(&["coordinator", "watcher"])),
-        Role::Lander => allow.extend(events_feeds(&["pin-updater", "recipe-refresher"])),
+        Role::Lander => allow.extend(events_feeds(&[
+            "pin-updater",
+            "recipe-refresher",
+            hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK,
+        ])),
         Role::Controller => allow.extend(events_feeds(&["controller"])),
         Role::Console => allow.extend(events_feeds(&["console"])),
         _ => {}

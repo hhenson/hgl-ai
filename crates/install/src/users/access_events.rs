@@ -1,3 +1,4 @@
+use hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK;
 use hgl_ai_proto::{EventKind, FORGE_BACKUP_SCHEDULE, STREAM_EVENTS, responder_consumer};
 
 use super::{Access, Row, Target, row, subj};
@@ -100,8 +101,8 @@ pub(super) fn rows() -> Vec<Row> {
             ..row(subj(EventKind::Tick.subject()), [No; 9])
         },
         // The coordinator's and the watcher's feeds are the coordinator's; the
-        // console's own; the controller's own; the lander's the pin updater's and the
-        // recipe refresher's (its post-merge responders, design/components/landing.md).
+        // console's own; the controller's own; the lander's the post-merge responders
+        // (design/components/landing.md) and the release-back watcher.
         pull_one(1, "coordinator"),
         pull_one(1, "watcher"),
         pull_one(3, "console"),
@@ -116,6 +117,10 @@ pub(super) fn rows() -> Vec<Row> {
         Row {
             lander: R,
             ..row(pull("recipe-refresher"), [No; 9])
+        },
+        Row {
+            lander: R,
+            ..row(pull(SCHEDULE_RELEASE_BACK), [No; 9])
         },
     ]
 }
