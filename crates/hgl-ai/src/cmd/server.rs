@@ -162,6 +162,9 @@ struct InstallArgs {
     units: Option<String>,
     #[arg(long, hide = true, value_name = "FILE")]
     github_token_file: Option<String>,
+    /// Version lock for pinned downloads, readable by the server user.
+    #[arg(long, value_name = "FILE")]
+    artifact_lock: Option<String>,
     /// The `nats-server` the system install chose for the hub unit.
     #[arg(long, hide = true, value_name = "FILE")]
     nats_server: Option<std::path::PathBuf>,
@@ -179,6 +182,7 @@ impl InstallArgs {
         };
         opt("--listen", &self.listen);
         opt("--store", &self.store);
+        opt("--artifact-lock", &self.artifact_lock);
         opt("--console-url", &self.console_url);
         opt("--console-listen", &self.console_listen);
         if let Some(p) = self.port {
@@ -238,6 +242,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Sub::Install(mut a) if !a.same_user => {
             let os = real.env().os;
+            if let Some(path) = &mut a.artifact_lock {
+                *path = std::path::absolute(real.env().expand(path))?
+                    .display()
+                    .to_string();
+            }
             // A reinstall keeps what an earlier one set unless told otherwise.
             let prev = install::system::previous(&real);
             let host = a
@@ -303,6 +312,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 units,
                 github_token_file: a.github_token_file,
                 nats_server: a.nats_server,
+                artifact_lock: a.artifact_lock,
                 ..server::ServerOpts::default()
             };
             server::install(pick(a.dry_run), &BusHub, &o)

@@ -2,6 +2,11 @@ ARG BASE
 FROM ${BASE} AS tools
 COPY containers/apt-install.sh /usr/local/bin/apt-install
 ARG UBUNTU_SNAPSHOT
+ARG APT_SNAPSHOT_BASE
+ARG APT_ARCHIVE_ORIGINS
+ARG APT_PORTS_ORIGINS
+ARG APT_ARCHIVE_MIRRORS
+ARG APT_PORTS_MIRRORS
 ARG APT_PACKAGES
 ARG APT_PLAN
 RUN APT_PLAN="$APT_PLAN" sh /usr/local/bin/apt-install "$UBUNTU_SNAPSHOT" $APT_PACKAGES && rm -rf /var/lib/apt/lists/*
@@ -14,14 +19,14 @@ RUN set -eu; for pin in $RUST_TOOLCHAINS; do \
         rustup toolchain install "$pin" --profile minimal --component rustfmt,clippy; \
     done; rustup default "${RUST_TOOLCHAINS%% *}"; chmod -R a+rX "$RUSTUP_HOME"
 
-ARG NATS
+ARG NATS_NAME
+ARG NATS_URL
 ARG NATS_SHA256
 # --retry-all-errors: --retry alone gives up on statuses such as 618. With no
 # --retry-delay the wait doubles from 1s.
-RUN set -eu; name="nats-server-v${NATS}-linux-$(dpkg --print-architecture)"; \
-    curl --retry 6 --retry-all-errors -fsSLo nats.tgz "https://github.com/nats-io/nats-server/releases/download/v${NATS}/${name}.tar.gz"; \
+RUN set -eu; curl --retry 6 --retry-all-errors -fsSLo nats.tgz --proto '=https' -- "$NATS_URL"; \
     echo "$NATS_SHA256  nats.tgz" | sha256sum -c -; \
-    tar -xzf nats.tgz --strip-components=1 -C /usr/local/bin "$name/nats-server"; rm nats.tgz
+    tar -xzf nats.tgz --strip-components=1 -C /usr/local/bin "$NATS_NAME/nats-server"; rm nats.tgz
 
 FROM tools AS compile
 ARG UBUNTU_SNAPSHOT
