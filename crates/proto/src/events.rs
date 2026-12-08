@@ -935,6 +935,7 @@ mod tests {
 
     #[test]
     fn note_sidecars_carry_the_notes_identity() {
+        const MERGE: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
         for (note_kind, event_kind) in [
             (Kind::Ready, EventKind::Ready),
             (Kind::Receipt, EventKind::Receipt),
@@ -952,8 +953,7 @@ mod tests {
             note.issue = 365;
             note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
             note.pr = (note_kind == Kind::Landed).then_some(365);
-            note.base = (note_kind == Kind::Landed)
-                .then(|| "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a".into());
+            note.base = (note_kind == Kind::Landed).then(|| MERGE.into());
             let event = Event::for_note(&note).unwrap();
             if note_kind == Kind::Landed {
                 assert_ne!(event.id, note.msg_id());
@@ -975,22 +975,30 @@ mod tests {
             Kind::Landed,
             "merged",
         );
+        landed.created_at = "20261205T041100Z".into();
         landed.repo = Some("hgl-ai".into());
         landed.issue = 1007;
         landed.pr = Some(365);
         landed.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
-        landed.base = Some("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a".into());
+        landed.base = Some(MERGE.into());
         let event = Event::for_note(&landed).unwrap();
         let legacy: Event =
             serde_json::from_str(include_str!("../tests/fixtures/legacy-merged-event.json"))
                 .unwrap();
         legacy.check().unwrap();
-        assert!(legacy.merge.is_none());
-        assert_eq!(event.id, legacy.id);
-        assert_eq!(event.commit, legacy.commit);
         assert_eq!(
-            event.merge.as_ref().unwrap().merge_commit,
-            landed.base.as_deref().unwrap()
+            event.merge.as_ref().unwrap(),
+            &EventMerge {
+                merge_commit: MERGE.into(),
+                resulting_main: MERGE.into(),
+            }
+        );
+        assert_eq!(
+            Event {
+                merge: None,
+                ..event.clone()
+            },
+            legacy
         );
         assert_eq!(event.pr, Some(365));
         assert_eq!(event.task.as_ref().unwrap().issue, 1007);
