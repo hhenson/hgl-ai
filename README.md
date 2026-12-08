@@ -41,6 +41,9 @@ From source (Rust 1.89 or later):
 cargo install --path crates/hgl-ai
 ```
 
+For repository build and test tooling, put Python 3.12 or newer on `PATH` as
+`python3`.
+
 ## Quick start
 
 On the hub host:

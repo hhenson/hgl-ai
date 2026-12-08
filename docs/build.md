@@ -1387,7 +1387,7 @@ the merge queue does the merging.
 ## Linux role images
 
 Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.11 or newer. Use `builder` or `seats` in place of `all`
+Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
 to build one role and its toolchain. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
 as the role user on a read-only root, including a deliberately wrong NATS pin.
