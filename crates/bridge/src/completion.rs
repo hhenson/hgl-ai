@@ -452,9 +452,10 @@ impl<B: BusApi> Bridge<B> {
                 // again on the next preparation (hgl-ai#89).
                 if !lock(told).contains(&r.target) {
                     let (kind, what) = match out.outcome {
-                        Outcome::Blocked(_) => {
-                            (Kind::Blocked, "blocked: a turn would run on a stale tree")
-                        }
+                        Outcome::Blocked(_) => (
+                            Kind::Blocked,
+                            "fleet-health fault: a turn would run on a stale tree",
+                        ),
                         _ => (Kind::Note, "could not prepare"),
                     };
                     let body = format!(

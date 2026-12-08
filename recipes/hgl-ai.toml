@@ -174,6 +174,19 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "detached-recovery-integration"
+run = """
+cargo test --locked -p hgl-ai-tree -p hgl-ai-bridge --features integration-tests --lib detached_recovery &&
+cargo test --locked -p hgl-ai --features integration-tests --test bridge_cli tree_set_branch_refuses_until_it_names_the_checked_out_branch -- --exact
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/tree/**", "crates/bridge/**", "crates/hgl-ai/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "Cargo.*", ".cargo/config.toml", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
 name = "cap-integration"
 # Real child processes: the process table, zombies, and signals bound to one process.
 run = "cargo test -p hgl-ai-cap --locked --features integration-tests --lib procs::"
