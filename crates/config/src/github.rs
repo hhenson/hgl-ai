@@ -372,7 +372,7 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
         "crates/bus/src/cred.rs",
         "crates/bridge/src/lock.rs",
         "crates/bridge/src/holder.rs",
-        "crates/bridge/src/cleanup.rs",
+        "crates/bridge/src/roles/cleanup.rs",
         "crates/config/src/github.rs",
         "crates/proto/",
         ".github/CODEOWNERS",
