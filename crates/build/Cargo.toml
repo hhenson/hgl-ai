@@ -12,6 +12,14 @@ workspace = true
 [features]
 integration-tests = []
 
+# The remote helper alone, staged by the integration tests (hgl-ai#1445).
+[[bin]]
+name = "hgl-ai-remote-helper"
+path = "src/bin/remote-helper.rs"
+required-features = ["integration-tests"]
+test = false
+doc = false
+
 [dependencies]
 hgl-ai-seatbelt.workspace = true
 hgl-ai-proto.workspace = true
