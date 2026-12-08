@@ -101,6 +101,8 @@ enum Command {
     Note(cmd::note::Args),
     /// Read and write shared state.
     State(cmd::state::Args),
+    /// Register ordered task items, bind their PRs, or read their landing status.
+    Sequence(cmd::sequence::Args),
     /// Capability rows on the hub: set, unset and list them.
     Fleet(cmd::fleet::Args),
     /// List live hosts.
@@ -377,6 +379,7 @@ fn dispatch(
         Command::Bridge(a) => Box::pin(cmd::bridge::run(ctx, a, notify_socket)),
         Command::Note(a) => Box::pin(cmd::note::run(ctx, a)),
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
+        Command::Sequence(a) => Box::pin(cmd::sequence::run(ctx, a)),
         Command::Fleet(a) => Box::pin(cmd::fleet::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),

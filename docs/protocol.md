@@ -228,6 +228,30 @@ is merged, closed or no longer at that head. `--json` includes the ask sequence,
 age, redacted body and 30-minute overdue flag. The controller's status report names every
 overdue ask.
 
+#### Ordered tasks
+
+Use the controller or console hub credential to register a sequence on an open Forgejo
+parent issue with a current implementor tree. Write the plan as JSON.
+
+```json
+{"seat":"writer","priority":{"level":"owner-priority","source":"owner request #7"},"items":[{"id":"first","instructions":"Revise the first rule."}]}
+```
+
+```sh
+hgl-ai sequence register REPO PARENT --plan FILE --if-revision 0
+hgl-ai sequence status REPO PARENT
+hgl-ai sequence bind REPO PARENT ITEM PR FULL_HEAD --if-revision REV
+```
+
+Use the revision from status for later edits. The PR branch must identify the parent
+through the configured task branch prefix or match its current implementor tree.
+Bind the same PR again to refresh its head while open. Keep the parent open across
+intermediate PRs. Status reports a successor due only when Forge's historical merge
+into the configured target branch matches the bound PR and head and the full merge SHA
+in `landed.log`. Bind the due item to adopt a manually started PR. This records the
+predecessor's proof and binds the successor together. Status is read-only and supports
+`--json`.
+
 The coordinator records routing decisions in `HGL_ROUTING`, on
 `hgl.routing.event.<repo>.<number>`, before their effects. The repository token
 is lowercased, with each dot encoded as `=2e`. Events are retained for 30 days,
@@ -766,6 +790,7 @@ standing Ready while it is retained.
 | `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
 | `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
+| `sequence.<digest>` | controller, console | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding and proofs for predecessors. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
