@@ -146,9 +146,9 @@ impl<C: TickClock> Check<'_, C> {
         // the broker duplicate window, then complete the interrupted transition.
         let revision = cursor.save(bus, &key, revision).await?;
         let (recipient, audience) = if operator {
-            (Seat::new("operator")?, "operator")
+            (Seat::new("operator")?, "escalation")
         } else {
-            (self.settings.controller.clone(), "controller")
+            (self.settings.controller.clone(), "initial")
         };
         let id = format!("idle-intake/{repo}/{incident}/{audience}");
         let retained = if retry {
