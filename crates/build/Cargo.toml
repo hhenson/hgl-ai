@@ -28,6 +28,7 @@ regex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+futures.workspace = true
 chrono.workspace = true
 libc.workspace = true
 rustix.workspace = true

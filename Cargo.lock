@@ -1367,6 +1367,7 @@ dependencies = [
  "async-nats",
  "base64 0.22.1",
  "chrono",
+ "futures",
  "hex",
  "hgl-ai-bridge",
  "hgl-ai-bus",
