@@ -136,10 +136,10 @@ struct InstallArgs {
     /// Without it, the hub, coordinator and console run as their own OS user.
     #[arg(long)]
     same_user: bool,
-    /// The server side's OS user (default hgl-ai; _hgl-ai on macOS).
+    /// The server side's OS user (default from the install profile).
     #[arg(long, value_name = "NAME")]
     server_user: Option<String>,
-    /// That user's home (default /var/lib/hgl-ai; /Library/hgl-ai on macOS).
+    /// That user's home (default from the install profile).
     #[arg(long, value_name = "DIR")]
     server_home: Option<std::path::PathBuf>,
     /// The OS user this host's client (bridge, agents) runs as, when not you: this
@@ -237,7 +237,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     match args.cmd {
         Sub::Install(mut a) if !a.same_user => {
-            let os = real.env().os;
+            let account = install::system::default_account(&real);
             // A reinstall keeps what an earlier one set unless told otherwise.
             let prev = install::system::previous(&real);
             let host = a
@@ -252,12 +252,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     .server_user
                     .clone()
                     .or(prev.user)
-                    .unwrap_or_else(|| install::system::default_user(os).to_string()),
+                    .unwrap_or_else(|| account.user.clone()),
                 home: a
                     .server_home
                     .clone()
                     .or(prev.home.map(std::path::PathBuf::from))
-                    .unwrap_or_else(|| install::system::default_home(os)),
+                    .unwrap_or_else(|| account.home.clone()),
                 print_only: a.print_root_steps || a.dry_run,
                 host,
                 inner_args: a.forwarded(),

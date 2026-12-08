@@ -17,16 +17,16 @@ pub fn journal_path() -> PathBuf {
 }
 
 /// The builder daemon's label in `slot`.
-pub fn label(slot: Slot) -> String {
+pub fn label(base: &str, slot: Slot) -> String {
     match slot {
-        Slot::A => Service::Builder.label(),
-        Slot::B => format!("{}-next", Service::Builder.label()),
+        Slot::A => base.to_string(),
+        Slot::B => format!("{base}-next"),
     }
 }
 
 /// The builder daemon's plist in `slot`.
-pub fn plist(slot: Slot) -> PathBuf {
-    system_unit_path(Os::MacOs, Service::Builder).with_file_name(format!("{}.plist", label(slot)))
+pub fn plist(base: &str, slot: Slot) -> PathBuf {
+    daemon_path(&label(base, slot))
 }
 
 /// Where the daemon of `slot` writes its PID once ready, in its account's `home`.
@@ -38,11 +38,11 @@ pub fn ready_file(home: &Path, slot: Slot) -> PathBuf {
 }
 
 /// The script's names for the builder's daemons and journal (`macos-install.sh`).
-pub(crate) fn script_vars() -> String {
+pub(crate) fn script_vars(base: &str) -> String {
     format!(
         "builder_label_a={}\nbuilder_label_b={}\nbuilder_journal={}\n",
-        label(Slot::A),
-        label(Slot::B),
+        label(base, Slot::A),
+        label(base, Slot::B),
         crate::sys::shell_quote(&journal_path().display().to_string())
     )
 }
@@ -76,7 +76,7 @@ pub(crate) fn selected(sys: &dyn System) -> Slot {
 
 /// The builder's daemon in `slot` for `spec`, run as `user` with `HOME=home`: it waits
 /// for an outgoing builder, writes its ready file and hands over on SIGHUP.
-pub(crate) fn render(spec: &Spec, slot: Slot, user: &str, home: &Path) -> String {
+pub(crate) fn render(spec: &Spec, base: &str, slot: Slot, user: &str, home: &Path) -> String {
     let mut spec = spec.clone();
     spec.args.extend([
         "--launchd-slot".into(),
@@ -84,19 +84,19 @@ pub(crate) fn render(spec: &Spec, slot: Slot, user: &str, home: &Path) -> String
         "--ready-file".into(),
         ready_file(home, slot).display().to_string(),
     ]);
-    render_launchd_daemon_as(&spec, &label(slot), user, home)
+    render_launchd_daemon_as(&spec, &label(base, slot), user, home)
 }
 
 /// The standby's plist from the selected daemon's `text` (`builder handover`: the same
 /// program, arguments and environment): its label, slot and ready file swapped. Refused
 /// unless each appears once, as [`render`] writes them.
-pub(crate) fn retarget(text: &str, from: Slot, home: &Path) -> Result<String> {
+pub(crate) fn retarget(text: &str, base: &str, from: Slot, home: &Path) -> Result<String> {
     let to = from.other();
     let mut text = text.to_owned();
     for (old, new) in [
         (
-            format!("<string>{}</string>", xml(&label(from))),
-            format!("<string>{}</string>", xml(&label(to))),
+            format!("<string>{}</string>", xml(&label(base, from))),
+            format!("<string>{}</string>", xml(&label(base, to))),
         ),
         (
             format!(
@@ -122,7 +122,7 @@ pub(crate) fn retarget(text: &str, from: Slot, home: &Path) -> Result<String> {
         if text.matches(&old).count() != 1 {
             return Err(other(format!(
                 "{} was not written by this hgl-ai's client install; rerun it",
-                plist(from).display()
+                plist(base, from).display()
             )));
         }
         text = text.replacen(&old, &new, 1);
@@ -144,13 +144,15 @@ pub(crate) fn pid(sys: &dyn System, label: &str) -> Option<u32> {
 /// The selected daemon and its PID and, during a handover, the outgoing one draining:
 /// `<label>, PID <pid>; outgoing <label>, PID <pid>`.
 pub(crate) fn detail(sys: &dyn System) -> Option<String> {
+    let base = launchd_label(sys, Service::Builder, true);
+    let base = base.as_str();
     let slot = selected(sys);
     let name = |slot: Slot, pid: Option<u32>| match pid {
-        Some(pid) => format!("{}, PID {pid}", label(slot)),
-        None => label(slot),
+        Some(pid) => format!("{}, PID {pid}", label(base, slot)),
+        None => label(base, slot),
     };
-    let mut out = name(slot, pid(sys, &label(slot)));
-    if let Some(old) = pid(sys, &label(slot.other())) {
+    let mut out = name(slot, pid(sys, &label(base, slot)));
+    if let Some(old) = pid(sys, &label(base, slot.other())) {
         out.push_str(&format!("; outgoing {}", name(slot.other(), Some(old))));
     }
     Some(out)
@@ -161,6 +163,10 @@ mod tests {
     use super::*;
     use crate::Output;
     use crate::sys::fake::Fake;
+
+    fn base() -> String {
+        Service::Builder.label()
+    }
 
     fn spec() -> Spec {
         Spec {
@@ -190,8 +196,8 @@ mod tests {
     #[test]
     fn each_slot_names_its_label_slot_and_ready_file() {
         let home = Path::new("/Library/_hgl-build");
-        let a = render(&spec(), Slot::A, "_hgl-build", home);
-        let b = render(&spec(), Slot::B, "_hgl-build", home);
+        let a = render(&spec(), &base(), Slot::A, "_hgl-build", home);
+        let b = render(&spec(), &base(), Slot::B, "_hgl-build", home);
         assert!(
             a.contains("<key>Label</key>\n  <string>io.github.hhenson.hgl-ai.builder</string>")
         );
@@ -207,12 +213,12 @@ mod tests {
         // Both log where root owns the directory, to one file.
         assert!(b.contains("<string>/Library/Logs/hgl-ai/builder.log</string>"));
         // `builder handover` derives the standby's from the selected one's.
-        assert_eq!(retarget(&a, Slot::A, home).unwrap(), b);
-        assert_eq!(retarget(&b, Slot::B, home).unwrap(), a);
+        assert_eq!(retarget(&a, &base(), Slot::A, home).unwrap(), b);
+        assert_eq!(retarget(&b, &base(), Slot::B, home).unwrap(), a);
         // Not one of ours: refused.
         let plain = render_launchd_daemon(&spec(), "_hgl-build", home);
-        assert!(retarget(&plain, Slot::A, home).is_err());
-        assert!(retarget(&a, Slot::B, home).is_err());
+        assert!(retarget(&plain, &base(), Slot::A, home).is_err());
+        assert!(retarget(&a, &base(), Slot::B, home).is_err());
     }
 
     /// `doctor`: the journal's daemon, and the outgoing one while it drains.

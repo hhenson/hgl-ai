@@ -82,16 +82,6 @@ pub const TASK_FILE: &str = "task.json";
 /// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
 /// gone), kept until the removal finishes so a retry knows the branch to delete.
 pub const REMOVING_FILE: &str = "task.removing.json";
-/// Identity of the bridge's own merge commit in a review tree.
-const MERGE_IDENTITY: [&str; 6] = [
-    "-c",
-    "user.name=hgl-ai bridge",
-    "-c",
-    "user.email=bridge@hgl-ai.invalid",
-    "-c",
-    "commit.gpgsign=false",
-];
-
 /// `task.json`: what the bridge knows about one task directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskFile {
@@ -292,16 +282,14 @@ pub struct Trees {
     host: String,
     github: Github,
     git: git::TreeGit,
+    author: hgl_ai_config::CommitIdentity,
 }
 
 impl Trees {
     pub fn new(cfg: &Config, git: Git) -> Result<Self> {
-        Ok(Self::with(
-            Layout::new(cfg.work_root()?)?,
-            &cfg.host,
-            &cfg.github,
-            git,
-        ))
+        let mut trees = Self::with(Layout::new(cfg.work_root()?)?, &cfg.host, &cfg.github, git);
+        trees.author = hgl_ai_config::install::InstallProfile::load()?.bridge_git;
+        Ok(trees)
     }
 
     pub fn with(layout: Layout, host: &str, github: &Github, git: Git) -> Self {
@@ -311,6 +299,9 @@ impl Trees {
             host: host.to_string(),
             github: github.clone(),
             git: git::TreeGit { git, clones },
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .bridge_git
+                .clone(),
         }
     }
 
@@ -799,9 +790,18 @@ impl Trees {
         ];
         self.git.run(clone, args)?;
         let msg = format!("Review merge of {} onto {}", &head[..12], &main[..12]);
-        let mut args: Vec<&str> = MERGE_IDENTITY.to_vec();
-        args.extend(["merge", "--no-edit", "-m", &msg, head]);
-        let merged = self.git.output(&src, &args)?;
+        let args = [
+            "-c",
+            "commit.gpgsign=false",
+            "merge",
+            "--no-edit",
+            "-m",
+            &msg,
+            head,
+        ];
+        let merged = self
+            .git
+            .output_env(&src, args, &self.author.git_author_env())?;
         let mut conflicts = Vec::new();
         if !merged.ok {
             let unmerged = self

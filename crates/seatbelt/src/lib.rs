@@ -537,32 +537,45 @@ fn classify_console_user(effective_uid: u32, console_uid: u32) -> io::Result<Opt
 
 /// A configured service account remains a service account even if someone
 /// logs it in at the console. A developer machine may have neither daemon.
-pub fn is_console_developer() -> io::Result<bool> {
-    eligible_console_user(console_owner()?, |role| {
-        let plist = format!("/Library/LaunchDaemons/io.github.hhenson.hgl-ai.{role}.plist");
-        match fs::symlink_metadata(&plist) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            metadata => {
-                metadata?;
+pub fn is_console_developer<'a>(namespaces: impl IntoIterator<Item = &'a str>) -> io::Result<bool> {
+    let Some(uid) = console_owner()? else {
+        return Ok(false);
+    };
+    let daemons = Path::new("/Library").join("LaunchDaemons");
+    for namespace in namespaces {
+        let eligible = eligible_console_user(Some(uid), |role| {
+            let plist = daemons.join(format!("{namespace}.{role}.plist"));
+            match fs::symlink_metadata(&plist) {
+                Ok(_) => daemon_uid(&plist),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
             }
+        })?;
+        if !eligible {
+            return Ok(false);
         }
-        let account = Command::new("/usr/bin/plutil")
-            .args(["-extract", "UserName", "raw", "-o", "-", &plist])
-            .output()?;
-        let name = std::str::from_utf8(&account.stdout).unwrap_or("").trim();
-        if !account.status.success() || name.is_empty() || name.starts_with('-') {
-            return Err(io::Error::other("cannot determine macOS daemon account"));
-        }
-        let id = Command::new("/usr/bin/id").args(["-u", name]).output()?;
-        if id.status.success()
-            && let Some(uid) = std::str::from_utf8(&id.stdout)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-        {
-            return Ok(Some(uid));
-        }
-        Err(io::Error::other("cannot determine macOS daemon UID"))
-    })
+    }
+    Ok(true)
+}
+
+fn daemon_uid(plist: &Path) -> io::Result<Option<u32>> {
+    let account = Command::new("/usr/bin/plutil")
+        .args(["-extract", "UserName", "raw", "-o", "-"])
+        .arg(plist)
+        .output()?;
+    let name = std::str::from_utf8(&account.stdout).unwrap_or("").trim();
+    if !account.status.success() || name.is_empty() || name.starts_with('-') {
+        return Err(io::Error::other("cannot determine macOS daemon account"));
+    }
+    let id = Command::new("/usr/bin/id").args(["-u", name]).output()?;
+    if id.status.success()
+        && let Some(uid) = std::str::from_utf8(&id.stdout)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+    {
+        return Ok(Some(uid));
+    }
+    Err(io::Error::other("cannot determine macOS daemon UID"))
 }
 
 fn eligible_console_user(
@@ -572,7 +585,7 @@ fn eligible_console_user(
     let Some(uid) = console_owner else {
         return Ok(false);
     };
-    for role in ["bridge", "builder"] {
+    for role in ["bridge", "builder", "builder-next"] {
         if role_uid(role)? == Some(uid) {
             return Ok(false);
         }

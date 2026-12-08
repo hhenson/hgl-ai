@@ -1838,6 +1838,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     hgl_ai_proto::check_head(&head)?;
     let id = new_build_id();
     let c = Checkout {
+        author: hgl_ai_config::install::InstallProfile::load()?.builder_git,
         train_base: Vec::new(),
         id: id.clone(),
         repo: repo.clone(),

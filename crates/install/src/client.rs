@@ -524,8 +524,8 @@ mod tests {
                 .as_deref(),
             Some("builder")
         );
-        assert!(!service::unit_path(&f.env, Service::Builder).exists());
-        assert!(service::unit_path(&f.env, Service::Bridge).exists());
+        assert!(!service::unit_path(&f, Service::Builder).exists());
+        assert!(service::unit_path(&f, Service::Bridge).exists());
         let checks = crate::doctor::run(&f, &FakeHub::up()).await;
         assert!(!checks.iter().any(|c| c.name == "gh"));
     }
@@ -683,7 +683,7 @@ mod tests {
             ..opts()
         };
         install(&f, &hub, &original).await.unwrap();
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
             "systemctl --user is-active hgl-ai-bridge-next.service" => Output::success("inactive"),
@@ -768,7 +768,7 @@ mod tests {
             let o = ClientOpts { builder, ..opts() };
             let short = s.short();
             install(&f, &hub, &o).await.unwrap();
-            let slot = service::unit_path(&f.env, s).with_file_name(format!("hgl-ai-{short}.slot"));
+            let slot = service::unit_path(&f, s).with_file_name(format!("hgl-ai-{short}.slot"));
             // Slot a runs, though the selection names b.
             f.write(&slot, b"b\n", 0o600).unwrap();
             let (first, next) = (
@@ -850,7 +850,7 @@ mod tests {
         let hub = FakeHub::up();
         install(&f, &hub, &opts()).await.unwrap();
         for short in ["bridge", "builder"] {
-            let slot = service::unit_path(&f.env, Service::Bridge)
+            let slot = service::unit_path(&f, Service::Bridge)
                 .with_file_name(format!("hgl-ai-{short}.slot"));
             f.write(&slot, b"b\n", 0o600).unwrap();
         }
@@ -1014,7 +1014,7 @@ mod tests {
     async fn wait_hands_over_once_the_outgoing_bridge_exits() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         // One of the host's turns is still open (its turn lock is held), one finished.
         let work = f.env.home.join("hgl-ai/work");
@@ -1081,7 +1081,7 @@ mod tests {
     async fn a_wait_timeout_fails_and_changes_nothing() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
@@ -1119,7 +1119,7 @@ mod tests {
     async fn without_wait_a_drain_still_refuses_and_names_the_flag() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
@@ -1148,8 +1148,7 @@ mod tests {
     async fn builder_only_wait_hands_over_once_the_outgoing_builder_exits() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot =
-            service::unit_path(&f.env, Service::Builder).with_file_name("hgl-ai-builder.slot");
+        let slot = service::unit_path(&f, Service::Builder).with_file_name("hgl-ai-builder.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         let start = tokio::time::Instant::now();
         f.on(move |cmd| {
@@ -1196,8 +1195,7 @@ mod tests {
     async fn builder_only_without_wait_refuses_and_names_the_flag() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot =
-            service::unit_path(&f.env, Service::Builder).with_file_name("hgl-ai-builder.slot");
+        let slot = service::unit_path(&f, Service::Builder).with_file_name("hgl-ai-builder.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-builder.service" => Output::success("active"),
@@ -1222,7 +1220,7 @@ mod tests {
     async fn a_dry_run_with_wait_refuses_a_drain_without_waiting() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
@@ -1260,18 +1258,12 @@ mod tests {
     async fn a_dry_run_proceeds_after_an_abandoned_builder_start() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot =
-            service::unit_path(&f.env, Service::Builder).with_file_name("hgl-ai-builder.slot");
+        let slot = service::unit_path(&f, Service::Builder).with_file_name("hgl-ai-builder.slot");
         f.write(&slot, b"start b\n", 0o600).unwrap();
+        f.write(&service::unit_path(&f, Service::Builder), b"unit", 0o644)
+            .unwrap();
         f.write(
-            &service::unit_path(&f.env, Service::Builder),
-            b"unit",
-            0o644,
-        )
-        .unwrap();
-        f.write(
-            &service::unit_path(&f.env, Service::Builder)
-                .with_file_name("hgl-ai-builder-next.service"),
+            &service::unit_path(&f, Service::Builder).with_file_name("hgl-ai-builder-next.service"),
             b"unit",
             0o644,
         )
@@ -1302,7 +1294,7 @@ mod tests {
     async fn a_dry_run_with_wait_refuses_an_interrupted_handover_without_spinning() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.write(&slot, b"start b\n", 0o600).unwrap();
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),
@@ -1334,7 +1326,7 @@ mod tests {
     async fn a_wait_beyond_the_clock_times_out_instead_of_panicking() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path());
-        let slot = service::unit_path(&f.env, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
+        let slot = service::unit_path(&f, Service::Bridge).with_file_name("hgl-ai-bridge.slot");
         f.write(&slot, b"b\n", 0o600).unwrap();
         f.on(|cmd| match cmd.line().as_str() {
             "systemctl --user is-active hgl-ai-bridge.service" => Output::success("active"),

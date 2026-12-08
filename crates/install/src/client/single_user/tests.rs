@@ -173,7 +173,7 @@ async fn single_user_restart_and_reinstall_bootstrap_each_login_item_once() {
     for r in ROLES {
         let plist = f
             .sys
-            .read_to_string(&service::unit_path(f.sys.env(), r))
+            .read_to_string(&service::unit_path(&f.sys, r))
             .unwrap();
         assert!(plist.contains("/usr/bin/env") && plist.contains("<string>-i</string>"));
         assert!(plist.contains("--single-user") && !plist.contains("fixture-private"));
@@ -300,7 +300,7 @@ async fn single_user_refuses_competing_install_unavailable_profile_and_personal_
     f.jobs.revision.replace("different profile".into());
     assert!(f.install(false).await.is_err());
     assert!(f.jobs.started.borrow().is_empty());
-    assert!(!service::unit_path(f.sys.env(), Service::Bridge).exists());
+    assert!(!service::unit_path(&f.sys, Service::Bridge).exists());
     let root = state(&f.sys);
     assert_eq!(f.sys.mode(&root).unwrap(), 0o700);
     assert_eq!(f.sys.mode(&root.join("seat.nk")).unwrap(), 0o600);

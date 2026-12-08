@@ -29,7 +29,7 @@ fn identity(
     owner_uid: u32,
     console_uid: Option<u32>,
 ) -> Result<(String, u32), &'static str> {
-    let (user, _) = service::system_account(sys, s).ok_or("missing daemon UserName")?;
+    let (user, home) = service::system_account(sys, s).ok_or("missing daemon UserName")?;
     let actual = uid(sys, &user).ok_or("unknown daemon UID")?;
     if expected.is_some_and(|name| name != user) {
         return Err("unexpected daemon UserName");
@@ -51,7 +51,7 @@ fn identity(
                     return Err("daemon shares a UID with a server service");
                 }
             }
-            None if sys.exists(&service::system_unit_path(crate::Os::MacOs, server)) => {
+            None if sys.exists(&service::system_unit_path(sys, server)) => {
                 return Err("cannot verify server service UserName");
             }
             None => {}
@@ -77,6 +77,9 @@ fn identity(
     .and_then(|v| v.parse().ok());
     if live != Some(actual) {
         return Err("running process UID differs from the daemon UserName");
+    }
+    if home.is_some() && crate::system::home_of(sys, &user) != home {
+        return Err("registered home differs from the daemon HOME");
     }
     Ok((user, pid))
 }
@@ -507,12 +510,13 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
     }
     for id in gui_users {
         for s in [Service::Bridge, Service::Builder] {
-            if query(
-                sys,
-                Cmd::new("launchctl").args(["print", &format!("gui/{id}/{}", s.label())]),
-            )
-            .is_some()
-            {
+            if sys.env().install.namespaces().any(|ns| {
+                query(
+                    sys,
+                    Cmd::new("launchctl").args(["print", &format!("gui/{id}/{}", s.label_in(ns))]),
+                )
+                .is_some()
+            }) {
                 out.push(Check::fail(
                     format!("{} login agent", s.short()),
                     format!("loaded in GUI domain {id}"),
@@ -1011,6 +1015,57 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                     Err("daemon shares a UID with a server service"),
                     "{server:?} / {client:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn configured_role_home_must_match_the_account_database() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = Fake::new(d.path(), Os::MacOs);
+        f.env.install.service_namespace = "org.fixture.services".into();
+        f.env.install.macos_bridge.user = "_fixture_seat".into();
+        f.env.install.macos_bridge.home = "/Library/fixture-seat-home".into();
+        let account = f.env.install.macos_bridge.clone();
+        let label = Service::Bridge.label_in(&f.env.install.service_namespace);
+        f.present.borrow_mut().insert(service::daemon_path(&label));
+        for registered in [true, false] {
+            let home = account.home.display().to_string();
+            f.on(move |cmd| {
+                let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+                match (cmd.program.as_str(), args.as_slice()) {
+                    ("plutil", ["-extract", "UserName", .., p])
+                        if p.ends_with("org.fixture.services.bridge.plist") =>
+                    {
+                        Output::success("_fixture_seat")
+                    }
+                    ("plutil", ["-extract", "EnvironmentVariables.HOME", .., p])
+                        if p.ends_with("org.fixture.services.bridge.plist") =>
+                    {
+                        Output::success(&home)
+                    }
+                    ("id", ["-u", "_fixture_seat"]) => Output::success("520"),
+                    ("id", ["-Gn", "_fixture_seat"]) => Output::success("staff"),
+                    ("ps", ["-o", "uid=", "-p", "41"]) => Output::success("520"),
+                    ("dscl", [".", "-read", "/Users/_fixture_seat", "NFSHomeDirectory"]) => {
+                        let actual = if registered { &home } else { "/var/empty" };
+                        Output::success(format!("NFSHomeDirectory: {actual}"))
+                    }
+                    _ => Output::failure(1, ""),
+                }
+            });
+            let found = identity(
+                &f,
+                Service::Bridge,
+                "pid = 41",
+                Some(&account.user),
+                501,
+                Some(502),
+            );
+            if registered {
+                assert_eq!(found, Ok((account.user.clone(), 41)));
+            } else {
+                assert_eq!(found, Err("registered home differs from the daemon HOME"));
             }
         }
     }

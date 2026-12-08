@@ -127,6 +127,9 @@ impl World {
 
     fn checkout(&self, id: &str) -> Checkout {
         Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: id.into(),
             repo: "demo".into(),
@@ -651,6 +654,9 @@ time = "2m"
     .unwrap();
     let origin = w.origin.clone();
     let settings = Settings {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         clone_url: Arc::new(move |_| origin.clone()),
         toolchains: vec!["git".into()],
         heartbeat: Duration::from_secs(2),
@@ -1011,6 +1017,9 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     .unwrap();
     let origin = w.origin.clone();
     let settings = Settings {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         clone_url: Arc::new(move |_| origin.clone()),
         toolchains: vec!["git".into()],
         heartbeat: Duration::from_secs(1),
@@ -1389,6 +1398,9 @@ mod remote_takeover {
         ex.take_over(&Cancel::default()).unwrap();
         let ws = ex
             .prepare(&Checkout {
+                author: hgl_ai_config::install::InstallProfile::legacy()
+                    .builder_git
+                    .clone(),
                 train_base: Vec::new(),
                 id: "20261207-100000-000001".into(),
                 repo: "demo".into(),
@@ -2549,6 +2561,9 @@ time = "2m"
         .unwrap();
         let origin = w.origin.clone();
         let settings = Settings {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             clone_url: Arc::new(move |_| origin.clone()),
             toolchains: vec!["git".into()],
             heartbeat: Duration::from_secs(1),
@@ -2625,6 +2640,9 @@ time = "2m"
         .unwrap();
         let origin2 = w.origin.clone();
         let settings2 = Settings {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             clone_url: Arc::new(move |_| origin2.clone()),
             toolchains: vec!["git".into()],
             heartbeat: Duration::from_secs(1),

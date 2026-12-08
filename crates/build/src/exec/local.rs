@@ -558,11 +558,11 @@ impl Local {
     fn mac_mode(&self, ws: &Workspace) -> std::io::Result<MacStepMode> {
         let foreground = ws.job.is_none() && !self.require_seatbelt;
         let needs_profile = hgl_ai_seatbelt::needs_profile(self.require_seatbelt)?;
-        MacStepMode::select(
-            needs_profile,
-            foreground,
-            hgl_ai_seatbelt::is_console_developer,
-        )
+        MacStepMode::select(needs_profile, foreground, || {
+            let profile =
+                hgl_ai_config::install::InstallProfile::load().map_err(std::io::Error::other)?;
+            hgl_ai_seatbelt::is_console_developer(profile.namespaces())
+        })
     }
 
     /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
@@ -1166,6 +1166,10 @@ impl Executor for Local {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
         let roots = self.git_roots();
