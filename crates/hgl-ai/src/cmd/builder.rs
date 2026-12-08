@@ -479,7 +479,13 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 String,
                 Vec<BuilderMissingTools>,
             > = std::collections::BTreeMap::new();
-            for gap in preflight::active_tool_gaps_for_builders(&bus, &builders).await? {
+            for gap in preflight::active_tool_gaps_for_builders(
+                &bus,
+                &builders,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?
+            {
                 missing_by_builder
                     .entry(gap.builder.clone())
                     .or_default()

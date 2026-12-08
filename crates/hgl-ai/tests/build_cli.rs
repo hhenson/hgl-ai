@@ -425,6 +425,23 @@ fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
     ] {
         runtime.block_on(bus.builder_put(&record)).unwrap();
     }
+    let mut stale = builder("linux-stale", Platform::Linux, &[]);
+    stale.updated_at = "20261207T000000Z".into();
+    let mut retired = builder("linux-retired", Platform::Linux, &[]);
+    retired.state = "retired".into();
+    let mut expired = builder("linux-expired", Platform::Linux, &[]);
+    expired.power = hgl_ai_proto::Power::PresumedAsleep {
+        since: 1,
+        grace_until: 1,
+    };
+    let mut sleeping = builder("linux-sleeping", Platform::Linux, &["git"]);
+    sleeping.power = hgl_ai_proto::Power::Sleeping {
+        since: 1,
+        grace_until: chrono::Utc::now().timestamp() + 3600,
+    };
+    for record in [stale, retired, expired, sleeping] {
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+    }
 
     let recipe = hub.dir.0.join("tool-preflight.toml");
     std::fs::write(
@@ -470,6 +487,10 @@ needs = ["tool:node"]
     ] {
         assert!(error.contains(expected), "missing {expected:?}: {error}");
     }
+    for excluded in ["linux-stale", "linux-retired", "linux-expired"] {
+        assert!(!error.contains(excluded), "excluded {excluded:?}: {error}");
+    }
+    assert!(error.contains("linux-sleeping"), "{error}");
     assert!(
         runtime
             .block_on(bus.build_get("recipe.demo"))
@@ -478,11 +499,29 @@ needs = ["tool:node"]
         "a refused import must not activate the recipe"
     );
 
+    let reviewed = hub
+        .cmd(&["build", "recipe", "import", "--review", path])
+        .env("HGL_AI_SEAT", "reviewer")
+        .output()
+        .unwrap();
+    assert!(reviewed.status.success(), "{}", text(&reviewed));
+    assert_eq!(
+        String::from_utf8_lossy(&reviewed.stdout),
+        "review-recipe.demo revision 1\n"
+    );
+    assert!(
+        runtime
+            .block_on(bus.build_get("recipe.demo"))
+            .unwrap()
+            .is_none(),
+        "a review import must leave the active recipe untouched"
+    );
+
     let allowed = hub.run(&["build", "recipe", "import", "--allow-missing", path]);
     assert!(allowed.status.success(), "{}", text(&allowed));
     assert_eq!(
         String::from_utf8_lossy(&allowed.stdout),
-        "recipe.demo revision 1\n"
+        "recipe.demo revision 2\n"
     );
     let warning = String::from_utf8_lossy(&allowed.stderr);
     assert!(
@@ -499,6 +538,11 @@ needs = ["tool:node"]
         .collect();
     for (label, tool, install) in [
         ("linux-a", "nats-server", "sudo apt install nats-server"),
+        (
+            "linux-sleeping",
+            "nats-server",
+            "sudo apt install nats-server",
+        ),
         ("mac-a", "node", "brew install node"),
         ("win-a", "node", "choco install node"),
     ] {
@@ -508,6 +552,10 @@ needs = ["tool:node"]
         assert_eq!(gap["builder"], label);
         assert_eq!(gap["missing"][0]["name"], tool);
         assert_eq!(gap["missing"][0]["install"], install);
+    }
+    for excluded in ["linux-stale", "linux-retired", "linux-expired"] {
+        let record = records.iter().find(|r| r["label"] == excluded).unwrap();
+        assert!(record.get("missing_tools").is_none(), "{record}");
     }
     let human = hub.run(&["builder", "list"]);
     assert!(human.status.success(), "{}", text(&human));
@@ -528,6 +576,7 @@ needs = ["tool:node"]
         .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&doctor)));
     for (label, install) in [
         ("linux-a", "sudo apt install nats-server"),
+        ("linux-sleeping", "sudo apt install nats-server"),
         ("mac-a", "brew install node"),
         ("win-a", "choco install node"),
     ] {
@@ -544,9 +593,20 @@ needs = ["tool:node"]
         );
         assert_eq!(check["fix"], install);
     }
+    for excluded in ["linux-stale", "linux-retired", "linux-expired"] {
+        assert!(
+            !checks.iter().any(|check| {
+                check["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with(&format!("builder {excluded} ")))
+            }),
+            "excluded builder {excluded} has a doctor finding"
+        );
+    }
 
     for record in [
         builder("linux-a", Platform::Linux, &["git", "nats-server"]),
+        builder("linux-sleeping", Platform::Linux, &["git", "nats-server"]),
         builder("mac-a", Platform::Macos, &["git", "node"]),
         builder("win-a", Platform::Windows, &["git", "node"]),
     ] {
@@ -556,7 +616,7 @@ needs = ["tool:node"]
     assert!(provisioned.status.success(), "{}", text(&provisioned));
     assert_eq!(
         String::from_utf8_lossy(&provisioned.stdout),
-        "recipe.demo revision 2\n"
+        "recipe.demo revision 3\n"
     );
 }
 
@@ -3259,7 +3319,7 @@ mod recipe_activation_and_drift {
 
         let alpha_v1 = "repo = \"alpha\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
         let beta_v1 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
-        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\n";
+        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\nneeds = [\"tool:nats-server\"]\n";
         let alpha_override = "repo = \"alpha\"\n[[step]]\nname = \"override\"\nrun = \"true\"\n";
 
         let alpha_file = hub.dir.0.join("alpha.toml");
@@ -3355,13 +3415,51 @@ mod recipe_activation_and_drift {
         assert_eq!(parsed["recipes"][0]["status"], "different");
         assert_eq!(parsed["recipes"][0]["sources"][0]["head"], merge_sha);
 
-        // Activate changed recipes from merge_sha: imports only beta, leaves alpha override untouched.
-        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        // The CLI refuses before activation, then its explicit override imports only beta
+        // and leaves the alpha override untouched.
+        let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+        let record: BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label": "linux-a",
+            "inbox": "builder-linux-a",
+            "platform": "linux",
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 1,
+            "busy": 0,
+            "toolchains": {"git": "fixture version"},
+            "updated_at": hgl_ai_proto::utc_now_stamp()
+        }))
+        .unwrap();
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+        let refused = hub.run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        assert!(!refused.status.success(), "{}", text(&refused));
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("tool:nats-server"));
+        assert_eq!(
+            runtime
+                .block_on(bus.build_get("recipe.beta"))
+                .unwrap()
+                .unwrap()
+                .value,
+            beta_v1.as_bytes()
+        );
+
+        let o = hub.run(&[
+            "build",
+            "recipe",
+            "activate",
+            "hgl-ai",
+            merge_sha,
+            "--allow-missing",
+        ]);
         assert!(o.status.success(), "{}", text(&o));
         let act_out = String::from_utf8_lossy(&o.stdout);
         assert!(act_out.contains("recipe.beta revision "), "{act_out}");
         assert!(act_out.contains("22222222"), "{act_out}");
         assert!(!act_out.contains("recipe.alpha"), "{act_out}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("activated with --allow-missing"));
 
         // Beta now matches on main; alpha still holds its override.
         let o = hub.run(&["build", "recipe", "check", "beta"]);

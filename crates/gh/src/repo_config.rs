@@ -126,6 +126,15 @@ struct ActivationOptions {
     allow_missing: bool,
 }
 
+struct PendingConfig {
+    target_repo: String,
+    key: String,
+    bytes: Vec<u8>,
+    active_revision: u64,
+    unchanged_revision: Option<u64>,
+    missing: Vec<BuilderMissingTools>,
+}
+
 async fn activate_configs<F: Forge>(
     forge: &F,
     settings: &Settings,
@@ -137,8 +146,9 @@ async fn activate_configs<F: Forge>(
 ) -> Result<ActivationOutcome> {
     let mut parent = None;
     let mut last_main = None;
-    let mut imports = Vec::new();
-    let mut missing_tools = Vec::new();
+    let mut pending = Vec::new();
+    let mut builders = None;
+    let now = chrono::Utc::now().timestamp();
     let target_repos = target_repos(settings, bus, repo).await?;
     let configs = target_repos
         .into_iter()
@@ -186,9 +196,22 @@ async fn activate_configs<F: Forge>(
         }
         let text =
             std::str::from_utf8(&bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
-        let missing = match config.validate(&target_repo, text)? {
-            Some(recipe) => preflight::missing_tools(&recipe, &bus.builders().await?),
-            None => Vec::new(),
+        let unchanged_revision = active
+            .as_ref()
+            .filter(|entry| entry.value == bytes)
+            .map(|entry| entry.revision);
+        let validated = config.validate(&target_repo, text)?;
+        let missing = match (unchanged_revision, validated) {
+            // An already-active identical write is confirmation, including the landing
+            // retry after an operator's explicit --allow-missing activation.
+            (Some(_), _) => Vec::new(),
+            (None, Some(recipe)) => {
+                if builders.is_none() {
+                    builders = Some(bus.builders().await?);
+                }
+                preflight::missing_tools(&recipe, builders.as_ref().unwrap(), now)
+            }
+            (None, None) => Vec::new(),
         };
         if !missing.is_empty() && !options.allow_missing {
             return Err(invalid(format!(
@@ -196,31 +219,44 @@ async fn activate_configs<F: Forge>(
                 preflight::diagnostics(&missing)
             )));
         }
+        pending.push(PendingConfig {
+            target_repo,
+            key,
+            bytes,
+            active_revision: active.map_or(0, |entry| entry.revision),
+            unchanged_revision,
+            missing,
+        });
+    }
+
+    // Every changed recipe has passed preflight before the first KV write. Each write
+    // still uses the revision observed above, so a concurrent activation fails its CAS.
+    let mut imports = Vec::new();
+    let mut missing_tools = Vec::new();
+    for config in pending {
         if let Some(lock) = lock {
             lock.confirm("activating the landed repository configuration")
                 .await?;
         }
-        let revision = if let Some(entry) = active.as_ref().filter(|entry| entry.value == bytes) {
-            // A retry may find the write already durable. Verify the revision is
-            // still active before recording it as the result of this landing.
+        let revision = if let Some(revision) = config.unchanged_revision {
             if !bus
-                .build_get(&key)
+                .build_get(&config.key)
                 .await?
-                .is_some_and(|latest| latest.revision == entry.revision)
+                .is_some_and(|latest| latest.revision == revision)
             {
                 return Err(hgl_ai_bus::BusError::Conflict {
-                    key,
-                    expected: entry.revision,
+                    key: config.key,
+                    expected: revision,
                 }
                 .into());
             }
-            entry.revision
+            revision
         } else {
-            bus.build_update(&key, &bytes, active.map_or(0, |entry| entry.revision))
+            bus.build_update(&config.key, &config.bytes, config.active_revision)
                 .await?
         };
-        imports.push((target_repo, key, revision));
-        missing_tools.extend(missing);
+        imports.push((config.target_repo, config.key, revision));
+        missing_tools.extend(config.missing);
     }
     Ok(ActivationOutcome {
         main: last_main,
@@ -264,8 +300,9 @@ pub(crate) async fn activate<F: Forge>(
 /// Commit-scoped recipe activation for a landed `merge_sha` on `source_repo` (no `Release`
 /// config and no landing lock). Shares target-repo discovery, `first_parent` blob comparison,
 /// `config_main_head` / `superseded` guard, recipe validation, and CAS `bus.build_update`
-/// with [`activate`]. Missing builder tools fail before the write unless `allow_missing`;
-/// the override returns those gaps for the operator warning.
+/// with [`activate`]. Every changed pending recipe passes preflight before any write. Missing
+/// builder tools fail unless `allow_missing`; the override returns those gaps for the
+/// operator warning. Confirming identical active bytes does not re-gate a landing retry.
 pub async fn activate_recipes<F: Forge>(
     forge: &F,
     settings: &Settings,

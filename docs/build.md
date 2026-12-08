@@ -161,8 +161,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
   applicable step's `tool:` needs against every live builder's reported toolchains and name
   each missing tool, builder, step and platform install command (`apt`, `brew` or `choco`).
-  They refuse the hub write on a gap; the explicit `--allow-missing` override activates with a
-  warning. Review imports do not activate and need no override. `builder list` and `doctor`
+  Retired, stale awake and power-expired records do not block; sleeping lanes within grace
+  still count.
+  Every changed pending recipe is checked before the first write. They refuse on a gap;
+  the explicit `--allow-missing` override activates with a warning. Confirming identical active
+  bytes does not re-gate a landing retry after that override. Review imports do not activate and
+  need no override. `builder list` and `doctor`
   report tools missing for active recipes per builder. `hgl-ai build recipe check [REPO] [--json]`
   compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
   port (exiting `0` when all match and `1` on drift or missing files, naming the `main`

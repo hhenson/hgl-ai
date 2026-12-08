@@ -35,11 +35,30 @@ pub fn install_command(platform: Platform, tool: &str) -> String {
     }
 }
 
-/// Every `tool:` prerequisite of every applicable step, checked against every live builder.
-/// SDKs and placement are deliberately not part of this check.
-pub fn missing_tools(recipe: &Recipe, builders: &[BuilderRecord]) -> Vec<BuilderMissingTools> {
+/// A builder that can serve the recipe now: not retired, within its power grace, and with a
+/// fresh heartbeat when awake. Sleeping lanes remain eligible until their grace expires.
+fn live(builder: &BuilderRecord, now: i64) -> bool {
+    if builder.state == "retired" {
+        return false;
+    }
+    if let Some(end) = builder.power.grace_until() {
+        return now < end;
+    }
+    hgl_ai_proto::parse_stamp(&builder.updated_at).is_some_and(|updated| {
+        now.saturating_sub(updated.timestamp()) <= hgl_ai_bus::HOSTS_TTL.as_secs() as i64
+    })
+}
+
+/// Every `tool:` prerequisite of every applicable step, checked against every live builder
+/// at the caller's explicit timestamp. SDKs and placement are deliberately not part of it.
+pub fn missing_tools(
+    recipe: &Recipe,
+    builders: &[BuilderRecord],
+    now: i64,
+) -> Vec<BuilderMissingTools> {
     builders
         .iter()
+        .filter(|builder| live(builder, now))
         .filter_map(|builder| {
             let mut tools: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for step in recipe
@@ -117,6 +136,7 @@ pub fn diagnostics(gaps: &[BuilderMissingTools]) -> String {
 pub async fn active_tool_gaps_for_builders(
     bus: &Bus,
     builders: &[BuilderRecord],
+    now: i64,
 ) -> Result<Vec<BuilderMissingTools>, StoreError> {
     let mut gaps = Vec::new();
     for key in bus.build_keys("recipe.").await? {
@@ -127,7 +147,7 @@ pub async fn active_tool_gaps_for_builders(
             .map_err(|_| StoreError::Other(format!("{key} is not UTF-8")))?;
         let recipe = Recipe::parse(&text)
             .map_err(|_| StoreError::Other(format!("{key} is not a valid recipe")))?;
-        gaps.extend(missing_tools(&recipe, builders));
+        gaps.extend(missing_tools(&recipe, builders, now));
     }
     Ok(gaps)
 }
@@ -135,12 +155,18 @@ pub async fn active_tool_gaps_for_builders(
 /// Compare every active recipe with the current live-builder records.
 pub async fn active_tool_gaps(bus: &Bus) -> Result<Vec<BuilderMissingTools>, StoreError> {
     let builders = bus.builders().await?;
-    active_tool_gaps_for_builders(bus, &builders).await
+    active_tool_gaps_for_builders(bus, &builders, chrono::Utc::now().timestamp()).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn now() -> i64 {
+        hgl_ai_proto::parse_stamp("20261208T000000Z")
+            .unwrap()
+            .timestamp()
+    }
 
     fn builder(label: &str, platform: Platform, tools: &[&str]) -> BuilderRecord {
         serde_json::from_value(serde_json::json!({
@@ -193,7 +219,7 @@ needs = ["tool:node"]
             builder("win-a", Platform::Windows, &[]),
         ];
 
-        let gaps = missing_tools(&recipe, &builders);
+        let gaps = missing_tools(&recipe, &builders, now());
         assert_eq!(gaps.len(), 3);
         assert_eq!(gaps[0].builder, "linux-a");
         assert_eq!(gaps[0].missing[0].name, "nats-server");
@@ -216,6 +242,37 @@ needs = ["tool:node"]
         )
         .unwrap();
         let builders = vec![builder("mac-a", Platform::Macos, &[])];
-        assert!(missing_tools(&recipe, &builders).is_empty());
+        assert!(missing_tools(&recipe, &builders, now()).is_empty());
+    }
+
+    #[test]
+    fn stale_expired_and_retired_records_are_excluded_but_sleeping_lanes_count() {
+        let recipe = Recipe::parse(
+            "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\nplatforms = ['linux']\nneeds = ['tool:nats-server']\n",
+        )
+        .unwrap();
+        let fresh = builder("linux-fresh", Platform::Linux, &[]);
+        let mut stale = builder("linux-stale", Platform::Linux, &[]);
+        stale.updated_at = "20261207T235700Z".into();
+        let mut retired = builder("linux-retired", Platform::Linux, &[]);
+        retired.state = "retired".into();
+        let mut expired = builder("linux-expired", Platform::Linux, &[]);
+        expired.power = hgl_ai_proto::Power::PresumedAsleep {
+            since: now() - 1000,
+            grace_until: now() - 1,
+        };
+        let mut sleeping = builder("linux-sleeping", Platform::Linux, &[]);
+        sleeping.power = hgl_ai_proto::Power::Sleeping {
+            since: now() - 1000,
+            grace_until: now() + 60,
+        };
+
+        let gaps = missing_tools(&recipe, &[fresh, stale, retired, expired, sleeping], now());
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| gap.builder.as_str())
+                .collect::<Vec<_>>(),
+            ["linux-fresh", "linux-sleeping"]
+        );
     }
 }

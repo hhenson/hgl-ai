@@ -1940,7 +1940,11 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 Vec::new()
             } else {
                 let proposed = Recipe::parse(&text)?;
-                let missing = preflight::missing_tools(&proposed, &bus.builders().await?);
+                let missing = preflight::missing_tools(
+                    &proposed,
+                    &bus.builders().await?,
+                    chrono::Utc::now().timestamp(),
+                );
                 if !missing.is_empty() && !allow_missing {
                     bail!(
                         "recipe {} was not activated; missing builder tools:\n{}\ninstall the missing tools or rerun with --allow-missing",
