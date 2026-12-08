@@ -97,7 +97,8 @@ pub(super) fn scripted_seat(
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
     // Use only the test's shared state and canned CLI output, including when the
     // developer running the suite has no service account or runtime logins.
-    let mode = if hgl_ai_seatbelt::is_console_developer()? {
+    let profile = hgl_ai_config::install::InstallProfile::load().map_err(std::io::Error::other)?;
+    let mode = if hgl_ai_seatbelt::is_console_developer(profile.namespaces())? {
         Mode::SingleUser
     } else {
         Mode::MultiUser

@@ -46,6 +46,9 @@ fn origin(root: &Path) -> String {
 
 fn settings(origin: String, verdict_write_denial: Option<String>) -> Settings {
     Settings {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         clone_url: Arc::new(move |_| origin.clone()),
         toolchains: vec!["git".into()],
         heartbeat: Duration::from_millis(300),

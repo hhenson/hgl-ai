@@ -14,6 +14,7 @@ pub mod fleet;
 pub mod forge;
 pub mod forge_install;
 pub mod github;
+pub mod install;
 pub mod lan;
 pub mod network;
 pub mod release;

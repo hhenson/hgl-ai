@@ -31,8 +31,9 @@ check_home_owner() {
 }
 check_account() {
     name=$1 home=$2
+    check_home_parent "$home"
     if ! id -u "$name" >/dev/null 2>&1; then
-        [ "$home" = "/Library/$name" ] && [ ! -e "$home" ] && [ ! -L "$home" ] ||
+        [ ! -e "$home" ] && [ ! -L "$home" ] ||
             fail "unexpected home for new account $name"
         return
     fi
@@ -42,12 +43,12 @@ check_account() {
     groups=$(id -Gn "$name")
     [ -n "$groups" ] || fail "cannot verify groups for $name"
     case " $groups " in *" admin "*) fail "$name is an admin";; esac
-    for svc in hub coord console slack; do
-        plist=/Library/LaunchDaemons/io.github.hhenson.hgl-ai.$svc.plist
+    for label in $server_labels; do
+        plist=$(plist_path "$label")
         if [ -e "$plist" ]; then
             server=$(plutil -extract UserName raw -o - "$plist")
             server_uid=$(id -u "$server")
-            [ "$uid" != "$server_uid" ] || fail "$name runs the $svc service"
+            [ "$uid" != "$server_uid" ] || fail "$name runs the ${label##*.} service"
         fi
     done
     registered=$(dscl . -read "/Users/$name" NFSHomeDirectory)
@@ -55,7 +56,7 @@ check_account() {
     if [ -e "$home" ]; then
         check_home_owner "$name" "$home"
     else
-        [ "$home" = "/Library/$name" ] && [ ! -L "$home" ] || fail "missing role home"
+        [ ! -L "$home" ] || fail "missing role home"
     fi
     sudo -u "$name" /bin/sh -c '[ ! -r "$1" ] && [ ! -x "$1" ]' sh "$owner_home" ||
         fail 'as the owner, run chmod 700 "$HOME" and check its ACLs'
@@ -65,18 +66,6 @@ separate_accounts() {
     if first=$(id -u "$1" 2>/dev/null) && second=$(id -u "$2" 2>/dev/null); then
         [ "$first" != "$second" ] || fail 'use separate seat and builder UIDs'
     fi
-}
-
-# `sysadminctl -roleAccount` refuses a role account without a UID in 450-499
-# (hgl-ai#1252). Given the account list, print the first free UID, or nothing.
-free_role_uid() {
-    printf '%s\n' "$1" | awk '
-        $2 >= 450 && $2 <= 499 { used[$2] = 1 }
-        END {
-            for (uid = 450; uid <= 499; uid++)
-                if (!used[uid]) { print uid; exit }
-            exit 1
-        }'
 }
 
 create_account() {
@@ -107,12 +96,6 @@ prepare_home() {
     sudo -u "$name" chmod 0700 "$home"
 }
 
-loaded() {
-    if sudo launchctl print "$1" >/dev/null 2>&1; then return 0; else status=$?; fi
-    # launchctl's missing service/domain (including an offline GUI session).
-    case "$status" in 3|113|125) return 1;; *) fail "cannot inspect $1 (exit $status)";; esac
-}
-
 unload() {
     target=$1
     if loaded "$target"; then
@@ -128,8 +111,7 @@ unload() {
 }
 
 retire_agents() {
-    for svc in bridge builder; do
-        label=io.github.hhenson.hgl-ai.$svc
+    for label in $agent_labels; do
         # Remove the login item as its owner, even if the GUI session is offline.
         unload "gui/$(id -u)/$label"
         rm -f "$owner_home/Library/LaunchAgents/$label.plist"

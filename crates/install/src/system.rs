@@ -1,5 +1,5 @@
 //! The server side as its own OS user (docs/install.md): the hub, coordinator and console
-//! run as a dedicated user (default `hgl-ai`, `_hgl-ai` on macOS) from system units or
+//! run as a dedicated user from system units or
 //! launch daemons, with their configuration, credentials and data in that user's home;
 //! the client side (bridge, agent CLIs) stays the owner's.
 //!
@@ -16,23 +16,6 @@ use crate::env::Os;
 use crate::service::{self, Service, Spec};
 use crate::sys::{Cmd, System, shell_quote};
 use crate::{Result, io_at, load_config, other, save_config};
-
-/// The server user's name.
-pub fn default_user(os: Os) -> &'static str {
-    match os {
-        Os::Linux => "hgl-ai",
-        // Role accounts on macOS start with an underscore.
-        Os::MacOs => "_hgl-ai",
-    }
-}
-
-/// The server user's home: everything of the server side lives under it.
-pub fn default_home(os: Os) -> PathBuf {
-    match os {
-        Os::Linux => PathBuf::from("/var/lib/hgl-ai"),
-        Os::MacOs => PathBuf::from("/Library/hgl-ai"),
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct SystemOpts {
@@ -94,11 +77,20 @@ pub fn hub_endpoint(hub: &hgl_ai_config::Hub) -> Option<(String, u16)> {
 }
 
 pub fn previous(sys: &dyn System) -> Previous {
+    let installed = || {
+        service::system_account(sys, Service::Hub)
+            .map(|(user, home)| Previous {
+                user: Some(user),
+                home: home.map(|p| p.display().to_string()),
+                ..Previous::default()
+            })
+            .unwrap_or_default()
+    };
     let Ok(Some(cfg)) = load_config(sys, sys.env()) else {
-        return Previous::default();
+        return installed();
     };
     let Some(su) = cfg.server_user else {
-        return Previous::default();
+        return installed();
     };
     let addr = hub_endpoint(&cfg.hub);
     let slack = slack_enabled(sys, &su);
@@ -469,6 +461,58 @@ fn wait_port(sys: &dyn System, host: &str, port: u16, wait: Duration) -> bool {
     }
 }
 
+fn macos_server_account(root: &mut Root<'_>, user: &str, home: &str, exists: bool) -> Result<()> {
+    let adopt = exists
+        && service::system_account(root.sys, Service::Hub)
+            .is_some_and(|(name, path)| name == user && path.as_deref() == Some(Path::new(home)));
+    let script = concat!(
+        "set -eu\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n",
+        "fail() { echo \"hgl-ai: $*\" >&2; exit 1; }\n",
+        include_str!("macos-account.sh"),
+        r#"
+user=$1 home=$2 allow_adoption=$3
+check_home_parent "$home"
+if id -u "$user" >/dev/null 2>&1; then
+    uid=$(id -u "$user")
+    [ "$uid" != 0 ] || fail "server account has UID 0"
+    groups=$(id -Gn "$user")
+    case " $groups " in *" admin "*) fail "$user is an admin";; esac
+    registered=$(dscl . -read "/Users/$user" NFSHomeDirectory)
+    if [ "$registered" != "NFSHomeDirectory: $home" ]; then
+        [ "$allow_adoption" = yes ] && [ "$registered" = "NFSHomeDirectory: /var/empty" ] ||
+            fail "registered server home differs from $home"
+        dscl . -create "/Users/$user" NFSHomeDirectory "$home"
+    fi
+else
+    [ ! -e "$home" ] && [ ! -L "$home" ] || fail "home already exists for new account"
+    users=$(dscl . -list /Users UniqueID)
+    uid=$(free_role_uid "$users") || fail "no free UID in 450-499 for role account $user"
+    sysadminctl -addUser "$user" -roleAccount -UID "$uid" -home "$home" -shell /usr/bin/false
+    [ "$(id -u "$user")" = "$uid" ] || fail "could not create $user"
+    dscl . -create "/Users/$user" NFSHomeDirectory "$home"
+    dscl . -create "/Users/$user" IsHidden 1
+fi
+[ "$(dscl . -read "/Users/$user" NFSHomeDirectory)" = "NFSHomeDirectory: $home" ] ||
+    fail "could not register home for $user"
+if [ -e "$home" ] || [ -L "$home" ]; then
+    [ -d "$home" ] && [ ! -L "$home" ] && [ "$(stat -f %u "$home")" = "$uid" ] ||
+        fail "unexpected home owner or type for $user"
+fi
+"#
+    );
+    root.step(
+        &format!("verify or create the server account {user} and register its home"),
+        Cmd::new("/bin/sh").args([
+            "-c",
+            script,
+            "sh",
+            user,
+            home,
+            if adopt { "yes" } else { "no" },
+        ]),
+    )
+}
+
 /// Install the server side as `o.user`. Returns the script when printing only.
 pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     if o.slack && !o.console {
@@ -480,6 +524,36 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         home: o.home.clone(),
     };
     let user = o.user.as_str();
+    if !hgl_ai_config::install::account_name(user)
+        || user == "root"
+        || !hgl_ai_config::install::account_home(&layout.home)
+    {
+        return Err(other(
+            "use a dedicated server account and an absolute server home",
+        ));
+    }
+    let _lock = if os == Os::MacOs && !o.print_only {
+        Some(
+            sys.macos_client_install_lock()
+                .map_err(|e| other(format!("cannot lock macOS service installation: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let labels = if os == Os::MacOs {
+        [
+            Service::Hub,
+            Service::Coord,
+            Service::Console,
+            Service::Slack,
+            Service::Scheduler,
+        ]
+        .into_iter()
+        .map(|s| Ok((s, service::checked_launchd_label(sys, s, true)?)))
+        .collect::<Result<std::collections::BTreeMap<_, _>>>()?
+    } else {
+        Default::default()
+    };
     let owner = sys
         .query(&Cmd::new("id").arg("-un"))
         .map(|o| o.stdout.trim().to_string())
@@ -510,27 +584,18 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         .query(&Cmd::new("id").args(["-u", user]))
         .is_ok_and(|r| r.ok());
     let home = layout.home.display().to_string();
-    if !exists {
-        let cmd = match os {
-            Os::Linux => Cmd::new("useradd").args([
-                "--system",
-                "--user-group",
-                "--home-dir",
-                &home,
-                "--shell",
-                "/usr/sbin/nologin",
-                user,
-            ]),
-            Os::MacOs => Cmd::new("sysadminctl").args([
-                "-addUser",
-                user,
-                "-roleAccount",
-                "-home",
-                &home,
-                "-shell",
-                "/usr/bin/false",
-            ]),
-        };
+    if os == Os::MacOs {
+        macos_server_account(&mut root, user, &home, exists)?;
+    } else if !exists {
+        let cmd = Cmd::new("useradd").args([
+            "--system",
+            "--user-group",
+            "--home-dir",
+            &home,
+            "--shell",
+            "/usr/sbin/nologin",
+            user,
+        ]);
         root.step(&format!("create the server user {user}"), cmd)?;
     }
     let owner_of = match os {
@@ -662,15 +727,21 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
                 service::render_systemd_system(&spec, user, &unit_group, &layout.home),
                 spec.service.unit(),
             ),
-            Os::MacOs => (
-                service::render_launchd_daemon(&spec, user, &layout.home),
-                format!("{}.plist", spec.service.label()),
-            ),
+            Os::MacOs => {
+                let label = &labels[&spec.service];
+                (
+                    service::render_launchd_daemon_as(&spec, label, user, &layout.home),
+                    format!("{label}.plist"),
+                )
+            }
         };
         let staged = stage.join(&name);
         sys.write(&staged, text.as_bytes(), 0o644)
             .map_err(io_at(&staged))?;
-        let dest = service::system_unit_path(os, spec.service);
+        let dest = match os {
+            Os::Linux => service::system_unit_path(sys, spec.service),
+            Os::MacOs => service::daemon_path(&labels[&spec.service]),
+        };
         root.step(
             &format!("the {} service", spec.service.short()),
             Cmd::new("install").args([
@@ -695,28 +766,34 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
                 )
             }
             Os::MacOs => {
-                let plist = service::system_unit_path(os, s).display().to_string();
-                // A loaded daemon keeps its old plist, and `bootstrap` refuses it.
-                if matches!(
+                let label = &labels[&s];
+                let plist = service::daemon_path(label);
+                let target = format!("system/{label}");
+                if o.print_only {
+                    // The saved plan may be reapplied after the service is loaded.
+                    root.script.push(format!(
+                        "if loaded {target}; then sudo launchctl bootout {target}; fi"
+                    ));
+                } else if matches!(
                     service::system_state(sys, s),
                     service::State::Running | service::State::Stopped
                 ) {
                     root.step(
-                        &format!("unload {} to load its new plist", s.label()),
-                        Cmd::new("launchctl").args(["bootout", &format!("system/{}", s.label())]),
+                        &format!("unload {label} to load its new plist"),
+                        Cmd::new("launchctl").args(["bootout", &target]),
                     )?;
                 }
                 root.step(
-                    &format!("load {}", s.label()),
-                    Cmd::new("launchctl").args(["bootstrap", "system", &plist]),
+                    &format!("load {label}"),
+                    Cmd::new("launchctl").args([
+                        "bootstrap",
+                        "system",
+                        &plist.display().to_string(),
+                    ]),
                 )?;
                 root.step(
-                    &format!("start {}", s.label()),
-                    Cmd::new("launchctl").args([
-                        "kickstart",
-                        "-k",
-                        &format!("system/{}", s.label()),
-                    ]),
+                    &format!("start {label}"),
+                    Cmd::new("launchctl").args(["kickstart", "-k", &target]),
                 )
             }
         }
@@ -854,7 +931,19 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     };
     if o.print_only {
         root.note(&format!("next, {who}: {next}"));
-        return Ok(Some(root.script.join("\n")));
+        let steps = root.script.join("\n");
+        if os == Os::MacOs {
+            let lock = crate::client::macos::LOCK;
+            let launchd = include_str!("macos-launchd.sh");
+            let mut check = String::new();
+            for (service, label) in labels {
+                crate::client::macos::verify_namespace(&mut check, sys, service, &label);
+            }
+            return Ok(Some(format!(
+                "#!/bin/sh\n{lock}\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\nexport PATH\nfail() {{ echo \"hgl-ai: $*\" >&2; exit 1; }}\n{launchd}\n{check}{steps}\nHGL_CLIENT_INSTALL"
+            )));
+        }
+        return Ok(Some(steps));
     }
     // The client's configuration names the server user, for `server status` and `doctor`.
     let mut cfg =
@@ -948,6 +1037,9 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
         svcs.reverse();
     }
     for s in svcs {
+        if sys.env().os == Os::MacOs {
+            service::checked_launchd_label(sys, s, true)?;
+        }
         let state = service::system_state(sys, s);
         if state == service::State::NotInstalled
             || (state == service::State::Unloaded && verb == "stop")
@@ -956,12 +1048,13 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
         }
         let cmd = match sys.env().os {
             Os::Linux => Cmd::new("systemctl").args([verb, &s.unit()]),
-            Os::MacOs if verb == "stop" => {
-                Cmd::new("launchctl").args(["bootout", &format!("system/{}", s.label())])
-            }
+            Os::MacOs if verb == "stop" => Cmd::new("launchctl").args([
+                "bootout",
+                &format!("system/{}", service::daemon_label(sys, s)),
+            ]),
             Os::MacOs => {
                 if state == service::State::Unloaded {
-                    let plist = service::system_unit_path(Os::MacOs, s);
+                    let plist = service::system_unit_path(sys, s);
                     root.step(
                         &format!("load {}", s.short()),
                         Cmd::new("launchctl").args([
@@ -971,7 +1064,10 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
                         ]),
                     )?;
                 }
-                Cmd::new("launchctl").args(["kickstart", &format!("system/{}", s.label())])
+                Cmd::new("launchctl").args([
+                    "kickstart",
+                    &format!("system/{}", service::daemon_label(sys, s)),
+                ])
             }
         };
         root.step(&format!("{verb} {}", s.short()), cmd)?;
@@ -1016,7 +1112,10 @@ pub fn uninstall(
     ];
     let mut failed = Vec::new();
     for s in services {
-        let path = service::system_unit_path(os, s).display().to_string();
+        if os == Os::MacOs {
+            service::checked_launchd_label(sys, s, true)?;
+        }
+        let path = service::system_unit_path(sys, s).display().to_string();
         match os {
             Os::Linux => {
                 if s == Service::Slack && !sys.exists(Path::new(&path)) {
@@ -1040,9 +1139,11 @@ pub fn uninstall(
                 let bootout = (state != service::State::Unloaded)
                     .then(|| {
                         root.attempt(
-                            &format!("stop {}", s.label()),
-                            Cmd::new("launchctl")
-                                .args(["bootout", &format!("system/{}", s.label())]),
+                            &format!("stop {}", service::daemon_label(sys, s)),
+                            Cmd::new("launchctl").args([
+                                "bootout",
+                                &format!("system/{}", service::daemon_label(sys, s)),
+                            ]),
                         )
                     })
                     .transpose()?;
@@ -1073,8 +1174,8 @@ pub fn uninstall(
             .into_iter()
             .filter(|s| daemon_loaded(sys, *s))
             .map(|s| match failed.iter().find(|(f, _)| *f == s) {
-                Some((_, e)) => format!("{}: {e}", s.label()),
-                None => format!("{}: loaded", s.label()),
+                Some((_, e)) => format!("{}: {e}", service::daemon_label(sys, s)),
+                None => format!("{}: loaded", service::daemon_label(sys, s)),
             })
             .collect();
         if !still.is_empty() {
@@ -2052,7 +2153,7 @@ mod tests {
         for s in [Service::Hub, Service::Coord, Service::Console] {
             f.present
                 .borrow_mut()
-                .insert(service::system_unit_path(Os::MacOs, s));
+                .insert(service::system_unit_path(&f, s));
         }
         let state = Rc::new(RefCell::new(Launchd {
             loaded: [HUB, COORD, CONSOLE].map(String::from).into(),
@@ -2438,9 +2539,7 @@ mod tests {
         o.user = "_hgl-ai".into();
         o.home = PathBuf::from("/Library/hgl-ai");
         let script = install(&f, &o).unwrap().unwrap();
-        assert!(
-            script.contains("sudo sysadminctl -addUser _hgl-ai -roleAccount -home /Library/hgl-ai")
-        );
+        assert!(script.contains("sysadminctl -addUser") && script.contains("NFSHomeDirectory"));
         assert!(script.contains("/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist"));
         assert!(script.contains("sudo launchctl bootstrap system"));
         assert!(script.contains("# next, as yourself: hgl-ai client install"));
@@ -2471,13 +2570,15 @@ mod tests {
         let dir = script
             .find("sudo install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai\n")
             .expect(&script);
-        assert!(dir < script.find("LaunchDaemons").unwrap(), "{script}");
+        let hub = script
+            .find("/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist")
+            .unwrap();
+        assert!(dir < hub, "{script}");
     }
 
-    /// A reinstall over loaded daemons (the upgrade from hgl-ai#63) unloads each before
-    /// loading its new plist; a first install has nothing to unload.
+    /// A printed script checks for a loaded daemon when applied, including on reuse.
     #[test]
-    fn macos_reinstall_unloads_the_loaded_daemons() {
+    fn macos_printed_install_checks_for_loaded_daemons_when_applied() {
         let d = tempfile::tempdir().unwrap();
         let mut o = opts(true);
         o.user = "_hgl-ai".into();
@@ -2489,7 +2590,7 @@ mod tests {
             if present {
                 f.present
                     .borrow_mut()
-                    .insert(service::system_unit_path(Os::MacOs, Service::Hub));
+                    .insert(service::system_unit_path(&f, Service::Hub));
             }
             if !loaded {
                 f.on(|c| match c.args.first().map(String::as_str) {
@@ -2499,15 +2600,12 @@ mod tests {
                 });
             }
             let script = install(&f, &o).unwrap().unwrap();
-            let out = "sudo launchctl bootout system/io.github.hhenson.hgl-ai.hub\n";
+            let out = "if loaded system/io.github.hhenson.hgl-ai.hub; then sudo launchctl bootout system/io.github.hhenson.hgl-ai.hub; fi";
             let load = "sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist";
-            match script.find(out) {
-                Some(i) => {
-                    assert!(loaded, "{script}");
-                    assert!(i < script.find(load).unwrap(), "{script}");
-                }
-                None => assert!(!loaded, "{script}"),
-            }
+            assert!(
+                script.find(out).unwrap() < script.find(load).unwrap(),
+                "{script}"
+            );
         }
     }
 }

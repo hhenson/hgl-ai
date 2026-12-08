@@ -110,7 +110,7 @@ struct InstallArgs {
     /// macOS login-session client. Supply --builder-token-file to install its builder.
     #[arg(long, conflicts_with_all = ["client_user", "builder_user", "builder_runtime", "print_root_steps", "linger", "work_root"])]
     single_user: bool,
-    /// macOS bridge and seat account (default _hgl-bot).
+    /// macOS bridge and seat account (default from the install profile).
     #[arg(long)]
     client_user: Option<String>,
     /// Add a Linux Podman builder beside the native service.
@@ -191,7 +191,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             } else if real.env().os == Os::MacOs
                 && [Service::Bridge, Service::Builder]
                     .into_iter()
-                    .any(|s| real.exists(&service::system_unit_path(Os::MacOs, s)))
+                    .any(|s| real.exists(&service::system_unit_path(&real, s)))
             {
                 client::macos::uninstall(&real, purge, dry_run).map_err(lift)?;
             } else {

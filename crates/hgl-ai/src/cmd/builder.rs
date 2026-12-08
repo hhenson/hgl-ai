@@ -279,8 +279,8 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         let journal = hgl_ai_install::service::daemon_pair::journal_path();
         if retired_daemon(*slot, &journal) {
             tracing::info!(
-                "this builder daemon ({}) was handed over from; the other one serves",
-                hgl_ai_install::service::daemon_pair::label(*slot)
+                "this builder daemon (slot {}) was handed over from; the other one serves",
+                slot.letter()
             );
             return Ok(EXIT_OK);
         }
@@ -408,6 +408,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 None
             };
             let settings = Settings {
+                author: hgl_ai_config::install::InstallProfile::load()?.builder_git,
                 clone_url: Arc::new(move |r: &str| configured_clone_url(&config, r)),
                 toolchains: cfg.builder.toolchains.clone(),
                 heartbeat: service::HEARTBEAT,

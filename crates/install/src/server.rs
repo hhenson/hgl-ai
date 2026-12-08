@@ -519,7 +519,7 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
             );
         }
     }
-    if creds.client_changed && sys.exists(&service::unit_path(env, Service::Bridge)) {
+    if creds.client_changed && sys.exists(&service::unit_path(sys, Service::Bridge)) {
         service::restart(sys, Service::Bridge)?;
         done(sys, "service: bridge restarted with the new credential");
     }
@@ -893,7 +893,7 @@ pub fn user_list(sys: &dyn System) -> Result<Vec<users::User>> {
 fn service_name(sys: &dyn System, s: Service) -> String {
     match sys.env().os {
         crate::Os::Linux => s.unit(),
-        crate::Os::MacOs => s.label(),
+        crate::Os::MacOs => service::launchd_label(sys, s, false),
     }
 }
 
@@ -906,7 +906,7 @@ fn installed(sys: &dyn System) -> Vec<Service> {
         Service::Console,
     ]
     .into_iter()
-    .filter(|&s| sys.exists(&service::unit_path(sys.env(), s)))
+    .filter(|&s| sys.exists(&service::unit_path(sys, s)))
     .collect()
 }
 
@@ -982,7 +982,7 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         Service::Scheduler,
         Service::Hub,
     ] {
-        if sys.exists(&service::unit_path(env, s)) {
+        if sys.exists(&service::unit_path(sys, s)) {
             service::uninstall(sys, s)?;
             sys.say(&format!("{}: removed", s.short()));
         }
@@ -1399,7 +1399,7 @@ mod tests {
 
             // The root step of the install wrote the system unit; the hub runs.
             f.system_files.borrow_mut().insert(
-                service::system_unit_path(os, Service::Hub),
+                service::system_unit_path(&f, Service::Hub),
                 "written by the root step".into(),
             );
             std::fs::write(crate::nats::pid_path(&store), "4242\n").unwrap();
@@ -1510,7 +1510,7 @@ mod tests {
         let data = f.env.home.join(".local/share/hgl-ai");
         let conf = data.join("nats.conf");
         f.system_files.borrow_mut().insert(
-            service::system_unit_path(Os::Linux, Service::Hub),
+            service::system_unit_path(&f, Service::Hub),
             "written by the root step".into(),
         );
         // A directory where the pid file should be: it exists and cannot be read.

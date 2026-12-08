@@ -28,6 +28,69 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_merge_uses_builder_author_even_with_release_identity_in_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = tmp.path();
+    git(seed, &["init", "--quiet", "-b", "main"]);
+    git(
+        seed,
+        &["commit", "--quiet", "--allow-empty", "-m", "common"],
+    );
+    git(seed, &["checkout", "--quiet", "-b", "change"]);
+    std::fs::write(seed.join("change"), "head").unwrap();
+    git(seed, &["add", "change"]);
+    git(seed, &["commit", "--quiet", "-m", "change"]);
+    let head = git(seed, &["rev-parse", "HEAD"]);
+    git(seed, &["checkout", "--quiet", "main"]);
+    std::fs::write(seed.join("base"), "base").unwrap();
+    git(seed, &["add", "base"]);
+    git(seed, &["commit", "--quiet", "-m", "base"]);
+    let local = hgl_ai_config::CommitIdentity {
+        name: "Fixture Builder".into(),
+        email: "build@local.test".into(),
+    };
+    let release = hgl_ai_config::CommitIdentity {
+        name: "Public Release".into(),
+        email: "release@public.test".into(),
+    };
+    let ex = Local::new(
+        seed.join("builder"),
+        BTreeMap::new(),
+        Git {
+            env: release
+                .git_author_env()
+                .map(|(key, value)| (key.into(), value.into()))
+                .into(),
+            ..Git::default()
+        },
+    );
+    let ws = ex
+        .prepare(&Checkout {
+            author: local,
+            train_base: vec![],
+            id: "20261208-120000-000001".into(),
+            repo: "demo".into(),
+            url: seed.display().to_string(),
+            head,
+            base: Some("main".into()),
+            issue: 0,
+            shell: false,
+            slot: None,
+            worktree: None,
+        })
+        .unwrap();
+    assert_eq!(
+        git(
+            Path::new(&ws.src),
+            &["show", "-s", "--format=%an <%ae>%n%cn <%ce>", "HEAD"]
+        ),
+        "Fixture Builder <build@local.test>\nFixture Builder <build@local.test>",
+    );
+    ex.cleanup(&ws).unwrap();
+}
+
 /// Carbon's finding 6 on #12: concurrent checkouts and removals on one bare clone.
 #[test]
 fn concurrent_checkouts_share_a_clone() {
@@ -55,6 +118,9 @@ fn concurrent_checkouts_share_a_clone() {
                 let (ex, head, url) = (ex.clone(), head.clone(), bare.display().to_string());
                 std::thread::spawn(move || {
                     let c = Checkout {
+                        author: hgl_ai_config::install::InstallProfile::legacy()
+                            .builder_git
+                            .clone(),
                         train_base: Vec::new(),
                         id: format!("20261127-12000{round}-00000{i}"),
                         repo: "demo".into(),
@@ -100,6 +166,9 @@ fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
     let head = git(&seed, &["rev-parse", "HEAD"]);
     let ex = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
     let checkout = |id: &str| Checkout {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         train_base: Vec::new(),
         id: id.into(),
         repo: "demo".into(),
@@ -1033,6 +1102,9 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         conn,
     );
     let checkout = Checkout {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         train_base: Vec::new(),
         id: "fixture".into(),
         repo: "demo".into(),

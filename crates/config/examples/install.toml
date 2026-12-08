@@ -1,0 +1,29 @@
+# Install as /etc/hgl-ai/install.toml, owned by root and readable by the service accounts.
+# These values preserve names used before install profiles were introduced.
+service_namespace = "io.github.hhenson.hgl-ai"
+previous_service_namespaces = []
+lander_user = "hgl-lander"
+
+[linux_server]
+user = "hgl-ai"
+home = "/var/lib/hgl-ai"
+
+[macos_server]
+user = "_hgl-ai"
+home = "/Library/hgl-ai"
+
+[macos_bridge]
+user = "_hgl-bot"
+home = "/Library/_hgl-bot"
+
+[macos_builder]
+user = "_hgl-build"
+home = "/Library/_hgl-build"
+
+[bridge_git]
+name = "hgl-ai bridge"
+email = "bridge@hgl-ai.invalid"
+
+[builder_git]
+name = "hgl-ai builder"
+email = "builder@hgl-ai.invalid"
