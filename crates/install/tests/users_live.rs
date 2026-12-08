@@ -1229,6 +1229,10 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
 /// in some stream. Absent only when the stream answers "no message found": any other
 /// error fails the test, so a denial proof cannot pass on a failed read.
 async fn stored(admin: &jetstream::Context, subject: &str) -> bool {
+    last_stored_sequence(admin, subject).await.is_some()
+}
+
+async fn last_stored_sequence(admin: &jetstream::Context, subject: &str) -> Option<u64> {
     use async_nats::jetstream::stream::LastRawMessageErrorKind;
     let name = admin
         .stream_by_subject(subject)
@@ -1236,8 +1240,8 @@ async fn stored(admin: &jetstream::Context, subject: &str) -> bool {
         .unwrap_or_else(|e| panic!("no stream holds {subject}: {e}"));
     let stream = admin.get_stream(&name).await.unwrap();
     match stream.get_last_raw_message_by_subject(subject).await {
-        Ok(_) => true,
-        Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => false,
+        Ok(message) => Some(message.sequence),
+        Err(e) if e.kind() == LastRawMessageErrorKind::NoMessageFound => None,
         Err(e) => panic!("reading {subject} back from {name}: {e}"),
     }
 }
