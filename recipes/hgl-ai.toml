@@ -112,6 +112,27 @@ parser = "lines"
 needs = ["tool:python3", "tool:cargo"]
 
 [[step]]
+name = "role-image-sources"
+# Classify the pinned base image's deb822 sources before any apt operation.
+run = """
+if [ -f recipes/hgl-ai.toml ] &&
+  ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']role-image-sources["'"'"']' recipes/hgl-ai.toml &&
+  ! grep -Fq 'check-base-sources' containers/build.py 2>/dev/null; then
+  echo 'skipped: no role-image-sources check in this checkout'
+else
+  set -- python3
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
+  "$@" -B containers/build.py check-base-sources
+fi
+"""
+platforms = ["linux"]
+paths = ["containers/**", "examples/artifact-sources.toml", "ci/with-python.sh", "recipes/hgl-ai.toml"]
+memcap_gb = 4
+time = "5m"
+parser = "lines"
+needs = ["tool:python3", "tool:podman"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]

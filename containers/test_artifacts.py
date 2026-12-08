@@ -16,6 +16,41 @@ HERE = Path(__file__).resolve().parent
 
 
 class ArtifactTest(unittest.TestCase):
+    def test_role_image_sources_recipe_compatibility(self):
+        recipe = tomllib.loads((HERE.parent / "recipes/hgl-ai.toml").read_text())
+        sources = next(step for step in recipe["step"] if step["name"] == "role-image-sources")
+        for declared, supported, wrapped, expected in (
+            (False, False, False, "skipped: no role-image-sources check in this checkout\n"),
+            (True, True, True, "python wrapper\nchecked pinned image\n"),
+            (False, True, False, "checked pinned image\n"),
+            (True, False, False, ""),
+        ):
+            with (self.subTest(declared=declared, supported=supported, wrapped=wrapped),
+                  tempfile.TemporaryDirectory() as tmp):
+                root = Path(tmp)
+                (root / "recipes").mkdir()
+                name = "role-image-sources" if declared else "role-image-context"
+                (root / "recipes/hgl-ai.toml").write_text(f'[[step]]\nname = "{name}"\n')
+                (root / "containers").mkdir()
+                roles = ("all", "check-base-sources") if supported else ("all",)
+                (root / "containers/build.py").write_text(
+                    "import argparse\n"
+                    "parser = argparse.ArgumentParser()\n"
+                    f"parser.add_argument('role', choices={roles!r})\n"
+                    "parser.parse_args()\n"
+                    "print('checked pinned image')\n"
+                )
+                if wrapped:
+                    (root / "ci").mkdir()
+                    (root / "ci/with-python.sh").write_text('echo "python wrapper"\nexec python3 "$@"\n')
+                result = subprocess.run(["sh", "-c", sources["run"]], cwd=root, text=True, capture_output=True)
+                self.assertEqual(result.stdout, expected)
+                if declared and not supported:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("invalid choice: 'check-base-sources'", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_ci_and_image_build_select_the_same_mirrored_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -53,15 +88,27 @@ ports_mirrors = ["https://apt.example/ports"]
                     return subprocess.CompletedProcess(cmd, 1, stderr="nats-server: expected 'nats-server: v0.0.0'")
                 return subprocess.CompletedProcess(cmd, 0)
 
+            def podman_output(cmd, **kwargs):
+                if cmd[:2] == ["podman", "run"]:
+                    commands.append(cmd)
+                    self.assertEqual(kwargs["input"], (HERE / "apt-install.sh").read_text())
+                    return "archive\n"
+                return "sha256:" + "a" * 64
+
             with (patch.object(sys, "argv", ["build.py", "seats", "--artifact-lock", str(lock)]),
                   patch.object(sys, "path", [str(HERE), *sys.path]),
                   patch("platform.machine", return_value="x86_64"),
                   patch("platform.system", return_value="Linux"),
                   patch("subprocess.run", side_effect=podman),
-                  patch("subprocess.check_output", return_value="sha256:" + "a" * 64)):
+                  patch("subprocess.check_output", side_effect=podman_output)):
                 runpy.run_path(str(HERE / "build.py"), run_name="__main__")
-            tools, seats = commands
-            self.assertIn("BASE=base.example/project/os:" + pins["base"], tools)
+            check, tools, seats = commands
+            base = "base.example/project/os:" + pins["base"]
+            self.assertEqual(check[-4:], [base, "-s", "--", "--classify-sources"])
+            self.assertIn("--network=none", check)
+            self.assertIn("APT_ARCHIVE_ORIGINS=original.example/archive", check)
+            self.assertIn("APT_PORTS_ORIGINS=original.example/ports", check)
+            self.assertIn("BASE=" + base, tools)
             self.assertIn("images.example/staging/role-toolchain:amd64", tools)
             self.assertIn("APT_ARCHIVE_MIRRORS=https://apt.example/archive", tools)
             self.assertIn("NATS_SHA256=" + pins["nats_sha256"]["linux-amd64"], tools)
