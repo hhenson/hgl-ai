@@ -204,6 +204,111 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
 }
 
 #[test]
+fn seat_edits_take_effect_while_a_removed_seat_finishes_its_turn() {
+    let d = Scratch::new("seat-reload");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (host, _, cfg) = deploy_paths(
+        &d.0,
+        &hub,
+        r#"if [ ! -e "$CODEX_HOME/entered" ]; then
+               touch "$CODEX_HOME/entered"
+               for i in $(seq 1 3600); do
+                   [ ! -e "$CODEX_HOME/release" ] || break
+                   test -e "$CODEX_HOME/entered"
+                   sleep 0.05
+               done
+               test -e "$CODEX_HOME/release"
+               touch "$CODEX_HOME/finished"
+           fi"#,
+    );
+    let logs = || log(&host);
+    let edit = |args: &[&str]| {
+        let o = hgl(&cfg, &[&["seat"], args].concat()).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    };
+    let add = |name| {
+        edit(&[
+            "add",
+            name,
+            "--role",
+            "implementor",
+            "--runtime",
+            "codex",
+            "--model",
+            "gpt-test-fast",
+        ]);
+    };
+    add("w2");
+    let daemon = start_bridge_with(&d.0, &host, &cfg, &["--daemon"]);
+    let pid = daemon.0.id();
+    let bridge = || {
+        status(&cfg)
+            .into_iter()
+            .find(|h| h.bridge.as_ref().is_some_and(|b| b.pid == pid))
+    };
+    let names = |expected: &[&str]| {
+        bridge().is_some_and(|h| {
+            h.seats.iter().map(|s| s.seat.as_str()).collect::<Vec<_>>() == expected
+        })
+    };
+    until("one daemon serves w1 and w2", 30, &logs, || {
+        names(&["w1", "w2"])
+    });
+    send(&cfg, "w1", "Finish this turn after removal");
+    let state = codex_home(&host);
+    until("w1 begins a turn", 30, &logs, || {
+        state.join("entered").exists()
+            && bridge().is_some_and(|h| {
+                h.seats
+                    .iter()
+                    .any(|s| s.seat.as_str() == "w1" && s.turn.is_some())
+            })
+    });
+
+    add("w3");
+    edit(&["remove", "w1"]);
+    edit(&["remove", "w2"]);
+    until(
+        "w3 starts and idle w2 leaves while w1 is still busy",
+        30,
+        &logs,
+        || {
+            bridge().is_some_and(|h| {
+                h.seats.len() == 2
+                    && h.seats
+                        .iter()
+                        .any(|s| s.seat.as_str() == "w1" && s.turn.is_some())
+                    && h.seats.iter().any(|s| s.seat.as_str() == "w3")
+            })
+        },
+    );
+    send(&cfg, "w1", "Wait for w1 to be added again");
+    send(&cfg, "w3", "Run while w1 drains");
+    until("w3 runs before w1 finishes", 30, &logs, || {
+        call_count(&host) == 2 && logs().matches("outcome=Clean").count() == 1
+    });
+    assert!(!state.join("finished").exists());
+
+    std::fs::write(state.join("release"), "").unwrap();
+    until("w1 finishes and releases", 30, &logs, || names(&["w3"]));
+    assert!(state.join("finished").exists());
+    assert_eq!(logs().matches("outcome=Clean").count(), 2, "{}", logs());
+    edit(&["remove", "w3"]);
+    until("the same daemon stays up with no seats", 30, &logs, || {
+        names(&[])
+    });
+    add("w1");
+    until(
+        "the queued note runs on the re-added seat",
+        30,
+        &logs,
+        || names(&["w1"]) && logs().matches("outcome=Clean").count() == 3,
+    );
+    stop_bridge(daemon, &logs);
+    assert_eq!(call_count(&host), 3, "{}", logs());
+}
+
+#[test]
 fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     let d = Scratch::new("handover-timeout");
     let Some(hub) = Hub::start(&d.0) else { return };
