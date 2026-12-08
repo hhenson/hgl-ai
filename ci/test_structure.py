@@ -28,6 +28,10 @@ ENV = {
     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
 }
+PARSER_ROWS = {
+    ("link-header", "crates/gh/src/forge/a.rs"): (1, "parser a"),
+    ("link-header", "crates/gh/src/forge/b.rs"): (1, "parser b"),
+}
 
 
 class StructureTest(unittest.TestCase):
@@ -43,10 +47,7 @@ class StructureTest(unittest.TestCase):
         self.write("crates/gh/src/coord.rs", "pub fn coord() {}\n")
         self.write("crates/gh/src/bump.rs", "pub fn bump() {}\n")
         self.write("crates/config/src/tier3-baseline.txt", "crates/gh/src/gate.rs\n")
-        self.baseline({
-            ("link-header", "crates/gh/src/forge/a.rs"): (1, "parser a"),
-            ("link-header", "crates/gh/src/forge/b.rs"): (1, "parser b"),
-        })
+        self.baseline(PARSER_ROWS)
         self.commit("base")
         self.git("checkout", "-q", "-b", "change")
 
@@ -72,8 +73,9 @@ class StructureTest(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
 
-    def baseline(self, rows, groups=GROUPS):
-        lines = [f"group\t{key}\t{group}\tgroup reason" for key, group in groups.items()]
+    def baseline(self, rows, groups=GROUPS, *, bridge=True):
+        lines = [structure.BRIDGE_BASELINE] if bridge else []
+        lines += [f"group\t{key}\t{group}\tgroup reason" for key, group in groups.items()]
         lines += [f"{kind}\t{key}\t{count}\t{reason}" for (kind, key), (count, reason) in rows.items()]
         self.write(structure.BASELINE, "\n".join(lines) + "\n")
 
@@ -95,6 +97,69 @@ class StructureTest(unittest.TestCase):
 
     def test_the_base_tree_passes(self):
         self.assertPasses()
+
+    def test_bridge_counts_follow_module_and_crate_ownership(self):
+        source = '''
+            fn run() {
+                let _ = (Runtime::Kimi, "CLAUDE_CONFIG_DIR");
+                let _ = (Role::Reviewer, "triage");
+                Command::new("git");
+                lookup.issue_title(repo, issue);
+                Command::new("forge");
+                gh.is_dir();
+                // Runtime::Codex, Role::Implementor
+            }
+            #[cfg(test)]
+            fn test() { Command::new("git"); }
+        '''
+        bridge = "crates/bridge/src/lib.rs"
+        seats = ["crates/bridge/src/seats/run.rs", "crates/seats/src/lib.rs"]
+        roles = ["crates/bridge/src/roles.rs", "crates/roles/src/lib.rs", "crates/roles/src/seats.rs"]
+        self.write(bridge, "mod seats;\nmod roles;\n#[cfg(test)]\nmod tests;\n" + source)
+        self.write("crates/bridge/src/seats.rs", "mod run;\n")
+        self.write("crates/bridge/src/tests.rs", source)
+        self.write("crates/hgl-ai/src/lib.rs", source)
+        for path in seats + roles:
+            self.write(path, source)
+        self.write("crates/roles/src/lib.rs", "mod seats;\n" + source)
+        self.git("add", "-A")
+        counts = structure.scan(self.root, GROUPS).counts
+        self.assertEqual(counts["seat-vendor"], dict.fromkeys([bridge, *roles], 2))
+        self.assertEqual(counts["role-name"], dict.fromkeys([bridge, *seats], 2))
+        self.assertEqual(counts["role-git"], dict.fromkeys([bridge, *seats], 1))
+        self.assertEqual(counts["role-forge"], dict.fromkeys([bridge, *seats], 2))
+
+    def test_bridge_ratchet_starts_from_measured_merge_base(self):
+        path = "crates/bridge/src/lib.rs"
+        before = 'const AGENT: &str = "codex";\n'
+        self.git("checkout", "-q", "main")
+        self.write(path, before)
+        self.baseline(PARSER_ROWS, bridge=False)
+        self.commit("bridge source before the ratchet")
+        self.git("checkout", "-q", "-B", "change")
+
+        self.baseline({**PARSER_ROWS, ("seat-vendor", path): (1, "existing runtime")})
+        self.assertPasses()
+        self.write(path, before + 'const OTHER: &str = "kimi";\n')
+        self.baseline({**PARSER_ROWS, ("seat-vendor", path): (2, "two runtimes")})
+        self.assertFails("seat-vendor: total 2 rises above 1")
+
+    def test_empty_bridge_baseline_still_rejects_new_debt(self):
+        path = "crates/bridge/src/lib.rs"
+        self.write(path, 'fn run() { Command::new("git"); }\n')
+        self.baseline({**PARSER_ROWS, ("role-git", path): (1, "git runner")})
+        self.assertFails("role-git: total 1 rises above 0")
+
+    def test_a_branch_predating_the_bridge_ratchet_must_update(self):
+        self.git("checkout", "-q", "main")
+        self.baseline(PARSER_ROWS, bridge=False)
+        self.commit("before the bridge ratchet")
+        self.git("branch", "-f", "change")
+        self.baseline(PARSER_ROWS)
+        self.commit("add the bridge ratchet to main")
+        self.git("checkout", "-q", "change")
+        self.baseline(PARSER_ROWS)
+        self.assertFails("predates the bridge ratchet but main has it")
 
     def test_a_count_that_rises_fails(self):
         self.write("crates/gh/src/gate.rs", "pub fn gate<G: crate::exec::Gh>(g: &G) {}\n")
