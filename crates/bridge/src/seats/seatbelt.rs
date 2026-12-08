@@ -6,6 +6,14 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
+pub(crate) struct LaunchOptions<'a> {
+    pub required: bool,
+    pub program: &'a Path,
+    pub config_path: Option<&'a Path>,
+    #[cfg(test)]
+    pub scripted_root: Option<&'a Path>,
+}
+
 pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
     cfg.profile
         .iter()
@@ -39,23 +47,18 @@ pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'s
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn seat(
     cfg: &Config,
-    opts: &crate::Options,
+    opts: &LaunchOptions<'_>,
     runtime: Runtime,
     work: &Path,
     writable: &[PathBuf],
     screen: bool,
     provider_state: Option<&Path>,
 ) -> io::Result<Option<Launch>> {
-    if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
+    if !hgl_ai_seatbelt::needs_profile(opts.required)? {
         return Ok(None);
     }
     let mut run = profile(cfg, opts, runtime, work, writable, screen, provider_state)?;
-    let bin = opts
-        .bins
-        .get(&runtime)
-        .map(PathBuf::as_path)
-        .unwrap_or_else(|| Path::new(runtime.as_str()));
-    run.grant_program(bin)?;
+    run.grant_program(opts.program)?;
     if runtime == Runtime::Claude {
         let selected = provider_state.map(Path::canonicalize).transpose()?;
         if selected.is_some() {
@@ -87,7 +90,7 @@ pub(crate) fn seat(
 
 fn profile(
     cfg: &Config,
-    opts: &crate::Options,
+    opts: &LaunchOptions<'_>,
     runtime: Runtime,
     work: &Path,
     writable: &[PathBuf],
@@ -95,7 +98,7 @@ fn profile(
     provider_state: Option<&Path>,
 ) -> io::Result<Launch> {
     #[cfg(test)]
-    if let Some(root) = &opts.scripted_cli_root {
+    if let Some(root) = opts.scripted_root {
         return crate::tests::scripted_seat(work, root, writable);
     }
     let home = service_home()?;
@@ -139,7 +142,6 @@ fn profile(
     }
     let config = run.grant(
         opts.config_path
-            .as_deref()
             .ok_or_else(|| io::Error::other("missing seat configuration path"))?,
         false,
     )?;
