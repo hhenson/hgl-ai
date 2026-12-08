@@ -34,6 +34,8 @@ group	crates/gh/src/progress	gate	gate group: the merge gate, review routing and
 group	crates/gh/src/repo_config	gate	gate group: the merge gate, review routing and one landing (CRATE-4)
 group	crates/gh/src/review_record	gate	gate group: the merge gate, review routing and one landing (CRATE-4)
 group	crates/gh/src/routing	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
+group	crates/gh/src/sequence	coord	coord group: ordered task state and observation (hgl-ai#1464)
+group	crates/gh/src/sequence/evidence	coord	coord group: reconciliation of ordered task landing evidence (hgl-ai#1464)
 group	crates/gh/src/state	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/store	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/table	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)

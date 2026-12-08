@@ -3,6 +3,7 @@ use hgl_ai_bus::{Bus, BusError, Credential, MAX_VALUE_BYTES, read_credential};
 use hgl_ai_gh::forge::forgejo::ForgejoForge;
 use hgl_ai_gh::sequence::{Binding, Observation, Phase, Plan, Status, TaskSequence};
 use hgl_ai_gh::{Error, Settings};
+use hgl_ai_install::users::Role as HubRole;
 use hgl_ai_proto::{TaskKey, build::check_repo, redact::single_line, repo_key};
 
 use super::{Ctx, EXIT_OK, NotReady, note::read_bounded};
@@ -146,7 +147,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if !matches!(args.cmd, Cmd::Status(_)) {
         ensure!(
             matches!(&credential, Some(Credential::Nkey { role, .. })
-                if matches!(role.as_deref(), Some("controller" | "console"))),
+                if matches!(role.as_deref().and_then(|name| name.parse::<HubRole>().ok()),
+                    Some(HubRole::Controller | HubRole::Console))),
             "sequence edits need a controller or console hub credential (HGL_AI_HUB_CREDENTIAL)"
         );
     }
