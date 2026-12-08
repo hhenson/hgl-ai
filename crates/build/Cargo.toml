@@ -41,3 +41,4 @@ tempfile.workspace = true
 async-nats.workspace = true
 hgl-ai-test-hub.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true

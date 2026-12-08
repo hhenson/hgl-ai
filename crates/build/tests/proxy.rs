@@ -2195,6 +2195,14 @@ fi
         use std::os::unix::fs::PermissionsExt as _;
 
         let w = World::new();
+        let log_path = w.root.join("takeover.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter("warn,hgl_ai_build::takeover=info")
+            .with_writer(std::fs::File::create(&log_path).unwrap())
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
         // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
         // bootstrap, reads the UTF-8 PowerShell script from stdin, and executes the exact
         // owner-marker / record / generation / Job-Object protocol against `w.remote`.
@@ -2478,6 +2486,24 @@ sys.exit(0)
         assert!(t4.replaced, "{t4:?}");
         assert_eq!(t4.generation, Some(3));
         assert!(!malformed.exists());
+
+        let log = std::fs::read_to_string(log_path).unwrap();
+        for (event, step) in [
+            ("step finished", "creating remote owner marker"),
+            ("step failed", "writing remote generation"),
+            ("step finished", "writing remote generation"),
+            ("step finished", "creating remote jobs root"),
+        ] {
+            assert!(
+                log.lines().any(|line| {
+                    line.contains("win-ps4")
+                        && line.contains(event)
+                        && line.contains(step)
+                        && line.contains("elapsed=")
+                }),
+                "missing {event} for {step} with elapsed time: {log}"
+            );
+        }
     }
 
     /// End-to-end live NATS JetStream + `service::serve`: proxy 1 on host A starts a

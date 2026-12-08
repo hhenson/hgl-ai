@@ -1323,9 +1323,17 @@ impl ShellExecutor {
         cmd: Result<RemoteCmd, String>,
         timeout: Duration,
     ) -> Result<Out, HostError> {
-        let cmd = cmd.map_err(|why| HostError::Failed(format!("{step}: {why}")))?;
-        self.exec_guarded(&cmd, timeout)
-            .map_err(|e| owner_step_error(step, e))
+        let started = Instant::now();
+        let result = cmd
+            .map_err(HostError::Failed)
+            .and_then(|cmd| self.exec_guarded(&cmd, timeout));
+        log_startup_step(
+            &self.conn().label,
+            step,
+            started.elapsed(),
+            result.as_ref().is_ok_and(|out| out.ok),
+        );
+        result.map_err(|e| owner_step_error(step, e))
     }
 
     fn require_owner(&self) -> Result<(&RemoteOwnership, OwnerMarker), HostError> {
@@ -1665,6 +1673,15 @@ impl HostOps for Ssh {
                 failure(&o)
             )))
         }
+    }
+}
+
+/// Trace each remote startup operation even when it returns an expected nonzero exit.
+pub(crate) fn log_startup_step(builder: &str, step: &str, elapsed: Duration, ok: bool) {
+    if ok {
+        tracing::info!(target: "hgl_ai_build::takeover", builder, step, ?elapsed, "remote builder startup step finished");
+    } else {
+        tracing::warn!(target: "hgl_ai_build::takeover", builder, step, ?elapsed, "remote builder startup step failed");
     }
 }
 
@@ -2100,8 +2117,11 @@ impl Executor for Ssh {
         *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
         rec.generation
             .store(root_generation.max(1), Ordering::SeqCst);
-        self.verify_owner()
-            .map_err(|e| owner_step_error("verifying adopted remote owner", e))
+        let step = "verifying adopted remote owner";
+        let started = Instant::now();
+        let result = self.verify_owner();
+        log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+        result.map_err(|e| owner_step_error(step, e))
     }
 
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
@@ -2314,7 +2334,10 @@ impl Executor for Ssh {
             if cancel.is_cancelled() {
                 return Err(HostError::Failed("remote takeover cancelled".into()));
             }
-            self.mkdirs(&root).map_err(|e| owner_step_error(step, e))?;
+            let started = Instant::now();
+            let result = self.mkdirs(&root);
+            log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+            result.map_err(|e| owner_step_error(step, e))?;
         }
         for (marker, file) in unproven_records {
             let path = format!("{}/records/{marker}/{file}", self.work_dir);

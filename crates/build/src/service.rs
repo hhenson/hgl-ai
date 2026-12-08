@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
@@ -1611,9 +1611,17 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
     if t.replaced
         && let Some(cache) = &lane.cargo_cache
     {
-        slots = cache
-            .discard_unheld()
-            .map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
+        let started = Instant::now();
+        let result = cache.discard_unheld();
+        if lane.conn.is_some() {
+            ssh::log_startup_step(
+                &lane.label,
+                "replacing the build slots",
+                started.elapsed(),
+                result.is_ok(),
+            );
+        }
+        slots = result.map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
     }
     if t.records > 0 || t.replaced {
         tracing::info!(
@@ -1691,12 +1699,33 @@ fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
 /// registry's gate so none is added meanwhile (an outgoing builder's too, hgl-ai#1122).
 fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
     let io = |e: std::io::Error| HostError::Failed(format!("this host's running builds: {e}"));
+    let started = Instant::now();
     let jobs = lane.runs.gate().map_err(io).and_then(|_gate| {
         let keep = lane.runs.in_use().map_err(io)?;
         lane.exec.clean_all(&keep)
     });
+    if lane.conn.is_some() {
+        ssh::log_startup_step(
+            &lane.label,
+            "cleaning remote job directories",
+            started.elapsed(),
+            jobs.is_ok(),
+        );
+    }
     let cache = match &lane.cargo_cache {
-        Some(cache) => cache.clean(lane.exec.as_ref()),
+        Some(cache) => {
+            let started = Instant::now();
+            let result = cache.clean(lane.exec.as_ref());
+            if lane.conn.is_some() {
+                ssh::log_startup_step(
+                    &lane.label,
+                    "cleaning remote Cargo cache slots",
+                    started.elapsed(),
+                    result.is_ok(),
+                );
+            }
+            result
+        }
         None => Ok(()),
     };
     jobs.and(cache)
