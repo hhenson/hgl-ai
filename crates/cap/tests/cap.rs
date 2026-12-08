@@ -173,6 +173,7 @@ fn env_cwd_and_stdout_are_carried_over() {
 }
 
 #[test]
+#[cfg(feature = "integration-tests")]
 fn time_limit_terms_then_kills() {
     for m in methods() {
         let spec = CapSpec::new(512 * MIB)
