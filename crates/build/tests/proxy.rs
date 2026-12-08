@@ -179,6 +179,314 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// A proxy must fail in prepare when fetch fails, or when Git claims success
+/// without resolving the requested commit.
+#[test]
+fn remote_checkout_refuses_failed_or_empty_fetches() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let w = World::new();
+    let marker = w.root.join("fetch-failure");
+    let empty = w.root.join("empty-fetch");
+    let ssh = w.root.join("ssh-fetch");
+    let posix = Dialect::Posix;
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *git*fetch*origin*)
+    if [ -f {} ]; then
+      echo "SSH warning" >&2
+      echo "fatal: authentication required" >&2
+      exit 128
+    fi
+    if [ -f {empty} ]; then exit 0; fi ;;
+  *git*rev-parse*--verify*|*git*cat-file*-e*)
+    if [ -f {empty} ]; then exit 0; fi ;;
+esac
+exec {} "$@"
+"#,
+            posix.quote(marker.to_str().unwrap()),
+            posix.quote(fake_ssh().to_str().unwrap()),
+            empty = posix.quote(empty.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let conn = Conn::direct(
+        "win1",
+        w.state.to_str().unwrap(),
+        ssh,
+        &w.socket_path,
+        posix,
+    )
+    .unwrap();
+    conn.connect().unwrap();
+    let ex = Ssh::new(
+        Platform::Windows,
+        posix,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    );
+    let checkout = w.checkout("20261208-120000-aaaaaa");
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(
+        ex.prepare(&checkout),
+        Err(Prep::NotRun(
+            "fetching demo (exit 128): fatal: authentication required".into()
+        ))
+    );
+    std::fs::remove_file(marker).unwrap();
+    std::fs::write(&empty, "").unwrap();
+    assert_eq!(
+        ex.prepare(&checkout),
+        Err(Prep::NotRun(format!(
+            "head {} is missing from the demo clone after fetch",
+            &w.head[..12]
+        )))
+    );
+    std::fs::remove_file(empty).unwrap();
+    let absent = Checkout {
+        head: "0123456789abcdef0123456789abcdef01234567".into(),
+        ..checkout
+    };
+    let result = ex.prepare(&absent);
+    assert!(
+        matches!(&result, Err(Prep::NotRun(why)) if why.contains("fetching demo (exit ")),
+        "{result:?}"
+    );
+    assert!(w.jobs().is_empty());
+    conn.close();
+}
+
+#[test]
+fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
+    use hgl_ai_build::exec::ssh::OwnerMarker;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let w = World::new();
+    let write_program = |name: &str, script: String| {
+        let path = w.root.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // Model the PowerShell transport, using real Git on both sides of the bundle.
+    let ssh = write_program(
+        "ssh",
+        format!(
+            r#"#!/usr/bin/env python3
+import base64, os, re, shutil, subprocess, sys
+state = {state:?}
+command = sys.argv[-1]
+if command == "exit 0":
+    sys.exit(0)
+script = base64.b64decode(command.split()[-1]).decode("utf-16le")
+if "FromBase64String((@($input)" in script:
+    wrapper = base64.b64decode(sys.stdin.buffer.read()).decode("utf-8")
+    script = re.search(r"& \(\[ScriptBlock\]::Create\('((?:''|[^'])*)'\)\)", wrapper)[1].replace("''", "'")
+args = lambda line: [s.replace("''", "'") for s in re.findall(r"'((?:''|[^'])*)'", line)]
+for line in script.splitlines():
+    if line.startswith("git -C "):
+        argv = args(line)
+        if "fetch" in argv:
+            assert "--no-write-fetch-head" in argv and "protocol.file.allow=always" in argv, argv
+            assert any(a.endswith(".bundle") for a in argv), argv
+            if os.path.exists(os.path.join(state, "empty-import")):
+                sys.exit(0)
+        if "submodule" in argv and "update" in argv:
+            assert "protocol.allow=never" in argv and "protocol.file.allow=always" in argv, argv
+            assert any(a.startswith("submodule.") and a.endswith(".bundle") for a in argv), argv
+        if "HEAD^{{commit}}" in argv and os.path.exists(os.path.join(state, "wrong-head")):
+            print("f" * 40)
+            sys.exit(0)
+        sys.exit(subprocess.call(["git", "-C", *argv]))
+    if line.startswith("if (Test-Path -LiteralPath "):
+        sys.exit(0 if os.path.exists(args(line)[0]) else 1)
+    if line.startswith("New-Item -ItemType Directory "):
+        os.makedirs(args(line)[0], exist_ok=True)
+        sys.exit(0)
+    if line.startswith("try {{ $root = Get-Item -LiteralPath "):
+        path = args(line)[0]
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.exists(path):
+            os.unlink(path)
+        sys.exit(0)
+raise AssertionError(script)
+"#,
+            state = w.state.display().to_string()
+        ),
+    );
+    write_program(
+        "scp",
+        format!(
+            r#"#!/usr/bin/env python3
+import os, shutil, sys
+dest = sys.argv[-1].split(":", 1)[1]
+if os.path.exists(os.path.join({state:?}, "failed-copy")) or (
+    ".hgl-submodule-" in dest and os.path.exists(os.path.join({state:?}, "failed-submodule-copy"))
+):
+    with open(dest, "wb") as partial:
+        partial.write(b"partial")
+    print("copy failed", file=sys.stderr)
+    sys.exit(1)
+shutil.copyfile(sys.argv[-2], dest)
+"#,
+            state = w.state.display().to_string()
+        ),
+    );
+    let conn = Conn::direct(
+        "win1",
+        w.state.to_str().unwrap(),
+        ssh,
+        &w.socket_path,
+        Dialect::PowerShell,
+    )
+    .unwrap();
+    conn.connect().unwrap();
+    let mut proxy_git = hgl_ai_tree::Git::default();
+    proxy_git
+        .env
+        .push(("GIT_ALLOW_PROTOCOL".into(), "file".into()));
+    let ex = Ssh::new(
+        Platform::Windows,
+        Dialect::PowerShell,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    )
+    .with_proxy_git(proxy_git)
+    .with_owner(OwnerMarker {
+        locks: 100,
+        generation: 1,
+    });
+    let seed = w.root.join("seed");
+    let make_module = |name: &str| {
+        let repo = w.root.join(format!("{name}.git"));
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(repo.join("pin.txt"), name).unwrap();
+        git(&repo, &["add", "pin.txt"]);
+        git(&repo, &["commit", "--quiet", "-m", "pin"]);
+        repo
+    };
+    let add_module = |parent: &Path, repo: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                repo.to_str().unwrap(),
+                path,
+            ],
+        );
+    };
+    // Mirror hgraph's topology: the root and its audit submodule both use
+    // hgraph_spec, at independent commits from the same origin.
+    let spec = make_module("hgraph_spec");
+    let direct_pin = git(&spec, &["rev-parse", "HEAD"]);
+    add_module(&seed, &spec, "external/hgraph_spec");
+    std::fs::write(spec.join("pin.txt"), "audit spec version").unwrap();
+    git(&spec, &["commit", "--quiet", "-am", "audit pin"]);
+    let audit_pin = git(&spec, &["rev-parse", "HEAD"]);
+    assert_ne!(direct_pin, audit_pin);
+
+    let stdlib = make_module("stdlib");
+    let audit = make_module("hgraph_spec_audit");
+    add_module(&audit, &spec, "spec");
+    add_module(&audit, &stdlib, "stdlib");
+    git(
+        &audit,
+        &["commit", "--quiet", "-m", "pin audit dependencies"],
+    );
+    add_module(&seed, &audit, "external/hgraph_spec_audit");
+    let modules = [
+        ("external/hgraph_spec", direct_pin, "hgraph_spec"),
+        (
+            "external/hgraph_spec_audit",
+            git(&audit, &["rev-parse", "HEAD"]),
+            "hgraph_spec_audit",
+        ),
+        (
+            "external/hgraph_spec_audit/spec",
+            audit_pin,
+            "audit spec version",
+        ),
+        (
+            "external/hgraph_spec_audit/stdlib",
+            git(&stdlib, &["rev-parse", "HEAD"]),
+            "stdlib",
+        ),
+    ];
+    git(&seed, &["commit", "--quiet", "-m", "head"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "main"]);
+    git(&seed, &["checkout", "--quiet", "-b", "target", &w.head]);
+    git(&seed, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "target"]);
+    let mut c = w.checkout("20261208-120010-aaaaaa");
+    c.head = head.clone();
+    c.base = Some(base.clone());
+    c.train_base = vec![base.clone()];
+    let job_dir = w.jobs_dir().join(&c.id);
+    let bundle_left = || {
+        std::fs::read_dir(&job_dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|f| f.file_name().to_string_lossy().ends_with(".bundle"))
+        })
+    };
+
+    for (flag, expected) in [
+        ("failed-copy", "transferring Git bundle (exit 1)"),
+        ("empty-import", "clone after fetch"),
+        ("wrong-head", "worktree did not resolve"),
+        ("failed-submodule-copy", "transferring Git bundle (exit 1)"),
+    ] {
+        let flag = w.state.join(flag);
+        std::fs::write(&flag, "").unwrap();
+        let result = ex.prepare(&c);
+        assert!(
+            matches!(&result, Err(Prep::NotRun(why)) if why.contains(expected)),
+            "{result:?}"
+        );
+        assert!(!bundle_left(), "checkout left a bundle after {flag:?}");
+        if flag.ends_with("failed-submodule-copy") {
+            assert!(
+                !job_dir.exists(),
+                "failed submodule transfer left a checkout"
+            );
+        }
+        std::fs::remove_file(flag).unwrap();
+    }
+    let ws = ex.prepare(&c).unwrap();
+    let src = Path::new(&ws.src);
+    assert_eq!(git(src, &["rev-parse", "HEAD^1"]), base);
+    assert_eq!(git(src, &["rev-parse", "HEAD^2"]), head);
+    for (path, pin, text) in modules {
+        let module = src.join(path);
+        assert_eq!(git(&module, &["rev-parse", "HEAD"]), pin);
+        assert_eq!(
+            std::fs::read_to_string(module.join("pin.txt")).unwrap(),
+            text
+        );
+    }
+    assert!(
+        git(src, &["remote"]).is_empty(),
+        "no proxy origin on Windows"
+    );
+    assert!(!bundle_left(), "successful checkout left a bundle");
+    ex.cleanup(&ws).unwrap();
+    conn.close();
+}
+
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
         cargo: None,
@@ -380,7 +688,12 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     // A head the origin lacks is not run.
     let mut c = w.checkout("20261127-083000-bbbbbb");
     c.head = "0123456789abcdef0123456789abcdef01234567".into();
-    assert!(matches!(ex.prepare(&c), Err(Prep::NotRun(r)) if r.contains("not on origin")));
+    let absent = ex.prepare(&c);
+    assert!(
+        matches!(&absent, Err(Prep::NotRun(why)) if why.contains("fetching demo (exit ")),
+        "{absent:?}"
+    );
+    assert!(w.jobs().is_empty(), "absent head left a job directory");
 
     // The whole driver, parsing on the proxy's side.
     let ws = ex.prepare(&w.checkout("20261127-083000-cccccc")).unwrap();

@@ -1161,16 +1161,41 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
 
     let compiler = step_of(&r, "compiler");
     let compiler_run = compiler.run_for(Platform::Linux).unwrap();
-    assert!(
-        compiler_run.contains("PIN=\"d92d91d159c84a02343112bb92c667efd7983e41\""),
-        "{compiler_run}"
+    let pins = r
+        .git_dependencies
+        .iter()
+        .map(|dep| {
+            (
+                dep.name.as_str(),
+                dep.repo.as_str(),
+                dep.rev.as_str(),
+                dep.cargo,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pins,
+        [
+            (
+                "compiler",
+                "hgl-compiler",
+                "d92d91d159c84a02343112bb92c667efd7983e41",
+                true
+            ),
+            (
+                "core",
+                "hgl_core",
+                "c2ee536cb6473675c28163c05265667bcf71d911",
+                false
+            ),
+        ]
     );
+    assert!(compiler.needs().contains(&Need::Git("compiler".into())));
+    assert!(compiler.needs().contains(&Need::Git("core".into())));
     assert!(
-        compiler_run.contains("git remote get-url origin")
-            && compiler_run.contains("git clone --quiet --filter=blob:none \"$compiler_url\"")
-            && compiler_run.contains("config submodule.spec/hgl_core.url \"$origin_url\"")
-            && !compiler_run.contains("github.com"),
-        "the compiler and pinned core submodule follow the configured forge: {compiler_run}"
+        compiler_run.contains("clone --quiet --no-local --template= -- \"$HGL_AI_GIT_COMPILER\"")
+            && compiler_run.contains("config submodule.spec/hgl_core.url \"$HGL_AI_GIT_CORE\""),
+        "{compiler_run}"
     );
     assert!(
         compiler.needs().contains(&Need::Tool("flock".into())),

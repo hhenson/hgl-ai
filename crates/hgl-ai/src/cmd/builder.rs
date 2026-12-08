@@ -53,7 +53,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// The fleet's builders, their health and tools missing for active recipes.
+    /// The fleet's builders, their health and tools confirmed missing for active recipes.
     List,
     /// Take no new jobs on builder LABEL; running ones finish.
     Drain { label: String },
@@ -71,7 +71,7 @@ struct BuilderListing<'a> {
     missing_tools: Vec<BuilderMissingTools>,
 }
 
-fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
+pub(super) fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
     cfg.resolve_forge_repo(repo)
         .map(|resolved| resolved.clone_url)
         .unwrap_or_else(|_| cfg.github.clone_url_for(repo))

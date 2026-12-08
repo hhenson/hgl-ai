@@ -377,11 +377,12 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
             jetstream::consumer::AckPolicy::Explicit,
             "{responder}"
         );
-        assert_eq!(
-            info.config.filter_subjects,
-            vec![format!("{EVENTS_PREFIX}.>")],
-            "{responder}"
-        );
+        let filter = if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE {
+            EventKind::Tick.subject()
+        } else {
+            format!("{EVENTS_PREFIX}.>")
+        };
+        assert_eq!(info.config.filter_subjects, vec![filter], "{responder}");
     }
 }
 

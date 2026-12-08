@@ -2,7 +2,7 @@
 //! returns in a `receipt` and keeps in `HGL_BUILD/run.<id>`, and the builder record in
 //! `HGL_HOSTS/builder.<label>`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -560,9 +560,13 @@ pub struct BuilderRecord {
     /// Free space where its builds run, in GB (10^9 bytes), where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_gb: Option<u64>,
-    /// Tool name to the first line of its `--version`.
+    /// Tools found on the lane, with their version or a PATH presence report.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub toolchains: BTreeMap<String, String>,
+    /// Tools whose lookup confirmed they were absent. A tool in neither collection is
+    /// unprobed, including on older builders that supplied only `toolchains`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_toolchains: BTreeSet<String>,
     pub updated_at: String,
     /// A handover in progress (hgl-ai#1122): the outgoing process of this builder still
     /// finishing its jobs. They count in `busy`.

@@ -96,13 +96,16 @@ impl EventKind {
     }
 }
 
+/// Hourly off-host backup schedule and its dedicated responder.
+pub const FORGE_BACKUP_SCHEDULE: &str = "forge-backup";
+
 /// The responders hub.md names ("Events and who listens"), plus the state projector:
 /// the provisioning makes each its own durable [`responder_consumer`], so an event
 /// published while a responder is away waits there and is delivered once when the
 /// responder reads it (hub.md §6). A responder whose service does not exist yet
 /// (the forge adaptor, the usage service, the notifier, the state projector) has its
 /// durable waiting for it.
-pub const EVENT_RESPONDERS: [&str; 10] = [
+pub const EVENT_RESPONDERS: [&str; 11] = [
     "coordinator",
     "console",
     "controller",
@@ -113,6 +116,7 @@ pub const EVENT_RESPONDERS: [&str; 10] = [
     "forge-adaptor",
     "usage-service",
     "state-projector",
+    FORGE_BACKUP_SCHEDULE,
 ];
 
 /// A responder's durable consumer name on `HGL_EVENTS`: `ev-<responder>`.

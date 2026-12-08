@@ -1,4 +1,4 @@
-use hgl_ai_proto::{EventKind, STREAM_EVENTS, responder_consumer};
+use hgl_ai_proto::{EventKind, FORGE_BACKUP_SCHEDULE, STREAM_EVENTS, responder_consumer};
 
 use super::{Access, Row, Target, row, subj};
 
@@ -32,6 +32,14 @@ pub(super) fn rows() -> Vec<Row> {
         row(pull(responder), access)
     };
     vec![
+        Row {
+            forge_backup: R,
+            ..row(Target::AccountInfo, [No; 9])
+        },
+        Row {
+            forge_backup: R,
+            ..row(pull(FORGE_BACKUP_SCHEDULE), [No; 9])
+        },
         // Reading is by sequence only (`hgl-ai event tail`): no consumer, no ack.
         row(
             Target::BySequence(STREAM_EVENTS.into()),

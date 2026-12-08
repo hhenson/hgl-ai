@@ -76,7 +76,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::PrecheckRules
         | Role::Precheck
         | Role::ControllerBridge
-        | Role::Scheduler => {
+        | Role::Scheduler
+        | Role::ForgeBackup => {
             return Some(Permissions {
                 publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
                 publish_deny: Vec::new(),
@@ -316,6 +317,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::Precheck
         | Role::ControllerBridge
         | Role::Scheduler
+        | Role::ForgeBackup
         | Role::Admin => {
             unreachable!()
         }
