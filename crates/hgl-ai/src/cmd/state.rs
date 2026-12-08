@@ -192,13 +192,50 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
 
 pub async fn hosts(ctx: &Ctx) -> anyhow::Result<i32> {
     for h in connect(ctx).await?.hosts().await? {
+        print_host(ctx, &h)?;
+    }
+    Ok(EXIT_OK)
+}
+
+pub(crate) async fn bridge_status(ctx: &Ctx) -> anyhow::Result<i32> {
+    let bus = connect(ctx).await?;
+    let mut sightings = bus.bridge_sightings().await?;
+    let hosts = bus.hosts().await?;
+    for host in &hosts {
+        // The main-node monitor can outlive its bridge. Older bridge rows
+        // lacked an instance but still carried seats or a configured memcap.
+        if host.bridge.is_some() || !host.seats.is_empty() || host.memcap_gb > 0 {
+            sightings.remove(&host.host);
+        }
+    }
+    for host in hosts {
+        if !sightings.contains_key(&host.host) {
+            print_host(ctx, &host)?;
+        }
+    }
+    for (host, down_since) in sightings {
         if ctx.json {
-            println!("{}", serde_json::to_string(&h)?);
+            println!(
+                "{}",
+                serde_json::json!({
+                    "host": host, "down_since": down_since, "updated_at": down_since,
+                    "seats": [], "memcap_gb": 0, "work_root_free_gb": 0
+                })
+            );
         } else {
-            println!("{}", host_line(&h));
+            println!("{host} down since {down_since}");
         }
     }
     Ok(EXIT_OK)
+}
+
+fn print_host(ctx: &Ctx, h: &HostRecord) -> anyhow::Result<()> {
+    if ctx.json {
+        println!("{}", serde_json::to_string(h)?);
+    } else {
+        println!("{}", host_line(h));
+    }
+    Ok(())
 }
 
 /// `build-1 at STAMP memcap 64G free 812 GB: w3 implementor/codex/gpt-6.1-sol, ...`

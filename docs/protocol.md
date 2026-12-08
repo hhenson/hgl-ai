@@ -1045,6 +1045,12 @@ Older bridges publish at `HGL_HOSTS/<host>` without `bridge` metadata.
 `accounts_capable` says the bridge supports role accounts. It defaults to false
 for older records.
 
+Bridges remember their last confirmed heartbeat time per host in
+`HGL_STATE/bridge-seen.<host>`. When both slots' live presence is gone,
+`hgl-ai bridge status` shows this time as `down since` (`down_since` in JSON).
+Routing and `hgl-ai hosts` continue to use live presence. A host relabel retires
+the old label's sighting along with its heartbeat.
+
 A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 (`hgl-ai hosts` leaves these out; `hgl-ai builder list` shows them):
 

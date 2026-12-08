@@ -106,7 +106,7 @@ edge	train>gate	20	coord, gate and train stay one crate; the count shows their d
 # in seats. Role variants and quoted role names, Git commands and runners, and
 # forge commands, imports and lookup calls belong in roles. Ownership follows the
 # top-level module until the owning crate exists. Each count has its own ceiling.
-seat-vendor	crates/bridge/src/lib.rs	11	seat startup validation and usage worker selection
+seat-vendor	crates/bridge/src/lib.rs	8	seat startup validation
 seat-vendor	crates/bridge/src/precheck/model.rs	17	pre-check model launch and output parsing
 seat-vendor	crates/bridge/src/roles/prompt.rs	1	runtime-specific workspace guidance; moved from crates/bridge/src/prompt.rs (#1022)
 seat-vendor	crates/bridge/src/screen.rs	1	controller inbox model selection
