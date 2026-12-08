@@ -102,7 +102,7 @@ class StructureTest(unittest.TestCase):
         source = '''
             fn run() {
                 let _ = (Runtime::Kimi, "CLAUDE_CONFIG_DIR");
-                let _ = (Role::Reviewer, "triage");
+                let _ = (Role::Reviewer, "implementor");
                 Command::new("git");
                 lookup.issue_title(repo, issue);
                 Command::new("forge");
