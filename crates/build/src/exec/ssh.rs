@@ -1730,6 +1730,8 @@ impl ShellExecutor {
                             "-c",
                             "protocol.file.allow=always",
                             "-c",
+                            "clone.defaultRemoteName=origin",
+                            "-c",
                             &url,
                             "submodule",
                             "update",
@@ -1746,17 +1748,36 @@ impl ShellExecutor {
                             failure(&out)
                         )));
                     }
-                    if super::resolve_commit(self, &format!("{parent}/{}", module.path), "HEAD")?
-                        .as_deref()
+                    let checkout = format!("{parent}/{}", module.path);
+                    if super::resolve_commit(self, &checkout, "HEAD")?.as_deref()
                         != Some(module.head.as_str())
                     {
                         return Err(Prep::NotRun(
                             "the Windows submodule did not resolve to its pinned commit".into(),
                         ));
                     }
+                    // Git's clone records the bundle as its origin even though the
+                    // superproject URL override only lasts for the update command.
+                    let out = self.git(&checkout, &["remote", "remove", "origin"])?;
+                    if !out.ok {
+                        return Err(Prep::NotRun(format!(
+                            "removing the Windows submodule bundle origin: {}",
+                            failure(&out)
+                        )));
+                    }
                     Ok(())
                 });
             imported.and(self.remove(&path).map_err(Prep::from))?;
+
+            // Explicit activation makes Git recognize the checkout without a URL.
+            let active = format!("submodule.{}.active", module.name);
+            let out = self.git(&parent, &["config", "--local", &active, "true"])?;
+            if !out.ok {
+                return Err(Prep::NotRun(format!(
+                    "registering a Windows submodule checkout: {}",
+                    failure(&out)
+                )));
+            }
         }
         Ok(())
     }

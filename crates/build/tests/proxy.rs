@@ -437,10 +437,12 @@ shutil.copyfile(sys.argv[-2], dest)
     c.train_base = vec![base.clone()];
     let job_dir = w.jobs_dir().join(&c.id);
     let bundle_left = || {
-        std::fs::read_dir(&job_dir).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|f| f.file_name().to_string_lossy().ends_with(".bundle"))
+        [&job_dir, &job_dir.join("tmp")].into_iter().any(|dir| {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|f| f.file_name().to_string_lossy().ends_with(".bundle"))
+            })
         })
     };
 
@@ -470,19 +472,43 @@ shutil.copyfile(sys.argv[-2], dest)
     let src = Path::new(&ws.src);
     assert_eq!(git(src, &["rev-parse", "HEAD^1"]), base);
     assert_eq!(git(src, &["rev-parse", "HEAD^2"]), head);
-    for (path, pin, text) in modules {
-        let module = src.join(path);
-        assert_eq!(git(&module, &["rev-parse", "HEAD"]), pin);
-        assert_eq!(
-            std::fs::read_to_string(module.join("pin.txt")).unwrap(),
-            text
-        );
-    }
-    assert!(
-        git(src, &["remote"]).is_empty(),
-        "no proxy origin on Windows"
-    );
     assert!(!bundle_left(), "successful checkout left a bundle");
+    let assert_checkout = || {
+        let status = git(src, &["submodule", "status", "--recursive"]);
+        assert_eq!(status.lines().count(), modules.len(), "{status}");
+        let pins: BTreeMap<_, _> = status
+            .lines()
+            .map(|line| {
+                let mut fields = line.split_whitespace();
+                let pin = fields.next().unwrap();
+                let path = fields.next().unwrap();
+                (path, pin)
+            })
+            .collect();
+        for (path, pin, contents) in &modules {
+            let module = src.join(path);
+            assert_eq!(pins[path], pin, "{status}");
+            assert_eq!(&git(&module, &["rev-parse", "HEAD"]), pin);
+            assert_eq!(
+                std::fs::read_to_string(module.join("pin.txt")).unwrap(),
+                *contents
+            );
+        }
+        for dir in std::iter::once(src.to_path_buf())
+            .chain(modules.iter().map(|(path, _, _)| src.join(path)))
+        {
+            assert!(git(&dir, &["remote"]).is_empty(), "{}", dir.display());
+            let config = git(&dir, &["config", "--local", "--list"]);
+            assert!(config.lines().all(|entry| {
+                entry.split_once('=').is_none_or(|(key, value)| {
+                    !key.ends_with(".url") && !value.ends_with(".bundle")
+                })
+            }));
+        }
+    };
+    assert_checkout();
+    git(src, &["submodule", "update", "--recursive"]);
+    assert_checkout();
     ex.cleanup(&ws).unwrap();
     conn.close();
 }
