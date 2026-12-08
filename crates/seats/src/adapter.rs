@@ -916,7 +916,7 @@ mod tests {
 
     /// Live: a task tree's git writes under the profile a turn gets, through
     /// `codex sandbox` (no model call). Needs `codex` on `PATH` (or `HGL_AI_CODEX`) and
-    /// `git`; run by hand: `cargo test -p hgl-ai-bridge codex_profile_live -- --ignored`.
+    /// `git`; run by hand: `cargo test -p hgl-ai-seats codex_profile_live -- --ignored`.
     /// `codex sandbox` cannot apply the legacy `workspace-write` policy, so this does not
     /// show the old failure; for that, run one `codex exec` turn in a worktree with the
     /// arguments of [`command`], asking it to `git commit`: the legacy arguments give
