@@ -2205,7 +2205,7 @@ fi
         // Use the builder's process-wide logging setup while proxy tests run in parallel.
         tracing::subscriber::set_global_default(subscriber).unwrap();
         // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
-        // bootstrap, reads the UTF-8 PowerShell script from stdin, and executes the exact
+        // bootstrap, decodes the UTF-8 PowerShell script from stdin, and executes the exact
         // owner-marker / record / generation / Job-Object protocol against `w.remote`.
         let fake_ps = w.root.join("fake-ps-ssh");
         let py_script = format!(
@@ -2219,8 +2219,8 @@ if "-EncodedCommand" not in cmd:
     sys.exit(0)
 b64 = cmd.rsplit(" ", 1)[-1]
 boot = base64.b64decode(b64).decode("utf-16-le")
-if "OpenStandardInput" in boot:
-    script = sys.stdin.read()
+if "FromBase64String((@($input) -join ''))" in boot:
+    script = base64.b64decode("".join(sys.stdin.read().splitlines()), validate=True).decode("utf-8")
 else:
     script = boot
 

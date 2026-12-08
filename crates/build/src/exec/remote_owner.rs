@@ -11,6 +11,7 @@
 //! that passed its check was recorded before the marker and is seen by the takeover; one
 //! that checks after exits without running its payload.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
 use super::ssh::{Dialect, MAX_COMMAND, encode_ps};
@@ -139,13 +140,12 @@ pub fn parse_kv_usize(stdout: &str, key: &str) -> Option<usize> {
         .find_map(|tok| tok.strip_prefix(&prefix)?.parse().ok())
 }
 
-/// PowerShell `-EncodedCommand` bootstrap that reads a UTF-8 script from stdin and runs
-/// it, preserving the exact exit code on PowerShell 5.1 and 7 without hitting
-/// [`MAX_COMMAND`].
+/// PowerShell consumes redirected stdin itself. Read its `$input` to avoid competing
+/// with that reader, and transport UTF-8 as base64 so the host code page cannot alter
+/// the script. Only the bootstrap counts toward [`MAX_COMMAND`].
 const PS_STDIN_BOOTSTRAP: &str = "\
 $ProgressPreference = 'SilentlyContinue'; \
-$sr = New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.Encoding]::UTF8); \
-$s = $sr.ReadToEnd(); $sr.Close(); \
+$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((@($input) -join ''))); \
 $global:LASTEXITCODE = 0; \
 & ([ScriptBlock]::Create($s)); \
 if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 } else { exit 0 }";
@@ -161,9 +161,11 @@ fn ps_stdin_cmd(script: String) -> Result<RemoteCmd, String> {
             cmdline.len()
         ));
     }
+    let mut stdin = STANDARD.encode(script.as_bytes()).into_bytes();
+    stdin.push(b'\n');
     Ok(RemoteCmd {
         cmdline,
-        stdin: Some(script.into_bytes()),
+        stdin: Some(stdin),
     })
 }
 
@@ -1282,6 +1284,24 @@ mod tests {
     }
 
     #[test]
+    fn powershell_stdin_round_trips_a_large_unicode_script() {
+        // The same payload used for the Windows SSH check in hgl-ai#1408.
+        let script = format!(
+            "# {}\n[Console]::WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('café – 東京 😀')))\nexit 37\n",
+            "x".repeat(5120)
+        );
+        assert!(script.len() > 4096);
+        let cmd = ps_stdin_cmd(script.clone()).unwrap();
+        assert!(cmd.cmdline.len() <= MAX_COMMAND);
+        assert_eq!(decode_ps_stdin(&cmd), script);
+    }
+
+    fn decode_ps_stdin(cmd: &RemoteCmd) -> String {
+        let stdin = cmd.stdin.as_deref().unwrap().strip_suffix(b"\n").unwrap();
+        String::from_utf8(STANDARD.decode(stdin).unwrap()).unwrap()
+    }
+
+    #[test]
     fn powershell_scripts_use_job_object_exclusive_create_and_csharp5_syntax() {
         let own = OwnerMarker {
             locks: 1796652487123456789,
@@ -1290,7 +1310,7 @@ mod tests {
         // Bootstrap fits well under MAX_COMMAND regardless of script size.
         let mk = create_owner_marker(Dialect::PowerShell, "C:/w", own, NONCE).unwrap();
         assert!(mk.cmdline.len() <= MAX_COMMAND, "len={}", mk.cmdline.len());
-        let mk_script = String::from_utf8(mk.stdin.unwrap()).unwrap();
+        let mk_script = decode_ps_stdin(&mk);
         assert!(mk_script.contains("[IO.FileMode]::CreateNew"));
         assert!(mk_script.contains("Get-HglHighestOwner"));
         assert!(mk_script.contains("CompareOrdinal"));
@@ -1308,7 +1328,7 @@ mod tests {
         )
         .unwrap();
         assert!(rec.cmdline.len() <= MAX_COMMAND);
-        let s = String::from_utf8(rec.stdin.unwrap()).unwrap();
+        let s = decode_ps_stdin(&rec);
         let job_join = s.find("[HglJob]::CreateAndJoin($jobName)").unwrap();
         let rec_move = s.find("[IO.File]::Move($part, $rec)").unwrap();
         let owner_check = s.find("$hi = Get-HglHighestOwner $odir").unwrap();
@@ -1329,7 +1349,7 @@ mod tests {
         // Guarded kill checks owner marker before touching the Job Object.
         let kill = guarded_kill_job_object("C:/w", own, &format!("{JOB_OBJECT_PREFIX}{NONCE}"), 5)
             .unwrap();
-        let ks = String::from_utf8(kill.stdin.unwrap()).unwrap();
+        let ks = decode_ps_stdin(&kill);
         assert!(
             ks.find("Get-HglHighestOwner").unwrap() < ks.find("TerminateAndProveEmpty").unwrap()
         );
