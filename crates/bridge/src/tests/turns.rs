@@ -645,6 +645,7 @@ async fn a_controller_batch_carries_failed_runs_and_advances_its_cursor() {
         repo: Some("demo".into()),
         commit: None,
         pr: None,
+        merge: None,
         task: Some(hgl_ai_proto::EventTask {
             repo: "demo".into(),
             issue: 40,
@@ -790,6 +791,7 @@ async fn a_controller_batch_pages_failed_events_oldest_first() {
             repo: Some("demo".into()),
             commit: None,
             pr: None,
+            merge: None,
             task: Some(hgl_ai_proto::EventTask {
                 repo: "demo".into(),
                 issue,

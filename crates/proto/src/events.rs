@@ -216,6 +216,79 @@ pub struct EventRetry {
     pub wait_secs: u64,
 }
 
+/// The commits recorded when a pull request was merged into main.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventMerge {
+    pub merge_commit: String,
+    pub resulting_main: String,
+}
+
+fn check_merge_sha(field: &str, sha: &str) -> Result<(), ProtoError> {
+    if check_head(sha).is_err() || sha.bytes().all(|b| b == b'0') {
+        return Err(ProtoError::Note(format!(
+            "a merge needs a nonzero full commit SHA for {field}"
+        )));
+    }
+    Ok(())
+}
+
+fn merge_event_id(repo: &str, pr: u64, merge_commit: &str) -> String {
+    let key = format!("{repo}\0{pr}\0{merge_commit}");
+    format!(
+        "merged-{}",
+        &hex::encode(Sha256::digest(key.as_bytes()))[..24]
+    )
+}
+
+/// A validated merge into the configured main branch, independent of its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeFact {
+    repo: String,
+    pr: u64,
+    head: String,
+    merge: EventMerge,
+}
+
+impl MergeFact {
+    /// `repo` is the configured repository key used by landed notes.
+    pub fn new(
+        repo: &str,
+        pr: u64,
+        head: &str,
+        merge_commit: &str,
+        resulting_main: &str,
+    ) -> Result<Self, ProtoError> {
+        crate::build::check_repo(repo)?;
+        if pr == 0 {
+            return Err(ProtoError::Note(
+                "a merge needs a pull request number".into(),
+            ));
+        }
+        check_merge_sha("head", head)?;
+        check_merge_sha("merge commit", merge_commit)?;
+        check_merge_sha("resulting main", resulting_main)?;
+        Ok(Self {
+            repo: repo.to_owned(),
+            pr,
+            head: head.to_owned(),
+            merge: EventMerge {
+                merge_commit: merge_commit.to_owned(),
+                resulting_main: resulting_main.to_owned(),
+            },
+        })
+    }
+
+    pub fn into_event(self, at: String, by: String) -> Event {
+        let id = merge_event_id(&self.repo, self.pr, &self.merge.merge_commit);
+        let mut event = Event::new(id, at, by, EventKind::Merged);
+        event.repo = Some(self.repo);
+        event.pr = Some(self.pr);
+        event.commit = Some(self.head);
+        event.merge = Some(self.merge);
+        event
+    }
+}
+
 /// One hub event: a stable `id`, the publisher's `at` and `by` stamps, one [`EventKind`],
 /// and, for an event about code, the repository and the exact 40-character commit.
 /// A run event adds its role's task, the note it handled, how it ended, the progress so
@@ -231,11 +304,15 @@ pub struct Event {
     pub kind: EventKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// For a merged event, the head of the merged pull request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     /// Pull request number when the note or build names one; distinct from its task issue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<u64>,
+    /// Legacy merged events stored before A1a can omit this payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<EventMerge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<EventTask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,6 +389,7 @@ impl Event {
             repo: None,
             commit: None,
             pr: None,
+            merge: None,
             task: None,
             note: None,
             ending: None,
@@ -334,27 +412,30 @@ impl Event {
             Kind::Landed => EventKind::Merged,
             _ => return None,
         };
-        let id = if note.kind == Kind::Landed {
-            let key = format!(
-                "{}\0{}\0{}",
-                note.repo.as_deref().unwrap_or(""),
-                note.pr.unwrap_or(0),
-                note.base.as_deref().unwrap_or("")
-            );
-            format!(
-                "merged-{}",
-                &hex::encode(Sha256::digest(key.as_bytes()))[..24]
+        let mut event = if kind == EventKind::Merged {
+            let merge = note.base.as_deref()?;
+            MergeFact::new(
+                note.repo.as_deref()?,
+                note.pr?,
+                note.head.as_deref()?,
+                merge,
+                merge,
             )
+            .ok()?
+            .into_event(note.created_at.clone(), note.sender.to_string())
         } else {
-            note.msg_id()
-        };
-        let mut event = Event::new(id, note.created_at.clone(), note.sender.to_string(), kind);
-        event.repo = note.repo.clone();
-        event.commit = note.head.clone();
-        event.pr = match note.kind {
-            Kind::Ready | Kind::Receipt => Some(note.issue).filter(|issue| *issue > 0),
-            Kind::Landed => note.pr,
-            _ => None,
+            let mut event = Event::new(
+                note.msg_id(),
+                note.created_at.clone(),
+                note.sender.to_string(),
+                kind,
+            );
+            event.repo = note.repo.clone();
+            event.commit = note.head.clone();
+            if matches!(kind, EventKind::Ready | EventKind::Receipt) && note.issue > 0 {
+                event.pr = Some(note.issue);
+            }
+            event
         };
         event.task = note
             .ready_authors
@@ -437,6 +518,21 @@ impl Event {
             return Err(ProtoError::Note(
                 "an event pull request names a nonzero number and its repository".into(),
             ));
+        }
+        if let Some(merge) = &self.merge {
+            let (EventKind::Merged, Some(repo), Some(pr), Some(head)) =
+                (self.kind, &self.repo, self.pr, &self.commit)
+            else {
+                return Err(ProtoError::Note(
+                    "a merge payload needs a merged event with a repository, PR and head".into(),
+                ));
+            };
+            check_merge_sha("head", head)?;
+            check_merge_sha("merge commit", &merge.merge_commit)?;
+            check_merge_sha("resulting main", &merge.resulting_main)?;
+            if self.id != merge_event_id(repo, pr, &merge.merge_commit) {
+                return Err(ProtoError::Note("event id does not match the merge".into()));
+            }
         }
         match (self.kind == EventKind::Tick, &self.tick) {
             (true, Some(t)) => t.check()?,
@@ -578,6 +674,7 @@ mod tests {
             repo: Some("hgl-ai".into()),
             commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
             pr: None,
+            merge: None,
             task: None,
             note: None,
             ending,
@@ -855,6 +952,8 @@ mod tests {
             note.issue = 365;
             note.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
             note.pr = (note_kind == Kind::Landed).then_some(365);
+            note.base = (note_kind == Kind::Landed)
+                .then(|| "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a".into());
             let event = Event::for_note(&note).unwrap();
             if note_kind == Kind::Landed {
                 assert_ne!(event.id, note.msg_id());
@@ -882,6 +981,17 @@ mod tests {
         landed.head = Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into());
         landed.base = Some("0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a".into());
         let event = Event::for_note(&landed).unwrap();
+        let legacy: Event =
+            serde_json::from_str(include_str!("../tests/fixtures/legacy-merged-event.json"))
+                .unwrap();
+        legacy.check().unwrap();
+        assert!(legacy.merge.is_none());
+        assert_eq!(event.id, legacy.id);
+        assert_eq!(event.commit, legacy.commit);
+        assert_eq!(
+            event.merge.as_ref().unwrap().merge_commit,
+            landed.base.as_deref().unwrap()
+        );
         assert_eq!(event.pr, Some(365));
         assert_eq!(event.task.as_ref().unwrap().issue, 1007);
         let mut other_recipient = landed.clone();
@@ -890,6 +1000,9 @@ mod tests {
         let mut review_cleanup = landed.clone();
         review_cleanup.issue = 365;
         assert_eq!(event.id, Event::for_note(&review_cleanup).unwrap().id);
+        let mut incomplete = landed.clone();
+        incomplete.base = None;
+        assert!(Event::for_note(&incomplete).is_none());
 
         let mut ready = Note::new(
             Seat::new("w5").unwrap(),
@@ -919,6 +1032,43 @@ mod tests {
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn merged_payload_requires_valid_shas_and_the_fact_identity() {
+        let merge = "a".repeat(40);
+        let main = "b".repeat(40);
+        let head = "c".repeat(40);
+        let event = MergeFact::new("alpha", 7, &head, &merge, &main)
+            .unwrap()
+            .into_event("20261205T041100Z".into(), "lander".into());
+        event.check().unwrap();
+        let wire = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&wire).unwrap(), event);
+
+        for pointer in ["/commit", "/merge/merge_commit", "/merge/resulting_main"] {
+            for invalid in ["1234".into(), "0".repeat(40)] {
+                let mut wire = serde_json::to_value(&event).unwrap();
+                *wire.pointer_mut(pointer).unwrap() = invalid.into();
+                let bad: Event = serde_json::from_value(wire).unwrap();
+                assert!(bad.check().is_err(), "{pointer}");
+            }
+        }
+        let mut bad = event.clone();
+        bad.kind = EventKind::Ready;
+        assert!(bad.check().is_err());
+        let mut bad = event.clone();
+        bad.pr = None;
+        assert!(bad.check().is_err());
+        let mut bad = event.clone();
+        bad.id = "a-different-event".into();
+        assert!(bad.check().is_err());
+        let mut wire = serde_json::to_value(&event).unwrap();
+        wire["merge"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resulting_main");
+        assert!(serde_json::from_value::<Event>(wire).is_err());
     }
 
     #[test]

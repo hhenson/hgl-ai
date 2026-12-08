@@ -3511,6 +3511,7 @@ async fn event_tail_lists_newest_events_and_filters_by_kind() {
         repo: Some("hgl-ai".into()),
         commit: Some("f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         pr: None,
+        merge: None,
         task: None,
         note: None,
         ending: None,
