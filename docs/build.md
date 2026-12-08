@@ -1340,7 +1340,16 @@ as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
-Its per-architecture apt plans lock every package and version selected for each
+Pass `--artifact-lock FILE` to the build to select another lock. Its
+`artifact_sources` path is relative to the lock and names the NATS URL template,
+Ubuntu source families and mirrors, base repository, agent archive origin and
+local image tag prefix. Copy both files to change a mirror and retain the digests.
+CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable.
+Source URLs are credential-free and appear in build output.
+The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
+from the step environment.
+
+The per-architecture apt plans lock every package and version selected for each
 install stage, including transitive dependencies. APT verifies package sources
 with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
 attempts against Azure, archive and ports mirrors. Mirrors may have different

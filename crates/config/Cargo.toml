@@ -20,5 +20,8 @@ thiserror.workspace = true
 url.workspace = true
 libc.workspace = true
 
+[build-dependencies]
+toml.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - containers/**
+      - examples/artifact-sources.toml
       - .github/workflows/role-images.yml
       - Cargo.toml
       - Cargo.lock
@@ -10,6 +11,7 @@ on:
     branches: [main]
     paths:
       - containers/**
+      - examples/artifact-sources.toml
       - .github/workflows/role-images.yml
       - Cargo.toml
       - Cargo.lock
@@ -19,6 +21,9 @@ on:
       - packaging/**
       - docs/roles.md
   workflow_dispatch:
+
+env:
+  ARTIFACT_LOCK: ${{ vars.ARTIFACT_LOCK || 'containers/versions.toml' }}
 
 permissions:
   contents: read
@@ -35,8 +40,8 @@ jobs:
       - id: lock
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, tomllib
-          with open("containers/versions.toml", "rb") as lock:
+          import json, os, tomllib
+          with open(os.environ["ARTIFACT_LOCK"], "rb") as lock:
               print("platforms=" + json.dumps(tomllib.load(lock)["platforms"]))
           PY
 
@@ -51,4 +56,4 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s containers -p "test_*.py"
-      - run: python3 containers/build.py all
+      - run: python3 containers/build.py all --artifact-lock "$ARTIFACT_LOCK"
