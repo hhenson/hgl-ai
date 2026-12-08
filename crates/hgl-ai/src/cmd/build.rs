@@ -699,7 +699,13 @@ const ADVISORY_DRIFT_TIMEOUT: Duration = Duration::from_secs(3);
 async fn warn_if_recipe_drifted(cfg: &Config, repo: &str, revision: u64, content: &[u8]) {
     let _ = tokio::time::timeout(
         ADVISORY_DRIFT_TIMEOUT,
-        warn_if_recipe_drifted_with(cfg, repo, revision, content, &super::doctor::PortFiles),
+        warn_if_recipe_drifted_with(
+            cfg,
+            repo,
+            revision,
+            content,
+            &super::doctor::PortFiles::new(),
+        ),
     )
     .await;
 }
@@ -1991,12 +1997,13 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             source_repo,
             merge_sha,
         } => {
-            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            let source_cfg = super::doctor::recipe_source_config()?;
+            let source_cfg = source_cfg.as_ref().unwrap_or(&cfg);
             anyhow::ensure!(
-                settings.repos.contains(&source_repo),
+                source_cfg.github.repos.contains(&source_repo),
                 "expected a configured repository: {source_repo}"
             );
-            let gh = super::gh::repo_gh(&cfg, &settings, &source_repo, GhLaunch::Unattended)?;
+            let (settings, gh) = super::doctor::recipe_source_client(source_cfg, &source_repo)?;
             let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, &source_repo)
                 .map_err(super::gh::lift)?;
             let report = hgl_ai_gh::repo_config::activate_recipes(
@@ -2086,15 +2093,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 return Ok(EXIT_OK);
             }
             let mut results = Vec::with_capacity(active.len());
+            let sources = super::doctor::PortFiles::new();
             for item in &active {
-                results.push(
-                    hgl_ai_install::doctor::check_active_recipe(
-                        &cfg,
-                        item,
-                        &super::doctor::PortFiles,
-                    )
-                    .await,
-                );
+                results
+                    .push(hgl_ai_install::doctor::check_active_recipe(&cfg, item, &sources).await);
             }
             let all_ok = results
                 .iter()
@@ -2511,12 +2513,14 @@ mod tests {
                         Ok(MainBlob {
                             head: "1111111122222222333333334444444455555555".into(),
                             content: Some(b"repo = 'alpha'\n".to_vec()),
+                            forge: None,
                         })
                     }),
                     Mode::Drift => Box::pin(async {
                         Ok(MainBlob {
                             head: "1111111122222222333333334444444455555555".into(),
                             content: Some(b"repo = 'alpha'\n# changed\n".to_vec()),
+                            forge: None,
                         })
                     }),
                     Mode::Error => Box::pin(async { Err("secret-in-reply".into()) }),

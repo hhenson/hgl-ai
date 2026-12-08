@@ -124,7 +124,21 @@ async fn activate_configs<F: Forge>(
     merge_sha: &str,
     include_release: bool,
 ) -> Result<ActivationOutcome> {
-    let mut parent = None;
+    // The standalone hook supplies a bare SHA. Verify it before a contents 404 can
+    // be interpreted as a missing recipe. The locked path has a confirmed LandedMerge.
+    let mut parent = if include_release {
+        None
+    } else {
+        Some(first_parent(forge, repo, merge_sha).await.map_err(|e| {
+            let resolved = settings.resolved_repo(repo);
+            let profile = hgl_ai_proto::redact::single_line(&resolved.profile_id, 80);
+            invalid(format!(
+                "cannot verify merge commit {merge_sha} in {} on {} profile {profile:?}: {e}",
+                resolved.full_name(),
+                resolved.provider.display_name()
+            ))
+        })?)
+    };
     let mut last_main = None;
     let mut imports = Vec::new();
     let target_repos = target_repos(settings, bus, repo).await?;

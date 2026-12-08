@@ -165,6 +165,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   drift check and warn on stderr if the active recipe differs from `main`. Seats read recipes
   and runs; builders keep `run.*`, with queued records still written by the coordinator/lander paths.
 
+  Recipe reads use each source repository's working `[forge]` profile and its
+  `[github.profile_tokens]` entry. During migration, set `HGL_AI_RECIPE_SOURCE_CONFIG`
+  to the same config file for the drift check and landing hook, with the fleet repo
+  list, working profiles and their read token files. `doctor` recipe rows and build
+  advisories also use this override. Hub access uses the command's normal config.
+  Activation fails if it cannot verify the merge and its first parent on the selected source.
+
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and
   diagnoses failures of the build itself. It never changes the code under build. Until it
