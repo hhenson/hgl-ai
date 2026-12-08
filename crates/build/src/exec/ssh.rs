@@ -2106,6 +2106,34 @@ impl Executor for Ssh {
         super::stage_git(self, ws, dep, url)
     }
 
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        let indices: Vec<_> = indices.iter().map(usize::to_string).collect();
+        if indices.is_empty() {
+            return Ok(ws.tmp.clone());
+        }
+        let prefix = self.dialect.quote(&format!("{}/s", ws.tmp));
+        let script = match self.dialect {
+            Dialect::Posix => format!(
+                r#"for i in {}; do d={prefix}"$i"; mkdir -p "$d" && test ! -L "$d" || exit 1; done"#,
+                indices.join(" ")
+            ),
+            Dialect::PowerShell => format!(
+                "$ErrorActionPreference = 'Stop'; foreach ($i in @({})) {{ \
+                 $d = [IO.Directory]::CreateDirectory({prefix} + $i); \
+                 if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ exit 1 }} }}",
+                indices.join(",")
+            ),
+        };
+        let out = self.exec_recorded("mkdirs", std::slice::from_ref(&ws.tmp), &script, SHORT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "creating step directories: {}",
+                last_line(out.stderr.as_bytes())
+            )));
+        }
+        Ok(ws.tmp.clone())
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         if let Err(e) = supported(self.platform) {
             return StepRun {
@@ -2135,7 +2163,7 @@ impl Executor for Ssh {
         }
         let dir = format!("{}/{}", ws.src, step.cwd);
         let mut env = step.env.clone();
-        if self.platform == Platform::Windows {
+        if self.platform == Platform::Windows && step.scratch.is_none() {
             env.push(("TMP".into(), ws.tmp.clone()));
             env.push(("TEMP".into(), ws.tmp.clone()));
         }

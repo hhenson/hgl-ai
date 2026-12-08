@@ -508,6 +508,13 @@ impl Local {
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
+        if let Some(tmp) = &step.scratch {
+            if ws.job.is_none() {
+                run.grant_prepared_scratch(Path::new(tmp))?;
+            }
+            run.set_env("TMPDIR", tmp);
+            run.set_env("CLAUDE_CODE_TMPDIR", tmp);
+        }
         let src = Path::new(&ws.src).canonicalize()?;
         let cwd = src.join(&step.cwd).canonicalize()?;
         if !cwd.starts_with(&src) || !src.starts_with(work.canonicalize()?) {
@@ -1287,6 +1294,7 @@ impl Executor for Local {
         let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
+            scratch: None,
             name: "cargo-preflight".into(),
             cwd: ".".into(),
             cargo: None,
@@ -1327,6 +1335,24 @@ cargo fetch --offline --locked --target "$host""#;
         self.plain_sources(ws, sources, log_dir, cancel)
     }
 
+    fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
+        let create = || -> std::io::Result<String> {
+            let root = Path::new(&ws.tmp).canonicalize()?;
+            for index in indices {
+                let dir = root.join(format!("s{index}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AlreadyExists
+                            && dir.symlink_metadata()?.is_dir() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(root.display().to_string())
+        };
+        create().map_err(|e| HostError::Failed(e.to_string()))
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
@@ -1359,7 +1385,7 @@ cargo fetch --offline --locked --target "$host""#;
                             inherited_step(
                                 step,
                                 &Path::new(&ws.src).join(&step.cwd),
-                                Path::new(&ws.tmp),
+                                Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
                                 nonce,
                                 rustup.as_deref(),
                             )
@@ -2143,6 +2169,7 @@ mod tests {
         let tmp = cwd.join("tmp");
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
+            scratch: None,
             name: "env".into(),
             cwd: ".".into(),
             env: vec![
@@ -2212,6 +2239,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let step = StepSpec {
+            scratch: None,
             cargo: Some(CargoPaths::Task {
                 home: root.join("cargo-home"),
             }),

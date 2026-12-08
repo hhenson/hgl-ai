@@ -15,7 +15,8 @@ pub(super) struct StepContext<'a> {
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
     pub mirrors: BTreeMap<String, String>,
-    pub outputs: [(String, String); 2],
+    pub cargo_root: String,
+    pub scratch_root: String,
 }
 
 pub(super) struct Completion {
@@ -29,9 +30,29 @@ impl StepContext<'_> {
         self.opts.log_dir.join(format!("{}.log", step.name))
     }
 
-    pub fn prepare(&self, step: &Step) -> Result<StepSpec, HostError> {
+    pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
+        if step
+            .cargo_group
+            .as_deref()
+            .is_some_and(|g| !crate::recipe::cargo_group_ok(g))
+        {
+            return Err(HostError::Failed("invalid Cargo output group".into()));
+        }
+        let outputs = super::cargo_outputs(&self.cargo_root, step.cargo_group.as_deref());
+        let scratch = crate::exec::step_tmp(&self.scratch_root, index);
+        let mut paths = Vec::from(outputs);
+        paths.push(("TMPDIR".into(), scratch.clone()));
+        if exec.platform() == hgl_ai_proto::build::Platform::Windows {
+            paths.extend([
+                ("TEMP".into(), scratch.clone()),
+                ("TMP".into(), scratch.clone()),
+            ]);
+        }
+        let reserved = |key: &str| paths.iter().any(|(k, _)| key.eq_ignore_ascii_case(k));
         let mut env = self.build_env.clone();
+        env.retain(|(key, _)| !reserved(key));
+        env.extend_from_slice(&paths);
         for n in exec.sdk_names() {
             if let Some(p) = exec.sdk(&n) {
                 env.push((sdk_var(&n), p));
@@ -75,17 +96,17 @@ impl StepContext<'_> {
             }
         }
         for (k, v) in self.recipe.env.iter().chain(&step.env) {
-            if self
-                .outputs
-                .iter()
-                .any(|(name, _)| k.eq_ignore_ascii_case(name))
-            {
+            if reserved(k) {
                 continue;
             }
             let v = expand_vars(v, &env);
             env.push((k.clone(), v));
         }
+        if let Some(admission) = &self.opts.admission {
+            admission.bound_jobs(&mut env);
+        }
         Ok(StepSpec {
+            scratch: Some(scratch),
             cargo: self.opts.cargo.clone(),
             name: step.name.clone(),
             script: step

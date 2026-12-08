@@ -134,6 +134,7 @@ pub struct Lane {
     /// Job directories of builds running now; no cleanup touches them.
     live: Mutex<std::collections::BTreeSet<String>>,
     cargo_cache: Option<Arc<Cache>>,
+    step_pool: Option<Arc<driver::admission::Host>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
     pub host_id: String,
     sleep_grace: Option<i64>,
@@ -189,6 +190,7 @@ impl Lane {
             stale_pass: tokio::sync::Mutex::new(()),
             live: Mutex::new(std::collections::BTreeSet::new()),
             cargo_cache: None,
+            step_pool: None,
             host_id: String::new(),
             sleep_grace: None,
             main_node: None,
@@ -1146,6 +1148,9 @@ async fn lane_loop(
     ));
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
+    // A new in-memory pool must account for a predecessor even when that
+    // predecessor predates admission. No new work until its run locks drain.
+    let mut pool_ready = lane.proxy.is_some();
     while let Some(inbox) = inbox.as_mut() {
         if *shutdown.borrow() || *drain.borrow() {
             break;
@@ -1153,7 +1158,17 @@ async fn lane_loop(
         while jobs.try_join_next().is_some() {}
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes.
-        let open = lane.power_awake.load(Ordering::SeqCst)
+        if !pool_ready {
+            pool_ready = lane
+                .runs
+                .admission_clear(lane.step_pool.is_some())
+                .unwrap_or_else(|e| {
+                    tracing::warn!(builder = %lane.label, "checking outgoing step admission: {e}");
+                    false
+                });
+        }
+        let open = pool_ready
+            && lane.power_awake.load(Ordering::SeqCst)
             && lane.swept.load(Ordering::SeqCst)
             && !lane.promoting.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
@@ -1254,7 +1269,7 @@ async fn lane_loop(
                 continue;
             }
             // Held on this host's disk while it runs: an incoming builder leaves it alone.
-            let run = match lane.runs.register(&job.id) {
+            let run = match lane.runs.register(&job.id, lane.step_pool.is_some()) {
                 Ok(r) => Arc::new(Mutex::new(r)),
                 Err(e) => {
                     tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
@@ -2093,6 +2108,10 @@ async fn execute_job(
             if job.cold { "1" } else { "0" }.into(),
         ));
         let opts = Options {
+            admission: lane
+                .step_pool
+                .as_ref()
+                .map(|pool| pool.build(&job.repo, stored.revision)),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // Remote builder jobs carry no external workflow event or tag trigger, so they
@@ -2512,19 +2531,27 @@ where
                 })?,
             )
         };
-        out.push(Arc::new(
-            Lane::new(
-                cfg.host.clone(),
-                builder_inbox(&cfg.host).map_err(|e| err(&e))?,
-                exec,
+        let mut lane = Lane::new(
+            cfg.host.clone(),
+            builder_inbox(&cfg.host).map_err(|e| err(&e))?,
+            exec,
+            cfg.builder.concurrency,
+            logs.join(&cfg.host),
+        )
+        .with_power(sleep_grace, cfg)
+        .with_host_id(host_id.clone())
+        .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
+        .with_snapshots(work_root.join("snapshots"));
+        if let Some(gib) = cfg.builder.step_memory_gib {
+            let pool = driver::admission::Host::native(
+                gib,
                 cfg.builder.concurrency,
-                logs.join(&cfg.host),
+                cfg.builder.parallel_revisions.clone(),
             )
-            .with_power(sleep_grace, cfg)
-            .with_host_id(host_id.clone())
-            .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib)
-            .with_snapshots(work_root.join("snapshots")),
-        ));
+            .map_err(|e| err(&e))?;
+            lane.step_pool = Some(pool);
+        }
+        out.push(Arc::new(lane));
     }
     let mut refused = false;
     for r in &cfg.builder.remote {

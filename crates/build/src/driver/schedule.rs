@@ -8,6 +8,7 @@ use hgl_ai_proto::build::{StepStatus, StepSummary, Summary};
 use hgl_ai_proto::utc_now_stamp;
 
 use super::Driven;
+use super::admission::{BuildAdmission, Client, Permit};
 use super::step::{Completion, StepContext};
 use crate::exec::{Cancel, HostError, StepSpec};
 use crate::recipe::{Need, Step};
@@ -19,6 +20,7 @@ struct Slot<'a> {
     plan: StepPlan,
     deps: Vec<usize>,
     summary: Option<StepSummary>,
+    prepared: Option<(StepSpec, StepSummary)>,
 }
 
 struct Schedule<'a> {
@@ -54,6 +56,7 @@ impl<'a> Schedule<'a> {
                     plan,
                     deps,
                     summary: None,
+                    prepared: None,
                 }
             })
             .collect();
@@ -67,18 +70,17 @@ impl<'a> Schedule<'a> {
         }
     }
 
-    fn next(&self, stopping: bool) -> Option<usize> {
-        self.slots.iter().position(|slot| {
-            slot.summary.is_none()
-                && (stopping
-                    || slot.plan.is_skipped()
-                    || slot.deps.iter().all(|&idx| {
-                        self.slots[idx]
-                            .summary
-                            .as_ref()
-                            .is_some_and(|st| st.status != StepStatus::Running)
-                    }))
-        })
+    fn ready(&self, index: usize, stopping: bool) -> bool {
+        let slot = &self.slots[index];
+        slot.summary.is_none()
+            && (stopping
+                || slot.plan.is_skipped()
+                || slot.deps.iter().all(|&dep| {
+                    self.slots[dep]
+                        .summary
+                        .as_ref()
+                        .is_some_and(|st| st.status != StepStatus::Running)
+                }))
     }
 
     /// Record an immediate outcome or prepare a command. A missing static
@@ -89,7 +91,7 @@ impl<'a> Schedule<'a> {
         ctx: &StepContext<'_>,
         external: &Cancel,
         child: &Cancel,
-    ) -> Option<(StepSpec, StepSummary)> {
+    ) -> bool {
         let slot = &self.slots[index];
         let step = slot.step;
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
@@ -103,6 +105,8 @@ impl<'a> Schedule<'a> {
         } else if let Some(why) = &self.stop_rest {
             st.status = StepStatus::Skipped;
             st.reason = Some(why.clone());
+        } else if slot.prepared.is_some() {
+            return true;
         } else {
             let failed_dep = slot
                 .deps
@@ -110,7 +114,7 @@ impl<'a> Schedule<'a> {
                 .rev()
                 .filter_map(|&dep| self.slots[dep].summary.as_ref())
                 .find(|s| s.status != StepStatus::Pass);
-            match (ctx.prepare(step), failed_dep) {
+            match (ctx.prepare(index, step), failed_dep) {
                 (Err(HostError::Unreachable(_)), _) => {
                     self.unreachable = true;
                     child.cancel();
@@ -128,13 +132,101 @@ impl<'a> Schedule<'a> {
                 }
                 (Ok(spec), None) => {
                     st.log = Some(ctx.log(step).display().to_string());
-                    self.slots[index].summary = Some(st.clone());
-                    return Some((spec, st));
+                    self.slots[index].prepared = Some((spec, st));
+                    return true;
                 }
             }
         }
         self.slots[index].summary = Some(st);
-        None
+        false
+    }
+
+    fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
+        let slot = &mut self.slots[index];
+        let (spec, st) = slot.prepared.take().expect("prepared step");
+        slot.summary = Some(st.clone());
+        Dispatch {
+            index,
+            spec,
+            st,
+            permit,
+        }
+    }
+
+    fn choose(
+        &mut self,
+        ctx: &StepContext<'_>,
+        external: &Cancel,
+        child: &Cancel,
+        admission: Option<(&BuildAdmission, &Client)>,
+        running: usize,
+        width: usize,
+    ) -> Result<Dispatch, Idle> {
+        if self.unreachable || running == width {
+            return Err(if running == 0 { Idle::Done } else { Idle::Wait });
+        }
+        let active = self.slots.iter().filter(|s| {
+            s.summary
+                .as_ref()
+                .is_some_and(|st| st.status == StepStatus::Running)
+        });
+        let used = active
+            .clone()
+            .map(|s| s.step.memcap_bytes())
+            .fold(0, u64::saturating_add);
+        let groups: Vec<_> = active
+            .map(|s| s.step.cargo_group.as_deref().unwrap_or("default"))
+            .collect();
+        let mut blocked = None;
+        for i in 0..self.slots.len() {
+            if !self.ready(i, external.is_cancelled() || self.stop_rest.is_some()) {
+                continue;
+            }
+            if !self.prepare(i, ctx, external, child) {
+                return Err(Idle::Retry);
+            }
+            let Some((policy, client)) = admission else {
+                return Ok(self.dispatch(i, None));
+            };
+            let step = self.slots[i].step;
+            let bytes = step.memcap_bytes();
+            if bytes > policy.host.total {
+                let (_, mut st) = self.slots[i].prepared.take().unwrap();
+                st.log = None;
+                st.status = StepStatus::NotRun;
+                st.reason = Some(format!(
+                    "requests {} bytes, host step budget is {} bytes",
+                    bytes, policy.host.total
+                ));
+                self.slots[i].summary = Some(st);
+                if !ctx.opts.keep_going {
+                    self.stop_after(format!("{} did not run", step.name), child);
+                }
+                return Err(Idle::Retry);
+            }
+            if !policy.fits_build(used, bytes)
+                || groups.contains(&step.cargo_group.as_deref().unwrap_or("default"))
+            {
+                continue;
+            }
+            if let Some(permit) = client.take(bytes, false) {
+                return Ok(self.dispatch(i, Some(permit)));
+            }
+            blocked.get_or_insert((i, bytes));
+            // Width one preserves recipe order even when the host is full.
+            if width == 1 {
+                break;
+            }
+        }
+        if let Some((index, bytes)) = blocked {
+            if running == 0
+                && let Some(permit) = admission.unwrap().1.take(bytes, true)
+            {
+                return Ok(self.dispatch(index, Some(permit)));
+            }
+            return Err(Idle::Wait);
+        }
+        Err(if running == 0 { Idle::Done } else { Idle::Wait })
     }
 
     fn publish(&mut self, progress: &mut dyn FnMut(&Summary)) {
@@ -170,6 +262,19 @@ impl<'a> Schedule<'a> {
     }
 }
 
+struct Dispatch {
+    index: usize,
+    spec: StepSpec,
+    st: StepSummary,
+    permit: Option<Permit>,
+}
+
+enum Idle {
+    Retry,
+    Wait,
+    Done,
+}
+
 // A panicking progress callback or worker must also release siblings waiting on cancellation
 // before the enclosing scope joins them.
 struct CancelOnUnwind<'a>(&'a Cancel);
@@ -199,31 +304,47 @@ pub(super) fn run(
     std::thread::scope(|scope| {
         let _on_unwind = CancelOnUnwind(&child);
         let child = &child;
-        let (tx, rx) = mpsc::channel::<(usize, std::thread::Result<Completion>)>();
+        // None wakes a capacity/cancellation waiter, Some carries a reaped worker.
+        let (tx, rx) = mpsc::channel::<Option<(usize, std::thread::Result<Completion>)>>();
+        let wake = || {
+            let tx = tx.clone();
+            move || {
+                let _ = tx.send(None);
+            }
+        };
+        let client = ctx.opts.admission.as_ref().map(|a| a.client(wake()));
+        let _on_stop = external.hook(wake());
+        let admission = ctx.opts.admission.as_ref().zip(client.as_ref());
         let mut running = 0;
         loop {
-            // Observe queued completions before issuing more work. Wait only
-            // when at capacity or every remaining step needs a running one.
-            let stopping = external.is_cancelled() || state.stop_rest.is_some();
-            let next = (running < width && !state.unreachable)
-                .then(|| state.next(stopping))
-                .flatten();
-            let completed = if running > 0 && next.is_none() {
-                Some(rx.recv().expect("every worker reports its result"))
-            } else {
-                rx.try_recv().ok()
+            let (work, event) = match rx.try_recv() {
+                Ok(event) => (None, event),
+                Err(_) => match state.choose(ctx, external, child, admission, running, width) {
+                    Ok(work) => (Some(work), None),
+                    Err(Idle::Retry) => continue,
+                    Err(Idle::Done) => break,
+                    Err(Idle::Wait) => (
+                        None,
+                        rx.recv()
+                            .expect("a worker, pool or cancellation wakes the build"),
+                    ),
+                },
             };
-            if let Some((index, result)) = completed {
+            if let Some((index, result)) = event {
                 running -= 1;
                 let done = result.unwrap_or_else(|panic| resume_unwind(panic));
                 state.finished(index, done, ctx.opts.keep_going, child);
                 if !state.unreachable {
                     state.publish(progress);
                 }
-                continue;
             }
-            let Some(index) = next else { break };
-            let Some((spec, mut st)) = state.prepare(index, ctx, external, child) else {
+            let Some(Dispatch {
+                index,
+                spec,
+                mut st,
+                permit,
+            }) = work
+            else {
                 continue;
             };
             state.publish(progress);
@@ -238,6 +359,7 @@ pub(super) fn run(
             let step = state.slots[index].step;
             if width == 1 {
                 let done = ctx.execute(step, spec, st, child);
+                drop(permit);
                 state.finished(index, done, ctx.opts.keep_going, child);
                 if !state.unreachable {
                     state.publish(progress);
@@ -247,7 +369,8 @@ pub(super) fn run(
                 scope.spawn(move || {
                     let done =
                         catch_unwind(AssertUnwindSafe(|| ctx.execute(step, spec, st, child)));
-                    let _ = tx.send((index, done));
+                    let _ = tx.send(Some((index, done)));
+                    drop(permit); // Executor has waited for the tree, collected artifacts and parsed the log.
                 });
                 running += 1;
             }

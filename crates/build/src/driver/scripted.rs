@@ -407,3 +407,173 @@ fn shutdown_and_remote_loss_drain_workers_and_preserve_the_retry_signal() {
         }
     }
 }
+
+fn pooled_build(
+    host: &std::sync::Arc<super::admission::Host>,
+    steps: &[(&str, u64, Option<&str>)],
+) -> Build {
+    let mut b = Build::new(
+        &steps
+            .iter()
+            .map(|&(name, _, _)| (name, &[][..]))
+            .collect::<Vec<_>>(),
+    );
+    for (s, &(_, cap, group)) in b.recipe.steps.iter_mut().zip(steps) {
+        s.memcap_gb = Some(cap);
+        s.cargo_group = group.map(str::to_owned);
+    }
+    b.opts.admission = Some(host.build("fixture", 1));
+    b
+}
+
+#[test]
+fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
+    use super::admission::Host;
+    let host = Host::new(16 << 30, 32, 2, [("fixture".into(), 1)].into());
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("first", 4, None),
+            ("same", 1, Some("default")),
+            ("large", 9, Some("compile")),
+            ("small", 4, Some("lint")),
+        ],
+    );
+    build.opts.cargo = Some(crate::exec::CargoPaths::BuilderLease("slot".into()));
+    build.recipe.env.extend([
+        ("CMAKE_BUILD_PARALLEL_LEVEL".into(), "2".into()),
+        ("CARGO_BUILD_JOBS".into(), "90".into()),
+        ("TMPDIR".into(), "wrong".into()),
+        ("CARGO_TARGET_DIR".into(), "wrong".into()),
+    ]);
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        let get = |k: &str| {
+            step.env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == k)
+                .unwrap()
+                .1
+                .as_str()
+        };
+        let (index, group) = match step.name.as_str() {
+            "first" => {
+                release.wait();
+                (0, "")
+            }
+            "same" => (1, ""),
+            "large" => (2, "/groups/compile"),
+            "small" => (3, "/groups/lint"),
+            _ => unreachable!(),
+        };
+        assert!(get("TMPDIR").ends_with(&format!("/s{index}")));
+        assert_eq!(get("CARGO_TARGET_DIR"), format!("slot{group}/target"));
+        assert_eq!(
+            get("CARGO_BUILD_BUILD_DIR"),
+            format!("slot{group}/intermediates")
+        );
+        assert_eq!(get("CARGO_BUILD_JOBS"), "4");
+        assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL"), "2");
+        pass()
+    });
+    let mut backfilled = false;
+    let summary = build
+        .run::<1>(&exec, &Cancel::default(), |s| {
+            if !backfilled
+                && s.steps
+                    .iter()
+                    .any(|st| st.name == "small" && st.status == StepStatus::Pass)
+            {
+                assert_eq!(
+                    s.steps
+                        .iter()
+                        .map(|st| st.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["first", "small"]
+                );
+                release.open();
+                backfilled = true;
+            }
+            if s.steps
+                .iter()
+                .any(|st| st.name == "large" && st.status == StepStatus::Running)
+            {
+                assert_eq!(
+                    s.steps
+                        .iter()
+                        .filter(|st| st.status == StepStatus::Running)
+                        .count(),
+                    1
+                );
+            }
+        })
+        .summary;
+    assert!(backfilled);
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 4]);
+}
+
+#[test]
+fn queued_cancellation_and_reap_return_the_whole_cap() {
+    use super::admission::Host;
+    let host = Host::new(64 << 30, 32, 2, [("fixture".into(), 1)].into());
+    let build = pooled_build(&host, &[("oversize", 40, None)]);
+    let (started, stopping, reap) = (Gate::new(), Gate::new(), Gate::new());
+    let cancel = Cancel::default();
+    let queued_cancel = Cancel::default();
+    let busy = Script(|_: &StepSpec, _: &Path, cancel: &Cancel| {
+        let tx = stopping.tx.clone();
+        let _hook = cancel.hook(move || tx.send(()).unwrap());
+        started.open();
+        reap.wait();
+        StepRun {
+            stopped: true,
+            ..Default::default()
+        }
+    });
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| build.run::<1>(&busy, &cancel, |_| {}));
+        started.wait();
+        let queued = scope.spawn(|| {
+            let never = Script(|_: &StepSpec, _: &Path, _: &Cancel| panic!("queued step ran"));
+            build.run::<1>(&never, &queued_cancel, |_| {})
+        });
+        host.wait_for_queued();
+        queued_cancel.cancel();
+        assert_eq!(
+            statuses(&queued.join().unwrap().summary),
+            [StepStatus::Stopped]
+        );
+        cancel.cancel();
+        stopping.wait();
+        let next = scope.spawn(|| {
+            let success = Script(|_: &StepSpec, _: &Path, _: &Cancel| pass());
+            build.run::<1>(&success, &Cancel::default(), |_| {})
+        });
+        host.wait_for_queued(); // cancellation alone did not return the running permit
+        reap.open();
+        assert_eq!(
+            statuses(&first.join().unwrap().summary),
+            [StepStatus::Stopped]
+        );
+        assert_eq!(statuses(&next.join().unwrap().summary), [StepStatus::Pass]);
+    });
+}
+
+#[test]
+fn unfundable_step_names_requested_and_maximum_caps() {
+    let host = super::admission::Host::new(16 << 30, 16, 2, Default::default());
+    let mut build = pooled_build(&host, &[("large", 17, None), ("small", 1, None)]);
+    build.opts.keep_going = true;
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.name, "small");
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&result), [StepStatus::NotRun, StepStatus::Pass]);
+    let why = result.steps[0].reason.as_deref().unwrap();
+    for gb in [16u64, 17] {
+        assert!(why.contains(&(gb << 30).to_string()));
+    }
+    assert!(result.steps[0].log.is_none());
+}

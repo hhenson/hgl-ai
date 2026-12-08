@@ -2865,7 +2865,10 @@ printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
     let run = logs.join(summary["id"].as_str().unwrap());
     let actual = std::fs::read_to_string(run.join("env.log")).unwrap();
     let (tmp, target) = actual.trim_end().split_once('\n').unwrap();
-    assert_eq!(Path::new(tmp), run.join("tmp"));
+    assert_eq!(
+        Path::new(tmp).canonicalize().unwrap(),
+        run.join("tmp/s0").canonicalize().unwrap()
+    );
     assert!(Path::new(target).starts_with(build.join("cargo")));
     assert!(Path::new(target).ends_with("target"));
 }

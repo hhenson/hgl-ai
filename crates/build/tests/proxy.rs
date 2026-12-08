@@ -489,6 +489,7 @@ shutil.copyfile(sys.argv[-2], dest)
 
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
+        scratch: None,
         cargo: None,
         name: name.into(),
         script: script.into(),
@@ -698,7 +699,23 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     // The whole driver, parsing on the proxy's side.
     let ws = ex.prepare(&w.checkout("20261127-083000-cccccc")).unwrap();
     let recipe = Recipe::parse(
-        "repo = \"demo\"\n[[step]]\nname = \"ok\"\nrun = \"test -f main.c\"\n[[step]]\nname = \"cc\"\nrun = \"echo 'main.c:1:5: error: expected ; before }' >&2; exit 1\"\nparser = \"gcc\"\n",
+        r#"repo = "demo"
+[[step]]
+name = "ok"
+cargo_group = "first"
+run = '''
+test -f main.c && test "$TMP" = "$TEMP" && test "$TMP" = "$TMPDIR" &&
+touch "$TMPDIR/first" && test "${CARGO_TARGET_DIR%/target}" = "${CARGO_BUILD_BUILD_DIR%/intermediates}" &&
+test "${CARGO_TARGET_DIR%/groups/first/target}" != "$CARGO_TARGET_DIR"
+'''
+[[step]]
+name = "cc"
+run = '''
+test -d "$TMPDIR" && test ! -e "$TMPDIR/first" && echo 'main.c:1:5: error: expected ; before }' >&2
+exit 1
+'''
+parser = "gcc"
+"#,
     )
     .unwrap();
     let meta = Meta {

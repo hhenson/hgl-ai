@@ -818,10 +818,13 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
 repo = "demo"
 [[step]]
 name = "compile"
+cargo_group = "app"
 run = 'CARGO_HOME="$TMPDIR/cargo-home" cargo build --offline -v --color never'
 memcap_gb = 4
 [[step]]
 name = "run"
+cargo_group = "app"
+needs = ["step:compile"]
 run = 'test "$("$CARGO_TARGET_DIR/debug/app")" = "$(cat expect.txt)"'
 time = "30s"
 "#;
@@ -864,6 +867,9 @@ time = "30s"
     let [src] = &checkouts()[..] else {
         panic!("one slot: {:?}", checkouts())
     };
+    let group = src.parent().unwrap().join("groups/app");
+    assert!(group.join("target/debug/app").is_file());
+    assert!(group.join("intermediates").is_dir());
     let untouched = mtime(src);
     // A step can write the checkout: a repository planted in place of its `.git` is
     // never used.

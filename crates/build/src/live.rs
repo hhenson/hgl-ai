@@ -29,6 +29,7 @@ pub struct Run {
     id: String,
     lock: FileLock,
     dirs: Vec<String>,
+    pooled: bool,
 }
 
 /// What other processes of the lane are running now.
@@ -38,6 +39,7 @@ pub struct Others {
     pub runs: BTreeMap<String, u32>,
     /// The job directories they use (names under `jobs/`).
     pub dirs: BTreeSet<String>,
+    pooled: bool,
 }
 
 impl Others {
@@ -57,8 +59,12 @@ impl Live {
         })
     }
 
-    fn content(&self, dirs: &[String]) -> Vec<u8> {
+    fn content(&self, dirs: &[String], pooled: bool) -> Vec<u8> {
         let mut s = format!("pid {}\n", std::process::id());
+        if pooled {
+            // Older readers treat an unknown line as an unused job directory.
+            s.push_str("# step admission\n");
+        }
         for d in dirs {
             s.push_str(d);
             s.push('\n');
@@ -67,7 +73,7 @@ impl Live {
     }
 
     /// Hold run `id` for this process.
-    pub fn register(self: &Arc<Self>, id: &str) -> io::Result<Run> {
+    pub fn register(self: &Arc<Self>, id: &str, pooled: bool) -> io::Result<Run> {
         hgl_ai_proto::build::check_build_id(id)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let path = self.dir.join(id);
@@ -84,7 +90,7 @@ impl Live {
                 }
             }
         };
-        lock.rewrite(&self.content(&[]))?;
+        lock.rewrite(&self.content(&[], pooled))?;
         self.own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -94,6 +100,7 @@ impl Live {
             id: id.to_string(),
             lock,
             dirs: Vec::new(),
+            pooled,
         })
     }
 
@@ -113,7 +120,7 @@ impl Live {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(run.id.clone(), run.dirs.clone());
-        run.lock.rewrite(&self.content(&run.dirs))
+        run.lock.rewrite(&self.content(&run.dirs, run.pooled))
     }
 
     /// The job directories every process of the lane uses now, this one's included: what
@@ -124,6 +131,20 @@ impl Live {
         let own = self.own.lock().unwrap_or_else(|e| e.into_inner());
         dirs.extend(own.values().flatten().cloned());
         Ok(dirs)
+    }
+
+    /// A new pool waits for all outgoing builds. Disabling it also waits for
+    /// outgoing pooled builds. Hold the directory gate against marker rewrites.
+    pub fn admission_clear(&self, pooled: bool) -> io::Result<bool> {
+        let Some(_gate) = FileLock::try_lock(&self.dir.join(GATE))? else {
+            return Ok(false);
+        };
+        let others = self.others()?;
+        Ok(if pooled {
+            others.runs.is_empty()
+        } else {
+            !others.pooled
+        })
     }
 
     /// The runs other processes hold. Files no process holds are removed.
@@ -164,8 +185,13 @@ impl Live {
                         .and_then(|l| l.strip_prefix("pid "))
                         .and_then(|p| p.trim().parse().ok())
                         .unwrap_or(0);
-                    out.dirs
-                        .extend(lines.filter(|l| !l.is_empty()).map(str::to_string));
+                    for line in lines.filter(|l| !l.is_empty()) {
+                        if line == "# step admission" {
+                            out.pooled = true;
+                        } else {
+                            out.dirs.insert(line.to_owned());
+                        }
+                    }
                     out.runs.insert(id, pid);
                 }
             }
@@ -208,10 +234,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let logs = d.path().join("lab1");
         let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let mut a = outgoing.register(A).unwrap();
+        let mut a = outgoing.register(A, false).unwrap();
         outgoing.add_dir(&mut a, "cache-lab1.linux-x").unwrap();
         outgoing.add_dir(&mut a, &format!("{A}-r1")).unwrap();
-        let b = incoming.register(B).unwrap();
+        let b = incoming.register(B, false).unwrap();
         let seen = incoming.others().unwrap();
         assert_eq!(
             seen.runs,
@@ -226,7 +252,7 @@ mod tests {
             outgoing.others().unwrap().runs.keys().collect::<Vec<_>>(),
             [B]
         );
-        assert!(incoming.register(A).is_err(), "one process per run");
+        assert!(incoming.register(A, false).is_err(), "one process per run");
         drop(a);
         assert_eq!(incoming.others().unwrap(), Others::default());
         assert_eq!(incoming.others().unwrap().outgoing(), None);
@@ -246,9 +272,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let logs = d.path().join("lab1");
         let (outgoing, incoming) = (Live::new(&logs), Live::new(&logs));
-        let mut a = outgoing.register(A).unwrap();
+        let mut a = outgoing.register(A, false).unwrap();
         outgoing.add_dir(&mut a, A).unwrap();
-        let mut b = incoming.register(B).unwrap();
+        let mut b = incoming.register(B, false).unwrap();
         incoming.add_dir(&mut b, B).unwrap();
         incoming.add_dir(&mut b, &format!("{B}-r1")).unwrap();
         let both = BTreeSet::from([A.to_string(), B.to_string(), format!("{B}-r1")]);
@@ -258,6 +284,22 @@ mod tests {
         assert_eq!(incoming.in_use().unwrap(), BTreeSet::from([A.to_string()]));
         drop(a);
         assert!(incoming.in_use().unwrap().is_empty());
+    }
+
+    #[test]
+    fn admission_waits_for_the_outgoing_budget_in_either_direction() {
+        let d = tempfile::tempdir().unwrap();
+        let logs = d.path().join("lane");
+        let (old, new) = (Live::new(&logs), Live::new(&logs));
+        for pooled in [false, true] {
+            let mut run = old.register(A, pooled).unwrap();
+            old.add_dir(&mut run, A).unwrap();
+            assert!(!new.admission_clear(true).unwrap());
+            assert_eq!(new.admission_clear(false).unwrap(), !pooled);
+            drop(run);
+            assert!(new.admission_clear(true).unwrap());
+            assert!(new.admission_clear(false).unwrap());
+        }
     }
 
     /// A file left by a process that is gone (no lock on it) is not a live run.
@@ -271,6 +313,6 @@ mod tests {
         let live = Live::new(&logs);
         assert_eq!(live.others().unwrap(), Others::default());
         assert!(!dir.join(A).exists());
-        live.register(A).unwrap();
+        live.register(A, false).unwrap();
     }
 }

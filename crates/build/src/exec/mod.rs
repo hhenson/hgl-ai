@@ -131,6 +131,11 @@ impl Workspace {
     }
 }
 
+/// Short, unique within this plan, including on case-insensitive hosts.
+pub(crate) fn step_tmp(root: &str, index: usize) -> String {
+    format!("{root}/s{index}")
+}
+
 /// Why a checkout did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prep {
@@ -143,6 +148,9 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// A supervisor-prepared directory on the execution host. Internal preflight
+    /// commands keep their executor's own temporary directory.
+    pub scratch: Option<String>,
     /// Cargo paths assigned by the supervisor.
     pub cargo: Option<CargoPaths>,
     pub name: String,
@@ -278,6 +286,11 @@ pub trait Executor: Send + Sync {
     /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
     fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {
         None
+    }
+    /// Prepare the selected step directories and return their parent on this
+    /// executor's host. In-memory executors do not need filesystem backing.
+    fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
+        Ok(ws.tmp.clone())
     }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
