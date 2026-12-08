@@ -309,6 +309,44 @@ fn seat_edits_take_effect_while_a_removed_seat_finishes_its_turn() {
 }
 
 #[test]
+fn bridge_status_reports_a_stopped_host_until_a_successor_appears() {
+    let d = Scratch::new("bridge-down");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (host, _, cfg) = deploy_paths(&d.0, &hub, "");
+    let logs = || log(&host);
+    let serve = |daemon: &Daemon| {
+        let pid = daemon.0.id();
+        until("the bridge serves w1", 30, &logs, || {
+            status(&cfg).iter().any(|h| {
+                h.bridge.as_ref().is_some_and(|b| b.pid == pid)
+                    && h.seats.iter().any(|s| s.seat.as_str() == "w1")
+            })
+        });
+    };
+    let daemon = start_bridge(&d.0, &host, &cfg);
+    serve(&daemon);
+    stop_bridge(daemon, &logs);
+
+    let report = || {
+        let o = hgl(&cfg, &["bridge", "status"]).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+        out(&o)
+    };
+    let down = report();
+    assert!(
+        down.lines().any(|line| {
+            line.starts_with("host-a down since ") && line.split_whitespace().count() >= 4
+        }),
+        "expected a last-seen time after the heartbeat was removed, got {down:?}"
+    );
+
+    let successor = start_bridge(&d.0, &host, &cfg);
+    serve(&successor);
+    assert!(!report().contains("host-a down since "));
+    stop_bridge(successor, &logs);
+}
+
+#[test]
 fn a_handover_timeout_stops_the_stuck_turn_and_a_restart_takes_its_note() {
     let d = Scratch::new("handover-timeout");
     let Some(hub) = Hub::start(&d.0) else { return };
