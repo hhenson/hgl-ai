@@ -65,16 +65,13 @@ impl Fleet {
                     .is_some_and(|b| b.upgrading || b.draining_since.is_some())
                 {
                     Some("bridge draining".into())
-                } else if let Some(family) = self
-                    .caps
-                    .iter()
-                    .find(|c| c.seat == r.seat && c.role == Role::Implementor)
-                    .and_then(|c| c.family)
-                    .filter(|f| *f != r.family)
-                {
-                    Some(format!("requires family {family}, serving {}", r.family))
                 } else {
-                    None
+                    self.caps
+                        .iter()
+                        .find(|c| c.seat == r.seat && c.role == Role::Implementor)
+                        .and_then(|c| c.family)
+                        .filter(|f| *f != r.family)
+                        .map(|family| format!("requires family {family}, serving {}", r.family))
                 };
                 match reason {
                     Some(reason) => {
