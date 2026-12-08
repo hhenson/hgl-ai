@@ -336,6 +336,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             change_slots: vec![],
             free_gb: Some(500),
             toolchains: BTreeMap::new(),
+            missing_toolchains: Default::default(),
             updated_at: "20261207T180000Z".into(),
             outgoing: None,
         };

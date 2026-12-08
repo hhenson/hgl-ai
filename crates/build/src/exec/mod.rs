@@ -178,6 +178,7 @@ pub struct StepRun {
 pub struct Probe {
     pub free_gb: Option<u64>,
     pub toolchains: std::collections::BTreeMap<String, String>,
+    pub missing_toolchains: std::collections::BTreeSet<String>,
 }
 
 /// What an executor's takeover did (docs/build.md §2b, BUILD-19).

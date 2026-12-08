@@ -357,6 +357,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         busy: 1,
         free_gb: None,
         toolchains: Default::default(),
+        missing_toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
         outgoing: None,
     };

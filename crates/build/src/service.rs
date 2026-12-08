@@ -11,6 +11,7 @@
 //! runs, job directories and cache slots alone ([`crate::live`]), and takes at most
 //! `concurrency` minus the outgoing one's running builds.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,7 @@ use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
 use crate::exec::{Cancel, CargoPaths, Checkout, Executor, HostError, Prep, Probe, Workspace, ssh};
 use crate::live::{self, Live};
+use crate::preflight;
 use crate::store;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
@@ -419,12 +421,39 @@ impl Lane {
                 .unwrap_or_default(),
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
+            missing_toolchains: probe.missing_toolchains,
             updated_at: utc_now_stamp(),
             outgoing: self
                 .outgoing()
                 .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
         }
     }
+}
+
+/// Configured tools keep their versions. Recipe tools only need a PATH lookup, so
+/// activating a recipe does not run its tool names as commands in the builder service.
+fn probe_tools(
+    exec: &dyn Executor,
+    configured: &[String],
+    required: BTreeSet<String>,
+) -> Result<Probe, HostError> {
+    let mut probe = exec.probe(configured)?;
+    let tools: BTreeSet<_> = configured.iter().chain(&required).collect();
+    for tool in tools {
+        if probe.toolchains.contains_key(tool) {
+            continue;
+        }
+        match exec.has_tool(tool) {
+            Ok(true) => {
+                probe.toolchains.insert(tool.clone(), "on PATH".into());
+            }
+            Ok(false) => {
+                probe.missing_toolchains.insert(tool.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(probe)
 }
 
 /// What the service needs besides its lanes.
@@ -894,6 +923,7 @@ async fn lane_loop(
             let mut beat = 0u32;
             let mut was_ready = false;
             let mut probed = false;
+            let mut recipes = None;
             let mut recovered = false;
             let mut taken_over = lane.conn.is_none();
             let mut adopted = false;
@@ -1027,12 +1057,26 @@ async fn lane_loop(
                 }
                 if ready {
                     retry_stale(&lane).await;
-                }
-                if ready && (!probed || !was_ready || beat.is_multiple_of(PROBE_EVERY)) {
-                    let (ex, tools) = (lane.exec.clone(), settings.toolchains.clone());
-                    if let Ok(p) = blocking(move || ex.probe(&tools)).await {
-                        *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
-                        probed = true;
+                    let changed =
+                        match preflight::active_recipe_tools(&bus, lane.exec.platform()).await {
+                            Ok(snapshot) if recipes.as_ref() != Some(&snapshot) => {
+                                recipes = Some(snapshot);
+                                true
+                            }
+                            _ => false,
+                        };
+                    if changed || !probed || !was_ready || beat.is_multiple_of(PROBE_EVERY) {
+                        let (ex, configured) = (lane.exec.clone(), settings.toolchains.clone());
+                        let required = recipes
+                            .as_ref()
+                            .map(|snapshot| snapshot.tools.clone())
+                            .unwrap_or_default();
+                        let result =
+                            blocking(move || probe_tools(ex.as_ref(), &configured, required)).await;
+                        probed = result.is_ok();
+                        if let Ok(p) = result {
+                            *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
+                        }
                     }
                 }
                 if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {

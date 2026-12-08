@@ -208,6 +208,11 @@ impl Bus {
     /// The live keys of `HGL_BUILD` that start with `prefix`, sorted.
     pub async fn build_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let store = self.build_store().await?;
+        if let Some(parent) = prefix.strip_suffix('.')
+            && check_kv_key(parent).is_ok()
+        {
+            return kv_read::filtered_keys(self, store, &format!("{parent}.>"), |_| true).await;
+        }
         keys(self, store, |key| key.starts_with(prefix)).await
     }
 
