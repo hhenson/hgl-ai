@@ -8,8 +8,7 @@ use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 
 use super::{Ctx, EXIT_OK};
 
-const APPLY_SEAT_CHANGE: &str =
-    "On a paired client, apply the change with `hgl-ai bridge handover`.";
+const APPLY_SEAT_CHANGE: &str = "Running bridges reload seat edits automatically. Changes to the bridge role or other configuration may require `hgl-ai bridge handover`.";
 
 #[derive(clap::Args)]
 pub struct Args {

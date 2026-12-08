@@ -16,7 +16,13 @@ fn status(cfg: &Path) -> Vec<HostRecord> {
     assert!(o.status.success(), "{}", err(&o));
     out(&o)
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .filter_map(|line| {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            record
+                .get("down_since")
+                .is_none()
+                .then(|| serde_json::from_value(record).unwrap())
+        })
         .collect()
 }
 
@@ -201,6 +207,180 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
     stop_bridge(new, &logs);
     assert_eq!(call_count(&a), 1, "{}", logs());
     assert_eq!(call_count(&b), 2, "{}", logs());
+}
+
+#[test]
+fn seat_edits_take_effect_while_a_removed_seat_finishes_its_turn() {
+    let d = Scratch::new("seat-reload");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (host, _, cfg) = deploy_paths(
+        &d.0,
+        &hub,
+        r#"if [ ! -e "$CODEX_HOME/entered" ]; then
+               touch "$CODEX_HOME/entered"
+               for i in $(seq 1 3600); do
+                   [ ! -e "$CODEX_HOME/release" ] || break
+                   test -e "$CODEX_HOME/entered"
+                   sleep 0.05
+               done
+               test -e "$CODEX_HOME/release"
+               touch "$CODEX_HOME/finished"
+           fi"#,
+    );
+    let logs = || log(&host);
+    let edit = |args: &[&str]| {
+        let o = hgl(&cfg, &[&["seat"], args].concat()).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    };
+    let add = |name, model| {
+        edit(&[
+            "add",
+            name,
+            "--role",
+            "implementor",
+            "--runtime",
+            "codex",
+            "--model",
+            model,
+        ]);
+    };
+    add("w2", "gpt-test-fast");
+    let daemon = start_bridge_with(&d.0, &host, &cfg, &["--daemon"]);
+    let pid = daemon.0.id();
+    let bridge = || {
+        status(&cfg)
+            .into_iter()
+            .find(|h| h.bridge.as_ref().is_some_and(|b| b.pid == pid))
+    };
+    let names = |expected: &[&str]| {
+        bridge().is_some_and(|h| {
+            h.seats.iter().map(|s| s.seat.as_str()).collect::<Vec<_>>() == expected
+        })
+    };
+    until("one daemon serves w1 and w2", 30, &logs, || {
+        names(&["w1", "w2"])
+    });
+    send(&cfg, "w1", "Finish this turn after removal");
+    let state = codex_home(&host);
+    until("w1 begins a turn", 30, &logs, || {
+        state.join("entered").exists()
+            && bridge().is_some_and(|h| {
+                h.seats
+                    .iter()
+                    .any(|s| s.seat.as_str() == "w1" && s.turn.is_some())
+            })
+    });
+
+    add("w3", "gpt-test-fast");
+    edit(&["remove", "w1"]);
+    edit(&["remove", "w2"]);
+    until(
+        "w3 starts and idle w2 leaves while w1 is still busy",
+        30,
+        &logs,
+        || {
+            bridge().is_some_and(|h| {
+                h.seats.len() == 2
+                    && h.seats
+                        .iter()
+                        .any(|s| s.seat.as_str() == "w1" && s.turn.is_some())
+                    && h.seats.iter().any(|s| s.seat.as_str() == "w3")
+            })
+        },
+    );
+    send(&cfg, "w1", "Wait for w1 to be added again");
+    send(&cfg, "w3", "Run while w1 drains");
+    until("w3 runs before w1 finishes", 30, &logs, || {
+        call_count(&host) == 2 && logs().matches("outcome=Clean").count() == 1
+    });
+    assert!(!state.join("finished").exists());
+
+    add("w1", "gpt-test-balanced");
+    edit(&["remove", "w3"]);
+    until(
+        "re-added w1 keeps its original turn and binding until release",
+        30,
+        &logs,
+        || {
+            bridge().is_some_and(|h| {
+                h.seats.len() == 1
+                    && h.seats.iter().any(|s| {
+                        s.seat.as_str() == "w1" && s.model == "gpt-test-fast" && s.turn.is_some()
+                    })
+            })
+        },
+    );
+    std::fs::write(state.join("release"), "").unwrap();
+    until(
+        "the queued note runs on the re-added seat",
+        30,
+        &logs,
+        || {
+            bridge().is_some_and(|h| {
+                h.seats
+                    .iter()
+                    .any(|s| s.seat.as_str() == "w1" && s.model == "gpt-test-balanced")
+            }) && logs().matches("outcome=Clean").count() == 3
+        },
+    );
+    assert!(state.join("finished").exists());
+    edit(&["remove", "w1"]);
+    until("the same daemon stays up with no seats", 30, &logs, || {
+        names(&[])
+    });
+    add("w2", "gpt-test-fast");
+    until(
+        "the same daemon serves the added seat after being empty",
+        30,
+        &logs,
+        || names(&["w2"]),
+    );
+    stop_bridge(daemon, &logs);
+    assert_eq!(call_count(&host), 3, "{}", logs());
+}
+
+#[test]
+fn bridge_status_reports_a_stopped_host_until_a_successor_appears() {
+    let d = Scratch::new("bridge-down");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (host, _, cfg) = deploy_paths(&d.0, &hub, "");
+    let logs = || log(&host);
+    let serve = |daemon: &Daemon| {
+        let pid = daemon.0.id();
+        until("the bridge serves w1", 30, &logs, || {
+            status(&cfg).iter().any(|h| {
+                h.bridge.as_ref().is_some_and(|b| b.pid == pid)
+                    && h.seats.iter().any(|s| s.seat.as_str() == "w1")
+            })
+        });
+    };
+    let daemon = start_bridge(&d.0, &host, &cfg);
+    serve(&daemon);
+    stop_bridge(daemon, &logs);
+
+    let report = || {
+        let o = hgl(&cfg, &["bridge", "status"]).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+        out(&o)
+    };
+    let down = report();
+    let stamp = down
+        .trim()
+        .strip_prefix("host-a down since ")
+        .unwrap_or_default();
+    assert!(hgl_ai_proto::parse_stamp(stamp).is_some(), "{down:?}");
+    let o = hgl(&cfg, &["--json", "bridge", "status"]).output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let row: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(row["down_since"], stamp);
+    assert_eq!(row["seats"], serde_json::json!([]));
+    let o = hgl(&cfg, &["hosts"]).output().unwrap();
+    assert!(o.status.success() && o.stdout.is_empty(), "{}", err(&o));
+
+    let successor = start_bridge(&d.0, &host, &cfg);
+    serve(&successor);
+    assert!(!report().contains("host-a down since "));
+    stop_bridge(successor, &logs);
 }
 
 #[test]
@@ -561,6 +741,11 @@ fn daemon_without_seats_logs_once_stays_idle_and_reloads_when_seats_are_added() 
     let logs = || log(&a);
     until("daemon logs once while idle", 15, &logs, || {
         logs().contains("no seats configured")
+    });
+    until("the idle daemon advertises its presence", 20, &logs, || {
+        status(&cfg).iter().any(|h| {
+            h.bridge.as_ref().is_some_and(|b| b.pid == daemon.0.id()) && h.seats.is_empty()
+        })
     });
     std::thread::sleep(Duration::from_millis(700));
     assert!(
