@@ -1,15 +1,15 @@
 //! Recipe tool prerequisites checked against builders' reported capabilities.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{BuilderRecord, Platform};
 use serde::Serialize;
 
 use crate::recipe::{Need, Recipe};
-use crate::store::StoreError;
+use crate::store::{self, StoreError};
 
-/// One tool a builder does not report, with the steps that need it.
+/// One tool a builder confirmed missing, with the steps that need it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MissingTool {
     pub name: String,
@@ -49,8 +49,52 @@ fn live(builder: &BuilderRecord, now: i64) -> bool {
     })
 }
 
-/// Every `tool:` prerequisite of every applicable step, checked against every live builder
-/// at the caller's explicit timestamp. SDKs and placement are deliberately not part of it.
+fn requirements(recipe: &Recipe, platform: Platform) -> impl Iterator<Item = (String, &str)> {
+    recipe
+        .steps
+        .iter()
+        .filter(move |step| step.applies(platform))
+        .flat_map(|step| {
+            step.needs().into_iter().filter_map(|need| match need {
+                Need::Tool(tool) => Some((tool, step.name.as_str())),
+                _ => None,
+            })
+        })
+}
+
+/// Revisions also detect activations that keep the same tool requirements.
+#[derive(PartialEq, Eq)]
+pub(crate) struct RecipeTools {
+    revisions: Vec<u64>,
+    pub tools: BTreeSet<String>,
+}
+
+pub(crate) async fn active_recipe_tools(
+    bus: &Bus,
+    platform: Platform,
+) -> Result<RecipeTools, hgl_ai_bus::BusError> {
+    let mut snapshot = RecipeTools {
+        revisions: Vec::new(),
+        tools: BTreeSet::new(),
+    };
+    for key in bus.build_keys("recipe.").await? {
+        let repo = &key["recipe.".len()..];
+        match store::recipe_get(bus, repo, None).await {
+            Ok(Some(stored)) => {
+                snapshot.revisions.push(stored.revision);
+                snapshot
+                    .tools
+                    .extend(requirements(&stored.recipe, platform).map(|(tool, _)| tool));
+            }
+            Err(StoreError::Bus(err)) => return Err(err),
+            // A malformed or newer recipe must not stop probing the other recipes.
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Ok(snapshot)
+}
+
+/// Confirmed missing `tool:` prerequisites of applicable steps on live builders.
 pub fn missing_tools(
     recipe: &Recipe,
     builders: &[BuilderRecord],
@@ -61,18 +105,13 @@ pub fn missing_tools(
         .filter(|builder| live(builder, now))
         .filter_map(|builder| {
             let mut tools: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for step in recipe
-                .steps
-                .iter()
-                .filter(|step| step.applies(builder.platform))
-            {
-                for need in step.needs() {
-                    let Need::Tool(tool) = need else { continue };
-                    if !builder.toolchains.contains_key(&tool) {
-                        let steps = tools.entry(tool).or_default();
-                        if !steps.contains(&step.name) {
-                            steps.push(step.name.clone());
-                        }
+            for (tool, step) in requirements(recipe, builder.platform) {
+                if builder.missing_toolchains.contains(&tool)
+                    && !builder.toolchains.contains_key(&tool)
+                {
+                    let steps = tools.entry(tool).or_default();
+                    if !steps.iter().any(|name| name == step) {
+                        steps.push(step.to_string());
                     }
                 }
             }
@@ -212,12 +251,18 @@ needs = ["tool:node"]
 "#,
         )
         .unwrap();
-        let builders = vec![
+        let mut builders = vec![
             builder("linux-a", Platform::Linux, &["git"]),
             builder("linux-b", Platform::Linux, &["git", "nats-server"]),
             builder("mac-a", Platform::Macos, &[]),
             builder("win-a", Platform::Windows, &[]),
+            builder("legacy", Platform::Linux, &["git"]),
         ];
+        builders[0].missing_toolchains.insert("nats-server".into());
+        // A presence report wins even if an inconsistent record also marks it missing.
+        builders[1].missing_toolchains.insert("nats-server".into());
+        builders[2].missing_toolchains.insert("node".into());
+        builders[3].missing_toolchains.insert("node".into());
 
         let gaps = missing_tools(&recipe, &builders, now());
         assert_eq!(gaps.len(), 3);
@@ -241,7 +286,9 @@ needs = ["tool:node"]
             "repo = 'demo'\n[[step]]\nname = 'linux-only'\nrun.linux = 'true'\nneeds = ['tool:linux-tool']\n",
         )
         .unwrap();
-        let builders = vec![builder("mac-a", Platform::Macos, &[])];
+        let mut mac = builder("mac-a", Platform::Macos, &[]);
+        mac.missing_toolchains.insert("linux-tool".into());
+        let builders = vec![mac];
         assert!(missing_tools(&recipe, &builders, now()).is_empty());
     }
 
@@ -251,17 +298,22 @@ needs = ["tool:node"]
             "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\nplatforms = ['linux']\nneeds = ['tool:nats-server']\n",
         )
         .unwrap();
-        let fresh = builder("linux-fresh", Platform::Linux, &[]);
-        let mut stale = builder("linux-stale", Platform::Linux, &[]);
+        let missing = |label| {
+            let mut record = builder(label, Platform::Linux, &[]);
+            record.missing_toolchains.insert("nats-server".into());
+            record
+        };
+        let fresh = missing("linux-fresh");
+        let mut stale = missing("linux-stale");
         stale.updated_at = "20261207T235700Z".into();
-        let mut retired = builder("linux-retired", Platform::Linux, &[]);
+        let mut retired = missing("linux-retired");
         retired.state = "retired".into();
-        let mut expired = builder("linux-expired", Platform::Linux, &[]);
+        let mut expired = missing("linux-expired");
         expired.power = hgl_ai_proto::Power::PresumedAsleep {
             since: now() - 1000,
             grace_until: now() - 1,
         };
-        let mut sleeping = builder("linux-sleeping", Platform::Linux, &[]);
+        let mut sleeping = missing("linux-sleeping");
         sleeping.power = hgl_ai_proto::Power::Sleeping {
             since: now() - 1000,
             grace_until: now() + 60,

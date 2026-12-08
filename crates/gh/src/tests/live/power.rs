@@ -38,7 +38,10 @@ async fn power_short_wake_keeps_the_acquisitions_and_clean_exit_retires_sleep() 
     let b = bus(&h).await;
     for (id, member) in [
         ("bridge", worker()),
-        ("builder", ServiceRecord::Builder(builder("mobile"))),
+        (
+            "builder",
+            ServiceRecord::Builder(Box::new(builder("mobile"))),
+        ),
     ] {
         let key = member.claim_names().pop().unwrap();
         let mut owner = b.lock_acquire(&key, "original").await.unwrap();
@@ -223,7 +226,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
         };
         let msg = request::note(settings.controller.clone(), &old, &job).unwrap();
         let seq = b.send(&msg).await.unwrap().seq;
-        let mut p = record(ServiceRecord::Builder(old.clone()), &lease);
+        let mut p = record(ServiceRecord::Builder(Box::new(old.clone())), &lease);
         p.jobs.push(ActiveBuild {
             seq,
             job: job.clone(),
@@ -395,7 +398,7 @@ async fn public_power_projection_bounds_diagnostics_and_omits_private_claims() {
         "x".repeat(40),
         "z".repeat(1000)
     ));
-    let p = record(ServiceRecord::Builder(lane), &lease);
+    let p = record(ServiceRecord::Builder(Box::new(lane)), &lease);
     bus.power_event("test", p, PowerEvent::Heartbeat)
         .await
         .unwrap();
@@ -541,7 +544,7 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
             .lock_acquire(&format!("builder.{}", lane.label), "builder")
             .await
             .unwrap();
-        let mut p = record(ServiceRecord::Builder(lane.clone()), &lease);
+        let mut p = record(ServiceRecord::Builder(Box::new(lane.clone())), &lease);
         p.jobs.push(ActiveBuild {
             seq,
             job: job.clone(),

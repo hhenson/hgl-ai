@@ -690,14 +690,17 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
     const snap = snapRunsById.get(s.id);
     const steps = Array.isArray(s.steps) ? (s.steps as Json[]) : [];
-    let currentStep: string | null = null;
+    const running = steps.filter((step) => step?.status === "running");
+    let currentStep = running[0]?.name;
     let stepIndex: number | null = null;
-    for (let i = steps.length - 1; i >= 0; i--) {
-      if (steps[i]?.status === "running") {
-        currentStep = typeof steps[i].name === "string" ? steps[i].name : null;
-        stepIndex = i + 1;
-        break;
+    if (typeof currentStep === "string") {
+      stepIndex = steps.length;
+      if (running.length > 1) {
+        currentStep += ` +${running.length - 1}`;
+        stepIndex -= running.length;
       }
+    } else {
+      currentStep = null;
     }
     const rawIssue = typeof s.issue === "number" && s.issue > 0 ? s.issue : (snap?.issue ?? null);
     let pr: number | null = carByJob.get(s.id) ?? snap?.pr ?? null;

@@ -1,4 +1,4 @@
-//! One turn: where it runs, preparing its tree, running the adapter, judging the result.
+//! Prepare a turn's worktree, run the seat, and record the result.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -7,17 +7,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hgl_ai_config::RetryCause;
+#[cfg(test)]
+use hgl_ai_proto::Runtime;
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, TreeRecord};
+use hgl_ai_proto::{Kind, Note, Role, Seat, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
 
-use crate::adapter::capture::Capture;
-use crate::adapter::{self, Parser, TurnInput};
+use crate::adapter::TurnInput;
+#[cfg(test)]
+use crate::adapter::{self, Parser};
 use crate::bus::BusApi;
 use crate::lock::{self, FileLock};
 use crate::proc::{self, Ended, Limits, Stop, TreeId, TreeSlot};
 use crate::record::{self, Draft};
+use crate::seats::{self, Turn, TurnAuth, TurnOutput, TurnRun};
 use crate::{Bridge, IssueTitle, SeatRt, prompt};
 
 /// PR numbers explicitly named in this task's notes, bounded before GitHub lookups.
@@ -1079,18 +1083,18 @@ impl<B: BusApi> Bridge<B> {
                             files,
                             omitted_files,
                         })) => {
-                            let mut paths = if files.is_empty() {
-                                "no file changed on both sides".to_string()
-                            } else {
-                                files.join(", ")
-                            };
+                            let mut paths = files.join(", ");
                             if omitted_files > 0 {
                                 paths.push_str(&format!(", and {omitted_files} more"));
                             }
-                            return Outcome::Blocked(format!(
-                                "{} cannot be brought to its pushed branch: {why} ({paths})",
+                            let mut message = format!(
+                                "{} cannot be brought to its pushed branch: {why}",
                                 dir.to_string_lossy().escape_debug()
-                            ));
+                            );
+                            if !paths.is_empty() {
+                                message.push_str(&format!(" ({paths})"));
+                            }
+                            return Outcome::Blocked(message);
                         }
                         Ok(Err(e)) => {
                             return Outcome::PrepFailed(format!(
@@ -1151,61 +1155,10 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
-        let mut provider_file = None;
-        let mut login_dir = None;
-        let mut oauth_token = None;
-        let provider_env = if let Some(profile) = r.profile.as_ref().map(|p| &self.cfg.profile[p]) {
-            if let Some(token_file) = &profile.oauth_token_file {
-                let path = match hgl_ai_config::expand(token_file) {
-                    Ok(path) => path,
-                    Err(_) => return Outcome::PrepFailed("invalid OAuth token path".into()),
-                };
-                match hgl_ai_config::provider::load_oauth_token(&path, &writable) {
-                    Ok(token) => oauth_token = Some(token),
-                    Err(e) => return Outcome::PrepFailed(format!("profile: {e}")),
-                }
-                None
-            } else if let Some(env_file) = &profile.env_file {
-                let path = match hgl_ai_config::expand(env_file) {
-                    Ok(path) => path,
-                    Err(_) => return Outcome::PrepFailed("invalid provider env path".into()),
-                };
-                provider_file = Some(path.clone());
-                match hgl_ai_config::provider::load(&path, &writable) {
-                    Ok(env) => Some(env),
-                    Err(e) => return Outcome::PrepFailed(format!("provider: {e}")),
-                }
-            } else {
-                let name = r.profile.as_deref().expect("profile selected");
-                match crate::seatbelt::checked_login_dir(&self.cfg, name) {
-                    Ok(dir) => login_dir = Some(dir),
-                    Err(e) => return Outcome::PrepFailed(format!("profile: {e}")),
-                }
-                None
-            }
-        } else {
-            None
+        let auth = match TurnAuth::resolve(&self.cfg, &r, &writable) {
+            Ok(auth) => auth,
+            Err(e) => return Outcome::PrepFailed(e),
         };
-        if let Some(selected) = provider_env
-            .as_ref()
-            .map(|p| PathBuf::from(p.config_dir()))
-            .or_else(|| login_dir.clone())
-        {
-            let selected = match selected.canonicalize() {
-                Ok(path) => path,
-                Err(_) => return Outcome::PrepFailed("invalid profile directory".into()),
-            };
-            let dirs = crate::seatbelt::profile_dirs(&self.cfg);
-            if dirs.iter().any(|(name, dir)| {
-                Some(name) != r.profile.as_ref()
-                    && (dir.starts_with(&selected) || selected.starts_with(dir))
-            }) {
-                return Outcome::PrepFailed("profile directories must be separate".into());
-            }
-        }
-        let login_credentials = login_dir
-            .as_deref()
-            .map(|d| self.opts.usage_sources.credentials.claude_login(d));
         let mut added_author = false;
         if let Some(f) = file.as_mut() {
             let implementor = !matches!(job.target, Target::Tree { review: true, .. });
@@ -1368,21 +1321,8 @@ impl<B: BusApi> Bridge<B> {
             writable: &writable,
             capture: draft.capture,
         };
-        let mut spec = adapter::command_with_policy(&program, &input, cfg!(target_os = "macos"));
-        if let Some(dir) = &login_dir {
-            spec.env.push(("CLAUDE_CONFIG_DIR".into(), dir.into()));
-        }
-        if let Some(env) = &provider_env {
-            spec.env
-                .extend(env.entries().map(|(k, v)| (k.into(), v.into())));
-        }
-        if let Some(token) = &oauth_token {
-            spec.env.push((
-                hgl_ai_config::provider::OauthToken::ENV.into(),
-                token.value().into(),
-            ));
-        }
-
+        let mut turn = Turn::new(&auth, &program, &input);
+        let spec = &mut turn.spec;
         let env: [(&str, OsString); 5] = [
             ("TMPDIR", dir.join("tmp").into()),
             ("CARGO_TARGET_DIR", dir.join("build").into()),
@@ -1438,8 +1378,6 @@ impl<B: BusApi> Bridge<B> {
             tracing::warn!(dir = %dir.display(), "recording the prompt: {e}");
         }
         tracing::info!(seat = %name, target = %job.target, runtime = %r.runtime, model = %r.model, resume = resume.is_some(), "turn starting");
-        let mut parser = Parser::new(r.runtime);
-        let mut capture = Capture::new(r.runtime, draft.capture);
         let limits = Limits {
             mem_bytes: mem_gb.saturating_mul(1 << 30),
             timeout: self.opts.turn_timeout,
@@ -1469,57 +1407,36 @@ impl<B: BusApi> Bridge<B> {
         {
             return Outcome::Busy("waiting for an awake claim".into());
         }
-        let sandbox = match crate::seatbelt::seat(
-            &self.cfg,
-            &self.opts,
-            r.runtime,
-            &dir,
-            &writable,
-            false,
-            provider_env
-                .as_ref()
-                .map(|p| Path::new(p.config_dir()))
-                .or(login_dir.as_deref()),
-            provider_file.as_deref(),
-        ) {
+        let sandbox = match turn.sandbox(&self.cfg, &self.opts, &dir, &writable) {
             Ok(sandbox) => sandbox,
             Err(e) => {
                 // A missing agent cannot acquire a program grant. Keep the same
                 // terminal outcome as a direct spawn instead of retrying setup.
-                return match proc::missing_program(&spec) {
+                return match proc::missing_program(&turn.spec) {
                     Some(why) => Outcome::CannotStart(why),
                     None => Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
                 };
             }
         };
-        // The agent and its note send endpoint run together; the block ends both before the
-        // turn reads the parser and releases its checkout lock.
-        let run = {
-            let masker = proc::Masker::default();
-            let run = proc::run_agent(
-                r.runtime,
-                match &provider_env {
-                    Some(env) => proc::Auth::Provider(env),
-                    None => match (&login_credentials, &oauth_token) {
-                        (Some(credentials), _) => proc::Auth::Login(credentials),
-                        (None, Some(token)) => proc::Auth::Token(token),
-                        (None, None) => proc::Auth::Native(&self.opts.usage_sources.credentials),
-                    },
+        // The agent and its note send endpoint run together. Both finish before
+        // the bridge records the result and releases the checkout lock.
+        let TurnOutput {
+            run,
+            parsed,
+            captured,
+        } = {
+            let run = turn.run(
+                &self.opts.usage_sources.credentials,
+                sandbox.as_ref(),
+                TurnRun {
+                    limits,
+                    stop: job.stop.clone(),
+                    lock: &held,
+                    marker: &marker,
+                    slot: &job.slot,
+                    out_log,
+                    err_log,
                 },
-                &spec,
-                &masker,
-                proc::AgentLaunch::Seat(sandbox.as_ref()),
-                limits,
-                job.stop.clone(),
-                Some(&held),
-                &marker,
-                Some(&job.slot),
-                |l| {
-                    parser.line(l);
-                    capture.line(l);
-                },
-                out_log,
-                err_log,
             );
             tokio::pin!(run);
             let (send_stop, send_stopped) = watch::channel(false);
@@ -1547,7 +1464,7 @@ impl<B: BusApi> Bridge<B> {
             run
         };
         drop(endpoint);
-        draft.set_captured(capture.finish());
+        draft.set_captured(captured);
         draft.add_audit(record::read_audit(&dir));
         if seat.cfg.headless && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
         {
@@ -1567,7 +1484,6 @@ impl<B: BusApi> Bridge<B> {
             tracing::warn!(seat = %name, lines = run.long_lines, "over-long output lines were skipped");
         }
         let exited_ok = run.ended.success();
-        let parsed = parser.finish(exited_ok, &run.stderr_tail);
         // Only remove a newly recorded author when the stream and checkout both prove
         // that this refusal did no work. Unknown state retains the author.
         let mut rollback_error = None;
@@ -1696,14 +1612,14 @@ impl<B: BusApi> Bridge<B> {
                 at: hgl_ai_proto::utc_now_stamp(),
                 id: marker.clone(),
             });
-            if provider_env.is_none()
-                && ((login_dir.is_none() && oauth_token.is_none()) || refusal.is_some())
+            if !matches!(auth, TurnAuth::Provider(_))
+                && (matches!(auth, TurnAuth::Native) || refusal.is_some())
             {
                 seat.usage[&r.runtime].after_turn(r.runtime, refusal);
             }
         }
         if let Some(provider) = &r.profile
-            && provider_env.is_some()
+            && matches!(auth, TurnAuth::Provider(_))
             && !matches!(
                 run.ended,
                 Ended::CannotStart(_) | Ended::SpawnFailed(_) | Ended::ShutdownKilled
@@ -1799,34 +1715,14 @@ impl<B: BusApi> Bridge<B> {
                     })
                 }
             }
-            Ended::Exited(code) if r.runtime == Runtime::Kimi => {
-                let why = match code {
-                    4 => "Kimi session is in use".into(),
-                    0 => "Kimi exited without a successful session result".into(),
-                    _ => format!("Kimi turn failed (exit {code})"),
-                };
-                fail(
-                    why,
-                    Ending::Crashed {
-                        exit: (code != 0).then_some(code),
-                    },
-                    network,
-                )
-            }
             Ended::Exited(code) => {
-                let tail = run
-                    .stderr_tail
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("")
-                    .to_string();
-                let message = format!("exit {code}: {err} {tail}");
-                let why = if sandbox.is_some() {
-                    format!("Seatbelt seat: {}", single_line(message.trim(), 512))
-                } else {
-                    message.trim().to_string()
-                };
+                let why = seats::exit_diagnostic(
+                    r.runtime,
+                    code,
+                    &err,
+                    &run.stderr_tail,
+                    sandbox.is_some(),
+                );
                 fail(
                     why,
                     Ending::Crashed {

@@ -383,7 +383,12 @@ standing Ready while it is retained.
   task PR and origin confirms its exact head; or when the recorded branch's PR has
   merged with none open on it, and the branch is pushed and named `<prefix>q<issue>-*`
   (a task's next PR, hgl-ai#1094). `hgl-ai tree set-branch TREE BRANCH` does the same by
-  the operator's word: the checkout is on BRANCH, clean, and pushed. At creation, a leftover local branch is
+  the operator's word for a clean checkout on the pushed BRANCH. For a detached checkout,
+  turn preparation and `set-branch` with the registered branch restore the tree's local
+  branch at the registered origin tip. The checkout must be clean and both HEAD and the
+  displaced local tip must be reachable from current origin branches. An unsafe recovery
+  holds the turn and reports the tree and reason to the controller immediately.
+  At creation, a leftover local branch is
   salvaged of the
   commits origin lacks, then set to that head in the step that makes the checkout. Local
   branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch

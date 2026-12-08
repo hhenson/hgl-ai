@@ -98,8 +98,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
-  passing; `source:NAME` by a staged `[[source]]`. A missing SDK, tool or source is
+  passing; `source:NAME` by a staged `[[source]]`; `git:NAME` by a staged `[[git]]`.
+  A missing prerequisite is
   *not run*, not a failure.
+- `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
+  builder fetches each selected pin through its checkout transport into a job-local
+  bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
+  (`-` becomes `_`). The mirror contains the pin and its tree, with no upstream remote
+  or credentials. Set `cargo = true` to prefetch the pin's Cargo downloads for
+  profiled macOS builders. Read those logs with `hgl-ai build log ID
+  fetch-git-NAME/fetch-cargo.log`.
 - `[[source]]` (hgl-ai#636) pins an archive that a step reads offline. It has a
   `name`, an `https:` `url` and the archive's `sha256`. Before the first step, the
   dependency fetch stages each source a selected step needs, in fresh run
@@ -159,8 +167,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
   explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
-  applicable step's `tool:` needs against every live builder's reported toolchains and name
-  each missing tool, builder, step and platform install command (`apt`, `brew` or `choco`).
+  applicable step's `tool:` needs against every live builder's probe and name each
+  confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
+  `choco`). Builders probe configured toolchains and tools required by active recipes
+  for their platform. The heartbeat refreshes the probe after an activation. Tools absent
+  from both advertised results are unprobed, including omissions on older builders, and
+  allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
   Every changed pending recipe is checked before the first write. They refuse on a gap;
@@ -1349,7 +1361,7 @@ the merge queue does the merging.
 ## Linux role images
 
 Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.11 or newer. Use `builder` or `seats` in place of `all`
+Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
 to build one role and its toolchain. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
 as the role user on a read-only root, including a deliberately wrong NATS pin.

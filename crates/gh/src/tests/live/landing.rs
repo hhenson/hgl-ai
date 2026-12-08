@@ -238,6 +238,7 @@ async fn landing_retry_finishes_after_explicit_missing_tool_override() {
         "slots": 1,
         "busy": 0,
         "toolchains": {"git": "fixture version"},
+        "missing_toolchains": ["nats-server"],
         "updated_at": hgl_ai_proto::utc_now_stamp()
     }))
     .unwrap();
@@ -4417,19 +4418,21 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let original = b.build_put("recipe.alpha", b"original").await.unwrap();
-    let builder: hgl_ai_proto::build::BuilderRecord = serde_json::from_value(serde_json::json!({
-        "label": "linux-a",
-        "inbox": "builder-linux-a",
-        "platform": "linux",
-        "executor": "local",
-        "reachable": true,
-        "state": "active",
-        "slots": 1,
-        "busy": 0,
-        "toolchains": {"git": "fixture version"},
-        "updated_at": hgl_ai_proto::utc_now_stamp()
-    }))
-    .unwrap();
+    let mut builder: hgl_ai_proto::build::BuilderRecord =
+        serde_json::from_value(serde_json::json!({
+            "label": "linux-a",
+            "inbox": "builder-linux-a",
+            "platform": "linux",
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 1,
+            "busy": 0,
+            "toolchains": {"git": "fixture version"},
+            "missing_toolchains": ["nats-server"],
+            "updated_at": hgl_ai_proto::utc_now_stamp()
+        }))
+        .unwrap();
     b.builder_put(&builder).await.unwrap();
 
     let recipe =
@@ -4487,6 +4490,19 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
     let unchanged = b.build_get("recipe.alpha").await.unwrap().unwrap();
     assert_eq!(unchanged.revision, active.revision);
     assert_eq!(unchanged.value, recipe.as_bytes());
+
+    // A legacy advertisement has versions but no record of failed lookups. An
+    // unknown tool must also allow a changed recipe through the activation gate.
+    b.build_put("recipe.alpha", b"original").await.unwrap();
+    builder.missing_toolchains.clear();
+    b.builder_put(&builder).await.unwrap();
+    let report = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+        .await
+        .unwrap();
+    assert!(report.missing_tools.is_empty());
+    let active = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(active.value, recipe.as_bytes());
+    assert_eq!(active.revision, report.imported[0].revision);
 }
 
 #[tokio::test]
@@ -4505,6 +4521,7 @@ async fn activate_recipes_preflights_every_pending_recipe_before_any_write() {
         "slots": 1,
         "busy": 0,
         "toolchains": {"git": "fixture version"},
+        "missing_toolchains": ["nats-server"],
         "updated_at": hgl_ai_proto::utc_now_stamp()
     }))
     .unwrap();

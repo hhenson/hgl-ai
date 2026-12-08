@@ -246,7 +246,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         assert_eq!(got.len(), 2, "{what}");
                         // The screen's inbox delivers the screen's notes; the event
                         // responders' durables the seeded events.
-                        let want = if stream == hgl_ai_proto::STREAM_EVENTS {
+                        let want = if role == Role::ForgeBackup {
+                            hgl_ai_proto::EventKind::Tick.subject()
+                        } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()
                         } else {
                             Seat::screen().subject()
@@ -318,6 +320,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 | Role::Precheck
                 | Role::ControllerBridge
                 | Role::Scheduler
+                | Role::ForgeBackup
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await
@@ -340,6 +343,7 @@ async fn accounts_refuse_every_write_outside_a_row() {
 async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    let tick_subject = hgl_ai_proto::EventKind::Tick.subject();
     // Every kind's subject is probed, including the forge's own kinds, which have no
     // publisher yet, so a role without the row is refused for each kind.
     let patterns: Vec<String> = access_table()
@@ -352,6 +356,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         ])
         .collect();
     for &(role, who) in roles {
+        // The backup durable needs seeded ticks to exercise the pull reply route.
+        let tick_before = last_stored_sequence(&admin, &tick_subject).await;
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
@@ -553,6 +559,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     .unwrap()
                     .map(|entry| entry.revision);
                 assert_eq!(after, timer_lease_before, "{who} ({role}) wrote {s}");
+            } else if s == &tick_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, tick_before, "{who} ({role}) wrote {s}");
             } else {
                 assert!(!stored(&admin, s).await, "{who} ({role}) wrote {s}");
             }

@@ -1,11 +1,12 @@
-use super::*;
 use crate::inbox_record::PendingRelease;
+use crate::seats::usage::FallbackAccounts;
 use crate::turn::{Ending, Failure};
+use crate::*;
 
 /// A builder's receipt or coordinator build-recovery expiry reaches a task as the same
 /// bounded summary the CLI prints. Completion references are resolved into `resolved_receipts`
 /// before prompt construction and rendered there.
-pub(super) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
+pub(crate) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
     if note.kind != Kind::Receipt {
         return None;
     }
@@ -29,7 +30,7 @@ impl<B: BusApi> Bridge<B> {
     /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
     /// Nothing starts during a quota hold, or while the dispatch hold covers the seat
     /// (hgl-ai#1154), read again right before a turn starts.
-    pub(super) async fn start_next(
+    pub(crate) async fn start_next(
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
@@ -283,7 +284,7 @@ impl<B: BusApi> Bridge<B> {
     /// the ending note that stopped it, if one did. A real failure is counted and naked (or
     /// dead-lettered); an administrative hold keeps the notes in `pending`, alive, and spends
     /// no delivery (PROTO-8).
-    pub(super) async fn finish(
+    pub(crate) async fn finish(
         &self,
         seat: &Arc<SeatRt>,
         r: Running<B::Delivery>,
@@ -451,9 +452,10 @@ impl<B: BusApi> Bridge<B> {
                 // again on the next preparation (hgl-ai#89).
                 if !lock(told).contains(&r.target) {
                     let (kind, what) = match out.outcome {
-                        Outcome::Blocked(_) => {
-                            (Kind::Blocked, "blocked: a turn would run on a stale tree")
-                        }
+                        Outcome::Blocked(_) => (
+                            Kind::Blocked,
+                            "fleet-health fault: a turn would run on a stale tree",
+                        ),
                         _ => (Kind::Note, "could not prepare"),
                     };
                     let body = format!(
@@ -621,7 +623,7 @@ impl<B: BusApi> Bridge<B> {
     /// Retry the failed events whose hub publish did not confirm. On confirmation, the
     /// holdings' notes are released; on failure the publish is tried again after
     /// `hub_retry`. The same event id is reused, so a duplicate is dropped by the hub.
-    pub(super) async fn flush_failed_reports(
+    pub(crate) async fn flush_failed_reports(
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
@@ -691,16 +693,6 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
-    fn login_source(&self, binding: &hgl_ai_config::Binding) -> Option<hgl_ai_usage::Sources> {
-        let source = &self.opts.usage_sources;
-        match binding.profile.as_ref() {
-            None => Some(source.clone()),
-            Some(name) => crate::seatbelt::checked_login_dir(&self.cfg, name)
-                .ok()
-                .map(|dir| source.claude_login(&dir)),
-        }
-    }
-
     async fn failover(
         &self,
         seat: &Arc<SeatRt>,
@@ -715,23 +707,13 @@ impl<B: BusApi> Bridge<B> {
             .ok()
             .map(|r| r.family);
         let current_binding = seat.binding_at(used);
-        let current_source = self.login_source(&current_binding);
-        let compare_accounts = current_binding.runtime == Runtime::Claude
-            && (current_binding.profile.is_some()
-                || seat
-                    .cfg
-                    .fallback
-                    .iter()
-                    .skip(used)
-                    .any(|b| b.runtime == Runtime::Claude && b.profile.is_some()));
-        let current_account =
-            if let Some(source) = current_source.as_ref().filter(|_| compare_accounts) {
-                hgl_ai_usage::fingerprint(source, current_binding.runtime)
-                    .await
-                    .ok()
-            } else {
-                None
-            };
+        let accounts = FallbackAccounts::new(
+            &self.cfg,
+            &self.opts.usage_sources,
+            &current_binding,
+            seat.cfg.fallback.iter().skip(used),
+        )
+        .await;
         let mut skipped = Vec::new();
         let mut to = None;
         for i in used + 1..=seat.cfg.fallback.len() {
@@ -743,44 +725,9 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
-            if b.runtime == Runtime::Claude
-                && current_binding.runtime == Runtime::Claude
-                && current_binding.profile.as_ref().is_some_and(|name| {
-                    self.cfg
-                        .profile
-                        .get(name)
-                        .is_some_and(|p| p.config_dir.is_some())
-                })
-                && current_source.is_none()
-                && self.login_source(&b).is_some()
-            {
-                skipped.push(format!("{} (refused login unavailable)", self.describe(&b)));
+            if let Some(why) = accounts.rejection(&b).await {
+                skipped.push(format!("{} ({why})", self.describe(&b)));
                 continue;
-            }
-            if b.profile.as_ref().is_some_and(|name| {
-                self.cfg
-                    .profile
-                    .get(name)
-                    .is_some_and(|p| p.config_dir.is_some())
-            }) && self.login_source(&b).is_none()
-            {
-                skipped.push(format!("{} (invalid login directory)", self.describe(&b)));
-                continue;
-            }
-            if b.runtime == Runtime::Claude
-                && b.runtime == current_binding.runtime
-                && (b.profile.is_some() || current_binding.profile.is_some())
-                && current_source.is_some()
-                && let Some(source) = self.login_source(&b)
-            {
-                let other = hgl_ai_usage::fingerprint(&source, b.runtime).await.ok();
-                if current_account.is_none() || other.is_none() || other == current_account {
-                    skipped.push(format!(
-                        "{} (same or unresolved account)",
-                        self.describe(&b)
-                    ));
-                    continue;
-                }
             }
             match self.role9_block(seat, target, cur, family).await {
                 None => {
