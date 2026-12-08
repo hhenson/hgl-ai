@@ -282,6 +282,21 @@ fn repository_mismatch(meta_repo: &str, recipe_repo: &str, checkout: &str) -> Op
     })
 }
 
+/// Read exactly two full object IDs, allowing a leading UTF-8 BOM and CRLF.
+fn checkout_ids(stdout: &str) -> Option<(&str, &str)> {
+    let mut fields = stdout
+        .strip_prefix('\u{feff}')
+        .unwrap_or(stdout)
+        .split_ascii_whitespace();
+    let (sha, tree) = (fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
+    hgl_ai_proto::check_head(sha).ok()?;
+    hgl_ai_proto::check_head(tree).ok()?;
+    Some((sha, tree))
+}
+
 pub fn drive(
     exec: &dyn Executor,
     ws: &Workspace,
@@ -311,14 +326,29 @@ pub fn drive(
             .as_ref()
             .ok()
             .filter(|out| out.ok)
-            .and_then(|out| out.stdout.trim().split_once(' '))
-            .filter(|(sha, tree)| {
-                hgl_ai_proto::check_head(sha).is_ok() && hgl_ai_proto::check_head(tree).is_ok()
-            });
+            .and_then(|out| checkout_ids(&out.stdout));
         let Some((sha, tree)) = ids else {
+            let unreachable = matches!(&result, Err(HostError::Unreachable(_)));
+            let detail = match result {
+                Ok(out) if out.ok => "git show returned invalid commit and tree IDs".into(),
+                Ok(out) => {
+                    let status = out.code.map_or_else(
+                        || "without an exit code".into(),
+                        |code| format!("with exit {code}"),
+                    );
+                    format!("git show failed {status}: {}", out.stderr)
+                }
+                Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
+                    format!("git show: {why}")
+                }
+            };
+            let detail = hgl_ai_proto::redact::single_line(&detail, 240);
             return Driven {
-                summary: not_run(s, "could not identify the prepared checkout"),
-                unreachable: matches!(result, Err(crate::exec::HostError::Unreachable(_))),
+                summary: not_run(
+                    s,
+                    format!("could not identify the prepared checkout: {detail}"),
+                ),
+                unreachable,
             };
         };
         s.checkout_sha = Some(sha.to_owned());
@@ -688,9 +718,24 @@ pub fn drive(
 
 #[cfg(test)]
 mod tests {
-    use super::{repo_from_url, repository_mismatch, step_rejection_reason};
+    use super::{checkout_ids, repo_from_url, repository_mismatch, step_rejection_reason};
     use crate::recipe::Recipe;
     use hgl_ai_proto::build::Platform;
+
+    #[test]
+    fn checkout_ids_parse_recorded_powershell_output() {
+        // Captured from the same recorded PowerShell Git payload on Windows (#1408).
+        let stdout =
+            "78d88433f52868ac9d2a383dee1c3fb673194ddc 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n";
+        let sha = "78d88433f52868ac9d2a383dee1c3fb673194ddc";
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        assert_eq!(checkout_ids(stdout), Some((sha, tree)));
+        assert_eq!(
+            checkout_ids(&format!("\u{feff}{sha} {tree}\r\n")),
+            Some((sha, tree))
+        );
+        assert_eq!(checkout_ids(&format!("{sha} {tree} {sha}\n")), None);
+    }
 
     /// hgl-ai#887: the checkout's repository is read from the last segment of its
     /// origin URL, in each form Git accepts.

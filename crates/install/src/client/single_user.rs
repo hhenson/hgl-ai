@@ -214,10 +214,7 @@ pub async fn install(
     let _lock = sys
         .macos_client_install_lock()
         .map_err(|_| other("cannot acquire the macOS client installation lock"))?;
-    if ROLES
-        .iter()
-        .any(|r| sys.exists(&service::system_unit_path(sys, *r)))
-    {
+    if super::macos::present(sys) {
         return Err(other(
             "a multi-user client is installed; uninstall it before changing modes",
         ));

@@ -179,28 +179,28 @@ impl<'a> Account<'a> {
             ],
             log: None,
         };
-        if self.service == Service::Builder {
-            // Two daemons that hand over to each other (hgl-ai#1122).
-            for slot in [Slot::A, Slot::B] {
-                writeln!(
-                    script,
-                    "builder_plist_{}() {{\n    cat <<'HGL_PLIST'\n{}HGL_PLIST\n}}",
-                    slot.letter(),
-                    daemon_pair::render(&spec, label, slot, self.name, &self.home)
-                )
-                .unwrap();
-            }
-            script.push_str("builder_daemon\n");
-            return;
+        for slot in [Slot::A, Slot::B] {
+            let plist = daemon_pair::render(&spec, label, slot, self.name, &self.home);
+            write_plist_function(script, self.service, slot, &plist);
         }
-        writeln!(
-            script,
-            "daemon {} <<'HGL_PLIST'\n{}HGL_PLIST",
-            label,
-            service::render_launchd_daemon_as(&spec, label, self.name, &self.home)
-        )
-        .unwrap();
+        let short = self.service.short();
+        script.push_str(&daemon_pair::script_account(
+            self.service,
+            self.name,
+            &self.home,
+        ));
+        writeln!(script, "pair_busy=${short}_busy\npair_daemon").unwrap();
     }
+}
+
+fn write_plist_function(script: &mut String, service: Service, slot: Slot, plist: &str) {
+    writeln!(
+        script,
+        "{}_plist_{}() {{\n    cat <<'HGL_PLIST'\n{plist}HGL_PLIST\n}}",
+        service.short(),
+        slot.letter()
+    )
+    .unwrap();
 }
 
 pub(super) fn validate_options(o: &ClientOpts) -> Result<()> {
@@ -282,8 +282,9 @@ pub fn install(
     }
     let exe = path_arg(&exe)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}owner_home={}\n",
-        daemon_pair::script_vars(&builder_label),
+        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}owner_home={}\n",
+        daemon_pair::script_vars(Service::Bridge, &bridge_label),
+        daemon_pair::script_vars(Service::Builder, &builder_label),
         shell_quote(path_arg(&owner_home)?)
     );
     writeln!(
@@ -320,24 +321,18 @@ pub fn install(
     .unwrap();
     verify_namespace(&mut script, sys, Service::Bridge, &bridge_label);
     verify_namespace(&mut script, sys, Service::Builder, &builder_label);
-    for (service, implicit) in [
-        (Service::Bridge, user.is_none().then_some(bridge.name)),
+    for (base, implicit) in [
+        (&bridge_label, user.is_none().then_some(bridge.name)),
         (
-            Service::Builder,
+            &builder_label,
             builder
                 .as_ref()
                 .filter(|_| o.builder_user.is_none())
                 .map(|b| b.name),
         ),
     ] {
-        let labels = match service {
-            Service::Builder => vec![
-                daemon_pair::label(&builder_label, Slot::A),
-                daemon_pair::label(&builder_label, Slot::B),
-            ],
-            _ => vec![bridge_label.clone()],
-        };
-        for label in labels {
+        for slot in [Slot::A, Slot::B] {
+            let label = daemon_pair::label(base, slot);
             writeln!(
                 script,
                 "verify_daemon {label} {}",
@@ -374,16 +369,11 @@ pub fn install(
     for label in [&bridge_label, &builder_label] {
         writeln!(
             script,
-            "loaded gui/\"$(id -u)\"/{label} || :\nloaded system/{label} || :"
+            "loaded gui/\"$(id -u)\"/{label} || :\nloaded system/{label} || :\nloaded system/{} || :",
+            daemon_pair::label(label, Slot::B)
         )
         .unwrap();
     }
-    writeln!(
-        script,
-        "loaded system/{} || :",
-        daemon_pair::label(&builder_label, Slot::B)
-    )
-    .unwrap();
 
     let mut configure = bridge.plan_configuration(
         &mut script,
@@ -396,11 +386,19 @@ pub fn install(
     if let Some(b) = &builder {
         configure.push_str(&b.plan_configuration(&mut script, sys, exe, o, builder_token, None)?);
     }
-    if let Some(b) = &builder {
-        // An interrupted handover is finished or undone before new configuration.
-        path_arg(&b.home)?;
-        script.push_str(&daemon_pair::script_account(b.name, &b.home));
-        script.push_str("builder_prepare\n");
+    // Finish or undo interrupted handovers before writing new configuration.
+    for account in accounts() {
+        script.push_str(&daemon_pair::script_account(
+            account.service,
+            account.name,
+            &account.home,
+        ));
+        writeln!(
+            script,
+            "pair_prepare\n{}_busy=$pair_busy",
+            account.service.short()
+        )
+        .unwrap();
     }
     script.push_str("for_accounts create_account\n");
     script.push_str(&separate);
@@ -408,10 +406,8 @@ pub fn install(
     script.push_str(&configure);
     script.push_str(&logs);
     script.push_str("retire_agents\n");
-    // A running builder hands over in `builder_daemon` instead (hgl-ai#1122).
-    writeln!(script, "unload system/{bridge_label}").unwrap();
     if builder.is_none() {
-        script.push_str("builder_remove\n");
+        script.push_str("builder_pair\npair_remove\n");
     }
     for account in accounts() {
         let label = if account.service == Service::Bridge {
@@ -444,7 +440,7 @@ pub(crate) fn verify_namespace(
                 service::daemon_path(&label).display()
             )
             .unwrap();
-            if service == Service::Builder {
+            if daemon_pair::paired(service) {
                 let next = daemon_pair::label(&label, Slot::B);
                 writeln!(
                     script,
@@ -504,34 +500,33 @@ fn apply_as(
     Ok(())
 }
 
+/// Whether any client LaunchDaemon plist is installed.
+pub fn present(sys: &dyn System) -> bool {
+    [Service::Bridge, Service::Builder]
+        .into_iter()
+        .any(|service| {
+            let base = service::launchd_label(sys, service, true);
+            [Slot::A, Slot::B]
+                .into_iter()
+                .any(|slot| sys.exists(&daemon_pair::plist(&base, slot)))
+        })
+}
+
 /// Remove managed daemons and clean files only inside their own accounts.
 pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> {
     let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
     let bridge_label = service::checked_launchd_label(sys, Service::Bridge, true)?;
-    let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}",
-        daemon_pair::script_vars(&builder_label)
-    );
+    let mut script = format!("#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n");
     verify_namespace(&mut script, sys, Service::Builder, &builder_label);
     verify_namespace(&mut script, sys, Service::Bridge, &bridge_label);
-    // The builder's two daemons (hgl-ai#1122), then the bridge's.
-    for (service, label, plist) in [
-        (
-            Service::Builder,
-            daemon_pair::label(&builder_label, Slot::A),
-            daemon_pair::plist(&builder_label, Slot::A),
-        ),
-        (
-            Service::Builder,
-            daemon_pair::label(&builder_label, Slot::B),
-            daemon_pair::plist(&builder_label, Slot::B),
-        ),
-        (
-            Service::Bridge,
-            bridge_label.clone(),
-            service::daemon_path(&bridge_label),
-        ),
+    for (service, base, slot) in [
+        (Service::Builder, &builder_label, Slot::A),
+        (Service::Builder, &builder_label, Slot::B),
+        (Service::Bridge, &bridge_label, Slot::A),
+        (Service::Bridge, &bridge_label, Slot::B),
     ] {
+        let label = daemon_pair::label(base, slot);
+        let plist = daemon_pair::plist(base, slot);
         let dest = path_arg(&plist)?;
         // Read identities under the same lock as installation. A partial
         // uninstall keeps its plist until the role user's cleanup succeeds.
@@ -552,16 +547,8 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         .unwrap();
         script.push_str("  role_uid=$(id -u \"$role\"); [ \"$role_uid\" != 0 ] && [ \"$role_uid\" != \"$(id -u)\" ] || fail 'unsafe daemon UID'\n");
         writeln!(script, "  unload system/{label}").unwrap();
-        if service == Service::Builder {
-            let ready = |slot| daemon_pair::ready_file(Path::new("$home"), slot);
-            writeln!(
-                script,
-                "  sudo -u \"$role\" rm -f \"{}\" \"{}\"",
-                ready(Slot::A).display(),
-                ready(Slot::B).display()
-            )
-            .unwrap();
-        }
+        let ready = daemon_pair::ready_file(service, Path::new("$home"), slot);
+        writeln!(script, "  sudo -u \"$role\" rm -f \"{}\"", ready.display()).unwrap();
         if service == Service::Bridge {
             for rt in hgl_ai_proto::Runtime::ALL {
                 let dir = crate::skill::skill_dir(sys.env(), *rt);
@@ -581,87 +568,99 @@ pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> 
         }
         writeln!(script, "  sudo rm -f {dest}\nfi").unwrap();
     }
-    script.push_str("sudo rm -f \"$builder_journal\"\n");
+    for service in [Service::Builder, Service::Bridge] {
+        let journal = daemon_pair::journal_path(service);
+        writeln!(
+            script,
+            "sudo rm -f {}",
+            shell_quote(&journal.display().to_string())
+        )
+        .unwrap();
+    }
     apply(sys, script, print_only, None)
 }
 
-/// `builder handover` on macOS (hgl-ai#1122): start the builder's other LaunchDaemon
-/// with the selected one's plist (the same binary, arguments and environment; a new
-/// configuration file is read at its start) and hand over to it, as `client install`
-/// does. Run as the installing owner; `print_only` prints the root steps.
-pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
-    let journal = daemon_pair::journal_path();
+/// Hand over to the other LaunchDaemon using the selected slot's plist. Run as
+/// the installing owner. `print_only` prints the root steps.
+pub fn handover(sys: &dyn System, service: Service, print_only: bool) -> Result<()> {
+    if !daemon_pair::paired(service) {
+        return Err(other("handover requires a paired client LaunchDaemon"));
+    }
+    let short = service.short();
+    let action = format!("{short} handover");
+    let journal = daemon_pair::journal_path(service);
     let slot = match sys.read_to_string(&journal) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(other(
-                "this builder was installed without a second daemon; rerun `hgl-ai client install` to enable handover",
-            ));
+            return Err(other(format!(
+                "this {short} was installed without a second daemon; rerun `hgl-ai client install` to enable handover",
+            )));
         }
         Err(e) => return Err(crate::io_at(&journal)(e)),
         Ok(text) => Slot::parse(text.trim()).ok_or_else(|| {
-            other("a builder handover is in progress or was interrupted; rerun `hgl-ai client install` once the outgoing builder has finished (`hgl-ai builder list`)")
+            other(format!(
+                "an interrupted {short} handover needs recovery by `hgl-ai client install`"
+            ))
         })?,
     };
-    let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
-    let plist = daemon_pair::plist(&builder_label, slot);
-    let mut text = sys.read_to_string(&plist).map_err(crate::io_at(&plist))?;
-    if !text.ends_with('\n') {
-        text.push('\n');
+    let base = service::checked_launchd_label(sys, service, true)?;
+    let plist = daemon_pair::plist(&base, slot);
+    let text = sys.read_to_string(&plist).map_err(crate::io_at(&plist))?;
+    if !text.ends_with('\n')
+        || text
+            .lines()
+            .any(|line| matches!(line, "HGL_PLIST" | "HGL_CLIENT_INSTALL"))
+    {
+        return Err(other(format!(
+            "invalid {short} plist; rerun `hgl-ai client install`"
+        )));
     }
-    let role = service::daemon_property(sys, Service::Builder, "UserName")
+    let role = service::plist_property(sys, &plist, "UserName")
         .filter(|u| account_name(u))
-        .ok_or_else(|| other("cannot read the builder daemon's UserName"))?;
-    let home = service::daemon_property(sys, Service::Builder, "EnvironmentVariables.HOME")
+        .ok_or_else(|| other(format!("cannot read the {short} daemon's UserName")))?;
+    let home = service::plist_property(sys, &plist, "EnvironmentVariables.HOME")
         .map(PathBuf::from)
-        .ok_or_else(|| other("cannot read the builder daemon's HOME"))?;
-    let standby = daemon_pair::retarget(&text, &builder_label, slot, &home)?;
+        .ok_or_else(|| other(format!("cannot read the {short} daemon's HOME")))?;
     path_arg(&home)?;
+    let standby = daemon_pair::retarget(&text, service, &base, slot, &home)?;
     let mut script = format!(
         "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
-        daemon_pair::script_vars(&builder_label),
-        daemon_pair::script_account(&role, &home)
+        daemon_pair::script_vars(service, &base),
+        daemon_pair::script_account(service, &role, &home)
     );
-    verify_namespace(&mut script, sys, Service::Builder, &builder_label);
+    verify_namespace(&mut script, sys, service, &base);
     for s in [Slot::A, Slot::B] {
         // The plists' owner is the one running this.
         writeln!(
             script,
             "verify_daemon {} {role}",
-            daemon_pair::label(&builder_label, s)
+            daemon_pair::label(&base, s)
         )
         .unwrap();
     }
-    let selected = daemon_pair::label(&builder_label, slot);
+    let selected = daemon_pair::label(&base, slot);
     writeln!(
         script,
-        "[ \"$(journal)\" = {} ] || fail 'the selected builder daemon changed; rerun hgl-ai builder handover'",
+        "[ \"$(pair_read_journal)\" = {} ] || fail 'the selected {short} daemon changed; rerun hgl-ai {action}'",
         slot.letter()
     )
     .unwrap();
-    script.push_str("builder_prepare\n");
-    script.push_str("[ -z \"$builder_busy\" ] || fail 'a builder handover is in progress'\n");
+    script.push_str("pair_prepare\n");
     writeln!(
         script,
-        "[ -n \"$(daemon_pid {selected})\" ] || fail 'the builder ({selected}) is not running; start it with sudo launchctl kickstart system/{selected}'"
+        "[ -z \"$pair_busy\" ] || fail 'a {short} handover is in progress'"
+    )
+    .unwrap();
+    writeln!(
+        script,
+        "[ -n \"$(daemon_pid {selected})\" ] || fail 'the {short} ({selected}) is not running; start it with sudo launchctl kickstart system/{selected}'"
     )
     .unwrap();
     for (s, text) in [(slot, &text), (slot.other(), &standby)] {
-        writeln!(
-            script,
-            "builder_plist_{}() {{\n    cat <<'HGL_PLIST'\n{text}HGL_PLIST\n}}",
-            s.letter()
-        )
-        .unwrap();
+        write_plist_function(&mut script, service, s, text);
     }
-    script.push_str("builder_daemon\n");
-    apply_as(
-        sys,
-        script,
-        print_only,
-        "builder handover",
-        "--dry-run",
-        None,
-    )
+    writeln!(script, "{short}_plist_{} | cmp -s - \"$(plist_path {selected})\" || fail 'the selected {short} plist changed; rerun hgl-ai {action}'", slot.letter()).unwrap();
+    script.push_str("pair_daemon handover\n");
+    apply_as(sys, script, print_only, &action, "--dry-run", None)
 }
 
 #[cfg(test)]
@@ -713,6 +712,147 @@ mod tests {
                     include_str!("macos-test.sh")
                 ),
             )
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn bridge_install_and_handover_preview_migrate_the_incumbent_and_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("Library");
+        fs::create_dir_all(&fixture).unwrap();
+        let mut f = Fake::new(&fixture, Os::MacOs);
+        let namespace = "org.fixture.coordination";
+        let base = Service::Bridge.label_in(namespace);
+        let next = daemon_pair::label(&base, Slot::B);
+        let service_home = Path::new("/Library/fixture-seat-home");
+        f.env.install.service_namespace = namespace.into();
+        f.env.install.macos_bridge.user = "_bot".into();
+        f.env.install.macos_bridge.home = service_home.into();
+        f.env.exe = "/usr/local/bin/hgl-ai".into();
+        let owner_home = f.env.home.clone();
+        f.on(move |cmd| {
+            let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+            match (cmd.program.as_str(), args.as_slice()) {
+                ("id", ["-un"]) => Output::success("owner"),
+                ("dscl", [".", "-read", "/Users/owner", "NFSHomeDirectory"]) => {
+                    Output::success(format!("NFSHomeDirectory: {}", owner_home.display()))
+                }
+                ("dscl", [".", "-read", "/Users/_bot", "NFSHomeDirectory"])
+                | ("plutil", ["-extract", "EnvironmentVariables.HOME", ..]) => {
+                    if cmd.program == "dscl" {
+                        Output::success("NFSHomeDirectory: /Library/fixture-seat-home")
+                    } else {
+                        Output::success("/Library/fixture-seat-home")
+                    }
+                }
+                ("plutil", ["-extract", "UserName", ..]) => Output::success("_bot"),
+                _ => Output::failure(113, "not found"),
+            }
+        });
+        let daemons = fixture.join("Library/LaunchDaemons");
+        let journal = fixture.join("Library/Logs/hgl-ai/bridge.slot");
+        let plist = |label: &str| daemons.join(format!("{label}.plist"));
+        let job = |label: &str| fixture.join(format!("system.{label}"));
+        let hup = |label: &str| fixture.join(format!("hup.{label}"));
+        let run = |script: &str| Command::new("sh").args(["-c", script]).output().unwrap();
+        let mut opts = super::super::tests::opts();
+        opts.builder = false;
+        fs::create_dir_all(&daemons).unwrap();
+        fs::write(f.env.home.join("hub.token"), "private seat fixture").unwrap();
+
+        install(&f, &opts, None, None, true).unwrap();
+        assert!(f.runs().is_empty());
+        assert!(!f.output().contains("private seat fixture"));
+        assert!(!job(&base).exists());
+        let script = redirect(&f.output(), &fixture);
+        let installed = run(&script);
+        assert!(installed.status.success(), "{installed:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
+        assert!(
+            fs::read_to_string(plist(&next))
+                .unwrap()
+                .contains("--launchd-slot")
+        );
+        assert!(!job(&next).exists());
+
+        // Emulate the singular daemon of a client installed before bridge slots.
+        let old = fs::read_to_string(plist(&base)).unwrap();
+        let mut lines = old.lines();
+        let mut legacy = String::new();
+        while let Some(line) = lines.next() {
+            if line.trim() == "<string>--launchd-slot</string>"
+                || line.trim() == "<string>--ready-file</string>"
+            {
+                lines.next();
+            } else {
+                writeln!(legacy, "{line}").unwrap();
+            }
+        }
+        fs::write(plist(&base), legacy).unwrap();
+        fs::remove_file(plist(&next)).unwrap();
+        fs::remove_file(&journal).unwrap();
+        let old_job = fs::read_to_string(job(&base)).unwrap();
+
+        fs::write(fixture.join("not-ready.bridge"), "").unwrap();
+        let failed = run(&script);
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("did not become ready"));
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(job(&base)).unwrap(), old_job);
+        assert!(!job(&next).exists());
+        assert!(!hup(&base).exists());
+        fs::remove_file(fixture.join("not-ready.bridge")).unwrap();
+        fs::remove_file(&journal).unwrap();
+
+        let lost_reply = fixture.join("lost-bootstrap-reply.bridge");
+        fs::write(&lost_reply, "").unwrap();
+        let migrated = run(&script);
+        assert!(migrated.status.success(), "{migrated:?}");
+        fs::remove_file(lost_reply).unwrap();
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
+        assert_eq!(fs::read_to_string(hup(&base)).unwrap(), "HUP\n");
+        assert_eq!(fs::read_to_string(job(&base)).unwrap(), old_job);
+        let selected_plist = fs::read_to_string(plist(&next)).unwrap();
+        let fixture_library = format!("{}/Library/", fixture.display());
+        f.system_files
+            .borrow_mut()
+            .insert(daemon_pair::journal_path(Service::Bridge), "b\n".into());
+        f.system_files.borrow_mut().insert(
+            daemon_pair::plist(&base, Slot::B),
+            selected_plist.replace(&fixture_library, "/Library/"),
+        );
+        assert_eq!(service::daemon_label(&f, Service::Bridge), next);
+        assert!(present(&f));
+
+        f.said.borrow_mut().clear();
+        handover(&f, Service::Bridge, true).unwrap();
+        assert!(f.runs().is_empty());
+        assert!(!hup(&next).exists());
+        let handover_script = redirect(&f.output(), &fixture);
+        // An old turn still runs. Do not start a third instance or overwrite its slot.
+        let busy = run(&handover_script);
+        assert!(!busy.status.success(), "{busy:?}");
+        assert_eq!(fs::read_to_string(job(&base)).unwrap(), old_job);
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
+
+        fs::remove_file(job(&base)).unwrap();
+        fs::write(plist(&next), format!("{selected_plist}\n")).unwrap();
+        let changed = run(&handover_script);
+        assert!(!changed.status.success(), "{changed:?}");
+        assert!(String::from_utf8_lossy(&changed.stderr).contains("plist changed"));
+        assert!(!job(&base).exists());
+        fs::write(plist(&next), selected_plist).unwrap();
+
+        // Once the old bridge finishes, the preview can hand back to A.
+        let handed = run(&handover_script);
+        assert!(handed.status.success(), "{handed:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(hup(&next)).unwrap(), "HUP\n");
+        assert!(job(&next).exists(), "the outgoing bridge still runs");
+        let stale = run(&handover_script);
+        assert!(!stale.status.success(), "{stale:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
+        assert_eq!(fs::read_to_string(hup(&next)).unwrap(), "HUP\n");
     }
 
     #[test]
@@ -1052,7 +1192,7 @@ mod tests {
         let fixture_library = format!("{}/Library/", fixture.display());
         f.system_files
             .borrow_mut()
-            .insert(daemon_pair::journal_path(), "b\n".into());
+            .insert(daemon_pair::journal_path(Service::Builder), "b\n".into());
         f.system_files.borrow_mut().insert(
             daemon_pair::plist(&builder_label, Slot::B),
             next.replace(&fixture_library, "/Library/"),
@@ -1084,7 +1224,7 @@ mod tests {
             }
         });
         f.said.borrow_mut().clear();
-        handover(&f, true).unwrap();
+        handover(&f, Service::Builder, true).unwrap();
         let handed = run(&redirect(&f.output(), &fixture));
         assert!(handed.status.success(), "{handed:?}");
         assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
@@ -1094,6 +1234,7 @@ mod tests {
             first,
             daemon_pair::retarget(
                 &next,
+                Service::Builder,
                 &builder_label,
                 Slot::B,
                 &fixture.join("Library/fixture-build-home")

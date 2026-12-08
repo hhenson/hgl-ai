@@ -778,7 +778,7 @@ mod tests {
         assert!(
             MODULES[0]
                 .1
-                .contains("fetch_worktree(h, &clone, source, &c.head)")
+                .contains("fetch_worktree(h, clone, source, &c.head)")
         );
         let found: Vec<_> = MODULES
             .iter()

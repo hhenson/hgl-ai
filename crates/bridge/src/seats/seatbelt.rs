@@ -45,7 +45,6 @@ pub(crate) fn seat(
     writable: &[PathBuf],
     screen: bool,
     provider_state: Option<&Path>,
-    _provider_file: Option<&Path>,
 ) -> io::Result<Option<Launch>> {
     if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
         return Ok(None);
