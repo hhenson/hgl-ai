@@ -446,6 +446,79 @@ async fn controller_runbook_writes_require_the_lander() {
     }
 }
 
+/// Sequence plans use the existing whole-bucket readers and narrow writes to the
+/// controller and console. Check the broker's permissions in both NKey layouts.
+#[tokio::test]
+async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
+    const KEY: &str = "sequence.plan";
+    let subject = format!("$KV.HGL_STATE.{KEY}");
+    for accounts in [false, true] {
+        let hub = Hub::start_layout(accounts, &[], |_, conf| conf).unwrap();
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let controller = hub.bus("hub-controller").await;
+        let console = hub.bus("console").await;
+        let initial = controller
+            .state_replace(KEY, "controller plan", 0)
+            .await
+            .unwrap();
+        let current = console
+            .state_replace(KEY, "console plan", initial)
+            .await
+            .unwrap();
+        let write = if accounts {
+            local_subject(&subject)
+        } else {
+            subject.clone()
+        };
+        let direct = format!("$JS.API.DIRECT.GET.KV_HGL_STATE.{subject}");
+        let read = if accounts {
+            local_subject(&direct)
+        } else {
+            direct
+        };
+
+        for (role, who) in ROLE_USERS {
+            let message = format!("accounts={accounts}, {who} ({role}) on {KEY}");
+            let readable = matches!(
+                role,
+                Role::Seat
+                    | Role::Coord
+                    | Role::Builder
+                    | Role::Console
+                    | Role::Screen
+                    | Role::Lander
+                    | Role::Controller
+            );
+            let conn = hub.raw(who).await;
+            let got = ask(&conn, &read, serde_json::Value::Null).await;
+            assert_eq!(
+                got.as_deref(),
+                readable.then_some("console plan"),
+                "{message}"
+            );
+
+            if !matches!(role, Role::Controller | Role::Console) {
+                let (conn, mut events) = spy(&hub, who).await;
+                conn.publish(write.clone(), "forged".into()).await.unwrap();
+                conn.flush().await.unwrap();
+                let denied = refusals(&mut events, 1).await;
+                assert!(
+                    denied
+                        .iter()
+                        .any(|event| event.contains(&format!("\"{write}\""))),
+                    "{message}: {denied:?}"
+                );
+            }
+        }
+        let held = admin.state_get(KEY).await.unwrap().unwrap();
+        assert_eq!(
+            (held.revision, held.value.as_str()),
+            (current, "console plan")
+        );
+    }
+}
+
 /// hgl-ai#764 (r6 6159253333, r5 6163310921): only the `controller-bridge` hub role writes
 /// durable release decisions and notice payloads (`HGL_STATE/inbox.release.>`), in both
 /// install layouts, updates are CAS-fenced by revision, and its reader rejects records not
@@ -1193,6 +1266,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "forge.findings.seed",
                 "inbox.release.seed",
                 "schedule.seed",
+                "sequence.seed",
                 "st.seed",
                 "hb",
                 hgl_ai_bus::timers::TIMER_GENERATOR_LEASE,

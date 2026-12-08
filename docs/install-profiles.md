@@ -513,6 +513,7 @@ hgl-ai server user ...`).
 
 Refresh the hub's role grants with `hgl-ai server install` before registering
 ordered tasks on an existing hub. The controller and console write `HGL_STATE/sequence.>`.
+Whole-bucket `HGL_STATE` readers can read the sequence keys in either NKey layout.
 
 Review recipe imports (`build recipe import --review`) are written by the `lander`,
 `controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
