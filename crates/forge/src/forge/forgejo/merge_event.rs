@@ -5,7 +5,6 @@ use serde_json::Value;
 
 use super::{ForgejoForge, MAX_JSON, pull_ref, resp, sha_at};
 use crate::Result;
-use crate::forge::ResolvedRepo;
 
 const WHAT: &str = "Forgejo merge";
 
@@ -26,51 +25,50 @@ fn merge_commit(pr: &Value) -> Result<&str> {
     sha_at(pr, "/merge_commit_sha").ok_or_else(|| resp(WHAT, "invalid merge_commit_sha"))
 }
 
-/// Map a `pull_request` webhook body after the caller authenticates and routes it.
-/// The delivery ID is transport metadata. The merged PR supplies the event identity.
-pub fn merge_from_delivery(
-    repo: &ResolvedRepo,
-    main_branch: &str,
-    delivery: &Value,
-) -> Result<Option<MergeFact>> {
-    if delivery["action"] != "closed" {
-        return Ok(None);
-    }
-    let pr = &delivery["pull_request"];
-    if !merged_into(pr, main_branch)? {
-        return Ok(None);
-    }
-    let full_name = format!("{}/{}", repo.owner, repo.repo);
-    if !delivery["repository"]["full_name"]
-        .as_str()
-        .is_some_and(|name| name.eq_ignore_ascii_case(&full_name))
-    {
-        return Err(resp(WHAT, "delivery names a different repository"));
-    }
-    let number = pr["number"]
-        .as_u64()
-        .ok_or_else(|| resp(WHAT, "missing pull request number"))?;
-    if let Some(outer) = delivery.get("number")
-        && outer.as_u64() != Some(number)
-    {
-        return Err(resp(WHAT, "delivery names different pull requests"));
-    }
-    let head = sha_at(pr, "/head/sha").ok_or_else(|| resp(WHAT, "invalid head.sha"))?;
-    let merge = merge_commit(pr)?;
-    let main = sha_at(pr, "/base/sha").ok_or_else(|| resp(WHAT, "invalid base.sha"))?;
-    if main != merge {
-        return Err(resp(
-            WHAT,
-            "delivery base.sha disagrees with merge_commit_sha",
-        ));
-    }
-    Ok(Some(
-        MergeFact::new(&repo.repo, number, head, merge, main)
-            .map_err(|_| resp(WHAT, "invalid merge fact"))?,
-    ))
-}
-
 impl ForgejoForge<'_> {
+    /// Resolve a `pull_request` delivery after the caller authenticates and routes it.
+    /// Forgejo can serialize live branch tips into `head.sha` and `base.sha`. Read
+    /// the same historical evidence as catch-up and check the delivered merge SHA.
+    pub async fn merge_from_delivery(
+        &self,
+        main_branch: &str,
+        delivery: &Value,
+    ) -> Result<Option<MergeFact>> {
+        if delivery["action"] != "closed" {
+            return Ok(None);
+        }
+        let pr = &delivery["pull_request"];
+        if !merged_into(pr, main_branch)? {
+            return Ok(None);
+        }
+        let full_name = self.full(&self.resolved().repo);
+        if !delivery["repository"]["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(&full_name))
+        {
+            return Err(resp(WHAT, "delivery names a different repository"));
+        }
+        let number = pr["number"]
+            .as_u64()
+            .ok_or_else(|| resp(WHAT, "missing pull request number"))?;
+        if let Some(outer) = delivery.get("number")
+            && outer.as_u64() != Some(number)
+        {
+            return Err(resp(WHAT, "delivery names different pull requests"));
+        }
+        let expected_merge = merge_commit(pr)?;
+        let fact = self
+            .read_recorded_merge(number, main_branch, Some(expected_merge))
+            .await?
+            .ok_or_else(|| {
+                resp(
+                    WHAT,
+                    "delivery has no recorded merge into the configured branch",
+                )
+            })?;
+        Ok(Some(fact))
+    }
+
     /// Read one PR for catch-up. Forgejo's recorded merge commit is the base tip
     /// at the merge, including a fast-forward. REST `base.sha` is the live tip.
     pub async fn read_merge_fact(
@@ -78,15 +76,33 @@ impl ForgejoForge<'_> {
         number: u64,
         main_branch: &str,
     ) -> Result<Option<MergeFact>> {
+        self.read_recorded_merge(number, main_branch, None).await
+    }
+
+    async fn read_recorded_merge(
+        &self,
+        number: u64,
+        main_branch: &str,
+        expected_merge: Option<&str>,
+    ) -> Result<Option<MergeFact>> {
+        if number == 0 {
+            return Err(resp(WHAT, "missing pull request number"));
+        }
         let repo = &self.resolved().repo;
         let pr = self.pr_value(repo, number, MAX_JSON).await?;
-        if number == 0 || pr["number"].as_u64() != Some(number) {
+        if pr["number"].as_u64() != Some(number) {
             return Err(resp(WHAT, "response names a different pull request"));
         }
         if !merged_into(&pr, main_branch)? {
             return Ok(None);
         }
         let merge = merge_commit(&pr)?;
+        if expected_merge.is_some_and(|expected| expected != merge) {
+            return Err(resp(
+                WHAT,
+                "delivery merge_commit_sha disagrees with the recorded merge",
+            ));
+        }
         // Forgejo preserves the merged head under the pull ref, even if the source
         // branch moves or disappears. REST `head.sha` can reflect that branch.
         let reference = pull_ref(number);

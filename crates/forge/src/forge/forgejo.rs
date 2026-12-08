@@ -34,7 +34,6 @@ mod land;
 mod merge_event;
 mod numstat;
 pub use fleet::ForgejoFleet;
-pub use merge_event::merge_from_delivery;
 mod reads;
 pub mod release_back;
 mod write;
