@@ -1,32 +1,47 @@
 #!/bin/sh
 # Try each Ubuntu source with the exact package versions from the image lock.
 set -eu
+sources=${APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}
+
+# Every URI in the base image must belong to the same configured family.
+# A deb822 field may contain several entries or continue on the next line.
+classify_sources() {
+    awk -v archive="$APT_ARCHIVE_ORIGINS" -v ports="$APT_PORTS_ORIGINS" '
+        BEGIN {
+            archive = " " archive " "; gsub(/\/ /, " ", archive)
+            ports = " " ports " "; gsub(/\/ /, " ", ports)
+        }
+        function reject() { invalid = 1; exit 1 }
+        function classify(uri,    f) {
+            if (!sub(/^https?:\/\//, "", uri)) reject()
+            sub(/\/$/, "", uri)
+            if (index(archive, " " uri " ")) f = "archive"
+            else if (index(ports, " " uri " ")) f = "ports"
+            else reject()
+            if (family && family != f) reject()
+            family = f
+        }
+        /^#/ {next}
+        tolower($0) ~ /^uris:/ {uris=1; sub(/^[^:]+:[[:space:]]*/, ""); for (i=1;i<=NF;i++) classify($i); next}
+        /^[[:space:]]/ && uris {for (i=1;i<=NF;i++) classify($i); next}
+        {uris=0}
+        END {if (invalid || !family) exit 1; print family}
+    ' "$sources" || { echo 'Could not configure Ubuntu package sources.' >&2; return 1; }
+}
+
+if [ "${1:-}" = --classify-sources ]; then
+    classify_sources
+    exit
+fi
 snapshot=${1:-}
 shift
 case "$snapshot" in
     [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
     *) echo 'Invalid Ubuntu snapshot timestamp.' >&2; exit 1 ;;
 esac
-sources=${APT_SOURCES:-/etc/apt/sources.list.d/ubuntu.sources}
+family=$(classify_sources)
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-# Every URI in the base image must belong to the same configured family.
-# A deb822 field may contain several entries or continue on the next line.
-family=$(awk -v archive="$APT_ARCHIVE_ORIGINS" -v ports="$APT_PORTS_ORIGINS" '
-    function classify(uri,    f) {
-        if (!sub(/^https?:\/\//, "", uri)) exit 1
-        if (index(" " archive " ", " " uri " ")) f = "archive"
-        else if (index(" " ports " ", " " uri " ")) f = "ports"
-        else exit 1
-        if (family && family != f) exit 1
-        family = f
-    }
-    /^#/ {next}
-    tolower($0) ~ /^uris:/ {uris=1; sub(/^[^:]+:[[:space:]]*/, ""); for (i=1;i<=NF;i++) classify($i); next}
-    /^[[:space:]]/ && uris {for (i=1;i<=NF;i++) classify($i); next}
-    {uris=0}
-    END {if (!family) exit 1; print family}
-' "$sources") || { echo 'Could not configure Ubuntu package sources.' >&2; exit 1; }
 suite=$(sed -n 's/^Suites: *\([^ ]*\).*/\1/p' "$sources" | head -n 1)
 log="$dir/apt.log"
 pin_failure=no

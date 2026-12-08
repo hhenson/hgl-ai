@@ -18,6 +18,19 @@ def package_args(packages):
     return " ".join(f"{name}={version}" for name, version in packages.items())
 
 
+def check_base_sources(target, base, apt_args):
+    command = ["podman", "run", "--rm", "--read-only", "--network=none",
+               "--platform", target, "--entrypoint", "/bin/sh", "-i"]
+    for family in ("ARCHIVE", "PORTS"):
+        name = f"APT_{family}_ORIGINS"
+        command.extend(["--env", f"{name}={apt_args[name]}"])
+    family = subprocess.check_output(
+        [*command, base, "-s", "--", "--classify-sources"],
+        input=(HERE / "apt-install.sh").read_text(), text=True,
+    ).strip()
+    print(f"Ubuntu source family for {base}: {family}", flush=True)
+
+
 def build(role, target, arguments, directory, prefix):
     tag = f"{prefix}-{role}:{target.split('/')[1]}"
     iidfile = directory / role
@@ -42,7 +55,7 @@ def build(role, target, arguments, directory, prefix):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=(*ROLES, "all"))
+    parser.add_argument("role", choices=(*ROLES, "all", "check-base-sources"))
     parser.add_argument("--artifact-lock", type=Path, default=DEFAULT_LOCK)
     args = parser.parse_args()
     lock_text, lock, sources = load(args.artifact_lock)
@@ -55,12 +68,17 @@ def main():
     target = f"{platform.system().lower()}/{arch}"
     if target not in lock["platforms"]:
         parser.error(f"unsupported native platform {target}")
+    base = sources["base_repository"] + ":" + lock["base"]
+    apt_args = ubuntu_args(sources)
+    check_base_sources(target, base, apt_args)
+    if args.role == "check-base-sources":
+        return
     assets = lock["assets"][arch]
     apt_plan = lock["apt_plan"][arch]
     release = nats(lock, sources, f"linux-{arch}")
     toolchain_args = {
-        **ubuntu_args(sources),
-        "BASE": sources["base_repository"] + ":" + lock["base"],
+        **apt_args,
+        "BASE": base,
         "UBUNTU_SNAPSHOT": lock["ubuntu_snapshot"],
         "APT_PACKAGES": package_args(lock["apt"]),
         "APT_PLAN": package_args(apt_plan["tools"]),

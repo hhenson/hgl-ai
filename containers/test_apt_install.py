@@ -87,8 +87,10 @@ esac
         snapshot_uri = f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}"
         for uri in (
             "http://archive.ubuntu.com/ubuntu",
+            "http://archive.ubuntu.com/ubuntu/",
             "https://archive.ubuntu.com/ubuntu",
             "http://security.ubuntu.com/ubuntu",
+            "http://security.ubuntu.com/ubuntu/",
             "https://security.ubuntu.com/ubuntu",
             "http://ports.ubuntu.com/ubuntu-ports",
             "https://ports.ubuntu.com/ubuntu-ports",

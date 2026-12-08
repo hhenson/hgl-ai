@@ -112,6 +112,17 @@ parser = "lines"
 needs = ["tool:python3", "tool:cargo"]
 
 [[step]]
+name = "role-image-sources"
+# Classify the pinned base image's deb822 sources before any apt operation.
+run = "sh ci/with-python.sh -B containers/build.py check-base-sources"
+platforms = ["linux"]
+paths = ["containers/**", "examples/artifact-sources.toml", "ci/with-python.sh", "recipes/hgl-ai.toml"]
+memcap_gb = 4
+time = "5m"
+parser = "lines"
+needs = ["tool:python3", "tool:podman"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
