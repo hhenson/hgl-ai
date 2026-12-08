@@ -609,25 +609,17 @@ impl<B: BusApi> Bridge<B> {
     /// The seats to serve: the named ones, or every configured seat but interactive
     /// controllers (PROTO-6); a controller with `headless = true` is served (OWN-7).
     pub fn select(&self, only: &[Seat]) -> Result<Vec<SeatConfig>> {
-        if only.is_empty() {
-            return Ok(self.cfg.default_bridge_seats().cloned().collect());
-        }
-        only.iter()
-            .map(|n| {
-                self.cfg.seat(n.as_str()).cloned().ok_or_else(|| {
-                    BridgeError::Invalid(format!("no seat {n} in the configuration"))
+        let seats: Vec<_> = if only.is_empty() {
+            self.cfg.default_bridge_seats().cloned().collect()
+        } else {
+            only.iter()
+                .map(|n| {
+                    self.cfg.seat(n.as_str()).cloned().ok_or_else(|| {
+                        BridgeError::Invalid(format!("no seat {n} in the configuration"))
+                    })
                 })
-            })
-            .collect()
-    }
-
-    /// Serve `only` (or the default seats) until shutdown or handover.
-    pub async fn run(
-        self: Arc<Self>,
-        only: &[Seat],
-        mut control: watch::Receiver<RunState>,
-    ) -> Result<()> {
-        let seats = self.select(only)?;
+                .collect::<Result<_>>()?
+        };
         // hgl-ai#942: without [usage.kimi] the bridge reports a Kimi seat not
         // signed in and every one of its turns fails. Refuse to start
         // so the missing deployment value is fixed, not discovered by turns.
@@ -645,6 +637,16 @@ impl<B: BusApi> Bridge<B> {
                 kimi_seats.join(", ")
             )));
         }
+        Ok(seats)
+    }
+
+    /// Serve `only` (or the default seats) until shutdown or handover.
+    pub async fn run(
+        self: Arc<Self>,
+        only: &[Seat],
+        mut control: watch::Receiver<RunState>,
+    ) -> Result<()> {
+        let seats = self.select(only)?;
         if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(
                 "no seats to serve; add one with `hgl-ai seat add`".into(),
