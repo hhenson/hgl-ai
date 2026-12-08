@@ -5,7 +5,7 @@ use crate::client::macos::{OWNER_KEY, account_name};
 use hgl_ai_config::SeatConfig;
 use hgl_ai_seatbelt::probe::{FAILED, FETCH_DEADLINE, NodeCanary, PROBE_SETUP, SKIPPED};
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 fn query(sys: &dyn System, cmd: Cmd) -> Option<String> {
     sys.query(&cmd.timeout(PROBE))
@@ -92,7 +92,20 @@ struct BridgeSignIn {
     runtimes: BTreeMap<Runtime, Option<bool>>,
 }
 
-/// Sample the served CLIs in the LaunchDaemon's environment before serving turns.
+fn default_login_by_runtime<'a>(
+    seats: impl IntoIterator<Item = &'a SeatConfig>,
+) -> BTreeMap<Runtime, bool> {
+    let mut required = BTreeMap::new();
+    for binding in seats
+        .into_iter()
+        .flat_map(|seat| std::iter::once(&seat.binding).chain(&seat.fallback))
+    {
+        *required.entry(binding.runtime).or_insert(false) |= binding.profile.is_none();
+    }
+    required
+}
+
+/// Sample default CLI logins used by the LaunchDaemon's seats before serving turns.
 pub fn record_bridge_sign_in(
     sys: &dyn System,
     seats: &[SeatConfig],
@@ -109,11 +122,10 @@ pub fn record_bridge_sign_in(
         .probe_credentials
         .clone()
         .with_kimi_managed(cfg.usage.kimi.as_ref().map(|k| k.managed.clone()));
-    for rt in seats
-        .iter()
-        .flat_map(SeatConfig::runtimes)
-        .collect::<BTreeSet<_>>()
-    {
+    for (rt, needs_default_login) in default_login_by_runtime(seats) {
+        if !needs_default_login {
+            continue;
+        }
         let state = crate::skill::runtime_bin(sys, None, rt)
             .and_then(|bin| signed_in(sys, &creds, rt, &bin));
         report.runtimes.insert(rt, state);
@@ -134,12 +146,13 @@ fn daemon_sign_in(sys: &dyn System, pid: u32, cfg: &Config) -> Vec<Check> {
         .ok()
         .and_then(|data| serde_json::from_slice::<BridgeSignIn>(&data).ok())
         .filter(|report| report.pid == pid);
-    cfg.default_bridge_seats()
-        .flat_map(SeatConfig::runtimes)
-        .collect::<BTreeSet<_>>()
+    default_login_by_runtime(cfg.default_bridge_seats())
         .into_iter()
-        .map(|rt| {
+        .map(|(rt, needs_default_login)| {
             let name = format!("cli {rt} daemon sign-in");
+            if !needs_default_login {
+                return Check::ok(name, "default login unused (all bindings use profiles)");
+            }
             match report
                 .as_ref()
                 .and_then(|r| r.runtimes.get(&rt))
@@ -874,6 +887,64 @@ mod tests {
                 Level::Fail
             );
         }
+    }
+
+    #[test]
+    fn daemon_sign_in_is_required_only_for_native_claude_bindings() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        f.tool("claude");
+        let mut cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[profile.primary]
+runtime = "claude"
+oauth_token_file = "primary.token"
+[profile.backup]
+runtime = "claude"
+oauth_token_file = "backup.token"
+[[seat]]
+name = "controller"
+role = "controller"
+runtime = "claude"
+tier = "fast"
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "claude"
+profile = "primary"
+model = "claude-primary"
+fallback = [{ runtime = "claude", profile = "backup", model = "claude-backup" }]
+"#,
+        )
+        .unwrap();
+        let pid = std::process::id();
+        let status = |cfg: &Config| {
+            let seats: Vec<_> = cfg.default_bridge_seats().cloned().collect();
+            record_bridge_sign_in(&f, &seats, cfg).unwrap();
+            let mut checks = daemon_sign_in(&f, pid, cfg);
+            assert_eq!(checks.len(), 1);
+            let check = checks.pop().unwrap();
+            assert_eq!(check.name, "cli claude daemon sign-in");
+            check
+        };
+
+        let check = status(&cfg);
+        assert_eq!(check.level, Level::Ok);
+        assert_eq!(
+            check.detail,
+            "default login unused (all bindings use profiles)"
+        );
+        let report: BridgeSignIn =
+            serde_json::from_slice(&f.read(&f.env.config_dir().join(SIGN_IN_REPORT)).unwrap())
+                .unwrap();
+        assert!(!report.runtimes.contains_key(&Runtime::Claude));
+
+        let native = cfg.seats[0].binding.clone();
+        cfg.seats[1].fallback.push(native);
+        let check = status(&cfg);
+        assert_eq!(check.level, Level::Fail);
+        assert_eq!(check.detail, "not signed in at bridge startup");
     }
 
     #[test]
