@@ -181,6 +181,8 @@ pub async fn recipe_history(bus: &Bus, repo: &str) -> Result<Vec<(u64, i64)>, St
 
 pub const ABANDONED: &str = "abandoned after builder restart";
 pub const CANCELLED: &str = "cancelled while queued";
+/// The queued run revision written when a builder stops an unfinished job on shutdown.
+pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
 pub const CARGO_CACHE_MISS: &str =
     "offline builder Cargo cache cannot satisfy the dependency fetch";
 

@@ -356,7 +356,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             require_seatbelt,
             handover_timeout,
             systemd_notify,
-            launchd_slot: _,
+            launchd_slot,
             ready_file,
         } => {
             // A lane serves only as a `builder` hub user, or as any client of a hub with
@@ -421,6 +421,19 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 handover_timeout,
             };
             let (rx, hup) = builder_signals(systemd_notify || ready_file.is_some())?;
+            if (systemd_notify || launchd_slot.is_some())
+                && let Some(restarts) = super::server::real_system(ctx).ok().and_then(|sys| {
+                    hgl_ai_install::service::builder_restarts(
+                        &sys,
+                        std::process::id(),
+                        launchd_slot,
+                    )
+                })
+            {
+                for lane in &lanes {
+                    lane.set_service_restarts(restarts.clone());
+                }
+            }
             if let Some(socket) = notify_socket {
                 // Connected, configured and checked: the installer may hand over now.
                 self_checks(&cfg, &lanes)?;

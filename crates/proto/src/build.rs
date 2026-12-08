@@ -568,6 +568,9 @@ pub struct BuilderRecord {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub missing_toolchains: BTreeSet<String>,
     pub updated_at: String,
+    /// Service-manager counters for the process serving this lane, where available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restarts: Option<BuilderRestarts>,
     /// A handover in progress (hgl-ai#1122): the outgoing process of this builder still
     /// finishing its jobs. They count in `busy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -580,6 +583,23 @@ pub struct OutgoingBuilder {
     pub pid: u32,
     /// Its jobs not finished yet.
     pub jobs: u32,
+}
+
+/// Counters scoped to one installed service slot. Launchd counts the initial launch too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "manager", rename_all = "snake_case")]
+pub enum BuilderRestarts {
+    Systemd { unit: String, nrestarts: u64 },
+    Launchd { label: String, runs: u64 },
+}
+
+impl BuilderRestarts {
+    pub fn count(&self) -> u64 {
+        match self {
+            Self::Systemd { nrestarts, .. } => *nrestarts,
+            Self::Launchd { runs, .. } => runs.saturating_sub(1),
+        }
+    }
 }
 
 /// How many recent jobs [`QueueTime`] covers.

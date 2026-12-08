@@ -4811,6 +4811,7 @@ base = "https://api.kimi.example.test/coding/v1"
             id: "old".into(),
             pid: 12,
             upgrading: true,
+            draining_since: None,
         });
         old.seats.push(hgl_ai_proto::SeatRecord {
             profile: None,

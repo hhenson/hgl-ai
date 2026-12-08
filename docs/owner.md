@@ -477,7 +477,29 @@ hgl-ai status post --body-file F
 hgl-ai status list [--days N]
 hgl-ai decision add LINE           a controller judgement (OWN-8)
 hgl-ai decision tail [N]
+hgl-ai fleet health                report fleet faults and exit 1 when found
 ```
+
+`hgl-ai fleet health` reads bridge, builder and retained build records from the hub.
+It exits 0 when healthy. With `--json` it returns an array of structured findings.
+Set the expected inventory in the configuration used to run the command so a
+bridge that stops reporting still counts. Document planned builder drains while
+they are in effect.
+
+```toml
+[fleet.bridge_hosts]
+worker-host = ["worker-a", "worker-b"]
+review-host = ["reviewer-a"]
+
+[fleet.builder_drains]
+build-host = "operator maintenance"
+```
+
+A builder reports repeated restarts when its managed slot reports at least two
+systemd automatic restarts or at least three launchd launches. The latter count
+includes manually started launches. Bridge drain duration and builder counters
+become available when their services publish the new heartbeat fields. Overdue
+builds use `[limits] turn_timeout` from the command's configuration.
 
 Set the owner’s display zone in the server and CLI configurations that need it.
 `hgl-ai doctor` reports the configured zone.
