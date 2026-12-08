@@ -1419,6 +1419,7 @@ name = "hgl-ai-cap"
 version = "2026.12.6"
 dependencies = [
  "libc",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
