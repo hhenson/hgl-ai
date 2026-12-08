@@ -18,6 +18,9 @@ pub struct Console {
     pub listen: String,
     /// The origin browsers use, `https://<stable name>[:port]`: passkeys are bound to it.
     pub url: String,
+    /// Absolute same-origin path served by the TLS proxy.
+    #[serde(default = "websocket_path")]
+    pub websocket_path: String,
     /// PEM certificate chain and key for the stable name; omit both behind a TLS proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_cert: Option<String>,
@@ -49,6 +52,10 @@ pub struct Console {
     pub viewer_credential: Option<String>,
 }
 
+fn websocket_path() -> String {
+    crate::network::DEFAULTS.console.websocket_path.clone()
+}
+
 pub fn status_every() -> String {
     "2h".into()
 }
@@ -65,8 +72,9 @@ fn is_session_ttl(s: &str) -> bool {
 impl Default for Console {
     fn default() -> Self {
         Console {
-            listen: "127.0.0.1:8443".into(),
-            url: "https://console.example.com".into(),
+            listen: crate::network::DEFAULTS.console.listen.clone(),
+            url: crate::network::DEFAULTS.console.url.clone(),
+            websocket_path: websocket_path(),
             tls_cert: None,
             tls_key: None,
             users: Vec::new(),
@@ -443,27 +451,37 @@ impl Console {
 
     /// The host part of `url`: the WebAuthn relying party id.
     pub fn rp_id(&self) -> Result<String, String> {
-        let rest = self
-            .url
-            .strip_prefix("https://")
-            .ok_or_else(|| format!("console.url {:?}: passkeys need https://", self.url))?;
-        let authority = rest.split('/').next().unwrap_or("");
-        let host = if authority.starts_with('[') {
-            authority
-                .split(']')
-                .next()
-                .map(|h| h.trim_start_matches('['))
-                .unwrap_or("")
-        } else {
-            authority.split(':').next().unwrap_or("")
-        };
-        if host.is_empty() || rest.trim_end_matches('/') != authority {
-            return Err(format!(
-                "console.url {:?}: give the origin only, https://<name>[:port]",
-                self.url
-            ));
+        Ok(self
+            .public_origin()?
+            .host_str()
+            .expect("validated host")
+            .trim_matches(['[', ']'])
+            .to_owned())
+    }
+
+    pub fn public_origin(&self) -> Result<url::Url, String> {
+        let error = || "console.url must be an HTTPS origin with an optional port".to_string();
+        let authority = self.origin().strip_prefix("https://").ok_or_else(error)?;
+        if authority.contains(['/', '\\', '@', '?', '#']) {
+            return Err(error());
         }
-        Ok(host.to_ascii_lowercase())
+        let url = url::Url::parse(&self.url).map_err(|_| error())?;
+        if url.scheme() != "https"
+            || url.host().is_none()
+            || url.port() == Some(0)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || self
+                .url
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(error());
+        }
+        Ok(url)
     }
 
     /// `url` without a trailing slash.
@@ -473,6 +491,9 @@ impl Console {
 
     pub fn validate(&self) -> Result<(), String> {
         let addr = self.listen_addr()?;
+        if addr.port() == 0 {
+            return Err("console.listen needs a nonzero port".into());
+        }
         if addr.ip().is_unspecified() {
             return Err(format!(
                 "console.listen {}: listen on loopback or a tailnet address, never every interface",
@@ -491,7 +512,21 @@ impl Console {
             }
             _ => return Err("console: give both tls_cert and tls_key, or neither".into()),
         }
-        self.rp_id()?;
+        self.public_origin()?;
+        if !self.websocket_path.strip_prefix('/').is_some_and(|path| {
+            path.split('/').all(|s| {
+                !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+            })
+        }) {
+            return Err(
+                "console.websocket_path must be an absolute route with nonempty path segments"
+                    .into(),
+            );
+        }
         for (what, d) in [
             ("status_every", &self.status_every),
             ("session_ttl", &self.session_ttl),
@@ -830,6 +865,16 @@ mod tests {
         bad.url = "https://hub.example.com:8443/".into();
         assert_eq!(bad.rp_id().unwrap(), "hub.example.com");
         assert_eq!(bad.origin(), "https://hub.example.com:8443");
+        for route in [
+            "/",
+            "//other.example.test/view",
+            "/a/../view",
+            "/bad%2fview",
+            "/x?token",
+        ] {
+            bad.websocket_path = route.into();
+            assert!(bad.validate().is_err(), "{route}");
+        }
         let mut bad = c.clone();
         bad.status_every = "0s".into();
         assert!(bad.validate().is_err());

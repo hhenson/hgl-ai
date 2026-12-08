@@ -301,6 +301,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
         _ => None,
     };
+    let cfg = ctx.load_config()?;
     if matches!(
         args.cmd,
         Cmd::Run {
@@ -309,7 +310,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
     ) {
         use hgl_ai_seatbelt::probe::NodeCanary;
-        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?.node
+        if hgl_ai_seatbelt::probe::require_with(
+            hgl_ai_seatbelt::Role::BuilderStep,
+            &hgl_ai_seatbelt::probe::FetchProbe {
+                config: Some(&cfg),
+                ..Default::default()
+            },
+        )?
+        .node
             == Some(NodeCanary::NotFound)
         {
             tracing::warn!(
@@ -322,7 +330,6 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         // rustup home once its takeover provisioned them, and a failing tool stops the
         // lane, named (docs/build.md BUILD-19, hgl-ai#778).
     }
-    let cfg = ctx.load_config()?;
     if matches!(args.cmd, Cmd::Run { .. }) {
         super::client::require_legacy_mode(&cfg)?;
     }

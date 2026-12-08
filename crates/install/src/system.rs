@@ -53,6 +53,9 @@ pub struct SystemOpts {
     pub slack: bool,
     /// `--console-url`, recorded so a later reinstall keeps the console.
     pub console_url: Option<String>,
+    pub console_listen: Option<String>,
+    pub websocket_path: Option<String>,
+    pub websocket_port: Option<u16>,
     /// The OS user this host's client runs as, when not the installer: the client
     /// credential goes to it, never to the installer.
     pub client_user: Option<String>,
@@ -75,6 +78,12 @@ pub struct Previous {
     pub client_user: Option<String>,
 }
 
+/// Socket probed on a system hub host, with the same address syntax as its NATS client.
+pub fn hub_endpoint(hub: &hgl_ai_config::Hub) -> Option<(String, u16)> {
+    let addr = hub.url.parse::<async_nats::ServerAddr>().ok()?;
+    Some((addr.host().trim_matches(['[', ']']).to_owned(), addr.port()))
+}
+
 pub fn previous(sys: &dyn System) -> Previous {
     let Ok(Some(cfg)) = load_config(sys, sys.env()) else {
         return Previous::default();
@@ -82,22 +91,12 @@ pub fn previous(sys: &dyn System) -> Previous {
     let Some(su) = cfg.server_user else {
         return Previous::default();
     };
-    let addr = cfg
-        .hub
-        .url
-        .strip_prefix("nats://")
-        .and_then(|r| r.rsplit_once(':'))
-        .map(|(h, p)| {
-            (
-                h.trim_matches(['[', ']']).to_string(),
-                p.parse::<u16>().ok(),
-            )
-        });
+    let addr = hub_endpoint(&cfg.hub);
     let slack = slack_enabled(sys, &su);
     Previous {
         host: Some(cfg.host),
         listen: addr.as_ref().map(|(h, _)| h.clone()),
-        port: addr.and_then(|(_, p)| p),
+        port: addr.map(|(_, p)| p),
         user: Some(su.name),
         home: Some(su.home),
         console_url: su.console_url,
@@ -149,16 +148,16 @@ impl Root<'_> {
     /// Show `cmd`, then run it with `sudo` once confirmed (or only print it). The line
     /// is quoted for a POSIX shell: the script runs as it reads.
     fn step(&mut self, why: &str, cmd: Cmd) -> Result<()> {
-        self.attempt(why, cmd)?
+        self.attempt(why, cmd)?.map(drop)
     }
 
     /// [`Self::step`] for a caller that goes on after a failed command: that failure
     /// is the inner result; the outer error is a step not confirmed.
-    fn attempt(&mut self, why: &str, cmd: Cmd) -> Result<Result<()>> {
+    fn attempt(&mut self, why: &str, cmd: Cmd) -> Result<Result<crate::Output>> {
         let line = format!("sudo {cmd}");
         if self.print_only {
             self.script.push(format!("# {why}\n{line}"));
-            return Ok(Ok(()));
+            return Ok(Ok(crate::Output::success("")));
         }
         self.sys.say(&format!("root step: {why}\n  {line}"));
         if !self.sys.confirm("Run it?") {
@@ -171,7 +170,7 @@ impl Root<'_> {
             .arg(cmd.program.clone())
             .args(cmd.args.iter().cloned())
             .terminal();
-        Ok(crate::run_ok(self.sys, &sudo).map(drop))
+        Ok(crate::run_ok(self.sys, &sudo))
     }
 
     /// Show `from | to`, then run that pipeline with `sh` once confirmed (or only print
@@ -566,11 +565,46 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         &o.host,
     ]);
     inner = inner.args(o.inner_args.iter().cloned());
+    if let Some(listen) = &o.console_listen {
+        inner = inner.args(["--console-listen", listen]);
+    }
+    if let Some(route) = &o.websocket_path {
+        inner = inner.args(["--websocket-path", route]);
+    }
+    if let Some(port) = o.websocket_port {
+        inner = inner.arg("--websocket-port").arg(port.to_string());
+    }
     // `sudo -u USER env ... hgl-ai server install ...`: written as `sudo` + those words.
-    root.step(
+    let installed = root.attempt(
         &format!("the server side's configuration, credentials and nats.conf, as {user}"),
-        Cmd::new(inner.program.clone()).args(inner.args.iter().cloned()),
-    )?;
+        inner,
+    )??;
+    if o.print_only && o.console {
+        // A reinstall can have private settings only the server account can read.
+        if !exists && let Some(url) = &o.console_url {
+            let mut console = hgl_ai_config::Console {
+                url: url.clone(),
+                ..Default::default()
+            };
+            if let Some(listen) = &o.console_listen {
+                console.listen.clone_from(listen);
+            }
+            if let Some(path) = &o.websocket_path {
+                console.websocket_path.clone_from(path);
+            }
+            console.validate().map_err(other)?;
+            root.note(&crate::server::proxy_steps(
+                &console,
+                o.websocket_port
+                    .unwrap_or(hgl_ai_config::network::DEFAULTS.server.websocket_port),
+            )?);
+        } else {
+            root.note("The server-account step above prints the proxy commands from its effective console configuration.");
+        }
+    }
+    if !installed.stdout.is_empty() {
+        sys.say(installed.stdout.trim_end());
+    }
 
     // Units: staged under the owner's data directory, installed by root.
     let stage = env.expand("~/.local/share/hgl-ai/system-units");
@@ -759,14 +793,9 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
             (owner.clone(), env.contract(&env.client_token_path()))
         }
     };
-    // The console's page reads the hub through `<console url>/nats`, which the TLS proxy
-    // serves: a step outside this host's services, so shown, never run.
-    if o.console {
-        root.note(&console_page_step(hgl_ai_config::DEFAULT_WEBSOCKET_PORT));
-    }
     let mut next = format!(
         "hgl-ai client install --hub {} --token-file {} --host {}",
-        crate::server::local_url(&o.listen, o.port),
+        shell_quote(&crate::server::local_url(&o.listen, o.port)),
         shown,
         o.host
     );
@@ -813,15 +842,6 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     sys.say(&format!("Next, on this host, {who}:"));
     sys.say(&format!("  {next}"));
     Ok(None)
-}
-
-/// The proxy step the console's page needs (docs/install.md, The console): the hub's
-/// WebSocket listener on `port` at `<console url>/nats`.
-pub fn console_page_step(port: u16) -> String {
-    format!(
-        "console: its page reads the hub at <console url>/nats; run once (not run here):\n  \
-         tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:{port}"
-    )
 }
 
 /// What to do about a unit from before hgl-ai#63, whose log root opens in the server
@@ -997,7 +1017,7 @@ pub fn uninstall(
                     })
                     .transpose()?;
                 // `bootout` can return before launchd releases the job.
-                if !print_only && matches!(bootout, Some(Ok(()))) {
+                if !print_only && matches!(bootout, Some(Ok(_))) {
                     for _ in 0..RELEASE_LOOKS {
                         if !daemon_loaded(sys, s) {
                             break;
@@ -1107,7 +1127,10 @@ mod tests {
             coord: true,
             console: true,
             slack: false,
-            console_url: Some("https://console.example.com".into()),
+            console_url: Some("https://console.example.com:9443".into()),
+            console_listen: Some("[::1]:9100".into()),
+            websocket_path: Some("/telemetry/view".into()),
+            websocket_port: Some(5130),
             client_user: None,
             keep_token: false,
             wait: Duration::ZERO,
@@ -1154,6 +1177,9 @@ mod tests {
             "/etc/systemd/system/hgl-ai-hub.service",
             "sudo systemctl daemon-reload",
             "sudo systemctl restart hgl-ai-hub.service",
+            "--console-listen '[::1]:9100' --websocket-path /telemetry/view --websocket-port 5130",
+            "#   tailscale serve --bg --https=9443 'http://[::1]:9100'",
+            "#   tailscale serve --bg --https=9443 --set-path /telemetry/view http://127.0.0.1:5130",
             "# wait until the hub answers on 192.0.2.10:4222",
             "HGL_AI_HUB_CREDENTIAL=/var/lib/hgl-ai/.config/hgl-ai/hub-users/hub-admin.cred",
             " init",
@@ -1161,9 +1187,6 @@ mod tests {
             "sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token | sh -c ",
             "sudo -u hgl-ai sh -c ",
             "# next, as yourself: hgl-ai client install --hub nats://192.0.2.10:4222 --token-file ~/.config/hgl-ai/hub.token --host hub",
-            // The console page's proxy step: shown, commented, never run.
-            "# console: its page reads the hub at <console url>/nats; run once (not run here):\n\
-             #   tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223",
         ] {
             assert!(script.contains(want), "missing {want:?} in\n{script}");
         }
@@ -1302,14 +1325,6 @@ mod tests {
             "the token step runs as the server user: {runs:?}"
         );
         assert!(f.output().contains("Next, on this host, as yourself:"));
-        // Run, the console page's proxy step is shown too.
-        assert!(
-            f.output().contains(
-                "tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223"
-            ),
-            "{}",
-            f.output()
-        );
     }
 
     #[test]
@@ -1336,7 +1351,7 @@ mod tests {
         assert_eq!(p.host.as_deref(), Some("hub"));
         assert_eq!(
             p.console_url.as_deref(),
-            Some("https://console.example.com")
+            Some("https://console.example.com:9443")
         );
         assert_eq!(p.user.as_deref(), Some("hgl-ai"));
     }
