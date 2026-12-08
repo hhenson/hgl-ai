@@ -249,10 +249,10 @@ In practice:
 ### Pre-check report
 
 The architect owns the rule list and the harvest. The controller keeps the
-review ledger. The coordinator assigns the harvest to `architect` daily when
-it watches `hgl-ai`. To back off, the architect sets the hub cadence with
-`hgl-ai state put precheck.harvest.period 3d` and records the change on #203.
-Deleting the setting restores the daily cadence.
+review ledger. When the coordinator watches `hgl-ai`, it assigns the harvest to
+`architect` on each fresh `precheck-harvest` tick. Configure the daily cadence
+in the scheduler and use `hgl-ai schedule trigger precheck-harvest` for an
+extra harvest.
 
 Harvest sendbacks, posted review receipts, bot inline findings and ledger
 escapes. Count occurrences and distinct PRs per failure. A new trial rule

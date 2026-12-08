@@ -33,6 +33,8 @@ mod harvest;
 mod idle;
 mod tiers;
 
+pub use harvest::watch as watch_harvest;
+
 /// The shortest interval between rounds (docs/protocol.md §8).
 pub const MIN_INTERVAL: Duration = Duration::from_secs(300);
 /// `HGL_STATE` key of the alerts not sent yet: a JSON array of their notes.
@@ -708,17 +710,6 @@ where
                 Err(e) if o.once => return Err(e),
                 Err(e) => tracing::warn!("intake round failed: {e}"),
             }
-        }
-        if let Some(b) = bus
-            && !hold
-                .as_deref()
-                .is_some_and(|h| table::hold_active(h, Utc::now()))
-            && let Err(e) = harvest::round(b, s, Utc::now()).await
-        {
-            if o.once {
-                return Err(e);
-            }
-            tracing::warn!("scheduling the pre-check harvest: {e}");
         }
         meter::log_report(12);
         if o.once {
