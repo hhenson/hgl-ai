@@ -452,6 +452,16 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
                 .contains(&retired("live-host"))
         );
 
+        // An unrelated malformed record cannot block either exact-key deregistration.
+        nats_for(&hub, &admin)
+            .await
+            .get_key_value("HGL_TREES")
+            .await
+            .unwrap()
+            .put("unrelated.bad", "not JSON".into())
+            .await
+            .unwrap();
+
         let forgotten = run_as(
             &admin_cred,
             &[
@@ -475,10 +485,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
             "only the named host is forgotten"
         );
 
-        let removed = run_as(
-            &admin_cred,
-            &["--json", "tree", "remove", "w1", "demo", "2"],
-        );
+        let removed = run_as(&seat_cred, &["--json", "tree", "remove", "w1", "demo", "2"]);
         let value: serde_json::Value = serde_json::from_str(&ok(&removed)).unwrap();
         assert_eq!(value["key"], "test-host.w1.demo-2");
         assert_eq!(value["deregistered"], true);
@@ -486,7 +493,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
         assert!(value["salvage"].is_null());
         assert!(!missing.dir.exists());
         assert!(!admin_bus.trees().await.unwrap().contains(&missing.record));
-        let again = run_as(&admin_cred, &["tree", "remove", "w1", "demo", "2"]);
+        let again = run_as(&seat_cred, &["tree", "remove", "w1", "demo", "2"]);
         assert_eq!(again.status.code(), Some(1));
 
         let removed = run_as(

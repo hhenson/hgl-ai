@@ -1,5 +1,12 @@
 use super::*;
 
+/// One exact `HGL_TREES` record and the KV revision observed for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub record: TreeRecord,
+    pub revision: u64,
+}
+
 impl Bus {
     /// Write this bridge's heartbeat; it expires [`HOSTS_TTL`] after the last write.
     pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
@@ -96,6 +103,21 @@ impl Bus {
             .map(|h| h.host))
     }
 
+    /// Read and decode one exact `HGL_TREES` key, without scanning other records.
+    pub async fn tree_entry(&self, key: &str) -> Result<Option<TreeEntry>> {
+        check_kv_key(key)?;
+        let store = self.store(&self.trees, KV_TREES).await?;
+        let Some(entry) = live_entry(store, key).await? else {
+            return Ok(None);
+        };
+        let record = serde_json::from_slice(&entry.value)
+            .map_err(|error| BusError::Nats(format!("{key} is unreadable: {error}")))?;
+        Ok(Some(TreeEntry {
+            record,
+            revision: entry.revision,
+        }))
+    }
+
     /// Write `HGL_TREES/<TreeRecord::key()>` (PROTO-13).
     pub async fn tree_put(&self, rec: &TreeRecord) -> Result<()> {
         let store = self.store(&self.trees, KV_TREES).await?;
@@ -159,6 +181,23 @@ impl Bus {
             .purge(key)
             .await
             .map_err(|e| nats(&format!("deleting tree {key}"), e))
+    }
+
+    /// Deregister `key` only while it remains at the exact revision observed. Any
+    /// replacement, even one with the same generation fields, is a conflict and is kept.
+    pub async fn tree_del_at(&self, key: &str, revision: u64) -> Result<()> {
+        check_kv_key(key)?;
+        let store = self.store(&self.trees, KV_TREES).await?;
+        match store.purge_expect_revision(key, Some(revision)).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
+                Err(BusError::Conflict {
+                    key: key.into(),
+                    expected: revision,
+                })
+            }
+            Err(e) => Err(nats(&format!("deleting tree {key}"), e)),
+        }
     }
 
     /// Deregister `rec`'s tree only while the record held under its key is that tree's (the

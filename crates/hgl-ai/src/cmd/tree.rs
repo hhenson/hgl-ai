@@ -187,14 +187,17 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     let removed = tokio::task::spawn_blocking(move || t2.remove(&seat, &task2, review)).await??;
     let Some(rm) = removed else {
         let bus = Bus::connect(&cfg).await?;
-        let rec = bus.trees_strict().await?.into_iter().find(|r| {
-            r.host == cfg.host && r.seat == a.seat && r.task == task && r.review == a.review
-        });
-        let Some(rec) = rec else {
+        let Some(entry) = bus.tree_entry(&key).await? else {
             eprintln!("no tree at {} and no registration {key}", dir.display());
             return Ok(EXIT_FAIL);
         };
-        bus.tree_del_of(&rec).await?;
+        let rec = entry.record;
+        ensure!(
+            rec.key() == key,
+            "tree record at {key} names {}; not deregistered",
+            rec.key()
+        );
+        bus.tree_del_at(&key, entry.revision).await?;
         if ctx.json {
             println!(
                 "{}",
@@ -273,18 +276,16 @@ async fn forget(ctx: &Ctx, a: ForgetArgs) -> anyhow::Result<i32> {
         repo: a.repo,
         issue: a.issue,
     };
-    let rec =
-        bus.trees_strict().await?.into_iter().find(|r| {
-            r.host == a.host && r.seat == a.seat && r.task == task && r.review == a.review
-        });
-    let Some(rec) = rec else {
-        bail!(
-            "no tree {} in HGL_TREES (see `hgl-ai tree list`)",
-            hgl_ai_proto::tree_key(&a.host, &a.seat, &task, a.review)
-        );
+    let key = hgl_ai_proto::tree_key(&a.host, &a.seat, &task, a.review);
+    let Some(entry) = bus.tree_entry(&key).await? else {
+        bail!("no tree {key} in HGL_TREES (see `hgl-ai tree list`)");
     };
-    let key = rec.key();
-    bus.tree_del_of(&rec).await?;
+    ensure!(
+        entry.record.key() == key,
+        "tree record at {key} names {}; not deregistered",
+        entry.record.key()
+    );
+    bus.tree_del_at(&key, entry.revision).await?;
     if ctx.json {
         println!(
             "{}",

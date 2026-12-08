@@ -400,6 +400,7 @@ pub struct Bus {
 
 mod connect;
 mod hosts;
+pub use hosts::TreeEntry;
 mod leases;
 pub use leases::LockSnapshot;
 pub mod main_node;
