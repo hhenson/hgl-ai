@@ -2043,6 +2043,11 @@ async fn execute_job(
             }
         }
         let is_pr = job.verdict.is_some() || job.issue > 0 || job.base.is_some();
+        let mut env = driver::build_env(&job.id, &ws);
+        env.push((
+            "HGL_AI_BUILD_COLD".into(),
+            if job.cold { "1" } else { "0" }.into(),
+        ));
         let opts = Options {
             only: job.steps.clone(),
             keep_going: job.keep_going,
@@ -2059,7 +2064,8 @@ async fn execute_job(
                 driver::Trigger::Full
             },
             gate: job.verdict.is_some(),
-            env: driver::build_env(&job.id, &ws),
+            env,
+            git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),
             cargo: lease
                 .as_ref()
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),

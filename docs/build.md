@@ -98,8 +98,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
-  passing; `source:NAME` by a staged `[[source]]`. A missing SDK, tool or source is
+  passing; `source:NAME` by a staged `[[source]]`; `git:NAME` by a staged `[[git]]`.
+  A missing prerequisite is
   *not run*, not a failure.
+- `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
+  builder fetches each selected pin through its checkout transport into a job-local
+  bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
+  (`-` becomes `_`). The mirror contains the pin and its tree, with no upstream remote
+  or credentials. Set `cargo = true` to prefetch the pin's Cargo downloads for
+  profiled macOS builders. Read those logs with `hgl-ai build log ID
+  fetch-git-NAME/fetch-cargo.log`.
 - `[[source]]` (hgl-ai#636) pins an archive that a step reads offline. It has a
   `name`, an `https:` `url` and the archive's `sha256`. Before the first step, the
   dependency fetch stages each source a selected step needs, in fresh run
