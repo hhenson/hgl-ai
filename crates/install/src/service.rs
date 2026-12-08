@@ -373,6 +373,53 @@ pub(crate) fn daemon_label(sys: &dyn System, s: Service) -> String {
     }
 }
 
+/// Read the counter for the slot serving this process. In a handover the other
+/// slot can be running too, so the selected slot alone cannot identify it.
+pub fn builder_restarts(
+    sys: &dyn System,
+    pid: u32,
+    launchd_slot: Option<Slot>,
+) -> Option<hgl_ai_proto::build::BuilderRestarts> {
+    use hgl_ai_proto::build::BuilderRestarts;
+
+    let query = |cmd: Cmd| {
+        sys.query(&cmd.timeout(std::time::Duration::from_secs(3)))
+            .ok()
+            .filter(|out| out.ok())
+            .map(|out| out.stdout)
+    };
+    let service = Service::Builder;
+    match sys.env().os {
+        Os::Linux => [Slot::A, Slot::B].into_iter().find_map(|slot| {
+            let unit = slot.name(service);
+            let out = query(user_systemctl(
+                sys,
+                &["show", "-p", "MainPID,NRestarts", &unit],
+            ))?;
+            let nrestarts = service_counter(&out, "MainPID=", pid, "NRestarts=")?;
+            Some(BuilderRestarts::Systemd { unit, nrestarts })
+        }),
+        Os::MacOs => {
+            let label = daemon_pair::label(&launchd_label(sys, service, true), launchd_slot?);
+            let out = query(Cmd::new("launchctl").args(["print", &format!("system/{label}")]))?;
+            let runs = service_counter(&out, "pid = ", pid, "runs = ")?;
+            Some(BuilderRestarts::Launchd { label, runs })
+        }
+    }
+}
+
+fn service_counter(output: &str, pid_field: &str, pid: u32, count_field: &str) -> Option<u64> {
+    let field = |prefix| {
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))
+    };
+    if field(pid_field)?.parse::<u32>().ok()? != pid || pid == 0 {
+        return None;
+    }
+    field(count_field)?.parse().ok()
+}
+
 /// The selected macOS daemon's plist.
 pub(crate) fn daemon_plist(sys: &dyn System, s: Service) -> PathBuf {
     daemon_path(&daemon_label(sys, s))
@@ -1306,6 +1353,22 @@ mod tests {
     use super::*;
     use crate::Output;
     use crate::sys::fake::Fake;
+
+    #[test]
+    fn service_restart_count_belongs_to_the_current_process() {
+        let systemd = "MainPID=42\nNRestarts=2\n";
+        assert_eq!(
+            service_counter(systemd, "MainPID=", 42, "NRestarts="),
+            Some(2)
+        );
+        assert_eq!(service_counter(systemd, "MainPID=", 43, "NRestarts="), None);
+        let launchd = "\truns = 3\n\tpid = 24\n";
+        assert_eq!(service_counter(launchd, "pid = ", 24, "runs = "), Some(3));
+        assert_eq!(
+            service_counter("\tpid = 24\n", "pid = ", 24, "runs = "),
+            None
+        );
+    }
 
     fn bridge_spec() -> Spec {
         Spec {

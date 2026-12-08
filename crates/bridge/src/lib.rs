@@ -10,7 +10,6 @@
 mod assign_drops;
 pub mod bus;
 pub mod disk;
-mod disk_alert;
 mod dispatch_hold;
 mod ended;
 mod failure;
@@ -205,10 +204,7 @@ pub struct Bridge<B: BusApi> {
     deps: Deps,
     opts: Options,
     gate: Mutex<Gate>,
-    /// The controller's low-disk alert state, loaded at its first use (hgl-ai#538).
-    disk_alert: Mutex<Option<disk_alert::AlertState>>,
-    /// A disk alert is being measured or sent.
-    disk_sending: std::sync::atomic::AtomicBool,
+    disk_alert: hgl_ai_watchers::host_disk::DiskWatcher,
     /// Seats this bridge serves now (it holds their seat lock and lease).
     served: Mutex<BTreeMap<Seat, Arc<SeatRt>>>,
     /// The seat leases held (PROTO-6), refreshed with the heartbeat.
@@ -217,8 +213,8 @@ pub struct Bridge<B: BusApi> {
     host_id: String,
     /// Distinguishes overlapping bridges of the same host in `HGL_HOSTS`.
     instance: String,
-    /// Serialize heartbeat snapshots and writes, including before a seat release.
-    heartbeat: tokio::sync::Mutex<()>,
+    /// Serialize heartbeat writes and preserve the start and kind of the current drain.
+    heartbeat: tokio::sync::Mutex<Option<(String, bool)>>,
     power_lost: watch::Sender<bool>,
     power_awake: watch::Sender<bool>,
     /// How the seat leases are kept, from the hub's `max_age` ([`LeaseTiming`]).
@@ -526,8 +522,7 @@ impl<B: BusApi> Bridge<B> {
             deps,
             opts,
             gate: Mutex::new(Gate::Open),
-            disk_alert: Mutex::default(),
-            disk_sending: std::sync::atomic::AtomicBool::new(false),
+            disk_alert: Default::default(),
             served: Mutex::default(),
             leases: tokio::sync::Mutex::default(),
             registry: Mutex::default(),

@@ -135,6 +135,7 @@ pub struct Lane {
     cargo_cache: Option<Arc<Cache>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
     pub host_id: String,
+    restarts: std::sync::OnceLock<hgl_ai_proto::build::BuilderRestarts>,
     sleep_grace: Option<i64>,
     main_node: Option<(String, bool)>,
     power_claim: std::sync::OnceLock<hgl_ai_bus::power::Claim>,
@@ -194,6 +195,7 @@ impl Lane {
             power_claim: Default::default(),
             power_id: hgl_ai_bridge::holder::random_id(),
             power_writer: Default::default(),
+            restarts: Default::default(),
             power_awake: AtomicBool::new(true),
             active_jobs: Default::default(),
             runs: Live::new(&logs),
@@ -367,6 +369,10 @@ impl Lane {
         QueueTime::of(&q.iter().copied().collect::<Vec<_>>())
     }
 
+    pub fn set_service_restarts(&self, restarts: hgl_ai_proto::build::BuilderRestarts) {
+        let _ = self.restarts.set(restarts);
+    }
+
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let pending = self
@@ -422,6 +428,7 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             updated_at: utc_now_stamp(),
+            restarts: self.restarts.get().cloned(),
             outgoing: self
                 .outgoing()
                 .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
@@ -2286,7 +2293,7 @@ async fn execute_job(
             let mut s = driven.summary;
             s.status = BuildStatus::Queued;
             s.ended_at = None;
-            s.reason = Some("stopped by the builder's shutdown; the job is queued again".into());
+            s.reason = Some(store::SHUTDOWN_REQUEUE.into());
             if lane.awake(bus).await {
                 let _ = store::run_put_claimed(bus, &s, job, seq).await;
             }

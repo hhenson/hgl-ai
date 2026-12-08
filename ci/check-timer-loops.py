@@ -113,6 +113,7 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
     ("crates/cap/src/lib.rs", "drain"): "cap output drain poll",
     ("crates/cap/src/lib.rs", "supervise"): "cap child supervision poll",
     ("crates/cap/src/lib.rs", "drain_session"): "cap session process drain poll",
+    ("crates/cap/src/remote_helper.rs", "wait_while"): "remote helper session drain poll",
     ("crates/console/src/service.rs", "run"): "console TLS certificate reload wait",
     ("crates/console/src/service.rs", "serve_until"): "console HTTP shutdown grace timeout",
     ("crates/gh/src/gate.rs", "read_back"): "gate read-back propagation wait",

@@ -6,6 +6,7 @@
 #   log     one line per remote command
 #   lan-down  present: a master dialled at an address (-o HostName=) does not come up
 #   dials   one line per master: the address it dialled, or `alias`
+#   path    present: directories put ahead of PATH for remote commands (shims)
 # Each master belongs to its control socket (the file holds its pid), as with OpenSSH:
 # two processes' masters to one remote are independent.
 ctl=
@@ -71,7 +72,13 @@ printf '%s\n' "$*" >> "$state/log"
 m0=
 case $socket in ''|none) ;; *) m0=$(cat "$socket" 2>/dev/null) ;; esac
 unset CARGO_BUILD_BUILD_DIR
-sh -c "$*" &
+# Keep stdin through fd 3: an asynchronous list reads /dev/null before its own
+# redirections (the staged helper arrives on stdin).
+exec 3<&0
+p=$PATH
+if [ -s "$state/path" ]; then p=$(cat "$state/path"):$PATH; fi
+PATH=$p sh -c "$*" 0<&3 3<&- &
+exec 3<&-
 pid=$!
 while kill -0 "$pid" 2>/dev/null; do
   if [ -e "$state/down" ]; then

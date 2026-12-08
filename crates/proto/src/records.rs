@@ -173,6 +173,9 @@ pub struct BridgeInstance {
     pub id: String,
     pub pid: u32,
     pub upgrading: bool,
+    /// First heartbeat that observed this process draining its seats (including upgrades).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draining_since: Option<String>,
 }
 
 /// `HGL_HOSTS/bridge.<host>.<id>` (§9), or `HGL_HOSTS/<host>` for older bridges.
