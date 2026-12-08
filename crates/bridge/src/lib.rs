@@ -637,15 +637,16 @@ impl<B: BusApi> Bridge<B> {
         only: &[Seat],
         control: watch::Receiver<RunState>,
     ) -> Result<()> {
-        self.run_reloading(only, control, None).await
+        self.run_reloading(only, control, None, None).await
     }
 
-    /// Serve seats and watch the daemon configuration for seat edits.
+    /// Serve seats and publish accepted seat edits to the optional observer.
     pub async fn run_reloading(
         self: Arc<Self>,
         only: &[Seat],
         control: watch::Receiver<RunState>,
         config_id: Option<hgl_ai_bus::upgrade::BinaryId>,
+        seat_updates: Option<watch::Sender<Vec<SeatConfig>>>,
     ) -> Result<()> {
         let seats = self.select(only)?;
         if seats.is_empty() && !self.cfg.node_policy().main_node {
@@ -699,7 +700,7 @@ impl<B: BusApi> Bridge<B> {
         let reload = self.opts.config_path.clone().zip(config_id);
         let mut workers = reload::SeatWorkers::new(&self, data, control, seats);
         workers
-            .run(only, reload, &mut services, probes_stopped)
+            .run(only, reload, &mut services, probes_stopped, seat_updates)
             .await;
         stop.send_replace(true);
         while let Some(r) = services.join_next().await {
