@@ -6,27 +6,121 @@
 //! write of this record that fails is tried again at every beat (rule 12); the alert is
 //! sent all the same, as a full disk is when writes fail.
 
+use std::fmt::Display;
+use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use hgl_ai_proto::Note;
+use hgl_ai_proto::{Kind, Note, Seat};
 use hgl_ai_tree::stale::human_bytes;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+
+/// The host's heartbeat inputs. A recorded note can be replayed even if the
+/// currently configured controller identity cannot be resolved.
+pub struct HostDisk<E> {
+    pub free_gb: Option<u64>,
+    pub min_free_gb: u64,
+    pub target_budget_gb: u64,
+    pub alert_every: Duration,
+    pub work_root: PathBuf,
+    pub build_dir: &'static str,
+    pub journal: Result<PathBuf, E>,
+    pub host: String,
+    pub sender: Seat,
+    pub controller: Result<Seat, E>,
+}
+
+#[derive(Default)]
+pub struct DiskWatcher {
+    state: Arc<Mutex<Option<AlertState>>>,
+}
+
+impl DiskWatcher {
+    /// Start at most one pass, off the heartbeat. Hold the journal through
+    /// publication so an overlapping beat cannot send the same pending note.
+    pub fn observe<E, SendError, F, P>(
+        &self,
+        host: HostDisk<E>,
+        publish: P,
+    ) -> Option<tokio::task::JoinHandle<()>>
+    where
+        E: Display + Send + 'static,
+        SendError: Display,
+        F: Future<Output = Result<(), SendError>> + Send,
+        P: FnOnce(Note) -> F + Send + 'static,
+    {
+        let free = host.free_gb.filter(|_| host.min_free_gb > 0)?;
+        let mut guard = self.state.clone().try_lock_owned().ok()?;
+        Some(tokio::spawn(async move {
+            let now = chrono::Utc::now();
+            let state = match guard.as_mut() {
+                Some(state) => state,
+                None => match host.journal {
+                    Ok(path) => guard.insert(AlertState::load(path)),
+                    Err(e) => return tracing::warn!("disk alert state: {e}"),
+                },
+            };
+            if state.dirty {
+                state.save();
+            }
+            let level = level(free, host.min_free_gb);
+            let note = match &state.pending {
+                Some(p) => p.note.clone(),
+                None if state.due(level, now.timestamp(), host.alert_every) => {
+                    let body = alert_body(
+                        &host.host,
+                        level,
+                        free,
+                        host.min_free_gb,
+                        host.work_root,
+                        host.build_dir,
+                        host.target_budget_gb,
+                    )
+                    .await;
+                    let to = match host.controller {
+                        Ok(to) => to,
+                        Err(e) => return tracing::warn!("disk alert not sent: {e}"),
+                    };
+                    let mut note = Note::new(host.sender, to, Kind::Note, body);
+                    note.created_at = hgl_ai_proto::utc_stamp(now);
+                    state.pending = Some(Pending {
+                        level,
+                        note: note.clone(),
+                    });
+                    state.save();
+                    note
+                }
+                None => return,
+            };
+            match publish(note).await {
+                Ok(()) => {
+                    state.delivered(now.timestamp());
+                    state.save();
+                }
+                Err(e) => tracing::warn!(
+                    "disk alert to the controller: {e}; tried again at the next beat"
+                ),
+            }
+        }))
+    }
+}
 
 /// Directories named in an alert.
-pub const LARGEST: usize = 8;
+const LARGEST: usize = 8;
 
 /// The level of a low-disk alert; `None` where one is used is ok (clear).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DiskLevel {
+enum DiskLevel {
     Low,
     Critical,
 }
 
 /// The level free space `free` GB is at, against `min` GB.
-pub fn level(free: u64, min: u64) -> Option<DiskLevel> {
+fn level(free: u64, min: u64) -> Option<DiskLevel> {
     if free < min {
         Some(DiskLevel::Critical)
     } else if free < min.saturating_mul(2) {
@@ -37,32 +131,32 @@ pub fn level(free: u64, min: u64) -> Option<DiskLevel> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Pending {
-    pub level: Option<DiskLevel>,
-    pub note: Note,
+struct Pending {
+    level: Option<DiskLevel>,
+    note: Note,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct AlertState {
+struct AlertState {
     /// The level last delivered (`None`: ok, or none yet).
     #[serde(default)]
-    pub delivered: Option<DiskLevel>,
+    delivered: Option<DiskLevel>,
     /// When it was delivered, Unix seconds.
     #[serde(default)]
-    pub delivered_at: i64,
+    delivered_at: i64,
     /// The alert recorded and not yet taken by the hub.
     #[serde(default)]
-    pub pending: Option<Pending>,
+    pending: Option<Pending>,
     #[serde(skip)]
     path: Option<PathBuf>,
     /// The last write failed: written again at the next beat.
     #[serde(skip)]
-    pub dirty: bool,
+    dirty: bool,
 }
 
 impl AlertState {
     /// The state at `path`; empty when missing or unreadable (logged).
-    pub fn load(path: PathBuf) -> AlertState {
+    fn load(path: PathBuf) -> AlertState {
         let mut s = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice::<AlertState>(&b).unwrap_or_else(|e| {
                 tracing::warn!(path = %path.display(), "ignoring the disk alert state: {e}");
@@ -94,7 +188,7 @@ impl AlertState {
     }
 
     /// Write the state; a failure leaves it `dirty`, to be written again.
-    pub fn save(&mut self) {
+    fn save(&mut self) {
         match self.write() {
             Ok(()) => self.dirty = false,
             Err(e) => {
@@ -106,7 +200,7 @@ impl AlertState {
 
     /// Whether `level` at Unix time `now` is due an alert (rule 11): a level other than the
     /// one delivered (worse, better or ok), or the same low level again after `every`.
-    pub fn due(&self, level: Option<DiskLevel>, now: i64, every: Duration) -> bool {
+    fn due(&self, level: Option<DiskLevel>, now: i64, every: Duration) -> bool {
         if level != self.delivered {
             return true;
         }
@@ -114,12 +208,50 @@ impl AlertState {
     }
 
     /// The pending alert went: it is the one delivered.
-    pub fn delivered(&mut self, now: i64) {
+    fn delivered(&mut self, now: i64) {
         if let Some(p) = self.pending.take() {
             self.delivered = p.level;
             self.delivered_at = now;
         }
     }
+}
+
+async fn alert_body(
+    host: &str,
+    level: Option<DiskLevel>,
+    free: u64,
+    min: u64,
+    root: PathBuf,
+    build_dir: &'static str,
+    budget_gb: u64,
+) -> String {
+    let Some(l) = level else {
+        return format!(
+            "[bridge] {host}: disk clear, {free} GB free under work_root (min_free_gb {min})."
+        );
+    };
+    let budget = budget_gb.saturating_mul(1_000_000_000);
+    let (largest, over_budget) = tokio::task::spawn_blocking(move || {
+        (
+            largest(&root, LARGEST),
+            over_budget(&root, build_dir, budget, LARGEST),
+        )
+    })
+    .await
+    .unwrap_or_default();
+    let what = match l {
+        DiskLevel::Critical => format!(
+            "disk critical, {free} GB free under work_root, under min_free_gb {min}: no new tree until it clears"
+        ),
+        DiskLevel::Low => {
+            format!("disk low, {free} GB free under work_root, under twice min_free_gb {min}")
+        }
+    };
+    format!(
+        "[bridge] {host}: {what}. Largest under work_root: {}. Build output over {budget_gb} GB: {}. (hgl-ai#538)",
+        render_largest(&largest),
+        render_largest(&over_budget)
+    )
 }
 
 fn rel(root: &Path, p: &Path) -> String {
@@ -139,7 +271,7 @@ fn dirs(p: &Path) -> Vec<PathBuf> {
 /// The largest directories two levels below `root` (`<seat>/<task>`, `clones/<repo>`, or
 /// whatever else is there), largest first; a first-level directory with nothing below it
 /// counts whole. Names are relative to `root`. Blocking: run it off the runtime.
-pub fn largest(root: &Path, n: usize) -> Vec<(String, u64)> {
+fn largest(root: &Path, n: usize) -> Vec<(String, u64)> {
     let mut sizes = Vec::new();
     for top in dirs(root) {
         let below = dirs(&top);
@@ -155,7 +287,7 @@ pub fn largest(root: &Path, n: usize) -> Vec<(String, u64)> {
     sizes
 }
 
-pub fn render_largest(l: &[(String, u64)]) -> String {
+fn render_largest(l: &[(String, u64)]) -> String {
     if l.is_empty() {
         return "none".into();
     }
@@ -167,11 +299,11 @@ pub fn render_largest(l: &[(String, u64)]) -> String {
 
 /// Task trees whose real `build` directory exceeds `budget`, largest first. Names are
 /// relative to `root`. Blocking: run it off the runtime.
-pub fn over_budget(root: &Path, budget: u64, n: usize) -> Vec<(String, u64)> {
+fn over_budget(root: &Path, build_dir: &str, budget: u64, n: usize) -> Vec<(String, u64)> {
     let mut sizes = Vec::new();
     for seat in dirs(root) {
         for tree in dirs(&seat) {
-            let build = tree.join(crate::reclaim::BUILD_DIR);
+            let build = tree.join(build_dir);
             if !std::fs::symlink_metadata(&build)
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
             {
@@ -191,9 +323,43 @@ pub fn over_budget(root: &Path, budget: u64, n: usize) -> Vec<(String, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_proto::{Kind, Seat};
 
     const HOUR: Duration = Duration::from_secs(3600);
+
+    #[tokio::test]
+    async fn an_overlapping_beat_cannot_publish_the_pending_alert() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = || HostDisk::<&str> {
+            free_gb: Some(1),
+            min_free_gb: 2,
+            target_budget_gb: 1,
+            alert_every: HOUR,
+            work_root: dir.path().into(),
+            build_dir: "output",
+            journal: Ok(dir.path().join("journal.json")),
+            host: "host".into(),
+            sender: Seat::new("host").unwrap(),
+            controller: Ok(Seat::new("controller").unwrap()),
+        };
+        let watcher = DiskWatcher::default();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let pass = watcher.observe(sample(), |_| wait).unwrap();
+        assert!(
+            watcher
+                .observe(sample(), |_| async { Ok::<_, &str>(()) })
+                .is_none()
+        );
+        release.send(()).unwrap();
+        pass.await.unwrap();
+        watcher
+            .observe(sample(), |_| async { Err("unexpected repeat") })
+            .unwrap()
+            .await
+            .unwrap();
+        let state = AlertState::load(sample().journal.unwrap());
+        assert_eq!(state.delivered, Some(DiskLevel::Critical));
+        assert!(state.pending.is_none());
+    }
 
     #[test]
     fn every_level_change_and_each_interval_is_due() {
@@ -292,9 +458,9 @@ mod tests {
         std::fs::create_dir_all(r.join("w1/demo-4")).unwrap();
         std::os::unix::fs::symlink(r.join("w2/demo-3/build"), r.join("w1/demo-4/build")).unwrap();
         assert_eq!(
-            over_budget(r, 1500, 2),
+            over_budget(r, "build", 1500, 2),
             [("w2/demo-3".into(), 4000), ("w1/demo-1".into(), 3000)]
         );
-        assert_eq!(over_budget(r, 0, 8).len(), 3);
+        assert_eq!(over_budget(r, "build", 0, 8).len(), 3);
     }
 }
