@@ -140,20 +140,29 @@ pub fn parse_kv_usize(stdout: &str, key: &str) -> Option<usize> {
         .find_map(|tok| tok.strip_prefix(&prefix)?.parse().ok())
 }
 
-/// PowerShell consumes redirected stdin itself. Read its `$input` to avoid competing
-/// with that reader, and transport UTF-8 as base64 so the host code page cannot alter
-/// the script. Only the bootstrap counts toward [`MAX_COMMAND`].
-const PS_STDIN_BOOTSTRAP: &str = "\
-$ProgressPreference = 'SilentlyContinue'; \
-$s = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String((@($input) -join ''))); \
-$global:LASTEXITCODE = 0; \
-& ([ScriptBlock]::Create($s)); \
-if ($LASTEXITCODE) { exit $LASTEXITCODE } elseif (-not $?) { exit 1 } else { exit 0 }";
+pub(super) const PS_STDIN_ACK: &str = "hgl-ai-powershell-stdin-received";
 
+/// Read PowerShell's `$input` and transport UTF-8 as base64 so the host code page
+/// cannot alter the script. Only the bootstrap counts toward [`MAX_COMMAND`].
 fn ps_stdin_cmd(script: String) -> Result<RemoteCmd, String> {
+    let bootstrap = format!(
+        "\
+$ProgressPreference = 'SilentlyContinue'; \
+try {{ \
+  $bytes = [Convert]::FromBase64String((@($input) -join '')); \
+  if ($bytes.Length -ne {size}) {{ throw 'incomplete PowerShell stdin script' }}; \
+  $body = [ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($bytes)); \
+}} catch {{ [Console]::Error.WriteLine('could not read the PowerShell stdin script'); exit 1 }}; \
+[Console]::Error.WriteLine('{PS_STDIN_ACK}'); \
+[Console]::Error.Flush(); \
+$global:LASTEXITCODE = 0; \
+& $body; \
+if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} elseif (-not $?) {{ exit 1 }} else {{ exit 0 }}",
+        size = script.len(),
+    );
     let cmdline = format!(
         "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {}",
-        encode_ps(PS_STDIN_BOOTSTRAP)
+        encode_ps(&bootstrap)
     );
     if cmdline.len() > MAX_COMMAND {
         return Err(format!(
@@ -760,6 +769,9 @@ try {{\n\
     try {{ [IO.File]::Delete($rec) }} catch {{}}\n\
     [Console]::Error.WriteLine('{FENCED_MARK} owner ' + $hi + ' != ' + $own)\n\
     $rc = {FENCED_EXIT}\n\
+  }} elseif (Test-Path -LiteralPath ($rec + '.cancel.part') -ErrorAction Stop) {{\n\
+    [IO.File]::Delete($rec)\n\
+    $rc = 1\n\
   }} else {{\n\
     $ranPayload = $true\n\
     try {{\n\
@@ -958,11 +970,46 @@ fi\n"
             );
             posix_checked(cmdline)
         }
-        Dialect::PowerShell => {
-            let grace_ms = grace_secs * 1000;
-            let body = format!(
-                "{PS_JOB_OBJECT_CS}\
+        Dialect::PowerShell => kill_windows_record(work_dir, owner, nonce, grace_secs, false),
+    }
+}
+
+/// Cancel before a Windows bootstrap could have received stdin. If its record has
+/// not arrived, the cancellation file fences a late payload under the same owner.
+pub(super) fn cancel_windows_start(
+    work_dir: &str,
+    owner: OwnerMarker,
+    nonce: &str,
+) -> Result<RemoteCmd, String> {
+    kill_windows_record(work_dir, owner, nonce, GRACE_SECS, true)
+}
+
+fn kill_windows_record(
+    work_dir: &str,
+    owner: OwnerMarker,
+    nonce: &str,
+    grace_secs: u64,
+    cancel_start: bool,
+) -> Result<RemoteCmd, String> {
+    let rec = format!(
+        "{work_dir}/records/{owner}/{nonce}.json",
+        owner = owner.file_name()
+    );
+    let grace_ms = grace_secs * 1000;
+    // Publish the fence before testing for a record. A wrapper that missed the
+    // fence has already published its record and joined the named Job Object.
+    // Older builders already remove .part files after fencing a former owner.
+    let fence = if cancel_start {
+        "$ErrorActionPreference = 'Stop'\n\
+         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $rec) | Out-Null\n\
+         [IO.File]::WriteAllText(($rec + '.cancel.part'), '')\n"
+    } else {
+        ""
+    };
+    let body = format!(
+        "{PS_JOB_OBJECT_CS}\
 $rec = {rec_q}\n\
+{fence}\
 if (!(Test-Path -LiteralPath $rec -PathType Leaf)) {{\n\
   Write-Output 'missing=1 empty=0 killed=0'\n\
   exit 0\n\
@@ -973,11 +1020,9 @@ $res = [HglJob]::TerminateAndProveEmpty($name, {grace_ms})\n\
 if ($res -match 'empty=1') {{ try {{ [IO.File]::Delete($rec) }} catch {{}} }}\n\
 Write-Output ('missing=0 ' + $res)\n\
 exit 0",
-                rec_q = dialect.quote(&rec),
-            );
-            guarded_script(dialect, work_dir, owner, &body)
-        }
-    }
+        rec_q = Dialect::PowerShell.quote(&rec),
+    );
+    guarded_script(Dialect::PowerShell, work_dir, owner, &body)
 }
 
 /// Guarded listing of all `<marker>/<file>` entries under `work_dir/records/`.
@@ -1333,12 +1378,16 @@ mod tests {
         let job_join = s.find("[HglJob]::CreateAndJoin($jobName)").unwrap();
         let rec_move = s.find("[IO.File]::Move($part, $rec)").unwrap();
         let owner_check = s.find("$hi = Get-HglHighestOwner $odir").unwrap();
+        let cancel_check = s
+            .find("Test-Path -LiteralPath ($rec + '.cancel.part')")
+            .unwrap();
         let payload_run = s.find("cargo test --workspace").unwrap();
         let drain = s.find("[HglJob]::DrainOthers($hJob").unwrap();
         assert!(
             job_join < rec_move
                 && rec_move < owner_check
-                && owner_check < payload_run
+                && owner_check < cancel_check
+                && cancel_check < payload_run
                 && payload_run < drain
         );
         // Named Job Object sets KILL_ON_JOB_CLOSE and never allows breakaway.
@@ -1348,6 +1397,18 @@ mod tests {
         assert!(s.ends_with("exit $rc\n"));
         assert!(s.contains("(New-Object Text.UTF8Encoding $false)"));
         assert!(s.contains(r"Local\\hgl-ai-0123456789abcdef0123456789abcdef"));
+
+        let cancel = decode_ps_stdin(&cancel_windows_start("C:/w", own, NONCE).unwrap());
+        let owner_check = cancel
+            .find("$hi = Get-HglHighestOwner 'C:/w/owner'")
+            .unwrap();
+        let publish = cancel
+            .find("[IO.File]::WriteAllText(($rec + '.cancel.part')")
+            .unwrap();
+        let check_record = cancel
+            .find("Test-Path -LiteralPath $rec -PathType Leaf")
+            .unwrap();
+        assert!(owner_check < publish && publish < check_record);
 
         // Guarded kill checks owner marker before touching the Job Object.
         let kill = guarded_kill_job_object("C:/w", own, &format!("{JOB_OBJECT_PREFIX}{NONCE}"), 5)
