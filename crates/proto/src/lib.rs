@@ -16,6 +16,7 @@ pub mod render;
 pub mod routing;
 pub mod runbook;
 pub mod screen;
+pub mod task_tree;
 pub mod timer;
 pub mod usage;
 pub use events::{

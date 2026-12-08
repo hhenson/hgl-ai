@@ -97,44 +97,25 @@ impl<B: BusApi> Bridge<B> {
             .power_salvage(&self.cfg.host, &self.host_id, seat)
             .await?
         {
-            let name = hgl_ai_proto::tree_key(&self.cfg.host, seat, &tree.task, tree.review);
-            let _registry = self.registry_lock(&name).await;
-            let _file = FileLock::registry(self.trees.layout().root(), &name)
-                .await
-                .map_err(|_| BusError::Nats("cannot lock sleep salvage registry".into()))?;
-            let trees = self.trees.clone();
-            let generation = tree.clone();
-            if let Some(dir) = trees.existing(seat, &tree.task, tree.review)
-                && let Ok(file) = hgl_ai_tree::read_task(&dir)
-                && (file.seq, &file.created_at, file.handoff_seq)
-                    == (tree.seq, &tree.created_at, tree.handoff_seq)
-            {
-                let path = dir.join(lock::TURN_LOCK);
-                if path.exists()
-                    && FileLock::turn_patiently(&path)
-                        .await
-                        .map_err(|_| BusError::Nats("checking displaced turn".into()))?
-                        .is_none()
-                    && !turn::reap_lock_holders(&path, self.opts.kill_grace).await
-                {
-                    return Err(BusError::Nats("displaced turn still holds its tree".into()));
-                }
-            }
-            tokio::task::spawn_blocking(move || {
-                let tree = generation;
-                trees.remove_generation(
-                    &tree.seat,
-                    &tree.task,
-                    tree.review,
-                    Some((&tree.created_at, tree.seq, tree.handoff_seq)),
-                )
-            })
-            .await
-            .map_err(|_| BusError::Nats("sleep salvage interrupted".into()))?
-            .map_err(|_| BusError::Nats("sleep salvage failed".into()))?;
+            self.roles.salvage_generation(self, seat, &tree).await?;
             self.bus.power_salvaged(&key, &tree).await?;
         }
         Ok(())
+    }
+
+    /// Acquire the lease and its refresh timing for a host-local worker.
+    pub async fn acquire_worker_lease(
+        &self,
+        seat: &Seat,
+    ) -> hgl_ai_bus::Result<(LeaseTiming, B::Lease)> {
+        let timing = LeaseTiming::of(self.bus.lease_max_age().await?, self.opts.heartbeat_every);
+        let lease = self
+            .acquire_seat_lease(
+                &seat_lock_key(seat),
+                &holder::holder(&self.cfg.host, &self.host_id, "bridge"),
+            )
+            .await?;
+        Ok((timing, lease))
     }
 
     /// Take the seat lease, under the seat lock. A lease that names a holder of this host
@@ -230,10 +211,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// Confirm this bridge still holds `seat`'s lease on the hub, returning its unique
     /// acquisition token. Marks `seat.lost` if the lease is gone or taken over.
-    pub(crate) async fn confirm_seat_lease(
-        &self,
-        seat: &Arc<SeatRt>,
-    ) -> hgl_ai_bus::Result<String> {
+    pub async fn confirm_seat_lease(&self, seat: &Arc<SeatRt>) -> hgl_ai_bus::Result<String> {
         let name = seat_lock_key(seat.name());
         if *seat.lost.borrow() {
             return Err(BusError::LeaseLost { name });

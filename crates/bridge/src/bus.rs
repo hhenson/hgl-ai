@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use hgl_ai_bus::Registry;
 use hgl_ai_bus::{
     Result,
     power::{Claim, PowerEvent, Presence},
@@ -12,7 +13,6 @@ use hgl_ai_proto::build::{ReceiptCheck, ResolvedReceipt};
 use hgl_ai_proto::{
     HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord,
 };
-use hgl_ai_tree::Registry;
 
 /// Outcome of validating a delivery as a protected build receipt or coordinator
 /// build-recovery notice.
@@ -32,7 +32,7 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     type Delivery: DeliveryApi;
     type Lease: LeaseApi;
 
-    #[cfg(test)]
+    #[cfg(feature = "test-util")]
     fn seat_lease_stop(&self, _seat: &Seat, _finished: bool) {}
 
     fn inbox(&self, seat: &Seat) -> impl Future<Output = Result<Self::Inbox>> + Send;
