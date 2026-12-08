@@ -592,7 +592,11 @@ impl Local {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
         let roots = self.seatbelt_roots(&home);
         let layout = self.fetch_layout()?;
-        let src = PathBuf::from(&ws.src);
+        // The fetch profile grants the resolved checkout. Cargo's manifest path
+        // must name the same tree without traversing an alias such as /tmp.
+        let src = Path::new(&ws.src)
+            .canonicalize()
+            .map_err(|e| format!("resolving the fetch checkout: {e}"))?;
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),

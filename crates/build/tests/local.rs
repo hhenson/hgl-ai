@@ -224,7 +224,7 @@ fn builder_only_profile_builds_core_with_a_fresh_compiler_cache() {
         .env
         .push(("FIXTURE_AUTH".into(), "fixture-secret".into()));
     let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), host_git);
-    let ws = ex
+    let mut ws = ex
         .prepare(&Checkout {
             train_base: Vec::new(),
             id: "20261208-065323-000001".into(),
@@ -238,6 +238,11 @@ fn builder_only_profile_builds_core_with_a_fresh_compiler_cache() {
             worktree: None,
         })
         .unwrap();
+    let scratch = Path::new(&ws.tmp).join("scratch");
+    let alias = Path::new(&ws.tmp).join("alias");
+    std::fs::create_dir(&scratch).unwrap();
+    std::os::unix::fs::symlink(&scratch, &alias).unwrap();
+    ws.tmp = alias.display().to_string();
     let bin = Path::new(&ws.build).join("bin");
     std::fs::create_dir(&bin).unwrap();
     let sdk = Path::new(&ws.build).join("hgraph-sdk-fixture");
