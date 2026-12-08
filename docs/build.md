@@ -106,7 +106,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
   (`-` becomes `_`). The mirror contains the pin and its tree, with no upstream remote
   or credentials. Set `cargo = true` to prefetch the pin's Cargo downloads for
-  profiled macOS builders.
+  profiled macOS builders. Read those logs with `hgl-ai build log ID
+  fetch-git-NAME/fetch-cargo.log`.
 - `[[source]]` (hgl-ai#636) pins an archive that a step reads offline. It has a
   `name`, an `https:` `url` and the archive's `sha256`. Before the first step, the
   dependency fetch stages each source a selected step needs, in fresh run

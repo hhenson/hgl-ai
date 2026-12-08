@@ -132,7 +132,7 @@ impl Source {
     }
 }
 
-fn source_name_ok(n: &str) -> bool {
+pub(crate) fn source_name_ok(n: &str) -> bool {
     n.len() <= 40
         && n.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && n.chars()

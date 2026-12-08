@@ -96,7 +96,7 @@ fn read_in(
                 .is_ok_and(|p| !p.as_os_str().is_empty())
     }) {
         step.to_string()
-    } else if crate::exec::fetch::is_fetch_log(step) || crate::exec::toolchain::is_log(step) {
+    } else if is_dependency_log(step) {
         // The dependency fetch's logs, which its error names (hgl-ai#611), and the
         // pinned toolchain install's (hgl-ai#703).
         step.to_string()
@@ -128,6 +128,16 @@ fn read_in(
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
     Ok(data)
+}
+
+fn is_dependency_log(name: &str) -> bool {
+    let log_name =
+        |name| crate::exec::fetch::is_fetch_log(name) || crate::exec::toolchain::is_log(name);
+    log_name(name)
+        || name
+            .strip_prefix("fetch-git-")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(dep, log)| crate::recipe::source_name_ok(dep) && log_name(log))
 }
 
 fn single_component(name: &str) -> bool {
@@ -370,6 +380,7 @@ mod tests {
     #[test]
     fn the_fetch_logs_are_readable_and_nothing_beside_them() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("fetch-git-compiler")).unwrap();
         for name in [
             "fetch-npm-0.log",
             "fetch-npm-0-offline.log",
@@ -384,6 +395,9 @@ mod tests {
             "rustup-install.log",
             "rustup-other.log",
             "rustup-install.log.bak",
+            "fetch-git-compiler/fetch-cargo.log",
+            "fetch-git-compiler/rustup-install.log",
+            "fetch-git-compiler/secret",
         ] {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
@@ -397,6 +411,8 @@ mod tests {
             "rustup-components.log",
             "rustup-targets.log",
             "rustup-install.log",
+            "fetch-git-compiler/fetch-cargo.log",
+            "fetch-git-compiler/rustup-install.log",
         ] {
             assert_eq!(
                 read(dir.path(), &s, Some(name), None).unwrap(),
@@ -412,6 +428,8 @@ mod tests {
             "../rustup-install.log",
             "../fetch-cargo.log",
             "x/fetch-cargo.log",
+            "fetch-git-compiler/secret",
+            "fetch-git-compiler/../rustup-install.log",
         ] {
             assert!(read(dir.path(), &s, Some(name), None).is_err(), "{name}");
         }
