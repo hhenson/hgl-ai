@@ -700,7 +700,7 @@ impl Trees {
     }
 
     /// The checkout's `HEAD`, and that no operation is in progress. `Err` is why not.
-    fn head_and_state(&self, src: &Path) -> std::result::Result<String, String> {
+    pub(super) fn head_and_state(&self, src: &Path) -> std::result::Result<String, String> {
         let git_dir = self.pinned(src, &["rev-parse", "--absolute-git-dir"])?;
         let git_dir = Path::new(git_dir.trim());
         for state in IN_PROGRESS {
@@ -729,7 +729,11 @@ impl Trees {
     }
 
     /// Rule 4: the checkout read with pinned flags, at `head`. `Err` is why it is not clean.
-    fn checkout_is_clean(&self, src: &Path, head: &str) -> std::result::Result<(), String> {
+    pub(super) fn checkout_is_clean(
+        &self,
+        src: &Path,
+        head: &str,
+    ) -> std::result::Result<(), String> {
         // `S`: skip-worktree; a lower-case tag: assume-unchanged.
         for line in self.pinned(src, &["ls-files", "-v"])?.lines() {
             let tag = line.chars().next().unwrap_or(' ');

@@ -532,11 +532,11 @@ async fn an_assignment_after_a_blocked_record_rename_runs() {
     stop_paused(tx, j).await;
 }
 
-/// TREE-START item 4 (hgl-ai#89): the check runs before every turn, not only a handoff's.
-/// A question to w1's kept tree, whose HEAD is detached, runs no turn: it is held and the
-/// controller gets one `blocked` note. Back on its branch, the held note runs.
+/// An ordinary next turn restores a detached checkout even when the registered local
+/// branch was moved to a different pushed history (#1442).
+#[cfg(feature = "integration-tests")]
 #[tokio::test(start_paused = true)]
-async fn a_detached_tree_blocks_any_turn() {
+async fn detached_recovery_delivers_the_next_turn() {
     let Moved {
         h,
         branch,
@@ -545,30 +545,106 @@ async fn a_detached_tree_blocks_any_turn() {
         ..
     } = moved_to_w2().await;
     let src1 = dir1.join("src");
-    h.git
-        .run(&src1, ["checkout", "--quiet", "--detach"])
-        .unwrap();
+    h.git.run(&src1, ["switch", "--detach", "HEAD"]).unwrap();
+    let moved = commit(&h.git, &src1, "other", "other", "other task");
+    h.git.run(&src1, ["branch", "-f", &branch, &moved]).unwrap();
+    // Both commits are reachable from a different pushed branch. The moved local tip
+    // is an ancestor, not itself an advertised tip.
+    commit(&h.git, &src1, "later", "later", "later work");
+    push(&h, &src1, "other-task");
     let calls = h.calls("codex").len();
     let (tx, j) = start_w1(&h).await;
     let q = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 55, "[claude] Question: still there?"),
     );
-    paused_until("blocked told", || blocked_told(&h) == 1).await;
-    settle(Duration::from_millis(500)).await;
-    assert_eq!(blocked_told(&h), 1, "told once");
-    assert!(h.bus.events(q).is_empty(), "held: {:?}", h.bus.events(q));
-    assert_eq!(h.calls("codex").len(), calls, "no turn");
-    let body = h
-        .bus
-        .sent()
-        .into_iter()
-        .find(|n| n.kind == Kind::Blocked)
-        .unwrap()
-        .body;
-    assert!(body.contains("detached"), "{body}");
-    h.git.run(&src1, ["checkout", "--quiet", &branch]).unwrap();
-    paused_until("acked once it heals", || h.bus.events(q) == [Ev::Ack]).await;
-    assert_eq!(head(&h, &src1), theirs, "fast-forwarded to the task head");
+    paused_until("restored turn acked", || h.bus.events(q) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), calls + 1);
+    assert_eq!(blocked_told(&h), 0);
+    assert_eq!(
+        h.git
+            .run(&src1, ["symbolic-ref", "--short", "HEAD"])
+            .unwrap()
+            .trim(),
+        branch
+    );
+    assert_eq!(head(&h, &src1), theirs);
+    assert_eq!(status(&h, &src1), "");
     stop_paused(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(start_paused = true)]
+async fn detached_recovery_holds_and_reports_each_unsafe_tree() {
+    for reason in [
+        "untracked",
+        "HEAD has unpushed work",
+        "local branch has unpushed work",
+    ] {
+        let Moved {
+            mut h,
+            branch,
+            dir1,
+            theirs,
+            ..
+        } = moved_to_w2().await;
+        let src = dir1.join("src");
+        h.git.run(&src, ["switch", "--detach", "HEAD"]).unwrap();
+        match reason {
+            "untracked" => std::fs::write(src.join("unsaved"), "keep").unwrap(),
+            "HEAD has unpushed work" => {
+                commit(&h.git, &src, "private", "keep", "private");
+                // The shared clone retains this tracking ref after upstream deletion.
+                push(&h, &src, "expired");
+                h.git
+                    .run(&h.seed, ["push", "origin", "--delete", "expired"])
+                    .unwrap();
+            }
+            _ => {
+                let local = commit(&h.git, &src, "private", "keep", "local only");
+                h.git.run(&src, ["branch", "-f", &branch, &local]).unwrap();
+                h.git.run(&src, ["switch", "--detach", &theirs]).unwrap();
+            }
+        }
+        let before = (head(&h, &src), status(&h, &src));
+        let local = || {
+            h.git
+                .run(&src, ["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+        };
+        let old_local = local();
+        let calls = h.calls("codex").len();
+        h.opts.prep_retry = Duration::from_secs(3600);
+        let (tx, j) = start_w1(&h).await;
+        let q = h
+            .bus
+            .push("w1", note(Kind::Question, "w1", 55, "Continue?"));
+        paused_until("first attempt reports the fault", || blocked_told(&h) == 1).await;
+        let fault = h
+            .bus
+            .sent()
+            .into_iter()
+            .find(|n| n.kind == Kind::Blocked)
+            .unwrap();
+        assert_eq!(fault.recipient, h.cfg.controller().unwrap());
+        assert!(
+            fault.body.contains("fleet-health fault")
+                && fault.body.contains("demo-55")
+                && fault.body.contains(reason),
+            "{}",
+            fault.body
+        );
+        assert!(h.bus.events(q).is_empty());
+        assert_eq!(h.calls("codex").len(), calls);
+        assert_eq!((head(&h, &src), status(&h, &src)), before);
+        assert_eq!(local(), old_local);
+        assert_eq!(
+            h.git
+                .output(&src, ["symbolic-ref", "-q", "HEAD"])
+                .unwrap()
+                .code,
+            Some(1)
+        );
+        stop_paused(tx, j).await;
+    }
 }
