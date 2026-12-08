@@ -228,6 +228,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
+                deny.push(format!("$KV.{KV_STATE}.idle-intake.>"));
             }
             // FORGE-5's finding records: only the controller, the lander and the coordinator
             // write them; a seat or a builder reads them (hgl-ai#833).
@@ -253,6 +254,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // Only the controller and console (owner) write dynamic schedules and manual
             // trigger requests (hgl-ai#1018).
             if role != Role::Controller {
+                deny.push(format!("$KV.{KV_STATE}.idle-intake-ack.>"));
                 deny.push(format!(
                     "$KV.{KV_STATE}.{}",
                     hgl_ai_proto::SCHEDULE_STATE_KEYS

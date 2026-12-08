@@ -1143,6 +1143,12 @@ impl<G: Gh> GithubForge<'_, G> {
         exec::read_bounded_pages(&transport, self.endpoint(relative), max, &in_scope).await
     }
 
+    pub(super) async fn intake_list(&self, repo: &str, suffix: &str) -> Result<Vec<Value>> {
+        let path = format!("repos/{}/issues{suffix}", self.full(repo));
+        let pages: Vec<Vec<Value>> = self.bounded_pages(&path).await?;
+        Ok(pages.into_iter().flatten().collect())
+    }
+
     /// Every page of a bounded paginated read, each as returned.
     async fn bounded_value_pages(&self, relative: &str, max: usize) -> Result<Vec<Value>> {
         let body = self.read_bounded_pages(relative, max).await?;

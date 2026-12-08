@@ -247,6 +247,23 @@ pub(crate) fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
 }
 
 impl Thread {
+    /// Issue covered by this open question; qualify a bare name with its configured owner.
+    pub fn open_question_issue(
+        &self,
+        qualify: impl FnOnce(&str) -> String,
+    ) -> Option<(String, u64)> {
+        if self.kind != ThreadKind::Question || self.state != ThreadState::Open {
+            return None;
+        }
+        let (repo, number) = self.issue.as_deref()?.rsplit_once('#')?;
+        let full = if repo.contains('/') {
+            repo.to_owned()
+        } else {
+            qualify(repo)
+        };
+        Some((full.to_ascii_lowercase(), number.parse().ok()?))
+    }
+
     /// Keep the record within [`RECORD_MAX`]: long texts shortened, the newest
     /// [`MESSAGES_KEPT`] messages, fewer if they are still too large. What is left out
     /// stays in `HGL_OWNER`.

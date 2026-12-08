@@ -2278,3 +2278,25 @@ async fn live_forgejo_fleet_reads_agree_with_git_and_counts() {
     }
     eprintln!("intake: {} items changed in two days", items.len());
 }
+
+#[tokio::test]
+async fn idle_intake_inventory_reads_unlabelled_work_and_only_open_dependencies() {
+    use crate::forge::{Adapter, IssueRef, intake::Inventory};
+    let open = format!("{R}/issues?state=open&type=issues&limit=50");
+    let second = format!("{open}&page=2");
+    let dep = format!("{R}/issues/1/dependencies?limit=50");
+    let fx = forgejo(script()
+        .page(&open, r#"[{"number":2,"state":"open","assignees":[{}]}]"#, 2, Some(&format!("{API}/{second}")))
+        .page(&second, r#"[{"number":1,"state":"open","labels":[],"assignees":[]}]"#, 2, None)
+        .ok(&format!("{dep}&page=1"), r#"[{"id":71,"state":"closed"},{"id":82,"state":"open","repository":{"full_name":"org/other"},"number":12}]"#)
+        .ok(&format!("{dep}&page=2"), "[]"));
+    let forge = Adapter::<FakeGh>::Forgejo(fx.f);
+    let issues = forge.unassigned("alpha").await.unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].number, 1);
+    assert!(issues[0].labels.is_empty());
+    assert_eq!(
+        forge.pending_dependencies("alpha", 1).await.unwrap(),
+        [IssueRef::new("org/other", 12)]
+    );
+}
