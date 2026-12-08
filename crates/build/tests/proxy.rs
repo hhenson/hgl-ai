@@ -2327,6 +2327,8 @@ if "[IO.File]::Delete($p)" in script:
 
 if "generation." in script and "[IO.File]::Move(" in script:
     check_owner(script)
+    if os.path.isfile(os.path.join(work, "fail-generation-write")):
+        sys.exit(1)
     g = re.search(r'WriteAllText\([^,]+,\s*"(\d+)`n"', script).group(1)
     os.makedirs(work, exist_ok=True)
     with open(os.path.join(work, "generation"), "w") as f:
@@ -2428,7 +2430,7 @@ sys.exit(0)
         let (_, late) = direct_ssh(
             &w,
             "win-ps-late",
-            fake_ps,
+            fake_ps.clone(),
             Dialect::PowerShell,
             OwnerMarker {
                 locks: 100,
@@ -2446,6 +2448,36 @@ sys.exit(0)
                 .trim(),
             "2"
         );
+
+        // A failed generation write leaves the evidence needed to replace roots on retry.
+        std::fs::remove_file(w.root.join("stuck-jobs.txt")).unwrap();
+        let rdir3 = w.remote.join("records/100.3");
+        std::fs::create_dir_all(&rdir3).unwrap();
+        let malformed = rdir3.join("33333333333333333333333333333333.json");
+        std::fs::write(&malformed, "{").unwrap();
+        let fail = w.remote.join("fail-generation-write");
+        std::fs::write(&fail, "").unwrap();
+        let (_, p4) = direct_ssh(
+            &w,
+            "win-ps4",
+            fake_ps,
+            Dialect::PowerShell,
+            OwnerMarker {
+                locks: 100,
+                generation: 4,
+            },
+        );
+        let err = p4.take_over(&Cancel::default()).unwrap_err();
+        assert!(
+            matches!(err, HostError::Failed(ref why) if why.contains("writing remote generation")),
+            "{err:?}"
+        );
+        assert!(malformed.exists());
+        std::fs::remove_file(fail).unwrap();
+        let t4 = p4.take_over(&Cancel::default()).unwrap();
+        assert!(t4.replaced, "{t4:?}");
+        assert_eq!(t4.generation, Some(3));
+        assert!(!malformed.exists());
     }
 
     /// End-to-end live NATS JetStream + `service::serve`: proxy 1 on host A starts a
