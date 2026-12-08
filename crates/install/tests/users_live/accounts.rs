@@ -25,6 +25,18 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                     Target::StreamInfo(stream) => {
                         js.get_stream(stream).await.expect(&what);
                     }
+                    Target::Keys { bucket, keys }
+                        if matches!(keys.as_str(), "idle-intake.>" | "idle-intake-ack.>") =>
+                    {
+                        let store = js.get_key_value(bucket).await.expect(&what);
+                        for key in [sample(keys, "seed"), "seed.a".into()] {
+                            assert_eq!(
+                                store.get(&key).await.expect(&what).as_deref(),
+                                Some(&b"seed"[..]),
+                                "{what}: {key}"
+                            );
+                        }
+                    }
                     Target::Keys { bucket, keys } if keys != ">" => {
                         // Some keys: a direct get by subject, and no more: no other key,
                         // no stream state (counts, key names), no consumer.
