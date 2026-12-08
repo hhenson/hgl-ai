@@ -3315,6 +3315,7 @@ mod recipe_activation_and_drift {
             port: cfg.hub.url.rsplit_once(':').unwrap().1.parse().unwrap(),
             store_dir: hub.dir.0.join("store").display().to_string(),
             nats_version: "2.11.0".into(),
+            artifact_lock: None,
             auth: hgl_ai_config::HubAuth::Token,
             units: hgl_ai_config::Units::User,
             websocket_port: None,
