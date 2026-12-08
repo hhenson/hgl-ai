@@ -1,12 +1,12 @@
-use super::*;
 use crate::inbox_record::PendingRelease;
 use crate::seats::usage::FallbackAccounts;
 use crate::turn::{Ending, Failure};
+use crate::*;
 
 /// A builder's receipt or coordinator build-recovery expiry reaches a task as the same
 /// bounded summary the CLI prints. Completion references are resolved into `resolved_receipts`
 /// before prompt construction and rendered there.
-pub(super) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
+pub(crate) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
     if note.kind != Kind::Receipt {
         return None;
     }
@@ -30,11 +30,11 @@ impl<B: BusApi> Bridge<B> {
     /// `drain` or low disk, any new tree (a review, a moved task's tree) under low disk.
     /// Nothing starts during a quota hold, or while the dispatch hold covers the seat
     /// (hgl-ai#1154), read again right before a turn starts.
-    pub(super) async fn start_next(
+    pub(crate) async fn start_next(
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) -> Option<Running<B::Delivery>> {
         if st.pending.is_empty() {
             return None;
@@ -284,14 +284,14 @@ impl<B: BusApi> Bridge<B> {
     /// the ending note that stopped it, if one did. A real failure is counted and naked (or
     /// dead-lettered); an administrative hold keeps the notes in `pending`, alive, and spends
     /// no delivery (PROTO-8).
-    pub(super) async fn finish(
+    pub(crate) async fn finish(
         &self,
         seat: &Arc<SeatRt>,
         r: Running<B::Delivery>,
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
         end: Option<u64>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
         let out = match out {
@@ -623,7 +623,7 @@ impl<B: BusApi> Bridge<B> {
     /// Retry the failed events whose hub publish did not confirm. On confirmation, the
     /// holdings' notes are released; on failure the publish is tried again after
     /// `hub_retry`. The same event id is reused, so a duplicate is dropped by the hub.
-    pub(super) async fn flush_failed_reports(
+    pub(crate) async fn flush_failed_reports(
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
@@ -699,7 +699,7 @@ impl<B: BusApi> Bridge<B> {
         used: usize,
         msg: &str,
         target: &Target,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) -> bool {
         let cur = self
             .cfg

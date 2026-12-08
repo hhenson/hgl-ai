@@ -4,34 +4,37 @@ impl<B: BusApi> Bridge<B> {
     /// Open the inbox, then serve it until stopped between pulls.
     pub(super) async fn fetch_loop(
         self: Arc<Self>,
-        seat: Seat,
+        seat: Arc<SeatRt>,
         tx: mpsc::Sender<Option<B::Delivery>>,
         sync: mpsc::UnboundedReceiver<()>,
         mut stopped: watch::Receiver<bool>,
     ) {
+        let name = seat.name();
         let pause = Duration::from_secs(5);
         let mut inbox = loop {
             if *stopped.borrow() {
                 return;
             }
             let opened = tokio::select! {
-                result = self.bus.inbox(&seat) => result,
+                result = self.bus.inbox(name) => result,
                 _ = down(&mut stopped) => return,
             };
             match opened {
                 Ok(i) => break i,
-                Err(e) => tracing::warn!(target: "hgl_ai_bridge", %seat, "opening the inbox: {e}"),
+                Err(e) => {
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %name, "opening the inbox: {e}")
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(pause) => {},
                 _ = down(&mut stopped) => return,
             }
         };
-        if self.cfg.seat(seat.as_str()).is_some_and(|s| s.headless) {
+        if seat.cfg.headless {
             inbox.allow_unknown_kinds();
         }
         fetch_inbox(
-            seat,
+            name.clone(),
             tx,
             sync,
             stopped,
@@ -47,7 +50,7 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) {
         if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
             st.pending.push(d);
@@ -554,7 +557,7 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         d: Arc<B::Delivery>,
         st: &mut SeatState<B::Delivery>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) {
         let note = d.note().clone();
         let Some(task) = note.task() else {

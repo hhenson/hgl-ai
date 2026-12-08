@@ -54,7 +54,7 @@ pub struct Context<'a> {
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
 /// (OWN-7). `hgl-ai runbook publish` publishes the same source with the fleet policy.
-pub const BUILTIN_RUNBOOK: &str = include_str!("../../../skill/controller-runbook.md");
+pub const BUILTIN_RUNBOOK: &str = include_str!("../../../../skill/controller-runbook.md");
 
 pub use hgl_ai_config::fleet::{MAX_POLICY, render as fleet_policy};
 
@@ -142,7 +142,7 @@ fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
 
 /// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
 /// falls back to the built-in runbook (revision 0) with a warning.
-pub(super) async fn load_controller_runbook(
+pub(crate) async fn load_controller_runbook(
     bus: &impl BusApi,
     seat: &Seat,
     cfg: &hgl_ai_config::Config,
@@ -219,7 +219,7 @@ const FALLBACK_CHECKLIST: &str = "\
     - PC-4 Secrets: check that untrusted titles, branches, bodies and logs are bounded, escaped and redacted before output, including errors.\n\
     - PC-22 Proof: name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).\n";
 
-pub(super) async fn load_author_checklist(
+pub(crate) async fn load_author_checklist(
     bus: &impl BusApi,
     seat: &Seat,
     owner: &str,
@@ -1156,7 +1156,7 @@ note = "console phases"
         let s = seat("claude");
         let mut cfg = policy_config();
         let example: toml::Table =
-            toml::from_str(include_str!("../../../examples/hgl-fleet.toml")).unwrap();
+            toml::from_str(include_str!("../../../../examples/hgl-fleet.toml")).unwrap();
         cfg.fleet = example["fleet"].clone().try_into().unwrap();
         let policy = controller_runbook(None, &cfg).text;
         let mut c = ctx(None, &s);

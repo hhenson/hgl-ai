@@ -191,6 +191,9 @@ impl Relabel<'_> {
             if retire_main_node_clients {
                 println!("would retire client heartbeats in HGL_STATE/mainnode.{old}");
             }
+            if let Some(key) = heartbeats.bridge_sighting_key() {
+                println!("would retire HGL_STATE/{key}");
+            }
             println!("would set host = {new:?} in {}", self.path.display());
             return Ok(());
         }

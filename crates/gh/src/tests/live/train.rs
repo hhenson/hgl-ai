@@ -400,6 +400,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         toolchains: Default::default(),
         missing_toolchains: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
+        restarts: None,
         outgoing: None,
     };
     r.b.builder_put(&builder).await.unwrap();

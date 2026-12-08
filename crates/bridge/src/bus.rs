@@ -319,6 +319,21 @@ pub trait DeliveryApi: Send + Sync + 'static {
     fn in_progress(&self) -> impl Future<Output = Result<()>> + Send;
 }
 
+async fn remember_bridge_seen(bus: &hgl_ai_bus::Bus, host: &str, stamp: &str) {
+    // Display history is best effort. Keep its hub call bounded independently
+    // of the live heartbeat and the power claim update.
+    match tokio::time::timeout(
+        Duration::from_secs(1),
+        bus.remember_bridge_seen(host, stamp),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "recording the bridge's last-seen time"),
+        Err(_) => tracing::warn!("recording the bridge's last-seen time timed out"),
+    }
+}
+
 impl BusApi for hgl_ai_bus::Bus {
     type Inbox = hgl_ai_bus::Inbox;
     type Delivery = hgl_ai_bus::Delivery;
@@ -496,7 +511,9 @@ impl BusApi for hgl_ai_bus::Bus {
         hgl_ai_bus::Bus::precheck_rules_get(self).await
     }
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
-        hgl_ai_bus::Bus::host_put(self, rec).await
+        hgl_ai_bus::Bus::host_put(self, rec).await?;
+        remember_bridge_seen(self, &rec.host, &rec.updated_at).await;
+        Ok(())
     }
     async fn main_event(&self, rec: &HostRecord, event: PowerEvent) -> Result<()> {
         let id = rec.bridge.as_ref().expect("bridge record").id.as_str();
@@ -518,7 +535,19 @@ impl BusApi for hgl_ai_bus::Bus {
         next: Presence,
         event: PowerEvent,
     ) -> Result<hgl_ai_proto::Power> {
-        self.power_event(id, next, event).await
+        let seen = match &next.member {
+            hgl_ai_bus::power::ServiceRecord::Bridge(rec) => {
+                Some((rec.host.clone(), rec.updated_at.clone()))
+            }
+            hgl_ai_bus::power::ServiceRecord::Builder(_) => None,
+        };
+        let power = self.power_event(id, next, event).await?;
+        if power.awake()
+            && let Some((host, stamp)) = seen
+        {
+            remember_bridge_seen(self, &host, &stamp).await;
+        }
+        Ok(power)
     }
     async fn power_salvage(
         &self,

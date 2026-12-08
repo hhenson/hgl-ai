@@ -745,6 +745,34 @@ async fn state_replace_is_strict(layout: Layout) {
     assert_eq!(bus.state_get(key).await.unwrap().unwrap().value, "b");
 }
 
+async fn bridge_sightings_survive_presence_and_retire_on_relabel(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let old = "20261127T082900Z";
+    let new = "20261127T083000Z";
+    let (a, b) = tokio::join!(
+        bus.remember_bridge_seen("build-1", new),
+        bus.remember_bridge_seen("build-1", old),
+    );
+    a.unwrap();
+    b.unwrap();
+    assert_eq!(
+        bus.bridge_sightings()
+            .await
+            .unwrap()
+            .get("build-1")
+            .map(String::as_str),
+        Some(new)
+    );
+    assert!(bus.hosts().await.unwrap().is_empty());
+    let plan = bus.plan_host_relabel("build-1", &[], true).await.unwrap();
+    assert_eq!(plan.bridge_sighting_key(), Some("bridge-seen.build-1"));
+    plan.apply().await.unwrap();
+    assert!(bus.bridge_sightings().await.unwrap().is_empty());
+}
+
 live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
@@ -755,6 +783,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     a_reconnect_checks_the_fence_again,
     state_replace_is_strict,
     hosts_and_trees_round_trip,
+    bridge_sightings_survive_presence_and_retire_on_relabel,
     compare_and_set,
     concurrent_tree_merges_lose_nothing,
     concurrent_appends_keep_every_line,

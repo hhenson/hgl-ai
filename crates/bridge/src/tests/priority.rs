@@ -30,7 +30,7 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
         drop(tx);
     });
     let (_control, state) = watch::channel(RunState::Serving);
-    let serving = bridge.serve_inbox(&seat, state, rx, sync_tx, fetch_stop, fetcher);
+    let serving = bridge.serve_inbox(&seat, state.into(), rx, sync_tx, fetch_stop, fetcher);
     tokio::pin!(serving);
 
     // Step the lookups through a full batch while the inbox stays nonempty.
@@ -387,7 +387,7 @@ async fn live_control_close_bounds_delivery_processing_and_returns_held_notes() 
     let (control, state) = watch::channel(RunState::Serving);
     let serving = bridge
         .clone()
-        .serve_inbox(&seat, state, rx, sync_tx, fetch_stop, fetcher);
+        .serve_inbox(&seat, state.into(), rx, sync_tx, fetch_stop, fetcher);
     tokio::pin!(serving);
     // This runtime cannot service the first note's KV lookup during this poll.
     // Close control during that lookup, with the backlog already in the channel.

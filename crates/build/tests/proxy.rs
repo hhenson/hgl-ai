@@ -27,7 +27,11 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, Platform, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
+/// The fake `ssh`; its POSIX remotes run the test build of the remote helper.
 fn fake_ssh() -> PathBuf {
+    hgl_ai_build::exec::ssh::set_helper_source(PathBuf::from(env!(
+        "CARGO_BIN_EXE_hgl-ai-remote-helper"
+    )));
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
 }
 
@@ -2384,13 +2388,14 @@ fi
         let worker_go = w.root.join("hidden.go");
         let worker_done = w.root.join("hidden.done");
         let escaped = format!(
-            "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /usr/bin/env -i /bin/sh -c \
+            "'{helper}' __remote-helper session /usr/bin/env -i /bin/sh -c \
              'echo $$ > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; mkdir -p \"$3\"; echo late > \"$3/poison\"; touch \"$4\"' \
              sh '{}' '{}' '{}' '{}' >/dev/null 2>&1 & exit 0",
             worker_pidfile.display(),
             worker_go.display(),
             ws1.src,
             worker_done.display(),
+            helper = env!("CARGO_BIN_EXE_hgl-ai-remote-helper"),
         );
         let r1 = p1.run_step(
             &ws1,
@@ -2467,11 +2472,10 @@ fi
 
         // Start an unrelated process in its own session (no `HGL_AI_RECORD` env).
         let pidfile = w.root.join("unrelated.pid");
-        let mut unrelated = Command::new("perl")
+        let mut unrelated = Command::new(env!("CARGO_BIN_EXE_hgl-ai-remote-helper"))
             .args([
-                "-MPOSIX",
-                "-e",
-                "if (POSIX::setsid() < 0) { die $!; } exec @ARGV",
+                "__remote-helper",
+                "session",
                 "/bin/sh",
                 "-c",
                 &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),
@@ -2527,6 +2531,231 @@ fi
         );
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+
+    fn write_exec(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn staged_helpers(w: &World) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(w.remote.join("bin"))
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// hgl-ai#1445: a POSIX remote needs neither Perl nor Python. Its startup stages the
+    /// proxy's helper, refused for another system or machine; a recorded step reports its
+    /// exit and its left worker is drained; a cancelled step is killed through its record;
+    /// a successor's takeover kills the former holder's live session and fences it; a
+    /// reconnect stages a helper the remote lost. Shims ahead of the remote's PATH record
+    /// any interpreter call and fail it.
+    #[test]
+    fn a_posix_remote_runs_without_perl_or_python() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+        let shims = w.root.join("shims");
+        std::fs::create_dir_all(&shims).unwrap();
+        let used = w.root.join("interpreters");
+        for name in ["perl", "python3", "python"] {
+            write_exec(
+                &shims.join(name),
+                &format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 127\n", used.display()),
+            );
+        }
+        std::fs::write(w.state.join("path"), shims.display().to_string()).unwrap();
+
+        // Another system and machine: nothing is staged and the lane does not start.
+        write_exec(
+            &shims.join("uname"),
+            "#!/bin/sh\ncase $1 in -s) echo Plan9 ;; *) echo mips ;; esac\n",
+        );
+        let owner1 = OwnerMarker {
+            locks: 100,
+            generation: 1,
+        };
+        let (_, p1) = direct_ssh(&w, "win1-np1", fake_ssh(), Dialect::Posix, owner1);
+        let err = format!("{:?}", p1.take_over(&Cancel::default()).unwrap_err());
+        assert!(err.contains("the remote is plan9/mips"), "{err}");
+        assert_eq!(staged_helpers(&w), Vec::<String>::new());
+        std::fs::remove_file(shims.join("uname")).unwrap();
+
+        p1.take_over(&Cancel::default()).unwrap();
+        let staged = staged_helpers(&w);
+        assert_eq!(staged.len(), 1, "{staged:?}");
+        assert!(staged[0].starts_with("hgl-ai-helper-"), "{staged:?}");
+        let mode = std::fs::metadata(w.remote.join("bin").join(&staged[0]))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        // Exit reporting, and the drain of a worker left in the step's session.
+        let ws1 = p1.prepare(&w.checkout("20261208-120000-000001")).unwrap();
+        let worker = w.root.join("np-worker.pid");
+        let script = format!("sleep 600 & echo $! > '{}'; exit 7", worker.display());
+        let r = p1.run_step(
+            &ws1,
+            &step("leave", &script, Duration::from_secs(60)),
+            &w.root.join("np-leave.log"),
+            &Cancel::default(),
+        );
+        assert_eq!(r.exit, Some(7), "{r:?}");
+        let wp = read_pid(&worker);
+        guards.push(wp);
+        wait_until("the left worker drained", || !pid_alive(wp));
+        let records = w.remote.join("records/100.1");
+        let left = std::fs::read_dir(&records).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "the step's record is removed");
+
+        // A cancelled step is killed through its record.
+        let held = w.root.join("np-held.pid");
+        let cancel = Cancel::default();
+        let r = std::thread::scope(|s| {
+            let (c, f) = (cancel.clone(), held.clone());
+            let watcher = s.spawn(move || {
+                let pid = read_pid(&f);
+                c.cancel();
+                pid
+            });
+            let r = p1.run_step(
+                &ws1,
+                &step(
+                    "hold",
+                    &format!("echo $$ > '{}'; exec sleep 600", held.display()),
+                    Duration::from_secs(600),
+                ),
+                &w.root.join("np-held.log"),
+                &cancel,
+            );
+            let pid = watcher.join().unwrap();
+            guards.push(pid);
+            wait_until("the cancelled step killed", || !pid_alive(pid));
+            r
+        });
+        assert!(r.stopped, "{r:?}");
+
+        // A successor takes the remote while the former holder's step runs: its session is
+        // killed and the former holder is refused from then on.
+        let live = w.root.join("np-live.pid");
+        let owner2 = OwnerMarker {
+            locks: 100,
+            generation: 2,
+        };
+        let (conn2, p2) = direct_ssh(&w, "win1-np2", fake_ssh(), Dialect::Posix, owner2);
+        std::thread::scope(|s| {
+            let running = s.spawn(|| {
+                p1.run_step(
+                    &ws1,
+                    &step(
+                        "live",
+                        &format!("echo $$ > '{}'; exec sleep 600", live.display()),
+                        Duration::from_secs(600),
+                    ),
+                    &w.root.join("np-live.log"),
+                    &Cancel::default(),
+                )
+            });
+            let lp = read_pid(&live);
+            guards.push(lp);
+            let t2 = p2.take_over(&Cancel::default()).unwrap();
+            assert!(t2.killed >= 1 && t2.replaced, "{t2:?}");
+            wait_until("the former holder's step killed", || !pid_alive(lp));
+            let r = running.join().unwrap();
+            assert_ne!(r.exit, Some(0), "{r:?}");
+        });
+        let late = p1.run_step(
+            &ws1,
+            &step("late", "touch SHOULD_NOT_RUN", Duration::from_secs(30)),
+            &w.root.join("np-late.log"),
+            &Cancel::default(),
+        );
+        let why = late.error.unwrap_or_default();
+        assert!(why.starts_with("remote ownership lost:"), "{why}");
+        assert!(!Path::new(&ws1.src).join("SHOULD_NOT_RUN").exists());
+
+        // The remote loses its helper while the connection is down: the reconnected lane
+        // stages it again before its next recorded command.
+        std::fs::remove_dir_all(w.remote.join("bin")).unwrap();
+        conn2.mark_down("the remote was reinstalled");
+        conn2.connect().unwrap();
+        let ws2 = p2.prepare(&w.checkout("20261208-120000-000002")).unwrap();
+        assert_eq!(staged_helpers(&w), staged);
+        let r = p2.run_step(
+            &ws2,
+            &step("ok", "exit 0", Duration::from_secs(60)),
+            &w.root.join("np-ok.log"),
+            &Cancel::default(),
+        );
+        assert_eq!(r.exit, Some(0), "{r:?}");
+
+        assert!(
+            !used.exists(),
+            "an interpreter ran on the remote: {}",
+            std::fs::read_to_string(&used).unwrap_or_default()
+        );
+    }
+
+    /// hgl-ai#1445: `session` leads a new session, also when started as a session leader
+    /// (sshd's child is one): then it waits for its child and reports the child's status.
+    #[test]
+    fn the_helper_session_leads_a_new_session_from_either_start() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut guards = KillOnDrop::new();
+        let helper = env!("CARGO_BIN_EXE_hgl-ai-remote-helper");
+        for leader in [false, true] {
+            let pidfile = dir.path().join(format!("child-{leader}.pid"));
+            let mut cmd = Command::new(helper);
+            cmd.args(["__remote-helper", "session", "/bin/sh", "-c"])
+                .arg(format!("echo $$ > '{}'; exec sleep 600", pidfile.display()))
+                .stdin(Stdio::null());
+            if leader {
+                // SAFETY: setsid is async-signal-safe and runs only in the child.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setsid() < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            let mut started = cmd.spawn().unwrap();
+            guards.push(started.id());
+            let child = read_pid(&pidfile);
+            guards.push(child);
+            let sid = procs::Process::open(child).unwrap().session().unwrap();
+            assert_eq!(sid, child, "the child leads its session");
+            // Exec'd in place, or a parent waiting in its own session.
+            assert_eq!(child == started.id(), !leader);
+            signal_pid(child, libc::SIGKILL);
+            let status = started.wait().unwrap();
+            if leader {
+                assert_eq!(status.code(), Some(128 + libc::SIGKILL), "{status:?}");
+            }
+        }
+        let token = Command::new(helper)
+            .args(["__remote-helper", "token", &std::process::id().to_string()])
+            .output()
+            .unwrap();
+        let own = procs::Process::open(std::process::id())
+            .unwrap()
+            .start_token()
+            .unwrap();
+        let prefix = if cfg!(target_os = "macos") { "u" } else { "p" };
+        assert_eq!(
+            String::from_utf8_lossy(&token.stdout).trim(),
+            format!("{prefix}:{own}")
+        );
     }
 
     /// BUILD-19 & #999: PowerShell (proving container: named Job Object) keeps roots and
@@ -2873,11 +3102,10 @@ sys.exit(0)
         // (with a lower lease generation than the real NATS lease proxy 2 will acquire).
         let pidfile = w.root.join("former-svc.pid");
         let nonce = "33333333333333333333333333333333";
-        let mut former = Command::new("perl")
+        let mut former = Command::new(env!("CARGO_BIN_EXE_hgl-ai-remote-helper"))
             .args([
-                "-MPOSIX",
-                "-e",
-                "if (POSIX::setsid() < 0) { die $!; } exec @ARGV",
+                "__remote-helper",
+                "session",
                 "/bin/sh",
                 "-c",
                 &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),

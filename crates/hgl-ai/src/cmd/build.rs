@@ -2395,6 +2395,7 @@ mod tests {
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
             updated_at: String::new(),
+            restarts: None,
             outgoing: None,
         }
     }

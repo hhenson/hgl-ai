@@ -787,6 +787,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
         id: "abcd1234.replacement".into(),
         pid: 42,
         upgrading: false,
+        draining_since: None,
     });
     assert_eq!(
         advertised_role(

@@ -109,8 +109,10 @@ pub use forge::{
 mod host;
 mod macos;
 mod podman;
+mod podman_probe;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
+pub use podman_probe::{ARG as PODMAN_PROBE_ARG, main as podman_probe};
 mod recipes;
 use recipes::checks as recipe_checks;
 pub use recipes::{
@@ -4811,6 +4813,7 @@ base = "https://api.kimi.example.test/coding/v1"
             id: "old".into(),
             pid: 12,
             upgrading: true,
+            draining_since: None,
         });
         old.seats.push(hgl_ai_proto::SeatRecord {
             profile: None,

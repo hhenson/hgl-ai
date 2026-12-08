@@ -200,6 +200,21 @@ impl FileLock {
     }
 }
 
+#[cfg(unix)]
+impl crate::seats::proc::TurnLock for FileLock {
+    fn input(&self, input: &[u8]) -> std::io::Result<File> {
+        FileLock::input(self, input)
+    }
+
+    fn id(&self) -> Option<(u64, u64)> {
+        FileLock::id(self)
+    }
+
+    fn path(&self) -> &Path {
+        FileLock::path(self)
+    }
+}
+
 /// The pid last written into a lock file, if any.
 pub fn holder(path: &Path) -> Option<u32> {
     let mut s = String::new();

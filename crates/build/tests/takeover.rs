@@ -340,12 +340,13 @@ fn a_session_successor_replaces_the_root_a_hidden_worker_writes() {
     let id = "20261207-000000-000003";
     let ws = job(&local, id);
     let (go, worker) = (dir.path().join("go"), dir.path().join("worker"));
-    // A new session and `env -i`: out of the session, without the nonce (perl's setsid,
-    // as macOS has no `setsid` command).
+    // A new session and `env -i`: out of the session, without the nonce (the remote
+    // helper's `session`, as macOS has no `setsid` command).
     let script = format!(
-        "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /usr/bin/env -i /bin/sh -c 'echo $$ > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; mkdir -p \"$3\"; echo late > \"$3/out\"' sh '{}' '{}' \"$PWD\" >/dev/null 2>&1 & exit 0",
+        "'{helper}' __remote-helper session /usr/bin/env -i /bin/sh -c 'echo $$ > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; mkdir -p \"$3\"; echo late > \"$3/out\"' sh '{}' '{}' \"$PWD\" >/dev/null 2>&1 & exit 0",
         worker.display(),
-        go.display()
+        go.display(),
+        helper = env!("CARGO_BIN_EXE_hgl-ai-remote-helper"),
     );
     let log = dir.path().join("step.log");
     let r = local.run_step(&ws, &step(&script), &log, &Cancel::default());
