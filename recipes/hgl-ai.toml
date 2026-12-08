@@ -38,7 +38,7 @@ if [ ! -f ci/check-structure.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^
 else
   # The imported recipe also runs on checkouts predating the Python selector.
   set -- python3
-  if [ -f ci/with-python311.sh ]; then set -- sh ci/with-python311.sh; fi
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
   "$@" -B -m unittest ci/test_structure.py &&
   "$@" -B ci/check-structure.py
 fi
@@ -137,14 +137,14 @@ name = "test-workspace"
 run = """
 if [ -f ci/test_test_workspace.py ]; then
   set -- python3
-  if [ -f ci/with-python311.sh ]; then set -- sh ci/with-python311.sh; fi
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
   CARGO_TERM_COLOR=always "$@" -B -m unittest ci/test_test_workspace.py
 else
   echo 'skipped: no workspace test runner regression in this checkout'
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["ci/test-workspace.py", "ci/test_test_workspace.py", "ci/with-python311.sh", "recipes/hgl-ai.toml"]
+paths = ["ci/test-workspace.py", "ci/test_test_workspace.py", "ci/with-python.sh", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"
@@ -157,7 +157,7 @@ name = "test"
 run = """
 if [ -f ci/test-workspace.py ]; then
   set -- python3
-  if [ -f ci/with-python311.sh ]; then set -- sh ci/with-python311.sh; fi
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
   "$@" ci/test-workspace.py --message-format=json --verify-test-list
 else
   cargo test --workspace --locked --message-format=json

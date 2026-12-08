@@ -5,6 +5,7 @@
 - Keep coordination primitives independent of single-host filesystem paths.
 - Report validation with its scope (unit tests vs live NATS JetStream).
 - Keep host details, credentials, and local paths out of tracked files.
+- Keep Python tooling compatible with Python 3.12, the minimum supported version.
 - Unit tests make no wall-clock assertions (hgl-ai#305): application-owned
   deadlines (retry intervals, ack waits, barrier expiry, lease refresh, grace
   periods) run on paused Tokio time (`start_paused`/`advance`) or an injected
