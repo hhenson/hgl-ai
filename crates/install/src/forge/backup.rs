@@ -18,6 +18,9 @@ use crate::service::{systemd_env, systemd_word};
 use crate::sys::{Cmd, RealSystem, System};
 use crate::{Env, Result, io_at, other, run_ok};
 
+mod store;
+use store::Inventory;
+
 pub const LATEST_FILE: &str = "latest.json";
 
 /// Path under `data_dir` holding a pre-reconcile restore fence for `repo`.
@@ -123,9 +126,10 @@ struct ResumePid<'a> {
 
 impl<'a> ResumePid<'a> {
     fn resume(mut self) -> Result<()> {
-        if let Some(pid) = self.pid.take() {
-            run_ok(self.sys, &Cmd::new("kill").args(["-CONT", &pid]))?;
+        if let Some(pid) = &self.pid {
+            run_ok(self.sys, &Cmd::new("kill").args(["-CONT", pid]))?;
         }
+        self.pid = None;
         Ok(())
     }
 }
@@ -147,8 +151,14 @@ pub struct WatchdogGuard {
 impl Drop for WatchdogGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.active_file);
-        if let Some(mut c) = self.child.take() {
-            let _ = c.wait();
+        self.wait();
+    }
+}
+
+impl WatchdogGuard {
+    fn wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.wait();
         }
     }
 }
@@ -672,11 +682,11 @@ fn snapshot_hub_store(
     staging: &Path,
     archive: &Path,
     store: &Path,
-    proc_root: &Path,
-) -> Result<()> {
-    recover_stale_quiesce_state_with(sys, quiesce_dir, proc_root)?;
+    _proc_root: &Path,
+) -> Result<u64> {
     let pid_file = crate::nats::pid_path(store);
-    if sys.exists(&pid_file) {
+    let snap_dir = staging.join("hub-snapshot");
+    let (source, archive_root) = if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
         let pid: u32 = pid_text
             .trim()
@@ -686,107 +696,108 @@ fn snapshot_hub_store(
         run_ok(sys, &Cmd::new("kill").args(["-0", &pid_str]))?;
         #[cfg(target_os = "linux")]
         {
-            verify_pid_is_store_nats_server(proc_root, pid, store)?;
-            verify_cold_store_settled(proc_root, store, Some(pid), COLD_SCAN_ATTEMPTS, &|| {
+            verify_pid_is_store_nats_server(_proc_root, pid, store)?;
+            verify_cold_store_settled(_proc_root, store, Some(pid), COLD_SCAN_ATTEMPTS, &|| {
                 std::thread::sleep(COLD_SCAN_PAUSE)
             })?;
         }
-        let snap_dir = staging.join("hub-snapshot");
-        sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.mkdir(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.chmod(&snap_dir, 0o700).map_err(io_at(&snap_dir))?;
 
         // Arm independent recovery watchdog outside staging before SIGSTOP so unit or process
         // termination never loses recovery state or leaves NATS suspended.
         let watchdog = spawn_quiesce_watchdog(quiesce_dir, pid)?;
+        sys.say("hub store backup: briefly pausing NATS to capture JetStream files");
         run_ok(sys, &Cmd::new("kill").args(["-STOP", &pid_str]))?;
         let guard = ResumePid {
             sys,
             pid: Some(pid_str),
         };
-        let copy_res = run_ok(
-            sys,
-            &Cmd::new("cp").args([
-                "-a",
-                &format!("{}/.", store.display()),
-                &snap_dir.display().to_string(),
-            ]),
-        );
+        let copy_res = (|| {
+            let source = Inventory::read(store)?;
+            source.verify_hub(store)?;
+            run_ok(
+                sys,
+                &Cmd::new("cp").args([
+                    "-a",
+                    &format!("{}/.", store.display()),
+                    &snap_dir.display().to_string(),
+                ]),
+            )?;
+            Ok::<_, crate::Error>(source)
+        })();
         let resume_res = guard.resume();
-        let tripped = watchdog.is_some_and(|(guard, tripped)| {
+        let tripped = watchdog.is_some_and(|(mut guard, tripped)| {
+            if resume_res.is_err() {
+                guard.wait();
+            }
             drop(guard);
             tripped.exists()
         });
         if resume_res.is_ok() {
             let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.state"));
+            sys.say("hub store backup: NATS resumed");
         }
         let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.tripped"));
-        copy_res?;
         resume_res?;
         if tripped {
-            let _ = sys.remove_dir_all(&snap_dir);
             return Err(other(
-                "hub store quiescence watchdog resumed NATS before snapshot finished; refusing unconsistent archive",
+                "hub store quiescence watchdog resumed NATS before the capture finished",
             ));
         }
-        let _ = sys.remove_file(&snap_dir.join("nats.pid"));
-        run_ok(
-            sys,
-            &Cmd::new("tar").args([
-                "-czf",
-                &archive.display().to_string(),
-                "-C",
-                &snap_dir.display().to_string(),
-                ".",
-            ]),
-        )?;
-        let _ = sys.remove_dir_all(&snap_dir);
-        return Ok(());
-    }
-    #[cfg(target_os = "linux")]
-    verify_cold_store_settled(proc_root, store, None, COLD_SCAN_ATTEMPTS, &|| {
-        std::thread::sleep(COLD_SCAN_PAUSE)
-    })?;
-    #[cfg(not(target_os = "linux"))]
-    {
-        let out = sys
-            .query(&Cmd::new("lsof").args(["+D", &store.display().to_string()]))
-            .map_err(|e| {
-                other(format!(
-                    "cannot run lsof to verify cold hub store: {}",
-                    e.kind()
-                ))
-            })?;
-        if !out.stdout.trim().is_empty() {
-            return Err(other(format!(
-                "refusing unquiesced tar of active hub store {} without {}",
-                store.display(),
-                pid_file.display()
-            )));
+        let source = copy_res?;
+        let snap_pid = crate::nats::pid_path(&snap_dir);
+        sys.remove_file(&snap_pid).map_err(io_at(&snap_pid))?;
+        source.verify_capture("copy", &Inventory::read(&snap_dir)?)?;
+        (source, snap_dir.as_path())
+    } else {
+        #[cfg(target_os = "linux")]
+        verify_cold_store_settled(_proc_root, store, None, COLD_SCAN_ATTEMPTS, &|| {
+            std::thread::sleep(COLD_SCAN_PAUSE)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let out = sys
+                .query(&Cmd::new("lsof").args(["+D", &store.display().to_string()]))
+                .map_err(|e| other(format!("cannot run lsof to verify cold hub store: {e}")))?;
+            if !out.stdout.trim().is_empty() {
+                return Err(other(format!(
+                    "refusing unquiesced tar of active hub store {} without {}",
+                    store.display(),
+                    pid_file.display()
+                )));
+            }
         }
-    }
-    strict_tar_cold_store(sys, archive, store)
-}
-
-fn strict_tar_cold_store(sys: &dyn System, archive: &Path, store: &Path) -> Result<()> {
-    let out = sys
-        .query(&Cmd::new("tar").args([
+        let source = Inventory::read(store)?;
+        source.verify_hub(store)?;
+        (source, store)
+    };
+    run_ok(
+        sys,
+        &Cmd::new("tar").args([
             "-czf",
             &archive.display().to_string(),
             "-C",
-            &store.display().to_string(),
+            &archive_root.display().to_string(),
             ".",
-        ]))
-        .map_err(|e| other(format!("cannot run tar: {}", e.kind())))?;
-    if !out.ok() {
-        return Err(other(format!(
-            "tar -czf {} from {} failed: {}",
-            archive.display(),
-            store.display(),
-            out.detail()
-        )));
+        ]),
+    )?;
+    if archive_root == snap_dir {
+        sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
     }
-    Ok(())
+    let unpacked = staging.join("hub-archive-check");
+    sys.mkdir(&unpacked).map_err(io_at(&unpacked))?;
+    run_ok(
+        sys,
+        &Cmd::new("tar").args([
+            "-xzf",
+            &archive.display().to_string(),
+            "-C",
+            &unpacked.display().to_string(),
+        ]),
+    )?;
+    source.verify_capture("archive", &Inventory::read(&unpacked)?)?;
+    Ok(source.bytes())
 }
 
 /// Resolve the hub JetStream store path required for both `forge backup` and `doctor`:
@@ -1031,6 +1042,16 @@ fn backup_at_with_proc(
         }
     }
 
+    // Verify both captures before publishing either archive or advancing latest.json.
+    let staged_hub = hub_store
+        .as_deref()
+        .map(|store| {
+            let archive = staging.join(&hub_name);
+            let bytes = snapshot_hub_store(sys, &dump_dir, &staging, &archive, store, proc_root)?;
+            Ok::<_, crate::Error>((archive, bytes))
+        })
+        .transpose()?;
+
     sys.chmod(&staged_forge, 0o600)
         .map_err(io_at(&staged_forge))?;
     let forge_sha = sha256_file(sys, &staged_forge)?;
@@ -1047,9 +1068,7 @@ fn backup_at_with_proc(
         b.off_host_dir
     )];
 
-    let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
-        let staged_hub = staging.join(&hub_name);
-        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store, proc_root)?;
+    let (hub_dump_name, hub_sha) = if let Some((staged_hub, bytes)) = staged_hub {
         sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
@@ -1058,7 +1077,7 @@ fn backup_at_with_proc(
         sys.chmod(&local_hub, 0o600).map_err(io_at(&local_hub))?;
         copy_to_off_host(sys, &local_hub, &b.off_host_dir, &hub_name)?;
         out.push(format!(
-            "hub store: {hub_name} ({}) -> {}",
+            "hub store: {hub_name} ({bytes} source bytes, sha256 {}) -> {}",
             &sha[..12],
             b.off_host_dir
         ));
@@ -1922,6 +1941,19 @@ hub_store_dir = "{d}/hub-store"
         .unwrap()
     }
 
+    fn write_hub_fixture(path: &Path) {
+        let streams = path.join("jetstream/$G/streams");
+        for name in store::required_streams() {
+            let stream = streams.join(name);
+            std::fs::create_dir_all(&stream).unwrap();
+            std::fs::write(stream.join("meta.inf"), b"stream metadata").unwrap();
+            std::fs::write(stream.join("meta.sum"), b"checksum").unwrap();
+        }
+        let messages = streams.join("KV_HGL_STATE/msgs");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(messages.join("1.blk"), b"persisted state").unwrap();
+    }
+
     #[test]
     fn backup_copies_forge_dump_and_hub_store_off_host_and_doctor_checks_age() {
         let dir = tempfile::tempdir().unwrap();
@@ -1936,8 +1968,7 @@ hub_store_dir = "{d}/hub-store"
         .unwrap();
         sys.write(&dir.path().join("forge/data/forge.db"), b"db", 0o640)
             .unwrap();
-        sys.write(&dir.path().join("hub-store/marker"), b"hub", 0o600)
-            .unwrap();
+        write_hub_fixture(&dir.path().join("hub-store"));
         sys.on(|c| {
             if c.program == "sqlite3" {
                 // Create the staged forge.db expected by tar.
@@ -1950,6 +1981,9 @@ hub_store_dir = "{d}/hub-store"
                 Output::success("")
             } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-czf") {
                 std::fs::write(&c.args[1], b"tar-gz-bytes").unwrap();
+                Output::success("")
+            } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-xzf") {
+                write_hub_fixture(Path::new(&c.args[3]));
                 Output::success("")
             } else {
                 Output::success("")
@@ -2054,8 +2088,7 @@ hub_store_dir = "{d}/hub-store"
         .unwrap();
         sys.write(&dir.path().join("forge/data/forge.db"), b"db", 0o640)
             .unwrap();
-        sys.write(&dir.path().join("hub-store/marker"), b"hub", 0o600)
-            .unwrap();
+        write_hub_fixture(&dir.path().join("hub-store"));
         sys.on(|c| {
             if c.program == "sqlite3" {
                 let arg = c.args.last().map(String::as_str).unwrap_or("");
@@ -2067,6 +2100,9 @@ hub_store_dir = "{d}/hub-store"
                 Output::success("")
             } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-czf") {
                 std::fs::write(&c.args[1], b"tar-gz-bytes").unwrap();
+                Output::success("")
+            } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-xzf") {
+                write_hub_fixture(Path::new(&c.args[3]));
                 Output::success("")
             } else if c.program == "scp"
                 && c.args.last().is_some_and(|a| a.ends_with("/latest.json"))
