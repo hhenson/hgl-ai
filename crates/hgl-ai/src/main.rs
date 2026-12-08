@@ -101,7 +101,7 @@ enum Command {
     Note(cmd::note::Args),
     /// Read and write shared state.
     State(cmd::state::Args),
-    /// Capability rows on the hub: set, unset and list them.
+    /// Check fleet health and manage capability rows.
     Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,

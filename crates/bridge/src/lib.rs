@@ -217,8 +217,8 @@ pub struct Bridge<B: BusApi> {
     host_id: String,
     /// Distinguishes overlapping bridges of the same host in `HGL_HOSTS`.
     instance: String,
-    /// Serialize heartbeat snapshots and writes, including before a seat release.
-    heartbeat: tokio::sync::Mutex<()>,
+    /// Serialize heartbeat writes and preserve the start and kind of the current drain.
+    heartbeat: tokio::sync::Mutex<Option<(String, bool)>>,
     power_lost: watch::Sender<bool>,
     power_awake: watch::Sender<bool>,
     /// How the seat leases are kept, from the hub's `max_age` ([`LeaseTiming`]).
