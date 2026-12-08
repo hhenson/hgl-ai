@@ -76,6 +76,7 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
     ("crates/console/src/service.rs", "spawn_persist"): "console CAS/hub persist retry backoff",
     ("crates/console/src/service.rs", "restore_disk_with"): "console disk restore retry backoff",
     ("crates/console/src/service.rs", "start_background"): "console initial hub connect backoff",
+    ("crates/gh/src/coord/harvest.rs", "watch"): "harvest subscriber hub reconnect backoff",
     ("crates/gh/src/store.rs", "put_latest"): "CAS retry backoff",
     ("crates/gh/src/store.rs", "append_bounded"): "CAS retry backoff",
     ("crates/gh/src/store.rs", "append_once"): "CAS retry backoff",

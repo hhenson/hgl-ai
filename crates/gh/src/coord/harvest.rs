@@ -3,19 +3,18 @@
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use hgl_ai_bus::{Bus, NOTES_MAX_AGE};
-use hgl_ai_config::parse_duration;
-use hgl_ai_proto::{Kind, Note, Seat};
+use hgl_ai_bus::{Bus, NOTES_MAX_AGE, TickClock, TickSubscriber, UtcClock};
+use hgl_ai_proto::{Kind, Note, Seat, timer::SCHEDULE_PRECHECK_HARVEST};
 use serde::{Deserialize, Serialize};
 
 use crate::lock::LandLock;
-use crate::{Error, Result, Settings, invalid};
+use crate::{Error, Result, Settings, invalid, state::KEY_HOLD, table::hold_active};
 
-const PERIOD_KEY: &str = "precheck.harvest.period";
 const CURSOR_KEY: &str = "precheck.harvest.cursor";
 const LOCK_KEY: &str = "lock.precheck.harvest";
 const REPO: &str = "hgl-ai";
 const ISSUE: u64 = 203;
+const RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,67 +65,141 @@ impl Cursor {
         let value = serde_json::to_string(&self).expect("harvest cursor encodes");
         Ok(b.state_replace(CURSOR_KEY, &value, revision).await?)
     }
-}
 
-fn period(value: Option<&str>) -> Result<TimeDelta> {
-    value
-        .map_or(Some(TimeDelta::days(1)), |value| {
-            parse_duration(value)
-                .filter(|period| !period.is_zero())
-                .and_then(|d| TimeDelta::from_std(d).ok())
+    fn next(previous: Option<Self>, through: DateTime<Utc>) -> Option<Self> {
+        if previous.is_some_and(|c| through <= c.through) {
+            return None;
+        }
+        Some(Self {
+            since: previous.map_or_else(
+                || through - TimeDelta::days(1),
+                |c| if c.pending { c.since } else { c.through },
+            ),
+            through,
+            pending: true,
         })
-        .ok_or_else(|| invalid("precheck.harvest.period must be a positive duration"))
+    }
+
+    fn can_retry(self, now: DateTime<Utc>) -> bool {
+        self.pending && (now - self.through).to_std().unwrap_or_default() < NOTES_MAX_AGE
+    }
 }
 
-pub(super) async fn round(b: &Bus, s: &Settings, now: DateTime<Utc>) -> Result<()> {
-    if !s.repos.iter().any(|r| r.eq_ignore_ascii_case(REPO))
-        || b.state_get("mode")
-            .await?
-            .is_some_and(|m| m.value.trim() == "drain")
-    {
-        return Ok(());
+/// Serve the harvest independently of forge polling and authentication.
+pub async fn watch(b: &Bus, s: &Settings) {
+    if !s.repos.iter().any(|r| r.eq_ignore_ascii_case(REPO)) {
+        std::future::pending::<()>().await;
+    }
+    loop {
+        if let Err(e) = watch_ticks(b, s).await {
+            tracing::warn!("reading pre-check harvest ticks: {e}");
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+}
+
+async fn watch_ticks(b: &Bus, s: &Settings) -> Result<()> {
+    let mut subscriber =
+        TickSubscriber::durable(b, "coordinator", [SCHEDULE_PRECHECK_HARVEST]).await?;
+    loop {
+        let Some(tick) = subscriber.next(Duration::from_secs(30)).await? else {
+            continue;
+        };
+        let unit = hgl_ai_bus::upgrade::work().unit().await;
+        // Publication time is stable on redelivery, including manual ticks and catch-up.
+        let result = round(b, s, tick.published_at(), tick.not_after_secs(), &UtcClock).await;
+        match result {
+            Ok(Disposition::Consumed) => tick.ack().await?,
+            Ok(Disposition::Deferred) => tick.nak(RETRY).await?,
+            Err(e) => {
+                tracing::warn!("scheduling the pre-check harvest: {e}");
+                tick.nak(RETRY).await?;
+            }
+        }
+        drop(unit);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Disposition {
+    Consumed,
+    Deferred,
+}
+
+fn skip_tick(mode: Option<&str>, now: i64, not_after: i64) -> bool {
+    now > not_after || mode.is_some_and(|mode| mode.trim() == "drain")
+}
+
+async fn round(
+    b: &Bus,
+    s: &Settings,
+    through: DateTime<Utc>,
+    not_after: i64,
+    clock: &impl TickClock,
+) -> Result<Disposition> {
+    if skip_tick(None, clock.now_secs(), not_after) {
+        return Ok(Disposition::Consumed);
     }
     let lock = match LandLock::acquire_named(b, LOCK_KEY, &s.host, Duration::ZERO).await {
         Ok(lock) => lock,
-        Err(Error::Locked(_)) => return Ok(()),
+        Err(Error::Locked(_)) => return Ok(Disposition::Deferred),
         Err(e) => return Err(e),
     };
-    let result = schedule(b, s, now, &lock).await;
+    let result = schedule(b, s, through, not_after, clock, &lock).await;
     lock.release().await;
     result
 }
 
-async fn schedule(b: &Bus, s: &Settings, now: DateTime<Utc>, lock: &LandLock) -> Result<()> {
-    let setting = b.state_get(PERIOD_KEY).await?;
-    let period = period(setting.as_ref().map(|entry| entry.value.as_str()))?;
-    let (entry, revision) = b.state_last(CURSOR_KEY).await?;
-    let previous: Option<Cursor> = entry
+async fn schedule(
+    b: &Bus,
+    s: &Settings,
+    through: DateTime<Utc>,
+    not_after: i64,
+    clock: &impl TickClock,
+    lock: &LandLock,
+) -> Result<Disposition> {
+    let mode = b.state_get("mode").await?;
+    let hold = b.state_get(KEY_HOLD).await?;
+    let now = DateTime::from_timestamp(clock.now_secs(), 0).expect("valid tick clock");
+    if skip_tick(
+        mode.as_ref().map(|m| m.value.as_str()),
+        now.timestamp(),
+        not_after,
+    ) {
+        return Ok(Disposition::Consumed);
+    }
+    if hold.is_some_and(|h| hold_active(&h.value, now)) {
+        return Ok(Disposition::Deferred);
+    }
+
+    let (entry, mut revision) = b.state_last(CURSOR_KEY).await?;
+    let mut previous: Option<Cursor> = entry
         .map(|entry| {
             serde_json::from_str(&entry.value)
                 .map_err(|_| invalid("invalid pre-check harvest cursor"))
         })
         .transpose()?;
-    let age = |through: DateTime<Utc>| (now - through).to_std().unwrap_or_default();
-    let (mut cursor, revision, retry) = match previous {
-        Some(c) if c.pending && age(c.through) < NOTES_MAX_AGE => (c, revision, true),
-        Some(c) if !c.pending && now - c.through < period => return Ok(()),
-        previous => {
-            let since = match previous {
-                Some(c) if c.pending => c.since,
-                Some(c) => c.through,
-                None => now.checked_sub_signed(period).ok_or_else(|| {
-                    invalid("pre-check harvest period exceeds the calendar range")
-                })?,
-            };
-            let cursor = Cursor {
-                since,
-                through: now,
-                pending: true,
-            };
-            lock.confirm("reserving the pre-check harvest").await?;
-            (cursor, cursor.save(b, revision).await?, false)
-        }
-    };
+    if let Some(cursor) = previous.as_mut().filter(|c| c.can_retry(now)) {
+        revision = assign(b, s, cursor, revision, true, lock).await?;
+    }
+    if clock.now_secs() <= not_after
+        && let Some(mut cursor) = Cursor::next(previous, through)
+    {
+        lock.confirm("reserving the pre-check harvest").await?;
+        revision = cursor.save(b, revision).await?;
+        assign(b, s, &mut cursor, revision, false, lock).await?;
+    }
+    Ok(Disposition::Consumed)
+}
+
+async fn assign(
+    b: &Bus,
+    s: &Settings,
+    cursor: &mut Cursor,
+    revision: u64,
+    retry: bool,
+    lock: &LandLock,
+) -> Result<u64> {
     let note = cursor.note(s)?;
     let id = cursor.id();
     // The hub's duplicate window runs on a different clock. Always check retained notes on retry.
@@ -142,8 +215,7 @@ async fn schedule(b: &Bus, s: &Settings, now: DateTime<Utc>, lock: &LandLock) ->
     lock.confirm("finishing the pre-check harvest assignment")
         .await?;
     cursor.pending = false;
-    cursor.save(b, revision).await?;
-    Ok(())
+    cursor.save(b, revision).await
 }
 
 #[cfg(test)]
@@ -153,6 +225,7 @@ mod tests {
     use crate::live_tests::{bus, hub};
     #[cfg(feature = "integration-tests")]
     use crate::testutil::settings;
+    use hgl_ai_bus::ScriptedClock;
 
     #[cfg(feature = "integration-tests")]
     fn settings_for_harvest() -> Settings {
@@ -161,7 +234,6 @@ mod tests {
         s
     }
 
-    #[cfg(feature = "integration-tests")]
     fn time() -> DateTime<Utc> {
         "2026-11-30T12:00:00Z".parse().unwrap()
     }
@@ -178,27 +250,57 @@ mod tests {
     }
 
     #[test]
-    fn harvest_period_defaults_to_daily_and_rejects_invalid_settings() {
-        assert_eq!(period(None).unwrap(), TimeDelta::days(1));
-        assert_eq!(period(Some("7d")).unwrap(), TimeDelta::days(7));
-        for value in ["0", "", "invalid", "18446744073709551615d"] {
-            assert!(period(Some(value)).is_err());
-        }
+    fn harvest_skips_expired_ticks_and_drain() {
+        let clock = ScriptedClock::new(time().timestamp());
+        let not_after = clock.now_secs() + 1;
+        assert!(!skip_tick(None, clock.now_secs(), not_after));
+        assert!(skip_tick(Some(" drain "), clock.now_secs(), not_after));
+        assert!(!skip_tick(Some("normal"), clock.advance(1), not_after));
+        assert!(skip_tick(Some("normal"), clock.advance(1), not_after));
+    }
+
+    #[test]
+    fn harvest_windows_advance_only_for_newer_ticks() {
+        let through = time();
+        let next = through + TimeDelta::minutes(1);
+        let original = Cursor::next(None, through).unwrap();
+        assert_eq!(original.since, through - TimeDelta::days(1));
+        assert!(original.can_retry(through));
+        assert!(Cursor::next(Some(original), through).is_none());
+        assert_eq!(
+            Cursor::next(Some(original), next).unwrap().since,
+            original.since
+        );
+        let completed = Cursor {
+            pending: false,
+            ..original
+        };
+        assert!(!completed.can_retry(next));
+        assert!(Cursor::next(Some(completed), through).is_none());
+        assert_eq!(Cursor::next(Some(completed), next).unwrap().since, through);
     }
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
-    async fn harvest_two_coordinators_share_one_schedule_and_follow_period_changes() {
+    async fn harvest_two_coordinators_share_a_tick_and_accept_early_manual_triggers() {
         let Some(h) = hub() else { return };
         let a = bus(&h).await;
         let b = bus(&h).await;
         let s = settings_for_harvest();
         let now = time();
+        let clock = ScriptedClock::new(now.timestamp());
+        let not_after = clock.now_secs() + 300;
+        round(&a, &s, now, clock.now_secs() - 1, &clock)
+            .await
+            .unwrap();
         a.state_put("mode", "drain").await.unwrap();
-        round(&a, &s, now).await.unwrap();
+        round(&a, &s, now, not_after, &clock).await.unwrap();
         assert!(assignments(&a).await.is_empty());
         a.state_put("mode", "normal").await.unwrap();
-        let (first, second) = tokio::join!(round(&a, &s, now), round(&b, &s, now));
+        let (first, second) = tokio::join!(
+            round(&a, &s, now, not_after, &clock),
+            round(&b, &s, now, not_after, &clock),
+        );
         first.unwrap();
         second.unwrap();
         let notes = assignments(&a).await;
@@ -223,18 +325,18 @@ mod tests {
             note.body
                 .contains("the number and share of findings that were mechanised")
         );
-        round(&a, &s, now + TimeDelta::hours(23)).await.unwrap();
+        round(&a, &s, now, not_after, &clock).await.unwrap();
         assert_eq!(assignments(&a).await.len(), 1);
-        a.state_put(PERIOD_KEY, "3d").await.unwrap();
-        round(&a, &s, now + TimeDelta::days(1)).await.unwrap();
-        assert_eq!(assignments(&a).await.len(), 1);
-        round(&a, &s, now + TimeDelta::days(3)).await.unwrap();
+        clock.advance(60);
+        round(&a, &s, now + TimeDelta::minutes(1), not_after, &clock)
+            .await
+            .unwrap();
         let notes = assignments(&a).await;
         assert_eq!(notes.len(), 2);
         assert!(
             notes[1]
                 .body
-                .contains("(2026-11-30T12:00:00+00:00, 2026-12-03T12:00:00+00:00]")
+                .contains("(2026-11-30T12:00:00+00:00, 2026-11-30T12:01:00+00:00]")
         );
     }
 
@@ -265,9 +367,12 @@ mod tests {
             }
             drop(b);
             let restarted = Bus::connect_url(&url, None).await.unwrap();
-            round(&restarted, &s, time() - TimeDelta::minutes(5))
-                .await
-                .unwrap();
+            let clock = ScriptedClock::new(time().timestamp() - 300);
+            for _ in 0..2 {
+                round(&restarted, &s, time(), time().timestamp() + 300, &clock)
+                    .await
+                    .unwrap();
+            }
             assert_eq!(assignments(&restarted).await, [cursor.note(&s).unwrap()]);
             let entry = restarted.state_get(CURSOR_KEY).await.unwrap().unwrap();
             let complete: Cursor = serde_json::from_str(&entry.value).unwrap();
