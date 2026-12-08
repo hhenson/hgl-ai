@@ -184,6 +184,7 @@ fn remote_checkout_refuses_failed_or_empty_fetches() {
 
     let w = World::new();
     let marker = w.root.join("fetch-failure");
+    let empty = w.root.join("empty-fetch");
     let ssh = w.root.join("ssh-fetch");
     let posix = Dialect::Posix;
     std::fs::write(
@@ -197,14 +198,15 @@ case "$*" in
       echo "fatal: authentication required" >&2
       exit 128
     fi
-    exit 0 ;;
+    if [ -f {empty} ]; then exit 0; fi ;;
   *git*rev-parse*--verify*|*git*cat-file*-e*)
-    exit 0 ;;
+    if [ -f {empty} ]; then exit 0; fi ;;
 esac
 exec {} "$@"
 "#,
             posix.quote(marker.to_str().unwrap()),
-            posix.quote(fake_ssh().to_str().unwrap())
+            posix.quote(fake_ssh().to_str().unwrap()),
+            empty = posix.quote(empty.to_str().unwrap())
         ),
     )
     .unwrap();
@@ -234,12 +236,23 @@ exec {} "$@"
         ))
     );
     std::fs::remove_file(marker).unwrap();
+    std::fs::write(&empty, "").unwrap();
     assert_eq!(
         ex.prepare(&checkout),
         Err(Prep::NotRun(format!(
             "head {} is missing from the demo clone after fetch",
             &w.head[..12]
         )))
+    );
+    std::fs::remove_file(empty).unwrap();
+    let absent = Checkout {
+        head: "0123456789abcdef0123456789abcdef01234567".into(),
+        ..checkout
+    };
+    let result = ex.prepare(&absent);
+    assert!(
+        matches!(&result, Err(Prep::NotRun(why)) if why.contains("fetching demo (exit ")),
+        "{result:?}"
     );
     assert!(w.jobs().is_empty());
     conn.close();
@@ -587,7 +600,12 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
     // A head the origin lacks is not run.
     let mut c = w.checkout("20261127-083000-bbbbbb");
     c.head = "0123456789abcdef0123456789abcdef01234567".into();
-    assert!(matches!(ex.prepare(&c), Err(Prep::NotRun(r)) if r.contains("not on origin")));
+    let absent = ex.prepare(&c);
+    assert!(
+        matches!(&absent, Err(Prep::NotRun(why)) if why.contains("fetching demo (exit ")),
+        "{absent:?}"
+    );
+    assert!(w.jobs().is_empty(), "absent head left a job directory");
 
     // The whole driver, parsing on the proxy's side.
     let ws = ex.prepare(&w.checkout("20261127-083000-cccccc")).unwrap();
