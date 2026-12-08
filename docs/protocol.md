@@ -1185,14 +1185,14 @@ At implementor turn start, the bridge reads the current revision and shows the
 The six original Ready items are the fallback when the rules are missing or
 unreadable. Answer the checklist items in Ready by ID.
 
-The `HGL_STATE/precheck.harvest.period` setting accepts a positive duration
-and defaults to `1d`. Under `HGL_LOCKS/lock.precheck.harvest`, the coordinator
-reserves the next window in `HGL_STATE/precheck.harvest.cursor` before sending
+On a fresh `precheck-harvest` tick, the coordinator takes
+`HGL_LOCKS/lock.precheck.harvest` and reserves the next window in
+`HGL_STATE/precheck.harvest.cursor` before sending
 its `assign` to `architect` for `hgl-ai#203`. A retry uses the same message ID
 and checks retained notes before resending, regardless of coordinator time.
 If the reservation is older than note retention, the next assignment expands
-the window from the same start. The coordinator defers assignments during
-`hold` or `drain`.
+the window from the same start. A forge hold defers the tick within its
+freshness window. The coordinator skips ticks in drain mode.
 
 `HGL_STATE/precheck.judgement.<digest>` holds one shadow result per repository,
 PR, base, head, Ready revision, rule revision, seat binding and validation version.
