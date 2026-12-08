@@ -142,7 +142,7 @@ fn conf_list(items: &[String]) -> String {
 /// inherits the seat column except for its dedicated configuration writes, and the
 /// controller the seat column except for review recipe imports; the controller bridge
 /// owns only `HGL_STATE/inbox.release.>`.
-pub const ACCOUNT_ROLES: [Role; 13] = [
+pub const ACCOUNT_ROLES: [Role; 14] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -156,6 +156,7 @@ pub const ACCOUNT_ROLES: [Role; 13] = [
     Role::Controller,
     Role::ControllerBridge,
     Role::Scheduler,
+    Role::ForgeBackup,
 ];
 
 /// What a role may do with a [`Target`].
@@ -210,11 +211,12 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 4],
+    pub access: [Access; ACCOUNT_ROLES.len() - 5],
     lander: Access,
     controller: Access,
     controller_bridge: Access,
     scheduler: Access,
+    forge_backup: Access,
 }
 
 impl Row {
@@ -230,6 +232,9 @@ impl Row {
         }
         if role == Role::Scheduler {
             return self.scheduler;
+        }
+        if role == Role::ForgeBackup {
+            return self.forge_backup;
         }
         ACCOUNT_ROLES
             .iter()
@@ -266,13 +271,14 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 4]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 5]) -> Row {
     Row {
         target,
         lander: access[0],
         controller: access[0],
         controller_bridge: Access::No,
         scheduler: Access::No,
+        forge_backup: Access::No,
         access,
     }
 }
@@ -800,6 +806,7 @@ mod tests {
             ("precheck", Role::Precheck),
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
+            ("forge-backup", Role::ForgeBackup),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();
@@ -1155,6 +1162,7 @@ mod tests {
                 "hgl.events.tick",
             ]
         );
+        assert!(writes(Role::ForgeBackup).is_empty());
         assert_eq!(
             writes(Role::Slack),
             [
@@ -1304,6 +1312,7 @@ mod tests {
                     | Role::Precheck
                     | Role::ControllerBridge
                     | Role::Scheduler
+                    | Role::ForgeBackup
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -1725,6 +1734,7 @@ mod tests {
             (Role::Controller, "controller"),
             (Role::Lander, "pin-updater"),
             (Role::Lander, "recipe-refresher"),
+            (Role::ForgeBackup, hgl_ai_proto::FORGE_BACKUP_SCHEDULE),
         ];
         for (role, responder) in feeds {
             let c = hgl_ai_proto::responder_consumer(responder);

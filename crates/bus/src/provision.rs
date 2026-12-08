@@ -83,14 +83,18 @@ impl Bus {
         // The responders' durables (hub.md §6): one per responder, made by the admin
         // only (the access table grants no create), so an event published while a
         // responder is away waits there and is delivered once when the responder pulls.
-        // Each durable takes every kind for now; a responder's kinds come with the slice
-        // that builds it (S1, S2, S3, A1, U2, A2).
+        // Each durable takes every kind until its responder needs a narrower feed.
         let events = self
             .js
             .get_stream(hgl_ai_proto::STREAM_EVENTS)
             .await
             .map_err(|e| nats("provisioning stream HGL_EVENTS", e))?;
         for responder in hgl_ai_proto::EVENT_RESPONDERS {
+            let filter = if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE {
+                hgl_ai_proto::EventKind::Tick.subject()
+            } else {
+                format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
+            };
             events
                 .create_consumer(pull::Config {
                     durable_name: Some(hgl_ai_proto::responder_consumer(responder)),
@@ -98,7 +102,7 @@ impl Bus {
                     deliver_policy: DeliverPolicy::All,
                     ack_policy: AckPolicy::Explicit,
                     ack_wait: INBOX_ACK_WAIT,
-                    filter_subjects: vec![format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)],
+                    filter_subjects: vec![filter],
                     ..Default::default()
                 })
                 .await

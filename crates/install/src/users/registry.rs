@@ -43,12 +43,15 @@ pub enum Role {
     /// The ticks-only scheduler service (hgl-ai#786, hgl-ai#1018): holds its lease,
     /// writes `HGL_TIMERS`, reads `HGL_STATE/schedule.>` and publishes `tick` events.
     Scheduler,
+    /// Pulls and acknowledges the provisioned Forge backup tick feed.
+    #[serde(rename = "forge-backup")]
+    ForgeBackup,
     /// Everything: provisioning the stream and buckets (`hgl-ai init`, `server install`).
     Admin,
 }
 
 impl Role {
-    pub const ALL: [Role; 15] = [
+    pub const ALL: [Role; 16] = [
         Role::Seat,
         Role::Lander,
         Role::Controller,
@@ -63,6 +66,7 @@ impl Role {
         Role::Precheck,
         Role::ControllerBridge,
         Role::Scheduler,
+        Role::ForgeBackup,
         Role::Admin,
     ];
 
@@ -82,6 +86,7 @@ impl Role {
             Role::Precheck => "precheck",
             Role::ControllerBridge => "controller-bridge",
             Role::Scheduler => "scheduler",
+            Role::ForgeBackup => "forge-backup",
             Role::Admin => "admin",
         }
     }
@@ -101,7 +106,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler or admin"
+                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-backup or admin"
                 )
             })
     }
