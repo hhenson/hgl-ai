@@ -2925,7 +2925,7 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         ),
     )
     .unwrap();
-    // The seat launch, as the bridge composes it (crates/bridge/src/seatbelt.rs): the
+    // The seat launch, as the bridge composes it (crates/bridge/src/seats/seatbelt.rs): the
     // configuration and its directory handle, the hub credential, the toolchain, and
     // the task directory as the work grant.
     let cache = dir.join("seat-cache");
