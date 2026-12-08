@@ -293,7 +293,7 @@ fn seats_are_added_listed_and_removed() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o).trim(),
-        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high. On a paired client, apply the change with `hgl-ai bridge handover`."
+        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high. Running bridges reload seat edits automatically. Changes to the bridge role or other configuration may require `hgl-ai bridge handover`."
     );
     let o = add(&[
         "w1",
@@ -545,7 +545,12 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
         .enable_all()
         .build()
         .unwrap();
-    let bus = rt.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let bus = rt
+        .block_on(hgl_ai_bus::Bus::connect_with(
+            &hub.url,
+            hgl_ai_bus::read_credential(&token).unwrap(),
+        ))
+        .unwrap();
     rt.block_on(bus.tree_put(&tree.record)).unwrap();
     let registered = || rt.block_on(bus.trees()).unwrap();
     let refused = |args: &[&str]| {
@@ -607,7 +612,14 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
     }
     assert_eq!(registered(), expected);
 
-    // Already recorded is not an error: the plain line repeats the branch.
+    // A detached checkout may only restore its registered branch. Exercise the
+    // operator command against the same durable record and its real turn lock.
+    g.run(&src, ["switch", "--detach", "HEAD"]).unwrap();
+    refused(&[key.as_str(), recorded.as_str()]);
+    assert_eq!(
+        g.output(&src, ["symbolic-ref", "-q", "HEAD"]).unwrap().code,
+        Some(1)
+    );
     let mut again = hgl(&p, &["tree", "set-branch", key.as_str(), moved]);
     isolate(&mut again, &d.0);
     let o = again.output().unwrap();
@@ -616,6 +628,12 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
         out(&o).contains(&format!("{key} is on branch {moved}")),
         "{}",
         out(&o)
+    );
+    assert_eq!(
+        g.run(&src, ["symbolic-ref", "--short", "HEAD"])
+            .unwrap()
+            .trim(),
+        moved
     );
     assert_eq!(registered(), expected);
 }

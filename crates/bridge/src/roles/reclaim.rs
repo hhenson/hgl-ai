@@ -22,7 +22,7 @@ use hgl_ai_tree::{Layout, TaskFile};
 
 use crate::lock::TURN_LOCK;
 
-/// A task tree's build output: the turn's `CARGO_TARGET_DIR` (crates/bridge/src/turn.rs) and
+/// A task tree's build output: the turn's `CARGO_TARGET_DIR` (crates/bridge/src/roles/turn.rs) and
 /// `hgl-ai build run`'s `$HGL_AI_BUILD_DIR`.
 pub const BUILD_DIR: &str = "build";
 /// What a turn or a build in a task tree leaves each time, an up-to-date (`Fresh`) cargo

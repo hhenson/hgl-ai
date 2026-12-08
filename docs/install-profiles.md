@@ -964,15 +964,17 @@ the desired seats (including seats from the former login) with `hgl-ai seat add`
 in the bridge shell. Configure builder SDKs and private-repository access
 separately in the builder account. After installing a new CLI, rerun the
 client install as the owner to install its hgl-ai skill and hand over the jobs.
-Run `hgl-ai doctor` in each role's shell. For seat changes, the installing owner
-can hand over to the other bridge daemon:
+Run `hgl-ai doctor` in each role's shell. `hgl-ai seat add` and `hgl-ai seat remove`
+apply to a running bridge automatically. A removed seat stops taking work and
+releases its lease after its last turn finishes. A change to hub credentials,
+headless controller service or other host settings can require a handover:
 
 ```sh
 hgl-ai bridge handover --dry-run
 hgl-ai bridge handover
 ```
 
-On a host that still uses a single bridge daemon, leave it serving until the
+On a host that still runs an older singleton bridge, leave it serving until the
 owner can apply `hgl-ai client install`. If the seat change must take effect
 before then, use `launchctl kickstart -k` only with the owner's explicit OK.
 That command stops running turns.

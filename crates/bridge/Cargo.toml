@@ -20,6 +20,7 @@ hgl-ai-config.workspace = true
 hgl-ai-bus.workspace = true
 hgl-ai-cap.workspace = true
 hgl-ai-tree.workspace = true
+hgl-ai-watchers.workspace = true
 hgl-ai-usage.workspace = true
 tokio.workspace = true
 futures.workspace = true

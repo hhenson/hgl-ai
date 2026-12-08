@@ -1083,18 +1083,18 @@ impl<B: BusApi> Bridge<B> {
                             files,
                             omitted_files,
                         })) => {
-                            let mut paths = if files.is_empty() {
-                                "no file changed on both sides".to_string()
-                            } else {
-                                files.join(", ")
-                            };
+                            let mut paths = files.join(", ");
                             if omitted_files > 0 {
                                 paths.push_str(&format!(", and {omitted_files} more"));
                             }
-                            return Outcome::Blocked(format!(
-                                "{} cannot be brought to its pushed branch: {why} ({paths})",
+                            let mut message = format!(
+                                "{} cannot be brought to its pushed branch: {why}",
                                 dir.to_string_lossy().escape_debug()
-                            ));
+                            );
+                            if !paths.is_empty() {
+                                message.push_str(&format!(" ({paths})"));
+                            }
+                            return Outcome::Blocked(message);
                         }
                         Ok(Err(e)) => {
                             return Outcome::PrepFailed(format!(
@@ -1407,7 +1407,14 @@ impl<B: BusApi> Bridge<B> {
         {
             return Outcome::Busy("waiting for an awake claim".into());
         }
-        let sandbox = match turn.sandbox(&self.cfg, &self.opts, &dir, &writable) {
+        let launch = seats::seatbelt::LaunchOptions {
+            required: self.opts.require_seatbelt,
+            program: &program,
+            config_path: self.opts.config_path.as_deref(),
+            #[cfg(test)]
+            scripted_root: self.opts.scripted_cli_root.as_deref(),
+        };
+        let sandbox = match turn.sandbox(&self.cfg, &launch, &dir, &writable) {
             Ok(sandbox) => sandbox,
             Err(e) => {
                 // A missing agent cannot acquire a program grant. Keep the same

@@ -474,6 +474,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   it kills the remote tree (`taskkill /T /F`), then the session. No memory cap on Windows.
   The job directory is always removed, and of a slot its `build` and `tmp`; a shutdown
   kills the running tree, removes job directories and closes the connection.
+  An `sh` remote needs no Perl or Python (hgl-ai#1445). A builder lane stages the
+  proxy's own hgl-ai as `<work_dir>/bin/hgl-ai-helper-<hash>` (the hash of its bytes)
+  before its takeover and after each reconnect: copied whole over the connection to
+  a private name, then moved into place, and checked with `__remote-helper probe`. It
+  starts each recorded command's session and reads and signals the remote's
+  processes (`/proc` on Linux, libproc on macOS). The remote's `uname -s` and
+  `uname -m` must name the proxy's own system and machine; otherwise the lane does
+  not start and says which. The takeover removes other builds' helpers.
 - **BUILD-14 — Debugging.** `hgl-ai build shell --platform P [REPO] [--head SHA]` opens an
   interactive shell in a fresh checkout on this host's builder of P (over ssh for a
   remote), removed when the shell ends. It checks out under `shells/`, which a builder's
@@ -1361,7 +1369,7 @@ the merge queue does the merging.
 ## Linux role images
 
 Run `python3 containers/build.py all` from a Linux checkout with rootless
-Podman and Python 3.11 or newer. Use `builder` or `seats` in place of `all`
+Podman and Python 3.12 or newer. Use `builder` or `seats` in place of `all`
 to build one role and its toolchain. The command prints the local tag and
 OCI manifest digest for each image. It checks the installed versions offline
 as the role user on a read-only root, including a deliberately wrong NATS pin.
@@ -1413,7 +1421,11 @@ artifact reads run as UID 1000. The separate log volume holds the daemon's
 flock, host ID and results. JetStream still grants the lease for the label.
 
 Run `hgl-ai doctor --builder-runtime podman` as `hgl_build` with its user
-manager environment. From a client, compare the same pushed commit and imported
+manager environment. Its isolation probes run the image's own
+`/usr/local/bin/hgl-ai __podman-probe` inside the container, as the container
+user and through `hgl-builder-step` as the step user; they report by exit
+status only. An image older than this probe fails both probe checks until it is
+rebuilt from this revision. From a client, compare the same pushed commit and imported
 recipe revision on each explicit label:
 
 ```sh

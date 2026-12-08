@@ -17,15 +17,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
+use hgl_ai_bus::{Bus, BusTickSource, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, SlotUse, StepStatus, Summary,
     verdict_platform,
 };
+use hgl_ai_proto::timer::{SCHEDULE_BUILDER_PROBE, SCHEDULE_BUILDER_SWEEP};
 use hgl_ai_proto::{Kind, Seat, utc_now_stamp};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::cache::{Cache, Lease};
 use crate::driver::{self, Meta, Options};
@@ -36,8 +37,6 @@ use crate::store;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
 const RUNNING_MARGIN: Duration = Duration::from_secs(15 * 60);
-/// Heartbeats between sweeps of verdicts and train requests (about an hour).
-const VERDICT_SWEEP_EVERY: u32 = 120;
 /// Verdict keys the hub wrote longer ago than this are swept (the notes' history and a
 /// day).
 const VERDICT_KEEP_DAYS: i64 = 15;
@@ -46,8 +45,8 @@ pub const HEARTBEAT: Duration = Duration::from_secs(30);
 const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Builds' log directories kept per lane.
 pub const LOGS_KEPT: usize = 100;
-const PROBE_EVERY: u32 = 20;
 const TAKEOVER_BACKOFF_MAX: Duration = Duration::from_secs(300);
+const MAINTENANCE_SCHEDULES: [&str; 2] = [SCHEDULE_BUILDER_SWEEP, SCHEDULE_BUILDER_PROBE];
 
 struct TakeoverRetry {
     next: Option<tokio::time::Instant>,
@@ -136,6 +135,7 @@ pub struct Lane {
     cargo_cache: Option<Arc<Cache>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
     pub host_id: String,
+    restarts: std::sync::OnceLock<hgl_ai_proto::build::BuilderRestarts>,
     sleep_grace: Option<i64>,
     main_node: Option<(String, bool)>,
     power_claim: std::sync::OnceLock<hgl_ai_bus::power::Claim>,
@@ -195,6 +195,7 @@ impl Lane {
             power_claim: Default::default(),
             power_id: hgl_ai_bridge::holder::random_id(),
             power_writer: Default::default(),
+            restarts: Default::default(),
             power_awake: AtomicBool::new(true),
             active_jobs: Default::default(),
             runs: Live::new(&logs),
@@ -368,6 +369,10 @@ impl Lane {
         QueueTime::of(&q.iter().copied().collect::<Vec<_>>())
     }
 
+    pub fn set_service_restarts(&self, restarts: hgl_ai_proto::build::BuilderRestarts) {
+        let _ = self.restarts.set(restarts);
+    }
+
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let pending = self
@@ -423,6 +428,7 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             updated_at: utc_now_stamp(),
+            restarts: self.restarts.get().cloned(),
             outgoing: self
                 .outgoing()
                 .map(|(pid, jobs)| hgl_ai_proto::build::OutgoingBuilder { pid, jobs }),
@@ -533,6 +539,16 @@ pub async fn serve_with(
 ) -> Result<(), ServiceError> {
     // Before any lease, executor or write (BUILD-16).
     require_builder_role(settings.verdict_write_denial.as_deref())?;
+    if lanes.is_empty() {
+        return Ok(());
+    }
+    let cursor = match bus.events_tail_seq().await {
+        Ok(seq) => Some(seq),
+        Err(e) => {
+            tracing::warn!("opening builder tick stream: {e}");
+            None
+        }
+    };
     let (deadline_tx, deadline) = watch::channel(Handing::No);
     let announce = {
         let (bus, timeout) = (bus.clone(), settings.handover_timeout);
@@ -568,11 +584,27 @@ pub async fn serve_with(
         })
     };
     let mut tasks = tokio::task::JoinSet::new();
+    let tick_poll = Arc::new(Notify::new());
+    let mut probe_requests = Vec::new();
     for lane in lanes {
         let (bus, settings, rx) = (bus.clone(), settings.clone(), all_rx.clone());
         let (deadline, drain) = (deadline.clone(), drain.clone());
-        tasks.spawn(async move { lane_loop(bus, lane, settings, rx, deadline, drain).await });
+        let (tx, probes) = mpsc::unbounded_channel();
+        probe_requests.push(tx);
+        let ticks = LaneTicks {
+            poll: tick_poll.clone(),
+            probes,
+        };
+        tasks
+            .spawn(async move { lane_loop(bus, lane, settings, rx, deadline, drain, ticks).await });
     }
+    let maintenance = tokio::spawn(builder_ticks(
+        bus,
+        cursor,
+        tick_poll,
+        probe_requests,
+        settings.pr_ended,
+    ));
     let mut first_err = None;
     while let Some(t) = tasks.join_next().await {
         let err = match t {
@@ -586,11 +618,90 @@ pub async fn serve_with(
             first_err = Some(err);
         }
     }
+    maintenance.abort();
+    let _ = maintenance.await;
     forward.abort();
     announce.abort();
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+struct LaneTicks {
+    poll: Arc<Notify>,
+    probes: mpsc::UnboundedReceiver<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Maintenance {
+    Sweep,
+    Probe { not_after: i64 },
+}
+
+impl Maintenance {
+    fn for_tick(schedule: &str, not_after: i64, clock: &impl TickClock) -> Option<Self> {
+        if clock.now_secs() > not_after {
+            return None;
+        }
+        match schedule {
+            SCHEDULE_BUILDER_SWEEP => Some(Self::Sweep),
+            SCHEDULE_BUILDER_PROBE => Some(Self::Probe { not_after }),
+            _ => None,
+        }
+    }
+}
+
+async fn dispatch_ticks(
+    sub: &mut TickSubscriber<BusTickSource<'_>>,
+    bus: &Bus,
+    probes: &mut Vec<mpsc::UnboundedSender<i64>>,
+    ended: Option<&store::PrEnded>,
+) -> hgl_ai_bus::Result<()> {
+    while let Some(tick) = sub.next(Duration::ZERO).await? {
+        match Maintenance::for_tick(tick.schedule(), tick.not_after_secs(), &UtcClock) {
+            Some(Maintenance::Sweep) => {
+                let age = VERDICT_KEEP_DAYS * 86_400;
+                match store::verdicts_sweep(bus, UtcClock.now_secs(), age, ended).await {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!("{n} gate build keys swept"),
+                    Err(e) => tracing::warn!("sweeping gate build keys: {e}"),
+                }
+            }
+            Some(Maintenance::Probe { not_after }) => {
+                probes.retain(|tx| tx.send(not_after).is_ok());
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+async fn builder_ticks(
+    bus: Arc<Bus>,
+    cursor: Option<u64>,
+    poll: Arc<Notify>,
+    mut probes: Vec<mpsc::UnboundedSender<i64>>,
+    ended: Option<store::PrEnded>,
+) {
+    let mut subscriber = None;
+    loop {
+        // The sequence grant is a nonblocking read. A lane heartbeat wakes the reader
+        // to drain available ticks, and the scheduler alone determines when jobs run.
+        poll.notified().await;
+        if subscriber.is_none() {
+            match TickSubscriber::sequence(&bus, MAINTENANCE_SCHEDULES, cursor).await {
+                Ok(sub) => subscriber = Some(sub),
+                Err(e) => {
+                    tracing::warn!("opening builder tick stream: {e}");
+                    continue;
+                }
+            }
+        }
+        let sub = subscriber.as_mut().expect("builder tick subscriber opened");
+        if let Err(e) = dispatch_ticks(sub, &bus, &mut probes, ended.as_ref()).await {
+            tracing::warn!("reading builder ticks: {e}");
+        }
     }
 }
 
@@ -663,6 +774,7 @@ async fn lane_loop(
     outer: watch::Receiver<bool>,
     mut handing: watch::Receiver<Handing>,
     mut drain: watch::Receiver<bool>,
+    mut ticks: LaneTicks,
 ) -> Result<(), ServiceError> {
     // One builder takes a label's jobs, before anything is cleaned, connected or fetched:
     // a `flock` on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
@@ -921,9 +1033,9 @@ async fn lane_loop(
             lease.clone(),
         );
         tokio::spawn(async move {
-            let mut beat = 0u32;
             let mut was_ready = false;
             let mut probed = false;
+            let mut probe_tick = None;
             let mut recipes = None;
             let mut recovered = false;
             let mut taken_over = lane.conn.is_none();
@@ -1056,6 +1168,7 @@ async fn lane_loop(
                         tracing::warn!(builder = %lane.label, "retrying Cargo cache cleanup: {e:?}");
                     }
                 }
+                let scheduled_probe = probe_tick.take();
                 if ready {
                     retry_stale(&lane).await;
                     let changed =
@@ -1066,7 +1179,11 @@ async fn lane_loop(
                             }
                             _ => false,
                         };
-                    if changed || !probed || !was_ready || beat.is_multiple_of(PROBE_EVERY) {
+                    if changed
+                        || !probed
+                        || !was_ready
+                        || scheduled_probe.is_some_and(|not_after| UtcClock.now_secs() <= not_after)
+                    {
                         let (ex, configured) = (lane.exec.clone(), settings.toolchains.clone());
                         let required = recipes
                             .as_ref()
@@ -1080,19 +1197,7 @@ async fn lane_loop(
                         }
                     }
                 }
-                if beat.is_multiple_of(VERDICT_SWEEP_EVERY) {
-                    let now = chrono::Utc::now().timestamp();
-                    let age = VERDICT_KEEP_DAYS * 86_400;
-                    match store::verdicts_sweep(&bus, now, age, settings.pr_ended.as_ref()).await {
-                        Ok(0) => {}
-                        Ok(n) => tracing::info!(builder = %lane.label, "{n} gate build keys swept"),
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "sweeping gate build keys: {e}")
-                        }
-                    }
-                }
                 was_ready = ready;
-                beat = beat.wrapping_add(1);
                 lane.refresh_outgoing(false);
                 if lost.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
                     // The record is the new holder's now.
@@ -1110,10 +1215,12 @@ async fn lane_loop(
                 if let Err(e) = res {
                     tracing::warn!(builder = %lane.label, "writing the builder record: {e}");
                 }
+                ticks.poll.notify_one();
                 let mut rx = lane.conn.as_ref().map(|c| c.watch());
                 tokio::select! {
                     _ = tokio::time::sleep(settings.heartbeat) => {}
                     _ = stop.changed() => break,
+                    Some(not_after) = ticks.probes.recv() => probe_tick = Some(not_after),
                     _ = async { match rx.as_mut() { Some(r) => { let _ = r.changed().await; } None => std::future::pending().await } } => {}
                 }
             }
@@ -2186,7 +2293,7 @@ async fn execute_job(
             let mut s = driven.summary;
             s.status = BuildStatus::Queued;
             s.ended_at = None;
-            s.reason = Some("stopped by the builder's shutdown; the job is queued again".into());
+            s.reason = Some(store::SHUTDOWN_REQUEUE.into());
             if lane.awake(bus).await {
                 let _ = store::run_put_claimed(bus, &s, job, seq).await;
             }
@@ -2630,6 +2737,24 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    #[test]
+    fn builder_maintenance_requires_a_matching_fresh_tick() {
+        let clock = hgl_ai_bus::ScriptedClock::new(100);
+        assert_eq!(
+            Maintenance::for_tick(SCHEDULE_BUILDER_SWEEP, 101, &clock),
+            Some(Maintenance::Sweep)
+        );
+        assert_eq!(
+            Maintenance::for_tick(SCHEDULE_BUILDER_PROBE, 100, &clock),
+            Some(Maintenance::Probe { not_after: 100 })
+        );
+        assert_eq!(Maintenance::for_tick("unrelated", 101, &clock), None);
+        clock.advance(2);
+        for schedule in MAINTENANCE_SCHEDULES {
+            assert_eq!(Maintenance::for_tick(schedule, 101, &clock), None);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn remote_takeover_retry_backs_off_up_to_five_minutes() {

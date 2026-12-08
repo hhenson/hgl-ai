@@ -6,17 +6,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
-use hgl_ai_tree::clean::Clean;
 use hgl_ai_tree::stale::{self, human_age, human_bytes};
 use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
 
 use crate::bus::{BusApi, LeaseApi};
 use crate::disk::GB;
-use crate::disk_alert::{AlertState, DiskLevel};
-use crate::lock::FileLock;
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
+use hgl_ai_watchers::host_disk::HostDisk;
 
 impl<B: BusApi> Bridge<B> {
     /// Notes about the host come from the host label (a valid seat name, served by no one).
@@ -71,146 +69,37 @@ impl<B: BusApi> Bridge<B> {
         g
     }
 
-    /// The controller's low-disk alert (hgl-ai#538, PROTO-26 rule 11): per level (ok, low
-    /// below twice `min_free_gb`, critical below it), on every change, again at most every
-    /// [`Options::disk_alert_every`](crate::Options) while a low level holds, and one `ok`
-    /// on recovery.
-    /// It names the largest directories, measured off the heartbeat. The alert is recorded
-    /// ([`crate::disk_alert`]) before it is sent and stays pending until the hub takes it:
-    /// a failed send is tried again at the next beat, a restart sends the same note.
-    ///
-    /// The pass runs off the beat; its handle (`None`: no pass started) lets a test wait for
-    /// exactly that pass.
+    /// Give the host watcher this heartbeat's disk reading.
     pub(crate) fn disk_watch(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        let min = self.cfg.limits.min_free_gb;
-        // No reading, no alert: an unknown is neither low nor clear.
-        let free = self.free_gb().filter(|_| min > 0)?;
-        if self
-            .disk_sending
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return None;
-        }
-        let me = self.clone();
-        Some(tokio::spawn(async move {
-            me.disk_alert_once(free, min).await;
-            me.disk_sending
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-        }))
-    }
-
-    fn disk_alert_state(&self) -> Option<std::sync::MutexGuard<'_, Option<AlertState>>> {
-        let mut st = lock(&self.disk_alert);
-        if st.is_none() {
-            let data = match self.cfg.data_dir() {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("disk alert state: {e}");
-                    return None;
-                }
-            };
-            *st = Some(AlertState::load(
-                data.join("bridge").join("disk-alert.json"),
-            ));
-        }
-        Some(st)
-    }
-
-    async fn disk_alert_once(&self, free: u64, min: u64) {
-        let now = chrono::Utc::now();
-        let level = crate::disk_alert::level(free, min);
-        let pending = {
-            let Some(mut guard) = self.disk_alert_state() else {
-                return;
-            };
-            let st = guard.as_mut().expect("loaded");
-            // A write that failed before (rule 12): tried again, whatever the level.
-            if st.dirty {
-                st.save();
-            }
-            match &st.pending {
-                Some(p) => Some(p.note.clone()),
-                None if st.due(level, now.timestamp(), self.opts.disk_alert_every) => None,
-                None => return,
-            }
+        let host = HostDisk {
+            free_gb: self.free_gb(),
+            min_free_gb: self.cfg.limits.min_free_gb,
+            target_budget_gb: self.cfg.limits.target_budget_gb,
+            alert_every: self.opts.disk_alert_every,
+            work_root: self.trees.layout().root().to_path_buf(),
+            build_dir: crate::reclaim::BUILD_DIR,
+            journal: self
+                .cfg
+                .data_dir()
+                .map(|d| d.join("bridge/disk-alert.json")),
+            host: self.cfg.host.clone(),
+            sender: self.host_seat(),
+            controller: self.cfg.controller(),
         };
-        let note = match pending {
-            Some(n) => n,
-            None => {
-                let body = self.disk_alert_body(level, free, min).await;
-                let to = match self.cfg.controller() {
-                    Ok(s) => s,
-                    Err(e) => return tracing::warn!("disk alert not sent: {e}"),
-                };
-                let mut n = Note::new(self.host_seat(), to, Kind::Note, body);
-                n.created_at = hgl_ai_proto::utc_stamp(now);
-                let Some(mut guard) = self.disk_alert_state() else {
-                    return;
-                };
-                let st = guard.as_mut().expect("loaded");
-                st.pending = Some(crate::disk_alert::Pending {
-                    level,
-                    note: n.clone(),
-                });
-                // Recorded first: a stop before the send leaves it to send.
-                st.save();
-                n
-            }
-        };
-        match self.bus.send(&note).await {
-            Ok(()) => {
-                let Some(mut guard) = self.disk_alert_state() else {
-                    return;
-                };
-                let st = guard.as_mut().expect("loaded");
-                if st.pending.as_ref().is_some_and(|p| p.note == note) {
-                    st.delivered(now.timestamp());
-                    st.save();
-                }
-            }
-            Err(e) => {
-                tracing::warn!("disk alert to the controller: {e}; tried again at the next beat")
-            }
-        }
-    }
-
-    async fn disk_alert_body(&self, level: Option<DiskLevel>, free: u64, min: u64) -> String {
-        let host = &self.cfg.host;
-        let Some(l) = level else {
-            return format!(
-                "[bridge] {host}: disk clear, {free} GB free under work_root (min_free_gb {min})."
-            );
-        };
-        let root = self.trees.layout().root().to_path_buf();
-        let budget_gb = self.cfg.limits.target_budget_gb;
-        let budget = budget_gb.saturating_mul(crate::disk::GB);
-        let (largest, over_budget) = tokio::task::spawn_blocking(move || {
-            (
-                crate::disk_alert::largest(&root, crate::disk_alert::LARGEST),
-                crate::disk_alert::over_budget(&root, budget, crate::disk_alert::LARGEST),
-            )
-        })
-        .await
-        .unwrap_or_default();
-        let what = match l {
-            DiskLevel::Critical => format!(
-                "disk critical, {free} GB free under work_root, under min_free_gb {min}: no new tree until it clears"
-            ),
-            DiskLevel::Low => {
-                format!("disk low, {free} GB free under work_root, under twice min_free_gb {min}")
-            }
-        };
-        format!(
-            "[bridge] {host}: {what}. Largest under work_root: {}. Build output over {budget_gb} GB: {}. (hgl-ai#538)",
-            crate::disk_alert::render_largest(&largest),
-            crate::disk_alert::render_largest(&over_budget)
+        let bridge = Arc::clone(self);
+        self.disk_alert.observe(
+            host,
+            move |note| async move { bridge.bus.send(&note).await },
         )
     }
 
     /// Write this bridge's heartbeat with the seats it serves now (§9).
     pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
-        let upgrading = matches!(*control.borrow(), RunState::Handover(_));
-        if let Err(e) = self.write_presence(upgrading, PowerEvent::Heartbeat).await {
+        let state = *control.borrow();
+        if let Err(e) = self
+            .write_presence(Some(state), PowerEvent::Heartbeat)
+            .await
+        {
             tracing::warn!("heartbeat: {e}");
         }
     }
@@ -224,15 +113,24 @@ impl<B: BusApi> Bridge<B> {
 
     /// The platform hook quiesces children before Sleep and resumes only on Awake.
     pub async fn power_event(&self, event: PowerEvent) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
-        self.write_presence(false, event).await
+        self.write_presence(None, event).await
     }
 
     async fn write_presence(
         &self,
-        upgrading: bool,
+        state: Option<RunState>,
         event: PowerEvent,
     ) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
-        let _heartbeat = self.heartbeat.lock().await;
+        let mut drain = self.heartbeat.lock().await;
+        let updated_at = hgl_ai_proto::utc_now_stamp();
+        match state {
+            Some(RunState::Serving) => *drain = None,
+            Some(state) => {
+                let (_, upgrading) = drain.get_or_insert_with(|| (updated_at.clone(), false));
+                *upgrading = matches!(state, RunState::Handover(_));
+            }
+            None => {}
+        }
         let seats: Vec<SeatRecord> = {
             let served = lock(&self.served);
             served
@@ -261,14 +159,15 @@ impl<B: BusApi> Bridge<B> {
             bridge: Some(BridgeInstance {
                 id: self.instance.clone(),
                 pid: std::process::id(),
-                upgrading,
+                upgrading: drain.as_ref().is_some_and(|(_, upgrading)| *upgrading),
+                draining_since: drain.as_ref().map(|(since, _)| since.clone()),
             }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
             work_root_free_gb: free.unwrap_or(0),
             min_free_gb: Some(self.cfg.limits.min_free_gb),
             free_measured: free.is_some(),
-            updated_at: hgl_ai_proto::utc_now_stamp(),
+            updated_at,
             accounts_capable: true,
         };
         let publish = async {
@@ -423,10 +322,13 @@ impl<B: BusApi> Bridge<B> {
             let list = trees.list()?;
             let records: Vec<_> = list.iter().map(|t| t.record.clone()).collect();
             let is_closed = |repo: &str, issue, pr| {
-                if stopped.as_ref().is_some_and(|stop| *stop.borrow()) {
-                    return None;
-                }
-                closed.is_closed(repo, issue, pr)
+                crate::roles::cleanup::issue_closed(
+                    closed.as_ref(),
+                    stopped.as_ref(),
+                    repo,
+                    issue,
+                    pr,
+                )
             };
             let stale = stale::stale(&records, chrono::Utc::now(), after, &is_closed);
             let used = hgl_ai_tree::dir_size(trees.layout().root());
@@ -533,108 +435,6 @@ impl<B: BusApi> Bridge<B> {
             self.remove_clean(&list, &mut body).await;
         }
         self.tell(&self.host_seat(), Kind::Note, None, body).await;
-    }
-
-    /// The clean-only removal (hgl-ai#538, PROTO-25): each listed tree of a seat this bridge
-    /// serves, judged and removed under its turn lock, taken as it is
-    /// ([`FileLock::existing_turn`]) and held by the blocking jobs themselves until the
-    /// directory is gone; [`hgl_ai_tree::Trees::remove_if_clean`] decides. A directory whose
-    /// clean removal stopped (its record in place of `task.json`) is resumed through the same
-    /// gates ([`hgl_ai_tree::Trees::resume_clean`]). Only once the checkout is gone is the
-    /// tree deregistered, and only while the registry holds its record; then the directory
-    /// goes ([`hgl_ai_tree::Trees::finish_removal`]). Any lock or read failure keeps it.
-    pub(crate) async fn remove_clean(&self, list: &[hgl_ai_tree::LocalTree], body: &mut String) {
-        let served: Vec<Seat> = lock(&self.served).keys().cloned().collect();
-        let (mut removed, mut kept) = (Vec::new(), Vec::new());
-        for t in list.iter().filter(|t| served.contains(&t.record.seat)) {
-            let key = t.record.key();
-            let stopped = t.file.is_none();
-            if stopped
-                && std::fs::symlink_metadata(t.dir.join(hgl_ai_tree::clean::CLEANING_FILE)).is_err()
-            {
-                continue;
-            }
-            let guard = match FileLock::existing_turn(&t.dir.join(crate::lock::TURN_LOCK)) {
-                Ok(Some(g)) => g,
-                Ok(None) => continue,
-                Err(e) => {
-                    kept.push(format!("- {key}: turn lock: {e}"));
-                    continue;
-                }
-            };
-            let (trees, pr, dir, listed) = (
-                self.trees.clone(),
-                self.deps.pr.clone(),
-                t.dir.clone(),
-                t.file.clone(),
-            );
-            // The guard moves into the job: a cancelled report cannot release it while the
-            // removal runs.
-            let res = tokio::task::spawn_blocking(move || {
-                let r = match &listed {
-                    Some(l) => trees.remove_if_clean(&dir, l, pr.as_ref()),
-                    None => trees.resume_clean(&dir, pr.as_ref()),
-                };
-                (guard, r)
-            })
-            .await;
-            let (guard, rm, record) = match res {
-                Ok((g, Ok(Clean::Removed(rm, record)))) => (g, rm, record),
-                Ok((_, Ok(Clean::Kept(why)))) => {
-                    kept.push(format!("- {key}: {why}"));
-                    continue;
-                }
-                Ok((_, Err(e))) => {
-                    kept.push(format!("- {key}: {e}"));
-                    continue;
-                }
-                Err(e) => {
-                    kept.push(format!("- {key}: {e}"));
-                    continue;
-                }
-            };
-            // The record removed is this directory's own (its key the listed one).
-            let rec = self.trees.record(&t.dir, &record, 0);
-            if rec.key() != key {
-                kept.push(format!("- {key}: removed; its record names {}", rec.key()));
-                continue;
-            }
-            // Deregistered only while the registry holds this tree's record: a tree made
-            // anew at the key keeps its own. A failure leaves the record and the directory
-            // for the next pass.
-            let _reg = self.registry_lock(&key).await;
-            let _file_lock =
-                match crate::lock::FileLock::registry(self.trees.layout().root(), &key).await {
-                    Ok(held) => held,
-                    Err(e) => {
-                        kept.push(format!("- {key}: removed; locking its registry entry: {e}"));
-                        continue;
-                    }
-                };
-            if let Err(e) = self.bus.tree_del_of(&rec).await {
-                kept.push(format!("- {key}: removed; still registered: {e}"));
-                continue;
-            }
-            let (trees, dir) = (self.trees.clone(), t.dir.clone());
-            let res = tokio::task::spawn_blocking(move || {
-                let r = trees.finish_removal(&dir, &record);
-                drop(guard);
-                r
-            })
-            .await;
-            match res {
-                Ok(Ok(None)) => removed.push(format!("- {key} ({})", human_bytes(rm.freed_bytes))),
-                Ok(Ok(Some(why))) => kept.push(format!("- {key}: removed; {why}")),
-                Ok(Err(e)) => kept.push(format!("- {key}: finishing the removal: {e}")),
-                Err(e) => kept.push(format!("- {key}: finishing the removal: {e}")),
-            }
-        }
-        if !removed.is_empty() {
-            let _ = writeln!(body, "Removed, merged and clean:\n{}", removed.join("\n"));
-        }
-        if !kept.is_empty() {
-            let _ = writeln!(body, "Kept:\n{}", kept.join("\n"));
-        }
     }
 }
 

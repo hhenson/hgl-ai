@@ -2926,6 +2926,99 @@ fn set_branch_re_points_a_clean_pushed_checkout_and_refuses_the_rest() {
         .unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn detached_recovery_verifies_the_verdict_and_rolls_back_ref_failures() {
+    let e = env();
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let branch = c.file.branch.as_deref().unwrap();
+    let src = c.dir.join("src");
+    let pushed = commit(&e.git, &src, "target", "target", "task head");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    e.git.run(&src, ["switch", "--detach", "HEAD^"]).unwrap();
+    let other = commit(&e.git, &src, "other", "keep", "other task");
+    e.git
+        .run(&src, ["push", "origin", "HEAD:refs/heads/other"])
+        .unwrap();
+    e.git.run(&src, ["branch", "-f", branch, &other]).unwrap();
+    let check_preserved = || {
+        assert_eq!(head(&e, &src), other);
+        assert_eq!(
+            e.git
+                .output(&src, ["symbolic-ref", "-q", "HEAD"])
+                .unwrap()
+                .code,
+            Some(1)
+        );
+        assert_eq!(
+            e.git
+                .run(&src, ["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim(),
+            other
+        );
+        assert_eq!(status(&e, &src), "");
+        assert_eq!(std::fs::read_to_string(src.join("other")).unwrap(), "keep");
+        assert!(!src.join("target").exists());
+        assert_eq!(read_task(&c.dir).unwrap(), c.file);
+    };
+    let verdict = |head: &str| Create::PullRequest {
+        branch: branch.to_string(),
+        verdict_heads: vec![head.to_string()],
+        base: None,
+    };
+    assert!(
+        e.trees
+            .create(&seat("w1"), &task(231), &verdict(&other))
+            .is_err()
+    );
+    check_preserved();
+    let (faulty, marker) = faulty_trees(&e);
+    for command in [
+        "ls-remote",
+        "fetch",
+        "show-ref",
+        "rev-list",
+        "read-tree",
+        "update-ref",
+    ] {
+        std::fs::write(&marker, command).unwrap();
+        assert!(
+            matches!(
+                faulty.refresh_branch(&c.dir, &c.file).unwrap(),
+                Refresh::Blocked { .. }
+            ),
+            "{command}"
+        );
+        check_preserved();
+    }
+    // Git refuses the final attachment after the local branch and index moved.
+    let lock = git_dir(&src).unwrap().join("HEAD.lock");
+    std::fs::write(&lock, "").unwrap();
+    assert!(matches!(
+        e.trees.refresh_branch(&c.dir, &c.file).unwrap(),
+        Refresh::Blocked { .. }
+    ));
+    std::fs::remove_file(lock).unwrap();
+    check_preserved();
+    let resumed = e
+        .trees
+        .create(&seat("w1"), &task(231), &verdict(&pushed))
+        .unwrap();
+    assert_eq!(resumed.pushed_pr_head.as_deref(), Some(pushed.as_str()));
+    assert_eq!(head(&e, &src), pushed);
+    assert_eq!(
+        e.git
+            .run(&src, ["symbolic-ref", "--short", "HEAD"])
+            .unwrap()
+            .trim(),
+        branch
+    );
+}
+
 #[test]
 fn adoption_retries_after_interrupted_task_record_write() {
     let e = env();

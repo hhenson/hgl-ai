@@ -87,7 +87,7 @@ pub(super) fn handover_timeout(s: &str) -> Result<Duration, String> {
 pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
-        Cmd::Status => super::state::hosts(ctx).await,
+        Cmd::Status => super::state::bridge_status(ctx).await,
         Cmd::Handover { dry_run } => handover(ctx, dry_run),
     }
 }
@@ -355,18 +355,19 @@ async fn serve_seats(
                 logged_idle = true;
             }
             let only = a.seats.clone();
-            match wait_for_seats(
-                &config_path,
-                config_id,
-                CONFIG_POLL,
-                || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired(),
-                |path| config_has_work(path, &only),
-                &mut hup,
-                &mut replaced,
-                shutdown_signal(),
-                &mut successor,
-            )
-            .await
+            match bridge
+                .idle_until(wait_for_seats(
+                    &config_path,
+                    config_id,
+                    CONFIG_POLL,
+                    || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired(),
+                    |path| config_has_work(path, &only),
+                    &mut hup,
+                    &mut replaced,
+                    shutdown_signal(),
+                    &mut successor,
+                ))
+                .await?
             {
                 IdleOutcome::Reload => continue,
                 IdleOutcome::Exit(code) => return Ok(code),
@@ -375,7 +376,7 @@ async fn serve_seats(
         let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
         // A pre-A/B LaunchDaemon is still restarted by launchd after a drain.
         let (control, restart) = spawn_control(timeout, hup, replaced, successor, legacy_launchd);
-        bridge.run(&a.seats, control).await?;
+        bridge.run_reloading(&a.seats, control, config_id).await?;
         return Ok(if legacy_retired() {
             EXIT_OK
         } else {
