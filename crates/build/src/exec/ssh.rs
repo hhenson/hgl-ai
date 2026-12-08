@@ -120,10 +120,12 @@ impl Dialect {
             s.push(' ');
             s.push_str(&self.quote(a));
         }
-        if self == Dialect::PowerShell {
-            s.push_str("\nexit $LASTEXITCODE");
+        match self {
+            Dialect::PowerShell => {
+                format!("$env:GIT_TERMINAL_PROMPT = '0'\n{s}\nexit $LASTEXITCODE")
+            }
+            Dialect::Posix => s,
         }
-        s
     }
 
     /// A step: print the shell's process id first (the tree to kill), set the
@@ -2888,7 +2890,7 @@ mod tests {
         assert_eq!(d.kill_tree(42), "taskkill /T /F /PID 42");
         assert_eq!(
             d.git("C:/w/clones/x", &["fetch", "origin"]),
-            "git -C 'C:/w/clones/x' 'fetch' 'origin'\nexit $LASTEXITCODE"
+            "$env:GIT_TERMINAL_PROMPT = '0'\ngit -C 'C:/w/clones/x' 'fetch' 'origin'\nexit $LASTEXITCODE"
         );
         assert!(d.command(&"x".repeat(MAX_COMMAND)).is_err());
     }

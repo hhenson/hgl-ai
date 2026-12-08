@@ -364,6 +364,43 @@ pub fn job_dir(root: &str, id: &str) -> String {
     format!("{root}/jobs/{id}")
 }
 
+/// Require Git to report the commit it resolved. An empty successful exit is
+/// insufficient to establish that a remote fetch or worktree has the object.
+fn resolve_commit(h: &dyn HostOps, cwd: &str, rev: &str) -> Result<Option<String>, HostError> {
+    let out = h.git(
+        cwd,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )?;
+    let sha = out.stdout.trim_start_matches('\u{feff}').trim();
+    Ok((out.ok && hgl_ai_proto::check_head(sha).is_ok()).then(|| sha.to_owned()))
+}
+
+fn fetch_checkout(h: &dyn HostOps, clone: &str, repo: &str, args: &[&str]) -> Result<(), Prep> {
+    let out = h.git(clone, args)?;
+    if out.ok {
+        return Ok(());
+    }
+    let detail = out
+        .stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("no message");
+    let status = out
+        .code
+        .map_or_else(|| "no exit code".into(), |code| format!("exit {code}"));
+    let detail = hgl_ai_proto::redact::single_line(detail, 220);
+    Err(Prep::NotRun(format!(
+        "fetching {repo} ({status}): {detail}"
+    )))
+}
+
 /// Reconstruct the coordinator's clean merges using only commits from origin.
 fn project_base(
     h: &dyn HostOps,
@@ -456,19 +493,9 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             first_line(&set.stderr)
         )));
     }
-    let f = h.git(&clone, &["fetch", "--quiet", "origin"])?;
-    if !f.ok {
-        return Err(Prep::NotRun(format!(
-            "fetching {}: {}",
-            c.repo,
-            first_line(&f.stderr)
-        )));
-    }
+    fetch_checkout(h, &clone, &c.repo, &["fetch", "--quiet", "origin"])?;
     let has = |rev: &str| -> Result<bool, HostError> {
-        Ok(
-            h.git(&clone, &["cat-file", "-e", &format!("{rev}^{{commit}}")])?
-                .ok,
-        )
+        Ok(resolve_commit(h, &clone, rev)?.as_deref() == Some(rev))
     };
     if !has(&c.head)?
         && let Some(source) = &c.worktree
@@ -480,13 +507,14 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
         h.git(&clone, &["fetch", "--quiet", "origin", &r])?;
     }
     if !has(&c.head)? {
-        h.git(&clone, &["fetch", "--quiet", "origin", &c.head])?;
-    }
-    if !has(&c.head)? {
-        return Err(Prep::NotRun(format!(
-            "head {} is not on origin; push it first",
-            &c.head[..c.head.len().min(12)]
-        )));
+        fetch_checkout(h, &clone, &c.repo, &["fetch", "--quiet", "origin", &c.head])?;
+        if !has(&c.head)? {
+            return Err(Prep::NotRun(format!(
+                "head {} is missing from the {} clone after fetch",
+                &c.head[..c.head.len().min(12)],
+                c.repo
+            )));
+        }
     }
     let start = match &c.base {
         None => c.head.clone(),
@@ -494,26 +522,17 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             // A predecessor branch can move between dispatch and checkout.
             for sha in &c.train_base {
                 if !has(sha)? {
-                    h.git(&clone, &["fetch", "--quiet", "origin", sha])?;
+                    fetch_checkout(h, &clone, &c.repo, &["fetch", "--quiet", "origin", sha])?;
                 }
             }
             project_base(h, &clone, &c.train_base, b)?
         }
         Some(b) => {
             let remote = format!("refs/remotes/origin/{b}");
-            let o = h.git(
-                &clone,
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    &format!("{remote}^{{commit}}"),
-                ],
-            )?;
-            if o.ok {
-                o.stdout.trim().to_string()
-            } else if has(b)? {
-                b.clone()
+            if let Some(sha) = resolve_commit(h, &clone, &remote)? {
+                sha
+            } else if let Some(sha) = resolve_commit(h, &clone, b)? {
+                sha
             } else {
                 return Err(Prep::NotRun(format!(
                     "base {b:?} is neither a branch of origin nor a commit"
@@ -557,6 +576,16 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
                 first_line(&add.stderr)
             )));
         }
+    }
+    let checked_out = resolve_commit(h, &src, "HEAD");
+    if !matches!(&checked_out, Ok(Some(sha)) if sha == &start) {
+        let _ = remove_job_locked(h, &ws);
+        checked_out?;
+        return Err(Prep::NotRun(format!(
+            "the {} worktree did not resolve to {} after checkout",
+            c.repo,
+            &start[..start.len().min(12)]
+        )));
     }
     if c.base.is_some() {
         let msg = format!(
@@ -620,9 +649,7 @@ fn fetch_worktree(h: &dyn HostOps, clone: &str, source: &str, head: &str) -> Res
             head,
         ],
     )?;
-    let has = h
-        .git(clone, &["cat-file", "-e", &format!("{head}^{{commit}}")])?
-        .ok;
+    let has = resolve_commit(h, clone, head)?.as_deref() == Some(head);
     if !o.ok || !has {
         return Err(Prep::NotRun(format!(
             "worktree commit {} is not in its source: {}",
@@ -661,12 +688,10 @@ fn update_in_place(
     if !h.exists(&dot_git)? {
         return Ok(false);
     }
-    let head = h.git(src, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
-    let head = head.stdout.trim();
-    if hgl_ai_proto::check_head(head).is_err() {
+    let Some(head) = resolve_commit(h, src, "HEAD")? else {
         return Ok(false);
-    }
-    for commit in std::iter::once(head).chain(next.iter().copied()) {
+    };
+    for commit in std::iter::once(head.as_str()).chain(next.iter().copied()) {
         let modules = format!("{commit}:.gitmodules");
         if h.git(clone, &["cat-file", "-e", &modules])?.ok {
             return Ok(false);

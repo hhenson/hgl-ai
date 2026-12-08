@@ -176,6 +176,75 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// A proxy must fail in prepare when fetch fails, or when Git claims success
+/// without resolving the requested commit.
+#[test]
+fn remote_checkout_refuses_failed_or_empty_fetches() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let w = World::new();
+    let marker = w.root.join("fetch-failure");
+    let ssh = w.root.join("ssh-fetch");
+    let posix = Dialect::Posix;
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+case "$*" in
+  *git*fetch*origin*)
+    if [ -f {} ]; then
+      echo "SSH warning" >&2
+      echo "fatal: authentication required" >&2
+      exit 128
+    fi
+    exit 0 ;;
+  *git*rev-parse*--verify*|*git*cat-file*-e*)
+    exit 0 ;;
+esac
+exec {} "$@"
+"#,
+            posix.quote(marker.to_str().unwrap()),
+            posix.quote(fake_ssh().to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let conn = Conn::direct(
+        "win1",
+        w.state.to_str().unwrap(),
+        ssh,
+        &w.socket_path,
+        posix,
+    )
+    .unwrap();
+    conn.connect().unwrap();
+    let ex = Ssh::new(
+        Platform::Windows,
+        posix,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    );
+    let checkout = w.checkout("20261208-120000-aaaaaa");
+    std::fs::write(&marker, "").unwrap();
+    assert_eq!(
+        ex.prepare(&checkout),
+        Err(Prep::NotRun(
+            "fetching demo (exit 128): fatal: authentication required".into()
+        ))
+    );
+    std::fs::remove_file(marker).unwrap();
+    assert_eq!(
+        ex.prepare(&checkout),
+        Err(Prep::NotRun(format!(
+            "head {} is missing from the demo clone after fetch",
+            &w.head[..12]
+        )))
+    );
+    assert!(w.jobs().is_empty());
+    conn.close();
+}
+
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
         cargo: None,
