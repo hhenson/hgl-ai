@@ -346,6 +346,12 @@ pub struct Out {
 /// Held while git works on a shared clone; released when dropped.
 pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
 
+#[derive(Default)]
+pub(crate) struct CheckoutSource {
+    base: Option<String>,
+    submodules: Option<ssh::ProxySubmodules>,
+}
+
 /// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
 pub(crate) trait HostOps: Executor {
     /// The directory of the shared clones under `root`.
@@ -364,6 +370,19 @@ pub(crate) trait HostOps: Executor {
     fn is_dir(&self, path: &str) -> Result<bool, HostError>;
     fn mkdirs(&self, path: &str) -> Result<(), HostError>;
     fn remove(&self, path: &str) -> Result<(), HostError>;
+    /// Make the requested origin objects available in the bare checkout. A
+    /// staged source returns the resolved base of a non-train merge.
+    fn fetch_source(&self, clone: &str, _job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
+        fetch_origin(self, clone, c)?;
+        Ok(CheckoutSource::default())
+    }
+    fn prepare_submodules(
+        &self,
+        ws: &Workspace,
+        _source: Option<ssh::ProxySubmodules>,
+    ) -> Result<(), Prep> {
+        prepare_submodules(self, ws)
+    }
     /// Check a worktree job's host-local `source` and return what git is handed to read the
     /// commit object from. Only a local executor has one.
     fn worktree_source(&self, _source: &str) -> Result<String, HostError> {
@@ -430,7 +449,11 @@ pub fn job_dir(root: &str, id: &str) -> String {
 
 /// Require Git to report the commit it resolved. An empty successful exit is
 /// insufficient to establish that a remote fetch or worktree has the object.
-fn resolve_commit(h: &dyn HostOps, cwd: &str, rev: &str) -> Result<Option<String>, HostError> {
+fn resolve_commit(
+    h: &(impl Executor + ?Sized),
+    cwd: &str,
+    rev: &str,
+) -> Result<Option<String>, HostError> {
     let out = h.git(
         cwd,
         &[
@@ -445,7 +468,23 @@ fn resolve_commit(h: &dyn HostOps, cwd: &str, rev: &str) -> Result<Option<String
     Ok((out.ok && hgl_ai_proto::check_head(sha).is_ok()).then(|| sha.to_owned()))
 }
 
-fn fetch_checkout(h: &dyn HostOps, clone: &str, repo: &str, args: &[&str]) -> Result<(), Prep> {
+fn resolve_origin_base(h: &dyn HostOps, clone: &str, base: &str) -> Result<String, Prep> {
+    if let Some(sha) = resolve_commit(h, clone, &format!("refs/remotes/origin/{base}"))? {
+        return Ok(sha);
+    }
+    resolve_commit(h, clone, base)?.ok_or_else(|| {
+        Prep::NotRun(format!(
+            "base {base:?} is neither a branch of origin nor a commit"
+        ))
+    })
+}
+
+fn fetch_checkout(
+    h: &(impl HostOps + ?Sized),
+    clone: &str,
+    repo: &str,
+    args: &[&str],
+) -> Result<(), Prep> {
     let out = h.git(clone, args)?;
     if out.ok {
         return Ok(());
@@ -463,6 +502,56 @@ fn fetch_checkout(h: &dyn HostOps, clone: &str, repo: &str, args: &[&str]) -> Re
     Err(Prep::NotRun(format!(
         "fetching {repo} ({status}): {detail}"
     )))
+}
+
+/// Fetch through the host's configured Git transport, including PR and train pins.
+fn fetch_origin(h: &(impl HostOps + ?Sized), clone: &str, c: &Checkout) -> Result<(), Prep> {
+    let origin = h.git(clone, &["remote", "get-url", "origin"])?;
+    let set = if origin.ok && origin.stdout.trim() == c.url {
+        Out {
+            ok: true,
+            ..Out::default()
+        }
+    } else if origin.ok {
+        h.git(clone, &["remote", "set-url", "origin", &c.url])?
+    } else {
+        h.git(clone, &["remote", "add", "origin", &c.url])?
+    };
+    if !set.ok {
+        return Err(Prep::NotRun(format!(
+            "git remote: {}",
+            first_line(&set.stderr)
+        )));
+    }
+    fetch_checkout(h, clone, &c.repo, &["fetch", "--quiet", "origin"])?;
+    let has = |rev: &str| -> Result<bool, HostError> {
+        Ok(resolve_commit(h, clone, rev)?.as_deref() == Some(rev))
+    };
+    if !has(&c.head)?
+        && let Some(source) = &c.worktree
+    {
+        fetch_worktree(h, clone, source, &c.head)?;
+    }
+    if !has(&c.head)? && c.issue > 0 {
+        let r = format!("+refs/pull/{0}/head:refs/remotes/origin/pr/{0}", c.issue);
+        h.git(clone, &["fetch", "--quiet", "origin", &r])?;
+    }
+    if !has(&c.head)? {
+        fetch_checkout(h, clone, &c.repo, &["fetch", "--quiet", "origin", &c.head])?;
+        if !has(&c.head)? {
+            return Err(Prep::NotRun(format!(
+                "head {} is missing from the {} clone after fetch",
+                &c.head[..c.head.len().min(12)],
+                c.repo
+            )));
+        }
+    }
+    for sha in &c.train_base {
+        if !has(sha)? {
+            fetch_checkout(h, clone, &c.repo, &["fetch", "--quiet", "origin", sha])?;
+        }
+    }
+    Ok(())
 }
 
 /// Reconstruct the coordinator's clean merges using only commits from origin.
@@ -540,69 +629,40 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             c.repo
         )));
     }
-    let origin = h.git(&clone, &["remote", "get-url", "origin"])?;
-    let set = if origin.ok && origin.stdout.trim() == c.url {
-        Out {
-            ok: true,
-            ..Out::default()
-        }
-    } else if origin.ok {
-        h.git(&clone, &["remote", "set-url", "origin", &c.url])?
-    } else {
-        h.git(&clone, &["remote", "add", "origin", &c.url])?
-    };
-    if !set.ok {
+    let CheckoutSource {
+        base: staged_base,
+        submodules,
+    } = h.fetch_source(&clone, &job, c)?;
+    if resolve_commit(h, &clone, &c.head)?.as_deref() != Some(c.head.as_str()) {
         return Err(Prep::NotRun(format!(
-            "git remote: {}",
-            first_line(&set.stderr)
+            "head {} is missing from the {} clone after fetch",
+            &c.head[..c.head.len().min(12)],
+            c.repo
         )));
-    }
-    fetch_checkout(h, &clone, &c.repo, &["fetch", "--quiet", "origin"])?;
-    let has = |rev: &str| -> Result<bool, HostError> {
-        Ok(resolve_commit(h, &clone, rev)?.as_deref() == Some(rev))
-    };
-    if !has(&c.head)?
-        && let Some(source) = &c.worktree
-    {
-        fetch_worktree(h, &clone, source, &c.head)?;
-    }
-    if !has(&c.head)? && c.issue > 0 {
-        let r = format!("+refs/pull/{0}/head:refs/remotes/origin/pr/{0}", c.issue);
-        h.git(&clone, &["fetch", "--quiet", "origin", &r])?;
-    }
-    if !has(&c.head)? {
-        fetch_checkout(h, &clone, &c.repo, &["fetch", "--quiet", "origin", &c.head])?;
-        if !has(&c.head)? {
-            return Err(Prep::NotRun(format!(
-                "head {} is missing from the {} clone after fetch",
-                &c.head[..c.head.len().min(12)],
-                c.repo
-            )));
-        }
     }
     let start = match &c.base {
         None => c.head.clone(),
         Some(b) if !c.train_base.is_empty() => {
-            // A predecessor branch can move between dispatch and checkout.
             for sha in &c.train_base {
-                if !has(sha)? {
-                    fetch_checkout(h, &clone, &c.repo, &["fetch", "--quiet", "origin", sha])?;
+                if resolve_commit(h, &clone, sha)?.as_deref() != Some(sha.as_str()) {
+                    return Err(Prep::NotRun(
+                        "a projected train commit is missing after fetch".into(),
+                    ));
                 }
             }
             project_base(h, &clone, &c.train_base, b)?
         }
-        Some(b) => {
-            let remote = format!("refs/remotes/origin/{b}");
-            if let Some(sha) = resolve_commit(h, &clone, &remote)? {
+        Some(b) => match staged_base {
+            Some(sha) => {
+                if resolve_commit(h, &clone, &sha)?.as_deref() != Some(sha.as_str()) {
+                    return Err(Prep::NotRun(
+                        "the staged base commit is missing after fetch".into(),
+                    ));
+                }
                 sha
-            } else if let Some(sha) = resolve_commit(h, &clone, b)? {
-                sha
-            } else {
-                return Err(Prep::NotRun(format!(
-                    "base {b:?} is neither a branch of origin nor a commit"
-                )));
             }
-        }
+            None => resolve_origin_base(h, &clone, b)?,
+        },
     };
     let ws = Workspace {
         src: src.clone(),
@@ -671,20 +731,27 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             )));
         }
     }
-    if h.exists(&format!("{src}/.gitmodules"))? {
+    if let Err(e) = h.prepare_submodules(&ws, submodules) {
+        let _ = remove_job_locked(h, &ws);
+        return Err(e);
+    }
+    Ok(ws)
+}
+
+fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(), Prep> {
+    if h.exists(&format!("{}/.gitmodules", ws.src))? {
         let s = h.git(
-            &src,
+            &ws.src,
             &["submodule", "update", "--init", "--recursive", "--quiet"],
         )?;
         if !s.ok {
-            let _ = remove_job_locked(h, &ws);
             return Err(Prep::NotRun(format!(
                 "submodules: {}",
                 first_line(&s.stderr)
             )));
         }
     }
-    Ok(ws)
+    Ok(())
 }
 
 /// Fetch the worktree job's commit object `head` into the shared `clone` from the host-local
@@ -695,7 +762,12 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
 /// another OS user needs only read access to the source, a git directory or a bundle: the
 /// fetch runs `upload-pack`, which does not apply the ownership check of `safe.directory`
 /// (tested with a simulated foreign owner).
-fn fetch_worktree(h: &dyn HostOps, clone: &str, source: &str, head: &str) -> Result<(), Prep> {
+fn fetch_worktree(
+    h: &(impl HostOps + ?Sized),
+    clone: &str,
+    source: &str,
+    head: &str,
+) -> Result<(), Prep> {
     let path = h.worktree_source(source)?;
     let o = h.git(
         clone,
