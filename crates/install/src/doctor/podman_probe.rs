@@ -11,7 +11,7 @@
 //! - A recipe step's identity (`step`, under `hgl-builder-step`): uid and gid 1000 with no
 //!   supplementary groups, and the hub credential denied.
 //! - Both: no token file of an agent, forge or cloud CLI in the home directory or in
-//!   `/var/lib/hgl-ai`, and no container engine socket.
+//!   the service user's home, and no container engine socket.
 
 use std::ffi::OsString;
 use std::io;
