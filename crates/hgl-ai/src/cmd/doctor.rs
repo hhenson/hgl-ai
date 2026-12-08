@@ -13,7 +13,7 @@ pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
     let mut checks = if podman {
         doctor::podman_checks(&sys)
     } else {
-        doctor::run_with(&sys, &BusHub, Some(&PortFiles)).await
+        doctor::run_with(&sys, &BusHub, Some(&PortFiles::new())).await
     };
     if !podman {
         checks.extend(builder_tool_preflight(ctx).await);
@@ -153,9 +153,38 @@ async fn release_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
     checks
 }
 
-/// Recipe sources read through the forge port (#839): each repository on the forge its
-/// `[forge]` profile resolves to, with the credentials the coordinator reads it with.
-pub(crate) struct PortFiles;
+/// The tick, builds and the post-land hook can share working Forge profiles before
+/// their main configuration is switched over (#1406).
+pub(super) fn recipe_source_config() -> anyhow::Result<Option<Config>> {
+    let Some(path) = std::env::var_os("HGL_AI_RECIPE_SOURCE_CONFIG") else {
+        return Ok(None);
+    };
+    let cfg = Config::load(std::path::Path::new(&path))?;
+    anyhow::ensure!(
+        cfg.forge.is_some(),
+        "HGL_AI_RECIPE_SOURCE_CONFIG must name a configuration with [forge] profiles"
+    );
+    Ok(Some(cfg))
+}
+
+pub(super) fn recipe_source_client(
+    cfg: &Config,
+    repo: &str,
+) -> anyhow::Result<(hgl_ai_gh::Settings, hgl_ai_gh::exec::GhCli)> {
+    cfg.resolve_forge_repo(repo)?;
+    let settings = hgl_ai_gh::Settings::from_config(cfg)?;
+    let gh = super::gh::repo_gh(cfg, &settings, repo, GhLaunch::Unattended)?;
+    Ok((settings, gh))
+}
+
+/// Recipes read through the forge port using the working repository's profile and token.
+pub(crate) struct PortFiles(anyhow::Result<Option<Config>>);
+
+impl PortFiles {
+    pub(crate) fn new() -> Self {
+        Self(recipe_source_config())
+    }
+}
 
 impl doctor::ForgeFiles for PortFiles {
     fn main_file<'a>(
@@ -165,13 +194,24 @@ impl doctor::ForgeFiles for PortFiles {
         path: &'a str,
     ) -> doctor::MainFile<'a> {
         Box::pin(async move {
-            let settings = hgl_ai_gh::Settings::from_config(cfg)
-                .map_err(|_| "invalid forge settings".to_string())?;
-            let gh = super::gh::repo_gh(cfg, &settings, repo, GhLaunch::Unattended)
-                .map_err(|_| "no forge client".to_string())?;
+            let cfg = self
+                .0
+                .as_ref()
+                .map_err(|_| "invalid recipe source configuration".to_string())?
+                .as_ref()
+                .unwrap_or(cfg);
+            let (settings, gh) =
+                recipe_source_client(cfg, repo).map_err(|_| "no forge client".to_string())?;
             let forge = forge::for_repo(&gh, &settings, repo)
                 .map_err(|_| "no forge for the repository".to_string())?;
-            main_file(&forge, repo, path).await
+            let mut blob = main_file(&forge, repo, path).await?;
+            let resolved = settings.resolved_repo(repo);
+            let profile = hgl_ai_proto::redact::single_line(&resolved.profile_id, 80);
+            blob.forge = Some(format!(
+                "{} profile {profile:?}",
+                resolved.provider.display_name()
+            ));
+            Ok(blob)
         })
     }
 }
@@ -188,7 +228,11 @@ async fn main_file(forge: &impl Forge, repo: &str, path: &str) -> Result<doctor:
         .await
         .map(|file| file.map(|f| f.content))
         .map_err(|_| "cannot read the file".to_string())?;
-    Ok(doctor::MainBlob { head, content })
+    Ok(doctor::MainBlob {
+        head,
+        content,
+        forge: None,
+    })
 }
 
 #[cfg(test)]
@@ -285,6 +329,7 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             Ok(doctor::MainBlob {
                 head: MAIN_SHA.into(),
                 content: Some(b"repo = 'alpha'\n".to_vec()),
+                forge: None,
             })
         );
         assert_eq!(
@@ -314,6 +359,7 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             Ok(doctor::MainBlob {
                 head: MAIN_SHA.into(),
                 content: None,
+                forge: None,
             })
         );
         let (_, forge) = forge_of(dir.path(), |_| Reply::new(500, "secret-in-reply"));

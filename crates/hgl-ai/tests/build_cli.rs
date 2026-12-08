@@ -185,6 +185,7 @@ impl Hub {
             .env_remove("HGL_AI_TURN")
             .env_remove("HGL_AI_CONFIG")
             .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_RECIPE_SOURCE_CONFIG")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(Stdio::null());
@@ -3160,6 +3161,7 @@ mod recipe_activation_and_drift {
 
     struct LoopbackForge {
         routes: Arc<Mutex<RouteMap>>,
+        reads: Arc<Mutex<Vec<String>>>,
         port: u16,
         stop: Arc<std::sync::atomic::AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
@@ -3180,8 +3182,10 @@ mod recipe_activation_and_drift {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let routes = Arc::new(Mutex::new(RouteMap::new()));
+            let reads = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let routes_bg = Arc::clone(&routes);
+            let reads_bg = Arc::clone(&reads);
             let stop_bg = Arc::clone(&stop);
             let handle = std::thread::spawn(move || {
                 while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3199,14 +3203,26 @@ mod recipe_activation_and_drift {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let (status, body, headers) = routes_bg
-                        .lock()
-                        .unwrap()
-                        .get(path)
-                        .cloned()
-                        .unwrap_or_else(|| (404, "{}".into(), Vec::new()));
+                    reads_bg.lock().unwrap().push(path.to_string());
+                    let authorized = req.lines().any(|line| {
+                        line.split_once(':').is_some_and(|(key, value)| {
+                            key.eq_ignore_ascii_case("authorization")
+                                && value.trim() == "token fixture-token"
+                        })
+                    });
+                    let (status, body, headers) = if authorized {
+                        routes_bg
+                            .lock()
+                            .unwrap()
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_else(|| (404, "{}".into(), Vec::new()))
+                    } else {
+                        (403, "{}".into(), Vec::new())
+                    };
                     let reason = match status {
                         200 => "OK",
+                        403 => "Forbidden",
                         404 => "Not Found",
                         _ => "Internal Server Error",
                     };
@@ -3224,6 +3240,7 @@ mod recipe_activation_and_drift {
             });
             Self {
                 routes,
+                reads,
                 port,
                 stop,
                 handle: Some(handle),
@@ -3239,6 +3256,10 @@ mod recipe_activation_and_drift {
 
         fn clear(&self) {
             self.routes.lock().unwrap().clear();
+        }
+
+        fn take_reads(&self) -> Vec<String> {
+            std::mem::take(&mut *self.reads.lock().unwrap())
         }
     }
 
@@ -3276,27 +3297,44 @@ mod recipe_activation_and_drift {
         .to_string()
     }
 
-    fn configure_forge(hub: &Hub, port: u16) {
+    fn configure_forge(hub: &Hub, port: u16) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
         let token = hub.dir.0.join("forge.token");
         std::fs::write(&token, "fixture-token\n").unwrap();
         std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
         let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
         let base = format!("http://127.0.0.1:{port}/forge");
+        let legacy_token = hub.dir.0.join("legacy.token");
+        std::fs::write(&legacy_token, "legacy-fixture-token\n").unwrap();
+        std::fs::set_permissions(&legacy_token, std::fs::Permissions::from_mode(0o600)).unwrap();
         cfg.github.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
-        cfg.github.owner = "owner".into();
+        cfg.github.owner = "legacy-owner".into();
+        cfg.github.token_file = Some(legacy_token.display().to_string());
+        cfg.server = Some(hgl_ai_config::Server {
+            listen: "127.0.0.1".into(),
+            port: cfg.hub.url.rsplit_once(':').unwrap().1.parse().unwrap(),
+            store_dir: hub.dir.0.join("store").display().to_string(),
+            nats_version: "2.11.0".into(),
+            artifact_lock: None,
+            auth: hgl_ai_config::HubAuth::Token,
+            units: hgl_ai_config::Units::User,
+            websocket_port: None,
+        });
+        cfg.save(&hub.config).unwrap();
+
+        cfg.github.owner = "working-owner".into();
         cfg.github.clone_url = format!("{base}/{{owner}}/{{repo}}.git");
         cfg.github.legacy_presence = Default::default();
         cfg.github
             .profile_tokens
-            .insert("local".into(), token.display().to_string());
+            .insert("working".into(), token.display().to_string());
         cfg.forge = Some(hgl_ai_config::Forge {
-            default_profile: Some("local".into()),
+            default_profile: Some("working".into()),
             profiles: BTreeMap::from([(
-                "local".into(),
+                "working".into(),
                 hgl_ai_config::ForgeProfile {
                     provider: hgl_ai_config::ForgeProvider::Forgejo,
-                    owner: "owner".into(),
+                    owner: "working-owner".into(),
                     web_base: base.clone(),
                     api_base: format!("{base}/api/v1"),
                     clone_url: format!("{base}/{{owner}}/{{repo}}.git"),
@@ -3304,7 +3342,69 @@ mod recipe_activation_and_drift {
             )]),
             ..Default::default()
         });
-        cfg.save(&hub.config).unwrap();
+        let source = hub.dir.0.join("recipe-source.toml");
+        cfg.save(&source).unwrap();
+        source
+    }
+
+    fn recipe_command(hub: &Hub, source: Option<&Path>, args: &[&str]) -> Output {
+        let mut cmd = hub.cmd(args);
+        if let Some(source) = source {
+            cmd.env("HGL_AI_RECIPE_SOURCE_CONFIG", source);
+        }
+        let path = std::env::join_paths(
+            std::iter::once(hub.dir.0.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        cmd.env("PATH", path).output().unwrap()
+    }
+
+    const LEGACY_HEAD: &str = "7777777788888888999999990000000011111111";
+
+    fn configure_legacy_gh(hub: &Hub, recipe: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = &hub.dir.0;
+        let gh = dir.join("gh");
+        std::fs::write(
+            dir.join("legacy-head"),
+            format!(r#"{{"object":{{"sha":"{LEGACY_HEAD}"}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.join("legacy-file"), file_json(&"b".repeat(40), recipe)).unwrap();
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$*" in
+  *repos/legacy-owner/hgl-ai/git/ref/heads/main*) reply=legacy-head ;;
+  *repos/legacy-owner/hgl-ai/contents/recipes/beta.toml*) reply=legacy-file ;;
+  auth*) exit 0 ;;
+  *) exit 1 ;;
+esac
+printf '%s\n' "$reply" >> "$dir/legacy-reads"
+case " $* " in *" --include "*) printf 'HTTP/1.1 200 OK\r\n\r\n' ;; esac
+cat "$dir/$reply"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn assert_doctor_recipe(
+        run: &impl Fn(&[&str]) -> Output,
+        level: &str,
+        detail: &serde_json::Value,
+    ) {
+        let o = run(&["--json", "doctor"]);
+        let checks: Vec<serde_json::Value> =
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", text(&o)));
+        let recipe = checks
+            .iter()
+            .find(|row| row["name"] == "recipe beta")
+            .unwrap_or_else(|| panic!("no beta recipe row: {}", text(&o)));
+        assert_eq!(recipe["level"], level);
+        assert_eq!(&recipe["detail"], detail);
     }
 
     #[test]
@@ -3315,7 +3415,8 @@ mod recipe_activation_and_drift {
         let o = hub.run(&["init"]);
         assert!(o.status.success(), "{}", text(&o));
         let forge = LoopbackForge::start();
-        configure_forge(&hub, forge.port);
+        let source = configure_forge(&hub, forge.port);
+        let run = |args: &[&str]| recipe_command(&hub, Some(&source), args);
 
         let alpha_v1 = "repo = \"alpha\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
         let beta_v1 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
@@ -3330,6 +3431,13 @@ mod recipe_activation_and_drift {
         assert!(o.status.success(), "{}", text(&o));
         let o = hub.run(&["build", "recipe", "import", beta_file.to_str().unwrap()]);
         assert!(o.status.success(), "{}", text(&o));
+        configure_legacy_gh(&hub, beta_v1);
+        let o = recipe_command(&hub, None, &["--json", "build", "recipe", "check", "beta"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], LEGACY_HEAD);
+        let legacy_reads = hub.dir.0.join("legacy-reads");
+        std::fs::remove_file(&legacy_reads).unwrap();
 
         let parent_sha = "1".repeat(40);
         let merge_sha = "2222222233333333444444445555555566666666";
@@ -3340,86 +3448,104 @@ mod recipe_activation_and_drift {
 
         // Initial main matches active recipes (alpha matches override on main too for clean check).
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{parent_sha}"}}}}"#),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
             ),
             200,
             file_json(&blob_a, alpha_override),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={parent_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={parent_sha}"
             ),
             200,
             file_json(&blob_b1, beta_v1),
         );
 
-        let o = hub.run(&["--json", "build", "recipe", "check"]);
+        let o = run(&["--json", "build", "recipe", "check"]);
         assert!(o.status.success(), "{}", text(&o));
         let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["recipes"][0]["sources"][0]["head"], parent_sha);
+        let beta = &parsed["recipes"][1];
+        assert_eq!(beta["repo"], "beta");
+        assert_eq!(beta["status"], "match");
+        assert_eq!(beta["sources"][0]["head"], parent_sha);
+        assert!(
+            beta["detail"]
+                .as_str()
+                .unwrap()
+                .contains("Forgejo profile \"working\"")
+        );
+        assert_doctor_recipe(&run, "ok", &beta["detail"]);
 
         // Now hgl-ai main moves to merge_sha where beta changed to beta_v2, alpha unchanged.
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{merge_sha}"}}}}"#),
         );
         let beta_main_sha = "9".repeat(40);
         forge.set(
-            "/forge/api/v1/repos/owner/beta/branches/main",
+            "/forge/api/v1/repos/working-owner/beta/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
         );
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{merge_sha}?stat=false&verification=false&files=false"),
+            &format!("/forge/api/v1/repos/working-owner/hgl-ai/git/commits/{merge_sha}?stat=false&verification=false&files=false"),
             200,
             format!(r#"{{"sha":"{merge_sha}","parents":[{{"sha":"{parent_sha}"}}]}}"#),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={merge_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={merge_sha}"
             ),
             200,
             file_json(&blob_a, alpha_v1),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
             ),
             200,
             file_json(&blob_a, alpha_v1),
         );
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={merge_sha}"),
+            &format!("/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={merge_sha}"),
             200,
             file_json(&blob_b2, beta_v2),
         );
 
-        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        let o = run(&["build", "recipe", "check", "beta"]);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.contains("recipe.beta"), "{out}");
         assert!(out.contains("hgl-ai main (22222222)"), "{out}");
 
-        let o = hub.run(&["--json", "build", "recipe", "check", "beta"]);
+        let o = run(&["--json", "build", "recipe", "check", "beta"]);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["recipes"][0]["status"], "different");
         assert_eq!(parsed["recipes"][0]["sources"][0]["head"], merge_sha);
+        assert_doctor_recipe(&run, "fail", &parsed["recipes"][0]["detail"]);
 
         // The CLI refuses before activation, then its explicit override imports only beta
         // and leaves the alpha override untouched.
         let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+        let bus = runtime
+            .block_on(hgl_ai_bus::Bus::connect_url(
+                &cfg.hub.url,
+                Some(token.trim().to_string()),
+            ))
+            .unwrap();
         let record: BuilderRecord = serde_json::from_value(serde_json::json!({
             "label": "linux-a",
             "inbox": "builder-linux-a",
@@ -3434,7 +3560,7 @@ mod recipe_activation_and_drift {
         }))
         .unwrap();
         runtime.block_on(bus.builder_put(&record)).unwrap();
-        let refused = hub.run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        let refused = run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
         assert!(!refused.status.success(), "{}", text(&refused));
         assert!(String::from_utf8_lossy(&refused.stderr).contains("tool:nats-server"));
         assert_eq!(
@@ -3446,7 +3572,7 @@ mod recipe_activation_and_drift {
             beta_v1.as_bytes()
         );
 
-        let o = hub.run(&[
+        let o = run(&[
             "build",
             "recipe",
             "activate",
@@ -3462,48 +3588,82 @@ mod recipe_activation_and_drift {
         assert!(String::from_utf8_lossy(&o.stderr).contains("activated with --allow-missing"));
 
         // Beta now matches on main; alpha still holds its override.
-        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        let o = run(&["build", "recipe", "check", "beta"]);
         assert!(o.status.success(), "{}", text(&o));
         let o = hub.run(&["build", "recipe", "show", "alpha"]);
         assert!(o.status.success(), "{}", text(&o));
         assert_eq!(String::from_utf8_lossy(&o.stdout), alpha_override);
+        let o = hub.run(&["build", "recipe", "show", "beta"]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), beta_v2);
+        let history = |repo| {
+            let o = hub.run(&["build", "recipe", "history", repo]);
+            assert!(o.status.success(), "{}", text(&o));
+            String::from_utf8(o.stdout).unwrap()
+        };
+        let repos = ["hgl-ai", "alpha", "beta"];
+        let after_import = repos.map(history);
+        assert!(after_import[0].is_empty());
+        assert_eq!(after_import[1].lines().count(), 1);
+        assert_eq!(after_import[2].lines().count(), 2);
 
         // Unchanged merge reports unchanged.
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{unchanged_sha}?stat=false&verification=false&files=false"),
+            &format!("/forge/api/v1/repos/working-owner/hgl-ai/git/commits/{unchanged_sha}?stat=false&verification=false&files=false"),
             200,
             format!(r#"{{"sha":"{unchanged_sha}","parents":[{{"sha":"{merge_sha}"}}]}}"#),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={unchanged_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/alpha.toml?ref={unchanged_sha}"
             ),
             200,
             file_json(&blob_a, alpha_v1),
         );
         forge.set(
             &format!(
-                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={unchanged_sha}"
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={unchanged_sha}"
             ),
             200,
             file_json(&blob_b2, beta_v2),
         );
-        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", unchanged_sha]);
+        let o = run(&["build", "recipe", "activate", "hgl-ai", unchanged_sha]);
         assert!(o.status.success(), "{}", text(&o));
         assert!(
             String::from_utf8_lossy(&o.stdout).starts_with("unchanged"),
             "{}",
             text(&o)
         );
+        assert_eq!(repos.map(history), after_import);
+
+        // An unknown commit returns the same contents 404s as a missing file.
+        // Activation must stop on the unknown commit before reading any recipes.
+        forge.take_reads();
+        let unknown = "8".repeat(40);
+        let o = run(&["build", "recipe", "activate", "hgl-ai", &unknown]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(o.stdout.is_empty(), "{}", text(&o));
+        let err = String::from_utf8_lossy(&o.stderr);
+        for part in [unknown.as_str(), "working-owner/hgl-ai", "commit not found"] {
+            assert!(err.contains(part), "{err}");
+        }
+        assert_eq!(
+            forge.take_reads(),
+            [format!(
+                "/forge/api/v1/repos/working-owner/hgl-ai/git/commits/{unknown}?stat=false&verification=false&files=false"
+            )]
+        );
+        assert_eq!(repos.map(history), after_import);
+        assert!(!legacy_reads.exists(), "recipe commands read legacy GitHub");
 
         // Unreadable forge never leaks reply body.
         forge.clear();
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             500,
             "secret-in-forge-body",
         );
-        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        let o = run(&["build", "recipe", "check", "beta"]);
         assert_eq!(o.status.code(), Some(1), "{}", text(&o));
         assert!(!text(&o).contains("secret-in-forge-body"), "{}", text(&o));
     }
@@ -3531,26 +3691,29 @@ mod recipe_activation_and_drift {
         assert!(o.status.success(), "{}", text(&o));
 
         let forge = LoopbackForge::start();
-        configure_forge(&hub, forge.port);
+        let source = configure_forge(&hub, forge.port);
+        let run = |args: &[&str]| recipe_command(&hub, Some(&source), args);
         let main_sha = "4444444455555555666666667777777788888888";
         forge.set(
-            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            "/forge/api/v1/repos/working-owner/hgl-ai/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{main_sha}"}}}}"#),
         );
         let beta_main_sha = "9".repeat(40);
         forge.set(
-            "/forge/api/v1/repos/owner/beta/branches/main",
+            "/forge/api/v1/repos/working-owner/beta/branches/main",
             200,
             format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
         );
         forge.set(
-            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={main_sha}"),
+            &format!(
+                "/forge/api/v1/repos/working-owner/hgl-ai/contents/recipes/beta.toml?ref={main_sha}"
+            ),
             200,
             file_json(&"d".repeat(40), main_recipe),
         );
 
-        let o = hub.run(&[
+        let o = run(&[
             "--json",
             "build",
             "run",
@@ -3573,7 +3736,7 @@ mod recipe_activation_and_drift {
 
         // Fail-open when forge is unreachable: build still passes cleanly.
         drop(forge);
-        let o = hub.run(&[
+        let o = run(&[
             "--json",
             "build",
             "run",
