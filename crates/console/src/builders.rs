@@ -12,7 +12,6 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use hgl_ai_bus::Bus;
-use hgl_ai_config::Config;
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, Platform, StepStatus, Summary, recipe_key,
 };
@@ -360,13 +359,13 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
     }
 }
 
-async fn snapshot(bus: &Bus, config: &Config) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
+async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
     let builders: Vec<BuilderRecord> = bus.builders().await?;
-    let pending: Vec<_> = stream::iter(
-        builders
-            .iter()
-            .map(|b| async { Ok((b, bus.builder_pending_jobs(&b.inbox).await?)) }),
-    )
+    let pending: Vec<_> = stream::iter(builders.iter().map(|b| async {
+        bus.builder_pending_jobs(&b.inbox)
+            .await
+            .map(|jobs| (b, jobs))
+    }))
     .buffer_unordered(FETCH_CONCURRENCY)
     .try_collect::<Vec<_>>()
     .await?;
@@ -375,10 +374,9 @@ async fn snapshot(bus: &Bus, config: &Config) -> Result<BuildersResponse, hgl_ai
     // when a job was created. Read after the inboxes so a newly claimed run takes precedence.
     let keys = bus.build_keys("run.").await?;
     let summaries: Vec<Option<Summary>> = stream::iter(keys.into_iter().map(|key| async move {
-        Ok(bus
-            .build_get(&key)
-            .await?
-            .and_then(|entry| serde_json::from_slice(&entry.value).ok()))
+        bus.build_get(&key)
+            .await
+            .map(|entry| entry.and_then(|entry| serde_json::from_slice(&entry.value).ok()))
     }))
     .buffer_unordered(FETCH_CONCURRENCY)
     .try_collect()
@@ -494,7 +492,7 @@ async fn snapshot(bus: &Bus, config: &Config) -> Result<BuildersResponse, hgl_ai
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    titles::fill(config, out_builders.iter_mut().flat_map(|b| &mut b.running)).await;
+    titles::fill(app, out_builders.iter_mut().flat_map(|b| &mut b.running)).await;
 
     Ok(BuildersResponse {
         builders: out_builders,
@@ -505,7 +503,7 @@ async fn snapshot(bus: &Bus, config: &Config) -> Result<BuildersResponse, hgl_ai
 /// `GET /api/telemetry/builders`: live builder records, queue depths and running builds.
 pub async fn list(State(app): AppState, h: HeaderMap) -> ApiResult {
     let bus = reader(&app, &h)?;
-    match snapshot(bus, &app.cfg).await {
+    match snapshot(bus, &app).await {
         Ok(resp) => Ok(Json(json!(resp))),
         Err(_) => Err(unavailable()),
     }

@@ -1,23 +1,16 @@
 //! Resolve publicly visible titles without forwarding console or forge credentials.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
-use hgl_ai_config::{Config, forge::ResolvedRepo};
+use hgl_ai_config::forge::ResolvedRepo;
 use hgl_ai_proto::redact::single_line;
 use serde::Deserialize;
 use url::Url;
 
 use super::{FETCH_CONCURRENCY, RunningBuildOut};
-
-static CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(2))
-        .build()
-});
+use crate::App;
 
 #[derive(Deserialize)]
 struct Pull {
@@ -64,14 +57,14 @@ fn pull_url(profile: &ResolvedRepo, repo: &str, number: u64) -> Option<Url> {
     Some(url)
 }
 
-async fn title(config: &Config, repo: &str, number: u64) -> Option<String> {
-    let profile = config.resolve_forge_repo(repo).ok()?;
+async fn title(app: &App, repo: &str, number: u64) -> Option<String> {
+    let profile = app.cfg.resolve_forge_repo(repo).ok()?;
     let url = pull_url(&profile, repo, number)?;
-    let pull: Pull = CLIENT
-        .as_ref()
-        .ok()?
+    let pull: Pull = app
+        .auth
+        .http()
         .get(url)
-        .header(reqwest::header::USER_AGENT, "hgl-ai-console")
+        .timeout(Duration::from_secs(2))
         .send()
         .await
         .ok()?
@@ -83,17 +76,14 @@ async fn title(config: &Config, repo: &str, number: u64) -> Option<String> {
     pull.public_title(number)
 }
 
-pub(super) async fn fill<'a>(
-    config: &Config,
-    runs: impl IntoIterator<Item = &'a mut RunningBuildOut>,
-) {
+pub(super) async fn fill<'a>(app: &App, runs: impl IntoIterator<Item = &'a mut RunningBuildOut>) {
     let runs: Vec<_> = runs.into_iter().filter(|run| run.pr.is_some()).collect();
     let pr_keys: BTreeSet<_> = runs
         .iter()
         .filter_map(|run| Some((run.repo.clone(), run.pr?)))
         .collect();
     let titles: HashMap<_, _> = stream::iter(pr_keys.into_iter().map(|(repo, pr)| async move {
-        let title = title(config, &repo, pr).await;
+        let title = title(app, &repo, pr).await;
         ((repo, pr), title)
     }))
     .buffer_unordered(FETCH_CONCURRENCY)
