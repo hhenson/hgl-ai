@@ -71,6 +71,7 @@ it("renders the grouped strip, each label before its tabs, without the moved vie
 
 it("renders the builders table with nested running builds", () => {
   const now = Date.UTC(2026, 11, 7, 18, 5, 0);
+  vi.spyOn(Date, "now").mockReturnValue(now);
   const store = new Store({ staleAfterMs: 1000, hostsTtlMs: 120_000 }, () => now, 1);
   store.setContext({
     forgeLinks: { "hgl-ai": { owner: "hhenson", web_base: "https://forge.example" } },
@@ -97,7 +98,7 @@ it("renders the builders table with nested running builds", () => {
           repo: "hgl-ai",
           issue: 23,
           pr: 1389,
-          title: null,
+          title: "Show builder status",
           head: "abcdef1234567890",
           base: null,
           host: "linux192",
@@ -119,10 +120,11 @@ it("renders the builders table with nested running builds", () => {
   expect(html).toContain("1/7");
   expect(html).toContain("test 9/59");
   expect(html).toContain("171823-a2aad9");
-  expect(html).toContain("hgl-ai#1389");
+  expect(html).toContain("hgl-ai#1389 Show builder status");
   expect(html).toContain("https://forge.example/hhenson/hgl-ai/issues/1389");
   expect(html).toContain("https://forge.example/hhenson/hgl-ai/commit/abcdef1234567890");
   expect(html).toContain("w20");
+  expect(html).toContain(">5m 00s<");
 });
 
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });

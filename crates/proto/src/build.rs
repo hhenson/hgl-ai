@@ -185,6 +185,9 @@ impl TriggerSkip {
 pub struct StepSummary {
     pub name: String,
     pub status: StepStatus,
+    /// One-based position in the selected recipe plan, including skipped steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
     #[serde(default)]
@@ -231,6 +234,7 @@ impl StepSummary {
         StepSummary {
             name: name.into(),
             status,
+            index: None,
             exit: None,
             wall_ms: 0,
             cpu_ms: None,
