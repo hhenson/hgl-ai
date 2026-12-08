@@ -436,6 +436,12 @@ impl Local {
         [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()]
     }
 
+    fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
+        let roots = self.git_roots();
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        self.launcher.start("git", &roots)?.capture(cmd)
+    }
+
     /// What a step may write: its job directory (a slot's included) or its foreground
     /// tree, and its Cargo directory.
     fn step_roots(ws: &Workspace, cargo: Option<&CargoPaths>) -> Vec<PathBuf> {
@@ -540,6 +546,12 @@ impl Local {
         if ws.job.is_none() {
             std::fs::create_dir_all(&ws.build)?;
             grant(Path::new(&ws.build), true)?;
+            // Foreground steps each get fresh scratch below ws.tmp. The mirrors
+            // live beside that scratch, so grant just their directory read-only.
+            let mirrors = PathBuf::from(ws.git_dependency_dir());
+            if mirrors.try_exists()? {
+                grant(&mirrors, false)?;
+            }
         }
         if let Some(clone) = &ws.clone {
             grant(Path::new(clone), false)?;
@@ -593,7 +605,11 @@ impl Local {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
         let roots = self.seatbelt_roots(&home);
         let layout = self.fetch_layout()?;
-        let src = PathBuf::from(&ws.src);
+        // The fetch profile grants the resolved checkout. Cargo's manifest path
+        // must name the same tree without traversing an alias such as /tmp.
+        let src = Path::new(&ws.src)
+            .canonicalize()
+            .map_err(|e| format!("resolving the fetch checkout: {e}"))?;
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
@@ -1185,15 +1201,9 @@ impl Executor for Local {
             .env_remove("GIT_COMMITTER_EMAIL")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
-        let roots = self.git_roots();
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        let o = self
-            .launcher
-            .start("git", &roots)
-            .and_then(|launch| launch.capture(&cmd))
-            .map_err(fail)?;
+        let o = self.capture_git(&cmd).map_err(fail)?;
         Ok(Out {
             ok: o.status.success(),
             code: o.status.code(),
@@ -1204,6 +1214,64 @@ impl Executor for Local {
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
         checkout(self, &self.root.display().to_string(), c)
+    }
+
+    fn stage_git(
+        &self,
+        ws: &Workspace,
+        dep: &crate::recipe::GitDependency,
+        url: &str,
+    ) -> Result<String, HostError> {
+        super::stage_git(self, ws, dep, url)
+    }
+
+    fn fetch_git_cargo(
+        &self,
+        ws: &Workspace,
+        mirror: &str,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        if self.platform != Platform::Macos
+            || self.mac_mode(ws).map_err(|e| e.to_string())? != MacStepMode::MultiUser
+        {
+            return Ok(());
+        }
+        let scratch =
+            tempfile::tempdir_in(&ws.tmp).map_err(|e| format!("Cargo fetch scratch: {e}"))?;
+        let src = scratch.path().join("src");
+        // Materialize only the local pin, with no host Git configuration, hooks, or
+        // network. The existing profiled fetch runs Cargo from its own clean directory.
+        let mut cmd = Command::new(&self.git.program);
+        cmd.current_dir(scratch.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args([
+                "clone",
+                "--quiet",
+                "--no-local",
+                "--template=",
+                "--",
+                mirror,
+            ])
+            .arg(&src);
+        if !self.capture_git(&cmd).is_ok_and(|out| out.status.success()) {
+            return Err("could not materialize the pinned checkout for Cargo fetch".into());
+        }
+        let mut dependency = ws.clone();
+        dependency.src = src.to_string_lossy().into_owned();
+        std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
+        self.profiled_fetch(&dependency, cargo, &[], log_dir, cancel)
+            .map(|_| ())
     }
 
     fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {
@@ -2102,6 +2170,32 @@ touch "$TMPDIR/proof""#
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
         assert!(tmp.join("proof").is_file());
+    }
+
+    #[test]
+    fn foreground_steps_read_git_mirrors_without_a_grant_to_job_scratch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let ws = Workspace {
+            src: root.join("src").display().to_string(),
+            build: root.join("build").display().to_string(),
+            tmp: root.join("tmp").display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let mirrors = PathBuf::from(ws.git_dependency_dir());
+        std::fs::create_dir_all(&mirrors).unwrap();
+        let local = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(&ws, None, |path, write| {
+                grants.push((path.to_path_buf(), write));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [(PathBuf::from(ws.build), true), (mirrors, false)]);
     }
 
     #[test]

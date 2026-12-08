@@ -1,4 +1,5 @@
 //! Preparation, execution and parsing of an individual recipe step.
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{Options, read_log};
@@ -13,6 +14,7 @@ pub(super) struct StepContext<'a> {
     pub recipe: &'a Recipe,
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
+    pub mirrors: BTreeMap<String, String>,
     pub outputs: [(String, String); 2],
 }
 
@@ -52,6 +54,12 @@ impl StepContext<'_> {
                         return Err(HostError::Failed(format!(
                             "needs {need}: this builder does not stage sources"
                         )));
+                    }
+                }
+                Need::Git(n) => {
+                    let var = crate::recipe::git_var(n);
+                    if let Some(path) = self.mirrors.get(&var) {
+                        env.push((var, path.clone()));
                     }
                 }
                 Need::Tool(t) => match exec.has_tool(t) {

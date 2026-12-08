@@ -3,6 +3,10 @@
 //! (`--features integration-tests`), where a missing `nats-server` fails.
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/forge_backup.rs"]
+mod forge_backup;
+
+#[cfg(feature = "integration-tests")]
 use std::io::Write;
 #[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
@@ -765,6 +769,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             busy: 0,
             free_gb: Some(500),
             toolchains: Default::default(),
+            missing_toolchains: Default::default(),
             updated_at: "20261204T090000Z".into(),
             outgoing: None,
         };

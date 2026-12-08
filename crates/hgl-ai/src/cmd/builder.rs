@@ -53,7 +53,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// The fleet's builders, their health and tools missing for active recipes.
+    /// The fleet's builders, their health and tools confirmed missing for active recipes.
     List,
     /// Take no new jobs on builder LABEL; running ones finish.
     Drain { label: String },
@@ -71,7 +71,7 @@ struct BuilderListing<'a> {
     missing_tools: Vec<BuilderMissingTools>,
 }
 
-fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
+pub(super) fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
     cfg.resolve_forge_repo(repo)
         .map(|resolved| resolved.clone_url)
         .unwrap_or_else(|_| cfg.github.clone_url_for(repo))
@@ -276,7 +276,9 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             cfg!(target_os = "macos"),
             "--launchd-slot runs a macOS builder daemon"
         );
-        let journal = hgl_ai_install::service::daemon_pair::journal_path();
+        let journal = hgl_ai_install::service::daemon_pair::journal_path(
+            hgl_ai_install::service::Service::Builder,
+        );
         if retired_daemon(*slot, &journal) {
             tracing::info!(
                 "this builder daemon (slot {}) was handed over from; the other one serves",
@@ -604,7 +606,12 @@ fn queue_text(q: &QueueTime) -> String {
 fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
     let real = super::server::real_system(ctx)?;
     if hgl_ai_install::System::env(&real).os == hgl_ai_install::Os::MacOs {
-        hgl_ai_install::client::macos::handover(&real, dry_run).map_err(super::server::lift)?;
+        hgl_ai_install::client::macos::handover(
+            &real,
+            hgl_ai_install::service::Service::Builder,
+            dry_run,
+        )
+        .map_err(super::server::lift)?;
         return Ok(EXIT_OK);
     }
     let dry = hgl_ai_install::DryRun::new(&real);

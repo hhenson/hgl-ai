@@ -25,6 +25,11 @@
 //! name = "date"                             # needs = ["source:date"]
 //! url = "https://archive.example/date-3.0.4.tar.gz"
 //! sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
+//!
+//! [[git]]                                   # a pinned fleet repository
+//! name = "compiler"                         # needs = ["git:compiler"]
+//! repo = "compiler"
+//! rev = "d92d91d159c84a02343112bb92c667efd7983e41"
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +63,31 @@ pub struct Recipe {
     /// Pinned archives the dependency fetch stages for steps that need them.
     #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Source>,
+    /// Pinned fleet repositories the builder stages through its checkout transport.
+    #[serde(default, rename = "git", skip_serializing_if = "Vec::is_empty")]
+    pub git_dependencies: Vec<GitDependency>,
+}
+
+/// A pinned commit exposed to steps as a local bare repository at `HGL_AI_GIT_<NAME>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitDependency {
+    pub name: String,
+    pub repo: String,
+    pub rev: String,
+    /// Fill the profiled builder's Cargo download cache from the pinned checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cargo: bool,
+}
+
+impl GitDependency {
+    pub fn var(&self) -> String {
+        git_var(&self.name)
+    }
+}
+
+pub(crate) fn git_var(name: &str) -> String {
+    format!("HGL_AI_GIT_{}", name.to_ascii_uppercase().replace('-', "_"))
 }
 
 /// A source archive (`[[source]]`, hgl-ai#636): fetched by the builder before the
@@ -102,7 +132,7 @@ impl Source {
     }
 }
 
-fn source_name_ok(n: &str) -> bool {
+pub(crate) fn source_name_ok(n: &str) -> bool {
     n.len() <= 40
         && n.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && n.chars()
@@ -225,6 +255,8 @@ pub enum Need {
     Step(String),
     /// `source:NAME`: a `[[source]]` of the recipe, staged by the dependency fetch.
     Source(String),
+    /// `git:NAME`: a pinned `[[git]]` dependency.
+    Git(String),
 }
 
 impl Need {
@@ -243,8 +275,9 @@ impl Need {
             "tool" => Ok(Need::Tool(name.into())),
             "step" => Ok(Need::Step(name.into())),
             "source" => Ok(Need::Source(name.into())),
+            "git" => Ok(Need::Git(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool:, step: or source:"
+                "need {s:?}: use sdk:, tool:, step:, source: or git:"
             ))),
         }
     }
@@ -257,6 +290,7 @@ impl std::fmt::Display for Need {
             Need::Tool(n) => write!(f, "tool:{n}"),
             Need::Step(n) => write!(f, "step:{n}"),
             Need::Source(n) => write!(f, "source:{n}"),
+            Need::Git(n) => write!(f, "git:{n}"),
         }
     }
 }
@@ -352,6 +386,22 @@ impl Recipe {
                 return bad(format!("source {:?} appears twice", src.name));
             }
         }
+        for dep in &self.git_dependencies {
+            if !source_name_ok(&dep.name) {
+                return bad("git dependency name: use [a-z0-9_-], at most 40".into());
+            }
+            if hgl_ai_proto::build::check_repo(&dep.repo).is_err()
+                || hgl_ai_proto::check_head(&dep.rev).is_err()
+            {
+                return bad(format!(
+                    "git dependency {:?}: expected a fleet repository name and a full commit SHA",
+                    dep.name
+                ));
+            }
+            if !vars.insert(dep.var()) {
+                return bad(format!("git dependency {:?} appears twice", dep.name));
+            }
+        }
         for k in self.env.keys() {
             if !env_name_ok(k) {
                 return bad(format!("env name {k:?}"));
@@ -423,6 +473,11 @@ impl Recipe {
                     }
                     Need::Source(src) if !self.sources.iter().any(|x| x.name == src) => {
                         return Err(at(&format!("needs source {src}, which is not declared")));
+                    }
+                    Need::Git(git) if !self.git_dependencies.iter().any(|x| x.name == git) => {
+                        return Err(at(&format!(
+                            "needs git dependency {git}, which is not declared"
+                        )));
                     }
                     _ => {}
                 }

@@ -127,13 +127,28 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
     send(&cfg, "w1", "The turn that should finish on A");
     until("A's agent started", 20, &logs, || call_count(&a) == 1);
 
+    // Start the successor before signaling A, as both service managers do.
+    let new = start_bridge_with(&d.0, &b, &cfg, &[]);
+    let new_pid = new.0.id();
+    until(
+        "B connects while A still owns both seats",
+        20,
+        &logs,
+        || {
+            let hosts = status(&cfg);
+            hosts
+                .iter()
+                .any(|h| h.bridge.as_ref().is_some_and(|b| b.pid == new_pid) && h.seats.is_empty())
+                && hosts.iter().any(|h| {
+                    h.bridge.as_ref().is_some_and(|b| b.pid == old_pid) && h.seats.len() == 2
+                })
+        },
+    );
     signal(&old, "-HUP");
     until("handover is visible", 20, &logs, || {
         out(&hgl(&cfg, &["bridge", "status"]).output().unwrap()).contains("upgrading: 1 turns left")
     });
     send(&cfg, "w1", "The note sent during handover");
-    let new = start_bridge_with(&d.0, &b, &cfg, &[]);
-    let new_pid = new.0.id();
     until(
         "B serves the idle reviewer while A retains w1",
         20,

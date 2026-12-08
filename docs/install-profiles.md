@@ -963,17 +963,33 @@ Keychain, SSH keys and GitHub credentials in the owner's account. Configure
 the desired seats (including seats from the former login) with `hgl-ai seat add`
 in the bridge shell. Configure builder SDKs and private-repository access
 separately in the builder account. After installing a new CLI, rerun the
-client install as the owner to install its hgl-ai skill and restart the jobs.
-Run `hgl-ai doctor` in each role's shell. For seat changes alone, restart the
-bridge as the owner:
+client install as the owner to install its hgl-ai skill and hand over the jobs.
+Run `hgl-ai doctor` in each role's shell. For seat changes, the installing owner
+can hand over to the other bridge daemon:
 
 ```sh
-sudo launchctl kickstart -k "system/$bridge_label"
+hgl-ai bridge handover --dry-run
+hgl-ai bridge handover
 ```
+
+On a host that still uses a single bridge daemon, leave it serving until the
+owner can apply `hgl-ai client install`. If the seat change must take effect
+before then, use `launchctl kickstart -k` only with the owner's explicit OK.
+That command stops running turns.
 
 Run doctor in the bridge account to see the sign-in state recorded at bridge
 startup. Doctor checks the recorded PID against the running LaunchDaemon.
-Restart the bridge after changing its credentials to refresh the observation.
+Hand over the bridge after changing its credentials to refresh the observation.
+
+The bridge has two LaunchDaemons with the resolved bridge label and its `-next`
+suffix. The root-owned `bridge.slot` journal selects the active daemon.
+`client install` can migrate a running singleton when both daemons use the same
+account. `bridge handover` starts the other daemon with the selected daemon's
+plist. The incoming bridge connects to the hub and writes its PID to a ready file.
+Only then does the installer select it and signal the outgoing bridge. Each seat
+moves once idle. `hgl-ai bridge status` shows the outgoing instance while its
+turns finish. Failed readiness leaves the incumbent serving. Rerun `client
+install` to recover an interrupted handover.
 
 Doctor checks each live daemon's UID against the console login and the hub,
 coordinator, console and Slack service accounts. It also checks admin group
