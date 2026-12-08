@@ -106,19 +106,11 @@ edge	train>gate	20	coord, gate and train stay one crate; the count shows their d
 # in seats. Role variants and quoted role names, Git commands and runners, and
 # forge commands, imports and lookup calls belong in roles. Ownership follows the
 # top-level module until the owning crate exists. Each count has its own ceiling.
-seat-vendor	crates/bridge/src/adapter.rs	35	agent CLI commands and output parsing
-seat-vendor	crates/bridge/src/adapter/capture.rs	12	agent action capture
-seat-vendor	crates/bridge/src/adapter/kimi.rs	5	Kimi output parsing
-seat-vendor	crates/bridge/src/completion.rs	6	Claude account-aware fallback
-seat-vendor	crates/bridge/src/lib.rs	15	runtime setup and usage source selection
+seat-vendor	crates/bridge/src/lib.rs	11	seat startup validation and usage worker selection
 seat-vendor	crates/bridge/src/precheck/model.rs	17	pre-check model launch and output parsing
-seat-vendor	crates/bridge/src/proc.rs	37	agent environment and launch
 seat-vendor	crates/bridge/src/prompt.rs	1	runtime-specific workspace guidance
 seat-vendor	crates/bridge/src/screen.rs	1	controller inbox model selection
 seat-vendor	crates/bridge/src/screen/runtime.rs	3	controller inbox model launch
-seat-vendor	crates/bridge/src/seatbelt.rs	19	agent sandbox configuration
-seat-vendor	crates/bridge/src/turn.rs	6	agent authentication and exit classification
-seat-vendor	crates/bridge/src/usage.rs	18	runtime usage and account collection
 role-name	crates/bridge/src/completion.rs	4	triage and review follow-up routing
 role-name	crates/bridge/src/prompt.rs	5	role-specific prompt instructions
 role-name	crates/bridge/src/screen.rs	1	controller inbox authorization

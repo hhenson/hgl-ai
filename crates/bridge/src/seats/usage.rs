@@ -5,13 +5,100 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hgl_ai_config::{Binding, Config};
 use hgl_ai_proto::{Family, QuotaRefusal, Runtime, Seat};
-use hgl_ai_usage::{ClaudeAccount, claude_account, collect_claude, collect_runtime, fingerprint};
+use hgl_ai_usage::{
+    ClaudeAccount, Sources, claude_account, collect_claude, collect_runtime, fingerprint,
+};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until};
 
+use super::seatbelt::checked_login_dir;
 use crate::{Bridge, BusApi, down, lock};
+
+pub(crate) fn configured_sources(cfg: &Config) -> Sources {
+    Sources::from_env().with_kimi(cfg.usage.kimi.clone())
+}
+
+pub(crate) struct FallbackAccounts<'a> {
+    cfg: &'a Config,
+    sources: &'a Sources,
+    current: &'a Binding,
+    current_source: Option<Sources>,
+    current_account: Option<String>,
+}
+
+impl<'a> FallbackAccounts<'a> {
+    pub(crate) async fn new(
+        cfg: &'a Config,
+        sources: &'a Sources,
+        current: &'a Binding,
+        mut later: impl Iterator<Item = &'a Binding>,
+    ) -> Self {
+        let current_source = login_source(cfg, sources, current);
+        let compare_accounts = current.runtime == Runtime::Claude
+            && (current.profile.is_some()
+                || later.any(|b| b.runtime == Runtime::Claude && b.profile.is_some()));
+        let current_account =
+            if let Some(source) = current_source.as_ref().filter(|_| compare_accounts) {
+                fingerprint(source, current.runtime).await.ok()
+            } else {
+                None
+            };
+        Self {
+            cfg,
+            sources,
+            current,
+            current_source,
+            current_account,
+        }
+    }
+
+    /// A fallback must have a usable login from a different account when necessary.
+    pub(crate) async fn rejection(&self, next: &Binding) -> Option<&'static str> {
+        let both_claude =
+            next.runtime == Runtime::Claude && self.current.runtime == Runtime::Claude;
+        if both_claude
+            && login_profile(self.cfg, self.current)
+            && self.current_source.is_none()
+            && login_source(self.cfg, self.sources, next).is_some()
+        {
+            return Some("refused login unavailable");
+        }
+        if login_profile(self.cfg, next) && login_source(self.cfg, self.sources, next).is_none() {
+            return Some("invalid login directory");
+        }
+        if both_claude
+            && (next.profile.is_some() || self.current.profile.is_some())
+            && self.current_source.is_some()
+            && let Some(source) = login_source(self.cfg, self.sources, next)
+        {
+            let other = fingerprint(&source, next.runtime).await.ok();
+            if self.current_account.is_none() || other.is_none() || other == self.current_account {
+                return Some("same or unresolved account");
+            }
+        }
+        None
+    }
+}
+
+fn login_profile(cfg: &Config, binding: &Binding) -> bool {
+    binding.profile.as_ref().is_some_and(|name| {
+        cfg.profile
+            .get(name)
+            .is_some_and(|p| p.config_dir.is_some())
+    })
+}
+
+fn login_source(cfg: &Config, sources: &Sources, binding: &Binding) -> Option<Sources> {
+    match binding.profile.as_ref() {
+        None => Some(sources.clone()),
+        Some(name) => checked_login_dir(cfg, name)
+            .ok()
+            .map(|dir| sources.claude_login(&dir)),
+    }
+}
 
 pub(crate) struct RefusedTurn {
     pub seat: Seat,
@@ -193,7 +280,7 @@ impl<B: BusApi> Bridge<B> {
                     tokio::select! {
                         _ = down(&mut shutdown) => break,
                         _ = interval.tick() => {
-                            let Ok(path) = crate::seatbelt::checked_login_dir(&bridge.cfg, &name) else { continue; };
+                            let Ok(path) = checked_login_dir(&bridge.cfg, &name) else { continue; };
                             let source = bridge.opts.usage_sources.claude_login(&path);
                             if let Ok(mut record) = collect_runtime(&source, Runtime::Claude, &bridge.cfg.host).await {
                                 record.profile = Some(name.clone());
@@ -252,7 +339,7 @@ impl<B: BusApi> Bridge<B> {
             let Some(turn) = turn else { return };
             let source = &self.opts.usage_sources;
             let login_source = match &turn.profile {
-                Some(name) => match crate::seatbelt::checked_login_dir(&self.cfg, name) {
+                Some(name) => match checked_login_dir(&self.cfg, name) {
                     Ok(dir) => Some(source.claude_login(&dir)),
                     Err(e) => {
                         tracing::warn!(%runtime, seat = %turn.seat, "refusal login unavailable: {e}");
