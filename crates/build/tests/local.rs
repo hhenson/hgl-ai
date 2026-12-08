@@ -128,6 +128,202 @@ fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn builder_only_profile_builds_core_with_a_fresh_compiler_cache() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::Cancel;
+    use hgl_ai_build::recipe::{Need, Recipe};
+    use hgl_ai_proto::build::BuildStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fleet = tmp.path().join("fleet");
+    let core = fleet.join("hgl_core.git");
+    let compiler = fleet.join("hgl-compiler.git");
+    for repo in [&core, &compiler] {
+        std::fs::create_dir_all(repo).unwrap();
+        git(repo, &["init", "--quiet", "-b", "main"]);
+    }
+    std::fs::write(core.join("core.txt"), "pinned").unwrap();
+    git(&core, &["add", "."]);
+    git(&core, &["commit", "--quiet", "-m", "pinned core"]);
+    let core_pin = git(&core, &["rev-parse", "HEAD"]);
+    std::fs::write(core.join("core.txt"), "new").unwrap();
+    git(&core, &["commit", "--quiet", "-am", "new core"]);
+    let core_head = git(&core, &["rev-parse", "HEAD"]);
+
+    git(
+        &compiler,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{core_pin},spec/hgl_core"),
+        ],
+    );
+    std::fs::write(
+        compiler.join(".gitmodules"),
+        "[submodule \"spec/hgl_core\"]\npath = spec/hgl_core\nurl = https://unreachable.invalid/hgl_core.git\n",
+    )
+    .unwrap();
+    std::fs::write(compiler.join("HGRAPH_TAG"), "fixture\n").unwrap();
+    std::fs::write(
+        compiler.join("Cargo.toml"),
+        "[package]\nname = 'fixture'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        compiler.join("Cargo.lock"),
+        "version = 3\n\n[[package]]\nname = 'fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::create_dir(compiler.join("src")).unwrap();
+    std::fs::write(compiler.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let metadata = compiler.join("crates/hgl_hgraph/ci");
+    std::fs::create_dir_all(&metadata).unwrap();
+    std::fs::write(metadata.join("unsupported_cases.toml"), "").unwrap();
+    git(
+        &compiler,
+        &[
+            "add",
+            ".gitmodules",
+            "HGRAPH_TAG",
+            "Cargo.toml",
+            "Cargo.lock",
+            "src",
+            "crates",
+        ],
+    );
+    git(&compiler, &["commit", "--quiet", "-m", "pinned compiler"]);
+    let compiler_pin = git(&compiler, &["rev-parse", "HEAD"]);
+    std::fs::write(compiler.join("HGRAPH_TAG"), "wrong\n").unwrap();
+    git(&compiler, &["commit", "--quiet", "-am", "new compiler"]);
+
+    // The builder profile has no forge routing. Only the checkout Git runner has
+    // the host configuration, which rewrites the legacy URLs to a local fixture.
+    let cfg: hgl_ai_config::Config = toml::from_str(
+        "host = 'fixture'\n[hub]\nurl = 'nats://127.0.0.1:4222'\ntoken_file = 'fixture'\n[paths]\nwork_root = 'work'\ndata_dir = 'data'\n[builder]\nlocal = true\n",
+    )
+    .unwrap();
+    let global = tmp.path().join("builder.gitconfig");
+    let core_url = cfg.github.clone_url_for("hgl_core");
+    let compiler_url = cfg.github.clone_url_for("hgl-compiler");
+    let prefix = core_url.rsplit_once('/').unwrap().0;
+    std::fs::write(
+        &global,
+        format!(
+            "[url \"file://{}/\"]\n insteadOf = {prefix}/\n[http]\n extraHeader = Authorization: fixture-secret\n",
+            fleet.display()
+        ),
+    )
+    .unwrap();
+    let mut host_git = Git::isolated(&global);
+    // A checkout-only value must never be copied to the recipe environment.
+    host_git
+        .env
+        .push(("FIXTURE_AUTH".into(), "fixture-secret".into()));
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), host_git);
+    let ws = ex
+        .prepare(&Checkout {
+            train_base: Vec::new(),
+            id: "20261208-065323-000001".into(),
+            repo: "hgl_core".into(),
+            url: core_url,
+            head: core_head.clone(),
+            base: None,
+            issue: 0,
+            shell: false,
+            slot: None,
+            worktree: None,
+        })
+        .unwrap();
+    let bin = Path::new(&ws.build).join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let sdk = Path::new(&ws.build).join("hgraph-sdk-fixture");
+    std::fs::create_dir(&sdk).unwrap();
+    std::fs::write(sdk.join("hgl-sdk.txt"), "").unwrap();
+    for (name, script) in [
+        ("flock", "#!/bin/sh\nexit 0\n"),
+        (
+            "cargo",
+            r#"#!/bin/sh
+set -eu
+test "${FIXTURE_AUTH+set}" != set
+test "$(cat spec/hgl_core/core.txt)" = pinned
+test "$(cat HGRAPH_TAG)" = fixture
+test "$(git config --local --get remote.origin.url)" = "$HGL_AI_GIT_COMPILER"
+test -z "$(git --git-dir="$HGL_AI_GIT_COMPILER" config --local --get http.extraHeader || true)"
+mkdir -p "$CARGO_TARGET_DIR/debug"
+printf '#!/bin/sh\n' >"$CARGO_TARGET_DIR/debug/hgl"
+"#,
+        ),
+    ] {
+        let path = bin.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut recipe = Recipe::parse(include_str!("../../../recipes/hgl_core.toml")).unwrap();
+    recipe.git_dependencies[0].rev = compiler_pin.clone();
+    recipe.git_dependencies[1].rev = core_pin;
+    let step = recipe
+        .steps
+        .iter_mut()
+        .find(|s| s.name == "compiler")
+        .unwrap();
+    step.needs
+        .retain(|need| matches!(Need::parse(need).unwrap(), Need::Git(_)));
+    let mut env = driver::build_env("fixture", &ws);
+    env.extend([
+        ("HGL_AI_BUILD_COLD".into(), "1".into()),
+        ("HGL_SDK_HGRAPH_SDKS".into(), ws.build.clone()),
+    ]);
+    // Both direct and Seatbelt steps use the fixture's tools.
+    step.env.insert(
+        "PATH".into(),
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    );
+    let logs = tmp.path().join("logs");
+    let result = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &Meta {
+            builder_job: true,
+            repo: "hgl_core".into(),
+            head: Some(core_head),
+            ..Meta::default()
+        },
+        &Options {
+            only: Some(vec!["compiler".into()]),
+            git_urls: driver::git_urls(&recipe, |repo| cfg.github.clone_url_for(repo)),
+            env,
+            log_dir: logs.clone(),
+            ..Options::default()
+        },
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let log = std::fs::read_to_string(logs.join("compiler.log")).unwrap_or_default();
+    assert_eq!(
+        result.summary.status,
+        BuildStatus::Pass,
+        "{:?}\n{log}",
+        result.summary
+    );
+    assert!(log.contains(&compiler_pin), "{log}");
+    assert!(
+        !log.contains("fixture-secret") && !log.contains(&compiler_url),
+        "{log}"
+    );
+    assert!(
+        Path::new(&ws.build)
+            .join(format!("compiler-cache/compiler-{compiler_pin}/.complete"))
+            .is_file()
+    );
+    ex.cleanup(&ws).unwrap();
+}
+
 /// Carbon's second review of #12, finding 8: a step sees every SDK the builder has, not
 /// only the ones it needs (an optional prefix, as `recipes/hgraph.toml` reads).
 #[test]

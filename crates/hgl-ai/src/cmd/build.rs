@@ -907,6 +907,10 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         gate: false,
         env: driver::build_env(&id, &ws),
+        git_urls: driver::git_urls(&recipe, |repo| match &cfg {
+            Some(cfg) => super::builder::configured_clone_url(cfg, repo),
+            None => hgl_ai_config::Github::default().clone_url_for(repo),
+        }),
         cargo,
         log_dir: run_dir.clone(),
     };

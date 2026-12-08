@@ -228,6 +228,28 @@ pub trait Executor: Send + Sync {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     /// Check out `c` in a job directory of its own.
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep>;
+    /// Fetch a declared pin into this job's scratch using the checkout's Git transport.
+    fn stage_git(
+        &self,
+        _ws: &Workspace,
+        _dep: &crate::recipe::GitDependency,
+        _url: &str,
+    ) -> Result<String, HostError> {
+        Err(HostError::Failed(
+            "this executor does not stage Git dependencies".into(),
+        ))
+    }
+    /// On a network-isolated executor, fill the cache the step's Cargo will use.
+    fn fetch_git_cargo(
+        &self,
+        _ws: &Workspace,
+        _mirror: &str,
+        _cargo: Option<&CargoPaths>,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Fill the dependency caches the steps then read offline, before the first step:
     /// never inside a step's profile, with network, and running no project code (no
     /// build scripts, no package scripts, no checkout configuration). Its logs go into
@@ -341,6 +363,49 @@ pub(crate) trait HostOps: Executor {
             "a worktree build reads a host-local source; this executor has none".into(),
         ))
     }
+}
+
+/// Only the objects and a pinned branch enter the workspace. In particular, Git
+/// configuration, templates, fetch diagnostics and the remote URL stay private to
+/// the checkout transport. The mirror is new for each run and cleaned with its scratch.
+pub(crate) fn stage_git(
+    h: &dyn HostOps,
+    ws: &Workspace,
+    dep: &crate::recipe::GitDependency,
+    url: &str,
+) -> Result<String, HostError> {
+    let mirror = format!("{}/git-dependencies/{}", ws.tmp, dep.name);
+    h.mkdirs(&mirror)?;
+    let branch = "refs/heads/pinned";
+    let refspec = format!("+{}:{branch}", dep.rev);
+    for (action, args) in [
+        (
+            "initializing mirror",
+            vec!["init", "--quiet", "--bare", "--template="],
+        ),
+        (
+            "fetching pinned commit",
+            vec![
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-recurse-submodules",
+                "--depth=1",
+                "--",
+                url,
+                &refspec,
+            ],
+        ),
+        ("setting mirror HEAD", vec!["symbolic-ref", "HEAD", branch]),
+    ] {
+        match h.git(&mirror, &args) {
+            Ok(out) if out.ok => {}
+            Err(HostError::Unreachable(_)) => return Err(HostError::Unreachable(action.into())),
+            _ => return Err(HostError::Failed(action.into())),
+        }
+    }
+    Ok(mirror)
 }
 
 const MERGE_IDENTITY: [&str; 6] = [

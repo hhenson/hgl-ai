@@ -1747,6 +1747,15 @@ impl Executor for Ssh {
         checkout(self, &self.work_dir, c)
     }
 
+    fn stage_git(
+        &self,
+        ws: &Workspace,
+        dep: &crate::recipe::GitDependency,
+        url: &str,
+    ) -> Result<String, HostError> {
+        super::stage_git(self, ws, dep, url)
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         if let Err(e) = supported(self.platform) {
             return StepRun {

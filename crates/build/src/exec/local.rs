@@ -429,6 +429,12 @@ impl Local {
         [self.clones_dir(), self.jobs_dir(), self.cargo_cache_dir()]
     }
 
+    fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
+        let roots = self.git_roots();
+        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+        self.launcher.start("git", &roots)?.capture(cmd)
+    }
+
     /// What a step may write: its job directory (a slot's included) or its foreground
     /// tree, and its Cargo directory.
     fn step_roots(ws: &Workspace, cargo: Option<&CargoPaths>) -> Vec<PathBuf> {
@@ -1168,15 +1174,9 @@ impl Executor for Local {
             .envs(self.git.env.iter().map(|(k, v)| (k, v)))
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
-        let roots = self.git_roots();
-        let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
-        let o = self
-            .launcher
-            .start("git", &roots)
-            .and_then(|launch| launch.capture(&cmd))
-            .map_err(fail)?;
+        let o = self.capture_git(&cmd).map_err(fail)?;
         Ok(Out {
             ok: o.status.success(),
             code: o.status.code(),
@@ -1187,6 +1187,64 @@ impl Executor for Local {
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
         checkout(self, &self.root.display().to_string(), c)
+    }
+
+    fn stage_git(
+        &self,
+        ws: &Workspace,
+        dep: &crate::recipe::GitDependency,
+        url: &str,
+    ) -> Result<String, HostError> {
+        super::stage_git(self, ws, dep, url)
+    }
+
+    fn fetch_git_cargo(
+        &self,
+        ws: &Workspace,
+        mirror: &str,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        if self.platform != Platform::Macos
+            || self.mac_mode(ws).map_err(|e| e.to_string())? != MacStepMode::MultiUser
+        {
+            return Ok(());
+        }
+        let scratch =
+            tempfile::tempdir_in(&ws.tmp).map_err(|e| format!("Cargo fetch scratch: {e}"))?;
+        let src = scratch.path().join("src");
+        // Materialize only the local pin, with no host Git configuration, hooks, or
+        // network. The existing profiled fetch runs Cargo from its own clean directory.
+        let mut cmd = Command::new(&self.git.program);
+        cmd.current_dir(scratch.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args([
+                "clone",
+                "--quiet",
+                "--no-local",
+                "--template=",
+                "--",
+                mirror,
+            ])
+            .arg(&src);
+        if !self.capture_git(&cmd).is_ok_and(|out| out.status.success()) {
+            return Err("could not materialize the pinned checkout for Cargo fetch".into());
+        }
+        let mut dependency = ws.clone();
+        dependency.src = src.to_string_lossy().into_owned();
+        std::fs::create_dir_all(log_dir).map_err(|e| format!("Cargo fetch logs: {e}"))?;
+        self.profiled_fetch(&dependency, cargo, &[], log_dir, cancel)
+            .map(|_| ())
     }
 
     fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {

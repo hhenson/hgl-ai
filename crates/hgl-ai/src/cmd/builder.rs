@@ -71,7 +71,7 @@ struct BuilderListing<'a> {
     missing_tools: Vec<BuilderMissingTools>,
 }
 
-fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
+pub(super) fn configured_clone_url(cfg: &hgl_ai_config::Config, repo: &str) -> String {
     cfg.resolve_forge_repo(repo)
         .map(|resolved| resolved.clone_url)
         .unwrap_or_else(|_| cfg.github.clone_url_for(repo))

@@ -12,7 +12,7 @@ use hgl_ai_proto::build::{
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
 
-use crate::exec::{Cancel, CargoPaths, Executor, StepSpec, Workspace, expand_vars};
+use crate::exec::{Cancel, CargoPaths, Executor, HostError, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Reports};
 use crate::recipe::{Need, Recipe, sdk_var};
 use crate::selection;
@@ -61,8 +61,19 @@ pub struct Options {
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
     pub cargo: Option<CargoPaths>,
+    /// Clone URLs resolved by the caller using the same configuration as checkout.
+    pub git_urls: BTreeMap<String, String>,
     /// Where the step logs and artifacts go (a local directory).
     pub log_dir: PathBuf,
+}
+
+/// Resolve each declared repository through the builder's checkout configuration.
+pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<String, String> {
+    recipe
+        .git_dependencies
+        .iter()
+        .map(|d| (d.repo.clone(), resolve(&d.repo)))
+        .collect()
 }
 
 /// A summary with no steps yet.
@@ -388,12 +399,65 @@ pub fn drive(
         })
         .cloned()
         .collect();
+    let mut mirrors = BTreeMap::new();
+    for dep in &recipe.git_dependencies {
+        if cancel.is_cancelled()
+            || !planned.iter().any(|(step, p)| {
+                !p.is_skipped()
+                    && step
+                        .needs()
+                        .iter()
+                        .any(|n| matches!(n, Need::Git(name) if *name == dep.name))
+            })
+        {
+            continue;
+        }
+        let staged = opts
+            .git_urls
+            .get(&dep.repo)
+            .ok_or_else(|| HostError::Failed("no configured clone URL".into()))
+            .and_then(|url| exec.stage_git(ws, dep, url));
+        match staged {
+            Ok(mirror) => {
+                mirrors.insert(dep.var(), mirror);
+            }
+            Err(HostError::Unreachable(_)) => {
+                return Driven {
+                    summary: s,
+                    unreachable: true,
+                };
+            }
+            Err(HostError::Failed(why)) => {
+                return Driven {
+                    summary: not_run(s, format!("Git dependency {}: {why}", dep.name)),
+                    unreachable: false,
+                };
+            }
+        }
+    }
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
             Err(why) => {
                 return Driven {
                     summary: not_run(s, format!("dependency fetch: {why}")),
+                    unreachable: false,
+                };
+            }
+        }
+        for dep in recipe.git_dependencies.iter().filter(|dep| dep.cargo) {
+            if let Some(mirror) = mirrors.get(&dep.var())
+                && !cancel.is_cancelled()
+                && let Err(why) = exec.fetch_git_cargo(
+                    ws,
+                    mirror,
+                    opts.cargo.as_ref(),
+                    &log_dir.join(format!("fetch-git-{}", dep.name)),
+                    cancel,
+                )
+            {
+                return Driven {
+                    summary: not_run(s, format!("Git dependency {}: {why}", dep.name)),
                     unreachable: false,
                 };
             }
@@ -462,6 +526,12 @@ pub fn drive(
                     if !env.iter().any(|(k, _)| *k == var) {
                         missing =
                             Some(format!("needs {need}: this builder does not stage sources"));
+                    }
+                }
+                Need::Git(n) => {
+                    let var = crate::recipe::git_var(n);
+                    if let Some(path) = mirrors.get(&var) {
+                        env.push((var, path.clone()));
                     }
                 }
                 Need::Tool(t) => match exec.has_tool(t) {

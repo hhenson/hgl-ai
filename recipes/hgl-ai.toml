@@ -219,7 +219,8 @@ system_config=$(mktemp "${TMPDIR:?}/hgl-ai-git-system.XXXXXX")
 trap 'rm -f "$system_config"' EXIT
 printf '[safe]\n\tdirectory = *\n' >"$system_config"
 GIT_CONFIG_SYSTEM="$system_config" cargo test -p hgl-ai-build --locked --features integration-tests --test worktree a_builder_of_another_owner_reads_a_snapshot_read_only -- --exact &&
-cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree
+cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree &&
+cargo test -p hgl-ai-build --locked --features integration-tests --test local builder_only_profile_builds_core_with_a_fresh_compiler_cache -- --exact
 """
 platforms = ["linux", "macos"]
 paths = ["crates/build/**", "crates/bridge/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
