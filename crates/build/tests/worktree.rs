@@ -222,6 +222,9 @@ impl Rig {
 
     fn checkout(&self, head: &str, source: Option<&Path>) -> Checkout {
         Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: "20261207-120000-000001".into(),
             repo: "demo".into(),
@@ -580,6 +583,9 @@ fn separate_builder_user_fetches_seat_snapshot_read_only() {
         let source = root.join("work/snapshots/20261207-120000-abcdef.bundle");
         let ex = Local::new(root.join("builder-user"), BTreeMap::new(), Git::default());
         let checkout = Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: "20261207-120000-abcdef".into(),
             repo: "demo".into(),

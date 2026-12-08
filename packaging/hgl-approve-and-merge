@@ -7,7 +7,21 @@ check_repo() {
 }
 
 # The binary authorizes the repository using the fixed configuration below.
-export LC_ALL=C
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH LC_ALL=C
+registered_home() {
+    user=$(id -un)
+    case "$user" in ''|-*|*[!a-zA-Z0-9_.-]*) exit 2 ;; esac
+    case "$(uname -s)" in
+        Darwin)
+            record=$(dscl . -read "/Users/$user" NFSHomeDirectory)
+            case "$record" in 'NFSHomeDirectory: '*) printf '%s\n' "${record#*: }" ;; *) exit 2 ;; esac ;;
+        Linux)
+            record=$(getent passwd "$user")
+            printf '%s\n' "$record" | cut -d : -f 6 ;;
+        *) exit 2 ;;
+    esac
+}
 if [ "$#" = 2 ] && [ "$1" = --check-train ]; then
     check_repo "$2"
     set -- gh check-train-local "$2"
@@ -30,6 +44,8 @@ else
 fi
 cd /
 umask 077
-exec /usr/bin/env -i HOME=/var/lib/hgl-lander PATH=/usr/local/bin:/usr/bin:/bin \
-    HGL_AI_SEAT=controller /usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml \
+home=$(registered_home)
+case "$home" in /*) ;; *) exit 2 ;; esac
+exec /usr/bin/env -i HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin \
+    /usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml \
     "$@"

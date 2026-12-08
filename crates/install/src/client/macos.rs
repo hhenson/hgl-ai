@@ -8,24 +8,23 @@ use crate::service::{self, Service, Slot, Spec, daemon_pair};
 use crate::sys::shell_quote;
 use crate::{Cmd, Result, System, other};
 
-const STEPS: &str = include_str!("macos-install.sh");
+const ACCOUNT_STEPS: &str = include_str!("../macos-account.sh");
+const STEPS: &str = concat!(
+    include_str!("../macos-launchd.sh"),
+    include_str!("macos-install.sh")
+);
 pub(crate) const OWNER_KEY: &str = "HGL_AI_CLIENT_OWNER";
 const SYSTEM_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 // Hold the same kernel lock through account lookup, migration and bootstrap, even
 // when the owner applies a previously printed script. Process exit releases it.
-const LOCK: &str = r#"/usr/bin/perl -MFcntl=:flock,F_SETFD -e '
+pub(crate) const LOCK: &str = r#"/usr/bin/perl -MFcntl=:flock,F_SETFD -e '
 open(my $dir, "<", "/Library/LaunchDaemons") or die "open LaunchDaemons: $!";
-flock($dir, LOCK_EX | LOCK_NB) or die "another client install is active: $!";
+flock($dir, LOCK_EX | LOCK_NB) or die "another service install is active: $!";
 fcntl($dir, F_SETFD, 0) or die "cannot retain lock: $!";
 exec("/bin/sh", "-eu") or die "cannot run install: $!";' <<'HGL_CLIENT_INSTALL'"#;
 
-pub(crate) fn account_name(s: &str) -> bool {
-    s.len() <= 64
-        && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
-}
+pub(crate) use hgl_ai_config::install::account_name;
 
 fn path_arg(path: &Path) -> Result<&str> {
     path.to_str()
@@ -40,14 +39,25 @@ struct Account<'a> {
 }
 
 impl<'a> Account<'a> {
-    fn new(sys: &dyn System, name: &'a str, service: Service, owner: &str) -> Result<Self> {
+    fn new(
+        sys: &dyn System,
+        name: &'a str,
+        service: Service,
+        owner: &str,
+        configured_home: Option<&Path>,
+    ) -> Result<Self> {
         if !account_name(name) || name == "root" || name == owner {
             return Err(other(
                 "use a dedicated non-admin account for each client daemon",
             ));
         }
-        let home = crate::system::home_of(sys, name)
-            .unwrap_or_else(|| PathBuf::from(format!("/Library/{name}")));
+        let home = configured_home
+            .map(Path::to_path_buf)
+            .or_else(|| crate::system::home_of(sys, name))
+            .unwrap_or_else(|| PathBuf::from("/Library").join(name));
+        if !hgl_ai_config::install::account_home(&home) {
+            return Err(other("invalid macOS client account home"));
+        }
         path_arg(&home)?;
         Ok(Self {
             name,
@@ -144,7 +154,7 @@ impl<'a> Account<'a> {
         Ok(format!("(cd / && {as_role} {cmd}) < {input}\n"))
     }
 
-    fn daemon(&self, script: &mut String, exe: &str, owner: &str) {
+    fn daemon(&self, script: &mut String, exe: &str, owner: &str, label: &str) {
         let home = self.home.display();
         let mut args = vec![
             self.service.short().into(),
@@ -176,7 +186,7 @@ impl<'a> Account<'a> {
                     script,
                     "builder_plist_{}() {{\n    cat <<'HGL_PLIST'\n{}HGL_PLIST\n}}",
                     slot.letter(),
-                    daemon_pair::render(&spec, slot, self.name, &self.home)
+                    daemon_pair::render(&spec, label, slot, self.name, &self.home)
                 )
                 .unwrap();
             }
@@ -186,8 +196,8 @@ impl<'a> Account<'a> {
         writeln!(
             script,
             "daemon {} <<'HGL_PLIST'\n{}HGL_PLIST",
-            self.service.label(),
-            service::render_launchd_daemon(&spec, self.name, &self.home)
+            label,
+            service::render_launchd_daemon_as(&spec, label, self.name, &self.home)
         )
         .unwrap();
     }
@@ -224,32 +234,45 @@ pub fn install(
         .ok_or_else(|| other("run macOS client install as the owner, from their login"))?;
     let owner_home =
         crate::system::home_of(sys, &owner).ok_or_else(|| other("cannot find the owner's home"))?;
+    let profile = &sys.env().install;
+    let bridge_label = service::checked_launchd_label(sys, Service::Bridge, true)?;
+    let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
+    let bridge_installed = service::daemon_property(sys, Service::Bridge, "UserName");
+    let builder_installed = service::daemon_property(sys, Service::Builder, "UserName");
     let bridge_user = user
-        .map(str::to_owned)
-        .or_else(|| service::daemon_property(sys, Service::Bridge, "UserName"));
-    let bridge = Account::new(
-        sys,
-        bridge_user.as_deref().unwrap_or("_hgl-bot"),
-        Service::Bridge,
-        &owner,
-    )?;
+        .or(bridge_installed.as_deref())
+        .unwrap_or(&profile.macos_bridge.user);
     let builder_user = o
         .builder_user
-        .clone()
-        .or_else(|| service::daemon_property(sys, Service::Builder, "UserName"));
+        .as_deref()
+        .or(builder_installed.as_deref())
+        .unwrap_or(&profile.macos_builder.user);
+    let bridge = Account::new(
+        sys,
+        bridge_user,
+        Service::Bridge,
+        &owner,
+        (bridge_user == profile.macos_bridge.user && bridge_installed.is_none())
+            .then_some(profile.macos_bridge.home.as_path()),
+    )?;
     let builder = o
         .builder
         .then(|| {
             Account::new(
                 sys,
-                builder_user.as_deref().unwrap_or("_hgl-build"),
+                builder_user,
                 Service::Builder,
                 &owner,
+                (builder_user == profile.macos_builder.user && builder_installed.is_none())
+                    .then_some(profile.macos_builder.home.as_path()),
             )
         })
         .transpose()?;
-    if builder.as_ref().is_some_and(|b| b.name == bridge.name) {
-        return Err(other("use separate bridge and builder accounts"));
+    if builder
+        .as_ref()
+        .is_some_and(|b| b.name == bridge.name || b.home == bridge.home)
+    {
+        return Err(other("use separate bridge and builder accounts and homes"));
     }
     let exe = sys.env().service_exe(sys);
     if !exe.is_absolute() || exe.file_name().is_none() || exe.starts_with(&owner_home) {
@@ -259,8 +282,8 @@ pub fn install(
     }
     let exe = path_arg(&exe)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{STEPS}\n{}owner_home={}\n",
-        daemon_pair::script_vars(),
+        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}owner_home={}\n",
+        daemon_pair::script_vars(&builder_label),
         shell_quote(path_arg(&owner_home)?)
     );
     writeln!(
@@ -271,6 +294,32 @@ pub fn install(
     .unwrap();
     script.push_str("registered=$(dscl . -read \"/Users/$(id -un)\" NFSHomeDirectory)\n");
     script.push_str("[ \"$registered\" = \"NFSHomeDirectory: $owner_home\" ] && [ -d \"$owner_home\" ] || fail 'owner home changed'\n");
+    let labels = |service: Service| profile.namespaces().map(move |ns| service.label_in(ns));
+    let server_labels = [
+        Service::Hub,
+        Service::Coord,
+        Service::Console,
+        Service::Slack,
+        Service::Scheduler,
+    ]
+    .into_iter()
+    .flat_map(labels)
+    .collect::<Vec<_>>()
+    .join(" ");
+    let agent_labels = [Service::Bridge, Service::Builder]
+        .into_iter()
+        .flat_map(labels)
+        .collect::<Vec<_>>()
+        .join(" ");
+    writeln!(
+        script,
+        "server_labels={}\nagent_labels={}",
+        shell_quote(&server_labels),
+        shell_quote(&agent_labels)
+    )
+    .unwrap();
+    verify_namespace(&mut script, sys, Service::Bridge, &bridge_label);
+    verify_namespace(&mut script, sys, Service::Builder, &builder_label);
     for (service, implicit) in [
         (Service::Bridge, user.is_none().then_some(bridge.name)),
         (
@@ -282,8 +331,11 @@ pub fn install(
         ),
     ] {
         let labels = match service {
-            Service::Builder => vec![daemon_pair::label(Slot::A), daemon_pair::label(Slot::B)],
-            _ => vec![service.label()],
+            Service::Builder => vec![
+                daemon_pair::label(&builder_label, Slot::A),
+                daemon_pair::label(&builder_label, Slot::B),
+            ],
+            _ => vec![bridge_label.clone()],
         };
         for label in labels {
             writeln!(
@@ -319,15 +371,19 @@ pub fn install(
         writeln!(script, "check_log {}", log.display()).unwrap();
         writeln!(logs, "job_log {} {}", account.name, log.display()).unwrap();
     }
-    for s in [Service::Bridge, Service::Builder] {
-        let label = s.label();
+    for label in [&bridge_label, &builder_label] {
         writeln!(
             script,
             "loaded gui/\"$(id -u)\"/{label} || :\nloaded system/{label} || :"
         )
         .unwrap();
     }
-    writeln!(script, "loaded system/{} || :", daemon_pair::label(Slot::B)).unwrap();
+    writeln!(
+        script,
+        "loaded system/{} || :",
+        daemon_pair::label(&builder_label, Slot::B)
+    )
+    .unwrap();
 
     let mut configure = bridge.plan_configuration(
         &mut script,
@@ -353,14 +409,52 @@ pub fn install(
     script.push_str(&logs);
     script.push_str("retire_agents\n");
     // A running builder hands over in `builder_daemon` instead (hgl-ai#1122).
-    writeln!(script, "unload system/{}", Service::Bridge.label()).unwrap();
+    writeln!(script, "unload system/{bridge_label}").unwrap();
     if builder.is_none() {
         script.push_str("builder_remove\n");
     }
     for account in accounts() {
-        account.daemon(&mut script, exe, &owner);
+        let label = if account.service == Service::Bridge {
+            &bridge_label
+        } else {
+            &builder_label
+        };
+        account.daemon(&mut script, exe, &owner, label);
     }
     apply(sys, script, print_only, Some(&o.hub))
+}
+
+// A saved script must recheck alternate labels under the installation lock.
+pub(crate) fn verify_namespace(
+    script: &mut String,
+    sys: &dyn System,
+    service: Service,
+    selected: &str,
+) {
+    for label in sys
+        .env()
+        .install
+        .namespaces()
+        .map(|ns| service.label_in(ns))
+    {
+        if label != selected {
+            writeln!(
+                script,
+                "reject_other_label {label} {}",
+                service::daemon_path(&label).display()
+            )
+            .unwrap();
+            if service == Service::Builder {
+                let next = daemon_pair::label(&label, Slot::B);
+                writeln!(
+                    script,
+                    "reject_other_label {next} {}",
+                    service::daemon_path(&next).display()
+                )
+                .unwrap();
+            }
+        }
+    }
 }
 
 fn apply(sys: &dyn System, script: String, print_only: bool, hub: Option<&str>) -> Result<()> {
@@ -412,23 +506,30 @@ fn apply_as(
 
 /// Remove managed daemons and clean files only inside their own accounts.
 pub fn uninstall(sys: &dyn System, purge: bool, print_only: bool) -> Result<()> {
-    let mut script = format!("#!/bin/sh\n{LOCK}\n{STEPS}\n{}", daemon_pair::script_vars());
+    let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
+    let bridge_label = service::checked_launchd_label(sys, Service::Bridge, true)?;
+    let mut script = format!(
+        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}",
+        daemon_pair::script_vars(&builder_label)
+    );
+    verify_namespace(&mut script, sys, Service::Builder, &builder_label);
+    verify_namespace(&mut script, sys, Service::Bridge, &bridge_label);
     // The builder's two daemons (hgl-ai#1122), then the bridge's.
     for (service, label, plist) in [
         (
             Service::Builder,
-            daemon_pair::label(Slot::A),
-            daemon_pair::plist(Slot::A),
+            daemon_pair::label(&builder_label, Slot::A),
+            daemon_pair::plist(&builder_label, Slot::A),
         ),
         (
             Service::Builder,
-            daemon_pair::label(Slot::B),
-            daemon_pair::plist(Slot::B),
+            daemon_pair::label(&builder_label, Slot::B),
+            daemon_pair::plist(&builder_label, Slot::B),
         ),
         (
             Service::Bridge,
-            Service::Bridge.label(),
-            service::system_unit_path(crate::Os::MacOs, Service::Bridge),
+            bridge_label.clone(),
+            service::daemon_path(&bridge_label),
         ),
     ] {
         let dest = path_arg(&plist)?;
@@ -501,7 +602,8 @@ pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
             other("a builder handover is in progress or was interrupted; rerun `hgl-ai client install` once the outgoing builder has finished (`hgl-ai builder list`)")
         })?,
     };
-    let plist = daemon_pair::plist(slot);
+    let builder_label = service::checked_launchd_label(sys, Service::Builder, true)?;
+    let plist = daemon_pair::plist(&builder_label, slot);
     let mut text = sys.read_to_string(&plist).map_err(crate::io_at(&plist))?;
     if !text.ends_with('\n') {
         text.push('\n');
@@ -512,18 +614,24 @@ pub fn handover(sys: &dyn System, print_only: bool) -> Result<()> {
     let home = service::daemon_property(sys, Service::Builder, "EnvironmentVariables.HOME")
         .map(PathBuf::from)
         .ok_or_else(|| other("cannot read the builder daemon's HOME"))?;
-    let standby = daemon_pair::retarget(&text, slot, &home)?;
+    let standby = daemon_pair::retarget(&text, &builder_label, slot, &home)?;
     path_arg(&home)?;
     let mut script = format!(
-        "#!/bin/sh\n{LOCK}\n{STEPS}\n{}{}",
-        daemon_pair::script_vars(),
+        "#!/bin/sh\n{LOCK}\n{ACCOUNT_STEPS}\n{STEPS}\n{}{}",
+        daemon_pair::script_vars(&builder_label),
         daemon_pair::script_account(&role, &home)
     );
+    verify_namespace(&mut script, sys, Service::Builder, &builder_label);
     for s in [Slot::A, Slot::B] {
         // The plists' owner is the one running this.
-        writeln!(script, "verify_daemon {} {role}", daemon_pair::label(s)).unwrap();
+        writeln!(
+            script,
+            "verify_daemon {} {role}",
+            daemon_pair::label(&builder_label, s)
+        )
+        .unwrap();
     }
-    let selected = daemon_pair::label(slot);
+    let selected = daemon_pair::label(&builder_label, slot);
     writeln!(
         script,
         "[ \"$(journal)\" = {} ] || fail 'the selected builder daemon changed; rerun hgl-ai builder handover'",
@@ -615,6 +723,14 @@ mod tests {
         let fixture = dir.path().join("Library");
         fs::create_dir_all(&fixture).unwrap();
         let mut f = Fake::new(&fixture, Os::MacOs);
+        let installed_namespace = "org.fixture.coordination";
+        f.env.install.service_namespace = installed_namespace.into();
+        f.env.install.macos_bridge.user = "_bot".into();
+        f.env.install.macos_bridge.home = "/Library/fixture-seat-home".into();
+        f.env.install.macos_builder.user = "_build".into();
+        f.env.install.macos_builder.home = "/Library/fixture-build-home".into();
+        let bridge_label = Service::Bridge.label_in(installed_namespace);
+        let builder_label = Service::Builder.label_in(installed_namespace);
         f.env.exe = "/usr/local/bin/hgl-ai".into();
         let owner_home = f.env.home.clone();
         let record = crate::sys::fake::dscl_user("owner");
@@ -627,7 +743,6 @@ mod tests {
             _ => Output::failure(1, "not found"),
         });
         let mut opts = super::super::tests::opts();
-        opts.builder_user = Some("_build".into());
         let agents = f.env.home.join("Library/LaunchAgents");
         for d in [agents.clone(), fixture.join("Library/LaunchDaemons")] {
             fs::create_dir_all(d).unwrap();
@@ -642,7 +757,7 @@ mod tests {
         fs::write(f.env.home.join("builder.cred"), "private builder fixture").unwrap();
         let printed = |o: &ClientOpts, token: Option<&str>| {
             f.said.borrow_mut().clear();
-            install(&f, o, Some("_bot"), token, true).unwrap();
+            install(&f, o, None, token, true).unwrap();
             assert!(f.runs().is_empty());
             let script = f.output();
             assert!(
@@ -713,15 +828,11 @@ mod tests {
         fs::write(fixture.join("user._build"), "").unwrap();
         fs::write(fixture.join("admin"), "").unwrap();
         assert!(!run(&script).status.success());
-        assert!(
-            !fixture
-                .join(format!("system.{}", Service::Bridge.label()))
-                .exists()
-        );
+        assert!(!fixture.join(format!("system.{bridge_label}")).exists());
         assert_agents_intact();
         assert!(!fixture.join("created").exists());
         fs::remove_file(fixture.join("admin")).unwrap();
-        let builder_home = fixture.join("Library/_build");
+        let builder_home = fixture.join("Library/fixture-build-home");
         fs::write(&builder_home, "unexpected file").unwrap();
         let unexpected_home = run(&script);
         assert!(!unexpected_home.status.success());
@@ -758,7 +869,7 @@ mod tests {
             .join("\n");
         assert!(run(&missing_logs).status.success());
         assert_eq!(
-            fs::read_to_string(fixture.join(format!("system.{}", Service::Bridge.label())))
+            fs::read_to_string(fixture.join(format!("system.{bridge_label}")))
                 .unwrap()
                 .trim(),
             "last exit code = 78"
@@ -767,9 +878,7 @@ mod tests {
         let interrupted = run(&script);
         assert!(!interrupted.status.success());
         assert!(
-            fixture
-                .join(format!("system.{}", Service::Bridge.label()))
-                .exists(),
+            fixture.join(format!("system.{bridge_label}")).exists(),
             "{interrupted:?}"
         );
         fs::remove_file(fixture.join("interrupt")).unwrap();
@@ -800,25 +909,38 @@ mod tests {
         );
         // hgl-ai#1252: the first free role UIDs, and the homes `-roleAccount`
         // ignored at creation, registered by the script and hidden from login.
-        for (user, uid) in [("_bot", "451"), ("_build", "452")] {
+        for (user, uid, home) in [
+            ("_bot", "451", "fixture-seat-home"),
+            ("_build", "452", "fixture-build-home"),
+        ] {
             assert_eq!(
                 fs::read_to_string(fixture.join(format!("uid.{user}"))).unwrap(),
                 format!("{uid}\n")
             );
             assert_eq!(
                 fs::read_to_string(fixture.join(format!("home.{user}"))).unwrap(),
-                format!("{}/Library/{user}\n", fixture.display())
+                format!("{}/Library/{home}\n", fixture.display())
             );
             assert_eq!(
                 fs::read_to_string(fixture.join(format!("hidden.{user}"))).unwrap(),
                 "1\n"
             );
         }
-        for (s, user, credential) in [
-            (Service::Bridge, "_bot", "private seat fixture"),
-            (Service::Builder, "_build", "private builder fixture"),
+        for (s, label, user, credential) in [
+            (
+                Service::Bridge,
+                &bridge_label,
+                "_bot",
+                "private seat fixture",
+            ),
+            (
+                Service::Builder,
+                &builder_label,
+                "_build",
+                "private builder fixture",
+            ),
         ] {
-            let path = fixture.join(format!("Library/LaunchDaemons/{}.plist", s.label()));
+            let path = fixture.join(format!("Library/LaunchDaemons/{label}.plist"));
             let plist = fs::read_to_string(path).unwrap();
             assert_eq!(
                 plist.contains("<key>SessionCreate</key>\n  <true/>"),
@@ -838,7 +960,7 @@ mod tests {
                 s.short()
             )));
             assert!(
-                fs::read_to_string(fixture.join(format!("system.{}", s.label())))
+                fs::read_to_string(fixture.join(format!("system.{label}")))
                     .unwrap()
                     .starts_with("\tstate = running\n")
             );
@@ -850,7 +972,10 @@ mod tests {
         }
         // hgl-ai#1122: the first install over a single builder daemon restarts it as
         // the first of two; the second daemon stays disabled.
-        let (a, b) = (daemon_pair::label(Slot::A), daemon_pair::label(Slot::B));
+        let (a, b) = (
+            daemon_pair::label(&builder_label, Slot::A),
+            daemon_pair::label(&builder_label, Slot::B),
+        );
         let journal = fixture.join("Library/Logs/hgl-ai/builder.slot");
         let daemons = fixture.join("Library/LaunchDaemons");
         assert_eq!(fs::read_to_string(&journal).unwrap(), "a\n");
@@ -864,7 +989,7 @@ mod tests {
         let file = |name: String| fs::read_to_string(fixture.join(name)).unwrap_or_default();
         let ready = |slot: &str| {
             file(format!(
-                "Library/_build/.local/share/hgl-ai/builder-{slot}.ready"
+                "Library/fixture-build-home/.local/share/hgl-ai/builder-{slot}.ready"
             ))
         };
         let pid = |label: &str| {
@@ -929,7 +1054,7 @@ mod tests {
             .borrow_mut()
             .insert(daemon_pair::journal_path(), "b\n".into());
         f.system_files.borrow_mut().insert(
-            daemon_pair::plist(Slot::B),
+            daemon_pair::plist(&builder_label, Slot::B),
             next.replace(&fixture_library, "/Library/"),
         );
         let owner_home = f.env.home.clone();
@@ -940,9 +1065,16 @@ mod tests {
         f.on(move |cmd| {
             let a: Vec<&str> = cmd.args.iter().map(String::as_str).collect();
             match a.as_slice() {
-                ["-extract", "UserName", ..] => Output::success("_build\n"),
-                ["-extract", "EnvironmentVariables.HOME", ..] => {
-                    Output::success("/Library/_build\n")
+                ["-extract", "UserName", .., path] if path.ends_with(".builder-next.plist") => {
+                    Output::success("_build\n")
+                }
+                ["-extract", "EnvironmentVariables.HOME", .., path]
+                    if path.ends_with(".builder-next.plist") =>
+                {
+                    Output::success("/Library/fixture-build-home\n")
+                }
+                [".", "-read", "/Users/_build", "NFSHomeDirectory"] => {
+                    Output::success("NFSHomeDirectory: /Library/fixture-build-home")
                 }
                 ["-un"] => Output::success("owner"),
                 _ if cmd.line() == owner_lookup => {
@@ -960,7 +1092,13 @@ mod tests {
         let first = fs::read_to_string(daemons.join(format!("{a}.plist"))).unwrap();
         assert_eq!(
             first,
-            daemon_pair::retarget(&next, Slot::B, &fixture.join("Library/_build")).unwrap()
+            daemon_pair::retarget(
+                &next,
+                &builder_label,
+                Slot::B,
+                &fixture.join("Library/fixture-build-home")
+            )
+            .unwrap()
         );
 
         // An install interrupted after the incoming daemon was ready finishes the switch.
@@ -971,7 +1109,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            fixture.join("Library/_build/.local/share/hgl-ai/builder-b.ready"),
+            fixture.join("Library/fixture-build-home/.local/share/hgl-ai/builder-b.ready"),
             "200\n",
         )
         .unwrap();
@@ -998,15 +1136,62 @@ mod tests {
             fs::read_to_string(archived.path()).unwrap(),
             "previous output"
         );
-        assert!(
-            !fixture
-                .join(format!("system.{}", Service::Builder.label()))
-                .exists()
-        );
+        assert!(!fixture.join(format!("system.{builder_label}")).exists());
         for label in [&a, &b] {
             assert!(!daemons.join(format!("{label}.plist")).exists());
             assert!(!fixture.join(format!("system.{label}")).exists());
         }
         assert!(!journal.exists());
+
+        let bridge_path = service::daemon_path(&bridge_label);
+        f.system_files.borrow_mut().insert(
+            bridge_path,
+            fs::read_to_string(daemons.join(format!("{bridge_label}.plist"))).unwrap(),
+        );
+        f.env.install.service_namespace = "org.fixture.replacement".into();
+        f.env.install.previous_service_namespaces = vec![installed_namespace.into()];
+        let owner_home = f.env.home.clone();
+        let bridge_home = f.env.install.macos_bridge.home.clone();
+        f.on(move |cmd| {
+            let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
+            match (cmd.program.as_str(), args.as_slice()) {
+                ("id", ["-un"]) => Output::success("owner"),
+                ("dscl", [".", "-read", "/Users/owner", "NFSHomeDirectory"]) => {
+                    Output::success(format!("NFSHomeDirectory: {}", owner_home.display()))
+                }
+                ("dscl", [".", "-read", "/Users/_bot", "NFSHomeDirectory"]) => {
+                    Output::success(format!("NFSHomeDirectory: {}", bridge_home.display()))
+                }
+                ("plutil", ["-extract", "UserName", .., path])
+                    if path.ends_with(".coordination.bridge.plist") =>
+                {
+                    Output::success("_bot")
+                }
+                _ => Output::failure(1, "not found"),
+            }
+        });
+        f.said.borrow_mut().clear();
+        install(&f, &opts, None, None, true).unwrap();
+        let adopted = redirect(&f.output(), &fixture);
+        for _ in 0..2 {
+            let result = run(&adopted);
+            assert!(result.status.success(), "{result:?}");
+            let registered = fs::read_dir(&fixture)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("system.") && name.ends_with(".bridge")
+                })
+                .count();
+            assert_eq!(registered, 1);
+            assert!(fixture.join(format!("system.{bridge_label}")).exists());
+            assert!(
+                !daemons
+                    .join("org.fixture.replacement.bridge.plist")
+                    .exists()
+            );
+        }
     }
 }

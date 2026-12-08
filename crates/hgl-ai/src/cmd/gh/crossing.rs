@@ -129,7 +129,7 @@ pub(super) async fn run(
                 .await
                 .map_err(lift)?,
         };
-        let mut cmd = sudo_helper();
+        let mut cmd = sudo_helper(&hgl_ai_config::install::InstallProfile::load()?.lander_user);
         cmd.args([repo, &pr.to_string(), head, &main]);
         let train = matches!(op, Operation::TrainFront(_));
         if train {
@@ -154,9 +154,9 @@ pub(super) async fn run(
     Box::pin(execute(ctx, cfg, s, gh, &bus, op, None)).await
 }
 
-fn sudo_helper() -> tokio::process::Command {
+fn sudo_helper(lander: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("/usr/bin/sudo");
-    cmd.args(["-n", "-u", "hgl-lander", "--", HELPER])
+    cmd.args(["-n", "-u", lander, "--", HELPER])
         .stdin(Stdio::piped())
         .kill_on_drop(true);
     cmd
@@ -232,7 +232,8 @@ pub(super) async fn release_stale(
         if let Some(lease) = bus.lock_snapshot(&key).await? {
             let id = landing_host_id(cfg)?;
             if !local_installation(lease.holder(), &cfg.host, &id) {
-                let cmd = stale_helper_command(repo, dry_run, ctx.json)?;
+                let profile = hgl_ai_config::install::InstallProfile::load()?;
+                let cmd = stale_helper_command(repo, dry_run, ctx.json, &profile.lander_user)?;
                 return supervise_client(cmd, &[], Duration::from_secs(30)).await;
             }
         }
@@ -244,10 +245,11 @@ fn stale_helper_command(
     repo: &str,
     dry_run: bool,
     json: bool,
+    lander: &str,
 ) -> anyhow::Result<tokio::process::Command> {
     check_repo(repo)?;
     // The same dedicated installation that recorded the holder checks its PID.
-    let mut cmd = sudo_helper();
+    let mut cmd = sudo_helper(lander);
     cmd.args([
         "--release-stale",
         repo,
@@ -665,13 +667,13 @@ mod tests {
                 panic!("expected stale recovery")
             };
             assert_eq!(repo, expected);
-            let cmd = stale_helper_command(&repo, dry_run, true).unwrap();
+            let cmd = stale_helper_command(&repo, dry_run, true, "landing_fixture").unwrap();
             assert_eq!(
                 cmd.as_std().get_args().collect::<Vec<_>>(),
                 [
                     "-n",
                     "-u",
-                    "hgl-lander",
+                    "landing_fixture",
                     "--",
                     HELPER,
                     "--release-stale",
@@ -681,7 +683,7 @@ mod tests {
                 ]
             );
         }
-        assert!(stale_helper_command("owner/repo", false, false).is_err());
+        assert!(stale_helper_command("owner/repo", false, false, "landing_fixture").is_err());
     }
 
     #[test]
@@ -775,18 +777,31 @@ mod tests {
     fn installed_helper_executes_only_fixed_command_with_clean_environment() {
         use std::process::Command;
         let script = include_str!("../../../../../packaging/hgl-approve-and-merge");
-        // Substitute only the installed binary to observe its argv, cwd and environment.
-        let probe = r#"/bin/sh -c 'test "$PWD" = / && test "$HOME" = /var/lib/hgl-lander &&
-            test "$HGL_AI_SEAT" = controller && test -z "${GH_CONFIG_DIR-}${HTTPS_PROXY-}${HGL_AI_CONFIG-}${SSL_CERT_FILE-}" &&
+        // Give the helper a fixture account database and observe the installed binary's inputs.
+        let probe = r#"/bin/sh -c 'test "$PWD" = / && test "$HOME" = /fixture/landing-home &&
+            test -z "${HGL_AI_SEAT-}${GH_CONFIG_DIR-}${HTTPS_PROXY-}${HGL_AI_CONFIG-}${SSL_CERT_FILE-}" &&
             printf "%s\n" "$@"' capture"#;
-        let script = script.replace(
-            "/usr/local/bin/hgl-ai --config",
-            &format!("{probe} --config"),
-        );
+        let script = script
+            .replace(
+                "export PATH LC_ALL=C",
+                r#"export PATH LC_ALL=C
+                id() { test "$1" = -un && echo fixture_lander; }
+                uname() { echo Darwin; }
+                dscl() {
+                    test "$*" = '. -read /Users/fixture_lander NFSHomeDirectory' &&
+                        echo 'NFSHomeDirectory: /fixture/landing-home'
+                }"#,
+            )
+            .replace(
+                "/usr/local/bin/hgl-ai --config",
+                &format!("{probe} --config"),
+            );
         let run = |args: &[&str]| {
             Command::new("/bin/sh")
                 .args(["-c", &script, "helper"])
                 .args(args)
+                .env("HOME", "/caller/supplied-home")
+                .env("HGL_AI_SEAT", "caller")
                 .env("GH_CONFIG_DIR", "caller")
                 .env("HTTPS_PROXY", "caller")
                 .env("HGL_AI_CONFIG", "caller")

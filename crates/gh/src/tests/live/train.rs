@@ -1496,6 +1496,9 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         Default::default(),
     );
     let mut checkout = Checkout {
+        author: hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone(),
         id: job.id.clone(),
         repo: job.repo.clone(),
         url: url.into(),

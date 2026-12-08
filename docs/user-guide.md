@@ -65,7 +65,7 @@ hgl-ai server install --listen <tailnet-address>
 
 - This installs the hub and the coordinator, and the console once it is
   [set up](#console).
-- They run as their own OS user (`hgl-ai`; `_hgl-ai` on a Mac).
+- They run as their own [configured OS user](install-profiles.md#service-identities).
 - Run it as yourself. It shows each root step and asks before running it.
   `--print-root-steps` prints them instead.
 - It asks for the coordinator's GitHub token. See [credentials](install.md#credentials).
@@ -83,7 +83,7 @@ The hub host already has one. For each other host, on the hub:
 sudo -u hgl-ai env HOME=/var/lib/hgl-ai hgl-ai server user add build-1 --role seat
 ```
 
-On a Mac hub, use `_hgl-ai` and `/Library/hgl-ai`. Copy the credential file it
+Use the server account and home for the host OS. Copy the credential file it
 names to that host by a secret manager or by hand. Keep it mode 0600.
 A builder gets its own `--role builder` credential.
 
@@ -164,9 +164,9 @@ Services read the file when they start, so restart them after editing it:
 | Where | Restart |
 | --- | --- |
 | Hub, Linux | `sudo systemctl restart hgl-ai-coord.service`, and `hgl-ai-console` and `hgl-ai-slack` if installed |
-| Hub, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.coord`, and `.console` and `.slack` if installed |
+| Hub, Mac | `sudo launchctl kickstart -k system/<namespace>.coord`, and `.console` and `.slack` if installed |
 | Client, Linux | Rerun `hgl-ai client install` |
-| Client, Mac | `sudo launchctl kickstart -k system/io.github.hhenson.hgl-ai.bridge`, and `.builder` if installed |
+| Client, Mac | `sudo launchctl kickstart -k system/<namespace>.bridge`, and `.builder` if installed |
 
 On a Mac, `kickstart -k` stops running turns and builds, so pick a quiet moment.
 A `--same-user` hub uses user services instead

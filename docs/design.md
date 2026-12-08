@@ -493,18 +493,18 @@ Reviewer tasks use `<seat>/<repo>-<pr>-review/` with a detached checkout of
 
 ## 6. Services
 
-`hgl-ai server install` writes system services run as the server user (`hgl-ai`,
-home `/var/lib/hgl-ai`; on macOS `_hgl-ai`, `/Library/hgl-ai`); `client install`
+`hgl-ai server install` writes system services run as the configured
+[server user](install-profiles.md#service-identities). `client install`
 writes the owner's user service. `server install --same-user` writes user services
 for all four.
 
 | Service | Runs as | Linux | macOS |
 | --- | --- | --- | --- |
-| Hub | server user | `/etc/systemd/system/hgl-ai-hub.service`: `hgl-ai server run`, supervising `nats-server -c <data_dir>/nats.conf` and provisioning on every start | `/Library/LaunchDaemons/io.github.hhenson.hgl-ai.hub.plist` |
-| Coordinator | server user | `hgl-ai-coord.service`: `hgl-ai gh coord run` | `io.github.hhenson.hgl-ai.coord` |
-| Console | server user | `hgl-ai-console.service`: `hgl-ai console run` | `io.github.hhenson.hgl-ai.console` |
-| Bridge | owner | `systemd --user` `hgl-ai-bridge.service`: `hgl-ai bridge run` | LaunchAgent `io.github.hhenson.hgl-ai.bridge` |
-| Builder | owner | `systemd --user` `hgl-ai-builder.service`: `hgl-ai builder run` | LaunchAgent `io.github.hhenson.hgl-ai.builder` |
+| Hub | server user | `/etc/systemd/system/hgl-ai-hub.service`: `hgl-ai server run`, supervising `nats-server -c <data_dir>/nats.conf` and provisioning on every start | `<namespace>.hub.plist` |
+| Coordinator | server user | `hgl-ai-coord.service`: `hgl-ai gh coord run` | `<namespace>.coord` |
+| Console | server user | `hgl-ai-console.service`: `hgl-ai console run` | `<namespace>.console` |
+| Bridge | owner | `systemd --user` `hgl-ai-bridge.service`: `hgl-ai bridge run` | LaunchAgent `<namespace>.bridge` |
+| Builder | owner | `systemd --user` `hgl-ai-builder.service`: `hgl-ai builder run` | LaunchAgent `<namespace>.builder` |
 
 Linux services enable lingering (`loginctl enable-linger`) when the user
 allows it, so they survive logout.
@@ -1356,7 +1356,7 @@ publishes `tick` events on `HGL_EVENTS`.
   the gate are the same there.
 - **Owner-approved changes** (*agreed*, thread `q-48e3329e`):
   1. An OS account `hgl-train`, home mode 0700.
-  2. One sudoers line: `hgl-train ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND`. The
+  2. One sudoers line: `hgl-train ALL=(LANDER_USER) NOPASSWD: NOSETENV: HGL_LAND`. The
      controller login's line stays for `gh land` by hand.
   3. The fleet bot token in that home (`[github] token_file`, mode 0600), and
      `train-gh.env` removed from the owner's login at cutover, where every process of

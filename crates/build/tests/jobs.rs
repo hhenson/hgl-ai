@@ -258,6 +258,9 @@ impl Rig {
         .unwrap();
         let origin = bare.display().to_string();
         let settings = Settings {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             clone_url: Arc::new(move |_| origin.clone()),
             toolchains: vec!["git".into()],
             heartbeat: Duration::from_millis(300),
@@ -930,6 +933,9 @@ impl SlotWorld {
     ) -> Result<hgl_ai_build::exec::Workspace, hgl_ai_build::exec::Prep> {
         use hgl_ai_build::exec::Executor;
         let ws = self.ex.prepare(&hgl_ai_build::exec::Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: hgl_ai_proto::build::new_build_id(),
             repo: "demo".into(),
