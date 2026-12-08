@@ -64,6 +64,15 @@ pub struct SystemOpts {
     pub wait: Duration,
 }
 
+/// Public fields returned by the server-account install step. Its configuration
+/// can differ from the client-side record on a reinstall.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct InstalledNetwork {
+    pub listen: String,
+    pub port: u16,
+    pub console_url: Option<String>,
+}
+
 /// What an earlier system install left in this client's configuration: a reinstall
 /// that omits `--host`, `--listen`, `--port` or `--console-url` keeps them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -377,7 +386,7 @@ fn sudo_as(
 }
 
 /// The services' specs as the server user runs them.
-pub fn specs(sys: &dyn System, o: &SystemOpts) -> Vec<Spec> {
+fn specs(sys: &dyn System, o: &SystemOpts, console: bool) -> Vec<Spec> {
     let layout = Layout {
         home: o.home.clone(),
     };
@@ -428,7 +437,7 @@ pub fn specs(sys: &dyn System, o: &SystemOpts) -> Vec<Spec> {
             layout.creds().join(format!("{host}-coord.cred")),
         ));
     }
-    if o.console {
+    if console {
         out.push(svc(
             Service::Console,
             &["console", "run"],
@@ -565,6 +574,9 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         &o.host,
     ]);
     inner = inner.args(o.inner_args.iter().cloned());
+    if !o.print_only {
+        inner = inner.arg("--report-network");
+    }
     if let Some(listen) = &o.console_listen {
         inner = inner.args(["--console-listen", listen]);
     }
@@ -602,9 +614,24 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
             root.note("The server-account step above prints the proxy commands from its effective console configuration.");
         }
     }
-    if !installed.stdout.is_empty() {
-        sys.say(installed.stdout.trim_end());
-    }
+    let network = if o.print_only {
+        InstalledNetwork {
+            listen: o.listen.clone(),
+            port: o.port,
+            console_url: o.console_url.clone().filter(|_| o.console),
+        }
+    } else {
+        // The child emits its public network record last, after ordinary install messages.
+        let output = installed.stdout.trim_end();
+        let (messages, record) = output.rsplit_once('\n').unwrap_or(("", output));
+        let network: InstalledNetwork = serde_json::from_str(record)
+            .map_err(|_| other("server install did not report its resolved network settings"))?;
+        if !messages.is_empty() {
+            sys.say(messages);
+        }
+        network
+    };
+    let hub_url = crate::server::local_url(&network.listen, network.port);
 
     // Units: staged under the owner's data directory, installed by root.
     let stage = env.expand("~/.local/share/hgl-ai/system-units");
@@ -629,7 +656,7 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         )?;
     }
     let mut names = Vec::new();
-    for spec in specs(sys, o) {
+    for spec in specs(sys, o, network.console_url.is_some()) {
         let (text, name) = match os {
             Os::Linux => (
                 service::render_systemd_system(&spec, user, &unit_group, &layout.home),
@@ -701,13 +728,16 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         )?;
     }
     start(&mut root, Service::Hub)?;
-    let host = crate::server::connect_host(&o.listen);
+    let host = crate::server::connect_host(&network.listen);
     if o.print_only {
-        root.note(&format!("wait until the hub answers on {host}:{}", o.port));
-    } else if !wait_port(sys, &host, o.port, o.wait) {
+        root.note(&format!(
+            "wait until the hub answers on {host}:{}",
+            network.port
+        ));
+    } else if !wait_port(sys, &host, network.port, o.wait) {
         return Err(other(format!(
             "the hub did not answer on {host}:{} within {} s; see {}",
-            o.port,
+            network.port,
             o.wait.as_secs(),
             service::system_log_hint(os, Service::Hub)
         )));
@@ -795,7 +825,7 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     };
     let mut next = format!(
         "hgl-ai client install --hub {} --token-file {} --host {}",
-        shell_quote(&crate::server::local_url(&o.listen, o.port)),
+        shell_quote(&hub_url),
         shown,
         o.host
     );
@@ -808,7 +838,7 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
         );
         let mut cmd = Cmd::new("hgl-ai")
             .args(["client", "install", "--hub"])
-            .arg(crate::server::local_url(&o.listen, o.port))
+            .arg(&hub_url)
             .arg("--token-file")
             .arg(token.display().to_string())
             .args(["--host", &o.host, "--no-builder", "--print-root-steps"]);
@@ -832,11 +862,11 @@ pub fn install(sys: &dyn System, o: &SystemOpts) -> Result<Option<String>> {
     cfg.server_user = Some(hgl_ai_config::ServerUser {
         name: user.to_string(),
         home: home.clone(),
-        console_url: o.console_url.clone().filter(|_| o.console),
+        console_url: network.console_url,
         slack: o.slack,
         client_user: client_user.map(str::to_string),
     });
-    cfg.hub.url = crate::server::local_url(&o.listen, o.port);
+    cfg.hub.url = hub_url;
     save_config(sys, env, &cfg)?;
     sys.say("");
     sys.say(&format!("Next, on this host, {who}:"));
@@ -1095,6 +1125,9 @@ mod tests {
         f.on(move |c| {
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
             match (c.program.as_str(), a.as_slice()) {
+                ("sudo", args) if args.contains(&"--report-network") => Output::success(
+                    "proxy instructions from the server account\n{\"listen\":\"192.0.2.11\",\"port\":5129,\"console_url\":\"https://console.example.com:9443\"}\n"
+                ),
                 ("id", ["-un"]) => Output::success("owner\n"),
                 ("id", ["-gn"]) => Output::success("owner\n"),
                 ("id", ["-gn", "agents"]) => Output::success("agents\n"),
@@ -1344,10 +1377,16 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux, true);
         assert_eq!(previous(&f), Previous::default());
+        *f.only_hosts.borrow_mut() = Some(vec!["192.0.2.11".into()]);
         install(&f, &opts(false)).unwrap();
         let p = previous(&f);
-        assert_eq!(p.listen.as_deref(), Some("192.0.2.10"));
-        assert_eq!(p.port, Some(4222));
+        assert_eq!(p.listen.as_deref(), Some("192.0.2.11"));
+        assert_eq!(p.port, Some(5129));
+        assert!(
+            f.output()
+                .contains("proxy instructions from the server account")
+        );
+        assert!(f.output().contains("--hub nats://192.0.2.11:5129"));
         assert_eq!(p.host.as_deref(), Some("hub"));
         assert_eq!(
             p.console_url.as_deref(),

@@ -162,6 +162,9 @@ struct InstallArgs {
     /// server-user step).
     #[arg(long, hide = true)]
     no_services: bool,
+    /// Return the public listener settings to the calling system installer.
+    #[arg(long, hide = true, requires = "no_services")]
+    report_network: bool,
     #[arg(long, hide = true)]
     no_brew: bool,
     #[arg(long, hide = true, value_name = "user|system")]
@@ -323,9 +326,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 artifact_lock: a.artifact_lock,
                 ..server::ServerOpts::default()
             };
-            server::install(pick(a.dry_run), &BusHub, &o)
+            let cfg = server::install(pick(a.dry_run), &BusHub, &o)
                 .await
                 .map_err(lift)?;
+            if a.report_network {
+                let srv = cfg.server.expect("installed server configuration");
+                let settings = install::system::InstalledNetwork {
+                    listen: srv.listen,
+                    port: srv.port,
+                    console_url: cfg.console.filter(|_| o.console).map(|c| c.url),
+                };
+                println!("{}", serde_json::to_string(&settings)?);
+            }
         }
         Sub::Run {
             nats_server,
