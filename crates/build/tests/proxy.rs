@@ -489,6 +489,7 @@ shutil.copyfile(sys.argv[-2], dest)
 
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
+        limit_slice: false,
         scratch: None,
         cargo: None,
         name: name.into(),

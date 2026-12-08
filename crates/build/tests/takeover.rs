@@ -128,6 +128,7 @@ fn job(local: &Local, id: &str) -> Workspace {
 
 fn step(script: &str) -> StepSpec {
     StepSpec {
+        limit_slice: false,
         scratch: None,
         cargo: None,
         name: "s".into(),
@@ -243,6 +244,45 @@ fn helper() {
     }
     // A former holder never gets here before it is killed.
     std::thread::sleep(WATCHDOG);
+}
+
+#[test]
+fn an_admitted_step_limits_its_whole_slice_and_reaps_on_stop() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    assert!(
+        hgl_ai_cap::container::step_slices_supported(),
+        "needs a recorded cgroup slice under the user manager"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let local = lane(&dir.path().join("builder"), Method::Scope);
+    let ws = job(&local, "20261207-000000-000099");
+    let worker = Path::new(&ws.src).join("worker");
+    let log = dir.path().join("step.log");
+    let mut spec = step(
+        r#"set -eu
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+test "$(cat "/sys/fs/cgroup${cg%/*}/memory.max")" = 1073741824
+sleep 600 & echo $! > worker
+wait"#,
+    );
+    spec.limit_slice = true;
+    let cancel = Cancel::default();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| local.run_step(&ws, &spec, &log, &cancel));
+        until("step readiness or startup failure", || {
+            worker.exists() || running.is_finished()
+        });
+        cancel.cancel();
+        let result = running.join().unwrap();
+        assert!(
+            result.stopped,
+            "{result:?}: {}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
+        assert!(!alive(pid_in(&worker)));
+    });
 }
 
 /// BUILD-20: on a proving container, a wrapper that completed by itself, having left a

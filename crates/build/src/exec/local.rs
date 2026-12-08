@@ -473,7 +473,10 @@ impl Local {
     ) -> std::io::Result<StepRun> {
         let roots = Self::step_roots(ws, step.cargo.as_ref());
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-        let launch = self.launcher.start("step", &roots)?;
+        let mut launch = self.launcher.start("step", &roots)?;
+        if step.limit_slice {
+            launch.limit_slice(&spec)?;
+        }
         let cmd = cmd(launch.nonce())?;
         Ok(launch.run(&cmd, spec, log, cancel))
     }
@@ -1294,6 +1297,7 @@ impl Executor for Local {
         let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
+            limit_slice: false,
             scratch: None,
             name: "cargo-preflight".into(),
             cwd: ".".into(),
@@ -2169,6 +2173,7 @@ mod tests {
         let tmp = cwd.join("tmp");
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
+            limit_slice: false,
             scratch: None,
             name: "env".into(),
             cwd: ".".into(),
@@ -2239,6 +2244,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let step = StepSpec {
+            limit_slice: false,
             scratch: None,
             cargo: Some(CargoPaths::Task {
                 home: root.join("cargo-home"),

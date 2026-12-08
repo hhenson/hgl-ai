@@ -306,8 +306,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     handover a new pool waits for outgoing builds to finish.
     `[builder.parallel_revisions]` maps repository names to audited imported
     revision numbers. Removing an entry restores sequential execution for that
-    repository. All revisions initially run one step at a time, as do local CLI,
-    container and SSH builds. Deploy compatible readers before importing recipes
+    repository. Concurrent steps require a native Linux builder with a recorded
+    cgroup slice. Each reserved cap covers its nested scopes, and the kernel must
+    report the subtree empty before the builder returns the reservation. Native
+    session lanes (including macOS) share reservations across builds and run one
+    step per build. Local CLI, container and SSH builds also run sequentially. Deploy compatible readers before importing recipes
     with new fields.
     Each build's ordinary share is the pool divided by build slots. A larger
     step can run alone in its build when the pool can fund it. Idle builds queue

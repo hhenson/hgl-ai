@@ -148,6 +148,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Apply the reserved cap to the recorded step slice and its nested scopes.
+    pub limit_slice: bool,
     /// A supervisor-prepared directory on the execution host. Internal preflight
     /// commands keep their executor's own temporary directory.
     pub scratch: Option<String>,

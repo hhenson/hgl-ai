@@ -429,7 +429,7 @@ fn pooled_build(
 #[test]
 fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;
-    let host = Host::new(16 << 30, 32, 2, [("fixture".into(), 1)].into());
+    let host = Host::new(16 << 30, 32, 2, [("fixture".into(), 1)].into(), true);
     let mut build = pooled_build(
         &host,
         &[
@@ -516,7 +516,7 @@ fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
 #[test]
 fn queued_cancellation_and_reap_return_the_whole_cap() {
     use super::admission::Host;
-    let host = Host::new(64 << 30, 32, 2, [("fixture".into(), 1)].into());
+    let host = Host::new(64 << 30, 32, 2, [("fixture".into(), 1)].into(), true);
     let build = pooled_build(&host, &[("oversize", 40, None)]);
     let (started, stopping, reap) = (Gate::new(), Gate::new(), Gate::new());
     let cancel = Cancel::default();
@@ -562,7 +562,7 @@ fn queued_cancellation_and_reap_return_the_whole_cap() {
 
 #[test]
 fn unfundable_step_names_requested_and_maximum_caps() {
-    let host = super::admission::Host::new(16 << 30, 16, 2, Default::default());
+    let host = super::admission::Host::new(16 << 30, 16, 2, Default::default(), false);
     let mut build = pooled_build(&host, &[("large", 17, None), ("small", 1, None)]);
     build.opts.keep_going = true;
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {

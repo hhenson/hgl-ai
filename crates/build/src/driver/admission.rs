@@ -28,6 +28,7 @@ pub(crate) struct Host {
     share: u64,
     cores_per_build: usize,
     revisions: BTreeMap<String, u64>,
+    pub allows_slices: bool,
     state: Mutex<State>,
     #[cfg(test)]
     queued: std::sync::Condvar,
@@ -53,7 +54,13 @@ impl Host {
         // services and enclosing limits. Also leave at least 1/8 of physical RAM.
         let total = (u64::from(gib) << 30).min(ram - ram / 8);
         let cores = std::thread::available_parallelism()?.get();
-        Ok(Self::new(total, cores, slots, revisions))
+        Ok(Self::new(
+            total,
+            cores,
+            slots,
+            revisions,
+            hgl_ai_cap::container::step_slices_supported(),
+        ))
     }
 
     pub fn new(
@@ -61,6 +68,7 @@ impl Host {
         cores: usize,
         slots: u32,
         revisions: BTreeMap<String, u64>,
+        allows_slices: bool,
     ) -> Arc<Self> {
         assert!(total > 0 && slots > 0);
         Arc::new(Self {
@@ -68,6 +76,7 @@ impl Host {
             share: total / u64::from(slots),
             cores_per_build: (cores / slots as usize).max(1),
             revisions,
+            allows_slices,
             state: Mutex::default(),
             #[cfg(test)]
             queued: Default::default(),
@@ -88,7 +97,7 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>, repo: &str, revision: u64) -> BuildAdmission {
-        let width = if self.revisions.get(repo) == Some(&revision) {
+        let width = if self.allows_slices && self.revisions.get(repo) == Some(&revision) {
             (self.cores_per_build / 4).clamp(1, 8)
         } else {
             1
@@ -219,11 +228,13 @@ mod tests {
 
     #[test]
     fn full_caps_accumulate_for_the_oldest_idle_build() {
-        let host = Host::new(100, 64, 4, BTreeMap::from([("demo".into(), 7)]));
+        let host = Host::new(100, 64, 4, BTreeMap::from([("demo".into(), 7)]), true);
         let policy = host.build("demo", 7);
         assert_eq!(policy.width, 4);
         assert_eq!(host.build("demo", 8).width, 1);
         assert_eq!(host.build("other", 7).width, 1);
+        let session = Host::new(100, 64, 4, BTreeMap::from([("demo".into(), 7)]), false);
+        assert_eq!(session.build("demo", 7).width, 1);
         let first = policy.client(|| {});
         let second = policy.client(|| {});
         let third = policy.client(|| {});

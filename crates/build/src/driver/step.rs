@@ -106,6 +106,11 @@ impl StepContext<'_> {
             admission.bound_jobs(&mut env);
         }
         Ok(StepSpec {
+            limit_slice: self
+                .opts
+                .admission
+                .as_ref()
+                .is_some_and(|a| a.host.allows_slices),
             scratch: Some(scratch),
             cargo: self.opts.cargo.clone(),
             name: step.name.clone(),
