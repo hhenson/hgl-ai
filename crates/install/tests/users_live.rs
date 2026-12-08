@@ -92,6 +92,7 @@ impl Hub {
             ("precheck", Role::Precheck),
             ("controller-bridge", Role::ControllerBridge),
             ("scheduler", Role::Scheduler),
+            ("forge-backup", Role::ForgeBackup),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -1074,7 +1075,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 13] = [
+const ROLE_USERS: [(Role, &str); 14] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -1088,6 +1089,7 @@ const ROLE_USERS: [(Role, &str); 13] = [
     (Role::Controller, "hub-controller"),
     (Role::ControllerBridge, "controller-bridge"),
     (Role::Scheduler, "scheduler"),
+    (Role::ForgeBackup, "forge-backup"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -1214,6 +1216,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
         "hgl.routing.event.alpha.7",
         "hgl.turns.record.seed",
         "hgl.events.seed",
+        "hgl.events.tick",
     ] {
         for _ in 0..2 {
             js.publish(s, "seed".into()).await.unwrap().await.unwrap();

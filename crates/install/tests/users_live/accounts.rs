@@ -246,7 +246,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         assert_eq!(got.len(), 2, "{what}");
                         // The screen's inbox delivers the screen's notes; the event
                         // responders' durables the seeded events.
-                        let want = if stream == hgl_ai_proto::STREAM_EVENTS {
+                        let want = if role == Role::ForgeBackup {
+                            hgl_ai_proto::EventKind::Tick.subject()
+                        } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()
                         } else {
                             Seat::screen().subject()
@@ -318,6 +320,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 | Role::Precheck
                 | Role::ControllerBridge
                 | Role::Scheduler
+                | Role::ForgeBackup
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await

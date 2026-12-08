@@ -3350,6 +3350,17 @@ max_dump_age_secs = 7200
         format!("{nats_pid2}\n"),
     )
     .unwrap();
+    let lock = sys
+        .lock_exclusive(&b.dump_dir_for(s).join("backup.lock"))
+        .unwrap();
+    let deferred = Command::new("/bin/sh")
+        .args(["-c", &unquoted_cmd])
+        .status()
+        .unwrap();
+    assert!(deferred.success(), "{deferred}");
+    assert!(b.dump_dir_for(s).join("hub-quiesce.state").exists());
+    drop(lock);
+
     let stop_status = Command::new("/bin/sh")
         .args(["-c", &unquoted_cmd])
         .status()

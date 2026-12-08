@@ -3,6 +3,10 @@
 //! (`--features integration-tests`), where a missing `nats-server` fails.
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/forge_backup.rs"]
+mod forge_backup;
+
+#[cfg(feature = "integration-tests")]
 use std::io::Write;
 #[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
