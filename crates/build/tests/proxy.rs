@@ -293,6 +293,9 @@ for line in script.splitlines():
             assert any(a.endswith(".bundle") for a in argv), argv
             if os.path.exists(os.path.join(state, "empty-import")):
                 sys.exit(0)
+        if "submodule" in argv and "update" in argv:
+            assert "protocol.allow=never" in argv and "protocol.file.allow=always" in argv, argv
+            assert any(a.startswith("submodule.") and a.endswith(".bundle") for a in argv), argv
         if "HEAD^{{commit}}" in argv and os.path.exists(os.path.join(state, "wrong-head")):
             print("f" * 40)
             sys.exit(0)
@@ -320,7 +323,9 @@ raise AssertionError(script)
             r#"#!/usr/bin/env python3
 import os, shutil, sys
 dest = sys.argv[-1].split(":", 1)[1]
-if os.path.exists(os.path.join({state:?}, "failed-copy")):
+if os.path.exists(os.path.join({state:?}, "failed-copy")) or (
+    ".hgl-submodule-" in dest and os.path.exists(os.path.join({state:?}, "failed-submodule-copy"))
+):
     with open(dest, "wb") as partial:
         partial.write(b"partial")
     print("copy failed", file=sys.stderr)
@@ -339,6 +344,10 @@ shutil.copyfile(sys.argv[-2], dest)
     )
     .unwrap();
     conn.connect().unwrap();
+    let mut proxy_git = hgl_ai_tree::Git::default();
+    proxy_git
+        .env
+        .push(("GIT_ALLOW_PROTOCOL".into(), "file".into()));
     let ex = Ssh::new(
         Platform::Windows,
         Dialect::PowerShell,
@@ -346,12 +355,56 @@ shutil.copyfile(sys.argv[-2], dest)
         BTreeMap::new(),
         conn.clone(),
     )
+    .with_proxy_git(proxy_git)
     .with_owner(OwnerMarker {
         locks: 100,
         generation: 1,
     });
     let seed = w.root.join("seed");
-    git(&seed, &["commit", "--allow-empty", "-m", "head"]);
+    let make_module = |name: &str| {
+        let repo = w.root.join(format!("{name}.git"));
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(repo.join("pin.txt"), name).unwrap();
+        git(&repo, &["add", "pin.txt"]);
+        git(&repo, &["commit", "--quiet", "-m", "pin"]);
+        repo
+    };
+    let add_module = |parent: &Path, repo: &Path, path: &str| {
+        git(
+            parent,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                repo.to_str().unwrap(),
+                path,
+            ],
+        );
+    };
+    let nested = make_module("nested");
+    let spec = make_module("spec");
+    add_module(&spec, &nested, "nested");
+    git(&spec, &["commit", "--quiet", "-m", "pin nested"]);
+    let audit = make_module("audit");
+    add_module(&seed, &spec, "external/spec");
+    add_module(&seed, &audit, "external/audit");
+    let modules = [
+        ("external/spec", git(&spec, &["rev-parse", "HEAD"]), "spec"),
+        (
+            "external/spec/nested",
+            git(&nested, &["rev-parse", "HEAD"]),
+            "nested",
+        ),
+        (
+            "external/audit",
+            git(&audit, &["rev-parse", "HEAD"]),
+            "audit",
+        ),
+    ];
+    git(&seed, &["commit", "--quiet", "-m", "head"]);
     let head = git(&seed, &["rev-parse", "HEAD"]);
     git(&seed, &["push", "origin", "main"]);
     git(&seed, &["checkout", "--quiet", "-b", "target", &w.head]);
@@ -375,6 +428,7 @@ shutil.copyfile(sys.argv[-2], dest)
         ("failed-copy", "transferring Git bundle (exit 1)"),
         ("empty-import", "clone after fetch"),
         ("wrong-head", "worktree did not resolve"),
+        ("failed-submodule-copy", "transferring Git bundle (exit 1)"),
     ] {
         let flag = w.state.join(flag);
         std::fs::write(&flag, "").unwrap();
@@ -384,12 +438,26 @@ shutil.copyfile(sys.argv[-2], dest)
             "{result:?}"
         );
         assert!(!bundle_left(), "checkout left a bundle after {flag:?}");
+        if flag.ends_with("failed-submodule-copy") {
+            assert!(
+                !job_dir.exists(),
+                "failed submodule transfer left a checkout"
+            );
+        }
         std::fs::remove_file(flag).unwrap();
     }
     let ws = ex.prepare(&c).unwrap();
     let src = Path::new(&ws.src);
     assert_eq!(git(src, &["rev-parse", "HEAD^1"]), base);
     assert_eq!(git(src, &["rev-parse", "HEAD^2"]), head);
+    for (path, pin, text) in modules {
+        let module = src.join(path);
+        assert_eq!(git(&module, &["rev-parse", "HEAD"]), pin);
+        assert_eq!(
+            std::fs::read_to_string(module.join("pin.txt")).unwrap(),
+            text
+        );
+    }
     assert!(
         git(src, &["remote"]).is_empty(),
         "no proxy origin on Windows"

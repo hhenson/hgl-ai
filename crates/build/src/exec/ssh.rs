@@ -25,8 +25,8 @@ use super::remote_owner::{self, RemoteCmd};
 pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
-    Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
+    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, CheckoutSource, Executor, HostError, HostOps,
+    Out, Prep, Probe, StepRun, StepSpec, Takeover, Workspace, checkout, expand_vars, remove_job,
 };
 
 /// Longest command line sent; `cmd.exe`, Windows OpenSSH's default shell, takes 8191.
@@ -1136,6 +1136,23 @@ pub struct ShellExecutor {
     /// `Some` for a builder service lane (BUILD-19); `None` for `build shell` (BUILD-14)
     /// and unrecorded callers.
     recorded: Option<RemoteOwnership>,
+    proxy_git: hgl_ai_tree::Git,
+}
+
+/// Authenticated materialization on the proxy. The scratch tree stays on
+/// the proxy until the receiver has installed its submodule bundles.
+pub(crate) struct ProxySubmodules {
+    scratch: tempfile::TempDir,
+    tree: String,
+    modules: Vec<SubmoduleBundle>,
+}
+
+struct SubmoduleBundle {
+    parent: String,
+    path: String,
+    name: String,
+    head: String,
+    bundle: PathBuf,
 }
 
 pub fn supported(platform: Platform) -> std::io::Result<()> {
@@ -1174,6 +1191,7 @@ impl ShellExecutor {
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            proxy_git: Default::default(),
         }
     }
 
@@ -1244,6 +1262,12 @@ impl ShellExecutor {
         self
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn with_proxy_git(mut self, git: hgl_ai_tree::Git) -> Self {
+        self.proxy_git = git;
+        self
+    }
+
     /// The SSH connection supplied to the public constructor.
     pub fn conn(&self) -> &Arc<Conn> {
         match &self.target {
@@ -1267,6 +1291,7 @@ impl ShellExecutor {
             orphans: Mutex::new(Vec::new()),
             artifact_limit: ARTIFACT_LIMIT,
             recorded: None,
+            proxy_git: Default::default(),
         }
     }
 
@@ -1488,7 +1513,7 @@ impl ShellExecutor {
         clone: &str,
         job: &str,
         c: &Checkout,
-    ) -> Result<Option<String>, Prep> {
+    ) -> Result<CheckoutSource, Prep> {
         if c.worktree.is_some() {
             return Err(Prep::NotRun(
                 "a Windows checkout needs a head on origin".into(),
@@ -1498,61 +1523,56 @@ impl ShellExecutor {
             .prefix("source-")
             .tempdir_in(&conn.dir)
             .map_err(|e| Prep::NotRun(format!("creating proxy Git scratch: {e}")))?;
-        let root = scratch
-            .path()
-            .to_str()
-            .ok_or_else(|| Prep::NotRun("the proxy Git scratch path is not UTF-8".into()))?;
-        let bare = format!("{root}/repo");
         let git = super::local::Local::new(
             scratch.path().to_path_buf(),
             BTreeMap::new(),
-            Default::default(),
+            self.proxy_git.clone(),
         );
-        if !git
-            .git(root, &["init", "--quiet", "--bare", "--template=", "repo"])?
-            .ok
-        {
-            return Err(Prep::NotRun(
-                "initializing the proxy Git repository failed".into(),
-            ));
-        }
-        // A proxy-side Git helper can write arbitrary diagnostics. Its output
-        // stays here, as does the origin URL in the disposable repository.
-        super::fetch_origin(&git, &bare, c).map_err(|_| {
+        // Use the normal checkout on the authenticated side, including Git's
+        // relative URL resolution and recursive pinned submodule initialization.
+        // Its diagnostic and origin configuration stay on the proxy.
+        let mut proxy = c.clone();
+        proxy.slot = None;
+        let staged = git.prepare(&proxy).map_err(|_| {
             Prep::NotRun(format!(
-                "fetching {} through the builder proxy failed",
+                "preparing {} and its submodules on the builder proxy failed",
                 c.repo
             ))
         })?;
-        let base = c
-            .base
+        let bare = staged
+            .clone
             .as_deref()
-            .filter(|_| c.train_base.is_empty())
-            .map(|name| super::resolve_origin_base(&git, &bare, name))
-            .transpose()?;
+            .expect("a prepared local checkout has a bare clone");
+        let base = staged.base_sha.filter(|_| c.train_base.is_empty());
+        let bundle = scratch.path().join("source.bundle");
+        let bundle_path = bundle
+            .to_str()
+            .ok_or_else(|| Prep::NotRun("the proxy Git bundle path is not UTF-8".into()))?;
         let pins = std::iter::once(&c.head).chain(&c.train_base).chain(&base);
         let mut refs = Vec::new();
         for (n, sha) in pins.enumerate() {
             let name = format!("refs/hgl-source/{n}");
-            if !git.git(&bare, &["update-ref", &name, sha])?.ok {
+            if !git.git(bare, &["update-ref", &name, sha])?.ok {
                 return Err(Prep::NotRun(
                     "a requested commit is missing on the builder proxy".into(),
                 ));
             }
             refs.push(name);
         }
-        let mut create = vec!["bundle", "create", "--quiet", "../source.bundle"];
+        let mut create = vec!["bundle", "create", "--quiet", bundle_path];
         create.extend(refs.iter().map(String::as_str));
-        if !git.git(&bare, &create)?.ok {
+        if !git.git(bare, &create)?.ok {
             return Err(Prep::NotRun("creating the proxy Git bundle failed".into()));
         }
 
+        let tree = Self::checkout_tree(&git, &staged.src)?;
+        let modules = Self::bundle_submodules(&git, &staged.src, scratch.path())?;
         self.mkdirs(job)?;
         let nonce = super::launch::new_nonce()
             .map_err(|e| Prep::NotRun(format!("naming the remote Git bundle: {e}")))?;
         let path = format!("{job}/.hgl-source-{nonce}.bundle");
         let imported = self
-            .copy_bundle(conn, &scratch.path().join("source.bundle"), &path)
+            .copy_bundle(conn, &bundle, &path)
             .map_err(Prep::from)
             .and_then(|()| {
                 let mut args = vec![
@@ -1572,7 +1592,170 @@ impl ShellExecutor {
                 super::fetch_checkout(self, clone, &format!("{} bundle", c.repo), &args)
             });
         imported.and(self.remove(&path).map_err(Prep::from))?;
-        Ok(base)
+        Ok(CheckoutSource {
+            base,
+            submodules: Some(ProxySubmodules {
+                scratch,
+                tree,
+                modules,
+            }),
+        })
+    }
+
+    fn checkout_tree(exec: &dyn Executor, src: &str) -> Result<String, Prep> {
+        let tree = exec.git(src, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+        let sha = tree.stdout.trim_start_matches('\u{feff}').trim();
+        if !tree.ok || hgl_ai_proto::check_head(sha).is_err() {
+            return Err(Prep::NotRun(
+                "could not verify the checkout tree before applying submodules".into(),
+            ));
+        }
+        Ok(sha.to_owned())
+    }
+
+    fn bundle_submodules(
+        git: &dyn Executor,
+        src: &str,
+        scratch: &Path,
+    ) -> Result<Vec<SubmoduleBundle>, Prep> {
+        let list = git.git(
+            src,
+            &[
+                "submodule",
+                "foreach",
+                "--quiet",
+                "--recursive",
+                r#"printf '%s\0%s\0%s\0%s\0' "$displaypath" "$sm_path" "$name" "$sha1""#,
+            ],
+        )?;
+        if !list.ok {
+            return Err(Prep::NotRun(
+                "reading pinned submodules on the builder proxy failed".into(),
+            ));
+        }
+        let fields: Vec<_> = list.stdout.split_terminator('\0').collect();
+        let mut modules = Vec::new();
+        for fields in fields.chunks(4) {
+            let [display, path, name, head] = fields else {
+                return Err(Prep::NotRun("invalid proxy submodule listing".into()));
+            };
+            if !portable_submodule_path(display)
+                || !portable_submodule_path(path)
+                || name.is_empty()
+                || name.contains(['=', '\n', '\r'])
+                || hgl_ai_proto::check_head(head).is_err()
+            {
+                return Err(Prep::NotRun("invalid proxy submodule metadata".into()));
+            }
+            let parent = if display == path {
+                ""
+            } else {
+                display
+                    .strip_suffix(path)
+                    .and_then(|rest| rest.strip_suffix('/'))
+                    .ok_or_else(|| Prep::NotRun("invalid nested submodule path".into()))?
+            };
+            let repo = format!("{src}/{display}");
+            if super::resolve_commit(git, &repo, "HEAD")?.as_deref() != Some(*head) {
+                return Err(Prep::NotRun(
+                    "the proxy submodule did not resolve to its pinned commit".into(),
+                ));
+            }
+            let bundle = scratch.join(format!("submodule-{}.bundle", modules.len()));
+            let out = git.git(
+                &repo,
+                &[
+                    "bundle",
+                    "create",
+                    "--quiet",
+                    bundle.to_str().ok_or_else(|| {
+                        Prep::NotRun("the proxy submodule bundle path is not UTF-8".into())
+                    })?,
+                    "HEAD",
+                ],
+            )?;
+            if !out.ok {
+                return Err(Prep::NotRun(
+                    "creating a proxy submodule bundle failed".into(),
+                ));
+            }
+            modules.push(SubmoduleBundle {
+                parent: parent.to_owned(),
+                path: (*path).to_owned(),
+                name: (*name).to_owned(),
+                head: (*head).to_owned(),
+                bundle,
+            });
+        }
+        Ok(modules)
+    }
+
+    fn install_proxy_submodules(
+        &self,
+        ws: &Workspace,
+        source: ProxySubmodules,
+    ) -> Result<(), Prep> {
+        let ProxySubmodules {
+            scratch: _scratch,
+            tree,
+            modules,
+        } = source;
+        if Self::checkout_tree(self, &ws.src)? != tree {
+            return Err(Prep::NotRun(
+                "the Windows checkout tree differs from the proxy checkout".into(),
+            ));
+        }
+        for module in modules {
+            let parent = if module.parent.is_empty() {
+                ws.src.clone()
+            } else {
+                format!("{}/{}", ws.src, module.parent)
+            };
+            let nonce = super::launch::new_nonce()
+                .map_err(|e| Prep::NotRun(format!("naming the remote submodule bundle: {e}")))?;
+            let path = format!("{}/.hgl-submodule-{nonce}.bundle", ws.tmp);
+            let imported = self
+                .copy_bundle(self.conn(), &module.bundle, &path)
+                .map_err(Prep::from)
+                .and_then(|()| {
+                    let url = format!("submodule.{}.url={path}", module.name);
+                    let out = self.git(
+                        &parent,
+                        &[
+                            "-c",
+                            "protocol.allow=never",
+                            "-c",
+                            "protocol.file.allow=always",
+                            "-c",
+                            &url,
+                            "submodule",
+                            "update",
+                            "--init",
+                            "--checkout",
+                            "--quiet",
+                            "--",
+                            &module.path,
+                        ],
+                    )?;
+                    if !out.ok {
+                        return Err(Prep::NotRun(format!(
+                            "importing a Windows submodule bundle: {}",
+                            failure(&out)
+                        )));
+                    }
+                    if super::resolve_commit(self, &format!("{parent}/{}", module.path), "HEAD")?
+                        .as_deref()
+                        != Some(module.head.as_str())
+                    {
+                        return Err(Prep::NotRun(
+                            "the Windows submodule did not resolve to its pinned commit".into(),
+                        ));
+                    }
+                    Ok(())
+                });
+            imported.and(self.remove(&path).map_err(Prep::from))?;
+        }
+        Ok(())
     }
 
     fn copy_bundle(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
@@ -1743,8 +1926,15 @@ impl ShellExecutor {
     }
 }
 
+fn portable_submodule_path(path: &str) -> bool {
+    !path.contains(['\\', ':'])
+        && path.split('/').all(|part| {
+            !part.is_empty() && !part.ends_with(['.', ' ']) && !part.eq_ignore_ascii_case(".git")
+        })
+}
+
 impl HostOps for Ssh {
-    fn fetch_source(&self, clone: &str, job: &str, c: &Checkout) -> Result<Option<String>, Prep> {
+    fn fetch_source(&self, clone: &str, job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
         if let Target::Ssh(conn) = &self.target
             && self.platform == Platform::Windows
             && self.dialect == Dialect::PowerShell
@@ -1752,7 +1942,19 @@ impl HostOps for Ssh {
             return self.fetch_proxy_bundle(conn, clone, job, c);
         }
         super::fetch_origin(self, clone, c)?;
-        Ok(None)
+        Ok(CheckoutSource::default())
+    }
+
+    fn prepare_submodules(
+        &self,
+        ws: &Workspace,
+        source: Option<ProxySubmodules>,
+    ) -> Result<(), Prep> {
+        if let Some(source) = source {
+            self.install_proxy_submodules(ws, source)
+        } else {
+            super::prepare_submodules(self, ws)
+        }
     }
 
     fn clones_dir(&self, _root: &str) -> String {

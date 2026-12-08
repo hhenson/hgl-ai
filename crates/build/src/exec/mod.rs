@@ -316,6 +316,12 @@ pub struct Out {
 /// Held while git works on a shared clone; released when dropped.
 pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
 
+#[derive(Default)]
+pub(crate) struct CheckoutSource {
+    base: Option<String>,
+    submodules: Option<ssh::ProxySubmodules>,
+}
+
 /// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
 pub(crate) trait HostOps: Executor {
     /// The directory of the shared clones under `root`.
@@ -336,9 +342,16 @@ pub(crate) trait HostOps: Executor {
     fn remove(&self, path: &str) -> Result<(), HostError>;
     /// Make the requested origin objects available in the bare checkout. A
     /// staged source returns the resolved base of a non-train merge.
-    fn fetch_source(&self, clone: &str, _job: &str, c: &Checkout) -> Result<Option<String>, Prep> {
+    fn fetch_source(&self, clone: &str, _job: &str, c: &Checkout) -> Result<CheckoutSource, Prep> {
         fetch_origin(self, clone, c)?;
-        Ok(None)
+        Ok(CheckoutSource::default())
+    }
+    fn prepare_submodules(
+        &self,
+        ws: &Workspace,
+        _source: Option<ssh::ProxySubmodules>,
+    ) -> Result<(), Prep> {
+        prepare_submodules(self, ws)
     }
     /// Check a worktree job's host-local `source` and return what git is handed to read the
     /// commit object from. Only a local executor has one.
@@ -373,7 +386,7 @@ pub fn job_dir(root: &str, id: &str) -> String {
 /// Require Git to report the commit it resolved. An empty successful exit is
 /// insufficient to establish that a remote fetch or worktree has the object.
 fn resolve_commit(
-    h: &(impl HostOps + ?Sized),
+    h: &(impl Executor + ?Sized),
     cwd: &str,
     rev: &str,
 ) -> Result<Option<String>, HostError> {
@@ -552,7 +565,10 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             c.repo
         )));
     }
-    let staged_base = h.fetch_source(&clone, &job, c)?;
+    let CheckoutSource {
+        base: staged_base,
+        submodules,
+    } = h.fetch_source(&clone, &job, c)?;
     if resolve_commit(h, &clone, &c.head)?.as_deref() != Some(c.head.as_str()) {
         return Err(Prep::NotRun(format!(
             "head {} is missing from the {} clone after fetch",
@@ -650,20 +666,27 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             )));
         }
     }
-    if h.exists(&format!("{src}/.gitmodules"))? {
+    if let Err(e) = h.prepare_submodules(&ws, submodules) {
+        let _ = remove_job_locked(h, &ws);
+        return Err(e);
+    }
+    Ok(ws)
+}
+
+fn prepare_submodules(h: &(impl HostOps + ?Sized), ws: &Workspace) -> Result<(), Prep> {
+    if h.exists(&format!("{}/.gitmodules", ws.src))? {
         let s = h.git(
-            &src,
+            &ws.src,
             &["submodule", "update", "--init", "--recursive", "--quiet"],
         )?;
         if !s.ok {
-            let _ = remove_job_locked(h, &ws);
             return Err(Prep::NotRun(format!(
                 "submodules: {}",
                 first_line(&s.stderr)
             )));
         }
     }
-    Ok(ws)
+    Ok(())
 }
 
 /// Fetch the worktree job's commit object `head` into the shared `clone` from the host-local
