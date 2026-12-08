@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
@@ -1611,7 +1611,7 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
     if t.replaced
         && let Some(cache) = &lane.cargo_cache
     {
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let result = cache.discard_unheld();
         if lane.conn.is_some() {
             ssh::log_startup_step(
@@ -1699,7 +1699,7 @@ fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
 /// registry's gate so none is added meanwhile (an outgoing builder's too, hgl-ai#1122).
 fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
     let io = |e: std::io::Error| HostError::Failed(format!("this host's running builds: {e}"));
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     let jobs = lane.runs.gate().map_err(io).and_then(|_gate| {
         let keep = lane.runs.in_use().map_err(io)?;
         lane.exec.clean_all(&keep)
@@ -1714,7 +1714,7 @@ fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
     }
     let cache = match &lane.cargo_cache {
         Some(cache) => {
-            let started = Instant::now();
+            let started = std::time::Instant::now();
             let result = cache.clean(lane.exec.as_ref());
             if lane.conn.is_some() {
                 ssh::log_startup_step(

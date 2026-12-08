@@ -2202,7 +2202,8 @@ fi
             .with_env_filter("warn,hgl_ai_build::takeover=info")
             .with_writer(std::fs::File::create(&log_path).unwrap())
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        // Use the builder's process-wide logging setup while proxy tests run in parallel.
+        tracing::subscriber::set_global_default(subscriber).unwrap();
         // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
         // bootstrap, reads the UTF-8 PowerShell script from stdin, and executes the exact
         // owner-marker / record / generation / Job-Object protocol against `w.remote`.
