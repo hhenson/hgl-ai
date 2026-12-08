@@ -167,8 +167,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
   explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
-  applicable step's `tool:` needs against every live builder's reported toolchains and name
-  each missing tool, builder, step and platform install command (`apt`, `brew` or `choco`).
+  applicable step's `tool:` needs against every live builder's probe and name each
+  confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
+  `choco`). Builders probe configured toolchains and tools required by active recipes
+  for their platform. The heartbeat refreshes the probe after an activation. Tools absent
+  from both advertised results are unprobed, including omissions on older builders, and
+  allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
   Every changed pending recipe is checked before the first write. They refuse on a gap;

@@ -2392,6 +2392,7 @@ mod tests {
             busy,
             free_gb: None,
             toolchains: Default::default(),
+            missing_toolchains: Default::default(),
             updated_at: String::new(),
             outgoing: None,
         }

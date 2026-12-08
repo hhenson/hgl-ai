@@ -53,7 +53,7 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// The fleet's builders, their health and tools missing for active recipes.
+    /// The fleet's builders, their health and tools confirmed missing for active recipes.
     List,
     /// Take no new jobs on builder LABEL; running ones finish.
     Drain { label: String },

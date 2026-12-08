@@ -250,10 +250,13 @@ exit 0"
     pub fn has_tool(self, t: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "{PS_REFRESH_PATH}\nif (Get-Command {} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}",
+                "{PS_REFRESH_PATH}\nif (Get-Command -Name {} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 3 }}",
                 self.quote(t)
             ),
-            Dialect::Posix => format!("command -v {} >/dev/null 2>&1", self.quote(t)),
+            Dialect::Posix => format!(
+                "if command -v -- {} >/dev/null 2>&1; then exit 0; else exit 3; fi",
+                self.quote(t)
+            ),
         }
     }
 
@@ -1733,7 +1736,12 @@ impl Executor for Ssh {
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
-        Ok(self.exec(&self.dialect.has_tool(tool), SHORT)?.ok)
+        let out = self.exec(&self.dialect.has_tool(tool), SHORT)?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(3) => Ok(false),
+            _ => Err(HostError::Failed("remote PATH lookup failed".into())),
+        }
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
@@ -2921,7 +2929,7 @@ mod tests {
 
         let has_cargo = d.has_tool("cargo");
         assert!(has_cargo.starts_with(PS_REFRESH_PATH));
-        assert!(has_cargo.contains("Get-Command 'cargo'"));
+        assert!(has_cargo.contains("Get-Command -Name 'cargo'"));
         assert!(d.command(&has_cargo).is_ok());
 
         let ver = d.version("cargo");

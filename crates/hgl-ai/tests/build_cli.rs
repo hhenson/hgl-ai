@@ -419,23 +419,29 @@ fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
         }))
         .unwrap()
     };
+    let missing = |label, platform, tool: &str| {
+        let mut record = builder(label, platform, &["git"]);
+        record.missing_toolchains.insert(tool.into());
+        record
+    };
     for record in [
-        builder("linux-a", Platform::Linux, &["git"]),
-        builder("mac-a", Platform::Macos, &["git"]),
-        builder("win-a", Platform::Windows, &["git"]),
+        missing("linux-a", Platform::Linux, "nats-server"),
+        missing("mac-a", Platform::Macos, "node"),
+        missing("win-a", Platform::Windows, "node"),
+        builder("linux-legacy", Platform::Linux, &["git"]),
     ] {
         runtime.block_on(bus.builder_put(&record)).unwrap();
     }
-    let mut stale = builder("linux-stale", Platform::Linux, &[]);
+    let mut stale = missing("linux-stale", Platform::Linux, "nats-server");
     stale.updated_at = "20261207T000000Z".into();
-    let mut retired = builder("linux-retired", Platform::Linux, &[]);
+    let mut retired = missing("linux-retired", Platform::Linux, "nats-server");
     retired.state = "retired".into();
-    let mut expired = builder("linux-expired", Platform::Linux, &[]);
+    let mut expired = missing("linux-expired", Platform::Linux, "nats-server");
     expired.power = hgl_ai_proto::Power::PresumedAsleep {
         since: 1,
         grace_until: 1,
     };
-    let mut sleeping = builder("linux-sleeping", Platform::Linux, &["git"]);
+    let mut sleeping = missing("linux-sleeping", Platform::Linux, "nats-server");
     sleeping.power = hgl_ai_proto::Power::Sleeping {
         since: 1,
         grace_until: chrono::Utc::now().timestamp() + 3600,
@@ -488,7 +494,12 @@ needs = ["tool:node"]
     ] {
         assert!(error.contains(expected), "missing {expected:?}: {error}");
     }
-    for excluded in ["linux-stale", "linux-retired", "linux-expired"] {
+    for excluded in [
+        "linux-stale",
+        "linux-retired",
+        "linux-expired",
+        "linux-legacy",
+    ] {
         assert!(!error.contains(excluded), "excluded {excluded:?}: {error}");
     }
     assert!(error.contains("linux-sleeping"), "{error}");
@@ -554,7 +565,12 @@ needs = ["tool:node"]
         assert_eq!(gap["missing"][0]["name"], tool);
         assert_eq!(gap["missing"][0]["install"], install);
     }
-    for excluded in ["linux-stale", "linux-retired", "linux-expired"] {
+    for excluded in [
+        "linux-stale",
+        "linux-retired",
+        "linux-expired",
+        "linux-legacy",
+    ] {
         let record = records.iter().find(|r| r["label"] == excluded).unwrap();
         assert!(record.get("missing_tools").is_none(), "{record}");
     }
@@ -594,7 +610,12 @@ needs = ["tool:node"]
         );
         assert_eq!(check["fix"], install);
     }
-    for excluded in ["linux-stale", "linux-retired", "linux-expired"] {
+    for excluded in [
+        "linux-stale",
+        "linux-retired",
+        "linux-expired",
+        "linux-legacy",
+    ] {
         assert!(
             !checks.iter().any(|check| {
                 check["name"]
@@ -3559,6 +3580,7 @@ cat "$dir/$reply"
             "slots": 1,
             "busy": 0,
             "toolchains": {"git": "fixture version"},
+            "missing_toolchains": ["nats-server"],
             "updated_at": hgl_ai_proto::utc_now_stamp()
         }))
         .unwrap();
