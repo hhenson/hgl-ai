@@ -295,6 +295,9 @@ fn builder_only_profile_builds_core_with_a_fresh_compiler_cache() {
     let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), host_git);
     let mut ws = ex
         .prepare(&Checkout {
+            author: hgl_ai_config::install::InstallProfile::legacy()
+                .builder_git
+                .clone(),
             train_base: Vec::new(),
             id: "20261208-065323-000001".into(),
             repo: "hgl_core".into(),
