@@ -289,3 +289,35 @@ impl Bus {
         list_json_strict(self, store).await
     }
 }
+
+/// `HGL_TREES` access (PROTO-13); implemented for the hub connection.
+pub trait Registry: Send + Sync {
+    fn tree_put(&self, rec: &TreeRecord) -> impl Future<Output = crate::Result<()>> + Send;
+    /// Put `rec` merged with the record held, never losing a fresher one (hgl-ai#51).
+    fn tree_merge(
+        &self,
+        rec: &TreeRecord,
+    ) -> impl Future<Output = crate::Result<TreeRecord>> + Send;
+    fn tree_del(&self, key: &str) -> impl Future<Output = crate::Result<()>> + Send;
+    /// Delete `rec`'s record only while the one held is that tree's (hgl-ai#538).
+    fn tree_del_of(&self, rec: &TreeRecord) -> impl Future<Output = crate::Result<()>> + Send;
+    fn trees(&self) -> impl Future<Output = crate::Result<Vec<TreeRecord>>> + Send;
+}
+
+impl Registry for crate::Bus {
+    async fn tree_put(&self, rec: &TreeRecord) -> crate::Result<()> {
+        crate::Bus::tree_put(self, rec).await
+    }
+    async fn tree_merge(&self, rec: &TreeRecord) -> crate::Result<TreeRecord> {
+        crate::Bus::tree_merge(self, rec).await
+    }
+    async fn tree_del(&self, key: &str) -> crate::Result<()> {
+        crate::Bus::tree_del(self, key).await
+    }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> crate::Result<()> {
+        crate::Bus::tree_del_of(self, rec).await
+    }
+    async fn trees(&self) -> crate::Result<Vec<TreeRecord>> {
+        crate::Bus::trees(self).await
+    }
+}

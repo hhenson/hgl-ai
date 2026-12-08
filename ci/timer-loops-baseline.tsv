@@ -5,8 +5,8 @@
 # Note: S4c (#1398) adds --watch beside backup.rs's S4f (#1400) timer; S4d (#923)
 # adds a daily tick subscriber; train timers stay owned by L4 (#1047); coordinator
 # polling/backlog/intake/tasks stay owned by A3 (#1012).
-loop	crates/bridge/src/precheck.rs	1	V3 (#1041): precheck worker polling loop (Worker::run)
-loop	crates/bridge/src/screen.rs	1	Z1 (#1058): retired controller-inbox screen digest cadence (Screen::record)
+loop	crates/roles/src/precheck.rs	1	V3 (#1041): precheck worker polling loop (Worker::run)
+loop	crates/roles/src/screen.rs	1	Z1 (#1058): retired controller-inbox screen digest cadence (Screen::record)
 loop	crates/bridge/src/service.rs	1	S4e (#1399): bridge daily report, build-output reclaim, and clean loop (Bridge::report_loop)
 loop	crates/seats/src/usage.rs	2	S4e (#1399): bridge periodic usage poll and login usage interval (CollectionRequests::run periodic, start_login_usage)
 loop	crates/console/src/digest.rs	2	S3 (#1020): console hourly Slack digest loop (digest::run)

@@ -106,6 +106,7 @@ def build_tests(argv=None, cwd=None):
     # Start the long integration tests and library unit tests first.
     first = [
         ("test", "users_live"),
+        ("lib", "hgl_ai_roles"),
         ("lib", "hgl_ai_bridge"),
         ("test", "bridge_cli"),
         ("test", "proxy"),

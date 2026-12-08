@@ -15,7 +15,7 @@ use crate::turn::Failure;
 const CURSOR_PREFIX: &str = "failed.seen";
 /// Failed events one controller batch carries at most. More than this between two
 /// controller turns is a hub-sized outage; the prompt stays bounded either way.
-pub(crate) const CONTROLLER_BATCH_MAX: usize = 100;
+pub const CONTROLLER_BATCH_MAX: usize = 100;
 /// A new controller seat looks this far back, so it never replays the stream's 14 days.
 const BOOTSTRAP: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
@@ -43,10 +43,7 @@ impl<B: BusApi> Bridge<B> {
     /// the cursor, so the same events wait for the next batch; the event id lets the
     /// controller skip a duplicate. With no cursor, the oldest of a bounded bootstrap
     /// window is carried, so nothing inside that window is skipped.
-    pub(super) async fn controller_failed_events(
-        &self,
-        seat: &Seat,
-    ) -> Vec<(u64, DateTime<Utc>, Event)> {
+    pub async fn controller_failed_events(&self, seat: &Seat) -> Vec<(u64, DateTime<Utc>, Event)> {
         let key = cursor_key(seat);
         let stored = match self.bus.state_get(&key).await {
             Ok(value) => value,
@@ -82,6 +79,14 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    pub async fn record_failed_cursor(&self, seat: &Seat, seq: u64, at: DateTime<Utc>) {
+        let key = cursor_key(seat);
+        let value = cursor_json(seq, at);
+        if let Err(e) = self.bus.state_put(&key, &value).await {
+            tracing::warn!(%seat, "recording the failed-event cursor: {e}; the events wait for the next batch");
+        }
+    }
+
     /// The oldest failed events after `after`, up to the batch bound, read by sequence so
     /// a long absence pages forward instead of dropping the older events. A read error
     /// keeps what was already read; the next batch asks again from the last sequence.
@@ -114,7 +119,7 @@ impl<B: BusApi> Bridge<B> {
 
 /// The prompt section of a controller's failed events, empty when there are none. When
 /// the batch is full, it says the rest follow in the next batch.
-pub(crate) fn batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize) -> String {
+pub fn batch_lines(events: &[(u64, DateTime<Utc>, Event)], max: usize) -> String {
     use std::fmt::Write as _;
     if events.is_empty() {
         return String::new();

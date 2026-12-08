@@ -27,7 +27,8 @@ no GitHub or git library.
 | `tree` | Worktree layout, create, register, salvage, remove, stale listing. | `proto`, `config`, `bus` |
 | `seats` | Runtime adapters, sandbox profiles, process supervision and usage scheduling. | `proto`, `config`, `cap`, `seatbelt`, `usage` |
 | `watchers` | Host disk alerts, journal and directory rankings. | `proto`, `tree` |
-| `bridge` | Seat loops, prompt building, heartbeats, failover, usage publishing, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `seats`, `usage`, `watchers` |
+| `bridge` | Delivery scheduling, seat leases, heartbeats, handover, usage publishing, and the role service interfaces. | `proto`, `config`, `bus`, `cap`, `seats`, `usage` |
+| `roles` | Task and prompt preparation, turn completion, worktree checks and cleanup, controller-inbox screen, and pre-check worker. | `bridge`, `tree`, `seats`, `watchers`, `proto`, `config`, `bus`, `seatbelt`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus`, `forge` |
 | `forge` | Forge port (`Forge`, `ForgeWrite`, release-back ports), shared HTTP and paging layer (`http`), GitHub and Forgejo providers, `gh` runner (`exec`), request ledger (`meter`), landing guard (`guard`), shared `Settings` and `Error`. | `proto`, `config`, `bus`, `usage` |
 | `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew tap formula and bottle flows. | `proto`, `config`, `bus`, `forge`, `owner` |

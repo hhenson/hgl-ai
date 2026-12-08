@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use hgl_ai_bridge::{precheck::model, proc::Limits};
+use hgl_ai_bridge::proc::Limits;
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::exec::GhLaunch;
 use hgl_ai_gh::{Settings, exec::ReadOnly};
@@ -8,6 +8,7 @@ use hgl_ai_proto::{
     Seat,
     precheck::{MODEL_TIMEOUT, ModelStatus, RunId, RunReply},
 };
+use hgl_ai_roles::precheck::model;
 
 use crate::cmd::{Ctx, EXIT_OK, gh};
 

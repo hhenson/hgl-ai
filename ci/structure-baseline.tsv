@@ -34,6 +34,8 @@ group	crates/gh/src/progress	gate	gate group: the merge gate, review routing and
 group	crates/gh/src/repo_config	gate	gate group: the merge gate, review routing and one landing (CRATE-4)
 group	crates/gh/src/review_record	gate	gate group: the merge gate, review routing and one landing (CRATE-4)
 group	crates/gh/src/routing	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
+group	crates/gh/src/sequence	coord	coord group: ordered task state and observation (hgl-ai#1464)
+group	crates/gh/src/sequence/evidence	coord	coord group: reconciliation of ordered task landing evidence (hgl-ai#1464)
 group	crates/gh/src/state	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/store	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/table	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
@@ -107,9 +109,7 @@ edge	train>gate	20	coord, gate and train stay one crate; the count shows their d
 # forge commands, imports and lookup calls belong in roles. Ownership follows the
 # top-level module until the owning crate exists. Each count has its own ceiling.
 seat-vendor	crates/bridge/src/lib.rs	8	seat startup validation
-seat-vendor	crates/bridge/src/precheck/model.rs	17	pre-check model launch and output parsing
-seat-vendor	crates/bridge/src/roles/prompt.rs	1	runtime-specific workspace guidance; moved from crates/bridge/src/prompt.rs (#1022)
-seat-vendor	crates/bridge/src/screen.rs	1	controller inbox model selection
-seat-vendor	crates/bridge/src/screen/runtime.rs	3	controller inbox model launch
-role-name	crates/bridge/src/screen.rs	1	controller inbox authorization
-role-git	crates/bridge/src/precheck.rs	1	Git runner for pre-check worktrees
+seat-vendor	crates/roles/src/precheck/model.rs	17	pre-check model launch and output parsing; moved from crates/bridge/src/precheck/model.rs
+seat-vendor	crates/roles/src/prompt.rs	1	runtime-specific workspace guidance; moved from crates/bridge/src/prompt.rs (#1022); moved from crates/bridge/src/roles/prompt.rs
+seat-vendor	crates/roles/src/screen.rs	1	controller inbox model selection; moved from crates/bridge/src/screen.rs
+seat-vendor	crates/roles/src/screen/runtime.rs	3	controller inbox model launch; moved from crates/bridge/src/screen/runtime.rs

@@ -83,7 +83,7 @@ impl SeatControl {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-util")]
 impl From<watch::Receiver<RunState>> for SeatControl {
     fn from(bridge: watch::Receiver<RunState>) -> Self {
         Self {
@@ -129,6 +129,7 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
         mut reload: Option<(PathBuf, BinaryId)>,
         services: &mut JoinSet<()>,
         probes_stopped: watch::Receiver<bool>,
+        seat_updates: Option<watch::Sender<Vec<SeatConfig>>>,
     ) {
         let mut lost = self.bridge.power_lost.subscribe();
         let mut control_open = true;
@@ -166,7 +167,10 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
                     let (path, previous) = reload.as_mut().expect("watching config");
                     *previous = id;
                     if let Some(seats) = self.load(path, only) {
-                        self.desired = seats;
+                        if let Some(updates) = &seat_updates {
+                            updates.send_replace(seats.clone());
+                        }
+                        self.desired = by_name(seats);
                         self.reconcile(services, &probes_stopped, true);
                     }
                 }
@@ -220,7 +224,7 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
         }
     }
 
-    fn load(&self, path: &Path, only: &[Seat]) -> Option<BTreeMap<Seat, SeatConfig>> {
+    fn load(&self, path: &Path, only: &[Seat]) -> Option<Vec<SeatConfig>> {
         let Ok(mut cfg) = Config::load(path) else {
             tracing::warn!("invalid configuration; keeping the current seats");
             return None;
@@ -247,7 +251,7 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
             tracing::warn!(%error, "keeping the current seats");
             return None;
         }
-        Some(by_name(seats))
+        Some(seats)
     }
 
     pub(super) async fn drain_usage(self) {

@@ -5,11 +5,11 @@
 use std::collections::HashSet;
 use std::future::Future;
 
-use hgl_ai_bridge::prompt;
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::precheck::redact;
 use hgl_ai_proto::precheck::{RunId, Tokens};
 use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, TaskClass};
+use hgl_ai_roles::prompt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

@@ -32,7 +32,7 @@ KINDS = ("sleep", "clock", "process", "hub")
 # bodies (a poll limit, a yield between virtual-time steps, a stop bound) are the
 # allowed exception to the rule and are not counted.
 WATCHDOGS = {
-    "crates/bridge/src/tests.rs": (
+    "crates/roles/src/tests.rs": (
         "eventually",
         "paused_until",
         "settle",

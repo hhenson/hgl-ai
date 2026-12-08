@@ -1,0 +1,214 @@
+//! Worktree-backed implementation of the bridge's role interface.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use hgl_ai_bridge::role_service::RoleService;
+use hgl_ai_bridge::turn::{Job, Plan, Target, TurnOut};
+use hgl_ai_bridge::{Bridge, BusApi};
+use hgl_ai_bus::power::DisplacedTree;
+use hgl_ai_config::SeatConfig;
+use hgl_ai_proto::task_tree::{Create, Removed, TaskFile};
+use hgl_ai_proto::{Family, Note, NotePriority, Role, Seat, TaskKey};
+use hgl_ai_tree::{IsClosed, Trees};
+use hgl_ai_watchers::host_disk::DiskWatcher;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::{IssueTitle, turn};
+
+pub struct Deps {
+    pub closed: Arc<dyn IsClosed + Send + Sync>,
+    pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
+    pub title: Arc<dyn IssueTitle + Send + Sync>,
+}
+
+pub struct Service {
+    pub(crate) trees: Arc<Trees>,
+    pub(crate) deps: Deps,
+    pub(crate) disk_alert: DiskWatcher,
+}
+
+impl Service {
+    pub fn new(trees: Trees, deps: Deps) -> Arc<Self> {
+        Arc::new(Self {
+            trees: Arc::new(trees),
+            deps,
+            disk_alert: DiskWatcher::default(),
+        })
+    }
+}
+
+impl<B: BusApi> RoleService<B> for Service {
+    fn work_root(&self) -> &Path {
+        self.trees.layout().root()
+    }
+
+    fn task_dir(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf> {
+        self.trees.layout().task_dir(seat, task, review).ok()
+    }
+
+    fn existing(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf> {
+        self.trees.existing(seat, task, review)
+    }
+
+    fn read_task(&self, dir: &Path) -> Option<TaskFile> {
+        hgl_ai_tree::read_task(dir).ok()
+    }
+
+    fn read_removal(&self, dir: &Path) -> Option<TaskFile> {
+        hgl_ai_tree::read_task_or_removing(dir).ok()
+    }
+
+    fn task_dir_name(&self, task: &TaskKey, review: bool) -> String {
+        hgl_ai_tree::layout::task_dir_name(task, review)
+    }
+
+    fn checkout_matches<'a>(
+        &'a self,
+        dir: &'a Path,
+        file: &'a TaskFile,
+    ) -> BoxFuture<'a, Result<bool, ()>> {
+        async move {
+            // The preserved removal record identifies a tree whose checkout is gone.
+            if !dir.join("src").exists() && dir.join(hgl_ai_tree::REMOVING_FILE).is_file() {
+                return Ok(true);
+            }
+            let (trees, dir, file) = (self.trees.clone(), dir.to_path_buf(), file.clone());
+            tokio::task::spawn_blocking(move || trees.checkout_matches(&dir, &file))
+                .await
+                .map_err(|_| ())?
+                .map_err(|_| ())
+        }
+        .boxed()
+    }
+
+    fn remove(
+        &self,
+        seat: Seat,
+        task: TaskKey,
+        review: bool,
+    ) -> JoinHandle<Result<Option<Removed>, String>> {
+        let trees = self.trees.clone();
+        tokio::task::spawn_blocking(move || {
+            trees
+                .remove(&seat, &task, review)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn salvage_generation<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
+        seat: &'a Seat,
+        record: &'a DisplacedTree,
+    ) -> BoxFuture<'a, hgl_ai_bus::Result<()>> {
+        self.salvage(host, seat, record).boxed()
+    }
+
+    fn plan(&self, seat: &SeatConfig, note: &Note) -> Plan {
+        Service::plan(self, seat, note)
+    }
+
+    fn choose_create(&self, creates: Vec<(u64, Option<Create>)>) -> Option<(u64, Create)> {
+        turn::choose_create(creates)
+    }
+
+    fn turn<'a>(&'a self, host: &'a Bridge<B>, job: Job) -> BoxFuture<'a, TurnOut> {
+        async move {
+            turn::Execution {
+                host,
+                cfg: host.config(),
+                opts: host.options(),
+                bus: host.bus(),
+                trees: &self.trees,
+                deps: &self.deps,
+            }
+            .turn(job)
+            .await
+        }
+        .boxed()
+    }
+
+    fn mark_assign_done<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
+        seat: &'a Seat,
+        task: &'a TaskKey,
+        seq: u64,
+    ) -> BoxFuture<'a, ()> {
+        self.finish_assign(host, seat, task, seq).boxed()
+    }
+
+    fn role9_block<'a>(
+        &'a self,
+        bus: &'a B,
+        seat: &'a Seat,
+        target: &'a Target,
+        current: Option<Family>,
+        next: Family,
+    ) -> BoxFuture<'a, Option<String>> {
+        self.family_conflict(bus, seat, target, current, next)
+            .boxed()
+    }
+
+    fn defer_rule<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
+        delivery: &'a B::Delivery,
+    ) -> BoxFuture<'a, Option<&'a str>> {
+        crate::screen::delivery::defer_rule(host, delivery).boxed()
+    }
+
+    fn priority_senders<'a>(&'a self, host: &'a Bridge<B>) -> BoxFuture<'a, HashSet<Seat>> {
+        async move {
+            host.bus()
+                .hosts()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|h| h.seats)
+                .filter(|s| s.role == Role::Triage)
+                .map(|s| s.seat)
+                .chain(
+                    host.config()
+                        .seats
+                        .iter()
+                        .filter(|s| s.role == Role::Triage)
+                        .map(|s| s.name.clone()),
+                )
+                .collect()
+        }
+        .boxed()
+    }
+
+    fn accepts_high_priority(
+        &self,
+        note: &Note,
+        controller: &Seat,
+        senders: &HashSet<Seat>,
+        recipient: &Seat,
+    ) -> bool {
+        note.priority == NotePriority::High
+            && note.may_prioritize(
+                controller,
+                note.sender.as_str() == "triage" || senders.contains(&note.sender),
+                recipient,
+            )
+    }
+
+    fn disk_watch(&self, host: &Arc<Bridge<B>>) -> Option<JoinHandle<()>> {
+        self.watch_disk(host)
+    }
+
+    fn report<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
+        stopped: Option<watch::Receiver<bool>>,
+    ) -> BoxFuture<'a, ()> {
+        self.report_host(host, stopped).boxed()
+    }
+}

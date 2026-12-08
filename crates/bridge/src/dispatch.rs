@@ -401,8 +401,8 @@ impl<B: BusApi> Bridge<B> {
                 p.seq()
             )));
         }
-        if let Some(dir) = self.trees.existing(seat.name(), task, false)
-            && let Ok(file) = hgl_ai_tree::read_task(&dir)
+        if let Some(dir) = self.roles.existing(seat.name(), task, false)
+            && let Some(file) = self.roles.read_task(&dir)
             && live(file.handoff_seq.max(file.seq))
         {
             if file.assign_done_seq.is_some_and(|done| done >= seq) {
@@ -575,15 +575,10 @@ impl<B: BusApi> Bridge<B> {
         let mut matching = [note.kind != Kind::Landed; 2];
         if note.kind == Kind::Landed {
             for review in [false, true] {
-                let Some(dir) = self
-                    .trees
-                    .layout()
-                    .task_dir(seat.name(), &task, review)
-                    .ok()
-                else {
+                let Some(dir) = self.roles.task_dir(seat.name(), &task, review) else {
                     continue;
                 };
-                let Ok(file) = hgl_ai_tree::read_task_or_removing(&dir) else {
+                let Some(file) = self.roles.read_removal(&dir) else {
                     continue;
                 };
                 if review {
@@ -591,7 +586,7 @@ impl<B: BusApi> Bridge<B> {
                         || note.head.is_some() && file.head.as_deref() == note.head.as_deref();
                 } else if note.branch.is_some() && file.branch.as_deref() == note.branch.as_deref()
                 {
-                    match self.cleanup_checkout_matches(&dir, &file).await {
+                    match self.roles.checkout_matches(&dir, &file).await {
                         Ok(matches) => matching[0] = matches,
                         Err(()) => {
                             st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -621,10 +616,9 @@ impl<B: BusApi> Bridge<B> {
         let mut protected = [false, true].into_iter().any(|review| {
             !matching[review as usize]
                 && self
-                    .trees
-                    .layout()
+                    .roles
                     .task_dir(seat.name(), &task, review)
-                    .is_ok_and(|dir| dir.exists())
+                    .is_some_and(|dir| dir.exists())
         });
         let end = d.seq();
         let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
@@ -649,17 +643,15 @@ impl<B: BusApi> Bridge<B> {
         }
         // A running turn could have switched branches while it was stopping.
         if stopped && note.kind == Kind::Landed && matching[0] {
-            let dir = self.trees.layout().task_dir(seat.name(), &task, false).ok();
-            if let Some((dir, file)) = dir.and_then(|dir| {
-                hgl_ai_tree::read_task_or_removing(&dir)
-                    .ok()
-                    .map(|file| (dir, file))
-            }) {
+            let dir = self.roles.task_dir(seat.name(), &task, false);
+            if let Some((dir, file)) =
+                dir.and_then(|dir| self.roles.read_removal(&dir).map(|file| (dir, file)))
+            {
                 if file.branch.as_deref() != note.branch.as_deref() {
                     matching[0] = false;
                     protected = true;
                 } else {
-                    match self.cleanup_checkout_matches(&dir, &file).await {
+                    match self.roles.checkout_matches(&dir, &file).await {
                         Ok(true) => {}
                         Ok(false) => {
                             matching[0] = false;
@@ -733,15 +725,11 @@ impl<B: BusApi> Bridge<B> {
                 continue;
             }
             if let Some(dir) = self
-                .trees
-                .layout()
+                .roles
                 .task_dir(seat.name(), &task, review)
-                .ok()
                 .filter(|p| p.exists())
             {
-                let start = hgl_ai_tree::read_task_or_removing(&dir)
-                    .ok()
-                    .and_then(|f| f.seq);
+                let start = self.roles.read_removal(&dir).and_then(|f| f.seq);
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -750,40 +738,36 @@ impl<B: BusApi> Bridge<B> {
                 let lp = dir.join(lock::TURN_LOCK);
                 if lp.exists()
                     && matches!(FileLock::turn_patiently(&lp).await, Ok(None))
-                    && !turn::reap_lock_holders(&lp, self.opts.kill_grace).await
+                    && !lock::reap_lock_holders(&lp, self.opts.kill_grace).await
                 {
                     errors.push(format!("a process still held {}", lp.display()));
                 }
             }
             let expected = if note.kind == Kind::Landed {
-                self.trees
-                    .layout()
+                self.roles
                     .task_dir(seat.name(), &task, review)
-                    .ok()
-                    .and_then(|dir| hgl_ai_tree::read_task_or_removing(&dir).ok())
+                    .and_then(|dir| self.roles.read_removal(&dir))
                     .and_then(|file| if review { file.head } else { file.branch })
             } else {
                 None
             };
-            let trees = self.trees.clone();
             let (s, t) = (seat.name().clone(), task.clone());
-            let failed =
-                match tokio::task::spawn_blocking(move || trees.remove(&s, &t, review)).await {
-                    Ok(Ok(Some(rm))) => {
-                        let _reg = self.registry_lock(&rm.key).await;
-                        if let Err(e) = self.bus.tree_del(&rm.key).await {
-                            tracing::warn!(
-                                target: "hgl_ai_bridge",
-                                key = %rm.key, "deregistering: {e}"
-                            );
-                        }
-                        removed.push(rm);
-                        None
+            let failed = match self.roles.remove(s, t, review).await {
+                Ok(Ok(Some(rm))) => {
+                    let _reg = self.registry_lock(&rm.key).await;
+                    if let Err(e) = self.bus.tree_del(&rm.key).await {
+                        tracing::warn!(
+                            target: "hgl_ai_bridge",
+                            key = %rm.key, "deregistering: {e}"
+                        );
                     }
-                    Ok(Ok(None)) => None,
-                    Ok(Err(e)) => Some(e.to_string()),
-                    Err(e) => Some(format!("removal panicked: {e}")),
-                };
+                    removed.push(rm);
+                    None
+                }
+                Ok(Ok(None)) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(format!("removal panicked: {e}")),
+            };
             match failed {
                 // Owed apart from the end, which stands: tried again until it works.
                 Some(e) => {
@@ -816,7 +800,7 @@ impl<B: BusApi> Bridge<B> {
                 &removed,
                 stopped,
                 &errors,
-                self.trees.layout().root(),
+                self.roles.work_root(),
             );
             self.tell(seat.name(), Kind::Done, Some(&task), body).await;
         }
@@ -830,22 +814,6 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             }
         }
-    }
-
-    async fn cleanup_checkout_matches(
-        &self,
-        dir: &std::path::Path,
-        file: &hgl_ai_tree::TaskFile,
-    ) -> std::result::Result<bool, ()> {
-        // Once a removal has removed src, the preserved removal record identifies it.
-        if !dir.join("src").exists() && dir.join(hgl_ai_tree::REMOVING_FILE).is_file() {
-            return Ok(true);
-        }
-        let (trees, dir, file) = (self.trees.clone(), dir.to_path_buf(), file.clone());
-        tokio::task::spawn_blocking(move || trees.checkout_matches(&dir, &file))
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())
     }
 
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
@@ -878,7 +846,7 @@ impl<B: BusApi> Bridge<B> {
                                 create,
                             } if review == o.review => {
                                 create.is_none()
-                                    || self.trees.existing(seat.name(), &task, o.review).is_some()
+                                    || self.roles.existing(seat.name(), &task, o.review).is_some()
                             }
                             _ => false,
                         }
@@ -888,13 +856,11 @@ impl<B: BusApi> Bridge<B> {
                 continue;
             }
             if let Some(dir) = self
-                .trees
-                .layout()
+                .roles
                 .task_dir(seat.name(), &task, o.review)
-                .ok()
                 .filter(|p| p.exists())
             {
-                let file = hgl_ai_tree::read_task_or_removing(&dir).ok();
+                let file = self.roles.read_removal(&dir);
                 let changed = o.expected.as_deref().is_some_and(|expected| {
                     file.as_ref().is_none_or(|f| {
                         if o.review {
@@ -921,7 +887,7 @@ impl<B: BusApi> Bridge<B> {
                     && !o.review
                     && let Some(file) = file.as_ref()
                 {
-                    match self.cleanup_checkout_matches(&dir, file).await {
+                    match self.roles.checkout_matches(&dir, file).await {
                         Ok(true) => {}
                         Ok(false) => {
                             lock(&seat.cleanup).settle(&task, o.review);
@@ -933,7 +899,7 @@ impl<B: BusApi> Bridge<B> {
                 let lp = dir.join(lock::TURN_LOCK);
                 if lp.exists()
                     && matches!(FileLock::turn_patiently(&lp).await, Ok(None))
-                    && !turn::reap_lock_holders(&lp, self.opts.kill_grace).await
+                    && !lock::reap_lock_holders(&lp, self.opts.kill_grace).await
                 {
                     lock(&seat.cleanup).owe(
                         &task,
@@ -944,9 +910,8 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             }
-            let trees = self.trees.clone();
             let (s, t, review) = (seat.name().clone(), task.clone(), o.review);
-            match tokio::task::spawn_blocking(move || trees.remove(&s, &t, review)).await {
+            match self.roles.remove(s, t, review).await {
                 Ok(Ok(rm)) => {
                     lock(&seat.cleanup).settle(&task, o.review);
                     let what = match &rm {
@@ -961,14 +926,14 @@ impl<B: BusApi> Bridge<B> {
                             let salvage = rm
                                 .salvage
                                 .as_ref()
-                                .and_then(|p| p.strip_prefix(self.trees.layout().root()).ok())
+                                .and_then(|p| p.strip_prefix(self.roles.work_root()).ok())
                                 .map(|p| format!("; salvage: {}", p.display()))
                                 .unwrap_or_default();
                             format!(
                                 "removed {} at try {}, freed {}{salvage}",
-                                hgl_ai_tree::layout::task_dir_name(&task, o.review),
+                                self.roles.task_dir_name(&task, o.review),
                                 o.tries + 1,
-                                hgl_ai_tree::stale::human_bytes(rm.freed_bytes)
+                                hgl_ai_proto::render::human_bytes(rm.freed_bytes)
                             )
                         }
                         None => "nothing was left to remove".to_string(),
@@ -1035,7 +1000,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// Send a note to the controller (`[github] controller`); failures are logged.
     /// Send a note to the controller; whether the hub took it.
-    pub(super) async fn tell(
+    pub async fn tell(
         &self,
         from: &Seat,
         kind: Kind,

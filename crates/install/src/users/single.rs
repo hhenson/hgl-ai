@@ -251,14 +251,16 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 "$KV.{KV_STATE}.{}",
                 hgl_ai_proto::INBOX_RELEASE_KEYS
             ));
-            // Only the controller and console (owner) write dynamic schedules and manual
-            // trigger requests (hgl-ai#1018).
+            // The controller and console write dynamic schedules, triggers and task sequences.
             if role != Role::Controller {
-                deny.push(format!("$KV.{KV_STATE}.idle-intake-ack.>"));
-                deny.push(format!(
-                    "$KV.{KV_STATE}.{}",
-                    hgl_ai_proto::SCHEDULE_STATE_KEYS
-                ));
+                deny.extend(
+                    [
+                        "idle-intake-ack.>",
+                        hgl_ai_proto::SCHEDULE_STATE_KEYS,
+                        hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                    ]
+                    .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
+                );
             }
             deny.extend(
                 [
@@ -307,11 +309,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             // The capability table the owner (the console) writes with the controller
             // (hgl-ai#1069).
             allow.push(format!("$KV.{KV_CAPS}.>"));
-            // Dynamic schedules and manual trigger requests (hgl-ai#1018).
-            allow.push(format!(
-                "$KV.{KV_STATE}.{}",
-                hgl_ai_proto::SCHEDULE_STATE_KEYS
-            ));
+            // Dynamic schedules, manual trigger requests and ordered task plans.
+            allow.extend(
+                [
+                    hgl_ai_proto::SCHEDULE_STATE_KEYS,
+                    hgl_ai_proto::SEQUENCE_STATE_KEYS,
+                ]
+                .map(|keys| format!("$KV.{KV_STATE}.{keys}")),
+            );
         }
         Role::Viewer
         | Role::Slack

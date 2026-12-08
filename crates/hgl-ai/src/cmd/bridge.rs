@@ -7,15 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
+use hgl_ai_bridge::{Bridge, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
-use hgl_ai_config::Config;
+use hgl_ai_config::{Config, SeatConfig};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::{self, BranchPulls, Forge};
 use hgl_ai_install::service::{Service, Slot, daemon_pair};
-use hgl_ai_install::{DryRun, Os, System};
+use hgl_ai_install::{DryRun, Os, RealSystem, System};
 use hgl_ai_proto::Seat;
+use hgl_ai_roles::{Deps, IssueTitle, Service as Roles};
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -152,7 +153,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         let mailbox = Bus::connect_with(&cfg.hub.url, credential).await?;
         let host = Bus::connect(&cfg).await?;
         let (rx, replaced) = stop_on_signal_or_upgrade();
-        hgl_ai_bridge::precheck::serve(cfg, host, mailbox, rx).await?;
+        hgl_ai_roles::precheck::serve(cfg, host, mailbox, rx).await?;
         return Ok(exit_code(&replaced));
     }
     let notify_socket = if a.systemd_notify {
@@ -202,7 +203,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let bus = Bus::connect(&cfg).await?;
     let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
     let (rx, replaced) = stop_on_signal_or_upgrade();
-    bridge.run_screen(screen, controller, rx).await?;
+    hgl_ai_roles::screen::run_screen(bridge, screen, controller, rx).await?;
     Ok(exit_code(&replaced))
 }
 
@@ -262,12 +263,17 @@ fn build_bridge(
         closed: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
         pr: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(cfg)),
-        disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(cfg);
     opts.require_seatbelt = require_seatbelt;
     opts.config_path = Some(ctx.config_path()?);
-    Ok(Bridge::new(cfg.clone(), bus, trees, deps, opts))
+    Ok(Bridge::new(
+        cfg.clone(),
+        bus,
+        Roles::new(trees, deps),
+        Arc::new(Statvfs),
+        opts,
+    ))
 }
 
 const CONFIG_POLL: Duration = Duration::from_millis(500);
@@ -333,12 +339,17 @@ async fn serve_seats(
         let bus = connect_seat_bus(&cfg, &a.seats).await?;
         let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
         let seats = bridge.select(&a.seats)?;
-        if a.record_sign_in {
+        let sign_in_system = if a.record_sign_in {
             let sys = super::server::real_system(ctx)?;
-            if let Err(e) = hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats, &cfg) {
+            if let Err(e) =
+                hgl_ai_install::doctor::record_bridge_sign_in(&sys, &seats, &cfg, a.launchd_slot)
+            {
                 tracing::warn!(error = %e, "cannot record bridge sign-in for doctor");
             }
-        }
+            Some(sys)
+        } else {
+            None
+        };
         if let Some(socket) = notify_socket.take() {
             // The manager can hand over only after the replacement has a hub
             // connection and has installed its signal handlers.
@@ -376,12 +387,48 @@ async fn serve_seats(
         let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
         // A pre-A/B LaunchDaemon is still restarted by launchd after a drain.
         let (control, restart) = spawn_control(timeout, hup, replaced, successor, legacy_launchd);
-        bridge.run_reloading(&a.seats, control, config_id).await?;
+        if let Some(sys) = sign_in_system {
+            let (updates, reloaded) = watch::channel(Vec::new());
+            let (result, ()) = tokio::join!(
+                bridge.run_reloading(&a.seats, control, config_id, Some(updates)),
+                observe_reloaded_sign_in(sys, cfg, a.launchd_slot, reloaded),
+            );
+            result?;
+        } else {
+            bridge
+                .run_reloading(&a.seats, control, config_id, None)
+                .await?;
+        }
         return Ok(if legacy_retired() {
             EXIT_OK
         } else {
             exit_code(&restart)
         });
+    }
+}
+
+async fn observe_reloaded_sign_in(
+    sys: RealSystem,
+    cfg: Config,
+    slot: Option<Slot>,
+    mut reloaded: watch::Receiver<Vec<SeatConfig>>,
+) {
+    let sys = Arc::new(sys);
+    let cfg = Arc::new(cfg);
+    while reloaded.changed().await.is_ok() {
+        let seats = reloaded.borrow_and_update().clone();
+        let sys = Arc::clone(&sys);
+        let cfg = Arc::clone(&cfg);
+        match tokio::task::spawn_blocking(move || {
+            hgl_ai_install::doctor::refresh_bridge_sign_in(&*sys, &seats, &cfg, slot)
+                .map_err(Box::new)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "cannot refresh bridge sign-in for doctor"),
+            Err(error) => tracing::warn!(%error, "bridge sign-in observation task failed"),
+        }
     }
 }
 

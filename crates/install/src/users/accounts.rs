@@ -165,6 +165,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     "forge.findings.>",
     hgl_ai_proto::INBOX_RELEASE_KEYS,
     hgl_ai_proto::SCHEDULE_STATE_KEYS,
+    hgl_ai_proto::SEQUENCE_STATE_KEYS,
 ];
 
 /// The local subjects `role`'s users may not publish although an import allows them:
