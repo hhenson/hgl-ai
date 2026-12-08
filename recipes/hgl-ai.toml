@@ -166,10 +166,11 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "cap-stopper-integration"
-# Real child processes: the stopper ends the tree, the group signal reaches a
-# process that left the parent chain, and a signal forwarded before the scope
-# starts ends the run instead of rerunning it under the fallback.
-run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap a_forwarded_signal_before_start_is_not_rerun -- --exact"
+# Real child processes: a time limit sends TERM then KILL, the stopper ends the
+# tree, the group signal reaches a process that left the parent chain, and a
+# signal forwarded before the scope starts ends the run instead of rerunning it
+# under the fallback.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap time_limit_terms_then_kills -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap a_forwarded_signal_before_start_is_not_rerun -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
