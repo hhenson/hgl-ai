@@ -384,24 +384,41 @@ shutil.copyfile(sys.argv[-2], dest)
             ],
         );
     };
-    let nested = make_module("nested");
-    let spec = make_module("spec");
-    add_module(&spec, &nested, "nested");
-    git(&spec, &["commit", "--quiet", "-m", "pin nested"]);
-    let audit = make_module("audit");
-    add_module(&seed, &spec, "external/spec");
-    add_module(&seed, &audit, "external/audit");
+    // Mirror hgraph's topology: the root and its audit submodule both use
+    // hgraph_spec, at independent commits from the same origin.
+    let spec = make_module("hgraph_spec");
+    let direct_pin = git(&spec, &["rev-parse", "HEAD"]);
+    add_module(&seed, &spec, "external/hgraph_spec");
+    std::fs::write(spec.join("pin.txt"), "audit spec version").unwrap();
+    git(&spec, &["commit", "--quiet", "-am", "audit pin"]);
+    let audit_pin = git(&spec, &["rev-parse", "HEAD"]);
+    assert_ne!(direct_pin, audit_pin);
+
+    let stdlib = make_module("stdlib");
+    let audit = make_module("hgraph_spec_audit");
+    add_module(&audit, &spec, "spec");
+    add_module(&audit, &stdlib, "stdlib");
+    git(
+        &audit,
+        &["commit", "--quiet", "-m", "pin audit dependencies"],
+    );
+    add_module(&seed, &audit, "external/hgraph_spec_audit");
     let modules = [
-        ("external/spec", git(&spec, &["rev-parse", "HEAD"]), "spec"),
+        ("external/hgraph_spec", direct_pin, "hgraph_spec"),
         (
-            "external/spec/nested",
-            git(&nested, &["rev-parse", "HEAD"]),
-            "nested",
+            "external/hgraph_spec_audit",
+            git(&audit, &["rev-parse", "HEAD"]),
+            "hgraph_spec_audit",
         ),
         (
-            "external/audit",
-            git(&audit, &["rev-parse", "HEAD"]),
-            "audit",
+            "external/hgraph_spec_audit/spec",
+            audit_pin,
+            "audit spec version",
+        ),
+        (
+            "external/hgraph_spec_audit/stdlib",
+            git(&stdlib, &["rev-parse", "HEAD"]),
+            "stdlib",
         ),
     ];
     git(&seed, &["commit", "--quiet", "-m", "head"]);
