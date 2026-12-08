@@ -25,6 +25,9 @@ pub struct Builder {
     /// Builds at a time on this host.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub concurrency: u32,
+    /// Route seat worktree builds through this host's own builder (one-host-first rollout).
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub worktree: bool,
     /// Maximum retained Cargo intermediates on this builder, in GiB. Zero disables it.
     #[serde(default = "cache_gib", skip_serializing_if = "is_default_cache_gib")]
     pub cargo_cache_gib: u32,
@@ -48,6 +51,16 @@ pub struct Builder {
     /// Readable only by the OS user that runs `builder run`, never by the agents'.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// The Rust toolchain a lane provisions as the default of each new toolchain root it
+    /// owns (docs/build.md BUILD-19): a channel (`stable`, `1.92.0`, `nightly-YYYY-MM-DD`).
+    /// Unset: the default the host's own rustup home names, read once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rust_default: Option<String>,
+    /// `false`: this builder builds no Rust (a test rig among them). A lane that owns
+    /// its rustup home still owns, replaces and names it to its children, but provisions
+    /// nothing in it: a child's rustup finds no default and installs none.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub rust: bool,
 }
 
 impl Default for Builder {
@@ -56,12 +69,15 @@ impl Default for Builder {
             local: true,
             image_digest: None,
             concurrency: 1,
+            worktree: false,
             cargo_cache_gib: cache_gib(),
             sdk: BTreeMap::new(),
             toolchains: default_toolchains(),
             remote: Vec::new(),
             credential: None,
             user: None,
+            rust_default: None,
+            rust: true,
         }
     }
 }
@@ -110,6 +126,9 @@ fn yes() -> bool {
 }
 fn is_yes(b: &bool) -> bool {
     *b
+}
+fn is_no(b: &bool) -> bool {
+    !*b
 }
 fn one() -> u32 {
     1
@@ -256,6 +275,11 @@ cargo_cache_gib = 7
         assert_eq!(b.remote[0].shell, "powershell");
         assert_eq!(b.remote[0].label("lab1"), "lab1-windows");
         assert!(b.local);
+        assert!(
+            !b.worktree,
+            "the existing in-process path stays the default"
+        );
+        assert!(!Builder::default().worktree);
         assert_eq!(b.cargo_cache_gib, 32);
         assert_eq!(b.remote[0].cargo_cache_gib, 7);
         let mut bad = b.clone();

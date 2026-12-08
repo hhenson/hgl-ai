@@ -15,7 +15,7 @@ use hgl_ai_proto::{
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
 
-use crate::bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
+use crate::bus::{BuildDelivery, BusApi, DeliveryApi, InboxApi, LeaseApi};
 use crate::disk::DiskProbe;
 
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
@@ -50,11 +50,14 @@ pub enum Ev {
     Progress,
 }
 
-/// (seq, delivery count, note)
-type Queued = (u64, u64, Note);
+/// (seq, delivery count, subject, msg_id, note)
+type Queued = (u64, u64, String, Option<String>, Note);
 
 /// Per-slot signed KV payload and CAS revision.
 type NoticeSlotState = (Option<hgl_ai_bus::PendingNotice>, u64);
+
+/// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
+type BuildEntries = HashMap<String, Vec<(u64, Vec<u8>)>>;
 
 #[derive(Default)]
 struct Inner {
@@ -64,9 +67,15 @@ struct Inner {
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
     sent_id_calls: Mutex<Vec<(String, Note)>>,
-    /// Committed notes retained in the simulated `HGL_NOTES` stream: `(recipient, seq, id)`.
+    /// Committed notes retained in the simulated `HGL_NOTES` stream: `(recipient, subject, seq, id)`.
     /// Survives `expire_dup_window` so `retained_note` reconciles prior publication.
-    retained_notes: Mutex<Vec<(Seat, u64, String)>>,
+    retained_notes: Mutex<Vec<(Seat, String, u64, String)>>,
+    /// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
+    build_entries: Mutex<BuildEntries>,
+    /// Simulated `HGL_STATE/moved.build.<id>` entries.
+    build_moves: Mutex<HashMap<String, hgl_ai_proto::build::BuildMove>>,
+    /// Configured coordinator seat for build-recovery validation (defaults to `Github::default().coord_seat`).
+    coord_seat: Mutex<Option<Seat>>,
     /// `send_with_id` calls that commit the note but lose their reply, by kind.
     send_lost_replies: Mutex<HashMap<Kind, u64>>,
     routes: Mutex<HashMap<u64, hgl_ai_proto::routing::RoutingEvent>>,
@@ -558,17 +567,64 @@ impl FakeBus {
         *g(&self.0.precheck_rules) = Some((value, revision));
     }
 
-    /// Queue `note` for `to`; returns its stream sequence.
+    /// Queue `note` for `to` on its ordinary subject; returns its stream sequence.
     pub fn push(&self, to: &str, note: Note) -> u64 {
+        let subject = note.subject();
+        self.push_with(to, subject, None, note)
+    }
+
+    /// Queue `note` for `to` with explicit broker `subject` and optional `msg_id`; returns its sequence.
+    pub fn push_with(
+        &self,
+        to: &str,
+        subject: impl Into<String>,
+        msg_id: Option<String>,
+        note: Note,
+    ) -> u64 {
         note.validate().expect("a valid note");
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.enqueue(Seat::new(to).unwrap(), seq, 1, note);
+        let subject = subject.into();
+        if let Some(id) = &msg_id {
+            g(&self.0.retained_notes).push((
+                note.recipient.clone(),
+                subject.clone(),
+                seq,
+                id.clone(),
+            ));
+        }
+        self.enqueue(Seat::new(to).unwrap(), seq, 1, subject, msg_id, note);
         seq
+    }
+
+    /// Put a simulated `HGL_BUILD` KV entry and return its monotonic revision.
+    pub fn put_build_entry(&self, key: &str, value: Vec<u8>) -> u64 {
+        let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.build_entries)
+            .entry(key.to_string())
+            .or_default()
+            .push((rev, value));
+        rev
+    }
+
+    /// Record a simulated `HGL_STATE/moved.build.<id>` handoff fence.
+    pub fn set_build_move(&self, movement: hgl_ai_proto::build::BuildMove) {
+        g(&self.0.build_moves).insert(movement.job.id.clone(), movement);
+    }
+
+    /// Configure the coordinator seat name accepted on `hgl.notes.build-recovery.*`.
+    pub fn set_coord_seat(&self, coord: Seat) {
+        *g(&self.0.coord_seat) = Some(coord);
+    }
+
+    /// Set the simulated consumer `ack_floor` for `seat` (also available in unit tests).
+    pub fn set_ack_floor(&self, seat: &str, floor: u64) {
+        g(&self.0.settled_through).insert(Seat::new(seat).unwrap(), floor);
     }
 
     /// Deliver again a note sent earlier as `seq` (JetStream redelivering it).
     pub fn redeliver(&self, to: &str, seq: u64, note: Note) {
-        self.enqueue(Seat::new(to).unwrap(), seq, 2, note);
+        let subject = note.subject();
+        self.enqueue(Seat::new(to).unwrap(), seq, 2, subject, None, note);
     }
 
     /// Who holds the lease `name`.
@@ -622,11 +678,19 @@ impl FakeBus {
         })
     }
 
-    fn enqueue(&self, seat: Seat, seq: u64, delivered: u64, note: Note) {
+    fn enqueue(
+        &self,
+        seat: Seat,
+        seq: u64,
+        delivered: u64,
+        subject: String,
+        msg_id: Option<String>,
+        note: Note,
+    ) {
         g(&self.0.queues)
             .entry(seat)
             .or_default()
-            .push_back((seq, delivered, note));
+            .push_back((seq, delivered, subject, msg_id, note));
         self.0.notify.notify_waiters();
     }
 
@@ -1127,8 +1191,106 @@ impl BusApi for FakeBus {
     ) -> Result<Option<u64>> {
         Ok(g(&self.0.retained_notes)
             .iter()
-            .find(|(to, seq, id)| to == recipient && *seq >= from && id == msg_id)
-            .map(|(_, seq, _)| *seq))
+            .find(|(to, _, seq, id)| to == recipient && *seq >= from && id == msg_id)
+            .map(|(_, _, seq, _)| *seq))
+    }
+    async fn retained_note_on(
+        &self,
+        subject: &str,
+        from: u64,
+        msg_id: &str,
+    ) -> Result<Option<u64>> {
+        Ok(g(&self.0.retained_notes)
+            .iter()
+            .find(|(_, subj, seq, id)| subj == subject && *seq >= from && id == msg_id)
+            .map(|(_, _, seq, _)| *seq))
+    }
+    async fn resolve_build_delivery(&self, delivery: &FakeDelivery) -> Result<BuildDelivery> {
+        use hgl_ai_proto::build::{
+            BuildRecovery, ReceiptCheck, completion_delivery_key, run_key,
+            validate_protected_builder_receipt,
+        };
+        let is_protected_builder_receipt = delivery.subject
+            == delivery.note.recipient.builder_subject()
+            && delivery.note.kind == Kind::Receipt;
+        let is_protected_recovery =
+            delivery.subject == delivery.note.recipient.build_recovery_subject();
+        if !is_protected_builder_receipt && !is_protected_recovery {
+            return Ok(BuildDelivery::Other);
+        }
+        let item = hgl_ai_bus::StreamNote::with_meta(
+            delivery.seq,
+            delivery.subject.clone(),
+            delivery.msg_id.clone(),
+            delivery.note.clone(),
+        );
+        let coord = g(&self.0.coord_seat)
+            .clone()
+            .unwrap_or_else(|| Seat::new(&hgl_ai_config::Github::default().coord_seat).unwrap());
+        let check = if is_protected_builder_receipt {
+            match validate_protected_builder_receipt(&delivery.note) {
+                Ok(s) => {
+                    let movement = g(&self.0.build_moves).get(&s.id).cloned();
+                    hgl_ai_bus::validate_protected_builder_receipt_delivery(
+                        &item,
+                        delivery.msg_id.as_deref(),
+                        None,
+                        movement.as_ref(),
+                    )
+                }
+                Err(why) => ReceiptCheck::Invalid(why),
+            }
+        } else {
+            match serde_json::from_str::<BuildRecovery>(delivery.note.body.trim()) {
+                Ok(BuildRecovery::Expired { ref job, .. }) => {
+                    let movement = g(&self.0.build_moves).get(&job.id).cloned();
+                    hgl_ai_bus::validate_build_recovery_expired(
+                        &item,
+                        delivery.msg_id.as_deref(),
+                        &coord,
+                        None,
+                        movement.as_ref(),
+                    )
+                }
+                Ok(BuildRecovery::CompletionRef {
+                    delivery: del_seq,
+                    run_rev,
+                    completion_rev,
+                    ref job,
+                    ..
+                }) => {
+                    let movement = g(&self.0.build_moves).get(&job.id).cloned();
+                    let entries = g(&self.0.build_entries);
+                    let rk = run_key(&job.id);
+                    let run_at_rev = entries
+                        .get(&rk)
+                        .and_then(|v| v.iter().find(|(r, _)| *r == run_rev))
+                        .map(|(_, b)| b.clone());
+                    let latest_run = entries.get(&rk).and_then(|v| v.last()).cloned();
+                    let ck = completion_delivery_key(del_seq);
+                    let comp_at_rev = entries
+                        .get(&ck)
+                        .and_then(|v| v.iter().find(|(r, _)| *r == completion_rev))
+                        .map(|(_, b)| b.clone());
+                    drop(entries);
+                    hgl_ai_bus::validate_build_recovery_completion_ref(
+                        &item,
+                        delivery.msg_id.as_deref(),
+                        &coord,
+                        None,
+                        movement.as_ref(),
+                        run_at_rev.as_deref(),
+                        latest_run.as_ref().map(|(r, b)| (*r, b.as_slice())),
+                        comp_at_rev.as_deref(),
+                    )
+                }
+                Err(_) => ReceiptCheck::Invalid("invalid build-recovery payload".into()),
+            }
+        };
+        Ok(match check {
+            ReceiptCheck::Valid(resolved) => BuildDelivery::Resolved(resolved),
+            ReceiptCheck::Invalid(why) => BuildDelivery::Rejected(why),
+        })
     }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
@@ -1144,6 +1306,25 @@ impl BusApi for FakeBus {
         }
         g(&self.0.sent).push(note.clone());
         Ok(())
+    }
+    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
+        note.validate().map_err(BusError::Proto)?;
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
+        g(&self.0.sent).push(note.clone());
+        let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(hgl_ai_bus::SendReceipt {
+            seq,
+            duplicate: false,
+        })
     }
     async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
@@ -1161,7 +1342,12 @@ impl BusApi for FakeBus {
         if g(&self.0.sent_ids).insert(id.to_string()) {
             let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
             g(&self.0.sent).push(note.clone());
-            g(&self.0.retained_notes).push((note.recipient.clone(), seq, id.to_string()));
+            g(&self.0.retained_notes).push((
+                note.recipient.clone(),
+                note.subject(),
+                seq,
+                id.to_string(),
+            ));
         }
         if let Some(n) = g(&self.0.send_lost_replies)
             .get_mut(&note.kind)
@@ -1446,11 +1632,13 @@ impl InboxApi for FakeInbox {
                     let n = q.len().min(max);
                     return Ok(q
                         .drain(..n)
-                        .map(|(seq, delivered, note)| FakeDelivery {
+                        .map(|(seq, delivered, subject, msg_id, note)| FakeDelivery {
                             bus: self.bus.clone(),
                             seat: self.seat.clone(),
                             seq,
                             delivered,
+                            subject,
+                            msg_id,
                             note,
                         })
                         .collect());
@@ -1469,6 +1657,8 @@ pub struct FakeDelivery {
     seat: Seat,
     seq: u64,
     delivered: u64,
+    subject: String,
+    msg_id: Option<String>,
     note: Note,
 }
 
@@ -1488,6 +1678,12 @@ impl DeliveryApi for FakeDelivery {
     fn delivered(&self) -> u64 {
         self.delivered
     }
+    fn subject(&self) -> &str {
+        &self.subject
+    }
+    fn msg_id(&self) -> Option<&str> {
+        self.msg_id.as_deref()
+    }
     async fn ack(&self) -> Result<()> {
         if let Some(n) = g(&self.bus.0.ack_failures)
             .get_mut(&self.seq)
@@ -1505,16 +1701,18 @@ impl DeliveryApi for FakeDelivery {
     async fn nak(&self, delay: Duration) -> Result<()> {
         self.record(Ev::Nak(delay));
         if self.delivered < MAX_DELIVER {
-            let (bus, seat, seq, n, note) = (
+            let (bus, seat, seq, n, subject, msg_id, note) = (
                 self.bus.clone(),
                 self.seat.clone(),
                 self.seq,
                 self.delivered + 1,
+                self.subject.clone(),
+                self.msg_id.clone(),
                 self.note.clone(),
             );
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                bus.enqueue(seat, seq, n, note);
+                bus.enqueue(seat, seq, n, subject, msg_id, note);
             });
         }
         Ok(())

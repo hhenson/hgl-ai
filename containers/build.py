@@ -55,10 +55,13 @@ def main():
     if target not in lock["platforms"]:
         parser.error(f"unsupported native platform {target}")
     assets = lock["assets"][arch]
+    apt_plan = lock["apt_plan"][arch]
     toolchain_args = {
         "BASE": lock["base"], "UBUNTU_SNAPSHOT": lock["ubuntu_snapshot"],
         "APT_PACKAGES": package_args(lock["apt"]),
+        "APT_PLAN": package_args(apt_plan["tools"]),
         "BUILD_PACKAGES": package_args(lock["build_apt"]),
+        "BUILD_APT_PLAN": package_args(apt_plan["build"]),
         "RUST_TOOLCHAINS": " ".join(lock["rust"]), "NATS": lock["nats"],
         "NATS_SHA256": assets["nats_sha256"],
     }

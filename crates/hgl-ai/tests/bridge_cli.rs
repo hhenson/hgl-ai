@@ -74,6 +74,13 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
         .env_remove("HGL_AI_HUB_CREDENTIAL")
+        // These tests are the tool outside a bridge turn, even when the suite runs inside
+        // one (hgl-ai#475).
+        .env_remove("HGL_AI_TURN")
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env_remove("HGL_AI_NOTE_TOKEN")
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_ROLE")
         .env("CODEX_HOME", codex_home(config.parent().unwrap()))
         .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
         .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
@@ -1476,6 +1483,309 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
     until("the bridge says why", 30, &log, || {
         log().contains("was not refreshed for")
     });
+    stop_bridge(bridge, &log);
+    drop(hub);
+}
+
+/// hgl-ai#475: inside a turn, `hgl-ai note send` submits to the bridge's private endpoint;
+/// a task turn stamps the sender, repository, issue and head from the task record even
+/// when the caller passes conflicting legacy flags, with one warning. Linux only: the
+/// macOS seat profile grants the agent program and not a second binary inside the turn.
+#[cfg(feature = "integration-tests")]
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_turn_note_send_is_stamped_by_the_bridge() {
+    let d = Scratch::new("note-endpoint");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let host = d.0.join("host-a");
+    let marker = codex_home(&host).join("sent");
+    let warn = codex_home(&host).join("warn");
+    let out = codex_home(&host).join("stdout");
+    let wrong = "a".repeat(40);
+    let body = format!(
+        r#""{bin}" --config "{cfg}" note send --to claude --kind done --repo wrong \
+--issue 99 --head {wrong} --body "[gpt] Done" > "{out}" 2> "{warn}"
+date > "{marker}""#,
+        cfg = host.join("config.toml").display(),
+        warn = warn.display(),
+        out = out.display(),
+        marker = marker.display(),
+    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge(&d.0, &dir, &p);
+    send_w1(&p, "assign", "70", "[claude] Assign: demo#70 Seventy");
+    until("the in-turn send ran", 60, &log, || marker.exists());
+
+    let tree = dir.join("work/w1/demo-70");
+    let task = hgl_ai_tree::read_task(&tree).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let notes = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        bus.read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
+            .await
+            .unwrap()
+    });
+    let sent = notes
+        .iter()
+        .find(|n| n.note.kind == hgl_ai_proto::Kind::Done)
+        .unwrap_or_else(|| panic!("no done note: {notes:?}\n{}", log()));
+    assert_eq!(sent.note.sender, Seat::new("w1").unwrap());
+    assert_eq!(sent.note.repo.as_deref(), Some("demo"));
+    assert_eq!(sent.note.issue, 70);
+    assert_eq!(sent.note.head.as_deref(), Some(task.start.as_str()));
+    // The tool prints the sequence and the stamped header for the comment.
+    let printed = std::fs::read_to_string(&out).unwrap();
+    assert!(printed.starts_with("seq "), "{printed:?}");
+    assert!(
+        printed.contains(&format!("stamped demo#70 head={}", task.start)),
+        "{printed:?}"
+    );
+    assert!(printed.contains(" model="), "{printed:?}");
+    let warn = std::fs::read_to_string(&warn).unwrap();
+    let lines: Vec<&str> = warn.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "one warning per send: {warn:?}");
+    assert!(
+        lines[0].contains("ignoring --repo, --issue, --head"),
+        "{warn:?}"
+    );
+    stop_bridge(bridge, &log);
+    drop(hub);
+}
+
+/// hgl-ai#876 r5: a taskless receipt drafted without `--repo`/`--issue` gets its target
+/// from the PROTO-19 body in `redirect` and is routed to the coordinator. The draft must
+/// carry that normalized repository and PR so the coordinator can bind the receipt.
+#[cfg(feature = "integration-tests")]
+#[cfg(target_os = "linux")]
+#[test]
+fn a_taskless_routed_receipt_carries_its_normalized_target() {
+    let d = Scratch::new("taskless-receipt");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let host = d.0.join("host-a");
+    let receipt = host.join("receipt.json");
+    std::fs::create_dir_all(&host).unwrap();
+    let head = "1".repeat(40);
+    let main = "2".repeat(40);
+    std::fs::write(
+        &receipt,
+        serde_json::json!({
+            "repo": "demo", "pr": 7, "head": head, "main": main,
+            "reviewer": "r1", "family": "gpt", "model": "gpt-test",
+            "verdict": "clean", "evidence": "fixture",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let marker = codex_home(&host).join("sent");
+    // hgl-ai#876 r5: the skill's rendered inbox command without `--head` must be
+    // rejected ("needs a full head"); the documented explicit head must send.
+    let nohead = codex_home(&host).join("nohead.err");
+    let body = format!(
+        r#""{bin}" --config "{cfg}" note send --to claude --kind receipt \
+--body-file "{receipt}" 2> "{nohead}" || true
+"{bin}" --config "{cfg}" note send --to claude --kind receipt \
+--head {head} --body-file "{receipt}" && date > "{marker}""#,
+        cfg = host.join("config.toml").display(),
+        receipt = receipt.display(),
+        nohead = nohead.display(),
+        marker = marker.display(),
+    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
+    // A reviewer in an inbox turn, with automatic routing for demo: `redirect` fills the
+    // omitted repository and PR from the receipt body and addresses the coordinator.
+    let mut cfg = Config::load(&p).unwrap();
+    cfg.seats[0].name = Seat::new("r1").unwrap();
+    cfg.seats[0].role = Role::Reviewer;
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.review_pools.insert(
+        "demo".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![Seat::new("r1").unwrap()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&p).unwrap();
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge_with(&d.0, &dir, &p, &["--seat", "r1"]);
+    let trigger = hgl(
+        &p,
+        &[
+            "note", "send", "--from", "claude", "--to", "r1", "--kind", "question", "--body", "go",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(trigger.status.success(), "{}", err(&trigger));
+    until("the taskless receipt send ran", 60, &log, || {
+        marker.exists()
+    });
+    // The rendered inbox command without --head fails with the full-head error.
+    let nohead = std::fs::read_to_string(&nohead).unwrap();
+    assert!(
+        nohead.contains("needs a full head"),
+        "{nohead:?}\n{}",
+        log()
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let notes = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        bus.read_notes(&[Seat::new("coord").unwrap()], 0, 20, Duration::ZERO)
+            .await
+            .unwrap()
+    });
+    let sent = notes
+        .iter()
+        .find(|n| n.note.kind == hgl_ai_proto::Kind::Receipt)
+        .unwrap_or_else(|| panic!("no routed receipt: {notes:?}\n{}", log()));
+    assert_eq!(sent.note.sender, Seat::new("r1").unwrap());
+    assert_eq!(sent.note.recipient, Seat::new("coord").unwrap());
+    assert_eq!(sent.note.repo.as_deref(), Some("demo"));
+    assert_eq!(sent.note.issue, 7);
+    assert_eq!(sent.note.head.as_deref(), Some(head.as_str()));
+    // The coordinator's intake binds the routed receipt to its envelope.
+    let bound = hgl_ai_gh::state::routed_receipt(&cfg.github.owner, &sent.note)
+        .unwrap_or_else(|| panic!("intake cannot bind the receipt: {:?}\n{}", sent.note, log()));
+    assert_eq!((bound.repo.as_str(), bound.pr), ("demo", 7));
+    assert_eq!(bound.head, head);
+    stop_bridge(bridge, &log);
+    drop(hub);
+}
+
+/// hgl-ai#876 r5 (5981): the skill's documented taskless batch command — `--repo REPO
+/// --issue DRAFT_PR` and the full integration tip as `--head` — sends a batch receipt
+/// the controller's intake binds against the draft PR.
+#[cfg(feature = "integration-tests")]
+#[cfg(target_os = "linux")]
+#[test]
+fn a_taskless_batch_receipt_runs_the_documented_command() {
+    let d = Scratch::new("taskless-batch-receipt");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let host = d.0.join("host-a");
+    let receipt = host.join("receipt.json");
+    std::fs::create_dir_all(&host).unwrap();
+    let tip = "3".repeat(40);
+    let member_head = "4".repeat(40);
+    std::fs::write(
+        &receipt,
+        serde_json::json!({
+            "repo": "demo", "batch": 12, "tip": tip, "main": "2".repeat(40),
+            "reviewer": "r1", "family": "gpt", "model": "gpt-test",
+            "members": [{
+                "pr": 7, "head": member_head, "verdict": "clean", "evidence": "fixture"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let marker = codex_home(&host).join("sent");
+    // The documented command: the draft PR and the full tip, named in the envelope.
+    let body = format!(
+        r#""{bin}" --config "{cfg}" note send --to claude --kind receipt \
+--repo demo --issue 8 --head {tip} --body-file "{receipt}" && date > "{marker}""#,
+        cfg = host.join("config.toml").display(),
+        receipt = receipt.display(),
+        marker = marker.display(),
+    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
+    // A reviewer in an inbox turn with automatic routing for demo.
+    let mut cfg = Config::load(&p).unwrap();
+    cfg.seats[0].name = Seat::new("r1").unwrap();
+    cfg.seats[0].role = Role::Reviewer;
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.review_pools.insert(
+        "demo".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![Seat::new("r1").unwrap()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&p).unwrap();
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge_with(&d.0, &dir, &p, &["--seat", "r1"]);
+    let trigger = hgl(
+        &p,
+        &[
+            "note", "send", "--from", "claude", "--to", "r1", "--kind", "question", "--body", "go",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(trigger.status.success(), "{}", err(&trigger));
+    until("the taskless batch receipt send ran", 60, &log, || {
+        marker.exists()
+    });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (notes, receipt_events) = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        let notes = bus
+            .read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let receipt_events = bus
+            .history(
+                hgl_ai_proto::STREAM_EVENTS,
+                &hgl_ai_proto::EventKind::Receipt.subject(),
+                chrono::DateTime::UNIX_EPOCH,
+                20,
+            )
+            .await
+            .unwrap();
+        (notes, receipt_events)
+    });
+    let sent = notes
+        .iter()
+        .find(|n| n.note.kind == hgl_ai_proto::Kind::Receipt)
+        .unwrap_or_else(|| panic!("no batch receipt: {notes:?}\n{}", log()));
+    assert_eq!(sent.note.sender, Seat::new("r1").unwrap());
+    assert_eq!(sent.note.recipient, Seat::new("claude").unwrap());
+    assert_eq!(sent.note.repo.as_deref(), Some("demo"));
+    assert_eq!(sent.note.issue, 8);
+    assert_eq!(sent.note.head.as_deref(), Some(tip.as_str()));
+    assert_eq!(receipt_events.len(), 1, "exactly one Receipt sidecar");
+    assert_eq!(
+        serde_json::from_slice::<hgl_ai_proto::Event>(&receipt_events[0].payload).unwrap(),
+        hgl_ai_proto::Event::for_note(&sent.note).unwrap()
+    );
+    // The controller's intake binds the batch receipt to the draft PR and the tip.
+    let bound = hgl_ai_gh::state::routed_batch_receipt(&cfg.github.owner, &sent.note, 8)
+        .unwrap_or_else(|| {
+            panic!(
+                "intake cannot bind the batch receipt: {:?}\n{}",
+                sent.note,
+                log()
+            )
+        });
+    assert_eq!(bound.batch, 12);
+    assert_eq!(bound.tip, tip);
+    assert_eq!(bound.members.len(), 1);
+    assert_eq!(bound.members[0].pr, 7);
     stop_bridge(bridge, &log);
     drop(hub);
 }

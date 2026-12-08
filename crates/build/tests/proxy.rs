@@ -149,8 +149,15 @@ impl World {
         }
     }
 
+    fn jobs_dir(&self) -> PathBuf {
+        match std::fs::read_to_string(self.remote.join("generation")) {
+            Ok(g) if !g.trim().is_empty() => self.remote.join(format!("jobs.{}", g.trim())),
+            _ => self.remote.join("jobs"),
+        }
+    }
+
     fn jobs(&self) -> Vec<String> {
-        std::fs::read_dir(self.remote.join("jobs"))
+        std::fs::read_dir(self.jobs_dir())
             .map(|rd| {
                 rd.flatten()
                     .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -821,8 +828,14 @@ time = "2m"
     // The retry checked out in a directory of its own, which no stale cleanup of the
     // first attempt can remove (Carbon's second review of #12, finding 5).
     let log = std::fs::read_to_string(w.state.join("log")).unwrap();
+    let jobs_name = w
+        .jobs_dir()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert!(
-        log.contains("jobs/20261127-090000-bbbbbb-r1/src"),
+        log.contains(&format!("{jobs_name}/20261127-090000-bbbbbb-r1/src")),
         "the retry reused the first attempt's directory"
     );
 
@@ -1065,11 +1078,7 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
     assert!(!leftover.exists());
     assert_eq!(ran(), [ids[0]], "the first build still holds the slot");
     assert!(
-        w.remote
-            .join("jobs")
-            .join(ids[0])
-            .join("src/main.c")
-            .is_file(),
+        w.jobs_dir().join(ids[0]).join("src/main.c").is_file(),
         "the pass kept the running build's checkout"
     );
     std::fs::write(&release, "").unwrap();
@@ -1252,4 +1261,1415 @@ async fn a_master_takes_the_lan_path_and_falls_back_to_tailscale() {
     assert!(conn.is_reachable());
     assert!(conn.answers(), "commands run over the Tailscale master");
     conn.close();
+}
+
+/// BUILD-19 & BUILD-20 scripted remote takeover suite (docs/build.md §2b, hgl-ai#779).
+mod remote_takeover {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    use hgl_ai_build::exec::HostError;
+    use hgl_ai_build::exec::ssh::{OwnerMarker, RemoteContainer, RemoteRecord};
+    use hgl_ai_cap::procs;
+
+    const HELPER_ENV: &str = "HGL_AI_PROXY_TAKEOVER_HELPER";
+    const WATCHDOG: Duration = Duration::from_secs(120);
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + WATCHDOG;
+        while !f() {
+            assert!(Instant::now() < end, "waited too long for {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        procs::get(pid).is_some_and(|p| !p.zombie)
+    }
+
+    fn read_pid(file: &Path) -> u32 {
+        wait_until(&format!("pid in {}", file.display()), || {
+            std::fs::read_to_string(file).is_ok_and(|t| t.trim().parse::<u32>().is_ok())
+        });
+        std::fs::read_to_string(file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn signal_pid(pid: u32, sig: i32) {
+        if let Ok(p) = procs::Process::open(pid) {
+            let _ = p.signal(sig);
+        }
+    }
+
+    /// Ensures any process spawned by a test is killed on drop (including panic unwind).
+    struct KillOnDrop(Vec<u32>);
+    impl KillOnDrop {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+        fn push(&mut self, pid: u32) {
+            self.0.push(pid);
+        }
+    }
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            for &p in &self.0 {
+                signal_pid(p, libc::SIGCONT);
+                signal_pid(p, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn direct_ssh(
+        w: &World,
+        label: &str,
+        program: PathBuf,
+        dialect: Dialect,
+        owner: OwnerMarker,
+    ) -> (Arc<Conn>, Ssh) {
+        let conn = Conn::direct(
+            label,
+            w.state.to_str().unwrap(),
+            program,
+            &w.socket_path,
+            dialect,
+        )
+        .unwrap();
+        conn.connect().unwrap();
+        let ex = Ssh::new(
+            Platform::Windows,
+            dialect,
+            w.remote.to_str().unwrap(),
+            BTreeMap::new(),
+            conn.clone(),
+        )
+        .with_owner(owner);
+        (conn, ex)
+    }
+
+    /// Child-process helper for [`a_paused_proxy_is_taken_over_and_its_kill_and_cleanup_exit_on_the_marker_check`].
+    /// Does nothing in an ordinary test run.
+    #[test]
+    fn helper() {
+        let Ok(mode) = std::env::var(HELPER_ENV) else {
+            return;
+        };
+        assert_eq!(mode, "paused-proxy");
+        let state = PathBuf::from(std::env::var_os("HGL_AI_HELPER_STATE").unwrap());
+        let remote = PathBuf::from(std::env::var_os("HGL_AI_HELPER_REMOTE").unwrap());
+        let origin = std::env::var("HGL_AI_HELPER_ORIGIN").unwrap();
+        let head = std::env::var("HGL_AI_HELPER_HEAD").unwrap();
+        let pidfile = PathBuf::from(std::env::var_os("HGL_AI_HELPER_PIDFILE").unwrap());
+        let report = PathBuf::from(std::env::var_os("HGL_AI_HELPER_REPORT").unwrap());
+        let logs = PathBuf::from(std::env::var_os("HGL_AI_HELPER_LOGS").unwrap());
+
+        let conn = Conn::direct(
+            "win1",
+            state.to_str().unwrap(),
+            fake_ssh(),
+            &logs,
+            Dialect::Posix,
+        )
+        .unwrap();
+        conn.connect().unwrap();
+        let ex = Ssh::new(
+            Platform::Windows,
+            Dialect::Posix,
+            remote.to_str().unwrap(),
+            BTreeMap::new(),
+            conn,
+        )
+        .with_owner(OwnerMarker {
+            locks: 100,
+            generation: 1,
+        });
+        ex.take_over(&Cancel::default()).unwrap();
+        let ws = ex
+            .prepare(&Checkout {
+                train_base: Vec::new(),
+                id: "20261207-100000-000001".into(),
+                repo: "demo".into(),
+                url: origin,
+                head,
+                base: None,
+                issue: 0,
+                shell: false,
+                slot: None,
+                worktree: None,
+            })
+            .unwrap();
+        let script = format!("echo $$ > '{}'; exec sleep 600", pidfile.display());
+        let step_res = ex.run_step(
+            &ws,
+            &step("hold", &script, Duration::from_secs(600)),
+            &logs.join("p1-step.log"),
+            &Cancel::default(),
+        );
+        // After SIGCONT (post-takeover): attempt cleanup, clean_all, git and a new step.
+        let cleanup_err = format!("{:?}", ex.cleanup(&ws));
+        let clean_all_err = format!("{:?}", ex.clean_all(&BTreeSet::new()));
+        let git_err = format!("{:?}", ex.git(&ws.src, &["status"]));
+        let late_step = ex.run_step(
+            &ws,
+            &step("late", "touch SHOULD_NOT_RUN", Duration::from_secs(30)),
+            &logs.join("p1-late.log"),
+            &Cancel::default(),
+        );
+        std::fs::write(
+            &report,
+            format!(
+                "step_exit={:?}\ncleanup={cleanup_err}\nclean_all={clean_all_err}\ngit={git_err}\nlate_error={:?}\n",
+                step_res.exit, late_step.error
+            ),
+        )
+        .unwrap();
+    }
+
+    /// BUILD-20: a paused proxy (`SIGSTOP`) with a live child; a second proxy takes the
+    /// remote before its first job; the first proxy's cleanup and kill commands exit on
+    /// the marker check without touching the second proxy's files or live child.
+    #[test]
+    fn a_paused_proxy_is_taken_over_and_its_kill_and_cleanup_exit_on_the_marker_check() {
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+        let logs = w.root.join("p1-logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let p1_pidfile = w.root.join("p1-child.pid");
+        let report = w.root.join("p1-report.txt");
+
+        let mut p1 = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "remote_takeover::helper",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HELPER_ENV, "paused-proxy")
+            .env("HGL_AI_HELPER_STATE", &w.state)
+            .env("HGL_AI_HELPER_REMOTE", &w.remote)
+            .env("HGL_AI_HELPER_ORIGIN", &w.origin)
+            .env("HGL_AI_HELPER_HEAD", &w.head)
+            .env("HGL_AI_HELPER_PIDFILE", &p1_pidfile)
+            .env("HGL_AI_HELPER_REPORT", &report)
+            .env("HGL_AI_HELPER_LOGS", &logs)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let p1_pid = p1.id();
+        guards.push(p1_pid);
+
+        let child_pid = read_pid(&p1_pidfile);
+        guards.push(child_pid);
+        assert!(pid_alive(child_pid), "proxy 1's remote child is alive");
+        assert!(
+            w.remote.join("owner/100.1").is_file(),
+            "proxy 1 created its owner marker"
+        );
+        wait_until("proxy 1 record json", || {
+            std::fs::read_dir(w.remote.join("records/100.1"))
+                .ok()
+                .is_some_and(|mut rd| {
+                    rd.any(|e| {
+                        e.ok()
+                            .is_some_and(|f| f.path().extension().is_some_and(|x| x == "json"))
+                    })
+                })
+        });
+
+        // Pause proxy 1 while its remote child is live.
+        signal_pid(p1_pid, libc::SIGSTOP);
+        assert!(
+            pid_alive(child_pid),
+            "remote child keeps running while proxy 1 is paused"
+        );
+
+        // Proxy 2 takes over the remote before its first job.
+        let (conn2, p2) = direct_ssh(
+            &w,
+            "win1-p2",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 2,
+            },
+        );
+        let t = p2.take_over(&Cancel::default()).unwrap();
+        assert!(t.replaced, "sh remote replaces every root: {t:?}");
+        assert_eq!(t.records, 1, "saw proxy 1's live record: {t:?}");
+        assert!(t.killed >= 1, "killed proxy 1's remote child: {t:?}");
+        assert!(w.remote.join("owner/100.2").is_file());
+        wait_until("proxy 1's remote child to exit after takeover", || {
+            !pid_alive(child_pid)
+        });
+        assert!(
+            !w.remote.join("records/100.1").exists(),
+            "lower marker records drained"
+        );
+
+        // Proxy 2 starts its own checkout and live child in the new generation.
+        let ws2 = p2.prepare(&w.checkout("20261207-100000-000002")).unwrap();
+        let sentinel = Path::new(&ws2.src).join("proxy2-untouched.txt");
+        std::fs::write(&sentinel, "proxy2\n").unwrap();
+        let p2_pidfile = w.root.join("p2-child.pid");
+        let p2_release = w.root.join("p2-release");
+        let p2_script = format!(
+            "echo $$ > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+            p2_pidfile.display(),
+            p2_release.display()
+        );
+        let p2_ws = ws2.clone();
+        let p2_log = w.root.join("p2-step.log");
+        let p2_cancel = Cancel::default();
+        let p2_handle = std::thread::spawn({
+            let p2_cancel = p2_cancel.clone();
+            let p2_conn = conn2.clone();
+            let p2_remote = w.remote.to_str().unwrap().to_string();
+            move || {
+                let ex = Ssh::new(
+                    Platform::Windows,
+                    Dialect::Posix,
+                    &p2_remote,
+                    BTreeMap::new(),
+                    p2_conn,
+                )
+                .with_owner(OwnerMarker {
+                    locks: 100,
+                    generation: 2,
+                });
+                ex.run_step(
+                    &p2_ws,
+                    &step("p2", &p2_script, Duration::from_secs(120)),
+                    &p2_log,
+                    &p2_cancel,
+                )
+            }
+        });
+        let p2_child = read_pid(&p2_pidfile);
+        guards.push(p2_child);
+        assert!(pid_alive(p2_child));
+
+        // Resume proxy 1: its cleanup, clean_all, git and late step must exit on the marker check.
+        signal_pid(p1_pid, libc::SIGCONT);
+        wait_until("proxy 1 helper exits", || {
+            p1.try_wait().ok().flatten().is_some()
+        });
+        let rep = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            rep.contains("cleanup=Err(Failed(\"remote ownership lost:"),
+            "cleanup exited on marker check: {rep}"
+        );
+        assert!(
+            rep.contains("clean_all=Err(Failed(\"remote ownership lost:"),
+            "clean_all exited on marker check: {rep}"
+        );
+        assert!(
+            rep.contains("git=Err(Failed(\"remote ownership lost:"),
+            "git exited on marker check: {rep}"
+        );
+        assert!(
+            rep.contains("late_error=Some(\"remote ownership lost:"),
+            "late step exited on marker check: {rep}"
+        );
+
+        // Also prove directly that proxy 1's guarded kill command exits on the marker check
+        // without killing a live child: start a fresh proxy 1b with owner 100.3, advance
+        // the marker to 100.4 while 100.3's step is running, then cancel proxy 1b.
+        std::fs::write(&p2_release, "").unwrap();
+        let r2 = p2_handle.join().unwrap();
+        assert_eq!(r2.exit, Some(0), "proxy 2's step was untouched: {r2:?}");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "proxy2\n",
+            "proxy 2's checkout was untouched"
+        );
+        p2.cleanup(&ws2).unwrap();
+
+        let (_, p3) = direct_ssh(
+            &w,
+            "win1-p3",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 3,
+            },
+        );
+        p3.take_over(&Cancel::default()).unwrap();
+        let ws3 = p3.prepare(&w.checkout("20261207-100000-000003")).unwrap();
+        let p3_pidfile = w.root.join("p3-child.pid");
+        let p3_cancel = Cancel::default();
+        let p3_thread = std::thread::spawn({
+            let ws3 = ws3.clone();
+            let cancel = p3_cancel.clone();
+            let log = w.root.join("p3-step.log");
+            let script = format!("echo $$ > '{}'; exec sleep 600", p3_pidfile.display());
+            move || {
+                p3.run_step(
+                    &ws3,
+                    &step("p3", &script, Duration::from_secs(120)),
+                    &log,
+                    &cancel,
+                )
+            }
+        });
+        let p3_child = read_pid(&p3_pidfile);
+        guards.push(p3_child);
+        assert!(pid_alive(p3_child));
+
+        // Write higher marker 100.4 BEFORE cancelling p3: p3's guarded kill command MUST
+        // exit on the marker check, leaving p3_child alive until p4's takeover kills it.
+        std::fs::write(w.remote.join("owner/100.4"), "other-instance\n").unwrap();
+        p3_cancel.cancel();
+        let _r3 = p3_thread.join().unwrap();
+        assert!(
+            pid_alive(p3_child),
+            "former holder's guarded kill exited on marker check and did not kill p3_child"
+        );
+
+        // Now proxy 4 (100.5) takes over and kills p3_child.
+        let (_, p4) = direct_ssh(
+            &w,
+            "win1-p4",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 5,
+            },
+        );
+        let t4 = p4.take_over(&Cancel::default()).unwrap();
+        assert!(t4.killed >= 1, "{t4:?}");
+        wait_until("p3_child killed by proxy 4 takeover", || {
+            !pid_alive(p3_child)
+        });
+    }
+
+    /// BUILD-20: a lower marker created late (same or lower lock bucket) changes nothing:
+    /// the late takeover is refused, and the current owner keeps serving unimpeded.
+    #[test]
+    fn a_lower_marker_created_late_changes_nothing() {
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+        let (conn2, p2) = direct_ssh(
+            &w,
+            "win1-hi",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 10,
+            },
+        );
+        let t2 = p2.take_over(&Cancel::default()).unwrap();
+        let gen2 = t2.generation.unwrap();
+        let ws2 = p2.prepare(&w.checkout("20261207-101000-000001")).unwrap();
+        let keep_file = Path::new(&ws2.src).join("keep.txt");
+        std::fs::write(&keep_file, "owner-100.10\n").unwrap();
+
+        let pidfile = w.root.join("p2-live.pid");
+        let release = w.root.join("p2-live.release");
+        let step_handle = std::thread::spawn({
+            let ws2 = ws2.clone();
+            let conn2 = conn2.clone();
+            let remote = w.remote.to_str().unwrap().to_string();
+            let log = w.root.join("p2-live.log");
+            let script = format!(
+                "echo $$ > '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
+                pidfile.display(),
+                release.display()
+            );
+            move || {
+                let ex = Ssh::new(
+                    Platform::Windows,
+                    Dialect::Posix,
+                    &remote,
+                    BTreeMap::new(),
+                    conn2,
+                )
+                .with_owner(OwnerMarker {
+                    locks: 100,
+                    generation: 10,
+                });
+                ex.run_step(
+                    &ws2,
+                    &step("live", &script, Duration::from_secs(120)),
+                    &log,
+                    &Cancel::default(),
+                )
+            }
+        });
+        let live_pid = read_pid(&pidfile);
+        guards.push(live_pid);
+
+        // Late lower markers: both 100.9 (numeric < 100.10!) and 99.999 (lower locks).
+        for lower in [
+            OwnerMarker {
+                locks: 100,
+                generation: 9,
+            },
+            OwnerMarker {
+                locks: 99,
+                generation: 999,
+            },
+        ] {
+            let (_, late) = direct_ssh(&w, "win1-late", fake_ssh(), Dialect::Posix, lower);
+            let err = late.take_over(&Cancel::default()).unwrap_err();
+            assert!(
+                matches!(err, HostError::Failed(ref s) if s.contains("remote ownership lost")),
+                "late takeover for {lower:?} must be refused: {err:?}"
+            );
+            assert!(
+                matches!(
+                    late.clean_all(&BTreeSet::new()),
+                    Err(HostError::Failed(ref s)) if s.contains("remote ownership lost")
+                ),
+                "late clean_all refused"
+            );
+        }
+
+        // Current owner's live child, generation, files, and subsequent commands are untouched.
+        assert!(pid_alive(live_pid), "owner 100.10's child stayed alive");
+        assert_eq!(
+            std::fs::read_to_string(w.remote.join("generation"))
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap(),
+            gen2
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keep_file).unwrap(),
+            "owner-100.10\n"
+        );
+        assert!(p2.git(&ws2.src, &["rev-parse", "HEAD"]).unwrap().ok);
+        std::fs::write(&release, "").unwrap();
+        let r = step_handle.join().unwrap();
+        assert_eq!(r.exit, Some(0), "{r:?}");
+        p2.cleanup(&ws2).unwrap();
+    }
+
+    /// BUILD-20: lockless ordering proof without a remote lock:
+    /// (a) a command that checks the marker JUST BEFORE the successor creates its marker
+    ///     was already recorded and is seen and killed by the takeover;
+    /// (b) a command that writes its record before and checks JUST AFTER the successor
+    ///     creates its marker exits on the marker check without running its payload.
+    #[test]
+    fn a_command_checking_just_before_the_marker_is_seen_by_takeover_and_one_after_exits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+        let real_awk = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v awk"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let real_mv = String::from_utf8(
+            Command::new("sh")
+                .args(["-c", "command -v mv"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Build a wrapper directory with scripted `awk` (pauses after `hgl_hi` reads
+        // owner) and `mv` (pauses after writing `<nonce>.json` and BEFORE `hgl_hi` lists
+        // `owner/`), prepended to PATH ONLY for proxy 1.
+        let hook_bin = w.root.join("hook-bin");
+        std::fs::create_dir_all(&hook_bin).unwrap();
+        let mode_file = w.root.join("awk.mode");
+        let reached_file = w.root.join("awk.reached");
+        let release_file = w.root.join("awk.release");
+        let awk_script = format!(
+            r#"#!/bin/sh
+mode=$(cat '{mode}' 2>/dev/null)
+if [ "$mode" = "after-check" ] && [ "$1" = "-F." ]; then
+  out=$('{real}' "$@")
+  rc=$?
+  printf '%s\n' "$$" > '{reached}'
+  while [ ! -e '{release}' ]; do sleep 0.02; done
+  printf '%s\n' "$out"
+  exit $rc
+else
+  exec '{real}' "$@"
+fi
+"#,
+            mode = mode_file.display(),
+            real = real_awk,
+            reached = reached_file.display(),
+            release = release_file.display(),
+        );
+        let awk_path = hook_bin.join("awk");
+        std::fs::write(&awk_path, awk_script).unwrap();
+        std::fs::set_permissions(&awk_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mv_script = format!(
+            r#"#!/bin/sh
+mode=$(cat '{mode}' 2>/dev/null)
+if [ "$mode" = "before-check" ]; then
+  '{real}' "$@"
+  rc=$?
+  printf '%s\n' "$$" > '{reached}'
+  while [ ! -e '{release}' ]; do sleep 0.02; done
+  exit $rc
+else
+  exec '{real}' "$@"
+fi
+"#,
+            mode = mode_file.display(),
+            real = real_mv,
+            reached = reached_file.display(),
+            release = release_file.display(),
+        );
+        let mv_path = hook_bin.join("mv");
+        std::fs::write(&mv_path, mv_script).unwrap();
+        std::fs::set_permissions(&mv_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let wrapped_ssh = w.root.join("hook-ssh");
+        std::fs::write(
+            &wrapped_ssh,
+            format!(
+                "#!/bin/sh\nexport PATH=\"{}:$PATH\"\nexec \"{}\" \"$@\"\n",
+                hook_bin.display(),
+                fake_ssh().display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapped_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // --- Case (a): command checks just BEFORE successor creates marker ---
+        let (_, p1) = direct_ssh(
+            &w,
+            "win1-race1",
+            wrapped_ssh.clone(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 1,
+            },
+        );
+        p1.take_over(&Cancel::default()).unwrap();
+        let ws1 = p1.prepare(&w.checkout("20261207-102000-000001")).unwrap();
+
+        let payload_ran = w.root.join("payload-a-ran");
+        std::fs::write(&mode_file, "after-check").unwrap();
+        let t_a = std::thread::spawn({
+            let ws1 = ws1.clone();
+            let log = w.root.join("race-a.log");
+            let payload_ran = payload_ran.clone();
+            move || {
+                p1.run_step(
+                    &ws1,
+                    &step(
+                        "race-a",
+                        &format!("touch '{}'", payload_ran.display()),
+                        Duration::from_secs(60),
+                    ),
+                    &log,
+                    &Cancel::default(),
+                )
+            }
+        });
+        // Wait until `hgl_hi` already read `100.1` and is frozen right before returning it.
+        let awk_pid = read_pid(&reached_file);
+        guards.push(awk_pid);
+
+        // Proxy 2 (100.2) now creates its marker and runs takeover: MUST see proxy 1's
+        // record (written before `hgl_hi`) and kill its session before payload runs!
+        let (_, p2) = direct_ssh(
+            &w,
+            "win1-race2",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 2,
+            },
+        );
+        let t = p2.take_over(&Cancel::default()).unwrap();
+        assert_eq!(
+            t.records, 1,
+            "takeover saw the command that checked before marker: {t:?}"
+        );
+        assert!(
+            t.killed >= 1,
+            "takeover killed that command's session: {t:?}"
+        );
+        wait_until("frozen command killed by takeover", || !pid_alive(awk_pid));
+        let _ = t_a.join().unwrap();
+        assert!(
+            !payload_ran.exists(),
+            "killed before payload could run after passing check"
+        );
+
+        // --- Case (b): command writes record before, checks just AFTER marker ---
+        let _ = std::fs::remove_file(&reached_file);
+        let _ = std::fs::remove_file(&release_file);
+        let _ = std::fs::remove_file(&mode_file);
+        let (_, p3) = direct_ssh(
+            &w,
+            "win1-race3",
+            wrapped_ssh,
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 3,
+            },
+        );
+        p3.take_over(&Cancel::default()).unwrap();
+        let ws3 = p3.prepare(&w.checkout("20261207-102000-000002")).unwrap();
+
+        let payload_b_ran = w.root.join("payload-b-ran");
+        std::fs::write(&mode_file, "before-check").unwrap();
+        let t_b = std::thread::spawn({
+            let ws3 = ws3.clone();
+            let log = w.root.join("race-b.log");
+            let payload_b_ran = payload_b_ran.clone();
+            move || {
+                p3.run_step(
+                    &ws3,
+                    &step(
+                        "race-b",
+                        &format!("touch '{}'", payload_b_ran.display()),
+                        Duration::from_secs(60),
+                    ),
+                    &log,
+                    &Cancel::default(),
+                )
+            }
+        });
+        let awk_pid_b = read_pid(&reached_file);
+        guards.push(awk_pid_b);
+        // Record is already on disk before the check ran.
+        assert!(
+            std::fs::read_dir(w.remote.join("records/100.3"))
+                .unwrap()
+                .next()
+                .is_some(),
+            "record was written before owner check"
+        );
+        // Successor creates marker 100.4 while command is paused right before checking.
+        std::fs::write(w.remote.join("owner/100.4"), "successor\n").unwrap();
+        std::fs::write(&release_file, "").unwrap();
+        let r_b = t_b.join().unwrap();
+        assert!(
+            r_b.error
+                .as_deref()
+                .is_some_and(|e| e.contains("remote ownership lost")),
+            "command checking after marker must exit fenced: {r_b:?}"
+        );
+        assert!(!payload_b_ran.exists(), "fenced command never ran payload");
+        assert!(
+            std::fs::read_dir(w.remote.join("records/100.3"))
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(true),
+            "fenced command removed its own unused record"
+        );
+    }
+
+    /// BUILD-19 & #999: on an `sh` remote, takeover replaces every root (`jobs.<n>`,
+    /// `clone.<n>`, and B1 build slots), so a hidden worker that escaped the session and
+    /// cleared its environment writes into the replaced root while the successor's root
+    /// and slot are untouched. `build shell` is neither recorded nor killed and its
+    /// `clones/` and `shells/` stay untouched.
+    #[test]
+    fn sh_remote_takeover_replaces_every_root_and_slot_and_leaves_build_shell_alone() {
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+        let (_, p1) = direct_ssh(
+            &w,
+            "win1-s1",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 1,
+            },
+        );
+        let t1 = p1.take_over(&Cancel::default()).unwrap();
+        let gen1 = t1.generation.unwrap();
+
+        // Start an unrecorded `build shell` checkout (under `shells/` + `clones/`) and a
+        // live process reading it.
+        let unrec_conn = Conn::direct(
+            "win1-shell",
+            w.state.to_str().unwrap(),
+            fake_ssh(),
+            &w.socket_path,
+            Dialect::Posix,
+        )
+        .unwrap();
+        unrec_conn.connect().unwrap();
+        let shell_ex = Ssh::new(
+            Platform::Windows,
+            Dialect::Posix,
+            w.remote.to_str().unwrap(),
+            BTreeMap::new(),
+            unrec_conn,
+        );
+        let mut shell_co = w.checkout("20261207-103000-shell1");
+        shell_co.shell = true;
+        let shell_ws = shell_ex.prepare(&shell_co).unwrap();
+        assert!(shell_ws.src.contains("/shells/"));
+        let mut shell_proc = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 600"])
+            .current_dir(&shell_ws.src)
+            .spawn()
+            .unwrap();
+        let shell_pid = shell_proc.id();
+        guards.push(shell_pid);
+
+        // Proxy 1 runs a step that leaves an escaped worker (new session + `env -i`)
+        // poised to write into its old checkout path once released.
+        let ws1 = p1.prepare(&w.checkout("20261207-103000-000001")).unwrap();
+        let worker_pidfile = w.root.join("hidden.pid");
+        let worker_go = w.root.join("hidden.go");
+        let worker_done = w.root.join("hidden.done");
+        let escaped = format!(
+            "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /usr/bin/env -i /bin/sh -c \
+             'echo $$ > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.05; done; mkdir -p \"$3\"; echo late > \"$3/poison\"; touch \"$4\"' \
+             sh '{}' '{}' '{}' '{}' >/dev/null 2>&1 & exit 0",
+            worker_pidfile.display(),
+            worker_go.display(),
+            ws1.src,
+            worker_done.display(),
+        );
+        let r1 = p1.run_step(
+            &ws1,
+            &step("escape", &escaped, Duration::from_secs(60)),
+            &w.root.join("escape.log"),
+            &Cancel::default(),
+        );
+        assert_eq!(r1.exit, Some(0), "{r1:?}");
+        let hidden_pid = read_pid(&worker_pidfile);
+        guards.push(hidden_pid);
+        assert!(pid_alive(hidden_pid), "hidden worker escaped session");
+
+        // Proxy 2 takes over: replaces every root (`gen2 > gen1`).
+        let (_, p2) = direct_ssh(
+            &w,
+            "win1-s2",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 2,
+            },
+        );
+        let t2 = p2.take_over(&Cancel::default()).unwrap();
+        assert!(t2.replaced, "sh takeover always replaces roots: {t2:?}");
+        let gen2 = t2.generation.unwrap();
+        assert!(gen2 > gen1, "gen2={gen2} > gen1={gen1}");
+
+        // `build shell` was neither recorded nor killed; clean_all leaves shells/ and clones/.
+        assert!(pid_alive(shell_pid), "build shell was not killed");
+        p2.clean_all(&BTreeSet::new()).unwrap();
+        assert!(
+            Path::new(&shell_ws.src).is_dir(),
+            "build shell directory kept"
+        );
+        assert!(
+            w.remote.join("clones/demo/HEAD").is_file(),
+            "build shell's clones/ kept"
+        );
+        assert!(
+            !w.remote.join(format!("clone.{gen1}")).exists(),
+            "older generation clone removed"
+        );
+
+        // Proxy 2 checks out the SAME build id in its new generation.
+        let ws2 = p2.prepare(&w.checkout("20261207-103000-000001")).unwrap();
+        assert_ne!(ws2.src, ws1.src, "successor uses a fresh generation root");
+
+        // Release the hidden worker: its late write lands in the replaced root, never in ws2.
+        std::fs::write(&worker_go, "").unwrap();
+        wait_until("hidden worker finished its late write", || {
+            worker_done.is_file()
+        });
+        assert!(
+            Path::new(&ws1.src).join("poison").is_file(),
+            "late write landed in replaced root"
+        );
+        assert!(
+            !Path::new(&ws2.src).join("poison").exists(),
+            "successor checkout is untouched"
+        );
+
+        let _ = shell_proc.kill();
+        let _ = shell_proc.wait();
+        p2.cleanup(&ws2).unwrap();
+    }
+
+    /// BUILD-20: a recorded container id (`sid`) reused by an unrelated process is not
+    /// signalled at takeover.
+    #[test]
+    fn a_reused_remote_session_id_is_not_signalled_at_takeover() {
+        let w = World::new();
+        let mut guards = KillOnDrop::new();
+
+        // Start an unrelated process in its own session (no `HGL_AI_RECORD` env).
+        let pidfile = w.root.join("unrelated.pid");
+        let mut unrelated = Command::new("perl")
+            .args([
+                "-MPOSIX",
+                "-e",
+                "if (POSIX::setsid() < 0) { die $!; } exec @ARGV",
+                "/bin/sh",
+                "-c",
+                &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),
+            ])
+            .env_remove(hgl_ai_cap::container::NONCE_ENV)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sid = read_pid(&pidfile);
+        guards.push(sid);
+        assert!(pid_alive(sid));
+
+        // Fabricate a lower-marker record naming `sid` with a stale leader token and nonce.
+        let nonce = "abcdef0123456789abcdef0123456789";
+        let rdir = w.remote.join("records/100.1");
+        std::fs::create_dir_all(&rdir).unwrap();
+        std::fs::create_dir_all(w.remote.join("owner")).unwrap();
+        std::fs::write(w.remote.join("owner/100.1"), "old\n").unwrap();
+        let rec = RemoteRecord {
+            nonce: nonce.into(),
+            what: "step".into(),
+            owner: "100.1".into(),
+            container: RemoteContainer::Session {
+                sid,
+                leader: Some("p:999999999999".into()),
+            },
+            roots: vec![w.remote.join("jobs.1/x").display().to_string()],
+        };
+        std::fs::write(
+            rdir.join(format!("{nonce}.json")),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let (_, p2) = direct_ssh(
+            &w,
+            "win1-reuse",
+            fake_ssh(),
+            Dialect::Posix,
+            OwnerMarker {
+                locks: 100,
+                generation: 2,
+            },
+        );
+        let t = p2.take_over(&Cancel::default()).unwrap();
+        assert_eq!(t.records, 1, "{t:?}");
+        assert_eq!(t.killed, 0, "must not signal unrelated process: {t:?}");
+        assert!(
+            pid_alive(sid),
+            "unrelated process reusing the recorded session id stayed alive"
+        );
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+    }
+
+    /// BUILD-19 & #999: PowerShell (proving container: named Job Object) keeps roots and
+    /// B1 build slots when all lower records' Job Objects prove empty, and replaces roots
+    /// (leaving the stuck record on disk) when a Job Object fails to empty. Verified via
+    /// a scripted PowerShell protocol stand-in driving `Ssh` (`Dialect::PowerShell`).
+    #[test]
+    fn powershell_remote_takeover_keeps_roots_when_job_objects_empty_and_replaces_when_stuck() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let w = World::new();
+        // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
+        // bootstrap, reads the UTF-8 PowerShell script from stdin, and executes the exact
+        // owner-marker / record / generation / Job-Object protocol against `w.remote`.
+        let fake_ps = w.root.join("fake-ps-ssh");
+        let py_script = format!(
+            r#"#!/usr/bin/env python3
+import base64, json, os, re, shutil, sys
+args = sys.argv[1:]
+cmd = args[-1] if args else ""
+if cmd == "exit 0":
+    sys.exit(0)
+if "-EncodedCommand" not in cmd:
+    sys.exit(0)
+b64 = cmd.rsplit(" ", 1)[-1]
+boot = base64.b64decode(b64).decode("utf-16-le")
+if "OpenStandardInput" in boot:
+    script = sys.stdin.read()
+else:
+    script = boot
+
+work = {work:?}
+odir = os.path.join(work, "owner")
+rdir = os.path.join(work, "records")
+stuck_file = {stuck:?}
+
+def hi_owner():
+    if not os.path.isdir(odir):
+        return ""
+    best = None
+    best_name = ""
+    for f in os.listdir(odir):
+        p = os.path.join(odir, f)
+        if not os.path.isfile(p) or os.path.islink(p):
+            continue
+        m = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", f)
+        if m:
+            k = (int(m.group(1)), int(m.group(2)))
+            if best is None or k > best:
+                best = k
+                best_name = f
+    return best_name
+
+def check_owner(script_text):
+    m = re.search(r"\$hi\s*-ne\s*(?:'([^']+)'|\$own)", script_text)
+    if not m:
+        return None
+    own = m.group(1)
+    if own is None:
+        m2 = re.search(r"\$own\s*=\s*'([^']+)'", script_text)
+        own = m2.group(1) if m2 else ""
+    hi = hi_owner()
+    if hi != own:
+        sys.stderr.write("hgl-ai-fenced: owner %s != %s\n" % (hi, own))
+        sys.exit(77)
+    return own
+
+if "[IO.FileMode]::CreateNew" in script:
+    own = re.search(r"\$own\s*=\s*'([^']+)'", script).group(1)
+    inst = re.search(r"\$inst\s*=\s*'([^']+)'", script).group(1)
+    os.makedirs(odir, exist_ok=True)
+    mp = os.path.join(odir, own)
+    try:
+        fd = os.open(mp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.write(fd, (inst + "\n").encode())
+        os.close(fd)
+    except FileExistsError:
+        if not (os.path.isfile(mp) and open(mp).read().strip() == inst):
+            sys.stderr.write("hgl-ai-owner-exists: %s\n" % own)
+            sys.exit(78)
+    check_owner(script)
+    sys.exit(0)
+
+if "Write-Output ([HglJob]::TerminateAndProveEmpty(" in script:
+    check_owner(script)
+    m = re.search(r"TerminateAndProveEmpty\('([^']+)'", script)
+    job_name = m.group(1)
+    stuck = set(open(stuck_file).read().splitlines()) if os.path.isfile(stuck_file) else set()
+    if job_name in stuck:
+        print("empty=0 killed=1")
+    else:
+        print("empty=1 killed=1")
+    sys.exit(0)
+
+if "Write-Output ('GEN '" in script:
+    check_owner(script)
+    gp = os.path.join(work, "generation")
+    if os.path.isfile(gp):
+        print("GEN " + open(gp).readline().strip())
+    if os.path.isdir(work):
+        for e in os.listdir(work):
+            print("ENTRY " + e)
+    sys.exit(0)
+
+if "Write-Output ('DIR '" in script:
+    check_owner(script)
+    if os.path.isdir(rdir):
+        for d in os.listdir(rdir):
+            dp = os.path.join(rdir, d)
+            if os.path.isdir(dp):
+                print("DIR " + d)
+                for f in os.listdir(dp):
+                    fp = os.path.join(dp, f)
+                    if os.path.isfile(fp):
+                        print("FILE " + d + " " + f)
+    sys.exit(0)
+
+if "[IO.File]::ReadAllBytes($p)" in script:
+    check_owner(script)
+    p = re.search(r"\$p\s*=\s*'([^']+)'", script).group(1)
+    sys.stdout.write(open(p).read())
+    sys.exit(0)
+
+if "[IO.Directory]::Delete($p, $false)" in script:
+    check_owner(script)
+    p = re.search(r"\$p\s*=\s*'([^']+)'", script).group(1)
+    try:
+        os.rmdir(p)
+    except OSError:
+        pass
+    sys.exit(0)
+
+if "[IO.File]::Delete($p)" in script:
+    check_owner(script)
+    p = re.search(r"\$p\s*=\s*'([^']+)'", script).group(1)
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+    sys.exit(0)
+
+if "generation." in script and "[IO.File]::Move(" in script:
+    check_owner(script)
+    g = re.search(r'WriteAllText\([^,]+,\s*"(\d+)`n"', script).group(1)
+    os.makedirs(work, exist_ok=True)
+    with open(os.path.join(work, "generation"), "w") as f:
+        f.write(g + "\n")
+    sys.exit(0)
+
+if "[HglJob]::CreateAndJoin" in script:
+    check_owner(script)
+    m = re.search(r"New-Item -ItemType Directory -Force -Path ''([^']+)''", script)
+    if m:
+        os.makedirs(m.group(1), exist_ok=True)
+    sys.exit(0)
+
+sys.exit(0)
+"#,
+            work = w.remote.display().to_string(),
+            stuck = w.root.join("stuck-jobs.txt").display().to_string(),
+        );
+        std::fs::write(&fake_ps, py_script).unwrap();
+        std::fs::set_permissions(&fake_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case A: lower marker 100.1 has a JobObject record that proves empty -> roots KEPT.
+        let nonce_a = "11111111111111111111111111111111";
+        let rdir1 = w.remote.join("records/100.1");
+        std::fs::create_dir_all(&rdir1).unwrap();
+        std::fs::create_dir_all(w.remote.join("owner")).unwrap();
+        std::fs::write(w.remote.join("owner/100.1"), "old\n").unwrap();
+        let rec_a = RemoteRecord {
+            nonce: nonce_a.into(),
+            what: "step".into(),
+            owner: "100.1".into(),
+            container: RemoteContainer::JobObject {
+                name: format!(r"Local\hgl-ai-{nonce_a}"),
+            },
+            roots: vec![w.remote.join("jobs.1/a").display().to_string()],
+        };
+        std::fs::write(
+            rdir1.join(format!("{nonce_a}.json")),
+            serde_json::to_vec(&rec_a).unwrap(),
+        )
+        .unwrap();
+
+        let (_, p2) = direct_ssh(
+            &w,
+            "win-ps2",
+            fake_ps.clone(),
+            Dialect::PowerShell,
+            OwnerMarker {
+                locks: 100,
+                generation: 2,
+            },
+        );
+        let t2 = p2.take_over(&Cancel::default()).unwrap();
+        assert!(!t2.replaced, "proving Job Object keeps roots: {t2:?}");
+        assert_eq!(t2.generation, Some(1));
+        assert_eq!(t2.records, 1);
+        assert_eq!(t2.killed, 1);
+        assert!(!rdir1.exists(), "empty Job Object record removed");
+
+        // Case B: lower marker 100.2 has a stuck JobObject that fails to empty -> roots REPLACED.
+        let nonce_b = "22222222222222222222222222222222";
+        let job_b = format!(r"Local\hgl-ai-{nonce_b}");
+        std::fs::write(w.root.join("stuck-jobs.txt"), format!("{job_b}\n")).unwrap();
+        let rdir2 = w.remote.join("records/100.2");
+        std::fs::create_dir_all(&rdir2).unwrap();
+        let rec_b = RemoteRecord {
+            nonce: nonce_b.into(),
+            what: "step".into(),
+            owner: "100.2".into(),
+            container: RemoteContainer::JobObject { name: job_b },
+            roots: vec![w.remote.join("jobs.1/b").display().to_string()],
+        };
+        std::fs::write(
+            rdir2.join(format!("{nonce_b}.json")),
+            serde_json::to_vec(&rec_b).unwrap(),
+        )
+        .unwrap();
+
+        let (_, p3) = direct_ssh(
+            &w,
+            "win-ps3",
+            fake_ps.clone(),
+            Dialect::PowerShell,
+            OwnerMarker {
+                locks: 100,
+                generation: 3,
+            },
+        );
+        let t3 = p3.take_over(&Cancel::default()).unwrap();
+        assert!(t3.replaced, "stuck Job Object replaces roots: {t3:?}");
+        assert_eq!(t3.generation, Some(2));
+        assert_eq!(t3.records, 1);
+        assert!(
+            rdir2.join(format!("{nonce_b}.json")).is_file(),
+            "stuck Job Object record stays for the next start"
+        );
+
+        // Case C: late lower marker 100.1 is refused without changing generation or owner/100.3.
+        let (_, late) = direct_ssh(
+            &w,
+            "win-ps-late",
+            fake_ps,
+            Dialect::PowerShell,
+            OwnerMarker {
+                locks: 100,
+                generation: 1,
+            },
+        );
+        let err = late.take_over(&Cancel::default()).unwrap_err();
+        assert!(
+            matches!(err, HostError::Failed(ref s) if s.contains("remote ownership lost")),
+            "{err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(w.remote.join("generation"))
+                .unwrap()
+                .trim(),
+            "2"
+        );
+    }
+
+    /// End-to-end live NATS JetStream + `service::serve`: proxy 1 on host A starts a
+    /// remote build whose child survives proxy 1's loss; proxy 2 on host B takes the
+    /// label over, creates the higher `owner/<locks>.<generation>` marker, kills proxy
+    /// 1's remote child, replaces roots, and serves the next build cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cross_proxy_service_takeover_kills_former_child_and_serves_next_job() {
+        let n = nats();
+        let bus = Arc::new(
+            Bus::connect_url(n.url(), Some(n.token().to_string()))
+                .await
+                .unwrap(),
+        );
+        bus.provision().await.unwrap();
+        let w = World::new();
+        if w.conn().is_none() {
+            return;
+        }
+        let mut guards = KillOnDrop::new();
+
+        // Pre-populate a surviving former-holder remote child and its lower owner marker
+        // (with a lower lease generation than the real NATS lease proxy 2 will acquire).
+        let pidfile = w.root.join("former-svc.pid");
+        let nonce = "33333333333333333333333333333333";
+        let mut former = Command::new("perl")
+            .args([
+                "-MPOSIX",
+                "-e",
+                "if (POSIX::setsid() < 0) { die $!; } exec @ARGV",
+                "/bin/sh",
+                "-c",
+                &format!("echo $$ > '{}'; exec sleep 600", pidfile.display()),
+            ])
+            .env(hgl_ai_cap::container::NONCE_ENV, nonce)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let former_pid = read_pid(&pidfile);
+        guards.push(former_pid);
+        assert!(pid_alive(former_pid));
+
+        // Capture its real leader token via `hgl_ai_cap::procs` (matches `remote_owner`'s
+        // `p:<starttime>` on Linux and `u:<uniqueid>` on macOS without invoking setuid `ps`).
+        let tok = procs::Process::open(former_pid)
+            .unwrap()
+            .start_token()
+            .unwrap();
+        let leader = if cfg!(target_os = "macos") {
+            format!("u:{tok}")
+        } else {
+            format!("p:{tok}")
+        };
+        std::fs::create_dir_all(w.remote.join("owner")).unwrap();
+        std::fs::write(w.remote.join("owner/1.1"), "former\n").unwrap();
+        let rdir = w.remote.join("records/1.1");
+        std::fs::create_dir_all(&rdir).unwrap();
+        let rec = RemoteRecord {
+            nonce: nonce.into(),
+            what: "step".into(),
+            owner: "1.1".into(),
+            container: RemoteContainer::Session {
+                sid: former_pid,
+                leader: Some(leader),
+            },
+            roots: vec![w.remote.join("jobs.1/old").display().to_string()],
+        };
+        std::fs::write(
+            rdir.join(format!("{nonce}.json")),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .unwrap();
+
+        let recipe = r#"
+repo = "demo"
+[[step]]
+name = "ok"
+run = 'test -f main.c'
+time = "2m"
+"#;
+        store::recipe_put(&bus, recipe, None).await.unwrap();
+
+        let mut cfg = hgl_ai_config::Config::new("proxy-b");
+        cfg.paths.work_root = w.root.join("work-b").display().to_string();
+        cfg.paths.data_dir = w.root.join("data-b").display().to_string();
+        cfg.builder.local = false;
+        cfg.builder.remote.push(
+            toml::from_str(&format!(
+                "platform = \"windows\"\nssh = \"{}\"\nwork_dir = \"{}\"\nshell = \"sh\"\nlabel = \"win1\"\n",
+                w.state.display(),
+                w.remote.display()
+            ))
+            .unwrap(),
+        );
+        cfg.validate().unwrap();
+        let lanes = service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
+            Conn::new(label, alias, program, &w.socket_path, dialect)
+        })
+        .unwrap();
+        let origin = w.origin.clone();
+        let settings = Settings {
+            clone_url: Arc::new(move |_| origin.clone()),
+            toolchains: vec!["git".into()],
+            heartbeat: Duration::from_secs(1),
+            verdict_write_denial: None,
+            pr_ended: None,
+            wait_for_outgoing: false,
+            handover_timeout: None,
+        };
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mut svc = tokio::spawn(service::serve(bus.clone(), lanes, settings, stop_rx));
+
+        // Proxy B starts, writes its higher `owner/<locks>.<gen>` marker, kills the
+        // former remote child, and runs the queued build job cleanly.
+        let (note, reply) = job("20261207-104000-aaaaaa", &w.head);
+        bus.send(&note).await.unwrap();
+        let r = receipt(
+            &bus,
+            &reply,
+            "20261207-104000-aaaaaa",
+            &w,
+            Duration::from_secs(60),
+            &mut svc,
+        )
+        .await;
+        let s = store::parse_receipt(&r, "20261207-104000-aaaaaa").unwrap();
+        assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+        let _ = former.try_wait();
+        wait_until("former child killed by proxy B takeover", || {
+            let _ = former.try_wait();
+            !pid_alive(former_pid)
+        });
+        assert!(!rdir.exists(), "former records drained");
+        let markers: Vec<String> = std::fs::read_dir(w.remote.join("owner"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            markers.len(),
+            1,
+            "only proxy B's marker remains: {markers:?}"
+        );
+        let m = OwnerMarker::parse(&markers[0]).unwrap();
+        assert!(
+            m > OwnerMarker {
+                locks: 1,
+                generation: 1
+            },
+            "proxy B wrote a higher owner marker: {m:?}"
+        );
+
+        // Confirm B1 kept a warm slot on the first start; after a restart of the `sh`
+        // proxy, takeover replaces every root and discards the old slot so the next build
+        // runs cold in a fresh slot directory and the old slot is removed.
+        let cache = w.remote.join("cargo-cache/windows");
+        let first_slots: Vec<String> = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(first_slots.len(), 1, "B1 kept one slot: {first_slots:?}");
+
+        stop_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), svc)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        let lanes2 = service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
+            Conn::new(label, alias, program, &w.socket_path, dialect)
+        })
+        .unwrap();
+        let origin2 = w.origin.clone();
+        let settings2 = Settings {
+            clone_url: Arc::new(move |_| origin2.clone()),
+            toolchains: vec!["git".into()],
+            heartbeat: Duration::from_secs(1),
+            verdict_write_denial: None,
+            pr_ended: None,
+            wait_for_outgoing: false,
+            handover_timeout: None,
+        };
+        let (stop_tx2, stop_rx2) = tokio::sync::watch::channel(false);
+        let mut svc2 = tokio::spawn(service::serve(bus.clone(), lanes2, settings2, stop_rx2));
+
+        let (note2, reply2) = job("20261207-104000-bbbbbb", &w.head);
+        bus.send(&note2).await.unwrap();
+        let r2 = receipt(
+            &bus,
+            &reply2,
+            "20261207-104000-bbbbbb",
+            &w,
+            Duration::from_secs(60),
+            &mut svc2,
+        )
+        .await;
+        let s2 = store::parse_receipt(&r2, "20261207-104000-bbbbbb").unwrap();
+        assert_eq!(s2.status, BuildStatus::Pass, "{s2:?}");
+        assert_eq!(
+            s2.slot,
+            Some(hgl_ai_proto::build::SlotUse::Cold),
+            "sh restart replaced B1 slot: {s2:?}"
+        );
+        let second_slots: Vec<String> = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(second_slots.len(), 1, "{second_slots:?}");
+        assert_ne!(
+            second_slots[0], first_slots[0],
+            "old B1 slot was discarded and replaced"
+        );
+
+        stop_tx2.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(60), svc2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }

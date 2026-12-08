@@ -74,11 +74,27 @@ pub(super) fn dependency_cache(sys: &dyn System, cfg: &Config) -> Option<Check> 
     if env.os != crate::Os::MacOs || !cfg.builder.local {
         return None;
     }
-    if !sys.exists(&hgl_ai_seatbelt::builder_cache(&env.home)) {
+    let builder = env.expand(&cfg.paths.work_root).join("builder");
+    // A builder lane's current generation of roots (docs/build.md BUILD-19), else the
+    // account's caches and `clones/` from before them.
+    let generation = std::fs::read_to_string(builder.join("generation"))
+        .ok()
+        .and_then(|n| n.trim().parse::<u64>().ok());
+    let (step_cache, cargo_home, clones) = match generation {
+        Some(n) => (
+            builder.join(format!("stepcache.{n}")),
+            builder.join(format!("fetch.{n}/cargo")),
+            builder.join(format!("clone.{n}")),
+        ),
+        None => (
+            hgl_ai_seatbelt::builder_cache(&env.home),
+            hgl_ai_seatbelt::fetch_cache(&env.home).join("cargo"),
+            builder.join("clones"),
+        ),
+    };
+    if !sys.exists(&step_cache) {
         return None;
     }
-    let cargo_home = hgl_ai_seatbelt::fetch_cache(&env.home).join("cargo");
-    let clones = env.expand(&cfg.paths.work_root).join("builder/clones");
     let mut repos: Vec<(String, PathBuf)> = Vec::new();
     let mut unknown = Vec::new();
     match std::fs::read_dir(&clones) {
@@ -217,6 +233,29 @@ mod tests {
         assert!(c.detail.contains("hgl-ai, hgl-compiler"), "{c:?}");
     }
 
+    /// BUILD-19: a lane's current generation of roots: its clones and its fetch cache,
+    /// not the account's.
+    #[test]
+    fn a_lane_generation_is_read_in_place_of_the_accounts_caches() {
+        let d = tempfile::tempdir().unwrap();
+        let (f, cfg, account) = fixture(d.path());
+        fetched(&account, "itoa");
+        fetched(&account, "ryu");
+        let builder = f.env.home.join("work/builder");
+        std::fs::write(builder.join("generation"), "3\n").unwrap();
+        // No step cache of generation 3 yet: nothing to check.
+        assert!(dependency_cache(&f, &cfg).is_none());
+        std::fs::create_dir_all(builder.join("stepcache.3")).unwrap();
+        std::fs::create_dir_all(builder.join("clone.3/hgl-ai")).unwrap();
+        let c = dependency_cache(&f, &cfg).unwrap();
+        assert_eq!(
+            c.detail, "main's Cargo.lock not fetched yet: hgl-ai (1 missing)",
+            "{c:?}"
+        );
+        fetched(&builder.join("fetch.3/cargo"), "itoa");
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Ok);
+    }
+
     /// hgl-ai#559 review (r5 2): the downloads themselves, not a record of a fetch.
     #[test]
     fn removed_or_corrupt_downloads_are_stale() {
@@ -285,16 +324,28 @@ mod tests {
             c.detail,
             "main's Cargo.lock not fetched yet: gitdeps (1 missing)"
         );
-        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        std::fs::create_dir_all(checkout.join(".git/objects").join(&rev[..2])).unwrap();
         std::fs::write(checkout.join(".cargo-ok"), "").unwrap();
         std::fs::write(checkout.join(".git/HEAD"), format!("{rev}\n")).unwrap();
-        // Marker and HEAD alone are not a checkout (r5 round 3, 7): the manifest too.
+        // Marker and HEAD alone are not a checkout: the commit and a usable package too.
         assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::write(
+            checkout
+                .join(".git/objects")
+                .join(&rev[..2])
+                .join(&rev[2..]),
+            b"commit object",
+        )
+        .unwrap();
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
         std::fs::write(
             checkout.join("Cargo.toml"),
             "[package]\nname = \"g\"\nversion = \"0.1.0\"\n",
         )
         .unwrap();
+        assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Warn);
+        std::fs::write(checkout.join("src/lib.rs"), "").unwrap();
         assert_eq!(dependency_cache(&f, &cfg).unwrap().level, Level::Ok);
     }
 

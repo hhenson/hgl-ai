@@ -106,21 +106,15 @@ async fn an_uncaptured_seat_publishes_no_record() {
     stop(tx, j).await;
 }
 
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
-    let mut h = harness();
-    // Long enough for each attempt to reach its helpers on a loaded runner.
-    h.opts.turn_timeout = Duration::from_secs(2);
-    let c = h.calls.display().to_string();
+async fn an_oversized_line_is_skipped_and_the_next_line_is_parsed() {
+    let h = harness();
     h.script(
         "codex",
         &format!(
-            "for p in $(cat '{c}/pids' 2>/dev/null); do kill -0 $p 2>/dev/null && echo $p >> '{c}/overlap'; done\n\
-             echo $$ >> '{c}/pids'\n\
-             head -c 3000000 /dev/zero | tr '\\0' x; echo\n\
-             cat '{f}'\n\
-             sleep 60 & echo $! >> '{c}/pids'\n\
-             sleep 60",
+            "head -c 3000000 /dev/zero | tr '\\0' x; echo\n\
+             cat '{f}'",
             f = fixture("codex-ok.jsonl")
         ),
     );
@@ -129,41 +123,81 @@ async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
         "w1",
         note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
     );
-    eventually("the first turn failed and settled", || {
-        h.bus.events(a) == [Ev::Ack] && h.bus.failed_events().len() == 1
-    })
-    .await;
-    // A second turn on the same task starts only after the first one (and every helper
-    // whose pid it recorded) is gone.
-    let q = h.bus.push(
-        "w1",
-        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
-    );
-    eventually("the second turn failed and settled", || {
-        h.bus.events(q) == [Ev::Ack] && h.bus.failed_events().len() == 2
+    eventually("the oversized-output turn acked", || {
+        h.bus.events(a) == [Ev::Ack]
     })
     .await;
     stop(tx, j).await;
-    assert_eq!(h.calls("codex").len(), 2, "one turn each, no blind retry");
-    assert!(
-        !h.calls.join("overlap").exists(),
-        "a turn started while an earlier one lived"
-    );
-    let pids: Vec<i32> = std::fs::read_to_string(h.calls.join("pids"))
-        .unwrap()
-        .lines()
-        .map(|l| l.parse().unwrap())
-        .collect();
-    assert!(pids.len() >= 4);
-    for p in pids {
-        assert!(!alive(p), "{p} outlived its turn");
-    }
+    assert_eq!(h.calls("codex").len(), 1);
+    assert!(h.bus.failed_events().is_empty());
     let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-6")).unwrap();
     assert_eq!(
         tf.sessions.get("codex").map(String::as_str),
         Some(THREAD),
         "the line after the long one was parsed"
     );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hang_is_killed_and_turns_never_overlap() {
+    let mut h = harness();
+    h.opts.turn_timeout = Duration::from_secs(2);
+    let c = h.calls.display().to_string();
+    h.script(
+        "codex",
+        &format!(
+            "echo $$ >> '{c}/pids'\n\
+             sleep 60 & echo $! >> '{c}/pids'\n\
+             sleep 60"
+        ),
+    );
+    let pids = || {
+        std::fs::read_to_string(h.calls.join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect::<Vec<i32>>()
+    };
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 6, "[claude] Assign: demo#6 Six"),
+    );
+    eventually("the first turn and its helper recorded their pids", || {
+        pids().len() == 2
+    })
+    .await;
+    eventually("the first turn failed and settled", || {
+        h.bus.events(a) == [Ev::Ack] && h.bus.failed_events().len() == 1
+    })
+    .await;
+    for p in pids() {
+        assert!(!alive(p), "{p} outlived the first turn");
+    }
+    let lock = FileLock::turn(&h.work().join("w1/demo-6/turn.lock"))
+        .unwrap()
+        .expect("no process from the first turn still holds its turn lock");
+    drop(lock);
+
+    let q = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("the second turn and its helper recorded their pids", || {
+        pids().len() == 4
+    })
+    .await;
+    eventually("the second turn failed and settled", || {
+        h.bus.events(q) == [Ev::Ack] && h.bus.failed_events().len() == 2
+    })
+    .await;
+    stop(tx, j).await;
+    assert_eq!(h.calls("codex").len(), 2, "one turn each, no blind retry");
+    assert_eq!(pids().len(), 4);
+    for p in pids() {
+        assert!(!alive(p), "{p} outlived its turn");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -928,5 +962,115 @@ async fn a_turn_that_cannot_run_is_never_shown_running() {
     assert!(shown.is_empty(), "shown as running: {shown:?}");
     assert!(h.calls("codex").is_empty(), "the runtime never ran");
     drop(held);
+    stop(tx, j).await;
+}
+
+/// A worktree build receipt resumes its existing task session with a rendered summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_builder_receipt_resumes_the_existing_task_session() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let assigned = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
+    let summary = serde_json::json!({
+        "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
+        "head": "a".repeat(40), "host": "build-1", "platform": "linux",
+        "executor": "local", "status": "pass", "worktree": true,
+        "started_at": "", "log_dir": "",
+        "steps": [{"name": "test", "status": "pass", "wall_ms": 1}],
+    });
+    let mut receipt = note(Kind::Receipt, "w1", 7, &summary.to_string());
+    receipt.sender = seat("builder-build-1");
+    receipt.head = Some("a".repeat(40));
+    let received = h.bus.push("w1", receipt);
+    eventually("receipt acked", || h.bus.events(received) == [Ev::Ack]).await;
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(&calls[1].args[..2], ["exec", "resume"]);
+    assert!(calls[1].args.contains(&THREAD.to_string()));
+    assert_eq!(
+        calls[1].cwd,
+        h.work().join("w1/demo-7/src").display().to_string()
+    );
+    assert!(calls[1].stdin.contains("build 20261207-120000-abcdef"));
+    assert!(
+        calls[1]
+            .stdin
+            .contains("steps: 1 passed, 0 failed, 0 skipped")
+    );
+    assert!(!calls[1].stdin.contains("\"steps\""));
+    stop(tx, j).await;
+}
+
+/// Opted-in worktree staging is inside the real turn's writable profile roots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worktree_snapshot_root_is_writable_in_the_codex_profile() {
+    let mut h = harness();
+    h.cfg.builder.worktree = true;
+    let root = h.root.join("work/snapshots");
+    let write = cfg!(target_os = "macos")
+        .then(|| format!("printf granted > '{}/probe'\n", root.display()))
+        .unwrap_or_default();
+    h.script(
+        "codex",
+        &format!("{write}cat '{}'", fixture("codex-ok.jsonl")),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let assigned = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
+    );
+    eventually("assign acked", || h.bus.events(assigned) == [Ev::Ack]).await;
+    let root = h.root.join("work/snapshots").canonicalize().unwrap();
+    let expected = format!("\"{}\"=\"write\"", root.display());
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1);
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            std::fs::read_to_string(root.join("probe")).unwrap(),
+            "granted",
+            "the Seatbelt seat really wrote the snapshot root"
+        );
+    } else {
+        assert!(
+            calls[0].args.iter().any(|arg| arg.contains(&expected)),
+            "missing {expected}: {:?}",
+            calls[0].args
+        );
+    }
+    stop(tx, j).await;
+}
+
+/// hgl-ai#475: each turn carries a loopback send endpoint and a random per-turn token, so
+/// in-turn `hgl-ai note send` submits to the bridge instead of publishing itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_gets_a_private_note_send_endpoint() {
+    let h = harness();
+    h.script(
+        "codex",
+        &format!(
+            "printf '%s\\n%s\\n' \"$HGL_AI_NOTE_ENDPOINT\" \"$HGL_AI_NOTE_TOKEN\" \
+             > \"$HGL_AI_TASK_DIR/send-endpoint\"\ncat '{}'",
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let id = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    let text = std::fs::read_to_string(h.work().join("w1/_inbox/send-endpoint")).unwrap();
+    let mut lines = text.lines();
+    let endpoint = lines.next().expect("endpoint");
+    let token = lines.next().expect("token");
+    let addr: std::net::SocketAddr = endpoint.parse().expect("an address");
+    assert!(addr.ip().is_loopback(), "{endpoint}");
+    assert_eq!(token.len(), 64, "{token}");
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()), "{token}");
     stop(tx, j).await;
 }

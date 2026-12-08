@@ -9,6 +9,7 @@
 //! GraphQL cursors, transport flags) cross this boundary.
 
 pub mod backlog;
+pub mod closing;
 pub mod forgejo;
 pub mod git;
 pub mod github;
@@ -169,6 +170,7 @@ pub struct PullRequest {
     pub base: String,
     pub draft: bool,
     pub title: String,
+    pub body: String,
     pub merge_commit: Option<String>,
     pub url: String,
     pub review_tier: Option<u8>,
@@ -489,6 +491,13 @@ pub trait LandingChecks: Sync {
     /// gate's read just before, need not call it.
     fn check_findings(&self) -> impl Future<Output = Result<Option<String>>> + Send {
         async { Ok(None) }
+    }
+
+    /// Task issues the pull request is declared to close (from `--closes`, PR/task
+    /// ledgers, registered trees, or configured branch prefix), in addition to any
+    /// `Closes-task:` field in the pull request body.
+    fn declared_closing_issues(&self) -> impl Future<Output = Result<Vec<IssueRef>>> + Send {
+        async { Ok(Vec::new()) }
     }
 }
 
@@ -1071,6 +1080,17 @@ pub trait Forge: Sync {
         base: &str,
     ) -> impl Future<Output = Result<u64>> + Send;
 
+    /// Commit `(sha, message)` pairs in `base..head` when needed for landing checks.
+    /// Providers that rely on legacy stubs without commit-message data return `Ok(None)`.
+    fn landing_commit_messages(
+        &self,
+        _repo: &str,
+        _base: &str,
+        _head: &str,
+    ) -> impl Future<Output = Result<Option<Vec<(String, String)>>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Complete sorted unique list of changed file paths between `base` and `head`.
     /// Returns [`Error::IncompleteComparison`] if completeness cannot be established.
     fn compare_files(
@@ -1547,7 +1567,8 @@ pub fn for_repo<'a, G: Gh>(
         settings.role_credential_for(repo),
     )?
     .with_landing_mirror(settings.landing_mirror(repo))
-    .with_landing_alert(AlertRoute::new(settings, repo));
+    .with_landing_alert(AlertRoute::new(settings, repo))
+    .with_branch_prefix(&settings.branch_prefix);
     Ok(match adapter {
         Adapter::Github(f) => Adapter::Github(f.with_reserve(settings.hold_below)),
         forgejo @ Adapter::Forgejo(_) => forgejo,
@@ -1578,6 +1599,14 @@ impl<'a, G> Adapter<'a, G> {
         match self {
             Self::Forgejo(f) => Self::Forgejo(f.with_landing_alert(route)),
             adapter => adapter,
+        }
+    }
+
+    /// Configure the task branch prefix used for branch-based task declarations.
+    pub fn with_branch_prefix(self, prefix: &str) -> Self {
+        match self {
+            Self::Github(f) => Self::Github(f.with_branch_prefix(prefix)),
+            Self::Forgejo(f) => Self::Forgejo(f.with_branch_prefix(prefix)),
         }
     }
 }
@@ -1810,6 +1839,18 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         match self {
             Self::Github(f) => f.commits_behind(repo, head, base).await,
             Self::Forgejo(f) => f.commits_behind(repo, head, base).await,
+        }
+    }
+
+    async fn landing_commit_messages(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        match self {
+            Self::Github(f) => f.landing_commit_messages(repo, base, head).await,
+            Self::Forgejo(f) => f.landing_commit_messages(repo, base, head).await,
         }
     }
 
@@ -2253,6 +2294,16 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
         self.guard.check("comparing commits").await?;
         self.forge.commits_behind(repo, head, base).await
+    }
+
+    async fn landing_commit_messages(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.guard.check("reading comparison commits").await?;
+        self.forge.landing_commit_messages(repo, base, head).await
     }
 
     async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {

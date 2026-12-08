@@ -204,11 +204,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             if role == Role::Builder {
                 allow.push(format!("$KV.{KV_VERDICTS}.>"));
+                allow.push(format!("{BUILDER_NOTES_PREFIX}.*"));
+                allow.push(format!("$KV.{KV_BUILD}.{COMPLETION_KEYS}"));
             }
             if role == Role::Coord {
                 allow.push(format!("{}.>", hgl_ai_proto::ROUTING_PREFIX));
                 allow.push(format!("$KV.{KV_METRICS}.>"));
                 allow.push(format!("$KV.{KV_PRECHECK}.counter.>"));
+                allow.push(format!("{BUILD_RECOVERY_NOTES_PREFIX}.*"));
             }
             // The local build verdicts the merge gate reads: only a builder's user writes
             // them, from the builds it ran (BUILD-15); a seat's is refused (hgl-ai#16).

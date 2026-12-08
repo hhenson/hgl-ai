@@ -478,8 +478,8 @@ hgl-ai server user ...`).
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*` and the capability table `HGL_CAPS`; never the active `recipe.*`, release decisions or the runbook |
-| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
-| `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15); a builder starts only as this role (BUILD-16) |
+| `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
+| `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS`; reads `HGL_TURNS` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
@@ -1103,6 +1103,16 @@ in `[builder] credential`, readable only by that user. Start the builder service
 under that account. Doctor checks the system service or the named user's service
 when its service manager is accessible. Remove any old client-user builder
 service when moving it to the separate account.
+
+For the one-host-first worktree-builder trial, set `worktree = true` in that host's seat
+configuration's `[builder]`, and use the same absolute `paths.work_root` in the seat and
+builder configurations so both name `<work_root>/snapshots`. Leave it false on every other
+host. On an opted-in host with seats, seat-side doctor fails unless the builder's effective UID
+differs, the seat credential lacks the builder role, and the builder's credential path is
+unreadable by the seat (a private builder home suffices; no seat-side `lstat` is required).
+Builder-only doctor verifies its regular mode-0600 credential and ownership. The service check
+warns when an unprivileged seat cannot query the other user's manager; run doctor as the
+builder too, rather than treating that warning as proof the service is running.
 
 #### Builder handover (Linux)
 

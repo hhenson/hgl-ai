@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod auth;
+mod builders;
 mod decisions;
 mod digest;
 mod html;
@@ -266,6 +267,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/schedules/{name}/trigger", post(schedules::trigger))
         .route("/api/turns", get(turns::list))
         .route("/api/turns/{id}", get(turns::detail))
+        .route("/api/telemetry/builders", get(builders::list))
         .route("/app/{*file}", get(web_file))
         .route("/api/session", get(api::session_info))
         .route("/api/reports", get(api::reports))

@@ -170,6 +170,28 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     bus.tree_del(&a.key()).await.unwrap();
     assert_eq!(bus.tree_merge(&a).await.unwrap(), a);
     assert_eq!(bus.trees().await.unwrap(), vec![a.clone()]);
+
+    // A manual deregistration deletes only the exact revision read. A replacement with the
+    // same generation fields but a newer revision conflicts and remains registered.
+    let key = a.key();
+    let observed = bus.tree_entry(&key).await.unwrap().unwrap();
+    assert_eq!(observed.record, a);
+    let mut replacement = a.clone();
+    replacement.branch = Some("codex/992-replacement".into());
+    assert_eq!(
+        (&replacement.created_at, replacement.seq),
+        (&a.created_at, a.seq)
+    );
+    bus.tree_put(&replacement).await.unwrap();
+    assert!(matches!(
+        bus.tree_del_at(&key, observed.revision).await,
+        Err(BusError::Conflict { key: k, expected }) if k == key && expected == observed.revision
+    ));
+    let current = bus.tree_entry(&key).await.unwrap().unwrap();
+    assert_eq!(current.record, replacement);
+    assert!(current.revision > observed.revision);
+    bus.tree_del_at(&key, current.revision).await.unwrap();
+    assert!(bus.tree_entry(&key).await.unwrap().is_none());
 }
 
 async fn compare_and_set(layout: Layout) {

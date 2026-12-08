@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import Telemetry, { resolveHash } from "./Telemetry";
+import { BuildersTable } from "./Builders";
 import { columnDefs } from "./Grid";
 import { OwnerTimeZone } from "./OwnerTime";
 import { Store } from "./store";
@@ -65,6 +66,63 @@ it("renders the grouped strip, each label before its tabs, without the moved vie
   expect(at('id="tab-usage"')).toBeGreaterThan(insight);
   expect(html).not.toContain('id="tab-conversations"');
   expect(html).not.toContain('id="tab-reports"');
+  expect(html).toContain("Builders and running builds");
+});
+
+it("renders the builders table with nested running builds", () => {
+  const now = Date.UTC(2026, 11, 7, 18, 5, 0);
+  const store = new Store({ staleAfterMs: 1000, hostsTtlMs: 120_000 }, () => now, 1);
+  store.setContext({
+    forgeLinks: { "hgl-ai": { owner: "hhenson", web_base: "https://forge.example" } },
+    buildersSnapshot: {
+      builders: [{
+        label: "linux192",
+        platform: "linux",
+        arch: "x86_64",
+        executor: "local",
+        proxy: null,
+        state: "active",
+        advertised_state: "active",
+        reachable: true,
+        reason: null,
+        power: "awake",
+        busy: 1,
+        slots: 7,
+        queue_depth: 2,
+        free_gb: 500,
+        toolchains: {},
+        updated_at: "20261207T180400Z",
+        running: [{
+          id: "20261207-171823-a2aad9",
+          repo: "hgl-ai",
+          issue: 23,
+          pr: 1389,
+          title: null,
+          head: "abcdef1234567890",
+          base: null,
+          host: "linux192",
+          platform: "linux",
+          status: "running",
+          started_at: "20261207T180000Z",
+          requester: "w20",
+          current_step: "test",
+          step_index: 9,
+          total_steps: 59,
+        }],
+      }],
+      queued: [],
+    },
+  });
+  store.flush();
+  const html = renderToStaticMarkup(createElement(BuildersTable, { store, timezone: "UTC" }));
+  expect(html).toContain("linux192");
+  expect(html).toContain("1/7");
+  expect(html).toContain("test 9/59");
+  expect(html).toContain("171823-a2aad9");
+  expect(html).toContain("hgl-ai#1389");
+  expect(html).toContain("https://forge.example/hhenson/hgl-ai/issues/1389");
+  expect(html).toContain("https://forge.example/hhenson/hgl-ai/commit/abcdef1234567890");
+  expect(html).toContain("w20");
 });
 
 afterEach(() => { vi.unstubAllGlobals(); });

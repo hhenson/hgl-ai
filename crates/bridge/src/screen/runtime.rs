@@ -53,7 +53,7 @@ impl Screen<'_> {
                 &self.bridge.opts,
                 model.runtime,
                 &path,
-                None,
+                &[],
                 true,
                 None,
                 None,

@@ -153,10 +153,7 @@ async fn a_raised_tier_retargets_the_review_at_the_new_head() {
         let request = review_note(&f.settings.coord_seat, &action, &n, "");
         assert_eq!(request.recipient.as_str(), "r2");
         f.history.record(
-            StreamNote {
-                seq: 1,
-                note: request,
-            },
+            StreamNote::new(1, request),
             None,
             &f.pulls,
             f.settings,

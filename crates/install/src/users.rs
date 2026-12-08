@@ -12,15 +12,16 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use hgl_ai_bus::Credential;
-use hgl_ai_proto::build::KV_BUILD;
 /// The local build verdict bucket, exported independently of `HGL_STATE`.
 pub use hgl_ai_proto::build::KV_VERDICTS;
+use hgl_ai_proto::build::{COMPLETION_KEYS, KV_BUILD};
 use hgl_ai_proto::{
-    CONSOLE_PREFIX, KV_CANARY, KV_CAPS, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
-    KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS,
-    KV_TREES, KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED,
-    SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE,
-    SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
+    BUILD_RECOVERY_NOTES_PREFIX, BUILDER_NOTES_PREFIX, CONSOLE_PREFIX, KV_CANARY, KV_CAPS,
+    KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_PRECHECK_REQUESTS,
+    KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE,
+    OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED, SLACK_OWNER_FILTER,
+    SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE, SUBJECT_PREFIX,
+    USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1102,13 +1103,15 @@ mod tests {
         coord.insert(9, "$KV.HGL_STATE.authors.>".into());
         coord.insert(10, "$KV.HGL_STATE.forge.findings.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
-        // The watcher's stall, routing decisions, owner questions, usage and expiry NotRun.
+        // The watcher's stall, routing decisions, owner questions, usage, expiry NotRun and
+        // build-recovery notices.
         coord.extend([
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),
             "hgl.events.stall".into(),
             "hgl.events.usage".into(),
+            "hgl.notes.build-recovery.*".into(),
         ]);
         coord.sort();
         assert_eq!(writes(Role::Coord), coord);
@@ -1117,12 +1120,15 @@ mod tests {
             .filter(|s| s != "hgl.turns.record.>" && !s.starts_with("hgl.events."))
             .collect();
         builder.insert(8, "$KV.HGL_VERDICTS.>".into());
-        // A builder's verdict and not-run, plus its owner questions and host usage.
+        // A builder's completion evidence, verdict and not-run, plus its builder notes,
+        // owner questions and host usage.
         builder.extend([
+            "$KV.HGL_BUILD.completion.>".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),
             "hgl.events.usage".into(),
             "hgl.events.verdict".into(),
+            "hgl.notes.builder.*".into(),
         ]);
         builder.sort();
         assert_eq!(writes(Role::Builder), builder);
@@ -2143,6 +2149,223 @@ mod tests {
                 &[],
                 DOCTOR_ROLES.contains(&role),
             );
+        }
+    }
+
+    /// hgl-ai#1362 (B2c.1): additive receipt and completion grants across every non-Admin
+    /// role, both rendered account exports/imports and single-account permissions, with no
+    /// wildcard coverage for any other role and all ordinary note/build grants preserved.
+    #[test]
+    fn additive_receipt_and_completion_grants_cover_every_role() {
+        let builder_note_pat = format!("{BUILDER_NOTES_PREFIX}.*");
+        let recovery_note_pat = format!("{BUILD_RECOVERY_NOTES_PREFIX}.*");
+        let completion_pat = format!("$KV.{KV_BUILD}.{COMPLETION_KEYS}");
+
+        // 1. Access table rows: exact writers only, no unexpected reads on write-only rows.
+        for (target, expected_writer) in [
+            (Target::Subjects(builder_note_pat.clone()), Role::Builder),
+            (Target::Subjects(recovery_note_pat.clone()), Role::Coord),
+            (keys(KV_BUILD, COMPLETION_KEYS), Role::Builder),
+        ] {
+            let matching: Vec<Row> = access_table()
+                .into_iter()
+                .filter(|r| r.target == target)
+                .collect();
+            assert_eq!(matching.len(), 1, "{target:?}");
+            let row = &matching[0];
+            for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+                assert_eq!(
+                    row.of(role).writes(),
+                    role == expected_writer,
+                    "{role} writes {target:?}"
+                );
+                assert!(!row.of(role).reads(), "{role} reads write row {target:?}");
+            }
+        }
+
+        // 2. Role-account exports, imports, and rendered account publish blocks.
+        let reg = every_role();
+        let accounts_conf = render_accounts(&reg);
+        let (exports, imports) = read_back(&accounts_conf);
+        for (subject, expected_account) in [
+            (&builder_note_pat, Role::Builder.account()),
+            (&recovery_note_pat, Role::Coord.account()),
+            (&completion_pat, Role::Builder.account()),
+        ] {
+            let exp = exports
+                .iter()
+                .find(|(s, _, _)| s == subject)
+                .unwrap_or_else(|| panic!("missing export {subject}"));
+            assert_eq!(exp.1, vec![expected_account], "export {subject}");
+            for (account, list) in &imports {
+                assert_eq!(
+                    list.iter().any(|(s, _)| s == subject),
+                    account == expected_account,
+                    "{account} import {subject}"
+                );
+            }
+        }
+
+        let probe_builder_note = "hgl.notes.builder.w1";
+        let probe_recovery_note = "hgl.notes.build-recovery.w1";
+        let probe_completion = "$KV.HGL_BUILD.completion.del-1";
+        let probe_completion_nested = "$KV.HGL_BUILD.completion.del-1.extra";
+        let probe_ordinary_note = "hgl.notes.w1";
+        let probe_run = "$KV.HGL_BUILD.run.20261207-120000-aaaaaa";
+
+        // No role account gets a direct service or wildcard covering the three additive
+        // resources except its designated publisher, in either hub or local subject form.
+        for role in ACCOUNT_ROLES {
+            let svcs: Vec<String> = role_services(role).into_iter().map(|s| s.subject).collect();
+            let locals: Vec<String> = svcs.iter().map(|s| local_subject(s)).collect();
+            let deny = publish_deny(role);
+            let allows_hub = |subj: &str| svcs.iter().any(|p| nats_match(p, subj));
+            let allows_local = |subj: &str| {
+                let l = local_subject(subj);
+                locals.iter().any(|p| nats_match(p, &l)) && !deny.iter().any(|d| nats_match(d, &l))
+            };
+            assert_eq!(
+                allows_hub(probe_builder_note),
+                role == Role::Builder,
+                "{role} hub {probe_builder_note}"
+            );
+            assert_eq!(
+                allows_local(probe_builder_note),
+                role == Role::Builder,
+                "{role} local {probe_builder_note}"
+            );
+            assert_eq!(
+                allows_hub(probe_recovery_note),
+                role == Role::Coord,
+                "{role} hub {probe_recovery_note}"
+            );
+            assert_eq!(
+                allows_local(probe_recovery_note),
+                role == Role::Coord,
+                "{role} local {probe_recovery_note}"
+            );
+            for key in [probe_completion, probe_completion_nested] {
+                assert_eq!(allows_hub(key), role == Role::Builder, "{role} hub {key}");
+                assert_eq!(
+                    allows_local(key),
+                    role == Role::Builder,
+                    "{role} local {key}"
+                );
+            }
+            // Existing ordinary note and run.>, plus HGL_BUILD reads, remain intact.
+            let notes_writer = matches!(
+                role,
+                Role::Seat
+                    | Role::Lander
+                    | Role::Controller
+                    | Role::Coord
+                    | Role::Builder
+                    | Role::Console
+            );
+            assert_eq!(allows_hub(probe_ordinary_note), notes_writer, "{role}");
+            let run_writer = matches!(
+                role,
+                Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder
+            );
+            assert_eq!(allows_hub(probe_run), run_writer, "{role}");
+            let build_reader = notes_writer;
+            assert_eq!(
+                svcs.iter()
+                    .any(|s| s == "$JS.API.DIRECT.GET.KV_HGL_BUILD.$KV.HGL_BUILD.>"),
+                build_reader,
+                "{role} HGL_BUILD read"
+            );
+        }
+
+        // 3. Single-account permissions and rendered authorization block.
+        assert!(permissions(Role::Admin).is_none());
+        let auth_conf = render_authorization(&reg);
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+            let p = permissions(role).unwrap();
+            let permits = |subj: &str| {
+                p.publish_allow.iter().any(|a| nats_match(a, subj))
+                    && !p.publish_deny.iter().any(|d| nats_match(d, subj))
+            };
+            assert_eq!(
+                permits(probe_builder_note),
+                role == Role::Builder,
+                "{role} single {probe_builder_note}"
+            );
+            assert_eq!(
+                permits(probe_recovery_note),
+                role == Role::Coord,
+                "{role} single {probe_recovery_note}"
+            );
+            for key in [probe_completion, probe_completion_nested] {
+                assert_eq!(permits(key), role == Role::Builder, "{role} single {key}");
+            }
+            // No wildcard or direct grant in single-account `allow` matches a non-holder.
+            assert_eq!(
+                p.publish_allow
+                    .iter()
+                    .any(|a| nats_match(a, probe_builder_note)),
+                role == Role::Builder,
+                "{role} single allow {probe_builder_note}"
+            );
+            assert_eq!(
+                p.publish_allow
+                    .iter()
+                    .any(|a| nats_match(a, probe_recovery_note)),
+                role == Role::Coord,
+                "{role} single allow {probe_recovery_note}"
+            );
+            assert_eq!(
+                p.publish_allow
+                    .iter()
+                    .any(|a| nats_match(a, probe_completion)),
+                role == Role::Builder,
+                "{role} single allow {probe_completion}"
+            );
+            // Preserved ordinary grants.
+            let notes_writer = matches!(
+                role,
+                Role::Seat
+                    | Role::Lander
+                    | Role::Controller
+                    | Role::Coord
+                    | Role::Builder
+                    | Role::Console
+            );
+            assert_eq!(
+                permits(probe_ordinary_note),
+                notes_writer,
+                "{role} ordinary note"
+            );
+            let run_writer = matches!(
+                role,
+                Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder
+            );
+            assert_eq!(permits(probe_run), run_writer, "{role} run.>");
+            assert_eq!(
+                permits("$JS.API.DIRECT.GET.KV_HGL_BUILD.$KV.HGL_BUILD.completion.del-1"),
+                notes_writer || role == Role::Viewer,
+                "{role} HGL_BUILD direct get"
+            );
+
+            // Check rendered single-account publish variable line directly.
+            let var_prefix = format!("  {}_PUBLISH = ", role.account());
+            if let Some(line) = auth_conf.lines().find(|l| l.starts_with(&var_prefix)) {
+                assert_eq!(
+                    line.contains(&format!("\"{builder_note_pat}\"")),
+                    role == Role::Builder,
+                    "{line}"
+                );
+                assert_eq!(
+                    line.contains(&format!("\"{recovery_note_pat}\"")),
+                    role == Role::Coord,
+                    "{line}"
+                );
+                assert_eq!(
+                    line.contains(&format!("\"{completion_pat}\"")),
+                    role == Role::Builder,
+                    "{line}"
+                );
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 pub mod dispatch_hold;
 pub mod precheck;
 pub mod redact;
+pub mod render;
 pub mod routing;
 pub mod runbook;
 pub mod screen;
@@ -163,6 +164,11 @@ mod tests {
             assert!(Seat::new(bad).is_err(), "{bad:?}");
         }
         assert_eq!(seat("w1").subject(), "hgl.notes.w1");
+        assert_eq!(seat("w1").builder_subject(), "hgl.notes.builder.w1");
+        assert_eq!(
+            seat("w1").build_recovery_subject(),
+            "hgl.notes.build-recovery.w1"
+        );
         assert_eq!(seat("w1").consumer(), "inbox-w1");
     }
 

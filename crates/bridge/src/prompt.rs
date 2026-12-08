@@ -48,6 +48,8 @@ pub struct Context<'a> {
     pub status_post_secs: Option<u64>,
     /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
     pub work: Option<Work<'a>>,
+    /// Resolved build summaries for protected build receipts and coordinator recovery notices.
+    pub resolved_receipts: &'a std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
 }
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
@@ -370,6 +372,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                  `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
             );
             let _ = writeln!(s, "Triggers in this turn: {}.", triggers(notes));
+            s.push_str(
+                "A turn with no task record names the target of each send: `hgl-ai note send \
+                 --to SEAT --kind KIND --repo REPO --issue N [--head SHA] --body-file F`; the \
+                 bridge sets the sender.\n",
+            );
             if let Some(runbook) = c.controller_runbook {
                 s.push_str(runbook);
             }
@@ -387,6 +394,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
                  keep the merge commit separate from other fixes.\n",
             );
+            s.push_str(
+                "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send` prints the stamped header to use in the Ready comment. A note about another issue names it in the body.\n",
+            );
             if let Some(checklist) = c.author_checklist {
                 s.push_str(checklist);
             } else {
@@ -394,20 +404,37 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 s.push_str(FALLBACK_CHECKLIST);
             }
         }
-        Role::Reviewer => s.push_str(
-            "Post each receipt's findings as a PR review comment at the exact head \
-             and send the receipt note. Put only the PROTO-19 JSON object from the \
-             skill's Reviewer section in the body file. Use the seat, family and model above. \
-             If note send rejects the receipt, correct the body and resend it. \
-             For a focused re-review (hgl-ai#118), check \
-             the findings and the diff since the last reviewed head.\n",
-        ),
+        Role::Reviewer => {
+            s.push_str(
+                "Post each receipt's findings as a PR review comment at the exact head \
+                 and send the receipt note. Put only the PROTO-19 JSON object from the \
+                 skill's Reviewer section in the body file. Use the seat, family and model above. \
+                 If note send rejects the receipt, correct the body and resend it. \
+                 For a focused re-review (hgl-ai#118), check \
+                 the findings and the diff since the last reviewed head.\n",
+            );
+            if c.task.is_none() {
+                s.push_str(
+                    "This turn has no task record, so the bridge stamps no head on your receipt: \
+                     pass the full head you reviewed as `--head`.\n",
+                );
+            }
+        }
         _ => {}
     }
-    s.push_str(
-        "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send`.\n\
-         Never request `@codex review`; the bot is advisory. ",
-    );
+    // Who fills the headers depends on whether the turn has a task record: only the
+    // sender in a taskless turn, where the seat names the target and the full head
+    // (hgl-ai#876 r5: an inbox receipt without --head is rejected).
+    s.push_str(if c.task.is_some() {
+        "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send --to S --kind K \
+         --body-file F`; the bridge fills the sender, the task and the head.\n"
+    } else {
+        "The `hgl-ai` skill describes the commands. A turn with no task record names the target \
+         of each send: `hgl-ai note send --to SEAT --kind KIND --repo REPO --issue N [--head SHA] \
+         --body-file F`; the bridge sets the sender, and a kind that needs a head takes the full \
+         head.\n"
+    });
+    s.push_str("Never request `@codex review`; the bot is advisory. ");
     // The controller's runbook and fleet policy may give bot threads their own
     // disposition (hgl-ai#756); the generic rule must not override it.
     s.push_str(if c.role == Role::Controller {
@@ -511,7 +538,15 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         } else if n.sender.is_screen() {
             s.push_str("From the screen, not a ruling.\n");
         }
-        s.push_str(&truncate(n.body.trim_end(), budget));
+        let rendered = c
+            .resolved_receipts
+            .get(seq)
+            .map(hgl_ai_proto::render::render)
+            .or_else(|| crate::completion::render_receipt(n));
+        s.push_str(&truncate(
+            rendered.as_deref().unwrap_or_else(|| n.body.trim_end()),
+            budget,
+        ));
         s.push('\n');
     }
     s
@@ -571,6 +606,13 @@ mod tests {
         }
     }
 
+    fn empty_receipts() -> &'static std::collections::HashMap<u64, hgl_ai_proto::build::Summary> {
+        static EMPTY: std::sync::LazyLock<
+            std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
+        > = std::sync::LazyLock::new(std::collections::HashMap::new);
+        &EMPTY
+    }
+
     fn ctx<'a>(t: Option<&'a TaskFile>, s: &'a Seat) -> Context<'a> {
         Context {
             deferred: &[],
@@ -592,6 +634,7 @@ mod tests {
             status_post_secs: None,
             failed_events: &[],
             controller_failed_max: crate::failure::CONTROLLER_BATCH_MAX,
+            resolved_receipts: empty_receipts(),
         }
     }
 
@@ -786,6 +829,45 @@ mod tests {
         assert!(p.contains("answer from screen to w1"));
         assert!(p.contains("From the screen, not a ruling.\nSee #184."));
         assert!(!p.contains("Post a ruling"));
+    }
+
+    #[test]
+    fn a_builder_receipt_is_rendered_as_a_concise_summary() {
+        let s = seat("w1");
+        let summary = serde_json::json!({
+            "v": 3, "id": "20261207-120000-abcdef", "repo": "demo",
+            "head": "a".repeat(40), "host": "build-1", "platform": "linux",
+            "executor": "local", "status": "fail", "worktree": true,
+            "started_at": "", "log_dir": "",
+            "steps": [{"name": "test", "status": "fail", "wall_ms": 1,
+                "exit": 7, "limit": "time", "reason": "deadline", "log": "test.log"}],
+            "errors_total": 1,
+            "errors": [{"step": "test", "file": "src/lib.rs", "line": 9,
+                "message": "mismatch", "count": 1, "start": 0, "end": 1}],
+            "tests": {"passed": 4, "failed": 1, "skipped": 2,
+                "failures": [{"step": "test", "name": "parser::bad",
+                    "message": "assertion", "start": 2, "end": 3}]},
+        });
+        let n = Note::new(
+            seat("builder-build-1"),
+            s.clone(),
+            Kind::Receipt,
+            summary.to_string(),
+        );
+        let p = build(&ctx(None, &s), &[(1, 1, &n)]);
+        for expected in [
+            "build 20261207-120000-abcdef demo at aaaaaaaaaaaa+worktree on build-1 (linux): FAIL in 0.0s",
+            "worktree build: the role's tree as it stands, not a pushed commit; no verdict",
+            "exit 7 time limit: deadline",
+            "steps: 0 passed, 1 failed, 0 skipped",
+            "src/lib.rs:9 mismatch  [test.log 0-1]",
+            "tests: 4 passed, 1 failed, 2 skipped",
+            "FAILED parser::bad: assertion  [test.log 2-3]",
+            "hgl-ai build log 20261207-120000-abcdef STEP|REPORT --bytes START-END",
+        ] {
+            assert!(p.contains(expected), "missing {expected:?} in {p}");
+        }
+        assert!(!p.contains("\"steps\""), "raw transport JSON leaked: {p}");
     }
 
     #[test]
@@ -1121,6 +1203,41 @@ note = "console phases"
             assert!(prompt.contains("Put only the PROTO-19 JSON object"));
             assert!(prompt.contains("correct the body and resend it"));
         }
+    }
+
+    /// hgl-ai#876 r5: the reply instruction names who fills the headers — the bridge in a
+    /// task turn, the seat in a turn with no task record, where a receipt must carry the
+    /// full head it reviewed.
+    #[test]
+    fn the_reply_instruction_follows_whether_the_turn_has_a_task() {
+        let s = seat("r1");
+        let n = Note::new(seat("claude"), seat("r1"), Kind::Note, "x");
+        let t = task(true);
+        let mut c = ctx(Some(&t), &s);
+        c.role = Role::Reviewer;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(p.contains(
+            "Reply with `hgl-ai note send --to S --kind K --body-file F`; the bridge fills the sender, the task and the head"
+        ), "{p}");
+        assert!(!p.contains("stamps no head on your receipt"), "{p}");
+        let mut c = ctx(None, &s);
+        c.role = Role::Reviewer;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(
+            p.contains(
+                "A turn with no task record names the target of each send: `hgl-ai note send \
+             --to SEAT --kind KIND --repo REPO --issue N [--head SHA] --body-file F`; the \
+             bridge sets the sender, and a kind that needs a head takes the full head"
+            ),
+            "{p}"
+        );
+        assert!(p.contains(
+            "the bridge stamps no head on your receipt: pass the full head you reviewed as `--head`"
+        ), "{p}");
+        assert!(
+            !p.contains("the bridge fills the sender, the task and the head"),
+            "{p}"
+        );
     }
 
     #[test]

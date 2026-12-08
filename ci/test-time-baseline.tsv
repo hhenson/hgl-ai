@@ -6,6 +6,7 @@ process	crates/bridge/src/adapter.rs	4	loop tests launch scripted child CLIs (hg
 sleep	crates/bridge/src/fake.rs	3	the fake bus models redelivery delays with tokio sleeps
 process	crates/bridge/src/holder.rs	1	a loop test starts a holder process and checks its tree
 clock	crates/bridge/src/tests/disk.rs	1	a disk test stamps a file with SystemTime::now - age
+process	crates/build/src/exec/launch.rs	3	tests build commands to read back their arguments and environment; none is started
 process	crates/build/src/exec/local.rs	1	an inline test launches a scripted child CLI
 sleep	crates/build/src/exec/ssh.rs	2	inline ssh tests sleep while a child connects
 clock	crates/build/src/exec/ssh.rs	2	inline ssh tests measure elapsed wall time
@@ -13,7 +14,7 @@ process	crates/build/tests/local.rs	1	local builder tests launch scripted child 
 process	crates/build/tests/recipes.rs	1	the changed-path selection test runs git in a temporary repository (hgl-ai#1104)
 clock	crates/cap/src/lib.rs	1	a signal test measures elapsed wall time
 sleep	crates/cap/tests/cap.rs	2	process tests sleep to hold and to let the stopper act
-clock	crates/cap/tests/cap.rs	4	process tests measure elapsed wall time and poll deadlines
+clock	crates/cap/tests/cap.rs	2	process tests measure elapsed wall time and poll deadlines
 process	crates/cap/tests/cap.rs	6	process tests launch helper children
 clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
 sleep	crates/console/tests/tls.rs	1	the TLS binary polls with a real sleep
@@ -37,8 +38,8 @@ process	crates/hgl-ai/src/cmd/gh/crossing.rs	3	inline crossing tests launch chil
 sleep	crates/hgl-ai/tests/bridge_cli.rs	1	a bridge CLI test sleeps while the server starts
 clock	crates/hgl-ai/tests/bridge_cli.rs	1	the scratch dir stamp reads SystemTime::now
 process	crates/hgl-ai/tests/bridge_cli.rs	1	bridge CLI tests run the built binary
-sleep	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests poll output with real sleeps
-clock	crates/hgl-ai/tests/build_cli.rs	11	build CLI tests measure elapsed time and poll deadlines
+sleep	crates/hgl-ai/tests/build_cli.rs	2	build CLI tests poll output with real sleeps
+clock	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests measure elapsed time and poll deadlines
 process	crates/hgl-ai/tests/build_cli.rs	4	build CLI tests run the built binary and child CLIs
 clock	crates/hgl-ai/tests/bus_cli.rs	1	a cap test measures elapsed wall time
 process	crates/hgl-ai/tests/bus_cli.rs	1	bus CLI tests run the built binary

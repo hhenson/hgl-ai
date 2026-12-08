@@ -9,10 +9,13 @@
 //! Nothing here removes or writes anything.
 
 use std::ffi::CString;
+use std::hash::Hash;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use rustc_stable_hash::StableSipHasher128;
 use rustix::fs::FileType;
+use url::Url;
 
 use crate::at;
 
@@ -20,6 +23,8 @@ use crate::at;
 const ARCHIVE_BYTES: u64 = 512 << 20;
 /// The largest HEAD, ref file, `packed-refs` or manifest read.
 const SMALL_BYTES: u64 = 1 << 20;
+/// The largest git pack index read.
+const PACK_INDEX_BYTES: u64 = 64 << 20;
 
 /// The gaps of one lockfile in one Cargo home.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -27,6 +32,10 @@ pub struct CargoGaps {
     /// `name version` of each locked package the home lacks: no archive with the
     /// lockfile's checksum, or no usable checkout of its locked commit.
     pub missing: Vec<String>,
+    /// Relative paths under `cargo_home` of locked-registry `.crate` entries that exist
+    /// for a missing registry package (corrupt, wrong checksum, or non-regular entry)
+    /// to remove under the Fetch profile before retrying `cargo fetch` (hgl-ai#572).
+    pub corrupt: Vec<PathBuf>,
 }
 
 impl CargoGaps {
@@ -52,19 +61,51 @@ fn valid_version(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// The real subdirectories of `rel` below `home` (none if it is not one).
-fn subdirs(home: &OwnedFd, rel: &Path) -> Vec<OwnedFd> {
-    let Ok(dir) = at::open_dir(home, rel) else {
-        return Vec::new();
+#[derive(Hash)]
+#[repr(isize)]
+enum RegistryKind {
+    Registry = 2,
+    Sparse = 3,
+}
+
+fn registry_cache_name(source: &str) -> Result<String, String> {
+    let (protocol, address) = source
+        .split_once('+')
+        .ok_or("Cargo.lock: an invalid registry source")?;
+    let (kind, parsed) = match protocol {
+        "registry" => (RegistryKind::Registry, Url::parse(address)),
+        "sparse" => (RegistryKind::Sparse, Url::parse(source)),
+        _ => return Err("Cargo.lock: an invalid registry source".into()),
     };
-    at::list(&dir)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, t)| *t == FileType::Directory)
-        .filter_map(|(n, _)| {
-            at::open_dir(&dir, Path::new(std::ffi::OsStr::from_bytes(n.as_bytes()))).ok()
-        })
-        .collect()
+    let url = parsed.map_err(|_| "Cargo.lock: an invalid registry URL".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or("Cargo.lock: a registry URL without a host")?;
+    let mut canonical = url.clone();
+    if canonical.path().ends_with('/') {
+        canonical.path_segments_mut().unwrap().pop_if_empty();
+    }
+    if canonical.host_str() == Some("github.com") {
+        canonical.set_path(&canonical.path().to_lowercase());
+    }
+    if protocol == "registry" && canonical.path().ends_with(".git") {
+        let last = canonical.path_segments().unwrap().next_back().unwrap();
+        let stem = last[..last.len() - 4].to_owned();
+        canonical.path_segments_mut().unwrap().pop().push(&stem);
+    }
+    let mut hasher = StableSipHasher128::new();
+    kind.hash(&mut hasher);
+    canonical.as_str().hash(&mut hasher);
+    let hash = std::hash::Hasher::finish(&hasher);
+    Ok(format!("{host}-{}", hex::encode(hash.to_le_bytes())))
+}
+
+fn registry_cache_names(source: &str) -> Result<Vec<String>, String> {
+    let mut names = vec![registry_cache_name(source)?];
+    if source == "registry+https://github.com/rust-lang/crates.io-index" {
+        names.push(registry_cache_name("sparse+https://index.crates.io/")?);
+    }
+    Ok(names)
 }
 
 use std::os::unix::ffi::OsStrExt as _;
@@ -104,8 +145,161 @@ fn checkout_head(dir: &OwnedFd) -> Option<String> {
     })
 }
 
-/// Whether a checkout holds the manifest of package `name`: a regular `Cargo.toml` whose
-/// `[package] name` is it, at most six directories down.
+fn regular_file(dir: &OwnedFd, rel: &Path) -> bool {
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    let Some(name) = rel.file_name() else {
+        return false;
+    };
+    let Ok(parent) = at::open_dir(dir, parent) else {
+        return false;
+    };
+    let Ok(name) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    at::open_file(&parent, &name).is_some()
+}
+
+fn pack_index_contains(index: &[u8], rev: &[u8; 20]) -> bool {
+    fn number(bytes: &[u8], at: usize) -> Option<usize> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
+    }
+    let (count, names, stride, skip, per_entry, trailer) =
+        if index.starts_with(b"\xfftOc\x00\x00\x00\x02") {
+            (number(index, 1028), 1032, 20, 0, 8, 40)
+        } else {
+            (number(index, 1020), 1024, 24, 4, 0, 40)
+        };
+    let Some(count) = count else {
+        return false;
+    };
+    let Some(size) = count
+        .checked_mul(stride + per_entry)
+        .and_then(|n| n.checked_add(names + trailer))
+    else {
+        return false;
+    };
+    if index.len() < size {
+        return false;
+    }
+    index[names..names + count * stride]
+        .chunks_exact(stride)
+        .map(|entry| &entry[skip..skip + 20])
+        .collect::<Vec<_>>()
+        .binary_search_by(|candidate| candidate.cmp(&rev.as_slice()))
+        .is_ok()
+}
+
+fn has_commit(dir: &OwnedFd, rev: &str) -> bool {
+    if regular_file(
+        dir,
+        &Path::new(".git/objects").join(&rev[..2]).join(&rev[2..]),
+    ) {
+        return true;
+    }
+    let Ok(pack) = at::open_dir(dir, Path::new(".git/objects/pack")) else {
+        return false;
+    };
+    let Ok(entries) = at::list(&pack) else {
+        return false;
+    };
+    let mut rev_bytes = [0u8; 20];
+    if hex::decode_to_slice(rev, &mut rev_bytes).is_err() {
+        return false;
+    }
+    entries.into_iter().any(|(name, kind)| {
+        if kind != FileType::RegularFile || !name.as_bytes().ends_with(b".idx") {
+            return false;
+        }
+        let mut pack_name = name.as_bytes().to_vec();
+        pack_name.truncate(pack_name.len() - 4);
+        pack_name.extend_from_slice(b".pack");
+        let Ok(pack_name) = CString::new(pack_name) else {
+            return false;
+        };
+        at::open_file(&pack, &pack_name).is_some()
+            && at::read(&pack, &name, PACK_INDEX_BYTES)
+                .is_some_and(|index| pack_index_contains(&index, &rev_bytes))
+    })
+}
+
+fn target_file(dir: &OwnedFd, path: &str) -> bool {
+    let path = Path::new(path);
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        && regular_file(dir, path)
+}
+
+fn auto_bins(dir: &OwnedFd) -> bool {
+    if regular_file(dir, Path::new("src/main.rs")) {
+        return true;
+    }
+    let Ok(bin) = at::open_dir(dir, Path::new("src/bin")) else {
+        return false;
+    };
+    at::list(&bin).is_ok_and(|entries| {
+        entries.into_iter().any(|(name, kind)| {
+            (kind == FileType::RegularFile && name.as_bytes().ends_with(b".rs"))
+                || (kind == FileType::Directory
+                    && at::open_dir(
+                        &bin,
+                        Path::new(std::ffi::OsStr::from_bytes(name.as_bytes())),
+                    )
+                    .is_ok_and(|d| regular_file(&d, Path::new("main.rs"))))
+        })
+    })
+}
+
+fn usable_manifest(dir: &OwnedFd, manifest: &toml::Table) -> bool {
+    if let Some(lib) = manifest.get("lib").and_then(toml::Value::as_table) {
+        if lib
+            .get("path")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|path| target_file(dir, path))
+            || (!lib.contains_key("path") && regular_file(dir, Path::new("src/lib.rs")))
+        {
+            return true;
+        }
+    } else if manifest
+        .get("package")
+        .and_then(|p| p.get("autolib"))
+        .and_then(toml::Value::as_bool)
+        != Some(false)
+        && regular_file(dir, Path::new("src/lib.rs"))
+    {
+        return true;
+    }
+    for section in ["bin", "example", "test", "bench"] {
+        for target in manifest
+            .get(section)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_table)
+        {
+            if target
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|path| target_file(dir, path))
+            {
+                return true;
+            }
+        }
+    }
+    manifest
+        .get("package")
+        .and_then(|p| p.get("autobins"))
+        .and_then(toml::Value::as_bool)
+        != Some(false)
+        && auto_bins(dir)
+}
+
+/// Whether a checkout holds a manifest of package `name` and a regular source file for
+/// one of its targets, at most six directories down.
 fn has_package(dir: &OwnedFd, name: &str) -> bool {
     let mut todo = vec![(rustix::io::dup(dir).map_err(std::io::Error::from), 0usize)];
     let mut seen = 0usize;
@@ -122,12 +316,18 @@ fn has_package(dir: &OwnedFd, name: &str) -> bool {
                 let sub = at::open_dir(&d, Path::new(std::ffi::OsStr::from_bytes(file)));
                 todo.push((sub, depth + 1));
             } else if kind == FileType::RegularFile && file == b"Cargo.toml" {
-                let declared = at::read(&d, &n, SMALL_BYTES)
+                let usable = at::read(&d, &n, SMALL_BYTES)
                     .and_then(|b| String::from_utf8(b).ok())
                     .and_then(|t| t.parse::<toml::Table>().ok())
-                    .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_owned))
-                    .is_some_and(|n| n == name);
-                if declared {
+                    .is_some_and(|manifest| {
+                        manifest
+                            .get("package")
+                            .and_then(|p| p.get("name"))
+                            .and_then(toml::Value::as_str)
+                            == Some(name)
+                            && usable_manifest(&d, &manifest)
+                    });
+                if usable {
                     return true;
                 }
             }
@@ -176,13 +376,12 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
         {
             return Err("Cargo.lock: a git revision that is not a commit id".into());
         }
-        wanted.push((name, version, source, field("checksum")));
+        let registries = (source.starts_with("registry+") || source.starts_with("sparse+"))
+            .then(|| registry_cache_names(source))
+            .transpose()?;
+        wanted.push((name, version, source, field("checksum"), registries));
     }
     let home = at::open_pinned(cargo_home).ok();
-    let registries: Vec<OwnedFd> = home
-        .as_ref()
-        .map(|h| subdirs(h, Path::new("registry/cache")))
-        .unwrap_or_default();
     let checkouts: Vec<(String, OwnedFd)> = home
         .as_ref()
         .map(|h| {
@@ -216,20 +415,38 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
         })
         .unwrap_or_default();
     let mut gaps = CargoGaps::default();
-    for (name, version, source, checksum) in wanted {
+    for (name, version, source, checksum, registries) in wanted {
         let label = format!("{name} {version}");
-        if source.starts_with("registry+") || source.starts_with("sparse+") {
-            let file = CString::new(format!("{name}-{version}.crate")).expect("validated");
-            // Another registry may publish other bytes under the same name and version:
-            // a copy counts only with the locked checksum.
-            let good = registries.iter().any(|r| match checksum {
-                // An old lockfile without checksums: presence is all there is to check.
-                None => at::open_file(r, &file).is_some(),
-                Some(want) => at::sha256(r, &file, ARCHIVE_BYTES)
-                    .is_some_and(|h| h.eq_ignore_ascii_case(want)),
+        if let Some(registries) = registries {
+            let file_name = format!("{name}-{version}.crate");
+            let file = CString::new(file_name.as_str()).expect("validated");
+            let mut bad_paths = Vec::new();
+            let good = registries.iter().any(|registry| {
+                let Some(home) = home.as_ref() else {
+                    return false;
+                };
+                let reg_rel = Path::new("registry/cache").join(registry);
+                let Ok(r) = at::open_dir(home, &reg_rel) else {
+                    return false;
+                };
+                let ok = match checksum {
+                    // An old lockfile without checksums: presence is all there is to check.
+                    None => at::open_file(&r, &file).is_some(),
+                    Some(want) => at::sha256(&r, &file, ARCHIVE_BYTES)
+                        .is_some_and(|h| h.eq_ignore_ascii_case(want)),
+                };
+                if !ok
+                    && let Ok(st) =
+                        rustix::fs::statat(&r, &file, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+                    && FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                {
+                    bad_paths.push(reg_rel.join(&file_name));
+                }
+                ok
             });
             if !good {
                 gaps.missing.push(label);
+                gaps.corrupt.extend(bad_paths);
             }
         } else if let Some((_, rev)) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#'))
         {
@@ -238,6 +455,7 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
                     && rev.starts_with(short.as_str())
                     && at::open_file(d, c".cargo-ok").is_some()
                     && checkout_head(d).is_some_and(|h| h.eq_ignore_ascii_case(rev))
+                    && has_commit(d, rev)
                     && has_package(d, name)
             });
             if !checked_out {
@@ -277,15 +495,22 @@ mod tests {
     fn checkout(home: &Path, rev: &str) -> PathBuf {
         let d = home.join("git/checkouts/g-abc").join(&rev[..7]);
         fs::create_dir_all(d.join(".git/refs/heads")).unwrap();
+        fs::create_dir_all(d.join(".git/objects").join(&rev[..2])).unwrap();
         fs::write(d.join(".cargo-ok"), "").unwrap();
         fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(d.join(".git/refs/heads/main"), format!("{rev}\n")).unwrap();
-        fs::create_dir_all(d.join("gitdep")).unwrap();
+        fs::write(
+            d.join(".git/objects").join(&rev[..2]).join(&rev[2..]),
+            b"commit object",
+        )
+        .unwrap();
+        fs::create_dir_all(d.join("gitdep/src")).unwrap();
         fs::write(
             d.join("gitdep/Cargo.toml"),
             "[package]\nname = \"gitdep\"\nversion = \"0.2.0\"\n",
         )
         .unwrap();
+        fs::write(d.join("gitdep/src/lib.rs"), "").unwrap();
         d
     }
 
@@ -315,6 +540,7 @@ mod tests {
         checkout(home.path(), REV);
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
         assert_eq!(gaps.missing, ["itoa 1.0.19"]);
+        assert_eq!(gaps.corrupt, [PathBuf::from(REG).join("itoa-1.0.19.crate")]);
         // Nothing is removed: the tampered copy is just not counted.
         assert_eq!(
             fs::read(reg.join("itoa-1.0.19.crate")).unwrap(),
@@ -322,28 +548,123 @@ mod tests {
         );
     }
 
-    /// hgl-ai#559 r5 round 3 (6): two registries may publish other bytes under one name
-    /// and version. The one with the locked checksum counts; the other is left alone.
+    /// hgl-ai#573: even the locked bytes in another registry do not count. The locked
+    /// registry's archive does, and the other registry is left alone.
     #[test]
-    fn another_registrys_archive_is_neither_counted_against_nor_removed() {
+    fn an_archive_only_in_another_registry_is_a_gap() {
         let home = tempfile::tempdir().unwrap();
         let ours = home.path().join(REG);
         let other = home
             .path()
             .join("registry/cache/mirror.example-0123456789abcdef");
-        for (dir, bytes) in [(&ours, ITOA), (&other, b"other registry bytes".as_slice())] {
-            fs::create_dir_all(dir).unwrap();
-            fs::write(dir.join("itoa-1.0.19.crate"), bytes).unwrap();
-        }
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("itoa-1.0.19.crate"), ITOA).unwrap();
         checkout(home.path(), REV);
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["itoa 1.0.19"]
+        );
+        fs::create_dir_all(&ours).unwrap();
+        fs::write(ours.join("itoa-1.0.19.crate"), ITOA).unwrap();
         assert!(
             cargo_gaps(home.path(), &lock(&checksum()))
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(fs::read(other.join("itoa-1.0.19.crate")).unwrap(), ITOA);
+        // Only the locked registry's damaged archive is reported; the other registry is
+        // never named.
+        fs::remove_file(ours.join("itoa-1.0.19.crate")).unwrap();
+        fs::write(other.join("itoa-1.0.19.crate"), b"tampered").unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .corrupt
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_cache_names_match_cargo() {
         assert_eq!(
-            fs::read(other.join("itoa-1.0.19.crate")).unwrap(),
-            b"other registry bytes"
+            registry_cache_name("registry+https://github.com/rust-lang/crates.io-index").unwrap(),
+            "github.com-25cdd57fae9f0462"
+        );
+        assert_eq!(
+            registry_cache_name("sparse+https://index.crates.io/").unwrap(),
+            "index.crates.io-1949cf8c6b5b557f"
+        );
+        assert_eq!(
+            registry_cache_name("sparse+https://my-crates.io").unwrap(),
+            "my-crates.io-327cfdbd92dd81e1"
+        );
+    }
+
+    /// hgl-ai#573: a HEAD and package name are not enough. The locked commit object and
+    /// a regular target source must be present. Packed objects and explicit targets count.
+    #[test]
+    fn a_checkout_needs_the_locked_commit_and_a_target() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = home.path().join(REG);
+        fs::create_dir_all(&reg).unwrap();
+        fs::write(reg.join("itoa-1.0.19.crate"), ITOA).unwrap();
+        let d = checkout(home.path(), REV);
+        let object = d.join(".git/objects").join(&REV[..2]).join(&REV[2..]);
+        fs::remove_file(&object).unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
+        fs::write(&object, b"commit object").unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::remove_file(d.join("gitdep/src/lib.rs")).unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
+        );
+        fs::write(d.join("gitdep/tool.rs"), "").unwrap();
+        fs::write(
+            d.join("gitdep/Cargo.toml"),
+            "[package]\nname = \"gitdep\"\nversion = \"0.2.0\"\n[[bin]]\nname = \"gitdep\"\npath = \"tool.rs\"\n",
+        )
+        .unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+
+        let pack = d.join(".git/objects/pack");
+        fs::create_dir_all(&pack).unwrap();
+        let mut index = b"\xfftOc\x00\x00\x00\x02".to_vec();
+        for fanout in 0..256u32 {
+            index.extend_from_slice(
+                &u32::from(fanout >= u32::from(REV.as_bytes()[0])).to_be_bytes(),
+            );
+        }
+        index.extend_from_slice(&hex::decode(REV).unwrap());
+        index.extend_from_slice(&[0; 4 + 4 + 20 + 20]);
+        fs::write(pack.join("pack-test.idx"), index).unwrap();
+        fs::write(pack.join("pack-test.pack"), b"pack").unwrap();
+        fs::remove_file(&object).unwrap();
+        assert!(
+            cargo_gaps(home.path(), &lock(&checksum()))
+                .unwrap()
+                .is_empty()
+        );
+
+        fs::remove_file(d.join("gitdep/tool.rs")).unwrap();
+        fs::write(home.path().join("outside.rs"), "").unwrap();
+        std::os::unix::fs::symlink(home.path().join("outside.rs"), d.join("gitdep/tool.rs"))
+            .unwrap();
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["gitdep 0.2.0"]
         );
     }
 

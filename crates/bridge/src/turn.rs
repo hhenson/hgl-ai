@@ -632,6 +632,8 @@ pub struct Job {
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
     pub tick_notes: Vec<(u64, u64, Note)>,
+    /// Resolved build summaries for protected build receipts and coordinator recovery notices.
+    pub resolved_receipts: std::collections::HashMap<u64, hgl_ai_proto::build::Summary>,
     pub hold: Option<String>,
     pub mode: Option<String>,
     pub binding_idx: usize,
@@ -1123,7 +1125,7 @@ impl<B: BusApi> Bridge<B> {
             Err(e) => return Outcome::PrepFailed(format!("seat binding: {e}")),
         };
         draft.set_binding(&r);
-        let (cwd, writable) = match &job.target {
+        let (cwd, mut writable) = match &job.target {
             Target::Inbox => (dir.clone(), vec![dir.clone()]),
             Target::Tree { task, .. } => {
                 let mut w = vec![dir.clone()];
@@ -1133,6 +1135,22 @@ impl<B: BusApi> Bridge<B> {
                 (dir.join("src"), w)
             }
         };
+        if self.cfg.builder.worktree {
+            match self
+                .cfg
+                .work_root()
+                .map_err(|e| e.to_string())
+                .and_then(|root| {
+                    hgl_ai_tree::layout::ensure_snapshot_root(&root).map_err(|e| e.to_string())
+                }) {
+                Ok(root) => writable.push(root),
+                Err(e) => {
+                    return Outcome::PrepFailed(format!(
+                        "provisioning the worktree snapshot root: {e}"
+                    ));
+                }
+            }
+        }
         let mut provider_file = None;
         let mut login_dir = None;
         let mut oauth_token = None;
@@ -1332,6 +1350,7 @@ impl<B: BusApi> Bridge<B> {
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
                 failed_events: &failed_events,
                 controller_failed_max: self.opts.controller_failed_max,
+                resolved_receipts: &job.resolved_receipts,
             },
             &items,
         );
@@ -1385,6 +1404,33 @@ impl<B: BusApi> Bridge<B> {
                 revision.to_string().into(),
             ));
         }
+        // The turn's private note send endpoint (hgl-ai#475): `hgl-ai note send` inside the
+        // turn submits a draft here, and the bridge stamps the headers it knows.
+        let endpoint = match crate::note_send::Endpoint::bind().await {
+            Ok(endpoint) => endpoint,
+            Err(e) => return Outcome::PrepFailed(format!("the note send endpoint: {e}")),
+        };
+        let controller_seat = match self.cfg.controller() {
+            Ok(controller) => controller,
+            Err(e) => return Outcome::PrepFailed(format!("github.controller: {e}")),
+        };
+        let turn_send = crate::note_send::TurnContext {
+            seat: name.clone(),
+            task: file.clone(),
+            checkout: cwd.clone(),
+            git: self.trees.git().clone(),
+            family: r.family.to_string(),
+            model: r.model.clone(),
+            runtime: r.runtime.as_str().to_string(),
+            controller: controller_seat,
+            triage: seat.cfg.role == Role::Triage,
+        };
+        spec.env.push((
+            crate::note_send::ENDPOINT_ENV.into(),
+            endpoint.address().into(),
+        ));
+        spec.env
+            .push((crate::note_send::TOKEN_ENV.into(), endpoint.token().into()));
         let mem_gb = seat.cfg.memcap_gb.unwrap_or(self.cfg.limits.memcap_gb);
         let stem = format!("{}-{}", hgl_ai_proto::utc_now_stamp(), session_key);
         let (out_log, err_log) = open_logs(&dir.join("log"), &stem, self.opts.keep_logs);
@@ -1428,7 +1474,7 @@ impl<B: BusApi> Bridge<B> {
             &self.opts,
             r.runtime,
             &dir,
-            writable.get(1),
+            &writable,
             false,
             provider_env
                 .as_ref()
@@ -1446,32 +1492,61 @@ impl<B: BusApi> Bridge<B> {
                 };
             }
         };
-        let run = proc::run_agent(
-            r.runtime,
-            match &provider_env {
-                Some(env) => proc::Auth::Provider(env),
-                None => match (&login_credentials, &oauth_token) {
-                    (Some(credentials), _) => proc::Auth::Login(credentials),
-                    (None, Some(token)) => proc::Auth::Token(token),
-                    (None, None) => proc::Auth::Native(&self.opts.usage_sources.credentials),
+        // The agent and its note send endpoint run together; the block ends both before the
+        // turn reads the parser and releases its checkout lock.
+        let run = {
+            let masker = proc::Masker::default();
+            let run = proc::run_agent(
+                r.runtime,
+                match &provider_env {
+                    Some(env) => proc::Auth::Provider(env),
+                    None => match (&login_credentials, &oauth_token) {
+                        (Some(credentials), _) => proc::Auth::Login(credentials),
+                        (None, Some(token)) => proc::Auth::Token(token),
+                        (None, None) => proc::Auth::Native(&self.opts.usage_sources.credentials),
+                    },
                 },
-            },
-            &spec,
-            &proc::Masker::default(),
-            proc::AgentLaunch::Seat(sandbox.as_ref()),
-            limits,
-            job.stop.clone(),
-            Some(&held),
-            &marker,
-            Some(&job.slot),
-            |l| {
-                parser.line(l);
-                capture.line(l);
-            },
-            out_log,
-            err_log,
-        )
-        .await;
+                &spec,
+                &masker,
+                proc::AgentLaunch::Seat(sandbox.as_ref()),
+                limits,
+                job.stop.clone(),
+                Some(&held),
+                &marker,
+                Some(&job.slot),
+                |l| {
+                    parser.line(l);
+                    capture.line(l);
+                },
+                out_log,
+                err_log,
+            );
+            tokio::pin!(run);
+            let (send_stop, send_stopped) = watch::channel(false);
+            let handler = crate::note_send::TurnHandler {
+                context: &turn_send,
+                bus: &self.bus,
+            };
+            let serve = endpoint.serve(send_stopped, &handler);
+            tokio::pin!(serve);
+            let mut serving = true;
+            let run = loop {
+                tokio::select! {
+                    run = &mut run => break run,
+                    () = &mut serve, if serving => {
+                        serving = false;
+                        tracing::warn!(seat = %name, "the note send endpoint stopped; later sends in this turn fail");
+                    }
+                }
+            };
+            let _ = send_stop.send(true);
+            if serving {
+                // Let exchanges already in flight answer before the port closes.
+                let _ = tokio::time::timeout(Duration::from_secs(5), &mut serve).await;
+            }
+            run
+        };
+        drop(endpoint);
         draft.set_captured(capture.finish());
         draft.add_audit(record::read_audit(&dir));
         if seat.cfg.headless && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))

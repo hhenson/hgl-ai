@@ -25,7 +25,7 @@ future at its await or move its bulky state onto the heap.
 
 - **BUILD-1 — A recipe per repository.** A recipe names the steps that build and test a
   repository on each platform. It lives on the hub (`HGL_BUILD/recipe.<repo>`, versioned)
-  so every host runs the same one; `hgl-ai build recipe show|edit|import|export` manage it.
+  so every host runs the same one; `hgl-ai build recipe show|edit|import|export|activate|check` manage it.
 - **BUILD-2 — Steps.** Each step has a name, a command, its working directory, environment,
   the platforms it runs on, a memory cap and a time limit (`hgl-ai cap`), what it needs
   first (an SDK, a toolchain, an earlier step), and a **parser** for its output:
@@ -56,6 +56,31 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ```
 
 - A step's `run` may be a table per platform: `run.default = "..."`, `run.windows = "..."`.
+- A step may set `on = ["main", "release"]` (`main`, `release`, `pull-request`,
+  `workflow-dispatch`, `nightly`) to run only for matching triggers. `main` is a build
+  of the default branch with no pull request head; `release` is the release workflow or a
+  release tag (`refs/tags/*`). Local/CI `hgl-ai build run` classifies `main`,
+  `pull-request`, `release`, `workflow-dispatch`, and `nightly` from `GITHUB_REF`,
+  `GITHUB_EVENT_NAME`, and `--pr-base`; remote builder jobs (`BuildJob`) do not carry an
+  external workflow event or tag trigger, so they classify as pull request (`verdict`,
+  `issue > 0`, or `base`) or `main` (otherwise). `release`, `workflow-dispatch`, and
+  `nightly`-only differentiation therefore applies to local/CI `hgl-ai build run`
+  invocations (`release.yml` calls `ci/release-package.sh` directly). Pull request builds
+  skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
+  `full` gate build, and full-step gate counts exclude them unless a selected downstream
+  step is skipped because its trigger-excluded prerequisite did not run (hgl-ai#1385).
+  Persisted `StepSummary` records trigger skips in an optional `trigger_skip` field
+  rather than new `StepSelection` variants so older summary readers ignore it safely.
+  Because `Step` uses `#[serde(deny_unknown_fields)]`, an older `hgl-ai` cannot parse a
+  recipe with `on`: deploy the updated binary to all builders, controller, lander, and
+  reader hosts before activating an `on` recipe on the hub. If an older lander or
+  commit-scoped hook merges a PR introducing `on` before upgrade, `repo_config::activate`
+  (`gh land`) or `hgl-ai build recipe activate` rejects `unknown field 'on'` after the
+  merge, leaving the prior hub recipe active (`gh land` returns `PARTIAL`; `build recipe
+  check` reports drift). Do not retry the partial landing or re-run `activate` until the
+  new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
+  `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
+  `hgl-ai build recipe check`.
 - A step may set `paths = ["crates/bridge/**", "Cargo.lock"]`. Any match selects it.
   Patterns are relative to the repository root. Git matches case by default.
   `GIT_ICASE_PATHSPECS=1` allows case-insensitive matches. `*` and `?` match within one
@@ -129,9 +154,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   first ones. A repository's recipe is a file in its own `recipes/` directory (the drafts
   for others start in this repository's), changed by pull request. The dedicated
   lander imports changed `recipes/<repo>.toml` from the merge commit when its
-  content is still on main. The landed note gives the active revision. Admins
-  can import explicitly with `hgl-ai build recipe import FILE`. Seats and builders
-  read recipes and keep `run.*`.
+  content is still on main. The landed note gives the active revision. A landing hook
+  with the lander or admin hub credential can invoke the same commit-scoped activation
+  directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
+  each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
+  explicitly with `hgl-ai build recipe import FILE`. `hgl-ai build recipe check [REPO] [--json]`
+  compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
+  port (exiting `0` when all match and `1` on drift or missing files, naming the `main`
+  commit SHA); active-hub `hgl-ai build run` invocations also run a best-effort fail-open
+  drift check and warn on stderr if the active recipe differs from `main`. Seats read recipes
+  and runs; builders keep `run.*`, with queued records still written by the coordinator/lander paths.
 
 - **BUILD-3 — Who writes them.** The build agent (`docs/roles.md` ROLE-8, proposed)
   proposes recipe changes as pull requests, provisions toolchains and SDKs on hosts, and
@@ -189,6 +221,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   and `hgl-ai build wait ID` report progress and the summary. A long build costs an agent no
   tokens while it runs. Inside an agent turn a local `--detach` is refused (the bridge
   ends the turn's processes with it): `--platform P --detach` hands it to a builder.
+  Every `--platform P` request inside a turn returns after submission and notifies that seat;
+  its receipt resumes the existing task session with a rendered summary. Outside a turn the
+  existing waiting behavior is unchanged.
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
@@ -210,6 +245,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `upload-pack` applies no `safe.directory` check). It builds in the change's slot like any job, and never gives
   a verdict: `verdict` and `full` are refused, no `HGL_VERDICTS` key is written, and the
   summary says `worktree` (text `+worktree`). Worktree jobs carry job format version 3.
+  With `[builder] worktree = true` on a seat host, `build run` without `--platform` uses this
+  path through the host builder whose label is exactly `cfg.host`; false preserves the
+  in-process default. Production submission uses a temporary index for `read-tree`, `add -A`,
+  `write-tree` and `commit-tree -p HEAD`, then exports through a temporary repository into
+  `<work_root>/snapshots/<build-id>.bundle`. It changes no worktree file, real index or ref.
+  Every newly created staging parent, including an absent work root, is made mode 0755;
+  the staging directory is traversable and the published bundle mode 0444 regardless of the
+  seat's umask. The builder fetches it read-only and removes that exact bundle on a terminal
+  outcome, retaining it across retries. Submission returns immediately and notifies the
+  current seat. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder's
+  claim CAS creates it. The coordinator/lander comparison path still records its queued run.
   Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
   start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
   mean and longest wait of its last 32 jobs.
@@ -409,7 +455,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 ## 2b. Builder ownership (hgl-ai#766)
 
 Status: proposed. Rules BUILD-16 to BUILD-20. Implemented: BUILD-16's `builder` role
-prerequisite (slice 2, hgl-ai#775).
+prerequisite (slice 2, hgl-ai#775); BUILD-19 on the local executor (slice 5, hgl-ai#778):
+the launcher (`exec/launch.rs`), records, scope, slice and session containers, the
+replaceable roots (`jobs.<n>`, `clone.<n>`, `fetch.<n>`, `toolchain.<n>`,
+`stepcache.<n>`, `sources.<n>`, build slots), a session lane's own rustup home
+provisioned at its start (copied from the host's installed default where it has one),
+the takeover before cleanup. Not yet: the remote (hgl-ai#779).
 
 **What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
 serving process (BUILD-6). A job moved to another builder is fenced by its delivery
@@ -1289,9 +1340,11 @@ as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
-APT verifies package sources with Ubuntu archive keys. A snapshot probe retries
-with backoff before bounded attempts against Azure, archive and ports mirrors.
-Mirrors may have different contents, but every attempt uses the same exact package pins.
+Its per-architecture apt plans lock every package and version selected for each
+install stage, including transitive dependencies. APT verifies package sources
+with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
+attempts against Azure, archive and ports mirrors. Mirrors may have different
+contents, but a dry run must match the locked plan exactly before installation.
 The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.

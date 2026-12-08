@@ -164,6 +164,9 @@ impl Hub {
         cfg.paths.data_dir = dir.0.join("data").display().to_string();
         cfg.github.clone_url = format!("{}/remotes/{{repo}}.git", dir.0.display());
         cfg.builder.toolchains = vec!["git".into()];
+        // The hub's builder builds no Rust: a macOS session lane seeds no toolchain
+        // (hgl-ai#778).
+        cfg.builder.rust = false;
         cfg.save(&config).unwrap();
         Some(Hub {
             _nats: nats,
@@ -751,10 +754,13 @@ fn builder_runs_a_remote_build_through_the_hub() {
         .expect("the replacement cold build ran");
     assert_eq!(run.slot, Some(hgl_ai_proto::build::SlotUse::Cold));
 
-    // Cleanup is part of done: no checkout left, the clone kept.
+    // Cleanup is part of done: no checkout left, the clone kept, in the lane's
+    // generation of roots (BUILD-19).
     let work = hub.dir.0.join("work/builder");
-    assert!(!work.join("jobs").join(&id).exists());
-    assert!(work.join("clones/demo/HEAD").is_file());
+    let generation = std::fs::read_to_string(work.join("generation"))
+        .map_or_else(|_| "1".to_owned(), |n| n.trim().to_owned());
+    assert!(!work.join(format!("jobs.{generation}")).join(&id).exists());
+    assert!(work.join(format!("clone.{generation}/demo/HEAD")).is_file());
 
     // The run is on the hub; the text summary is bounded.
     let o = hub.run(&["build", "status", &id]);
@@ -1073,6 +1079,208 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
 }
 
+/// B2b's opt-in path: a dirty task snapshot goes only to its own host builder, returns an
+/// id without waiting, and ends with a task-addressed receipt after the bundle is consumed.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
+    let Some(hub) = Hub::start("worktree-submit") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.builder.worktree = true;
+    cfg.save(&hub.config).unwrap();
+
+    let remotes = hub.dir.0.join("remotes");
+    std::fs::create_dir_all(&remotes).unwrap();
+    git(
+        &remotes,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let src = hub.dir.0.join("seat");
+    git(
+        &hub.dir.0,
+        &[
+            "clone",
+            "--quiet",
+            &remotes.join("demo.git").display().to_string(),
+            "seat",
+        ],
+    );
+    std::fs::write(src.join("tracked"), "committed\n").unwrap();
+    git(&src, &["add", "tracked"]);
+    git(&src, &["commit", "--quiet", "-m", "initial"]);
+    git(&src, &["push", "--quiet", "origin", "main"]);
+    let pushed = git(&src, &["rev-parse", "HEAD"]);
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'snapshot'\nrun = 'test \"$(cat tracked)\" = dirty && test -f untracked'\n[[step]]\nname = 'pushed'\nrun = 'true'\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", &recipe.display().to_string()]);
+    assert!(o.status.success(), "{}", text(&o));
+    let _builder = Proc(
+        hub.cmd(&["builder", "run"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(hub.dir.0.join("builder.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let o = hub.run(&["--json", "builder", "list"]);
+        let ready = String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<BuilderRecord>(line).ok())
+            .any(|b| b.label == "lab1" && b.ready());
+        if ready {
+            break;
+        }
+        assert!(Instant::now() < deadline, "builder not ready");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let task = hub.dir.0.join("work/w1/demo-7");
+    std::fs::create_dir_all(&task).unwrap();
+    hgl_ai_tree::write_task(
+        &task,
+        &hgl_ai_tree::TaskFile {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            repo: "demo".into(),
+            issue: 7,
+            review: false,
+            head: None,
+            branch: Some("task".into()),
+            base: "origin/main".into(),
+            main: Some(pushed.clone()),
+            start: pushed.clone(),
+            created_at: "20261207T000000Z".into(),
+            conflicts: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            handoff_seq: None,
+            assign_done_seq: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            local_branch: None,
+        },
+    )
+    .unwrap();
+    std::fs::write(src.join("tracked"), "dirty\n").unwrap();
+    std::fs::write(src.join("untracked"), "snapshot me\n").unwrap();
+    let refs = git(&src, &["for-each-ref"]);
+    let index = std::fs::read(src.join(".git/index")).unwrap();
+
+    let o = hub
+        .cmd(&[
+            "--json", "build", "run", "demo", "--steps", "snapshot", "--dir",
+        ])
+        .arg(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-1")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let submitted: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(submitted["builder"], "lab1");
+    assert_eq!(submitted["worktree"], true);
+    let snapshot = submitted["head"].as_str().unwrap();
+    assert_ne!(snapshot, pushed);
+    let id = submitted["id"].as_str().unwrap();
+    assert!(git(&src, &["branch", "--contains", snapshot]).is_empty());
+    assert_eq!(git(&src, &["rev-parse", "HEAD"]), pushed);
+    assert_eq!(git(&src, &["for-each-ref"]), refs);
+    assert_eq!(std::fs::read(src.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        std::fs::read_to_string(src.join("tracked")).unwrap(),
+        "dirty\n"
+    );
+    assert!(src.join("untracked").is_file());
+
+    let o = hub.run(&["--json", "build", "wait", id, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["worktree"], true);
+    assert_eq!(summary["head"], snapshot);
+    let staged = hub
+        .dir
+        .0
+        .join("work/snapshots")
+        .join(format!("{id}.bundle"));
+    assert!(
+        !staged.exists(),
+        "snapshot {} remains; request:\n{}\nbuilder log:\n{}",
+        staged.display(),
+        std::fs::read_to_string(
+            hub.dir
+                .0
+                .join("work/builder/logs/lab1")
+                .join(id)
+                .join("request.json")
+        )
+        .unwrap_or_default(),
+        std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+    );
+
+    // A pushed --platform request in a turn uses the same non-waiting session receipt flow.
+    let o = hub
+        .cmd(&[
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--platform",
+            platform(),
+            "--head",
+            &pushed,
+            "--steps",
+            "pushed",
+        ])
+        .current_dir(&src)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-2")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let submitted: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(submitted["builder"], "lab1");
+    assert!(submitted.get("status").is_none(), "not a waited summary");
+    let second = submitted["id"].as_str().unwrap();
+    let o = hub.run(&["--json", "build", "wait", second, "--timeout", "60s"]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
+    let bus = runtime.block_on(async {
+        hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
+            .await
+            .unwrap()
+    });
+    let notes = runtime
+        .block_on(bus.read_notes(
+            &[hgl_ai_proto::Seat::new("w1").unwrap()],
+            1,
+            10,
+            Duration::ZERO,
+        ))
+        .unwrap();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    for note in notes {
+        let note = note.note;
+        assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
+        assert_eq!(note.issue, 7);
+        assert_eq!(note.repo.as_deref(), Some("demo"));
+        assert_eq!(note.sender.as_str(), "builder-lab1");
+    }
+}
+
 /// Carbon's finding 7 on #12: a detached build inside an agent turn would end with the
 /// turn (its slice and marker are the turn's), so it is refused with the way that
 /// outlives the turn.
@@ -1111,11 +1319,13 @@ fn detach_inside_a_turn_is_refused() {
     assert!(!logs.exists(), "nothing started");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn turn_term_stops_a_local_build_without_a_failure_verdict() {
     turn_term_build(false, false, None);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn turn_term_preserves_an_earlier_failure() {
     turn_term_build(true, false, None);
@@ -1127,7 +1337,7 @@ fn turn_sigint_then_term_stops_a_local_build() {
     turn_term_build(false, true, None);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
 #[test]
 fn turn_term_preserves_an_earlier_failure_under_contention() {
     let size = std::mem::size_of::<libc::cpu_set_t>();
@@ -1158,6 +1368,7 @@ fn turn_term_preserves_an_earlier_failure_under_contention() {
     });
 }
 
+#[cfg(feature = "integration-tests")]
 fn turn_term_build(
     earlier_failure: bool,
     interrupt_first: bool,
@@ -1482,6 +1693,9 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
     let mut fixture = String::from("repo = 'demo'\n");
     for step in recipe.steps {
         fixture.push_str(&format!("[[step]]\nname = '{}'\nrun = 'true'\n", step.name));
+        if let Some(on) = step.on {
+            fixture.push_str(&format!("on = {}\n", serde_json::to_string(&on).unwrap()));
+        }
         if let Some(paths) = step.paths {
             fixture.push_str(&format!(
                 "paths = {}\n",
@@ -1538,18 +1752,21 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
-        // The release package follows the binary's inputs: a crate change builds it and
-        // a docs-only change skips it (hgl-ai#1109).
+        // On a PR build, package-x86_64-unknown-linux-musl is skipped as main/release only
+        // even when crate sources changed (hgl-ai#1385).
         let package = steps
             .iter()
             .find(|s| s["name"] == "package-x86_64-unknown-linux-musl")
             .unwrap();
-        let expected = if path == "crates/demo/src/lib.rs" {
-            "pass"
-        } else {
-            "skipped"
-        };
-        assert_eq!(package["status"], expected, "{path} package step");
+        assert_eq!(package["status"], "skipped", "{path} package step");
+        assert!(
+            package.get("selection").is_none(),
+            "{path} package selection should stay omitted for older readers: {package}"
+        );
+        assert_eq!(
+            package["trigger_skip"], "main-release-only",
+            "{path} package trigger_skip"
+        );
         let guard = steps
             .iter()
             .find(|s| s["name"] == "deployment-literals")
@@ -1563,6 +1780,32 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             );
         }
     }
+
+    // A main build runs package-x86_64-unknown-linux-musl as well as all other steps.
+    let main_out = hgl_ai()
+        .args(["--json", "build", "run", "demo", "--recipe"])
+        .arg(&file)
+        .arg("--build-dir")
+        .arg(dir.0.join("build"))
+        .arg("--log-dir")
+        .arg(dir.0.join("logs"))
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF", "refs/heads/main")
+        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .current_dir(&src)
+        .output()
+        .unwrap();
+    assert!(main_out.status.success(), "{}", text(&main_out));
+    let main_summary: serde_json::Value = serde_json::from_slice(&main_out.stdout).unwrap();
+    let main_steps = main_summary["steps"].as_array().unwrap();
+    let package = main_steps
+        .iter()
+        .find(|s| s["name"] == "package-x86_64-unknown-linux-musl")
+        .unwrap();
+    assert_eq!(package["status"], "pass", "main build runs musl package");
+    assert_eq!(package["selection"], "full");
 }
 
 #[test]
@@ -1853,6 +2096,98 @@ fn missing_detached_status_reports_dead_process() {
         "{}",
         text(&o)
     );
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_task_builds_initialize_missing_pinned_submodules() {
+    let dir = Scratch::new("pinned-submodules");
+    let seed = dir.0.join("seed");
+    std::fs::create_dir(&seed).unwrap();
+    git(&seed, &["init", "--quiet"]);
+    for (name, file, module) in [
+        ("core", "hgl/core/calendar.hgl", "spec/hgl_core"),
+        ("spec", "hgl/spec/syntax.hgl", "spec/hgl_spec"),
+    ] {
+        let pinned = dir.0.join(format!("pinned-{name}"));
+        std::fs::create_dir(&pinned).unwrap();
+        git(&pinned, &["init", "--quiet"]);
+        let source = pinned.join(file);
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(source, "pinned\n").unwrap();
+        git(&pinned, &["add", "."]);
+        git(&pinned, &["commit", "--quiet", "-m", "pinned sources"]);
+        git(
+            &seed,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--quiet",
+                pinned.to_str().unwrap(),
+                module,
+            ],
+        );
+    }
+    git(&seed, &["commit", "--quiet", "-m", "pin Core and Spec"]);
+
+    let task = dir.0.join("task");
+    std::fs::create_dir(&task).unwrap();
+    git(
+        &task,
+        &[
+            "clone",
+            "--quiet",
+            "--no-recurse-submodules",
+            seed.to_str().unwrap(),
+            "src",
+        ],
+    );
+    let src = task.join("src");
+    let status = git(&src, &["submodule", "status"]);
+    assert_eq!(
+        status.lines().filter(|line| line.starts_with('-')).count(),
+        2
+    );
+    assert!(!src.join("spec/hgl_core/hgl/core/calendar.hgl").exists());
+    assert!(!src.join("spec/hgl_spec/hgl/spec/syntax.hgl").exists());
+
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "seed"
+[[step]]
+name = "clippy"
+run = """
+grep -qx pinned spec/hgl_core/hgl/core/calendar.hgl &&
+grep -qx pinned spec/hgl_spec/hgl/spec/syntax.hgl
+"""
+"#,
+    )
+    .unwrap();
+    let gitconfig = dir.0.join("gitconfig");
+    std::fs::write(&gitconfig, "[protocol \"file\"]\nallow = always\n").unwrap();
+    let run = || {
+        hgl_ai()
+            .args(["--json", "build", "run", "seed", "--recipe"])
+            .arg(&recipe)
+            .current_dir(&src)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("HGL_AI_TURN")
+            .output()
+            .unwrap()
+    };
+
+    let fresh = run();
+    assert!(fresh.status.success(), "{}", text(&fresh));
+    assert!(src.join("spec/hgl_core/hgl/core/calendar.hgl").is_file());
+    assert!(src.join("spec/hgl_spec/hgl/spec/syntax.hgl").is_file());
+    let initialized = run();
+    assert!(initialized.status.success(), "{}", text(&initialized));
 }
 
 #[cfg(feature = "integration-tests")]
@@ -2376,6 +2711,9 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     let token = run.grant(&dir.join("hub.token"), false).unwrap();
     run.set_env("HGL_AI_HUB_CREDENTIAL", token);
     run.set_env("CARGO_HOME", cache.join("cargo"));
+    let snapshots = dir.join("work/snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    run.grant(&snapshots, true).unwrap();
     let mut cmd = run
         .command(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
         .unwrap();
@@ -2406,23 +2744,48 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(s["status"], "pass");
     assert_eq!(s["requester"], "w1");
+
+    // The B2b snapshot root is outside the task directory and clone. The same seat profile
+    // permits its write once the bridge grants the provisioned directory.
+    let o = run
+        .command(Path::new("/bin/sh"))
+        .unwrap()
+        .args(["-c", "printf snapshot > \"$HGL_AI_SNAPSHOT_ROOT/probe\""])
+        .env("HGL_AI_SNAPSHOT_ROOT", &snapshots)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_to_string(snapshots.join("probe")).unwrap(),
+        "snapshot"
+    );
 }
 
 #[test]
 fn build_watch_wrapper_omits_a_blank_watermark() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let scratch = Scratch::new("watch-watermark");
     let data = scratch.0.join("hgl-ai");
     std::fs::create_dir(&data).unwrap();
     let bin = scratch.0.join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let stub = bin.join("hgl-ai");
-    std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut paths = vec![bin];
-    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let path = std::env::join_paths(paths).unwrap();
-    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/hgl-buildwatch");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stub_src = manifest_dir.join("tests/build_cli/hgl-ai-stub");
+    // Symlink a tracked, pre-existing stub and only `cat` into `bin`, then keep
+    // `PATH` restricted to `bin`: writing a fresh `#!` stub inside a multi-threaded
+    // test process lets concurrent `fork()`/`spawn()` calls inherit its write fd and
+    // fail `execve` with `ETXTBSY`, causing `dash` to fall through `PATH` to a real
+    // `hgl-ai`.
+    symlink(&stub_src, bin.join("hgl-ai")).unwrap();
+    let cat = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("cat"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .expect("executable cat on PATH");
+    symlink(&cat, bin.join("cat")).unwrap();
+    let wrapper = manifest_dir.join("../../packaging/hgl-buildwatch");
     for (contents, expected) in [
         (None, "build\nwatch\n"),
         (Some(""), "build\nwatch\n"),
@@ -2438,11 +2801,16 @@ fn build_watch_wrapper_omits_a_blank_watermark() {
         }
         let output = Command::new(&wrapper)
             .env("XDG_DATA_HOME", &scratch.0)
-            .env("PATH", &path)
+            .env("PATH", &bin)
             .output()
             .unwrap();
-        assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{}",
+            text(&output)
+        );
     }
 }
 
@@ -2550,4 +2918,410 @@ fn a_sighup_hands_the_builder_over_to_its_ready_replacement() {
     until("the replacement stops", "incoming.log", &mut || {
         incoming.0.try_wait().unwrap().is_some()
     });
+}
+
+#[cfg(feature = "integration-tests")]
+mod recipe_activation_and_drift {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    type RouteMap = BTreeMap<String, (u16, String, Vec<(String, String)>)>;
+
+    struct LoopbackForge {
+        routes: Arc<Mutex<RouteMap>>,
+        port: u16,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for LoopbackForge {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl LoopbackForge {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let routes = Arc::new(Mutex::new(RouteMap::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let routes_bg = Arc::clone(&routes);
+            let stop_bg = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, body, headers) = routes_bg
+                        .lock()
+                        .unwrap()
+                        .get(path)
+                        .cloned()
+                        .unwrap_or_else(|| (404, "{}".into(), Vec::new()));
+                    let reason = match status {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Internal Server Error",
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    for (k, v) in headers {
+                        resp.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&body);
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            Self {
+                routes,
+                port,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn set(&self, path: &str, status: u16, body: impl Into<String>) {
+            self.routes
+                .lock()
+                .unwrap()
+                .insert(path.into(), (status, body.into(), Vec::new()));
+        }
+
+        fn clear(&self) {
+            self.routes.lock().unwrap().clear();
+        }
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TBL[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn file_json(blob_sha: &str, text: &str) -> String {
+        serde_json::json!({
+            "type": "file",
+            "encoding": "base64",
+            "sha": blob_sha,
+            "content": base64_encode(text.as_bytes()),
+        })
+        .to_string()
+    }
+
+    fn configure_forge(hub: &Hub, port: u16) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let token = hub.dir.0.join("forge.token");
+        std::fs::write(&token, "fixture-token\n").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        let base = format!("http://127.0.0.1:{port}/forge");
+        cfg.github.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+        cfg.github.owner = "owner".into();
+        cfg.github.clone_url = format!("{base}/{{owner}}/{{repo}}.git");
+        cfg.github.legacy_presence = Default::default();
+        cfg.github
+            .profile_tokens
+            .insert("local".into(), token.display().to_string());
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("local".into()),
+            profiles: BTreeMap::from([(
+                "local".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "owner".into(),
+                    web_base: base.clone(),
+                    api_base: format!("{base}/api/v1"),
+                    clone_url: format!("{base}/{{owner}}/{{repo}}.git"),
+                },
+            )]),
+            ..Default::default()
+        });
+        cfg.save(&hub.config).unwrap();
+    }
+
+    #[test]
+    fn build_recipe_check_and_activate_cli_and_json() {
+        let Some(hub) = Hub::start("recipe-check-activate") else {
+            return;
+        };
+        let o = hub.run(&["init"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let forge = LoopbackForge::start();
+        configure_forge(&hub, forge.port);
+
+        let alpha_v1 = "repo = \"alpha\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
+        let beta_v1 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
+        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\n";
+        let alpha_override = "repo = \"alpha\"\n[[step]]\nname = \"override\"\nrun = \"true\"\n";
+
+        let alpha_file = hub.dir.0.join("alpha.toml");
+        let beta_file = hub.dir.0.join("beta.toml");
+        std::fs::write(&alpha_file, alpha_override).unwrap();
+        std::fs::write(&beta_file, beta_v1).unwrap();
+        let o = hub.run(&["build", "recipe", "import", alpha_file.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = hub.run(&["build", "recipe", "import", beta_file.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let parent_sha = "1".repeat(40);
+        let merge_sha = "2222222233333333444444445555555566666666";
+        let unchanged_sha = "3333333344444444555555556666666677777777";
+        let blob_a = "a".repeat(40);
+        let blob_b1 = "b".repeat(40);
+        let blob_b2 = "c".repeat(40);
+
+        // Initial main matches active recipes (alpha matches override on main too for clean check).
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{parent_sha}"}}}}"#),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_override),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={parent_sha}"
+            ),
+            200,
+            file_json(&blob_b1, beta_v1),
+        );
+
+        let o = hub.run(&["--json", "build", "recipe", "check"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], parent_sha);
+
+        // Now hgl-ai main moves to merge_sha where beta changed to beta_v2, alpha unchanged.
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{merge_sha}"}}}}"#),
+        );
+        let beta_main_sha = "9".repeat(40);
+        forge.set(
+            "/forge/api/v1/repos/owner/beta/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
+        );
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{merge_sha}?stat=false&verification=false&files=false"),
+            200,
+            format!(r#"{{"sha":"{merge_sha}","parents":[{{"sha":"{parent_sha}"}}]}}"#),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={merge_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_v1),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={parent_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_v1),
+        );
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={merge_sha}"),
+            200,
+            file_json(&blob_b2, beta_v2),
+        );
+
+        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(out.contains("recipe.beta"), "{out}");
+        assert!(out.contains("hgl-ai main (22222222)"), "{out}");
+
+        let o = hub.run(&["--json", "build", "recipe", "check", "beta"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        let parsed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["recipes"][0]["status"], "different");
+        assert_eq!(parsed["recipes"][0]["sources"][0]["head"], merge_sha);
+
+        // Activate changed recipes from merge_sha: imports only beta, leaves alpha override untouched.
+        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        assert!(o.status.success(), "{}", text(&o));
+        let act_out = String::from_utf8_lossy(&o.stdout);
+        assert!(act_out.contains("recipe.beta revision "), "{act_out}");
+        assert!(act_out.contains("22222222"), "{act_out}");
+        assert!(!act_out.contains("recipe.alpha"), "{act_out}");
+
+        // Beta now matches on main; alpha still holds its override.
+        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = hub.run(&["build", "recipe", "show", "alpha"]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), alpha_override);
+
+        // Unchanged merge reports unchanged.
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/git/commits/{unchanged_sha}?stat=false&verification=false&files=false"),
+            200,
+            format!(r#"{{"sha":"{unchanged_sha}","parents":[{{"sha":"{merge_sha}"}}]}}"#),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/alpha.toml?ref={unchanged_sha}"
+            ),
+            200,
+            file_json(&blob_a, alpha_v1),
+        );
+        forge.set(
+            &format!(
+                "/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={unchanged_sha}"
+            ),
+            200,
+            file_json(&blob_b2, beta_v2),
+        );
+        let o = hub.run(&["build", "recipe", "activate", "hgl-ai", unchanged_sha]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stdout).starts_with("unchanged"),
+            "{}",
+            text(&o)
+        );
+
+        // Unreadable forge never leaks reply body.
+        forge.clear();
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            500,
+            "secret-in-forge-body",
+        );
+        let o = hub.run(&["build", "recipe", "check", "beta"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+        assert!(!text(&o).contains("secret-in-forge-body"), "{}", text(&o));
+    }
+
+    #[test]
+    fn build_run_emits_stderr_drift_warning_and_fails_open_when_forge_unreachable() {
+        let Some(hub) = Hub::start("build-run-drift") else {
+            return;
+        };
+        let o = hub.run(&["init"]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let src = hub.dir.0.join("beta-src");
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init", "-b", "main"]);
+        std::fs::write(src.join("README.md"), "hi\n").unwrap();
+        git(&src, &["add", "README.md"]);
+        git(&src, &["commit", "-m", "init"]);
+
+        let active_recipe = "repo = \"beta\"\n[[step]]\nname = \"ok\"\nrun = \"true\"\n";
+        let main_recipe = "repo = \"beta\"\n[[step]]\nname = \"ok\"\nrun = \"echo drifted\"\n";
+        let recipe_file = hub.dir.0.join("beta.toml");
+        std::fs::write(&recipe_file, active_recipe).unwrap();
+        let o = hub.run(&["build", "recipe", "import", recipe_file.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+
+        let forge = LoopbackForge::start();
+        configure_forge(&hub, forge.port);
+        let main_sha = "4444444455555555666666667777777788888888";
+        forge.set(
+            "/forge/api/v1/repos/owner/hgl-ai/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{main_sha}"}}}}"#),
+        );
+        let beta_main_sha = "9".repeat(40);
+        forge.set(
+            "/forge/api/v1/repos/owner/beta/branches/main",
+            200,
+            format!(r#"{{"name":"main","commit":{{"id":"{beta_main_sha}"}}}}"#),
+        );
+        forge.set(
+            &format!("/forge/api/v1/repos/owner/hgl-ai/contents/recipes/beta.toml?ref={main_sha}"),
+            200,
+            file_json(&"d".repeat(40), main_recipe),
+        );
+
+        let o = hub.run(&[
+            "--json",
+            "build",
+            "run",
+            "beta",
+            "--dir",
+            src.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{}", text(&o));
+        let summary: serde_json::Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("json stdout polluted ({e}): {}", text(&o)));
+        assert_eq!(summary["status"], "pass");
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            stderr.contains("recipe.beta")
+                && stderr.contains("differs")
+                && stderr.contains("hgl-ai main (44444444)"),
+            "expected drift warning on stderr: {}",
+            text(&o)
+        );
+
+        // Fail-open when forge is unreachable: build still passes cleanly.
+        drop(forge);
+        let o = hub.run(&[
+            "--json",
+            "build",
+            "run",
+            "beta",
+            "--dir",
+            src.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{}", text(&o));
+        let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(summary["status"], "pass");
+        assert!(
+            !String::from_utf8_lossy(&o.stderr).contains("differs"),
+            "{}",
+            text(&o)
+        );
+    }
 }

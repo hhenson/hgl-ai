@@ -106,6 +106,8 @@ struct Opts {
     verdict_write_denial: Option<String>,
     /// The pull requests "GitHub" reports merged or closed; the rest are open.
     ended: Option<Vec<u64>>,
+    /// The rig's builder builds Rust: a macOS session lane provisions its rustup home.
+    rust: bool,
 }
 
 fn fake_ssh() -> PathBuf {
@@ -216,6 +218,9 @@ impl Rig {
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
         cfg.builder.toolchains = vec!["git".into()];
+        // Most of the rig's jobs build no Rust: a macOS session lane seeds no toolchain for
+        // them (hgl-ai#778).
+        cfg.builder.rust = o.rust;
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -638,7 +643,13 @@ async fn a_change_keeps_its_slot_and_two_changes_never_share_one() {
         eprintln!("skipped: Cargo 1.91 is needed for separate build and target dirs");
         return;
     }
-    let Some(r) = Rig::start().await else {
+    // Its steps build Rust: the lane provisions its own rustup home.
+    let Some(r) = Rig::start_with(Opts {
+        rust: true,
+        ..Opts::default()
+    })
+    .await
+    else {
         return;
     };
     // A workspace: `app` uses `leaf` and a vendored registry crate; `other` is apart.
@@ -851,7 +862,11 @@ time = "30s"
         }
     });
     watchdog.await.expect("the builder record lists both slots");
-    let jobs = r.root.join("work/builder/jobs");
+    // The lane's job directories are its generation's (BUILD-19).
+    let builder = r.root.join("work/builder");
+    let generation = std::fs::read_to_string(builder.join("generation"))
+        .map_or_else(|_| "1".to_owned(), |n| n.trim().to_owned());
+    let jobs = builder.join(format!("jobs.{generation}"));
     assert!(
         std::fs::read_dir(jobs).is_ok_and(|mut entries| entries.next().is_none()),
         "slot-backed jobs never used jobs/, and the explicit cold job was cleaned up"
@@ -1398,6 +1413,81 @@ time = "2m"
         VerdictValue::parse(&kept.unwrap()).unwrap().id.as_ref(),
         Some(&by_path.id)
     );
+    r.stop().await;
+}
+
+/// hgl-ai#1385: a step with `on = ["main", "release"]` is skipped as main/release only on
+/// PR gate builds (including `full = true`), while a full PR gate build still records
+/// `scope=full`, and a main build (no PR head/base/verdict) selects and runs the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pr_gate_builds_skip_main_release_only_steps_while_main_runs_them() {
+    use hgl_ai_proto::build::{
+        StepSelection, StepStatus, TriggerSkip, VerdictValue, VerdictWord, full_verdict_key,
+        new_build_id,
+    };
+
+    let Some(r) = Rig::start().await else { return };
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "test -f f.txt"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "package-musl"
+run = "test -f f.txt"
+on = ["main", "release"]
+paths = ["f.txt"]
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let rev = recipe_rev(&r).await;
+
+    // Ordinary PR gate build (even though paths = ["f.txt"] matches): skipped as main/release only.
+    let pr = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    send_pr(&r, &pr).await;
+    let s = r.receipt(&pr.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
+    assert_eq!(musl.status, StepStatus::Skipped);
+    assert_eq!(musl.selection, None);
+    assert_eq!(musl.trigger_skip, Some(TriggerSkip::MainReleaseOnly));
+    assert!(hgl_ai_build::summary::render(&s).contains("(main/release only)"));
+
+    // Full PR gate build: still skips package-musl, while recording scope=full.
+    let mut full_pr = gate_job(&r, &new_build_id(), &r.heads[1], mine());
+    full_pr.full = true;
+    send_pr(&r, &full_pr).await;
+    let s = r.receipt(&full_pr.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
+    assert_eq!(musl.status, StepStatus::Skipped);
+    assert_eq!(musl.selection, None);
+    assert_eq!(musl.trigger_skip, Some(TriggerSkip::MainReleaseOnly));
+    assert!(
+        s.ran_full(),
+        "main/release-only skip does not void full PR scope"
+    );
+    let key = full_verdict_key("demo", 7, mine(), &r.heads[1], &r.heads[0], rev);
+    let text = r.bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let v = VerdictValue::parse(&text).unwrap();
+    assert_eq!(v.word, VerdictWord::Pass, "{text}");
+    assert!(v.full, "expected scope=full on full PR verdict: {text}");
+
+    // Main build (no PR issue, no base, no verdict): runs package-musl.
+    let mut main_job = r.job(&new_build_id(), &r.heads[0]);
+    main_job.issue = 0;
+    main_job.base = None;
+    main_job.verdict = None;
+    r.send(&main_job).await;
+    let s = r.receipt(&main_job.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    let musl = s.steps.iter().find(|x| x.name == "package-musl").unwrap();
+    assert_eq!(musl.status, StepStatus::Pass);
+    assert_eq!(musl.selection, Some(StepSelection::Full));
+
     r.stop().await;
 }
 
@@ -2231,7 +2321,9 @@ async fn a_lost_lease_ends_the_service_with_an_error() {
     let Some(mut r) = Rig::start().await else {
         return;
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // A watchdog: a macOS session lane provisions its rustup home before its first record
+    // (BUILD-19).
+    let deadline = Instant::now() + Duration::from_secs(120);
     let held = loop {
         if let Some(h) = r.bus.lock_get("builder.lab1").await.unwrap()
             && r.bus
@@ -2626,8 +2718,10 @@ time = "2m"
             .and_then(|b| std::fs::read_to_string(b.join("trace")).ok())
             .unwrap_or_default()
     };
+    // A watchdog: the first word waits for a lane's start, which on a macOS session lane
+    // provisions its rustup home (BUILD-19).
     let wait = async |word: &str| {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             while !trace().contains(word) {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }

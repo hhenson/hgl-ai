@@ -140,6 +140,34 @@ pub const OWNER_NOTES_PREFIX: &str = "hgl.notes.owner";
 /// Screen replies and digests (PROTO-20).
 pub const SCREEN_NOTES_PREFIX: &str = "hgl.notes.screen";
 
+/// Builder execution receipts and refusal alerts (`hgl.notes.builder.<seat>`, hgl-ai#1362).
+pub const BUILDER_NOTES_PREFIX: &str = "hgl.notes.builder";
+
+/// Coordinator build-recovery notices (`hgl.notes.build-recovery.<seat>`, hgl-ai#1362).
+pub const BUILD_RECOVERY_NOTES_PREFIX: &str = "hgl.notes.build-recovery";
+
+/// Whether `subject` is `hgl.notes.builder.<seat>` for a single valid seat token.
+pub fn is_builder_note_subject(subject: &str) -> bool {
+    subject
+        .strip_prefix(BUILDER_NOTES_PREFIX)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|seat| !seat.contains('.') && crate::Seat::new(seat).is_ok())
+}
+
+/// Whether `subject` is `hgl.notes.build-recovery.<seat>` for a single valid seat token.
+pub fn is_build_recovery_note_subject(subject: &str) -> bool {
+    subject
+        .strip_prefix(BUILD_RECOVERY_NOTES_PREFIX)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(|seat| !seat.contains('.') && crate::Seat::new(seat).is_ok())
+}
+
+/// Whether `subject` is one of the two protected build service note subjects
+/// (`hgl.notes.builder.<seat>` or `hgl.notes.build-recovery.<seat>`).
+pub fn is_protected_build_subject(subject: &str) -> bool {
+    is_builder_note_subject(subject) || is_build_recovery_note_subject(subject)
+}
+
 /// The screen's sender name and intake address.
 pub const SCREEN: &str = "screen";
 pub const PRECHECK: &str = "precheck";

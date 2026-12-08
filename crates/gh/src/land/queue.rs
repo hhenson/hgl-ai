@@ -161,7 +161,7 @@ pub fn fold(
     operator: &Seat,
 ) -> Vec<LandAsk> {
     let mut open: BTreeMap<(String, u64), LandAsk> = BTreeMap::new();
-    for StreamNote { seq, note } in notes {
+    for StreamNote { seq, note, .. } in notes {
         if let Some((repo, pr, head)) = landed(&note, controller) {
             if open
                 .get(&(repo.clone(), pr))
@@ -357,7 +357,7 @@ mod tests {
         note.created_at = format!("20261206T0000{seq:02}Z");
         note.repo = Some("Alpha".into());
         note.issue = 7;
-        StreamNote { seq, note }
+        StreamNote::new(seq, note)
     }
 
     fn ask_note(seq: u64, head: &str) -> StreamNote {

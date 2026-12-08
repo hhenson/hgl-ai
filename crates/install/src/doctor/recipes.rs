@@ -6,26 +6,106 @@ use std::pin::Pin;
 
 use hgl_ai_bus::MAX_VALUE_BYTES;
 use hgl_ai_config::Config;
+use serde::Serialize;
 
 use super::Check;
-use crate::hub::Hub;
+use crate::hub::{ActiveRecipe, Hub};
 
-/// A file's content on `main`: `Ok(None)` when there is none there.
-pub type MainFile<'a> = Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>>;
+/// A file read from `main` at its resolved commit head (`content: None` when absent there).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainBlob {
+    pub head: String,
+    pub content: Option<Vec<u8>>,
+}
+
+/// A file's content on `main` at its resolved commit head: `content: None` when absent there.
+pub type MainFile<'a> = Pin<Box<dyn Future<Output = Result<MainBlob, String>> + Send + 'a>>;
 
 /// Reads a file on a repository's `main` through the forge port, which the provider serves
 /// (CRATE-1): `doctor` names no forge, owner or provider. The `hgl-ai` binary supplies it.
 pub trait ForgeFiles: Send + Sync {
-    /// `path` on `main` of `repo`, from the forge `cfg` resolves `repo` to; `Ok(None)` when
-    /// `main` has no such file. An error is short and carries no reply text.
+    /// `path` on `main` of `repo` at its resolved commit head, from the forge `cfg` resolves
+    /// `repo` to; `content: None` when `main` has no such file. An error is short and carries
+    /// no reply text.
     fn main_file<'a>(&'a self, cfg: &'a Config, repo: &'a str, path: &'a str) -> MainFile<'a>;
 }
 
-enum SourceRead {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeStatus {
     Match,
     Different,
     Missing,
     Unreadable,
+    Unconfigured,
+    InvalidName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecipeSourceOutcome {
+    Match,
+    Different,
+    Missing,
+    Unreadable,
+    Unconfigured,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecipeSourceCheck {
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    pub outcome: RecipeSourceOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecipeCheck {
+    pub repo: String,
+    pub revision: u64,
+    pub path: String,
+    pub status: RecipeStatus,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+    pub sources: Vec<RecipeSourceCheck>,
+}
+
+impl RecipeCheck {
+    pub fn into_doctor_check(&self) -> Check {
+        match self.status {
+            RecipeStatus::InvalidName => Check::fail(
+                "recipe on main",
+                self.detail.clone(),
+                self.fix.clone().unwrap_or_default(),
+            ),
+            RecipeStatus::Match => Check::ok(format!("recipe {}", self.repo), self.detail.clone()),
+            RecipeStatus::Different | RecipeStatus::Missing => Check::fail(
+                format!("recipe {}", self.repo),
+                self.detail.clone(),
+                self.fix.clone().unwrap_or_default(),
+            ),
+            RecipeStatus::Unreadable | RecipeStatus::Unconfigured => Check::warn(
+                format!("recipe {}", self.repo),
+                self.detail.clone(),
+                self.fix.clone().unwrap_or_default(),
+            ),
+        }
+    }
+}
+
+fn short_sha(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
+}
+
+fn format_source_heads<'a>(sources: impl Iterator<Item = &'a RecipeSourceCheck>) -> String {
+    sources
+        .map(|s| match s.head.as_deref().filter(|h| !h.is_empty()) {
+            Some(h) => format!("{} main ({})", s.source, short_sha(h)),
+            None => format!("{} main", s.source),
+        })
+        .collect::<Vec<_>>()
+        .join(" or ")
 }
 
 async fn read_source(
@@ -34,14 +114,167 @@ async fn read_source(
     source: &str,
     path: &str,
     active: &[u8],
-) -> SourceRead {
+) -> RecipeSourceCheck {
     match files.main_file(cfg, source, path).await {
         // Active recipes are at most MAX_VALUE_BYTES: a longer file is not one.
-        Ok(Some(content)) if content.len() > MAX_VALUE_BYTES => SourceRead::Different,
-        Ok(Some(content)) if content == active => SourceRead::Match,
-        Ok(Some(_)) => SourceRead::Different,
-        Ok(None) => SourceRead::Missing,
-        Err(_) => SourceRead::Unreadable,
+        Ok(blob) => {
+            let outcome = match blob.content {
+                Some(content) if content.len() > MAX_VALUE_BYTES => RecipeSourceOutcome::Different,
+                Some(content) if content == active => RecipeSourceOutcome::Match,
+                Some(_) => RecipeSourceOutcome::Different,
+                None => RecipeSourceOutcome::Missing,
+            };
+            RecipeSourceCheck {
+                source: source.into(),
+                head: Some(blob.head),
+                outcome,
+            }
+        }
+        Err(_) => RecipeSourceCheck {
+            source: source.into(),
+            head: None,
+            outcome: RecipeSourceOutcome::Unreadable,
+        },
+    }
+}
+
+/// Compare one active hub recipe against `recipes/<repo>.toml` on `main` of `hgl-ai` and
+/// the owning repository, pinned at each source's resolved `main` commit head.
+pub async fn check_active_recipe(
+    cfg: &Config,
+    recipe: &ActiveRecipe,
+    files: &dyn ForgeFiles,
+) -> RecipeCheck {
+    let path = format!("recipes/{}.toml", recipe.repo);
+    if hgl_ai_proto::build::check_repo(&recipe.repo).is_err() {
+        return RecipeCheck {
+            repo: recipe.repo.clone(),
+            revision: recipe.revision,
+            path,
+            status: RecipeStatus::InvalidName,
+            detail: format!(
+                "active recipe has invalid repository name {:?}",
+                hgl_ai_proto::redact::single_line(&recipe.repo, 100)
+            ),
+            fix: Some("remove the invalid recipe from the hub as admin".into()),
+            sources: Vec::new(),
+        };
+    }
+    let mut sources = vec!["hgl-ai"];
+    if recipe.repo != "hgl-ai" {
+        sources.push(&recipe.repo);
+    }
+    let shown_sources = sources.join(" or ");
+    let sources_len = sources.len();
+    let mut checked = Vec::new();
+    for source in sources {
+        if cfg.resolve_forge_repo(source).is_err() {
+            checked.push(RecipeSourceCheck {
+                source: source.into(),
+                head: None,
+                outcome: RecipeSourceOutcome::Unconfigured,
+            });
+            continue;
+        }
+        let read = read_source(files, cfg, source, &path, &recipe.content).await;
+        if read.outcome == RecipeSourceOutcome::Match {
+            let head_label = read
+                .head
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .map(|h| format!(" ({})", short_sha(h)))
+                .unwrap_or_default();
+            checked.push(read);
+            return RecipeCheck {
+                repo: recipe.repo.clone(),
+                revision: recipe.revision,
+                path,
+                status: RecipeStatus::Match,
+                detail: format!(
+                    "recipe.{} revision {} matches {source} main{head_label}",
+                    recipe.repo, recipe.revision
+                ),
+                fix: None,
+                sources: checked,
+            };
+        }
+        checked.push(read);
+    }
+
+    let unreadable: Vec<&str> = checked
+        .iter()
+        .filter(|s| s.outcome == RecipeSourceOutcome::Unreadable)
+        .map(|s| s.source.as_str())
+        .collect();
+    let has_different = checked
+        .iter()
+        .any(|s| s.outcome == RecipeSourceOutcome::Different);
+    let unconfigured: Vec<&str> = checked
+        .iter()
+        .filter(|s| s.outcome == RecipeSourceOutcome::Unconfigured)
+        .map(|s| s.source.as_str())
+        .collect();
+
+    if !unreadable.is_empty() {
+        RecipeCheck {
+            repo: recipe.repo.clone(),
+            revision: recipe.revision,
+            path: path.clone(),
+            status: RecipeStatus::Unreadable,
+            detail: format!("cannot read {path} on {} main", unreadable.join(" or ")),
+            fix: Some("check forge access to the recipe sources and rerun doctor".into()),
+            sources: checked,
+        }
+    } else if has_different {
+        let different = format_source_heads(
+            checked
+                .iter()
+                .filter(|s| s.outcome == RecipeSourceOutcome::Different),
+        );
+        RecipeCheck {
+            repo: recipe.repo.clone(),
+            revision: recipe.revision,
+            path: path.clone(),
+            status: RecipeStatus::Different,
+            detail: format!(
+                "recipe.{} revision {} differs from {path} on {different}",
+                recipe.repo, recipe.revision
+            ),
+            fix: Some(format!(
+                "import the reviewed {path} from {shown_sources} main as admin"
+            )),
+            sources: checked,
+        }
+    } else if unconfigured.len() == sources_len {
+        RecipeCheck {
+            repo: recipe.repo.clone(),
+            revision: recipe.revision,
+            path,
+            status: RecipeStatus::Unconfigured,
+            detail: format!("no forge is configured for {}", unconfigured.join(" or ")),
+            fix: Some("list the recipe's repository in github.repos with a [forge] profile".into()),
+            sources: checked,
+        }
+    } else {
+        let missing = format_source_heads(
+            checked
+                .iter()
+                .filter(|s| s.outcome == RecipeSourceOutcome::Missing),
+        );
+        RecipeCheck {
+            repo: recipe.repo.clone(),
+            revision: recipe.revision,
+            path: path.clone(),
+            status: RecipeStatus::Missing,
+            detail: format!(
+                "active recipe revision {} has no {path} on {missing}",
+                recipe.revision
+            ),
+            fix: Some(format!(
+                "restore {path} on hgl-ai or the owning repository's main"
+            )),
+            sources: checked,
+        }
     }
 }
 
@@ -64,87 +297,11 @@ pub(super) async fn checks(hub: &impl Hub, cfg: &Config, files: &dyn ForgeFiles)
     }
     let mut checks = Vec::new();
     for recipe in recipes {
-        if hgl_ai_proto::build::check_repo(&recipe.repo).is_err() {
-            checks.push(Check::fail(
-                "recipe on main",
-                format!(
-                    "active recipe has invalid repository name {:?}",
-                    hgl_ai_proto::redact::single_line(&recipe.repo, 100)
-                ),
-                "remove the invalid recipe from the hub as admin",
-            ));
-            continue;
-        }
-        let name = format!("recipe {}", recipe.repo);
-        let path = format!("recipes/{}.toml", recipe.repo);
-        let mut sources = vec!["hgl-ai"];
-        if recipe.repo != "hgl-ai" {
-            sources.push(&recipe.repo);
-        }
-        let shown_sources = sources.join(" or ");
-        let sources_len = sources.len();
-        let mut different = Vec::new();
-        let mut unreadable = Vec::new();
-        let mut unconfigured = Vec::new();
-        let mut matched = false;
-        for source in sources {
-            if cfg.resolve_forge_repo(source).is_err() {
-                unconfigured.push(source);
-                continue;
-            }
-            match read_source(files, cfg, source, &path, &recipe.content).await {
-                SourceRead::Match => {
-                    checks.push(Check::ok(
-                        name.clone(),
-                        format!(
-                            "recipe.{} revision {} matches {source} main",
-                            recipe.repo, recipe.revision
-                        ),
-                    ));
-                    matched = true;
-                    break;
-                }
-                SourceRead::Different => different.push(source),
-                SourceRead::Missing => {}
-                SourceRead::Unreadable => unreadable.push(source),
-            }
-        }
-        if matched {
-            continue;
-        }
-        checks.push(if !unreadable.is_empty() {
-            Check::warn(
-                name,
-                format!("cannot read {path} on {} main", unreadable.join(" or ")),
-                "check forge access to the recipe sources and rerun doctor",
-            )
-        } else if !different.is_empty() {
-            Check::fail(
-                name,
-                format!(
-                    "recipe.{} revision {} differs from {path} on {} main",
-                    recipe.repo,
-                    recipe.revision,
-                    different.join(" or ")
-                ),
-                format!("import the reviewed {path} from {shown_sources} main as admin"),
-            )
-        } else if unconfigured.len() == sources_len {
-            Check::warn(
-                name,
-                format!("no forge is configured for {}", unconfigured.join(" or ")),
-                "list the recipe's repository in github.repos with a [forge] profile",
-            )
-        } else {
-            Check::fail(
-                name,
-                format!(
-                    "active recipe revision {} has no {path} on {shown_sources} main",
-                    recipe.revision
-                ),
-                format!("restore {path} on hgl-ai or the owning repository's main"),
-            )
-        });
+        checks.push(
+            check_active_recipe(cfg, &recipe, files)
+                .await
+                .into_doctor_check(),
+        );
     }
     checks
 }
@@ -158,8 +315,11 @@ mod tests {
     use crate::hub::ActiveRecipe;
     use crate::hub::fake::FakeHub;
 
-    type Reply = Result<Option<Vec<u8>>, String>;
+    type Reply = Result<MainBlob, String>;
     type Replies = Box<dyn Fn(&str, &str) -> Reply + Send + Sync>;
+
+    const HGL_AI_MAIN: &str = "1111111122222222333333334444444455555555";
+    const ALPHA_MAIN: &str = "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee";
 
     /// Replies from a function of repository and path; records each read.
     struct Files {
@@ -187,8 +347,25 @@ mod tests {
         }
     }
 
-    fn file(text: &str) -> Reply {
-        Ok(Some(text.as_bytes().to_vec()))
+    fn head_for(repo: &str) -> &'static str {
+        match repo {
+            "alpha" => ALPHA_MAIN,
+            _ => HGL_AI_MAIN,
+        }
+    }
+
+    fn file(repo: &str, text: &str) -> Reply {
+        Ok(MainBlob {
+            head: head_for(repo).into(),
+            content: Some(text.as_bytes().to_vec()),
+        })
+    }
+
+    fn missing(repo: &str) -> Reply {
+        Ok(MainBlob {
+            head: head_for(repo).into(),
+            content: None,
+        })
     }
 
     // Synthetic fleet inventory: hgl-ai and three repositories on a synthetic forge.
@@ -232,24 +409,47 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             ],
             ..FakeHub::up()
         };
-        let files = Files::new(|_, path| match path {
-            "recipes/alpha.toml" => file("repo = 'alpha'\n"),
-            "recipes/beta.toml" => file("new\n"),
-            _ => Ok(None),
+        let files = Files::new(|repo, path| match path {
+            "recipes/alpha.toml" => file(repo, "repo = 'alpha'\n"),
+            "recipes/beta.toml" => file(repo, "new\n"),
+            _ => missing(repo),
         });
 
         let checks = checks(&hub, &config(FLEET), &files).await;
         assert_eq!(checks.len(), 3);
         assert_eq!(checks[0].level, Level::Ok);
-        assert!(checks[0].detail.contains("revision 7 matches hgl-ai main"));
+        assert!(
+            checks[0]
+                .detail
+                .contains("revision 7 matches hgl-ai main (11111111)"),
+            "{}",
+            checks[0].detail
+        );
         assert_eq!(checks[1].level, Level::Fail);
-        assert!(checks[1].detail.contains("revision 2 differs"));
+        assert!(
+            checks[1].detail.contains(
+                "recipe.beta revision 2 differs from recipes/beta.toml on hgl-ai main (11111111)"
+            ),
+            "{}",
+            checks[1].detail
+        );
         assert_eq!(checks[2].level, Level::Fail);
-        assert!(checks[2].detail.contains("has no recipes/gamma.toml"));
+        assert!(
+            checks[2]
+                .detail
+                .contains("has no recipes/gamma.toml on hgl-ai main (11111111)"),
+            "{}",
+            checks[2].detail
+        );
         assert_eq!(
             files.seen()[0],
             ("hgl-ai".into(), "recipes/alpha.toml".into())
         );
+
+        let beta_check =
+            check_active_recipe(&config(FLEET), &active("beta", "old\n", 2), &files).await;
+        assert_eq!(beta_check.status, RecipeStatus::Different);
+        assert_eq!(beta_check.sources[0].head.as_deref(), Some(HGL_AI_MAIN));
     }
 
     #[tokio::test]
@@ -259,15 +459,19 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             ..FakeHub::up()
         };
         let files = Files::new(|repo, _| match repo {
-            "hgl-ai" => Ok(None),
-            "alpha" => file("repo = 'alpha'\n"),
+            "hgl-ai" => missing(repo),
+            "alpha" => file(repo, "repo = 'alpha'\n"),
             other => panic!("unexpected repository {other}"),
         });
 
         let checks = checks(&hub, &config(FLEET), &files).await;
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].level, Level::Ok);
-        assert!(checks[0].detail.contains("matches alpha main"));
+        assert!(
+            checks[0].detail.contains("matches alpha main (aaaaaaaa)"),
+            "{}",
+            checks[0].detail
+        );
         assert_eq!(files.seen().len(), 2);
     }
 
@@ -279,10 +483,14 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             active_recipes: vec![active("delta", "active", 1)],
             ..FakeHub::up()
         };
-        let files = Files::new(|_, _| Ok(None));
+        let files = Files::new(|repo, _| missing(repo));
         let actual = checks(&hub, &config(FLEET), &files).await;
         assert_eq!(actual[0].level, Level::Fail, "{}", actual[0].line());
-        assert!(actual[0].detail.contains("has no recipes/delta.toml"));
+        assert!(
+            actual[0]
+                .detail
+                .contains("has no recipes/delta.toml on hgl-ai main (11111111)")
+        );
         assert_eq!(
             files.seen(),
             [("hgl-ai".into(), "recipes/delta.toml".into())]
@@ -309,7 +517,12 @@ clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
             }],
             ..FakeHub::up()
         };
-        let files = Files::new(|_, _| Ok(Some(vec![b'x'; MAX_VALUE_BYTES + 1])));
+        let files = Files::new(|repo, _| {
+            Ok(MainBlob {
+                head: head_for(repo).into(),
+                content: Some(vec![b'x'; MAX_VALUE_BYTES + 1]),
+            })
+        });
         let checks = checks(&hub, &config(FLEET), &files).await;
         assert_eq!(checks[0].level, Level::Fail);
         assert!(checks[0].detail.contains("revision 9 differs"));

@@ -288,7 +288,8 @@ impl Screen<'_> {
     async fn context(&self, delivery: &Delivery, matter: &str) -> Option<policy::Context> {
         let note = &delivery.note;
         let now = Utc::now();
-        if policy::mandatory(note, &self.bridge.cfg, delivery.published_at, now)
+        if hgl_ai_proto::is_protected_build_subject(&delivery.subject)
+            || policy::mandatory(note, &self.bridge.cfg, delivery.published_at, now)
             || self
                 .bus
                 .screen_answered(matter)

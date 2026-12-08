@@ -166,10 +166,11 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "cap-stopper-integration"
-# Real child processes: the stopper ends the tree, the group signal reaches a
-# process that left the parent chain, and a signal forwarded before the scope
-# starts ends the run instead of rerunning it under the fallback.
-run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap a_forwarded_signal_before_start_is_not_rerun -- --exact"
+# Real child processes: a time limit sends TERM then KILL, the stopper ends the
+# tree, the group signal reaches a process that left the parent chain, and a
+# signal forwarded before the scope starts ends the run instead of rerunning it
+# under the fallback.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap time_limit_terms_then_kills -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap a_forwarded_signal_before_start_is_not_rerun -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
@@ -179,7 +180,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "build-signal-integration"
-run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_task_builds_seed_and_reuse_an_isolated_cargo_home local_task_builds_use_the_inherited_config_relative_wrapper repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests seat_submits_a_recipe_build_under_its_profile"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_term_stops_a_local_build_without_a_failure_verdict turn_term_preserves_an_earlier_failure turn_term_preserves_an_earlier_failure_under_contention turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_task_builds_seed_and_reuse_an_isolated_cargo_home local_task_builds_use_the_inherited_config_relative_wrapper repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests seat_submits_a_recipe_build_under_its_profile"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
@@ -208,14 +209,38 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 
 [[step]]
+name = "build-takeover-integration"
+# Real processes and, on Linux, the user's systemd: the local executor's recorded
+# children, their containers and a successor's takeover (BUILD-19, BUILD-20, hgl-ai#778).
+# Linux: a step on macOS runs inside the builder-step profile, where a takeover cannot
+# read or signal another process's children. On macOS run it natively, as the builder
+# account outside any profile: `cargo test -p hgl-ai-build --locked --features
+# integration-tests --test takeover`, with the profiled cases (fetch-integration's note).
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --test takeover"
+platforms = ["linux"]
+paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:perl"]
+
+[[step]]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
 # Recipe sources with the host's real tar, bsdtar or GNU tar (hgl-ai#636).
+# macOS: the profiled lane's takeover (exec::toolchain::live::mac, hgl-ai#778) runs its
+# refusal and provisioning checks here; the rest is native (ignored here): as the builder
+# account outside any Seatbelt profile, with rustup's cargo on PATH and a default
+# toolchain (rustup's settings or RUSTUP_TOOLCHAIN), /usr/bin/perl, the network, and
+# HGL_AI_TEST_HGL_AI_BIN naming a built hgl-ai (the fetch probe's observer):
+# `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
+# -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
+# --include-ignored`.
 run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
-time = "10m"
+time = "20m"
 parser = "lines"
 needs = ["tool:cargo"]
 
@@ -678,7 +703,11 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "bridge-proc-integration"
 # Real child processes: agent runs, time limits, process groups and signals (hgl-ai#940,
 # hgl-ai#305). No hub is needed.
-run = "cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- proc::tests::"
+run = """
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- proc::tests:: &&
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- tests::turns::an_oversized_line_is_skipped_and_the_next_line_is_parsed --exact &&
+cargo test -p hgl-ai-bridge --locked --features integration-tests --lib -- tests::turns::a_hang_is_killed_and_turns_never_overlap --exact
+"""
 platforms = ["linux", "macos"]
 paths = ["crates/bridge/**", "crates/cap/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
@@ -743,8 +772,10 @@ name = "package-x86_64-unknown-linux-musl"
 # ci/release-package.sh as release.yml's `build` job builds it (the job calls the same
 # script). The musl C toolchain and the musl standard library are builder needs; without
 # musl-gcc the step is not run.
+# hgl-ai#1385: run only on main and release builds, not on pull-request gates.
 run = "bash ci/release-package.sh x86_64-unknown-linux-musl"
 platforms = ["linux"]
+on = ["main", "release"]
 # Build only what changes the package: the binary's sources and Cargo inputs, the files
 # it embeds from outside `crates/` (the Homebrew template, the skill and runbook, the
 # roles doc), the archive's LICENSE and README, the script that builds and packages it,

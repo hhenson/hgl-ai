@@ -1244,12 +1244,21 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
         selected(
             &r,
             Platform::Linux,
-            &["tests/conformance/rejections/formatting.hgl"]
+            &["tests/conformance/language/rejected/formatting.hgl"]
         ),
-        ["conformance-map", "compiler", "conformance-rejections"]
+        [
+            "conformance-map",
+            "compiler",
+            "conformance-rejections",
+            "conformance-cpp",
+        ]
     );
     assert_eq!(
-        selected(&r, Platform::Linux, &["tests/conformance/cache.hgl"]),
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/runtime/cache.hgl"]
+        ),
         ["conformance-map", "compiler", "conformance-cpp"]
     );
     assert_eq!(
@@ -1325,18 +1334,6 @@ fn hgl_core_conformance_map_step_and_selection() {
             "{path} selects only conformance-map"
         );
     }
-    for path in [
-        "tests/conformance/language/accepted/case.hgl",
-        "tests/conformance/language/rejected/case.hgl",
-        "tests/conformance/runtime/case.hgl",
-        "tests/conformance/runtime/realtime/case.hgl",
-    ] {
-        assert_eq!(
-            selected(&r, Platform::Linux, &[path]),
-            ["conformance-map", "compiler"],
-            "{path} selects conformance-map without real-time execution (pack execution selectors are tracked in #1291)"
-        );
-    }
     assert_eq!(
         selected(&r, Platform::Linux, &["recipes/hgl_core.toml"]),
         [
@@ -1352,6 +1349,60 @@ fn hgl_core_conformance_map_step_and_selection() {
     assert!(selected(&r, Platform::Linux, &["explanations/overview.md"]).is_empty());
 }
 
+/// hgl-ai#1291: relocated language and ordinary runtime cases select their execution
+/// steps recursively, including multi-module providers. Rejected programs can retain
+/// executable cases, so rejected providers select both suites. Real-time remains opt-in.
+#[test]
+fn hgl_core_conformance_execution_selection() {
+    use hgl_ai_proto::build::Platform;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl_core.toml");
+    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+
+    for (path, expected) in [
+        (
+            "tests/conformance/language/accepted/case.hgl",
+            &["conformance-map", "compiler", "conformance-cpp"][..],
+        ),
+        (
+            "tests/conformance/language/accepted/programs/mixed/provider.hgl",
+            &["conformance-map", "compiler", "conformance-cpp"][..],
+        ),
+        (
+            "tests/conformance/language/rejected/case.hgl",
+            &[
+                "conformance-map",
+                "compiler",
+                "conformance-rejections",
+                "conformance-cpp",
+            ][..],
+        ),
+        (
+            "tests/conformance/language/rejected/programs/mixed/provider.hgl",
+            &[
+                "conformance-map",
+                "compiler",
+                "conformance-rejections",
+                "conformance-cpp",
+            ][..],
+        ),
+        (
+            "tests/conformance/runtime/case.hgl",
+            &["conformance-map", "compiler", "conformance-cpp"][..],
+        ),
+    ] {
+        assert_eq!(selected(&r, Platform::Linux, &[path]), expected, "{path}");
+    }
+    assert_eq!(
+        selected(
+            &r,
+            Platform::Linux,
+            &["tests/conformance/runtime/realtime/case.hgl"]
+        ),
+        ["conformance-map", "compiler"],
+        "real-time execution remains opt-in"
+    );
+}
+
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
 /// through the script `release.yml`'s `build` job calls, with the release's target,
 /// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
@@ -1359,13 +1410,36 @@ fn hgl_core_conformance_map_step_and_selection() {
 /// the build, check or package commands, and a moved pin fails this test.
 #[test]
 fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
-    use hgl_ai_build::recipe::Need;
+    use hgl_ai_build::recipe::{Need, StepTrigger};
     use hgl_ai_proto::build::Platform;
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let r =
         Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let linux_plan = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(
+        linux_plan.len(),
+        59,
+        "59 Linux steps in recipes/hgl-ai.toml"
+    );
+    let pr_applicable: Vec<_> = linux_plan
+        .iter()
+        .filter(|step| {
+            step.on
+                .as_ref()
+                .is_none_or(|on| on.contains(&StepTrigger::PullRequest))
+        })
+        .collect();
+    assert_eq!(
+        pr_applicable.len(),
+        58,
+        "58 applicable Linux steps for PR builds (excluding main/release-only musl)"
+    );
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert_eq!(
+        s.on.as_deref(),
+        Some(&[StepTrigger::Main, StepTrigger::Release][..])
+    );
     assert_eq!(
         s.run_for(Platform::Linux).unwrap(),
         "bash ci/release-package.sh x86_64-unknown-linux-musl"

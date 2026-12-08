@@ -8,6 +8,7 @@
 pub mod clean;
 pub mod git;
 pub mod layout;
+mod remove;
 pub mod slug;
 pub mod stale;
 pub mod work;
@@ -38,6 +39,12 @@ pub enum TreeError {
     Io {
         path: PathBuf,
         source: std::io::Error,
+    },
+    #[error("cannot remove {path}, owned by uid {uid}: {detail}")]
+    Remove {
+        path: PathBuf,
+        uid: u32,
+        detail: String,
     },
     #[error("git {args} failed ({code:?}): {stderr}")]
     Git {
@@ -1802,13 +1809,7 @@ impl Trees {
     }
 
     fn remove_dir(&self, dir: &Path) -> Result<()> {
-        let dir = self.layout.confine(dir)?;
-        match std::fs::symlink_metadata(&dir) {
-            Ok(m) if m.file_type().is_symlink() => return Err(TreeError::Escape(dir)),
-            Ok(_) => {}
-            Err(_) => return Ok(()),
-        }
-        std::fs::remove_dir_all(&dir).map_err(|e| TreeError::io(&dir, e))
+        remove::remove_dir(&self.layout, dir)
     }
 }
 

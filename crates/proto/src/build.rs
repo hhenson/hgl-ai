@@ -28,6 +28,15 @@ pub const WORKTREE_BUILD_VERSION: u32 = 3;
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
 pub const BUILDER_PREFIX: &str = "builder.";
+/// Prefix of durable completion evidence keys in `HGL_BUILD` (`completion.<delivery>`,
+/// hgl-ai#1362).
+pub const COMPLETION_PREFIX: &str = "completion.";
+/// Pattern of durable completion evidence keys in `HGL_BUILD` (hgl-ai#1362).
+pub const COMPLETION_KEYS: &str = "completion.>";
+/// Format version of builder-written `HGL_BUILD/completion.<delivery>` records (hgl-ai#1383).
+pub const BUILD_COMPLETION_VERSION: u32 = 1;
+/// Format version of coordinator `hgl.notes.build-recovery.<recipient>` envelopes (hgl-ai#1383).
+pub const BUILD_RECOVERY_VERSION: u32 = 1;
 pub const TRAIN_BUILD_PREFIX: &str = "train.build.";
 
 string_enum!(
@@ -149,6 +158,28 @@ impl StepSelection {
     }
 }
 
+/// Why a step with a trigger selector (`on`) was skipped (hgl-ai#1385).
+/// Stored separately from [`StepSelection`] so older summary readers ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TriggerSkip {
+    MainOnly,
+    ReleaseOnly,
+    MainReleaseOnly,
+    TriggerMismatch,
+}
+
+impl TriggerSkip {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::MainOnly => "main only",
+            Self::ReleaseOnly => "release only",
+            Self::MainReleaseOnly => "main/release only",
+            Self::TriggerMismatch => "not selected for this trigger",
+        }
+    }
+}
+
 /// One step of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
@@ -178,6 +209,9 @@ pub struct StepSummary {
     /// Why the path policy selected or omitted this step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<StepSelection>,
+    /// Why the trigger selector (`on`) omitted this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_skip: Option<TriggerSkip>,
     /// The step's log (stdout and stderr together), which byte ranges refer to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log: Option<String>,
@@ -206,6 +240,7 @@ impl StepSummary {
             limit: None,
             reason: None,
             selection: None,
+            trigger_skip: None,
             log: None,
             log_bytes: 0,
             errors: 0,
@@ -324,6 +359,9 @@ pub struct Summary {
     pub proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<String>,
+    /// Pull request or issue number the job builds (`BuildJob::issue`, when nonzero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<u64>,
     /// This run belongs to a builder inbox (including a native builder).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub builder_job: bool,
@@ -355,6 +393,9 @@ pub struct Summary {
     /// Directory of the step logs and `summary.json`, on `host` (or `proxy`).
     pub log_dir: String,
     pub steps: Vec<StepSummary>,
+    /// Planned steps for this build's platform (`planned.len()` in the driver).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_steps: Option<u32>,
     /// The first errors, deduplicated (bounded); `errors_total` counts all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<Diag>,
@@ -370,12 +411,18 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Every step ran as part of a full build: none was chosen or left out by its path
-    /// filter (hgl-ai#1073).
+    /// Every applicable step ran as part of a full build: none was chosen or left out by
+    /// its path filter (hgl-ai#1073), and no non-trigger-excluded step was skipped
+    /// (hgl-ai#1385).
     pub fn ran_full(&self) -> bool {
-        self.steps
-            .iter()
-            .all(|st| st.selection.is_none_or(|x| x == StepSelection::Full))
+        self.steps.iter().all(|st| {
+            if st.trigger_skip.is_some() {
+                st.status == StepStatus::Skipped && st.selection.is_none()
+            } else {
+                st.selection.is_none_or(|x| x == StepSelection::Full)
+                    && st.status != StepStatus::Skipped
+            }
+        })
     }
 
     /// Build-level reason, or the first prerequisite failure, for the gate.
@@ -613,9 +660,61 @@ pub fn run_key(id: &str) -> String {
     format!("run.{id}")
 }
 
+/// `completion.<delivery>` in `HGL_BUILD` (hgl-ai#1362).
+pub fn completion_key(delivery: &str) -> String {
+    format!("{COMPLETION_PREFIX}{delivery}")
+}
+
+/// `completion.<seq>` in `HGL_BUILD` for a `Kind::Build` delivery sequence (hgl-ai#1383).
+pub fn completion_delivery_key(delivery: u64) -> String {
+    completion_key(&delivery.to_string())
+}
+
+/// Lowercase 64-character SHA-256 hex digest of a committed `completion.<delivery>` payload.
+pub fn completion_digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Whether `digest` is a valid 64-character lowercase SHA-256 hex string.
+pub fn check_completion_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 /// `builder.<label>` in `HGL_HOSTS`.
 pub fn builder_key(label: &str) -> String {
     format!("{BUILDER_PREFIX}{label}")
+}
+
+/// The builder label of a valid `builder-<label>` inbox address (`None` for any other seat).
+pub fn builder_label(seat: &Seat) -> Option<&str> {
+    let label = seat.as_str().strip_prefix("builder-")?;
+    (!label.is_empty() && Seat::new(label).is_ok()).then_some(label)
+}
+
+/// Whether `seat` is a valid `builder-<label>` address (never `logs-*`, `r-*`, reserved or ordinary).
+pub fn is_builder_inbox(seat: &Seat) -> bool {
+    builder_label(seat).is_some()
+}
+
+/// Whether `seat` is a `logs-<label>` address.
+pub fn is_logs_address(seat: &Seat) -> bool {
+    seat.as_str()
+        .strip_prefix("logs-")
+        .is_some_and(|label| !label.is_empty() && Seat::new(label).is_ok())
+}
+
+/// The build id of an `r-<id>` reply seat (`None` for any other seat).
+pub fn reply_build_id(seat: &Seat) -> Option<&str> {
+    let id = seat.as_str().strip_prefix("r-")?;
+    check_build_id(id).ok().map(|()| id)
+}
+
+/// Whether `seat` is a valid `r-<build-id>` reply address.
+pub fn is_reply_seat(seat: &Seat) -> bool {
+    reply_build_id(seat).is_some()
 }
 
 /// An address of the build machinery: a builder's inbox (`builder-*`) or a build's reply
@@ -624,6 +723,394 @@ pub fn is_build_address(seat: &Seat) -> bool {
     seat.as_str().starts_with("builder-")
         || seat.as_str().starts_with("r-")
         || seat.as_str().starts_with("logs-")
+}
+
+/// Durable handoff of one build (`HGL_STATE/moved.build.<id>` and fenced `run.<id>`).
+/// A delivery at or below `through` belongs to an expired lane; its replacement carries
+/// the same frozen job and a newer sequence, or `to == None` fences a terminal expiry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildMove {
+    pub through: u64,
+    pub job: BuildJob,
+    pub to: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+impl BuildMove {
+    pub fn owns_delivery(&self, job: &BuildJob, label: &str, seq: u64) -> bool {
+        self.job == *job && self.owns_generation(label, seq)
+    }
+
+    pub fn owns_generation(&self, label: &str, seq: u64) -> bool {
+        self.through < seq && self.to.as_deref() == Some(label)
+    }
+
+    pub fn owns_verdict(&self, v: &VerdictValue) -> bool {
+        v.id.as_ref() == Some(&self.job.id)
+            && self.job.head == v.head
+            && self.job.base.as_ref() == Some(&v.main)
+            && v.builder
+                .as_deref()
+                .zip(v.delivery)
+                .is_some_and(|(label, seq)| self.owns_generation(label, seq))
+    }
+}
+
+/// `moved.build.<id>` in `HGL_STATE`.
+pub fn move_key(id: &str) -> String {
+    format!("moved.build.{id}")
+}
+
+/// The build-note sequence is the delivery generation, independent of which host later
+/// takes the same label. Expiry and recovery references each have their own distinct
+/// recipient-specific `Nats-Msg-Id` so no cross-path collision can suppress another path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReceiptGeneration {
+    Delivery(u64),
+    Expired(u64),
+    Recovery(u64),
+}
+
+impl ReceiptGeneration {
+    pub fn message_id(self, to: &Seat) -> String {
+        match self {
+            Self::Delivery(seq) => format!("build-receipt-{seq}-{to}"),
+            Self::Expired(seq) => format!("build-expired-{seq}-{to}"),
+            Self::Recovery(seq) => format!("build-recovery-{seq}-{to}"),
+        }
+    }
+
+    pub fn event_id(self) -> String {
+        match self {
+            Self::Delivery(seq) | Self::Recovery(seq) => format!("build-receipt-{seq}"),
+            Self::Expired(seq) => format!("build-expired-{seq}"),
+        }
+    }
+
+    pub fn from_message_id(id: &str, to: &Seat) -> Option<Self> {
+        let (kind, rest) = id.strip_prefix("build-")?.split_once('-')?;
+        let (seq, recipient) = rest.split_once('-')?;
+        if recipient != to.as_str() {
+            return None;
+        }
+        let seq = seq.parse().ok()?;
+        match kind {
+            "receipt" => Some(Self::Delivery(seq)),
+            "expired" => Some(Self::Expired(seq)),
+            "recovery" => Some(Self::Recovery(seq)),
+            _ => None,
+        }
+    }
+
+    pub fn sequence(self) -> u64 {
+        match self {
+            Self::Delivery(seq) | Self::Expired(seq) | Self::Recovery(seq) => seq,
+        }
+    }
+}
+
+/// Provenance binding a winning terminal `HGL_BUILD/run.<id>` CAS to builder-written
+/// `HGL_BUILD/completion.<delivery>` evidence (hgl-ai#1323, #1383). Absent on historical
+/// run rows, which remain historical and never establish an authenticated completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionProvenance {
+    /// The winning `Kind::Build` delivery sequence (`completion.<delivery>`).
+    pub delivery: u64,
+    /// The KV revision of `HGL_BUILD/completion.<delivery>` committed before the run CAS.
+    pub completion_rev: u64,
+    /// Lowercase 64-hex SHA-256 digest of the exact `HGL_BUILD/completion.<delivery>` bytes.
+    pub digest: String,
+}
+
+/// A `HGL_BUILD/run.<id>` record with optional completion provenance and handoff fence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    #[serde(flatten)]
+    pub summary: Summary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<CompletionProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<BuildMove>,
+}
+
+/// Builder-written durable completion evidence stored at `HGL_BUILD/completion.<delivery>`
+/// before the winning terminal `run.<id>` CAS (hgl-ai#1323, #1383).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildCompletion {
+    pub v: u32,
+    /// The JetStream stream sequence of the `Kind::Build` delivery that produced this result.
+    pub delivery: u64,
+    /// The original frozen job envelope.
+    pub job: BuildJob,
+    /// The bounded terminal build summary.
+    pub summary: Summary,
+}
+
+impl BuildCompletion {
+    /// Validate internal consistency of builder completion evidence.
+    pub fn check(&self) -> Result<(), String> {
+        if self.v != BUILD_COMPLETION_VERSION {
+            return Err(format!("completion version {}", self.v));
+        }
+        if self.delivery == 0 {
+            return Err("completion delivery sequence must be positive".into());
+        }
+        check_build_id(&self.job.id).map_err(|e| e.to_string())?;
+        super::check_head(&self.job.head).map_err(|e| e.to_string())?;
+        check_repo(&self.job.repo).map_err(|e| e.to_string())?;
+        if let Some(b) = &self.job.base {
+            check_base(b).map_err(|e| e.to_string())?;
+        }
+        if reply_seat(&self.job.id).ok().as_ref() != Some(&self.job.reply_to) {
+            return Err("completion job reply_to does not match build id".into());
+        }
+        if let Some(notify) = &self.job.notify
+            && !may_receive_receipts(notify)
+        {
+            return Err("completion job notify seat may not receive receipts".into());
+        }
+        if self.job.worktree && (self.job.verdict.is_some() || self.job.full) {
+            return Err("worktree completion carries no verdict".into());
+        }
+        if !self.summary.status.is_final() {
+            return Err("completion summary is not terminal".into());
+        }
+        if builder_inbox(&self.summary.host).is_err() {
+            return Err("completion summary host is not a valid builder label".into());
+        }
+        if self.summary.id != self.job.id
+            || self.summary.repo != self.job.repo
+            || self.summary.head.as_deref() != Some(self.job.head.as_str())
+            || self.summary.base != self.job.base
+            || self.summary.worktree != self.job.worktree
+        {
+            return Err("completion summary differs from its frozen job".into());
+        }
+        Ok(())
+    }
+}
+
+/// Wire body of a coordinator build-recovery note on `hgl.notes.build-recovery.<recipient>`
+/// (`Kind::Receipt`, sender `coord_seat`, hgl-ai#1323, #1383).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "recovery", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BuildRecovery {
+    /// Sleep grace expired with no replacement builder: terminal `NotRun` built from the
+    /// committed `BuildMove` fence (`to == None`).
+    Expired {
+        v: u32,
+        through: u64,
+        from: String,
+        job: BuildJob,
+        summary: Summary,
+    },
+    /// Already final when the coordinator recovered: references builder-written
+    /// `HGL_BUILD/completion.<delivery>` bound to the winning `run.<id>` CAS. Never carries
+    /// an independently composed result.
+    CompletionRef {
+        v: u32,
+        delivery: u64,
+        run_rev: u64,
+        completion_rev: u64,
+        digest: String,
+        host: String,
+        job: BuildJob,
+    },
+}
+
+impl BuildRecovery {
+    /// Validate the structural envelope of a `hgl.notes.build-recovery.<recipient>` note.
+    /// Hub-backed proof (`BuildMove` fence or `run.<id>` + `completion.<delivery>`) is
+    /// checked by the receipt resolver.
+    pub fn check(&self, note: &super::Note) -> Result<(), String> {
+        if note.kind != super::Kind::Receipt {
+            return Err(format!(
+                "build-recovery notes must have kind receipt, not {}",
+                note.kind
+            ));
+        }
+        if note.recipient.is_broadcast() {
+            return Err("build-recovery notes cannot be broadcast".into());
+        }
+        match self {
+            Self::Expired {
+                v,
+                through,
+                from,
+                job,
+                summary,
+            } => {
+                if *v != BUILD_RECOVERY_VERSION {
+                    return Err(format!("build-recovery version {v}"));
+                }
+                if *through == 0 {
+                    return Err("build-recovery expiry requires positive through sequence".into());
+                }
+                if builder_inbox(from).is_err() {
+                    return Err("build-recovery expiry source is not a valid builder label".into());
+                }
+                job.check(note)?;
+                if note.recipient != job.reply_to && job.notify.as_ref() != Some(&note.recipient) {
+                    return Err("build-recovery recipient is neither reply_to nor notify".into());
+                }
+                if summary.status != BuildStatus::NotRun {
+                    return Err(format!(
+                        "build-recovery expiry may report only not-run, not {}",
+                        summary.status
+                    ));
+                }
+                if summary.id != job.id
+                    || summary.repo != job.repo
+                    || summary.head.as_deref() != Some(job.head.as_str())
+                    || summary.base != job.base
+                    || summary.worktree != job.worktree
+                    || summary.host != *from
+                {
+                    return Err("build-recovery expiry summary differs from its frozen job".into());
+                }
+                Ok(())
+            }
+            Self::CompletionRef {
+                v,
+                delivery,
+                run_rev,
+                completion_rev,
+                digest,
+                host,
+                job,
+            } => {
+                if *v != BUILD_RECOVERY_VERSION {
+                    return Err(format!("build-recovery version {v}"));
+                }
+                if *delivery == 0 || *run_rev == 0 || *completion_rev == 0 {
+                    return Err(
+                        "build-recovery completion reference requires positive delivery and revisions"
+                            .into(),
+                    );
+                }
+                if !check_completion_digest(digest) {
+                    return Err("invalid completion digest in build-recovery reference".into());
+                }
+                if builder_inbox(host).is_err() {
+                    return Err("build-recovery host is not a valid builder label".into());
+                }
+                job.check(note)?;
+                if note.recipient != job.reply_to && job.notify.as_ref() != Some(&note.recipient) {
+                    return Err("build-recovery recipient is neither reply_to nor notify".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn job(&self) -> &BuildJob {
+        match self {
+            Self::Expired { job, .. } | Self::CompletionRef { job, .. } => job,
+        }
+    }
+}
+
+/// Validate the JSON summary and envelope binding of a protected builder execution receipt
+/// on `hgl.notes.builder.<recipient>` (`Kind::Receipt`, sender `builder-<label>`).
+pub fn validate_protected_builder_receipt(note: &super::Note) -> Result<Summary, String> {
+    if note.kind != super::Kind::Receipt {
+        return Err(format!(
+            "builder receipt must have kind receipt, not {}",
+            note.kind
+        ));
+    }
+    if !is_builder_inbox(&note.sender) {
+        return Err(format!("sender {} is not a builder inbox", note.sender));
+    }
+    if note.recipient.is_broadcast() {
+        return Err("builder receipts cannot be broadcast".into());
+    }
+    let repo = note
+        .repo
+        .as_deref()
+        .ok_or_else(|| "builder receipt requires repo".to_string())?;
+    check_repo(repo).map_err(|e| e.to_string())?;
+    let head = note
+        .head
+        .as_deref()
+        .ok_or_else(|| "builder receipt requires head".to_string())?;
+    super::check_head(head).map_err(|e| e.to_string())?;
+    if let Some(base) = note.base.as_deref() {
+        check_base(base).map_err(|e| e.to_string())?;
+    }
+    let summary: Summary = serde_json::from_str(note.body.trim())
+        .map_err(|_| "invalid build receipt summary".to_string())?;
+    check_build_id(&summary.id).map_err(|e| e.to_string())?;
+    if !summary.status.is_final() {
+        return Err(format!(
+            "builder receipt summary status {} is not terminal",
+            summary.status
+        ));
+    }
+    if builder_inbox(&summary.host).ok().as_ref() != Some(&note.sender) {
+        return Err("builder receipt summary host does not match sender".into());
+    }
+    if summary.repo != repo || summary.head.as_deref() != Some(head) || summary.base != note.base {
+        return Err("builder receipt summary differs from note envelope".into());
+    }
+    let reply_ok = reply_seat(&summary.id).ok().as_ref() == Some(&note.recipient);
+    if !reply_ok && !may_receive_receipts(&note.recipient) {
+        return Err(format!(
+            "builder receipt recipient {} is neither r-{} nor a receipt seat",
+            note.recipient, summary.id
+        ));
+    }
+    Ok(summary)
+}
+
+/// Trust provenance of a resolved build receipt. Legacy ordinary receipts retain only
+/// compatibility treatment and are never upgraded to protected-subject trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptTrust {
+    /// Authenticated by `Role::Builder` on `hgl.notes.builder.<recipient>`.
+    Builder,
+    /// Authenticated by `Role::Coord` on `hgl.notes.build-recovery.<recipient>` backed by
+    /// a committed `BuildMove` expiry fence (`to == None`).
+    RecoveryExpired,
+    /// Authenticated by `Role::Coord` on `hgl.notes.build-recovery.<recipient>` resolved
+    /// against builder-written `HGL_BUILD/completion.<delivery>` and winning `run.<id>`.
+    RecoveryCompletion,
+    /// Legacy compatibility path on ordinary `hgl.notes.<recipient>` (unauthenticated).
+    LegacyOrdinary,
+}
+
+impl ReceiptTrust {
+    pub fn is_authenticated(self) -> bool {
+        !matches!(self, Self::LegacyOrdinary)
+    }
+}
+
+/// Logical completion identity used to deduplicate direct builder delivery
+/// (`hgl.notes.builder.<to>`) and coordinator recovery-reference delivery
+/// (`hgl.notes.build-recovery.<to>`) for the same build execution.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CompletionDedupKey {
+    pub build_id: String,
+    pub delivery: u64,
+    pub expired: bool,
+}
+
+/// A validated and resolved build receipt or recovery notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedReceipt {
+    pub summary: Summary,
+    pub trust: ReceiptTrust,
+    pub dedup_key: Option<CompletionDedupKey>,
+}
+
+/// Result of validating a candidate build receipt or recovery notice against hub state.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiptCheck {
+    Valid(ResolvedReceipt),
+    Invalid(String),
 }
 
 /// A seat a build receipt may go to (`notify`): a configured seat's name, not `all`,
@@ -1698,6 +2185,7 @@ mod tests {
             executor: "local".into(),
             proxy: None,
             requester: None,
+            issue: None,
             status: BuildStatus::Pass,
             reason: None,
             not_run_cause: None,
@@ -1707,6 +2195,7 @@ mod tests {
             wall_ms: 10,
             log_dir: "logs".into(),
             steps: vec![StepSummary::new("unit", StepStatus::Pass)],
+            total_steps: None,
             errors: vec![],
             errors_total: 0,
             tests: Tests::default(),
@@ -1728,6 +2217,28 @@ mod tests {
             s.steps[1].selection = Some(chosen);
             assert!(!s.ran_full(), "{chosen:?}");
         }
+        s.steps[1].selection = None;
+        for skip in [
+            TriggerSkip::MainOnly,
+            TriggerSkip::ReleaseOnly,
+            TriggerSkip::MainReleaseOnly,
+            TriggerSkip::TriggerMismatch,
+        ] {
+            s.steps[1].status = StepStatus::Skipped;
+            s.steps[1].trigger_skip = Some(skip);
+            assert!(s.ran_full(), "{skip:?}");
+        }
+        // A non-trigger-excluded step that was skipped (e.g. needs a trigger-excluded step)
+        // must not count as full.
+        s.steps[1].trigger_skip = None;
+        s.steps[1].status = StepStatus::Skipped;
+        assert!(!s.ran_full());
+
+        assert_eq!(TriggerSkip::MainReleaseOnly.reason(), "main/release only");
+        assert_eq!(
+            serde_json::to_string(&TriggerSkip::MainReleaseOnly).unwrap(),
+            "\"main-release-only\""
+        );
     }
 
     #[test]
@@ -1769,6 +2280,7 @@ mod tests {
             executor: "local".into(),
             proxy: None,
             requester: None,
+            issue: None,
             status: BuildStatus::Fail,
             reason: None,
             not_run_cause: None,
@@ -1778,6 +2290,7 @@ mod tests {
             wall_ms: 10,
             log_dir: "logs".into(),
             steps: vec![StepSummary::new("test", StepStatus::Fail)],
+            total_steps: None,
             errors: vec![],
             errors_total: 0,
             tests: Tests::default(),
@@ -1787,6 +2300,293 @@ mod tests {
         let j = serde_json::to_string(&s).unwrap();
         assert!(!j.contains("dirty"));
         assert!(!j.contains("\"tree\""));
+        assert!(!j.contains("\"issue\""));
+        assert!(!j.contains("\"total_steps\""));
         assert_eq!(serde_json::from_str::<Summary>(&j).unwrap(), s);
+    }
+
+    #[test]
+    fn summary_deserializes_legacy_records_without_issue_or_total_steps() {
+        let legacy = serde_json::json!({
+            "v": 1,
+            "id": "20261127-083000-3fa9c1",
+            "repo": "hgl-ai",
+            "host": "linux192",
+            "platform": "linux",
+            "executor": "local",
+            "status": "running",
+            "started_at": "20261127T083000Z",
+            "log_dir": "",
+            "steps": [{"name": "test", "status": "running"}]
+        });
+        let s: Summary = serde_json::from_value(legacy).unwrap();
+        assert_eq!(s.issue, None);
+        assert_eq!(s.total_steps, None);
+    }
+
+    #[test]
+    fn completion_key_constants() {
+        assert_eq!(COMPLETION_PREFIX, "completion.");
+        assert_eq!(COMPLETION_KEYS, "completion.>");
+        assert_eq!(completion_key("del-1"), "completion.del-1");
+        assert_eq!(completion_delivery_key(42), "completion.42");
+    }
+
+    fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
+        BuildJob {
+            v: BUILD_VERSION,
+            id: id.into(),
+            repo: "hgl-ai".into(),
+            head: "a".repeat(40),
+            base: Some("main".into()),
+            train_base: Vec::new(),
+            issue: 1383,
+            steps: None,
+            recipe_rev: Some(1),
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: reply_seat(id).unwrap(),
+            notify: notify.map(|s| Seat::new(s).unwrap()),
+            requester: "w18".into(),
+        }
+    }
+
+    fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
+        Summary {
+            builder_job: true,
+            slot: None,
+            worktree: job.worktree,
+            queued_ms: None,
+            checkout_sha: None,
+            tree: None,
+            v: BUILD_VERSION,
+            id: job.id.clone(),
+            repo: job.repo.clone(),
+            head: Some(job.head.clone()),
+            base: job.base.clone(),
+            base_sha: None,
+            dirty: false,
+            host: host.into(),
+            platform: Platform::Linux,
+            executor: "local".into(),
+            proxy: None,
+            requester: Some(job.requester.clone()),
+            issue: None,
+            status,
+            reason: None,
+            not_run_cause: None,
+            recipe_rev: job.recipe_rev,
+            started_at: "20261207T120000Z".into(),
+            ended_at: Some("20261207T120100Z".into()),
+            wall_ms: 60_000,
+            log_dir: "logs".into(),
+            steps: vec![],
+            total_steps: None,
+            errors: vec![],
+            errors_total: 0,
+            tests: Tests::default(),
+            warnings_total: 0,
+            warnings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn protected_build_subjects_and_addresses_are_strictly_partitioned() {
+        let b = Seat::new("builder-lab1").unwrap();
+        let l = Seat::new("logs-lab1").unwrap();
+        let r = reply_seat("20261207-120000-abcdef").unwrap();
+        let w = Seat::new("w18").unwrap();
+        assert_eq!(builder_label(&b), Some("lab1"));
+        assert!(is_builder_inbox(&b));
+        assert!(!is_builder_inbox(&l));
+        assert!(!is_builder_inbox(&r));
+        assert!(!is_builder_inbox(&w));
+        assert!(is_logs_address(&l));
+        assert!(!is_logs_address(&b));
+        assert_eq!(reply_build_id(&r), Some("20261207-120000-abcdef"));
+        assert!(is_reply_seat(&r));
+        assert!(!is_reply_seat(&w));
+        assert!(!is_reply_seat(&Seat::new("r-not-a-build-id").unwrap()));
+
+        assert!(crate::is_builder_note_subject(&w.builder_subject()));
+        assert!(!crate::is_builder_note_subject(&w.subject()));
+        assert!(!crate::is_builder_note_subject(&w.build_recovery_subject()));
+        assert!(crate::is_build_recovery_note_subject(
+            &w.build_recovery_subject()
+        ));
+        assert!(!crate::is_build_recovery_note_subject(&w.builder_subject()));
+        assert!(crate::is_protected_build_subject(&w.builder_subject()));
+        assert!(crate::is_protected_build_subject(
+            &w.build_recovery_subject()
+        ));
+        assert!(!crate::is_protected_build_subject(&w.subject()));
+        assert!(!crate::is_protected_build_subject(&w.owner_subject()));
+        assert!(!crate::is_protected_build_subject(&w.screen_subject()));
+    }
+
+    #[test]
+    fn receipt_generation_round_trips_distinct_delivery_expired_and_recovery_ids() {
+        let to = Seat::new("w18").unwrap();
+        let other = Seat::new("w19").unwrap();
+        let d = ReceiptGeneration::Delivery(42).message_id(&to);
+        let e = ReceiptGeneration::Expired(42).message_id(&to);
+        let r = ReceiptGeneration::Recovery(42).message_id(&to);
+        assert_ne!(d, e);
+        assert_ne!(d, r);
+        assert_ne!(e, r);
+        assert_eq!(
+            ReceiptGeneration::from_message_id(&d, &to),
+            Some(ReceiptGeneration::Delivery(42))
+        );
+        assert_eq!(
+            ReceiptGeneration::from_message_id(&e, &to),
+            Some(ReceiptGeneration::Expired(42))
+        );
+        assert_eq!(
+            ReceiptGeneration::from_message_id(&r, &to),
+            Some(ReceiptGeneration::Recovery(42))
+        );
+        assert_eq!(ReceiptGeneration::from_message_id(&d, &other), None);
+        assert_eq!(
+            ReceiptGeneration::from_message_id("build-other-42-w18", &to),
+            None
+        );
+    }
+
+    #[test]
+    fn build_completion_and_recovery_envelope_validation() {
+        let id = "20261207-120000-abcdef";
+        let job = sample_job(id, Some("w18"));
+        let summary = sample_summary(&job, "lab1", BuildStatus::Pass);
+        let comp = BuildCompletion {
+            v: BUILD_COMPLETION_VERSION,
+            delivery: 10,
+            job: job.clone(),
+            summary: summary.clone(),
+        };
+        assert!(comp.check().is_ok());
+        let bytes = serde_json::to_vec(&comp).unwrap();
+        let digest = completion_digest(&bytes);
+        assert!(check_completion_digest(&digest));
+
+        let mut bad_comp = comp.clone();
+        bad_comp.summary.status = BuildStatus::Running;
+        assert!(bad_comp.check().is_err());
+        let mut bad_wt = comp.clone();
+        bad_wt.job.worktree = true;
+        bad_wt.summary.worktree = true;
+        bad_wt.job.full = true;
+        assert!(bad_wt.check().is_err());
+
+        // Protected builder receipt validation (both reply_to and notify)
+        for recipient in [job.reply_to.clone(), Seat::new("w18").unwrap()] {
+            let mut note = crate::Note::new(
+                builder_inbox("lab1").unwrap(),
+                recipient,
+                crate::Kind::Receipt,
+                serde_json::to_string(&summary).unwrap(),
+            );
+            note.repo = Some(job.repo.clone());
+            note.head = Some(job.head.clone());
+            note.base = job.base.clone();
+            assert_eq!(validate_protected_builder_receipt(&note).unwrap(), summary);
+        }
+        let mut wrong_host = crate::Note::new(
+            builder_inbox("lab2").unwrap(),
+            job.reply_to.clone(),
+            crate::Kind::Receipt,
+            serde_json::to_string(&summary).unwrap(),
+        );
+        wrong_host.repo = Some(job.repo.clone());
+        wrong_host.head = Some(job.head.clone());
+        assert!(validate_protected_builder_receipt(&wrong_host).is_err());
+
+        // BuildRecovery::Expired (NotRun only)
+        let not_run = sample_summary(&job, "lab1", BuildStatus::NotRun);
+        let expired = BuildRecovery::Expired {
+            v: BUILD_RECOVERY_VERSION,
+            through: 10,
+            from: "lab1".into(),
+            job: job.clone(),
+            summary: not_run,
+        };
+        for recipient in [job.reply_to.clone(), Seat::new("w18").unwrap()] {
+            let mut n = crate::Note::new(
+                Seat::new("coord").unwrap(),
+                recipient,
+                crate::Kind::Receipt,
+                serde_json::to_string(&expired).unwrap(),
+            );
+            n.repo = Some(job.repo.clone());
+            n.head = Some(job.head.clone());
+            n.base = job.base.clone();
+            n.issue = job.issue;
+            assert!(expired.check(&n).is_ok());
+        }
+        // Expired with Pass or Fail is rejected
+        for bad_status in [BuildStatus::Pass, BuildStatus::Fail] {
+            let bad = BuildRecovery::Expired {
+                v: BUILD_RECOVERY_VERSION,
+                through: 10,
+                from: "lab1".into(),
+                job: job.clone(),
+                summary: sample_summary(&job, "lab1", bad_status),
+            };
+            let mut n = crate::Note::new(
+                Seat::new("coord").unwrap(),
+                job.reply_to.clone(),
+                crate::Kind::Receipt,
+                serde_json::to_string(&bad).unwrap(),
+            );
+            n.repo = Some(job.repo.clone());
+            n.head = Some(job.head.clone());
+            n.base = job.base.clone();
+            n.issue = job.issue;
+            assert!(bad.check(&n).is_err());
+        }
+        // Raw Summary JSON does not deserialize as BuildRecovery
+        assert!(
+            serde_json::from_str::<BuildRecovery>(&serde_json::to_string(&summary).unwrap())
+                .is_err()
+        );
+
+        // BuildRecovery::CompletionRef
+        let cref = BuildRecovery::CompletionRef {
+            v: BUILD_RECOVERY_VERSION,
+            delivery: 10,
+            run_rev: 3,
+            completion_rev: 2,
+            digest,
+            host: "lab1".into(),
+            job: job.clone(),
+        };
+        for recipient in [job.reply_to.clone(), Seat::new("w18").unwrap()] {
+            let mut n = crate::Note::new(
+                Seat::new("coord").unwrap(),
+                recipient,
+                crate::Kind::Receipt,
+                serde_json::to_string(&cref).unwrap(),
+            );
+            n.repo = Some(job.repo.clone());
+            n.head = Some(job.head.clone());
+            n.base = job.base.clone();
+            n.issue = job.issue;
+            assert!(cref.check(&n).is_ok());
+        }
+        let mut wrong_to = crate::Note::new(
+            Seat::new("coord").unwrap(),
+            Seat::new("w99").unwrap(),
+            crate::Kind::Receipt,
+            serde_json::to_string(&cref).unwrap(),
+        );
+        wrong_to.repo = Some(job.repo.clone());
+        wrong_to.head = Some(job.head.clone());
+        wrong_to.base = job.base.clone();
+        wrong_to.issue = job.issue;
+        assert!(cref.check(&wrong_to).is_err());
     }
 }

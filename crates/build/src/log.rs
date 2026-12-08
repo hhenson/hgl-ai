@@ -194,6 +194,35 @@ fn open_file(dir: &std::fs::File, path: &Path) -> std::io::Result<std::fs::File>
     Ok(current)
 }
 
+/// Validate and decode a log reply on the ordinary `hgl.notes.r-<id>` path.
+/// Log replies carry no build-result authority and must arrive as `Kind::Note` from
+/// `logs-<label>` with decoded bytes bounded by [`MAX`].
+pub fn parse_response(response: &Note, expected_sender: &Seat) -> Result<Vec<u8>, String> {
+    if response.sender != *expected_sender {
+        return Err("unexpected log response sender".into());
+    }
+    if response.kind != Kind::Note {
+        return Err("unexpected log response kind".into());
+    }
+    let response: Response = serde_json::from_str(&response.body).map_err(|e| e.to_string())?;
+    match response.data {
+        Some(data) => {
+            let max_encoded = (MAX as usize).div_ceil(3) * 4;
+            if data.len() > max_encoded {
+                return Err(format!("log response exceeds {MAX} byte limit"));
+            }
+            let decoded = STANDARD.decode(data).map_err(|e| e.to_string())?;
+            if decoded.len() as u64 > MAX {
+                return Err(format!("log response exceeds {MAX} byte limit"));
+            }
+            Ok(decoded)
+        }
+        None => Err(response
+            .error
+            .unwrap_or_else(|| "invalid log response".into())),
+    }
+}
+
 pub async fn request(
     bus: &Bus,
     sender: Seat,
@@ -222,16 +251,7 @@ pub async fn request(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("builder did not answer the log request")?;
-    if response.sender != dest {
-        return Err("unexpected log response sender".into());
-    }
-    let response: Response = serde_json::from_str(&response.body).map_err(|e| e.to_string())?;
-    match response.data {
-        Some(data) => STANDARD.decode(data).map_err(|e| e.to_string()),
-        None => Err(response
-            .error
-            .unwrap_or_else(|| "invalid log response".into())),
-    }
+    parse_response(&response, &dest)
 }
 
 pub async fn serve(
@@ -418,5 +438,51 @@ mod tests {
         assert!(read_status(&fd).is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
         assert!(read_status(&fd).is_some());
+    }
+
+    #[test]
+    fn parse_response_enforces_sender_kind_and_byte_limit() {
+        let dest = address("lab1").unwrap();
+        let reply = reply_seat("20261207-120000-abcdef").unwrap();
+        let ok_body = serde_json::to_string(&Response {
+            data: Some(STANDARD.encode(b"hello log\n")),
+            error: None,
+        })
+        .unwrap();
+        let ok_note = Note::new(dest.clone(), reply.clone(), Kind::Note, ok_body.clone());
+        assert_eq!(parse_response(&ok_note, &dest).unwrap(), b"hello log\n");
+
+        let err_body = serde_json::to_string(&Response {
+            data: None,
+            error: Some("build log is unavailable".into()),
+        })
+        .unwrap();
+        let err_note = Note::new(dest.clone(), reply.clone(), Kind::Note, err_body);
+        assert_eq!(
+            parse_response(&err_note, &dest).unwrap_err(),
+            "build log is unavailable"
+        );
+
+        // Wrong sender (builder-lab1 instead of logs-lab1) rejected
+        let wrong_sender = Note::new(
+            Seat::new("builder-lab1").unwrap(),
+            reply.clone(),
+            Kind::Note,
+            ok_body.clone(),
+        );
+        assert!(parse_response(&wrong_sender, &dest).is_err());
+
+        // Wrong kind (Kind::Receipt) rejected
+        let wrong_kind = Note::new(dest.clone(), reply.clone(), Kind::Receipt, ok_body);
+        assert!(parse_response(&wrong_kind, &dest).is_err());
+
+        // Over-limit bytes (> MAX) rejected
+        let big = serde_json::to_string(&Response {
+            data: Some(STANDARD.encode(vec![b'x'; MAX as usize + 1])),
+            error: None,
+        })
+        .unwrap();
+        let big_note = Note::new(dest.clone(), reply, Kind::Note, big);
+        assert!(parse_response(&big_note, &dest).is_err());
     }
 }

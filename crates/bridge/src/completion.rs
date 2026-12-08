@@ -2,6 +2,25 @@ use super::*;
 use crate::inbox_record::PendingRelease;
 use crate::turn::{Ending, Failure};
 
+/// A builder's receipt or coordinator build-recovery expiry reaches a task as the same
+/// bounded summary the CLI prints. Completion references are resolved into `resolved_receipts`
+/// before prompt construction and rendered there.
+pub(super) fn render_receipt(note: &hgl_ai_proto::Note) -> Option<String> {
+    if note.kind != Kind::Receipt {
+        return None;
+    }
+    if note.sender.as_str().starts_with("builder-") {
+        let summary: hgl_ai_proto::build::Summary = serde_json::from_str(note.body.trim()).ok()?;
+        return Some(hgl_ai_proto::render::render(&summary));
+    }
+    if let Ok(hgl_ai_proto::build::BuildRecovery::Expired { summary, .. }) =
+        serde_json::from_str::<hgl_ai_proto::build::BuildRecovery>(note.body.trim())
+    {
+        return Some(hgl_ai_proto::render::render(&summary));
+    }
+    None
+}
+
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
     /// is not busy. A note of a task whose tree a queued `assign` or `review` makes joins
@@ -216,10 +235,20 @@ impl<B: BusApi> Bridge<B> {
             .flat_map(|seq| st.tick_batch.range(..seq))
             .map(|(_, d)| (d.seq(), d.delivered(), d.note().clone()))
             .collect();
-        let tick_seqs = tick_notes.iter().map(|(seq, _, _)| *seq).collect();
+        let tick_seqs: Vec<u64> = tick_notes.iter().map(|(seq, _, _)| *seq).collect();
         let notes = group
             .iter()
             .map(|d| (d.seq(), d.delivered(), d.note().clone()))
+            .collect();
+        let resolved_receipts: HashMap<u64, hgl_ai_proto::build::Summary> = group
+            .iter()
+            .map(|d| d.seq())
+            .chain(tick_seqs.iter().copied())
+            .filter_map(|seq| {
+                st.resolved_receipts
+                    .get(&seq)
+                    .map(|r| (seq, r.summary.clone()))
+            })
             .collect();
         let (stop_tx, stop_rx) = watch::channel(Stop::None);
         let slot = TreeSlot::default();
@@ -229,6 +258,7 @@ impl<B: BusApi> Bridge<B> {
             create,
             notes,
             tick_notes,
+            resolved_receipts,
             hold,
             mode,
             binding_idx,
@@ -353,6 +383,15 @@ impl<B: BusApi> Bridge<B> {
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
                 let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
+                if complete {
+                    for &seq in &r.tick_seqs {
+                        if let Some(resolved) = st.resolved_receipts.remove(&seq)
+                            && let Some(key) = resolved.dedup_key
+                        {
+                            st.record_completed_completion(key);
+                        }
+                    }
+                }
                 // The turn's notes have left the loop's state: acked once the record
                 // drops them.
                 let mut done = Vec::new();
@@ -360,6 +399,11 @@ impl<B: BusApi> Bridge<B> {
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {
+                        if let Some(resolved) = st.resolved_receipts.remove(&d.seq())
+                            && let Some(key) = resolved.dedup_key
+                        {
+                            st.record_completed_completion(key);
+                        }
                         done.push(PendingRelease::ack(d.clone()));
                     }
                 }
@@ -371,6 +415,7 @@ impl<B: BusApi> Bridge<B> {
                 let mut moot = Vec::new();
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
+                        st.resolved_receipts.remove(&d.seq());
                         moot.push(PendingRelease::ack(d));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
@@ -446,7 +491,12 @@ impl<B: BusApi> Bridge<B> {
                     self.failed(seat, st, &ds, *failure).await;
                 }
             }
-            Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
+            Outcome::Shutdown => {
+                for d in &ds {
+                    st.resolved_receipts.remove(&d.seq());
+                }
+                nak_all(&ds, self.opts.nak_delay).await;
+            }
             Outcome::Busy(who) => {
                 // Another process holds the task's turn lock: wait, do not start a second turn.
                 st.busy
@@ -534,6 +584,7 @@ impl<B: BusApi> Bridge<B> {
                     );
                 }
                 for d in newest(ds.to_vec()) {
+                    st.resolved_receipts.remove(&d.seq());
                     if let Err(e) = d.nak(rule.wait()).await {
                         tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq = d.seq(), "holding the note for its retry: {e}");
                     }

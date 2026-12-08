@@ -6,8 +6,14 @@ use std::time::{Duration, Instant};
 use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::stream::RawMessageErrorKind;
 use async_nats::jetstream::{kv, stream};
-use hgl_ai_proto::build::{BUILDER_PREFIX, BuilderRecord, KV_BUILD, builder_key};
-use hgl_ai_proto::{KV_HOSTS, Note, STREAM_NOTES, Seat};
+use hgl_ai_proto::build::{
+    BUILDER_PREFIX, BuildCompletion, BuildMove, BuildRecovery, BuildStatus, BuilderRecord,
+    CompletionDedupKey, KV_BUILD, ReceiptCheck, ReceiptGeneration, ReceiptTrust, ResolvedReceipt,
+    RunRecord, Summary, builder_inbox, builder_key, check_build_id, completion_delivery_key,
+    completion_digest, is_build_address, is_builder_inbox, move_key, reply_seat, run_key,
+    validate_protected_builder_receipt,
+};
+use hgl_ai_proto::{KV_HOSTS, Kind, Note, STREAM_NOTES, Seat};
 
 use super::{
     Bus, BusError, Result, check_kv_key, keys, kv_read, list_json_where, live_entry, missing, nats,
@@ -254,8 +260,16 @@ impl Bus {
         Ok(records)
     }
 
-    /// The last note sent to `address` (an address no inbox serves, such as a build's
-    /// reply address), waiting up to `wait` for one. A note that does not parse is an error.
+    /// Pending (undelivered) notes waiting in `inbox`'s durable consumer, if provisioned.
+    pub async fn builder_pending(&self, inbox: &Seat) -> Result<Option<u64>> {
+        let (_, info) = self.inbox_consumer(inbox).await?;
+        Ok(info.map(|i| i.num_pending))
+    }
+
+    /// The last note sent on the ordinary subject `hgl.notes.<address>` (used by log
+    /// request/reply and other non-build-receipt replies), waiting up to `wait` for one.
+    /// A note that does not parse is an error. Never reads protected builder or
+    /// build-recovery subjects.
     pub async fn reply_wait(&self, address: &Seat, wait: Duration) -> Result<Option<Note>> {
         Ok(self
             .reply_wait_after(address, 0, wait)
@@ -263,8 +277,8 @@ impl Bus {
             .map(|(_, n)| n))
     }
 
-    /// [`Bus::reply_wait`] for a note after stream sequence `after` (one already read and
-    /// passed over), with its sequence; polling at the same pace either way.
+    /// [`Bus::reply_wait`] for a note on `hgl.notes.<address>` after stream sequence
+    /// `after` (one already read and passed over), with its sequence.
     pub async fn reply_wait_after(
         &self,
         address: &Seat,
@@ -272,28 +286,102 @@ impl Bus {
         wait: Duration,
     ) -> Result<Option<(u64, Note)>> {
         Ok(self
-            .poll_reply(address, after, wait, false)
+            .poll_ordinary_reply(address, after, wait)
             .await?
             .map(|(reply, _)| (reply.seq, reply.note)))
     }
 
-    /// Read receipts in publication order, retaining the message ID that names
-    /// their build delivery. A late displaced receipt cannot hide an earlier result.
+    /// Read build receipts and recovery notices in strict stream sequence order across
+    /// ordinary (`hgl.notes.<address>`), builder (`hgl.notes.builder.<address>`), and
+    /// build-recovery (`hgl.notes.build-recovery.<address>`), preserving each message's
+    /// actual broker `subject`, `seq`, and `Nats-Msg-Id`. Invalid or forged inputs are
+    /// skipped so a valid later reply is still received.
     pub async fn next_build_reply(
-        &self,
-        address: &Seat,
-        after: u64,
-        wait: Duration,
-    ) -> Result<Option<(super::StreamNote, Option<String>)>> {
-        self.poll_reply(address, after, wait, true).await
-    }
-
-    async fn poll_reply(
         &self,
         address: &Seat,
         mut after: u64,
         wait: Duration,
-        oldest_first: bool,
+    ) -> Result<Option<(super::StreamNote, Option<String>)>> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(&format!("stream {STREAM_NOTES}"), e))?;
+        let subjects = [
+            address.subject(),
+            address.builder_subject(),
+            address.build_recovery_subject(),
+        ];
+        let initial_last = stream.cached_info().state.last_sequence;
+        let deadline = Instant::now().checked_add(wait);
+        loop {
+            let next_seq = after.saturating_add(1);
+            let mut earliest: Option<async_nats::jetstream::message::StreamMessage> = None;
+            for subject in &subjects {
+                if let Some(m) = self
+                    .stream_raw(STREAM_NOTES, &stream, next_seq, Some(subject))
+                    .await?
+                    && m.sequence > after
+                    && earliest.as_ref().is_none_or(|e| m.sequence < e.sequence)
+                {
+                    earliest = Some(m);
+                }
+            }
+            if let Some(m) = earliest {
+                let subject = m.subject.to_string();
+                match self.intake.parse(
+                    &subject,
+                    &m.payload,
+                    Some(&m.headers),
+                    m.time.unix_timestamp(),
+                ) {
+                    Ok(note) => {
+                        let id = m
+                            .headers
+                            .get(async_nats::header::NATS_MESSAGE_ID)
+                            .map(|h| h.as_str().to_owned());
+                        return Ok(Some((
+                            super::StreamNote {
+                                seq: m.sequence,
+                                subject,
+                                msg_id: id.clone(),
+                                note,
+                            },
+                            id,
+                        )));
+                    }
+                    Err(why) => {
+                        tracing::debug!(
+                            seq = m.sequence,
+                            %subject,
+                            "skipping invalid build reply: {why}"
+                        );
+                        after = m.sequence;
+                        if deadline
+                            .is_some_and(|d| Instant::now() >= d && m.sequence >= initial_last)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
+            }
+            let left = match deadline {
+                Some(d) => d.saturating_duration_since(Instant::now()),
+                None => POLL,
+            };
+            if left.is_zero() {
+                return Ok(None);
+            }
+            tokio::time::sleep(left.min(POLL)).await;
+        }
+    }
+
+    async fn poll_ordinary_reply(
+        &self,
+        address: &Seat,
+        after: u64,
+        wait: Duration,
     ) -> Result<Option<(super::StreamNote, Option<String>)>> {
         let stream = self
             .js
@@ -303,36 +391,31 @@ impl Bus {
         let subject = address.subject();
         let deadline = Instant::now().checked_add(wait);
         loop {
-            let message = if oldest_first {
-                stream
-                    .get_first_raw_message_by_subject(&subject, after.saturating_add(1))
-                    .await
-            } else {
-                stream.get_last_raw_message_by_subject(&subject).await
-            };
-            match message {
+            match stream.get_last_raw_message_by_subject(&subject).await {
                 Ok(m) if m.sequence > after => {
-                    let note = match self.intake.parse(
-                        m.subject.as_str(),
-                        &m.payload,
-                        Some(&m.headers),
-                        m.time.unix_timestamp(),
-                    ) {
-                        Ok(note) => note,
-                        Err(_) if oldest_first => {
-                            after = m.sequence;
-                            if deadline.is_some_and(|d| Instant::now() >= d) {
-                                return Ok(None);
-                            }
-                            continue;
-                        }
-                        Err(r) => {
-                            return Err(BusError::Nats(format!("the reply to {address}: {r}")));
-                        }
-                    };
-                    let id = m.headers.get(async_nats::header::NATS_MESSAGE_ID)
+                    let stored_subject = m.subject.to_string();
+                    let note = self
+                        .intake
+                        .parse(
+                            &stored_subject,
+                            &m.payload,
+                            Some(&m.headers),
+                            m.time.unix_timestamp(),
+                        )
+                        .map_err(|r| BusError::Nats(format!("the reply to {address}: {r}")))?;
+                    let id = m
+                        .headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
                         .map(|h| h.as_str().to_owned());
-                    return Ok(Some((super::StreamNote { seq: m.sequence, note }, id)));
+                    return Ok(Some((
+                        super::StreamNote {
+                            seq: m.sequence,
+                            subject: stored_subject,
+                            msg_id: id.clone(),
+                            note,
+                        },
+                        id,
+                    )));
                 }
                 // Already read: wait for a newer one.
                 Ok(_) => {}
@@ -351,6 +434,535 @@ impl Bus {
             tokio::time::sleep(left.min(POLL)).await;
         }
     }
+
+    /// Read the committed handoff fence (`BuildMove`) for build `id`, checking both
+    /// `HGL_BUILD/run.<id>` and the `HGL_STATE/moved.build.<id>` journal that outlives
+    /// normal run trimming.
+    pub async fn build_movement(&self, id: &str) -> Result<Option<BuildMove>> {
+        Box::pin(self.build_movement_inner(id)).await
+    }
+
+    async fn build_movement_inner(&self, id: &str) -> Result<Option<BuildMove>> {
+        check_build_id(id).map_err(|_| BusError::Nats("invalid build id".into()))?;
+        #[derive(serde::Deserialize)]
+        struct Pending {
+            handoff: Option<BuildMove>,
+        }
+        let pending = self
+            .build_get(&run_key(id))
+            .await?
+            .map(|e| serde_json::from_slice::<Pending>(&e.value))
+            .transpose()
+            .map_err(|_| BusError::Nats("invalid build summary".into()))?
+            .and_then(|p| p.handoff);
+        let saved = self
+            .state_get(&move_key(id))
+            .await?
+            .map(|e| serde_json::from_str::<BuildMove>(&e.value))
+            .transpose()
+            .map_err(|_| BusError::Nats("invalid build handoff".into()))?;
+        let latest = saved.into_iter().chain(pending).max_by_key(|m| m.through);
+        if latest.as_ref().is_some_and(|m| m.job.id != id) {
+            return Err(BusError::Nats("build handoff id mismatch".into()));
+        }
+        Ok(latest)
+    }
+
+    /// Validate and resolve a build receipt or coordinator build-recovery notice across
+    /// protected (`hgl.notes.builder.*`, `hgl.notes.build-recovery.*`) and legacy
+    /// (`hgl.notes.*`) subjects. Hub/transport failures return `Err(BusError)`; structural
+    /// or provenance rejections return `Ok(ReceiptCheck::Invalid(_))`.
+    pub async fn resolve_build_receipt(
+        &self,
+        reply: &super::StreamNote,
+        msg_id: Option<&str>,
+        expected_id: Option<&str>,
+    ) -> Result<ReceiptCheck> {
+        Box::pin(self.resolve_build_receipt_inner(reply, msg_id, expected_id)).await
+    }
+
+    async fn resolve_build_receipt_inner(
+        &self,
+        reply: &super::StreamNote,
+        msg_id: Option<&str>,
+        expected_id: Option<&str>,
+    ) -> Result<ReceiptCheck> {
+        let note = &reply.note;
+        let effective_msg_id = msg_id.or(reply.msg_id.as_deref());
+        if reply.subject == note.recipient.builder_subject() {
+            let summary = match validate_protected_builder_receipt(note) {
+                Ok(s) => s,
+                Err(why) => return Ok(ReceiptCheck::Invalid(why)),
+            };
+            let movement = self.build_movement(&summary.id).await?;
+            return Ok(validate_protected_builder_receipt_delivery(
+                reply,
+                effective_msg_id,
+                expected_id,
+                movement.as_ref(),
+            ));
+        }
+        if reply.subject == note.recipient.build_recovery_subject() {
+            if note.sender != *self.coord_seat()
+                || note.sender.is_reserved()
+                || is_build_address(&note.sender)
+            {
+                return Ok(ReceiptCheck::Invalid(format!(
+                    "build-recovery sender {} is not coordinator {}",
+                    note.sender,
+                    self.coord_seat()
+                )));
+            }
+            let recovery: BuildRecovery = match serde_json::from_str(note.body.trim()) {
+                Ok(r) => r,
+                Err(_) => {
+                    return Ok(ReceiptCheck::Invalid(
+                        "invalid build-recovery payload".into(),
+                    ));
+                }
+            };
+            if let Err(why) = recovery.check(note) {
+                return Ok(ReceiptCheck::Invalid(why));
+            }
+            match &recovery {
+                BuildRecovery::Expired { job, .. } => {
+                    let movement = self.build_movement(&job.id).await?;
+                    return Ok(validate_build_recovery_expired(
+                        reply,
+                        effective_msg_id,
+                        self.coord_seat(),
+                        expected_id,
+                        movement.as_ref(),
+                    ));
+                }
+                BuildRecovery::CompletionRef {
+                    delivery,
+                    run_rev,
+                    completion_rev,
+                    job,
+                    ..
+                } => {
+                    let movement = self.build_movement(&job.id).await?;
+                    let run_key = run_key(&job.id);
+                    let run_at_rev = self.build_get_revision(&run_key, *run_rev).await?;
+                    let latest_run = self.build_get(&run_key).await?;
+                    let comp_key = completion_delivery_key(*delivery);
+                    let comp_at_rev = self.build_get_revision(&comp_key, *completion_rev).await?;
+                    return Ok(validate_build_recovery_completion_ref(
+                        reply,
+                        effective_msg_id,
+                        self.coord_seat(),
+                        expected_id,
+                        movement.as_ref(),
+                        run_at_rev.as_ref().map(|e| e.value.as_slice()),
+                        latest_run
+                            .as_ref()
+                            .map(|e| (e.revision, e.value.as_slice())),
+                        comp_at_rev.as_ref().map(|e| e.value.as_slice()),
+                    ));
+                }
+            }
+        }
+        if reply.subject == note.recipient.subject() {
+            let summary = match parse_legacy_receipt_body(note, expected_id) {
+                Ok(s) => s,
+                Err(why) => return Ok(ReceiptCheck::Invalid(why)),
+            };
+            let movement = if check_build_id(&summary.id).is_ok() {
+                self.build_movement(&summary.id).await?
+            } else {
+                None
+            };
+            return Ok(validate_legacy_ordinary_receipt(
+                reply,
+                effective_msg_id,
+                expected_id,
+                movement.as_ref(),
+            ));
+        }
+        Ok(ReceiptCheck::Invalid(format!(
+            "unexpected build receipt subject {}",
+            reply.subject
+        )))
+    }
+}
+
+/// Validate a protected builder execution receipt (`hgl.notes.builder.<recipient>`) against
+/// its `Nats-Msg-Id` generation and optional `BuildMove` fence.
+pub fn validate_protected_builder_receipt_delivery(
+    reply: &super::StreamNote,
+    msg_id: Option<&str>,
+    expected_id: Option<&str>,
+    movement: Option<&BuildMove>,
+) -> ReceiptCheck {
+    let note = &reply.note;
+    if reply.subject != note.recipient.builder_subject() {
+        return ReceiptCheck::Invalid("receipt is not on the builder subject".into());
+    }
+    let summary = match validate_protected_builder_receipt(note) {
+        Ok(s) => s,
+        Err(why) => return ReceiptCheck::Invalid(why),
+    };
+    if let Some(id) = expected_id {
+        if summary.id != id {
+            return ReceiptCheck::Invalid("receipt build id mismatch".into());
+        }
+        if reply_seat(id).ok().as_ref() != Some(&note.recipient) {
+            return ReceiptCheck::Invalid(
+                "receipt recipient is not the build reply address".into(),
+            );
+        }
+    }
+    let Some(ReceiptGeneration::Delivery(delivery)) =
+        msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient))
+    else {
+        return ReceiptCheck::Invalid(
+            "builder receipt missing matching build-receipt message id".into(),
+        );
+    };
+    if delivery == 0 || delivery >= reply.seq {
+        return ReceiptCheck::Invalid("builder receipt delivery sequence is out of order".into());
+    }
+    if let Some(m) = movement {
+        if !m.owns_generation(&summary.host, delivery) {
+            return ReceiptCheck::Invalid("builder receipt generation is fenced by handoff".into());
+        }
+        let job = &m.job;
+        if job.check(note).is_err()
+            || summary.id != job.id
+            || summary.repo != job.repo
+            || summary.head.as_deref() != Some(job.head.as_str())
+            || summary.base != job.base
+            || summary.worktree != job.worktree
+            || (note.recipient != job.reply_to && job.notify.as_ref() != Some(&note.recipient))
+        {
+            return ReceiptCheck::Invalid("builder receipt differs from frozen handoff job".into());
+        }
+    }
+    let build_id = summary.id.clone();
+    ReceiptCheck::Valid(ResolvedReceipt {
+        summary,
+        trust: ReceiptTrust::Builder,
+        dedup_key: Some(CompletionDedupKey {
+            build_id,
+            delivery,
+            expired: false,
+        }),
+    })
+}
+
+/// Validate a coordinator sleep-expiry `NotRun` notice (`hgl.notes.build-recovery.<recipient>`)
+/// against its committed `BuildMove` fence (`to == None`, matching `from`, `through`, and `job`)
+/// and `build-expired-<through>-<recipient>` message ID. Works for both `r-<id>` and notify seat,
+/// including after normal run trimming.
+pub fn validate_build_recovery_expired(
+    reply: &super::StreamNote,
+    msg_id: Option<&str>,
+    coord: &Seat,
+    expected_id: Option<&str>,
+    movement: Option<&BuildMove>,
+) -> ReceiptCheck {
+    let note = &reply.note;
+    if reply.subject != note.recipient.build_recovery_subject() {
+        return ReceiptCheck::Invalid("expiry is not on the build-recovery subject".into());
+    }
+    if note.sender != *coord || note.sender.is_reserved() || is_build_address(&note.sender) {
+        return ReceiptCheck::Invalid("expiry sender is not the configured coordinator".into());
+    }
+    let recovery: BuildRecovery = match serde_json::from_str(note.body.trim()) {
+        Ok(r) => r,
+        Err(_) => return ReceiptCheck::Invalid("invalid build-recovery payload".into()),
+    };
+    if let Err(why) = recovery.check(note) {
+        return ReceiptCheck::Invalid(why);
+    }
+    let BuildRecovery::Expired {
+        through,
+        from,
+        job,
+        summary,
+        ..
+    } = recovery
+    else {
+        return ReceiptCheck::Invalid("expected expired build-recovery payload".into());
+    };
+    if let Some(id) = expected_id {
+        if job.id != id {
+            return ReceiptCheck::Invalid("build-recovery expiry build id mismatch".into());
+        }
+        if note.recipient != job.reply_to {
+            return ReceiptCheck::Invalid("build-recovery expiry recipient mismatch".into());
+        }
+    }
+    let Some(ReceiptGeneration::Expired(seq)) =
+        msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient))
+    else {
+        return ReceiptCheck::Invalid(
+            "build-recovery expiry missing matching build-expired message id".into(),
+        );
+    };
+    if seq != through || through >= reply.seq {
+        return ReceiptCheck::Invalid("build-recovery expiry sequence mismatch".into());
+    }
+    let Some(m) = movement else {
+        return ReceiptCheck::Invalid(
+            "build-recovery expiry lacks a committed handoff fence".into(),
+        );
+    };
+    if m.to.is_some()
+        || m.from.as_deref() != Some(from.as_str())
+        || m.through != through
+        || m.job != job
+    {
+        return ReceiptCheck::Invalid(
+            "build-recovery expiry disagrees with committed handoff".into(),
+        );
+    }
+    let build_id = job.id;
+    ReceiptCheck::Valid(ResolvedReceipt {
+        summary,
+        trust: ReceiptTrust::RecoveryExpired,
+        dedup_key: Some(CompletionDedupKey {
+            build_id,
+            delivery: through,
+            expired: true,
+        }),
+    })
+}
+
+/// Validate and resolve a coordinator "already final" completion reference
+/// (`hgl.notes.build-recovery.<recipient>`) against the winning `HGL_BUILD/run.<id>`
+/// provenance and builder-written `HGL_BUILD/completion.<delivery>` evidence.
+/// Rejects orphan `completion.<delivery>` writes, mutable `run.<id>` rows without matching
+/// builder completion bytes, and historical `run.<id>` rows without provenance.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_build_recovery_completion_ref(
+    reply: &super::StreamNote,
+    msg_id: Option<&str>,
+    coord: &Seat,
+    expected_id: Option<&str>,
+    movement: Option<&BuildMove>,
+    run_at_rev: Option<&[u8]>,
+    latest_run: Option<(u64, &[u8])>,
+    completion_at_rev: Option<&[u8]>,
+) -> ReceiptCheck {
+    let note = &reply.note;
+    if reply.subject != note.recipient.build_recovery_subject() {
+        return ReceiptCheck::Invalid("completion ref is not on the build-recovery subject".into());
+    }
+    if note.sender != *coord || note.sender.is_reserved() || is_build_address(&note.sender) {
+        return ReceiptCheck::Invalid(
+            "completion ref sender is not the configured coordinator".into(),
+        );
+    }
+    let recovery: BuildRecovery = match serde_json::from_str(note.body.trim()) {
+        Ok(r) => r,
+        Err(_) => return ReceiptCheck::Invalid("invalid build-recovery payload".into()),
+    };
+    if let Err(why) = recovery.check(note) {
+        return ReceiptCheck::Invalid(why);
+    }
+    let BuildRecovery::CompletionRef {
+        delivery,
+        run_rev,
+        completion_rev,
+        digest,
+        host,
+        job,
+        ..
+    } = recovery
+    else {
+        return ReceiptCheck::Invalid("expected completion-ref build-recovery payload".into());
+    };
+    if let Some(id) = expected_id {
+        if job.id != id {
+            return ReceiptCheck::Invalid("completion ref build id mismatch".into());
+        }
+        if note.recipient != job.reply_to {
+            return ReceiptCheck::Invalid("completion ref recipient mismatch".into());
+        }
+    }
+    let Some(ReceiptGeneration::Recovery(seq)) =
+        msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient))
+    else {
+        return ReceiptCheck::Invalid(
+            "completion ref missing matching build-recovery message id".into(),
+        );
+    };
+    if seq != delivery || delivery >= reply.seq {
+        return ReceiptCheck::Invalid("completion ref delivery sequence mismatch".into());
+    }
+    if let Some(m) = movement
+        && !m.owns_delivery(&job, &host, delivery)
+    {
+        return ReceiptCheck::Invalid("completion ref delivery is fenced by handoff".into());
+    }
+    let Some(run_bytes) = run_at_rev else {
+        return ReceiptCheck::Invalid(
+            "orphan completion evidence: referenced winning run revision is absent".into(),
+        );
+    };
+    let run_rec: RunRecord = match serde_json::from_slice(run_bytes) {
+        Ok(r) => r,
+        Err(_) => return ReceiptCheck::Invalid("invalid winning run record".into()),
+    };
+    let Some(prov) = &run_rec.completion else {
+        return ReceiptCheck::Invalid(
+            "historical run row without completion provenance cannot establish completion".into(),
+        );
+    };
+    if prov.delivery != delivery || prov.completion_rev != completion_rev || prov.digest != digest {
+        return ReceiptCheck::Invalid(
+            "winning run provenance does not match completion reference".into(),
+        );
+    }
+    if run_rec.summary.id != job.id
+        || run_rec.summary.repo != job.repo
+        || run_rec.summary.head.as_deref() != Some(job.head.as_str())
+        || run_rec.summary.base != job.base
+        || run_rec.summary.worktree != job.worktree
+        || run_rec.summary.host != host
+        || !run_rec.summary.status.is_final()
+    {
+        return ReceiptCheck::Invalid(
+            "winning run summary differs from completion reference".into(),
+        );
+    }
+    if let Some((latest_rev, latest_bytes)) = latest_run {
+        if latest_rev < run_rev {
+            return ReceiptCheck::Invalid(
+                "latest run revision precedes referenced run revision".into(),
+            );
+        }
+        if latest_rev > run_rev {
+            let Ok(latest) = serde_json::from_slice::<RunRecord>(latest_bytes) else {
+                return ReceiptCheck::Invalid("invalid latest run record".into());
+            };
+            if latest.handoff.is_some() || latest.completion.as_ref() != Some(prov) {
+                return ReceiptCheck::Invalid(
+                    "referenced run revision was superseded by a later run update".into(),
+                );
+            }
+        }
+    }
+    let Some(comp_bytes) = completion_at_rev else {
+        return ReceiptCheck::Invalid(
+            "mutable run row alone cannot establish completion: builder evidence is absent".into(),
+        );
+    };
+    if completion_digest(comp_bytes) != digest {
+        return ReceiptCheck::Invalid("builder completion evidence digest mismatch".into());
+    }
+    let comp: BuildCompletion = match serde_json::from_slice(comp_bytes) {
+        Ok(c) => c,
+        Err(_) => return ReceiptCheck::Invalid("invalid builder completion evidence".into()),
+    };
+    if let Err(why) = comp.check() {
+        return ReceiptCheck::Invalid(why);
+    }
+    if comp.delivery != delivery
+        || comp.job != job
+        || comp.summary.host != host
+        || comp.summary.status != run_rec.summary.status
+    {
+        return ReceiptCheck::Invalid(
+            "builder completion evidence differs from referenced job or winning run".into(),
+        );
+    }
+    let build_id = job.id;
+    ReceiptCheck::Valid(ResolvedReceipt {
+        summary: comp.summary,
+        trust: ReceiptTrust::RecoveryCompletion,
+        dedup_key: Some(CompletionDedupKey {
+            build_id,
+            delivery,
+            expired: false,
+        }),
+    })
+}
+
+fn parse_legacy_receipt_body(
+    note: &Note,
+    expected_id: Option<&str>,
+) -> std::result::Result<Summary, String> {
+    if note.kind != Kind::Receipt || !note.sender.as_str().starts_with("builder-") {
+        return Err(format!(
+            "a {} from {} is not a builder's receipt",
+            note.kind, note.sender
+        ));
+    }
+    let summary: Summary = serde_json::from_str(note.body.trim())
+        .map_err(|_| "invalid build receipt summary".to_string())?;
+    if let Some(id) = expected_id
+        && summary.id != id
+    {
+        return Err("receipt build id mismatch".into());
+    }
+    Ok(summary)
+}
+
+/// Legacy compatibility check for ordinary `hgl.notes.<recipient>` receipts after handoff.
+pub fn current_legacy_receipt(
+    movement: &BuildMove,
+    reply: &super::StreamNote,
+    msg_id: Option<&str>,
+    summary: &Summary,
+) -> bool {
+    let note = &reply.note;
+    let job = &movement.job;
+    if note.recipient != job.reply_to
+        || job.check(note).is_err()
+        || summary.id != job.id
+        || summary.repo != job.repo
+        || summary.head != note.head
+        || summary.base != note.base
+        || builder_inbox(&summary.host).ok().as_ref() != Some(&note.sender)
+        || !is_builder_inbox(&note.sender)
+    {
+        return false;
+    }
+    let generation = msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient));
+    match (&movement.to, generation) {
+        (Some(_), Some(ReceiptGeneration::Delivery(seq))) => {
+            movement.owns_generation(&summary.host, seq) && seq < reply.seq
+        }
+        (None, Some(ReceiptGeneration::Expired(seq))) => {
+            seq == movement.through
+                && summary.status == BuildStatus::NotRun
+                && movement
+                    .from
+                    .as_ref()
+                    .is_none_or(|label| label == &summary.host)
+        }
+        _ => false,
+    }
+}
+
+/// Legacy ordinary compatibility validation (`hgl.notes.<recipient>`). Never upgrades an
+/// ordinary receipt to protected-subject trust.
+pub fn validate_legacy_ordinary_receipt(
+    reply: &super::StreamNote,
+    msg_id: Option<&str>,
+    expected_id: Option<&str>,
+    movement: Option<&BuildMove>,
+) -> ReceiptCheck {
+    if reply.subject != reply.note.recipient.subject() {
+        return ReceiptCheck::Invalid("not an ordinary receipt subject".into());
+    }
+    let summary = match parse_legacy_receipt_body(&reply.note, expected_id) {
+        Ok(s) => s,
+        Err(why) => return ReceiptCheck::Invalid(why),
+    };
+    if let Some(m) = movement
+        && !current_legacy_receipt(m, reply, msg_id, &summary)
+    {
+        return ReceiptCheck::Invalid("legacy receipt does not match current handoff".into());
+    }
+    ReceiptCheck::Valid(ResolvedReceipt {
+        summary,
+        trust: ReceiptTrust::LegacyOrdinary,
+        dedup_key: None,
+    })
 }
 
 /// Read through the sequence API available under deployed single-account NKey grants.
@@ -389,5 +1001,449 @@ fn entry(e: kv::Entry) -> BuildEntry {
         value: e.value.to_vec(),
         revision: e.revision,
         created: e.created.unix_timestamp(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StreamNote;
+    use hgl_ai_proto::Kind;
+    use hgl_ai_proto::build::{
+        BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BUILD_VERSION, BuildJob, BuildStatus,
+        CompletionProvenance, Platform, Tests, builder_inbox,
+    };
+    use std::collections::BTreeMap;
+
+    fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
+        BuildJob {
+            v: BUILD_VERSION,
+            id: id.into(),
+            repo: "hgl-ai".into(),
+            head: "a".repeat(40),
+            base: Some("main".into()),
+            train_base: Vec::new(),
+            issue: 1383,
+            steps: None,
+            recipe_rev: Some(1),
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+            reply_to: reply_seat(id).unwrap(),
+            notify: notify.map(|s| Seat::new(s).unwrap()),
+            requester: "w18".into(),
+        }
+    }
+
+    fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
+        Summary {
+            builder_job: true,
+            slot: None,
+            worktree: job.worktree,
+            queued_ms: None,
+            checkout_sha: None,
+            tree: None,
+            v: BUILD_VERSION,
+            id: job.id.clone(),
+            repo: job.repo.clone(),
+            head: Some(job.head.clone()),
+            base: job.base.clone(),
+            base_sha: None,
+            dirty: false,
+            host: host.into(),
+            platform: Platform::Linux,
+            executor: "local".into(),
+            proxy: None,
+            requester: Some(job.requester.clone()),
+            issue: None,
+            status,
+            reason: None,
+            not_run_cause: None,
+            recipe_rev: job.recipe_rev,
+            started_at: "20261207T120000Z".into(),
+            ended_at: Some("20261207T120100Z".into()),
+            wall_ms: 500,
+            log_dir: "logs".into(),
+            steps: vec![],
+            total_steps: None,
+            errors: vec![],
+            errors_total: 0,
+            tests: Tests::default(),
+            warnings_total: 0,
+            warnings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn protected_builder_receipt_delivery_checks_generation_and_handoff() {
+        let id = "20261207-120000-abcdef";
+        let job = sample_job(id, Some("w18"));
+        let summary = sample_summary(&job, "lab1", BuildStatus::Pass);
+        let mut note = Note::new(
+            builder_inbox("lab1").unwrap(),
+            job.reply_to.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&summary).unwrap(),
+        );
+        note.repo = Some(job.repo.clone());
+        note.head = Some(job.head.clone());
+        note.base = job.base.clone();
+        note.issue = job.issue;
+        let msg_id = ReceiptGeneration::Delivery(10).message_id(&note.recipient);
+        let reply = StreamNote::with_meta(
+            12,
+            note.recipient.builder_subject(),
+            Some(msg_id.clone()),
+            note.clone(),
+        );
+
+        let ReceiptCheck::Valid(res) =
+            validate_protected_builder_receipt_delivery(&reply, Some(&msg_id), Some(id), None)
+        else {
+            panic!("expected valid protected builder receipt");
+        };
+        assert_eq!(res.trust, ReceiptTrust::Builder);
+        assert_eq!(
+            res.dedup_key,
+            Some(CompletionDedupKey {
+                build_id: id.into(),
+                delivery: 10,
+                expired: false,
+            })
+        );
+
+        // Missing or mismatched message id rejected
+        assert!(matches!(
+            validate_protected_builder_receipt_delivery(&reply, None, Some(id), None),
+            ReceiptCheck::Invalid(_)
+        ));
+        // Out-of-order delivery >= reply.seq rejected
+        let ooo = StreamNote::with_meta(
+            10,
+            note.recipient.builder_subject(),
+            Some(msg_id.clone()),
+            note.clone(),
+        );
+        assert!(matches!(
+            validate_protected_builder_receipt_delivery(&ooo, Some(&msg_id), Some(id), None),
+            ReceiptCheck::Invalid(_)
+        ));
+        // Fenced by BuildMove rejected
+        let fenced = BuildMove {
+            through: 10,
+            job: job.clone(),
+            to: Some("lab2".into()),
+            from: Some("lab1".into()),
+        };
+        assert!(matches!(
+            validate_protected_builder_receipt_delivery(
+                &reply,
+                Some(&msg_id),
+                Some(id),
+                Some(&fenced),
+            ),
+            ReceiptCheck::Invalid(_)
+        ));
+        // Replacement generation accepted by BuildMove
+        let replacement = BuildMove {
+            through: 5,
+            job: job.clone(),
+            to: Some("lab1".into()),
+            from: Some("lab0".into()),
+        };
+        assert!(matches!(
+            validate_protected_builder_receipt_delivery(
+                &reply,
+                Some(&msg_id),
+                Some(id),
+                Some(&replacement),
+            ),
+            ReceiptCheck::Valid(_)
+        ));
+    }
+
+    #[test]
+    fn build_recovery_expired_requires_committed_not_run_fence() {
+        let id = "20261207-120000-abcdef";
+        let job = sample_job(id, Some("w18"));
+        let coord = Seat::new("coord").unwrap();
+        let not_run = sample_summary(&job, "lab1", BuildStatus::NotRun);
+        let expired = BuildRecovery::Expired {
+            v: BUILD_RECOVERY_VERSION,
+            through: 10,
+            from: "lab1".into(),
+            job: job.clone(),
+            summary: not_run,
+        };
+        let fence = BuildMove {
+            through: 10,
+            job: job.clone(),
+            to: None,
+            from: Some("lab1".into()),
+        };
+
+        for (recipient, expected) in [
+            (job.reply_to.clone(), Some(id)),
+            (Seat::new("w18").unwrap(), None),
+        ] {
+            let mut note = Note::new(
+                coord.clone(),
+                recipient.clone(),
+                Kind::Receipt,
+                serde_json::to_string(&expired).unwrap(),
+            );
+            note.repo = Some(job.repo.clone());
+            note.head = Some(job.head.clone());
+            note.base = job.base.clone();
+            note.issue = job.issue;
+            let msg_id = ReceiptGeneration::Expired(10).message_id(&recipient);
+            let reply = StreamNote::with_meta(
+                15,
+                recipient.build_recovery_subject(),
+                Some(msg_id.clone()),
+                note,
+            );
+            let ReceiptCheck::Valid(res) = validate_build_recovery_expired(
+                &reply,
+                Some(&msg_id),
+                &coord,
+                expected,
+                Some(&fence),
+            ) else {
+                panic!("expected valid expired recovery for {recipient}");
+            };
+            assert_eq!(res.trust, ReceiptTrust::RecoveryExpired);
+            assert_eq!(res.summary.status, BuildStatus::NotRun);
+            assert_eq!(
+                res.dedup_key,
+                Some(CompletionDedupKey {
+                    build_id: id.into(),
+                    delivery: 10,
+                    expired: true,
+                })
+            );
+            // Unfenced expiry rejected
+            assert!(matches!(
+                validate_build_recovery_expired(&reply, Some(&msg_id), &coord, expected, None),
+                ReceiptCheck::Invalid(_)
+            ));
+            // Non-terminal handoff (to == Some) rejected
+            let moved = BuildMove {
+                to: Some("lab2".into()),
+                ..fence.clone()
+            };
+            assert!(matches!(
+                validate_build_recovery_expired(
+                    &reply,
+                    Some(&msg_id),
+                    &coord,
+                    expected,
+                    Some(&moved),
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+            // Wrong msg_id (Recovery instead of Expired) rejected
+            let wrong_id = ReceiptGeneration::Recovery(10).message_id(&recipient);
+            assert!(matches!(
+                validate_build_recovery_expired(
+                    &reply,
+                    Some(&wrong_id),
+                    &coord,
+                    expected,
+                    Some(&fence),
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn build_recovery_completion_ref_requires_run_provenance_and_builder_completion() {
+        let id = "20261207-120000-abcdef";
+        let job = sample_job(id, Some("w18"));
+        let coord = Seat::new("coord").unwrap();
+        let summary = sample_summary(&job, "lab1", BuildStatus::Pass);
+        let comp = BuildCompletion {
+            v: BUILD_COMPLETION_VERSION,
+            delivery: 10,
+            job: job.clone(),
+            summary: summary.clone(),
+        };
+        let comp_bytes = serde_json::to_vec(&comp).unwrap();
+        let digest = completion_digest(&comp_bytes);
+        let run_rec = RunRecord {
+            summary: summary.clone(),
+            completion: Some(CompletionProvenance {
+                delivery: 10,
+                completion_rev: 2,
+                digest: digest.clone(),
+            }),
+            handoff: None,
+        };
+        let run_bytes = serde_json::to_vec(&run_rec).unwrap();
+
+        let cref = BuildRecovery::CompletionRef {
+            v: BUILD_RECOVERY_VERSION,
+            delivery: 10,
+            run_rev: 4,
+            completion_rev: 2,
+            digest: digest.clone(),
+            host: "lab1".into(),
+            job: job.clone(),
+        };
+        for (recipient, expected) in [
+            (job.reply_to.clone(), Some(id)),
+            (Seat::new("w18").unwrap(), None),
+        ] {
+            let mut note = Note::new(
+                coord.clone(),
+                recipient.clone(),
+                Kind::Receipt,
+                serde_json::to_string(&cref).unwrap(),
+            );
+            note.repo = Some(job.repo.clone());
+            note.head = Some(job.head.clone());
+            note.base = job.base.clone();
+            note.issue = job.issue;
+            let msg_id = ReceiptGeneration::Recovery(10).message_id(&recipient);
+            let reply = StreamNote::with_meta(
+                18,
+                recipient.build_recovery_subject(),
+                Some(msg_id.clone()),
+                note,
+            );
+            let ReceiptCheck::Valid(res) = validate_build_recovery_completion_ref(
+                &reply,
+                Some(&msg_id),
+                &coord,
+                expected,
+                None,
+                Some(&run_bytes),
+                Some((4, &run_bytes)),
+                Some(&comp_bytes),
+            ) else {
+                panic!("expected valid completion ref for {recipient}");
+            };
+            assert_eq!(res.trust, ReceiptTrust::RecoveryCompletion);
+            assert_eq!(res.summary, summary);
+            // Shares the exact same CompletionDedupKey as direct builder delivery!
+            assert_eq!(
+                res.dedup_key,
+                Some(CompletionDedupKey {
+                    build_id: id.into(),
+                    delivery: 10,
+                    expired: false,
+                })
+            );
+
+            // Reject orphan completion.<delivery> without winning run.<id>
+            assert!(matches!(
+                validate_build_recovery_completion_ref(
+                    &reply,
+                    Some(&msg_id),
+                    &coord,
+                    expected,
+                    None,
+                    None,
+                    None,
+                    Some(&comp_bytes),
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+            // Reject mutable run.<id> without matching builder completion.<delivery>
+            assert!(matches!(
+                validate_build_recovery_completion_ref(
+                    &reply,
+                    Some(&msg_id),
+                    &coord,
+                    expected,
+                    None,
+                    Some(&run_bytes),
+                    Some((4, &run_bytes)),
+                    None,
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+            // Reject historical run.<id> row without provenance
+            let historical = serde_json::to_vec(&summary).unwrap();
+            assert!(matches!(
+                validate_build_recovery_completion_ref(
+                    &reply,
+                    Some(&msg_id),
+                    &coord,
+                    expected,
+                    None,
+                    Some(&historical),
+                    Some((4, &historical)),
+                    Some(&comp_bytes),
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+            // Reject tampered completion bytes (digest mismatch)
+            let mut tampered_comp = comp.clone();
+            tampered_comp.summary.status = BuildStatus::Fail;
+            let tampered_bytes = serde_json::to_vec(&tampered_comp).unwrap();
+            assert!(matches!(
+                validate_build_recovery_completion_ref(
+                    &reply,
+                    Some(&msg_id),
+                    &coord,
+                    expected,
+                    None,
+                    Some(&run_bytes),
+                    Some((4, &run_bytes)),
+                    Some(&tampered_bytes),
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+            // Reject superseded run revision
+            let later_run = RunRecord {
+                summary: summary.clone(),
+                completion: Some(CompletionProvenance {
+                    delivery: 11,
+                    completion_rev: 5,
+                    digest: "c".repeat(64),
+                }),
+                handoff: None,
+            };
+            let later_bytes = serde_json::to_vec(&later_run).unwrap();
+            assert!(matches!(
+                validate_build_recovery_completion_ref(
+                    &reply,
+                    Some(&msg_id),
+                    &coord,
+                    expected,
+                    None,
+                    Some(&run_bytes),
+                    Some((5, &later_bytes)),
+                    Some(&comp_bytes),
+                ),
+                ReceiptCheck::Invalid(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_ordinary_receipt_keeps_legacy_trust_only() {
+        let id = "20261207-120000-abcdef";
+        let job = sample_job(id, Some("w18"));
+        let summary = sample_summary(&job, "lab1", BuildStatus::Pass);
+        let note = Note::new(
+            builder_inbox("lab1").unwrap(),
+            job.reply_to.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&summary).unwrap(),
+        );
+        let reply = StreamNote::new(12, note);
+        let ReceiptCheck::Valid(res) =
+            validate_legacy_ordinary_receipt(&reply, None, Some(id), None)
+        else {
+            panic!("expected legacy ordinary receipt to remain valid");
+        };
+        assert_eq!(res.trust, ReceiptTrust::LegacyOrdinary);
+        assert_eq!(res.dedup_key, None);
     }
 }

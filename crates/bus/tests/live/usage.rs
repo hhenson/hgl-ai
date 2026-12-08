@@ -146,6 +146,82 @@ async fn usage_labels_come_off_and_history_catches_up(layout: Layout) {
     assert_eq!(events.len(), 2, "history repair also publishes its event");
 }
 
+/// Publishing one turn's refusal again within JetStream's duplicate window returns the
+/// first sequence and leaves only one refusal in history.
+async fn usage_quota_refusal_deduplicates_a_turn(layout: Layout) {
+    use hgl_ai_proto::QuotaRefusal;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let rec = usage("host-1", "20261127T100000Z");
+    let refusal = QuotaRefusal {
+        profile: None,
+        runtime: rec.runtime,
+        account: rec.account.clone(),
+        host: "host-1".into(),
+        seat: Seat::new("w1").unwrap(),
+        family: Family::Gpt,
+        model: "model".into(),
+        at: "20261127T101000Z".into(),
+    };
+    let first = bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap();
+    assert_eq!(
+        bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap(),
+        first
+    );
+    let history = bus
+        .history(
+            hgl_ai_proto::STREAM_USAGE,
+            &rec.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1, "the duplicate publish was not stored");
+    assert_eq!(
+        serde_json::from_slice::<QuotaRefusal>(&history[0].payload).unwrap(),
+        refusal
+    );
+}
+
+async fn observe_duplicate_window_expiry(js: &jetstream::Context, stream: &str, subject: String) {
+    let publish = || {
+        let subject = subject.clone();
+        let message_id = format!("window-probe.{stream}");
+        async move {
+            js.send_publish(
+                subject,
+                jetstream::context::Publish::build()
+                    .message_id(message_id)
+                    .payload(Vec::new().into()),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap()
+        }
+    };
+    let first = publish().await;
+    assert!(!first.duplicate);
+    within(
+        LONG.as_secs(),
+        "JetStream duplicate window expiry",
+        async || {
+            let next = publish().await;
+            if next.duplicate {
+                assert_eq!(next.sequence, first.sequence);
+                false
+            } else {
+                assert!(next.sequence > first.sequence);
+                true
+            }
+        },
+    )
+    .await;
+}
+
 /// Quota refusals share the observation's subject. Recollecting an equal observation
 /// after them still leaves it in history only once, even past the dedup window.
 async fn usage_history_never_repeats_an_observation(layout: Layout) {
@@ -189,11 +265,7 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
         model: "model".into(),
         at: "20261127T101000Z".into(),
     };
-    let first = bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap();
-    assert_eq!(
-        bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap(),
-        first
-    );
+    bus.usage_quota_refusal(&refusal, "turn-a").await.unwrap();
     assert!(bus.usage().await.unwrap().is_empty());
     assert!(matches!(
         bus.usage_put(&rec).await.unwrap(),
@@ -202,7 +274,12 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     bus.usage_quota_refusal(&refusal, "turn-b").await.unwrap();
     bus.usage_quota_refusal(&refusal, "turn-c").await.unwrap();
     assert_eq!(bus.usage().await.unwrap(), std::slice::from_ref(&rec));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (stream, prefix) in [
+        (hgl_ai_proto::STREAM_USAGE, hgl_ai_proto::USAGE_PREFIX),
+        (hgl_ai_proto::STREAM_EVENTS, hgl_ai_proto::EVENTS_PREFIX),
+    ] {
+        observe_duplicate_window_expiry(&js, stream, format!("{prefix}.window-probe")).await;
+    }
     for _ in 0..2 {
         assert!(matches!(
             bus.usage_put(&rec).await.unwrap(),
@@ -212,7 +289,7 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     let history = bus
         .history(
             hgl_ai_proto::STREAM_USAGE,
-            "hgl.usage.>",
+            &rec.subject(),
             chrono::DateTime::UNIX_EPOCH,
             100,
         )
@@ -337,6 +414,7 @@ async fn usage_supersedes_a_hosts_other_logins_and_forgets(layout: Layout) {
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     usage_keeps_the_newest_observation,
     usage_labels_come_off_and_history_catches_up,
+    usage_quota_refusal_deduplicates_a_turn,
     usage_history_never_repeats_an_observation,
     usage_supersedes_a_hosts_other_logins_and_forgets,
 } }

@@ -6,7 +6,8 @@
 import * as Tabs from "@radix-ui/react-tabs";
 import { useQuery } from "@tanstack/react-query";
 import { Fragment, useContext, useEffect, useState, useSyncExternalStore } from "react";
-import { getViewer, type Session } from "./api";
+import { getBuildersTelemetry, getViewer, type Session } from "./api";
+import { BuildersTable } from "./Builders";
 import { BacklogBars, UsageMeters } from "./Charts";
 import { Grid } from "./Grid";
 import { start } from "./hub";
@@ -51,6 +52,13 @@ function Reading({ note }: { note: TabNote }) {
 export default function Telemetry({ store, session, sessionValid }: { store: Store; session?: Session; sessionValid: boolean }) {
   const timezone = useContext(OwnerTimeZone);
   const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, enabled: sessionValid, staleTime: Infinity, gcTime: Infinity });
+  const builders = useQuery({
+    queryKey: ["telemetry-builders"],
+    queryFn: getBuildersTelemetry,
+    enabled: sessionValid,
+    refetchInterval: 5_000,
+    refetchIntervalInBackground: true,
+  });
   const meta = useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
   const [tab, setTab] = useState(() => {
     const r = resolveHash(window.location.hash.slice(1));
@@ -76,9 +84,10 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
     const d = session;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
+      buildersSnapshot: builders.data ?? null,
       ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, forgeLinks: d.forge_links, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
     });
-  }, [store, session]);
+  }, [store, session, builders.data]);
   useEffect(() => {
     if (!sessionValid || !viewer.data) return;
     const close = start(viewer.data, store);
@@ -130,11 +139,16 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
           <Tabs.Content key={t.id} value={t.id} forceMount className="panel">
             {meta.notes[t.id] ? <Reading note={meta.notes[t.id]} /> : null}
             {t.chart === "usage" ? <UsageMeters store={store} /> : t.chart === "backlog" ? <BacklogBars store={store} /> : null}
+            {t.id === "hosts" ? <BuildersTable store={store} timezone={timezone} /> : null}
             {t.tables.map((d) => (
-              <section key={d.id} aria-label={d.caption}>
-                <p className="caption">{d.caption}</p>
-                <Grid def={d} store={store} timezone={timezone} />
-              </section>
+              d.id === "builders" ? (
+                <BuildersTable key={d.id} store={store} timezone={timezone} />
+              ) : (
+                <section key={d.id} aria-label={d.caption}>
+                  <p className="caption">{d.caption}</p>
+                  <Grid def={d} store={store} timezone={timezone} />
+                </section>
+              )
             ))}
           </Tabs.Content>
         ))}

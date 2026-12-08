@@ -18,6 +18,7 @@ mod ended;
 mod failure;
 pub mod holder;
 pub mod lock;
+pub mod note_send;
 pub mod precheck;
 pub mod proc;
 pub mod prompt;
@@ -480,7 +481,13 @@ struct SeatState<D> {
     hold: dispatch_hold::HoldView,
     /// Deliveries in `deferred` for the hold, not yet looked at: later ones queue behind.
     hold_deferred: std::collections::BTreeSet<u64>,
+    /// Validated protected build receipts and coordinator recovery notices, keyed by seq.
+    resolved_receipts: HashMap<u64, hgl_ai_proto::build::ResolvedReceipt>,
+    /// Recently completed build completion identities handled cleanly by this seat (bounded).
+    completed_completions: std::collections::VecDeque<hgl_ai_proto::build::CompletionDedupKey>,
 }
+
+const MAX_COMPLETED_COMPLETIONS: usize = 1024;
 
 impl<D> SeatState<D> {
     fn new() -> Self {
@@ -497,7 +504,19 @@ impl<D> SeatState<D> {
             prep_failures: HashMap::new(),
             hold: Default::default(),
             hold_deferred: Default::default(),
+            resolved_receipts: HashMap::new(),
+            completed_completions: std::collections::VecDeque::new(),
         }
+    }
+
+    fn record_completed_completion(&mut self, key: hgl_ai_proto::build::CompletionDedupKey) {
+        if self.completed_completions.contains(&key) {
+            return;
+        }
+        if self.completed_completions.len() >= MAX_COMPLETED_COMPLETIONS {
+            self.completed_completions.pop_front();
+        }
+        self.completed_completions.push_back(key);
     }
 }
 

@@ -444,6 +444,19 @@
   .tab:hover { color: var(--accent); }
   .tab[data-state="active"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
   .panel[data-state="inactive"] { display: none; }
+
+  /* Semantic data tables (schedules, builders and nested running builds). */
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: .375rem; background: var(--surface-1); margin-bottom: 1rem; }
+  .data-table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+  .data-table th, .data-table td { padding: .5rem .75rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+  .data-table thead th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
+  .data-table tbody tr:last-child td { border-bottom: 0; }
+  .builder-row-unreachable td { color: var(--ink-2); }
+  .builder-runs-row > td { padding: .35rem .75rem .6rem 1.75rem; background: var(--surface-0); }
+  .builder-runs { width: 100%; border-collapse: collapse; font-size: .84rem; }
+  .builder-runs th, .builder-runs td { padding: .3rem .5rem; border-bottom: 1px solid var(--line); text-align: left; }
+  .builder-runs thead th { background: transparent; color: var(--ink-2); font-size: .75rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  .builder-runs tbody tr:last-child td { border-bottom: 0; }
 }
 
 /* AG Grid's Quartz theme in the console's colours. The dark class is chosen in

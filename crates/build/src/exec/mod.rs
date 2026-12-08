@@ -6,7 +6,10 @@
 //! Everything here blocks; async callers use `spawn_blocking`.
 
 pub(crate) mod fetch;
+pub mod launch;
 pub mod local;
+pub mod record;
+pub(crate) mod remote_owner;
 pub mod route;
 pub(crate) mod source;
 pub mod ssh;
@@ -177,6 +180,22 @@ pub struct Probe {
     pub toolchains: std::collections::BTreeMap<String, String>,
 }
 
+/// What an executor's takeover did (docs/build.md §2b, BUILD-19).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Takeover {
+    /// Every writable root was replaced: a new generation of job directories and clones,
+    /// and every build slot no live process holds is to be discarded.
+    pub replaced: bool,
+    /// The generation of roots the lane uses now.
+    pub generation: Option<u64>,
+    /// Records of former holders found.
+    pub records: usize,
+    /// Processes of former holders signalled.
+    pub killed: usize,
+    /// Records live processes hold (an outgoing builder's, hgl-ai#1122).
+    pub live: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostError {
     Unreachable(String),
@@ -245,6 +264,31 @@ pub trait Executor: Send + Sync {
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError>;
+    /// Bind the lane's hub lease `(locks, generation)` to this executor before its takeover
+    /// (BUILD-19: `owner/<locks>.<generation>` on a remote). No-op for executors that do
+    /// not use remote owner markers.
+    fn set_owner(&self, _locks: i128, _generation: u64) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// During a cooperative same-host handover (hgl-ai#1122), temporarily adopt the live
+    /// outgoing builder's active remote owner marker and root generation while it finishes
+    /// its in-flight builds, verifying that marker is still the highest on the remote.
+    fn adopt_owner(
+        &self,
+        _locks: i128,
+        _generation: u64,
+        _root_generation: u64,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+    /// Take over what former holders of the executor left running, before anything is
+    /// cleaned (BUILD-19): kill each recorded command, and replace the roots no
+    /// container proves free of a writer. An executor that records nothing takes nothing
+    /// over.
+    /// `cancel` stops it where it waits or runs a child (a provisioning), at a shutdown.
+    fn take_over(&self, _cancel: &Cancel) -> Result<Takeover, HostError> {
+        Ok(Takeover::default())
+    }
     /// Remove every job directory left by an earlier run of this builder, but those named
     /// in `keep` (an outgoing builder's, hgl-ai#1122).
     fn clean_all(&self, keep: &std::collections::BTreeSet<String>) -> Result<(), HostError>;
@@ -274,6 +318,14 @@ pub(crate) type CloneGuard = Box<dyn std::any::Any + Send>;
 
 /// File and git operations on an executor's host, for [`checkout`] and [`remove_job`].
 pub(crate) trait HostOps: Executor {
+    /// The directory of the shared clones under `root`.
+    fn clones_dir(&self, root: &str) -> String {
+        format!("{root}/clones")
+    }
+    /// The directory of the job directories under `root`.
+    fn jobs_dir(&self, root: &str) -> String {
+        format!("{root}/jobs")
+    }
     /// Exclusive use of the shared clone `clone` (its config, refs and worktrees) for a
     /// checkout or a removal.
     fn lock_clone(&self, clone: &str) -> Result<CloneGuard, HostError>;
@@ -361,11 +413,11 @@ fn project_base(
 /// and `jobs/<id>/src` (or the slot's `src`) a detached worktree at `head`, or at `base`
 /// with `head` merged.
 pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
-    let clone = format!("{root}/clones/{}", c.repo);
+    let clone = format!("{}/{}", h.clones_dir(root), c.repo);
     let job = match &c.slot {
         Some(slot) => slot.clone(),
         None if c.shell => format!("{root}/shells/{}", c.id),
-        None => job_dir(root, &c.id),
+        None => format!("{}/{}", h.jobs_dir(root), c.id),
     };
     let src = format!("{job}/src");
     // One checkout or removal at a time on the shared clone: git locks its config and
