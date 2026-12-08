@@ -1,6 +1,11 @@
 # Recorded pre-move origins of relocated hgl-ai paths (docs/design.md §13, CRATE-6).
 # Columns: <destination_path><TAB><origin_path>. Kept so a fleet's configured
 # `tier3_paths` still naming the old path continues to classify the destination as tier 3.
+crates/bridge/src/roles/cleanup.rs	crates/bridge/src/cleanup.rs
+crates/bridge/src/roles/note_checks.rs	crates/bridge/src/note_send.rs
+crates/bridge/src/roles/prompt.rs	crates/bridge/src/prompt.rs
+crates/bridge/src/roles/reclaim.rs	crates/bridge/src/reclaim.rs
+crates/bridge/src/roles/record.rs	crates/bridge/src/record.rs
 crates/forge/src/exec.rs	crates/gh/src/exec.rs
 crates/forge/src/exec/actions.rs	crates/gh/src/exec/actions.rs
 crates/forge/src/exec/conditional.rs	crates/gh/src/exec/conditional.rs

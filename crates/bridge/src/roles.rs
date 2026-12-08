@@ -1,0 +1,47 @@
+//! Worktree preparation and checks, role prompts, and turn completion.
+
+pub(crate) mod cleanup;
+mod note_checks;
+pub mod prompt;
+pub mod reclaim;
+pub(crate) mod record;
+
+/// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);
+/// else why not (a failed or timed-out `gh`, its stderr), and the note's line names it.
+pub trait IssueTitle {
+    fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String>;
+    fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
+        Ok(false)
+    }
+    /// Head of a same-repository open PR for this task and branch.
+    fn task_branch_head(
+        &self,
+        _repo: &str,
+        _issue: u64,
+        _branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Head branch and commit if this task number itself names an open PR.
+    fn task_pr(
+        &self,
+        _repo: &str,
+        _issue: u64,
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
+    /// Exact head of an open same-repository PR, if one exists for this branch.
+    fn open_branch_head(
+        &self,
+        _repo: &str,
+        _branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+}
+
+impl<F: Fn(&str, u64) -> std::result::Result<String, String>> IssueTitle for F {
+    fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String> {
+        self(repo, issue)
+    }
+}
