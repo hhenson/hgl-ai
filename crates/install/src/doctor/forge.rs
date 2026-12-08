@@ -1934,7 +1934,7 @@ required_approvals = 1
     fn no_skill_or_prompt_names_a_forge_address_or_a_credential_path() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut files = Vec::new();
-        for dir in ["skill", "crates/bridge/src/prompt"] {
+        for dir in ["skill", "crates/bridge/src/roles/prompt"] {
             let mut stack = vec![root.join(dir)];
             while let Some(d) = stack.pop() {
                 let Ok(rd) = std::fs::read_dir(&d) else {
@@ -1950,7 +1950,7 @@ required_approvals = 1
                 }
             }
         }
-        files.push(root.join("crates/bridge/src/prompt.rs"));
+        files.push(root.join("crates/bridge/src/roles/prompt.rs"));
         let forbidden = [
             "forge.token",
             "admin.token",
