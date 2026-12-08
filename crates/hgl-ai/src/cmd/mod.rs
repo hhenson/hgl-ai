@@ -28,6 +28,7 @@ pub mod schedule;
 pub mod scheduler;
 pub mod screen;
 pub mod seat;
+pub mod sequence;
 pub mod server;
 pub mod slack;
 pub mod state;

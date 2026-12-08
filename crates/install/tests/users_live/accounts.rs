@@ -8,9 +8,10 @@ use super::*;
 async fn accounts_every_role_reads_and_writes_its_rows() {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    let rows = access_table();
     for (role, who) in ROLE_USERS {
         let (conn, js) = hub.js_of(who).await;
-        for row in access_table() {
+        for row in &rows {
             if matches!(&row.target, Target::Keys { bucket, .. } if bucket == hgl_ai_proto::KV_PRECHECK_RUNS || bucket == hgl_ai_proto::KV_PRECHECK_REQUESTS)
             {
                 continue; // The dedicated mailbox test uses immutable, typed records.
@@ -57,6 +58,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "forge.findings.>" => ("forge.findings.seed", "seed.a"),
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
+                            hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
@@ -83,12 +85,12 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         } else {
                             assert_eq!(got.as_deref(), Some(value), "{what}");
                         }
-                        // Rows that narrow a bucket the role reads whole: no private key.
-                        if keys == "authors.>"
-                            || keys.starts_with("controller.runbook")
-                            || keys == "forge.findings.>"
-                            || keys == "schedule.>"
-                        {
+                        // A narrower row can restrict writes while the broader read grant
+                        // still permits other keys and stream reads.
+                        if rows.iter().any(|r| {
+                            r.of(role).reads()
+                                && matches!(&r.target, Target::Keys { bucket: whole, keys } if whole == bucket && keys == ">")
+                        }) {
                             continue;
                         }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {

@@ -15,6 +15,10 @@ mod fleet_health;
 mod scheduler_maintenance;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/sequence.rs"]
+mod sequence;
+
+#[cfg(feature = "integration-tests")]
 use std::io::Write;
 #[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
