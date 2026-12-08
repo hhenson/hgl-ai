@@ -1317,6 +1317,25 @@ impl ShellExecutor {
         Ok(out)
     }
 
+    fn exec_owner_step(
+        &self,
+        step: &str,
+        cmd: Result<RemoteCmd, String>,
+        timeout: Duration,
+    ) -> Result<Out, HostError> {
+        let started = Instant::now();
+        let result = cmd
+            .map_err(HostError::Failed)
+            .and_then(|cmd| self.exec_guarded(&cmd, timeout));
+        log_startup_step(
+            &self.conn().label,
+            step,
+            started.elapsed(),
+            result.as_ref().is_ok_and(|out| out.ok),
+        );
+        result.map_err(|e| owner_step_error(step, e))
+    }
+
     fn require_owner(&self) -> Result<(&RemoteOwnership, OwnerMarker), HostError> {
         let rec = self
             .recorded
@@ -1654,6 +1673,22 @@ impl HostOps for Ssh {
                 failure(&o)
             )))
         }
+    }
+}
+
+/// Trace each remote startup operation even when it returns an expected nonzero exit.
+pub(crate) fn log_startup_step(builder: &str, step: &str, elapsed: Duration, ok: bool) {
+    if ok {
+        tracing::info!(target: "hgl_ai_build::takeover", builder, step, ?elapsed, "remote builder startup step finished");
+    } else {
+        tracing::warn!(target: "hgl_ai_build::takeover", builder, step, ?elapsed, "remote builder startup step failed");
+    }
+}
+
+fn owner_step_error(step: &str, error: HostError) -> HostError {
+    match error {
+        HostError::Unreachable(why) => HostError::Unreachable(format!("{step}: {why}")),
+        HostError::Failed(why) => HostError::Failed(format!("{step}: {why}")),
     }
 }
 
@@ -2082,7 +2117,11 @@ impl Executor for Ssh {
         *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
         rec.generation
             .store(root_generation.max(1), Ordering::SeqCst);
-        self.verify_owner()
+        let step = "verifying adopted remote owner";
+        let started = Instant::now();
+        let result = self.verify_owner();
+        log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+        result.map_err(|e| owner_step_error(step, e))
     }
 
     fn take_over(&self, cancel: &Cancel) -> Result<Takeover, HostError> {
@@ -2091,9 +2130,12 @@ impl Executor for Ssh {
         };
         self.reachable()?;
         let (_, owner) = self.require_owner()?;
-        if cancel.is_cancelled() {
-            return Err(HostError::Failed("remote takeover cancelled".into()));
-        }
+        let run = |step, cmd, timeout| {
+            if cancel.is_cancelled() {
+                return Err(HostError::Failed("remote takeover cancelled".into()));
+            }
+            self.exec_owner_step(step, cmd, timeout)
+        };
         // 1. Exclusively create `owner/<locks>.<generation>` and verify it is highest.
         // A late former holder creates a lower marker, sees a higher one, and stops here.
         let mk = remote_owner::create_owner_marker(
@@ -2101,9 +2143,8 @@ impl Executor for Ssh {
             &self.work_dir,
             owner,
             &rec.instance_id,
-        )
-        .map_err(HostError::Failed)?;
-        let out = self.exec_guarded(&mk, SHORT)?;
+        );
+        let out = run("creating remote owner marker", mk, SHORT)?;
         if !out.ok {
             return Err(HostError::Failed(format!(
                 "creating remote owner marker {}: {}",
@@ -2113,9 +2154,8 @@ impl Executor for Ssh {
         }
 
         // 2. Read the current root generation on the remote (before draining records).
-        let gen_cmd = remote_owner::read_generation_state(self.dialect, &self.work_dir, owner)
-            .map_err(HostError::Failed)?;
-        let gen_out = self.exec_guarded(&gen_cmd, SHORT)?;
+        let gen_cmd = remote_owner::read_generation_state(self.dialect, &self.work_dir, owner);
+        let gen_out = run("reading remote generation", gen_cmd, SHORT)?;
         if !gen_out.ok {
             return Err(HostError::Failed(format!(
                 "reading remote generation: {}",
@@ -2123,23 +2163,20 @@ impl Executor for Ssh {
             )));
         }
         let current_gen = remote_owner::parse_generation_state(&gen_out.stdout, &self.work_dir)
-            .map_err(HostError::Failed)?;
+            .map_err(|why| HostError::Failed(format!("parsing remote generation: {why}")))?;
 
-        // 3. Apply BUILD-19's rules to every record of every lower marker until none is
-        // left (excluding containers that failed to empty on a proving executor).
+        // 3. Apply BUILD-19's rules to every record of every lower marker.
         let mut total_records = 0usize;
         let mut total_killed = 0usize;
-        let mut any_unproven = false;
         let mut stuck: BTreeSet<(String, String)> = BTreeSet::new();
+        // Keep the evidence for replacement if this attempt fails before publishing
+        // a new generation. Stuck Job Object records stay even after publication.
+        let mut unproven_records = BTreeSet::new();
         let mut lower_dirs: BTreeSet<String> = BTreeSet::new();
         let mut drained = false;
         for _ in 0..64 {
-            if cancel.is_cancelled() {
-                return Err(HostError::Failed("remote takeover cancelled".into()));
-            }
-            let list_cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner)
-                .map_err(HostError::Failed)?;
-            let list_out = self.exec_guarded(&list_cmd, SHORT)?;
+            let list_cmd = remote_owner::list_records(self.dialect, &self.work_dir, owner);
+            let list_out = run("listing remote records", list_cmd, SHORT)?;
             if !list_out.ok {
                 return Err(HostError::Failed(format!(
                     "listing remote records: {}",
@@ -2159,7 +2196,7 @@ impl Executor for Ssh {
                 {
                     lower_dirs.insert(m.to_string());
                     let key = (m.to_string(), file.to_string());
-                    if !stuck.contains(&key) {
+                    if !stuck.contains(&key) && !unproven_records.contains(&key) {
                         work.push(key);
                     }
                 }
@@ -2176,9 +2213,8 @@ impl Executor for Ssh {
                         &self.work_dir,
                         owner,
                         &rec_path,
-                    )
-                    .map_err(HostError::Failed)?;
-                    let _ = self.exec_guarded(&rm, SHORT)?;
+                    );
+                    let _ = run("removing partial remote record", rm, SHORT)?;
                     continue;
                 }
                 let Some(stem) = file.strip_suffix(".json") else {
@@ -2191,9 +2227,8 @@ impl Executor for Ssh {
                     owner,
                     &marker,
                     &file,
-                )
-                .map_err(HostError::Failed)?;
-                let read_out = self.exec_guarded(&read_cmd, SHORT)?;
+                );
+                let read_out = run("reading remote record", read_cmd, SHORT)?;
                 if !read_out.ok {
                     // The record may have just been removed by a finishing command; re-list.
                     continue;
@@ -2205,15 +2240,7 @@ impl Executor for Ssh {
                 .filter(|r| r.nonce == stem && hgl_ai_cap::container::valid_nonce(&r.nonce));
                 let Some(record) = parsed else {
                     // Torn or malformed record: roots are unknown -> replace roots.
-                    any_unproven = true;
-                    let rm = remote_owner::remove_file_guarded(
-                        self.dialect,
-                        &self.work_dir,
-                        owner,
-                        &rec_path,
-                    )
-                    .map_err(HostError::Failed)?;
-                    let _ = self.exec_guarded(&rm, SHORT)?;
+                    unproven_records.insert((marker, file));
                     continue;
                 };
                 match record.container {
@@ -2223,9 +2250,8 @@ impl Executor for Ssh {
                             owner,
                             &name,
                             remote_owner::GRACE_SECS,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let kill_out = self.exec_guarded(&kill_cmd, SHORT)?;
+                        );
+                        let kill_out = run("draining remote Windows Job Object", kill_cmd, SHORT)?;
                         let killed =
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
                         let empty = kill_out.ok
@@ -2237,16 +2263,14 @@ impl Executor for Ssh {
                                 &self.work_dir,
                                 owner,
                                 &rec_path,
-                            )
-                            .map_err(HostError::Failed)?;
-                            let _ = self.exec_guarded(&rm, SHORT)?;
+                            );
+                            let _ = run("removing drained remote record", rm, SHORT)?;
                         } else {
                             tracing::warn!(
                                 what = %record.what,
                                 job = %name,
                                 "a former holder's remote Job Object did not empty; its roots are replaced"
                             );
-                            any_unproven = true;
                             stuck.insert((marker, file));
                         }
                     }
@@ -2258,32 +2282,21 @@ impl Executor for Ssh {
                             leader.as_deref(),
                             &record.nonce,
                             remote_owner::GRACE_SECS,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let kill_out = self.exec_guarded(&kill_cmd, SHORT)?;
+                        );
+                        let kill_out = run("draining remote POSIX session", kill_cmd, SHORT)?;
                         total_killed +=
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
-                        any_unproven = true;
                         let rm = remote_owner::remove_file_guarded(
                             self.dialect,
                             &self.work_dir,
                             owner,
                             &rec_path,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let _ = self.exec_guarded(&rm, SHORT)?;
+                        );
+                        let _ = run("removing remote session record", rm, SHORT)?;
                     }
                     _ => {
                         // Container kind does not match this executor's dialect: unproven.
-                        any_unproven = true;
-                        let rm = remote_owner::remove_file_guarded(
-                            self.dialect,
-                            &self.work_dir,
-                            owner,
-                            &rec_path,
-                        )
-                        .map_err(HostError::Failed)?;
-                        let _ = self.exec_guarded(&rm, SHORT)?;
+                        unproven_records.insert((marker, file));
                     }
                 }
             }
@@ -2294,34 +2307,18 @@ impl Executor for Ssh {
             ));
         }
 
-        // Remove drained lower record directories and their lower owner markers.
-        for m in &lower_dirs {
-            if stuck.iter().any(|(sm, _)| sm == m) {
-                continue;
-            }
-            let rdir = format!("{}/records/{m}", self.work_dir);
-            let rd = remote_owner::rmdir_empty_guarded(self.dialect, &self.work_dir, owner, &rdir)
-                .map_err(HostError::Failed)?;
-            let _ = self.exec_guarded(&rd, SHORT)?;
-            let mfile = format!("{}/owner/{m}", self.work_dir);
-            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &mfile)
-                .map_err(HostError::Failed)?;
-            let _ = self.exec_guarded(&rm, SHORT)?;
-        }
-
         // 4. Proving container (PowerShell named Job Object): keep roots when all lower
         // containers proved empty. Session container (`sh`): replace every root.
         let proves = self.dialect == Dialect::PowerShell;
-        let replaced = !proves || any_unproven;
+        let replaced = !proves || !stuck.is_empty() || !unproven_records.is_empty();
         let next_gen = if replaced {
             current_gen + 1
         } else {
             current_gen
         };
         let wg =
-            remote_owner::write_generation_guarded(self.dialect, &self.work_dir, owner, next_gen)
-                .map_err(HostError::Failed)?;
-        let wg_out = self.exec_guarded(&wg, SHORT)?;
+            remote_owner::write_generation_guarded(self.dialect, &self.work_dir, owner, next_gen);
+        let wg_out = run("writing remote generation", wg, SHORT)?;
         if !wg_out.ok {
             return Err(HostError::Failed(format!(
                 "writing remote generation {next_gen}: {}",
@@ -2329,8 +2326,34 @@ impl Executor for Ssh {
             )));
         }
         rec.generation.store(next_gen, Ordering::SeqCst);
-        for root in [self.jobs_dir(), self.clones_dir(), self.cargo_cache_dir()] {
-            self.mkdirs(&root)?;
+        for (step, root) in [
+            ("creating remote jobs root", self.jobs_dir()),
+            ("creating remote clones root", self.clones_dir()),
+            ("creating remote Cargo cache root", self.cargo_cache_dir()),
+        ] {
+            if cancel.is_cancelled() {
+                return Err(HostError::Failed("remote takeover cancelled".into()));
+            }
+            let started = Instant::now();
+            let result = self.mkdirs(&root);
+            log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+            result.map_err(|e| owner_step_error(step, e))?;
+        }
+        for (marker, file) in unproven_records {
+            let path = format!("{}/records/{marker}/{file}", self.work_dir);
+            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &path);
+            let _ = run("removing unproven remote record", rm, SHORT)?;
+        }
+        for m in &lower_dirs {
+            if stuck.iter().any(|(sm, _)| sm == m) {
+                continue;
+            }
+            let rdir = format!("{}/records/{m}", self.work_dir);
+            let rd = remote_owner::rmdir_empty_guarded(self.dialect, &self.work_dir, owner, &rdir);
+            let _ = run("removing remote record directory", rd, SHORT)?;
+            let mfile = format!("{}/owner/{m}", self.work_dir);
+            let rm = remote_owner::remove_file_guarded(self.dialect, &self.work_dir, owner, &mfile);
+            let _ = run("removing former remote owner marker", rm, SHORT)?;
         }
         Ok(Takeover {
             replaced,

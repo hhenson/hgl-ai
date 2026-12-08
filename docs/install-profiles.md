@@ -67,6 +67,9 @@ The server user's step of `server install`:
    nats-server` where Homebrew exists and the install is `--same-user`, else the
    pinned release, checksum verified, into `<data_dir>/bin`). In a system install it
    uses the one chosen for the unit, downloading only the pinned release.
+   `--artifact-lock FILE` selects the NATS version, platform SHA-256 and source
+   profile for a download. Both files must be readable by the server user.
+   Reinstalls reuse `server.artifact_lock`. The default is bundled with the binary.
 2. Makes the hub users (below): `<host>-admin`, `<host>` (this host's client,
    in `hub.token_file`), `<host>-coord`, `console` and `viewer`, keeping existing
    keys, and writes `<data_dir>/nats.conf` (mode 0600: listen address, JetStream
