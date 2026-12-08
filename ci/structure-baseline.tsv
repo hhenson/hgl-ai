@@ -111,10 +111,5 @@ seat-vendor	crates/bridge/src/precheck/model.rs	17	pre-check model launch and ou
 seat-vendor	crates/bridge/src/roles/prompt.rs	1	runtime-specific workspace guidance; moved from crates/bridge/src/prompt.rs (#1022)
 seat-vendor	crates/bridge/src/screen.rs	1	controller inbox model selection
 seat-vendor	crates/bridge/src/screen/runtime.rs	3	controller inbox model launch
-role-name	crates/bridge/src/completion.rs	4	triage and review follow-up routing
 role-name	crates/bridge/src/screen.rs	1	controller inbox authorization
-role-name	crates/bridge/src/turn.rs	6	role-specific worktree preparation and prompt inputs
 role-git	crates/bridge/src/precheck.rs	1	Git runner for pre-check worktrees
-role-git	crates/bridge/src/turn.rs	4	Git runner and repository status checks
-role-forge	crates/bridge/src/service.rs	1	closed issue lookup during cleanup
-role-forge	crates/bridge/src/turn.rs	7	issue title and pull request lookups for worktrees

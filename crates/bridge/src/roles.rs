@@ -1,10 +1,12 @@
 //! Worktree preparation and checks, role prompts, and turn completion.
 
 pub(crate) mod cleanup;
+pub(crate) mod completion;
 mod note_checks;
 pub mod prompt;
 pub mod reclaim;
 pub(crate) mod record;
+pub(crate) mod turn;
 
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);
 /// else why not (a failed or timed-out `gh`, its stderr), and the note's line names it.

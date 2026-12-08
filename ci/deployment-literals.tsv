@@ -39,7 +39,7 @@ containers/verify.py	.claude/skills	1	deployment	Per-runtime skill/config direct
 containers/verify.py	.codex/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 containers/verify.py	.gemini/config/skills	1	deployment	Per-runtime skill/config directory moves to resolved runtime install roots (#854)
 containers/verify.py	/var/lib/hgl-ai	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
-crates/bridge/src/completion.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
+crates/bridge/src/roles/completion.rs	triage	1	deployment	Configured triage recipient/seat binding remains hard-coded; replace through role bindings (#855)
 crates/bridge/src/note_send.rs	localhost	1	protocol	Rust's named IPv4 loopback constant for the private per-turn listener; a local protocol endpoint, not a deployment host
 crates/bridge/src/roles/prompt.rs	@codex review	1	protocol	Legacy advisory bot command is a provider protocol constant; the owner policy forbids new review requests
 crates/bridge/src/roles/prompt.rs	GitHub	3	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)

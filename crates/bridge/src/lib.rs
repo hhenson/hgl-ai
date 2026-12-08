@@ -22,7 +22,6 @@ mod roles;
 mod screen;
 mod seats;
 mod service;
-mod turn;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -43,7 +42,7 @@ pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
 pub use roles::{IssueTitle, prompt, reclaim};
-use roles::{cleanup, record};
+use roles::{cleanup, completion, record, turn};
 pub use seats::{adapter, proc};
 use seats::{seatbelt, usage};
 
@@ -492,7 +491,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-mod completion;
 mod dispatch;
 mod inbox_record;
 mod seat_lease;

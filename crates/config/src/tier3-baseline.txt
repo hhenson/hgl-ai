@@ -9,7 +9,6 @@ crates/bridge/fixtures/codex-crash.synthetic.jsonl
 crates/bridge/fixtures/codex-ok.jsonl
 crates/bridge/fixtures/codex-quota.synthetic.jsonl
 crates/bridge/src/bus.rs
-crates/bridge/src/completion.rs
 crates/bridge/src/disk.rs
 crates/bridge/src/dispatch.rs
 crates/bridge/src/ended.rs
@@ -18,7 +17,9 @@ crates/bridge/src/holder.rs
 crates/bridge/src/lib.rs
 crates/bridge/src/lock.rs
 crates/bridge/src/roles/cleanup.rs
+crates/bridge/src/roles/completion.rs
 crates/bridge/src/roles/prompt.rs
+crates/bridge/src/roles/turn.rs
 crates/bridge/src/seat_lease.rs
 crates/bridge/src/seats/adapter.rs
 crates/bridge/src/seats/proc.rs
@@ -33,7 +34,6 @@ crates/bridge/src/tests/registry.rs
 crates/bridge/src/tests/reuse.rs
 crates/bridge/src/tests/trees.rs
 crates/bridge/src/tests/turns.rs
-crates/bridge/src/turn.rs
 crates/bus/Cargo.toml
 crates/bus/src/build.rs
 crates/bus/src/connect.rs
