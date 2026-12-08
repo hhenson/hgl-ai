@@ -3198,8 +3198,16 @@ mod tests {
         std::os::unix::fs::symlink("/nonexistent/target", web.join("dangling")).unwrap();
         fs::create_dir_all(f.paths.src.join(".git")).unwrap();
         fs::write(f.paths.src.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::os::unix::fs::symlink("../../.git/HEAD", web.join("git-leak")).unwrap();
-        std::os::unix::fs::symlink("../../.npmrc", web.join("npmrc-leak")).unwrap();
+        std::os::unix::fs::symlink("../../../.git/HEAD", web.join("git-leak")).unwrap();
+        std::os::unix::fs::symlink("../../../.npmrc", web.join("npmrc-leak")).unwrap();
+        assert_eq!(
+            web.join("git-leak").canonicalize().unwrap(),
+            f.paths.src.join(".git/HEAD").canonicalize().unwrap()
+        );
+        assert_eq!(
+            web.join("npmrc-leak").canonicalize().unwrap(),
+            f.paths.src.join(".npmrc").canonicalize().unwrap()
+        );
 
         let fetches = plan(&f.paths, &tools()).unwrap();
         let npm = fetches
