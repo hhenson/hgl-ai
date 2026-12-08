@@ -62,13 +62,25 @@ use crate::usage::UsageQueues;
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
     #[error(transparent)]
-    Bus(#[from] hgl_ai_bus::BusError),
+    Bus(Box<hgl_ai_bus::BusError>),
     #[error(transparent)]
     Tree(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
-    Config(#[from] hgl_ai_config::ConfigError),
+    Config(Box<hgl_ai_config::ConfigError>),
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<hgl_ai_bus::BusError> for BridgeError {
+    fn from(error: hgl_ai_bus::BusError) -> Self {
+        Self::Bus(Box::new(error))
+    }
+}
+
+impl From<hgl_ai_config::ConfigError> for BridgeError {
+    fn from(error: hgl_ai_config::ConfigError) -> Self {
+        Self::Config(Box::new(error))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, BridgeError>;

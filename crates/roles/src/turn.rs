@@ -241,355 +241,6 @@ fn handoffs(notes: &[(u64, u64, Note)]) -> impl Iterator<Item = u64> + '_ {
         .map(|(seq, _, _)| *seq)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// hgl-ai#1215: the prep-failed note carries the step and its error.
-    #[test]
-    fn a_failed_task_pr_lookup_reports_its_step_and_error() {
-        assert_eq!(
-            task_pr_error("PR lookup: unexpected response from pull request: no head.sha"),
-            "could not check whether the task is a PR: PR lookup: unexpected response from \
-             pull request: no head.sha"
-        );
-    }
-
-    #[test]
-    fn the_newest_handoff_is_an_assign_or_sendback() {
-        let n = |seq, kind| classed(seq, kind, None);
-        assert_eq!(newest_handoff(&[]), None);
-        assert_eq!(
-            newest_handoff(&[
-                n(3, Kind::Assign),
-                n(9, Kind::Approved),
-                n(5, Kind::Sendback)
-            ]),
-            Some(5)
-        );
-        assert_eq!(newest_handoff(&[n(9, Kind::Question)]), None);
-    }
-
-    /// hgl-ai#1129: a provider's short flag value (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`)
-    /// must not corrupt the session id a turn records; the saved id resumes unchanged.
-    #[test]
-    fn a_short_flag_value_leaves_the_saved_session_id_resumable() {
-        let dir = tempfile::tempdir().unwrap();
-        let task = hgl_ai_tree::TaskFile {
-            seat: Seat::new("w32").unwrap(),
-            repo: "hgl-ai".into(),
-            issue: 1129,
-            review: false,
-            head: None,
-            branch: Some("codex/q1129-fix".into()),
-            base: "origin/main".into(),
-            main: None,
-            start: "c".repeat(40),
-            created_at: "20261205T000000Z".into(),
-            conflicts: Vec::new(),
-            sessions: Default::default(),
-            seq: None,
-            families: Vec::new(),
-            class: None,
-            class_seq: None,
-            handoff_seq: None,
-            assign_done_seq: None,
-            local_branch: None,
-        };
-        hgl_ai_tree::write_task(dir.path(), &task).unwrap();
-        // The masker a provider launch builds: every secret-shaped value of the provider
-        // goes through `Masker::add`, the flag `0` among them.
-        let mut masker = proc::Masker::default();
-        masker.add(b"0");
-        masker.add(b"fake-token-123456789");
-        let id = "16ce0b0c-0d4f-4a1e-8f0a-9d3e5f7a1bc0";
-        let mut parser = Parser::new(Runtime::Claude);
-        for line in [
-            format!(r#"{{"type":"system","session_id":"{id}"}}"#),
-            format!(
-                r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{id}"}}"#
-            ),
-        ] {
-            parser.line(&masker.line(&line));
-        }
-        let parsed = parser.finish(true, "");
-        assert_eq!(
-            parsed.session_id.as_deref(),
-            Some(id),
-            "the stream reached the parser intact"
-        );
-        save_session(dir.path(), "claude", parsed.session_id.as_deref().unwrap()).unwrap();
-        let saved = hgl_ai_tree::read_task(dir.path()).unwrap().sessions["claude"].clone();
-        assert_eq!(saved, id, "the saved id is the session's id");
-        let resolved = hgl_ai_config::Resolved {
-            runtime: Runtime::Claude,
-            profile: None,
-            family: hgl_ai_proto::Family::Claude,
-            model: "claude-opus-5-5".into(),
-            effort: None,
-        };
-        let writable: Vec<PathBuf> = Vec::new();
-        let input = TurnInput {
-            prompt: "P",
-            resolved: &resolved,
-            resume: Some(&saved),
-            cwd: dir.path(),
-            writable: &writable,
-            capture: false,
-        };
-        let args: Vec<String> = adapter::command(Path::new("claude"), &input)
-            .args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        let at = args.iter().position(|a| a == "--resume").unwrap();
-        assert_eq!(args[at + 1], id, "--resume carries the saved id unchanged");
-    }
-
-    /// hgl-ai#55: a kept tree's class follows the newest record, and the handoff that moved
-    /// the task back from another tree sets it.
-    #[test]
-    fn a_kept_tree_starts_from_the_newest_class() {
-        use TaskClass::*;
-        let task = TaskKey {
-            repo: "demo".into(),
-            issue: 41,
-        };
-        let rec = |who: &str, class, class_seq, handoff_seq| TreeRecord {
-            host: "build-1".into(),
-            seat: hgl_ai_proto::Seat::new(who).unwrap(),
-            task: task.clone(),
-            review: false,
-            path: String::new(),
-            branch: None,
-            created_at: "20261128T000000Z".into(),
-            size_bytes: 0,
-            families: Vec::new(),
-            class,
-            class_seq,
-            seq: handoff_seq,
-            handoff_seq,
-            assign_done_seq: None,
-        };
-        let w1 = rec("w1", Some(Simple), Some(3), Some(3));
-        let w2 = rec("w2", Some(Complex), Some(7), Some(7));
-        let own = (w1.class, w1.class_seq);
-        let start =
-            |recs: &[TreeRecord], h| reused_start(own, Some(3), &w1.key(), recs, &task, &[h]);
-        // Moved to w2 at 7, back at 9: w2's class, and the note at 9 moved it.
-        let both = [w1.clone(), w2.clone()];
-        assert_eq!(start(&both, 9), ((Some(Complex), Some(7)), Some(9)));
-        let sb = |seq, c| classed(seq, Kind::Sendback, c);
-        let (from, made_by) = start(&both, 9);
-        assert_eq!(
-            task_class(from, &[sb(9, None)], made_by),
-            (Some(Complex), Some(7)),
-            "no class: the interim tree's"
-        );
-        assert_eq!(
-            task_class(from, &[sb(9, Some(Standard))], made_by),
-            (Some(Standard), Some(9)),
-            "the move's class sets it"
-        );
-        // Never moved: its own, and a lower sendback leaves it.
-        assert_eq!(start(std::slice::from_ref(&w1), 9), (own, None));
-        assert_eq!(start(&[], 9), (own, None), "the hub unread");
-        // A note older than the other tree's handoff moved nothing, and the class keeps
-        // the newer sequence, so the old note changes nothing.
-        let (from, made_by) = start(&both, 5);
-        assert_eq!((from, made_by), ((Some(Complex), Some(7)), None));
-        assert_eq!(task_class(from, &[sb(5, Some(Standard))], made_by), from);
-        // The own record newer than the other's: kept.
-        let w2_old = rec("w2", Some(Complex), Some(2), Some(2));
-        assert_eq!(start(&[w1.clone(), w2_old], 9), (own, None));
-        // r1's batches on PR 75: the first handoff after w2's moved it back, as one note at a
-        // time would, whatever came after it in the batch.
-        let batch = |hs: &[u64]| reused_start(own, Some(3), &w1.key(), &both, &task, hs);
-        let (from, made_by) = batch(&[11, 9]);
-        assert_eq!(made_by, Some(9));
-        assert_eq!(
-            task_class(from, &[sb(9, None), sb(11, Some(Simple))], made_by),
-            (Some(Complex), Some(7)),
-            "a lower sendback after the move does not move it down"
-        );
-        let (from, made_by) = batch(&[9, 11]);
-        assert_eq!(
-            task_class(from, &[sb(9, Some(Standard)), sb(11, None)], made_by),
-            (Some(Standard), Some(9)),
-            "the move's own class"
-        );
-        assert_eq!(batch(&[]), ((Some(Complex), Some(7)), None));
-        // r1's minor 3: a tree whose first turn never finished has no handoff yet; the note
-        // that made it, delivered again, still moved the task.
-        assert_eq!(
-            reused_start(own, None, &w1.key(), &both, &task, &[9]).1,
-            Some(9)
-        );
-        // Its own record again in the listing is not another tree.
-        assert_eq!(
-            start(&[rec("w1", Some(Simple), Some(3), Some(8))], 9),
-            (own, None)
-        );
-    }
-
-    #[test]
-    fn notes_name_prs_only_in_the_same_repository() {
-        let mut n = classed(1, Kind::Note, None);
-        n.2.body = "Review demo#41, #42 and other/demo#43; #42.".into();
-        assert_eq!(named_prs(&[n], "demo"), vec![41, 42]);
-    }
-
-    fn classed(seq: u64, kind: Kind, class: Option<TaskClass>) -> (u64, u64, Note) {
-        let s = |x: &str| hgl_ai_proto::Seat::new(x).unwrap();
-        let mut n = Note::new(s("claude"), s("w1"), kind, "x");
-        n.class = class;
-        (seq, 1, n)
-    }
-
-    #[test]
-    fn assign_sets_the_class_and_a_sendback_only_moves_it_up() {
-        use TaskClass::*;
-        let a = |seq, c| classed(seq, Kind::Assign, Some(c));
-        let sb = |seq, c| classed(seq, Kind::Sendback, c);
-        let tc = |rec: Option<TaskClass>, notes: &[(u64, u64, Note)]| {
-            task_class((rec, None), notes, None).0
-        };
-        assert_eq!(tc(None, &[a(1, Simple)]), Some(Simple));
-        assert_eq!(tc(Some(Standard), &[sb(5, None)]), Some(Standard), "kept");
-        assert_eq!(tc(None, &[sb(5, None)]), None, "an unclassed task stays so");
-        assert_eq!(tc(Some(Simple), &[sb(5, Some(Standard))]), Some(Standard));
-        assert_eq!(
-            tc(Some(Complex), &[sb(5, Some(Simple))]),
-            Some(Complex),
-            "never down"
-        );
-        assert_eq!(tc(None, &[sb(5, Some(Standard))]), Some(Standard));
-        assert_eq!(
-            tc(Some(Complex), &[a(9, Simple)]),
-            Some(Simple),
-            "a new assign reclasses"
-        );
-        // Stream order, whatever order the batch arrived in.
-        assert_eq!(
-            tc(None, &[sb(7, Some(Complex)), a(3, Simple)]),
-            Some(Complex)
-        );
-        let note = classed(2, Kind::Question, None);
-        assert_eq!(tc(Some(Simple), &[note]), Some(Simple));
-        // r3's finding 2: the sequence that set it is kept, and older notes change nothing.
-        assert_eq!(
-            task_class((None, None), &[a(3, Simple)], None),
-            (Some(Simple), Some(3))
-        );
-        let up = (Some(Complex), Some(5));
-        assert_eq!(
-            task_class(up, &[a(3, Simple)], None),
-            up,
-            "an older assign again"
-        );
-        assert_eq!(
-            task_class(up, &[a(5, Simple)], None),
-            up,
-            "the same note again"
-        );
-        assert_eq!(
-            task_class(up, &[a(6, Simple)], None),
-            (Some(Simple), Some(6)),
-            "a newer one"
-        );
-        assert_eq!(
-            task_class(up, &[sb(8, Some(Simple))], None),
-            up,
-            "a lower sendback"
-        );
-        // The sendback that made the tree of a task moved here sets its class.
-        let moved = (Some(Complex), Some(5));
-        assert_eq!(
-            task_class(moved, &[sb(7, Some(Standard))], Some(7)),
-            (Some(Standard), Some(7))
-        );
-        assert_eq!(task_class(moved, &[sb(7, Some(Standard))], None), moved);
-        assert_eq!(
-            task_class(moved, &[sb(7, None)], Some(7)),
-            moved,
-            "no class, no change"
-        );
-        assert_eq!(Simple.up(), Standard);
-        assert_eq!(Standard.up(), Complex);
-        assert_eq!(Complex.up(), Complex);
-    }
-
-    fn review(h: char) -> Option<Create> {
-        Some(Create::Review {
-            head: h.to_string().repeat(40),
-            base: None,
-        })
-    }
-
-    fn implement(t: &str) -> Option<Create> {
-        Some(Create::Implement {
-            title: t.into(),
-            base: None,
-        })
-    }
-
-    /// The bot's case (hgl-ai PR 1): an older review naked and delivered again after a
-    /// newer one; the newer head is reviewed.
-    #[test]
-    fn the_latest_review_and_the_first_implement_by_sequence() {
-        let head = |c: Option<(u64, Create)>| match c {
-            Some((s, Create::Review { head, .. })) => (s, head),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            head(choose_create(vec![(20, review('b')), (10, review('a'))])),
-            (20, "b".repeat(40))
-        );
-        assert_eq!(
-            head(choose_create(vec![
-                (10, review('a')),
-                (20, review('b')),
-                (15, None)
-            ])),
-            (20, "b".repeat(40))
-        );
-        match choose_create(vec![(20, implement("late")), (10, implement("first"))]) {
-            Some((10, Create::Implement { title, .. })) => assert_eq!(title, "first"),
-            other => panic!("{other:?}"),
-        }
-        assert!(choose_create(vec![(1, None)]).is_none());
-    }
-
-    #[test]
-    fn the_latest_pr_branch_is_prepared_with_all_verdict_heads() {
-        let pr = |branch: &str, head: &str| {
-            Some(Create::PullRequest {
-                branch: branch.into(),
-                verdict_heads: vec![head.repeat(40)],
-                base: None,
-            })
-        };
-        let Some((
-            seq,
-            Create::PullRequest {
-                branch,
-                verdict_heads,
-                ..
-            },
-        )) = choose_create(vec![
-            (20, pr("current", "b")),
-            (10, pr("earlier", "a")),
-            (5, implement("first")),
-        ])
-        else {
-            panic!("expected PR verdict preparation");
-        };
-        assert_eq!(seq, 5);
-        assert_eq!(branch, "current");
-        assert_eq!(verdict_heads, ["b".repeat(40), "a".repeat(40)]);
-    }
-}
-
 /// The title naming a new branch of `task` (WORK §2 step 3), trimmed; `None`, with the
 /// reason logged, names it from the note's line.
 pub(crate) fn new_title(
@@ -1786,5 +1437,354 @@ fn prune(dir: &Path, keep: usize) {
         for p in names.into_iter().take(excess) {
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#1215: the prep-failed note carries the step and its error.
+    #[test]
+    fn a_failed_task_pr_lookup_reports_its_step_and_error() {
+        assert_eq!(
+            task_pr_error("PR lookup: unexpected response from pull request: no head.sha"),
+            "could not check whether the task is a PR: PR lookup: unexpected response from \
+             pull request: no head.sha"
+        );
+    }
+
+    #[test]
+    fn the_newest_handoff_is_an_assign_or_sendback() {
+        let n = |seq, kind| classed(seq, kind, None);
+        assert_eq!(newest_handoff(&[]), None);
+        assert_eq!(
+            newest_handoff(&[
+                n(3, Kind::Assign),
+                n(9, Kind::Approved),
+                n(5, Kind::Sendback)
+            ]),
+            Some(5)
+        );
+        assert_eq!(newest_handoff(&[n(9, Kind::Question)]), None);
+    }
+
+    /// hgl-ai#1129: a provider's short flag value (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`)
+    /// must not corrupt the session id a turn records; the saved id resumes unchanged.
+    #[test]
+    fn a_short_flag_value_leaves_the_saved_session_id_resumable() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = hgl_ai_tree::TaskFile {
+            seat: Seat::new("w32").unwrap(),
+            repo: "hgl-ai".into(),
+            issue: 1129,
+            review: false,
+            head: None,
+            branch: Some("codex/q1129-fix".into()),
+            base: "origin/main".into(),
+            main: None,
+            start: "c".repeat(40),
+            created_at: "20261205T000000Z".into(),
+            conflicts: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            handoff_seq: None,
+            assign_done_seq: None,
+            local_branch: None,
+        };
+        hgl_ai_tree::write_task(dir.path(), &task).unwrap();
+        // The masker a provider launch builds: every secret-shaped value of the provider
+        // goes through `Masker::add`, the flag `0` among them.
+        let mut masker = proc::Masker::default();
+        masker.add(b"0");
+        masker.add(b"fake-token-123456789");
+        let id = "16ce0b0c-0d4f-4a1e-8f0a-9d3e5f7a1bc0";
+        let mut parser = Parser::new(Runtime::Claude);
+        for line in [
+            format!(r#"{{"type":"system","session_id":"{id}"}}"#),
+            format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"{id}"}}"#
+            ),
+        ] {
+            parser.line(&masker.line(&line));
+        }
+        let parsed = parser.finish(true, "");
+        assert_eq!(
+            parsed.session_id.as_deref(),
+            Some(id),
+            "the stream reached the parser intact"
+        );
+        save_session(dir.path(), "claude", parsed.session_id.as_deref().unwrap()).unwrap();
+        let saved = hgl_ai_tree::read_task(dir.path()).unwrap().sessions["claude"].clone();
+        assert_eq!(saved, id, "the saved id is the session's id");
+        let resolved = hgl_ai_config::Resolved {
+            runtime: Runtime::Claude,
+            profile: None,
+            family: hgl_ai_proto::Family::Claude,
+            model: "claude-opus-5-5".into(),
+            effort: None,
+        };
+        let writable: Vec<PathBuf> = Vec::new();
+        let input = TurnInput {
+            prompt: "P",
+            resolved: &resolved,
+            resume: Some(&saved),
+            cwd: dir.path(),
+            writable: &writable,
+            capture: false,
+        };
+        let args: Vec<String> = adapter::command(Path::new("claude"), &input)
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[at + 1], id, "--resume carries the saved id unchanged");
+    }
+
+    /// hgl-ai#55: a kept tree's class follows the newest record, and the handoff that moved
+    /// the task back from another tree sets it.
+    #[test]
+    fn a_kept_tree_starts_from_the_newest_class() {
+        use TaskClass::*;
+        let task = TaskKey {
+            repo: "demo".into(),
+            issue: 41,
+        };
+        let rec = |who: &str, class, class_seq, handoff_seq| TreeRecord {
+            host: "build-1".into(),
+            seat: hgl_ai_proto::Seat::new(who).unwrap(),
+            task: task.clone(),
+            review: false,
+            path: String::new(),
+            branch: None,
+            created_at: "20261128T000000Z".into(),
+            size_bytes: 0,
+            families: Vec::new(),
+            class,
+            class_seq,
+            seq: handoff_seq,
+            handoff_seq,
+            assign_done_seq: None,
+        };
+        let w1 = rec("w1", Some(Simple), Some(3), Some(3));
+        let w2 = rec("w2", Some(Complex), Some(7), Some(7));
+        let own = (w1.class, w1.class_seq);
+        let start =
+            |recs: &[TreeRecord], h| reused_start(own, Some(3), &w1.key(), recs, &task, &[h]);
+        // Moved to w2 at 7, back at 9: w2's class, and the note at 9 moved it.
+        let both = [w1.clone(), w2.clone()];
+        assert_eq!(start(&both, 9), ((Some(Complex), Some(7)), Some(9)));
+        let sb = |seq, c| classed(seq, Kind::Sendback, c);
+        let (from, made_by) = start(&both, 9);
+        assert_eq!(
+            task_class(from, &[sb(9, None)], made_by),
+            (Some(Complex), Some(7)),
+            "no class: the interim tree's"
+        );
+        assert_eq!(
+            task_class(from, &[sb(9, Some(Standard))], made_by),
+            (Some(Standard), Some(9)),
+            "the move's class sets it"
+        );
+        // Never moved: its own, and a lower sendback leaves it.
+        assert_eq!(start(std::slice::from_ref(&w1), 9), (own, None));
+        assert_eq!(start(&[], 9), (own, None), "the hub unread");
+        // A note older than the other tree's handoff moved nothing, and the class keeps
+        // the newer sequence, so the old note changes nothing.
+        let (from, made_by) = start(&both, 5);
+        assert_eq!((from, made_by), ((Some(Complex), Some(7)), None));
+        assert_eq!(task_class(from, &[sb(5, Some(Standard))], made_by), from);
+        // The own record newer than the other's: kept.
+        let w2_old = rec("w2", Some(Complex), Some(2), Some(2));
+        assert_eq!(start(&[w1.clone(), w2_old], 9), (own, None));
+        // r1's batches on PR 75: the first handoff after w2's moved it back, as one note at a
+        // time would, whatever came after it in the batch.
+        let batch = |hs: &[u64]| reused_start(own, Some(3), &w1.key(), &both, &task, hs);
+        let (from, made_by) = batch(&[11, 9]);
+        assert_eq!(made_by, Some(9));
+        assert_eq!(
+            task_class(from, &[sb(9, None), sb(11, Some(Simple))], made_by),
+            (Some(Complex), Some(7)),
+            "a lower sendback after the move does not move it down"
+        );
+        let (from, made_by) = batch(&[9, 11]);
+        assert_eq!(
+            task_class(from, &[sb(9, Some(Standard)), sb(11, None)], made_by),
+            (Some(Standard), Some(9)),
+            "the move's own class"
+        );
+        assert_eq!(batch(&[]), ((Some(Complex), Some(7)), None));
+        // r1's minor 3: a tree whose first turn never finished has no handoff yet; the note
+        // that made it, delivered again, still moved the task.
+        assert_eq!(
+            reused_start(own, None, &w1.key(), &both, &task, &[9]).1,
+            Some(9)
+        );
+        // Its own record again in the listing is not another tree.
+        assert_eq!(
+            start(&[rec("w1", Some(Simple), Some(3), Some(8))], 9),
+            (own, None)
+        );
+    }
+
+    #[test]
+    fn notes_name_prs_only_in_the_same_repository() {
+        let mut n = classed(1, Kind::Note, None);
+        n.2.body = "Review demo#41, #42 and other/demo#43; #42.".into();
+        assert_eq!(named_prs(&[n], "demo"), vec![41, 42]);
+    }
+
+    fn classed(seq: u64, kind: Kind, class: Option<TaskClass>) -> (u64, u64, Note) {
+        let s = |x: &str| hgl_ai_proto::Seat::new(x).unwrap();
+        let mut n = Note::new(s("claude"), s("w1"), kind, "x");
+        n.class = class;
+        (seq, 1, n)
+    }
+
+    #[test]
+    fn assign_sets_the_class_and_a_sendback_only_moves_it_up() {
+        use TaskClass::*;
+        let a = |seq, c| classed(seq, Kind::Assign, Some(c));
+        let sb = |seq, c| classed(seq, Kind::Sendback, c);
+        let tc = |rec: Option<TaskClass>, notes: &[(u64, u64, Note)]| {
+            task_class((rec, None), notes, None).0
+        };
+        assert_eq!(tc(None, &[a(1, Simple)]), Some(Simple));
+        assert_eq!(tc(Some(Standard), &[sb(5, None)]), Some(Standard), "kept");
+        assert_eq!(tc(None, &[sb(5, None)]), None, "an unclassed task stays so");
+        assert_eq!(tc(Some(Simple), &[sb(5, Some(Standard))]), Some(Standard));
+        assert_eq!(
+            tc(Some(Complex), &[sb(5, Some(Simple))]),
+            Some(Complex),
+            "never down"
+        );
+        assert_eq!(tc(None, &[sb(5, Some(Standard))]), Some(Standard));
+        assert_eq!(
+            tc(Some(Complex), &[a(9, Simple)]),
+            Some(Simple),
+            "a new assign reclasses"
+        );
+        // Stream order, whatever order the batch arrived in.
+        assert_eq!(
+            tc(None, &[sb(7, Some(Complex)), a(3, Simple)]),
+            Some(Complex)
+        );
+        let note = classed(2, Kind::Question, None);
+        assert_eq!(tc(Some(Simple), &[note]), Some(Simple));
+        // r3's finding 2: the sequence that set it is kept, and older notes change nothing.
+        assert_eq!(
+            task_class((None, None), &[a(3, Simple)], None),
+            (Some(Simple), Some(3))
+        );
+        let up = (Some(Complex), Some(5));
+        assert_eq!(
+            task_class(up, &[a(3, Simple)], None),
+            up,
+            "an older assign again"
+        );
+        assert_eq!(
+            task_class(up, &[a(5, Simple)], None),
+            up,
+            "the same note again"
+        );
+        assert_eq!(
+            task_class(up, &[a(6, Simple)], None),
+            (Some(Simple), Some(6)),
+            "a newer one"
+        );
+        assert_eq!(
+            task_class(up, &[sb(8, Some(Simple))], None),
+            up,
+            "a lower sendback"
+        );
+        // The sendback that made the tree of a task moved here sets its class.
+        let moved = (Some(Complex), Some(5));
+        assert_eq!(
+            task_class(moved, &[sb(7, Some(Standard))], Some(7)),
+            (Some(Standard), Some(7))
+        );
+        assert_eq!(task_class(moved, &[sb(7, Some(Standard))], None), moved);
+        assert_eq!(
+            task_class(moved, &[sb(7, None)], Some(7)),
+            moved,
+            "no class, no change"
+        );
+        assert_eq!(Simple.up(), Standard);
+        assert_eq!(Standard.up(), Complex);
+        assert_eq!(Complex.up(), Complex);
+    }
+
+    fn review(h: char) -> Option<Create> {
+        Some(Create::Review {
+            head: h.to_string().repeat(40),
+            base: None,
+        })
+    }
+
+    fn implement(t: &str) -> Option<Create> {
+        Some(Create::Implement {
+            title: t.into(),
+            base: None,
+        })
+    }
+
+    /// The bot's case (hgl-ai PR 1): an older review naked and delivered again after a
+    /// newer one; the newer head is reviewed.
+    #[test]
+    fn the_latest_review_and_the_first_implement_by_sequence() {
+        let head = |c: Option<(u64, Create)>| match c {
+            Some((s, Create::Review { head, .. })) => (s, head),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            head(choose_create(vec![(20, review('b')), (10, review('a'))])),
+            (20, "b".repeat(40))
+        );
+        assert_eq!(
+            head(choose_create(vec![
+                (10, review('a')),
+                (20, review('b')),
+                (15, None)
+            ])),
+            (20, "b".repeat(40))
+        );
+        match choose_create(vec![(20, implement("late")), (10, implement("first"))]) {
+            Some((10, Create::Implement { title, .. })) => assert_eq!(title, "first"),
+            other => panic!("{other:?}"),
+        }
+        assert!(choose_create(vec![(1, None)]).is_none());
+    }
+
+    #[test]
+    fn the_latest_pr_branch_is_prepared_with_all_verdict_heads() {
+        let pr = |branch: &str, head: &str| {
+            Some(Create::PullRequest {
+                branch: branch.into(),
+                verdict_heads: vec![head.repeat(40)],
+                base: None,
+            })
+        };
+        let Some((
+            seq,
+            Create::PullRequest {
+                branch,
+                verdict_heads,
+                ..
+            },
+        )) = choose_create(vec![
+            (20, pr("current", "b")),
+            (10, pr("earlier", "a")),
+            (5, implement("first")),
+        ])
+        else {
+            panic!("expected PR verdict preparation");
+        };
+        assert_eq!(seq, 5);
+        assert_eq!(branch, "current");
+        assert_eq!(verdict_heads, ["b".repeat(40), "a".repeat(40)]);
     }
 }
