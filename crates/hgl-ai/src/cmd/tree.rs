@@ -35,10 +35,8 @@ enum Cmd {
     /// Deregister an exact tree record on a retired host, without touching a directory.
     /// Requires the hub administrator credential and refuses a host with a live bridge.
     Forget(ForgetArgs),
-    /// Re-point this host's tree at the branch its checkout is on, in the tree and in
-    /// `HGL_TREES`, for a tree the bridge holds as stale (its HEAD is off the registered
-    /// branch). The branch must be pushed and the checkout clean. Refused while a turn
-    /// runs in it.
+    /// Register the clean checkout's pushed branch, or restore a clean detached
+    /// checkout to its registered branch at origin. Refused while a turn runs in it.
     SetBranch(SetBranchArgs),
 }
 
@@ -46,7 +44,7 @@ enum Cmd {
 struct SetBranchArgs {
     /// The tree's key, as `tree list` prints it: `<host>.<seat>.<repo>-<issue>`.
     tree: String,
-    /// The branch the checkout is on.
+    /// The checked-out branch, or the registered branch for detached recovery.
     branch: String,
 }
 
@@ -310,27 +308,31 @@ async fn set_branch(ctx: &Ctx, a: SetBranchArgs) -> anyhow::Result<i32> {
     let trees = Arc::new(Trees::new(&cfg, Git::default())?);
     let dir = trees.layout().task_dir(&rec.seat, &rec.task, rec.review)?;
     let lock = dir.join(TURN_LOCK);
-    let _held = if lock.exists() {
-        match FileLock::turn_patiently(&lock).await? {
-            Some(l) => Some(l),
-            None => bail!(
-                "a turn is running in {} (its turn lock is held); stop the bridge or wait",
-                dir.display()
-            ),
-        }
-    } else {
-        None
-    };
+    ensure!(dir.is_dir(), "tree directory is missing");
+    let _held = FileLock::turn_patiently(&lock).await?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "a turn is running in {} (its turn lock is held); stop the bridge or wait",
+            dir.display()
+        )
+    })?;
     let _registry = FileLock::registry(trees.layout().root(), &a.tree).await?;
+    let expected = a.tree.clone();
     let (t2, d2, branch) = (trees.clone(), dir.clone(), a.branch.clone());
     let file = tokio::task::spawn_blocking(move || {
         let mut file = hgl_ai_tree::read_task(&d2)?;
+        if t2.record(&d2, &file, 0).key() != expected {
+            return Err(hgl_ai_tree::TreeError::Invalid(
+                "task.json names a different tree".into(),
+            ));
+        }
         t2.set_branch(&d2, &mut file, &branch)?;
         Ok::<_, hgl_ai_tree::TreeError>(file)
     })
     .await??;
-    bus.tree_put(&trees.record(&dir, &file, rec.size_bytes))
-        .await?;
+    let record = trees.record(&dir, &file, rec.size_bytes);
+    if rec != record {
+        bus.tree_put(&record).await?;
+    }
     if ctx.json {
         println!(
             "{}",

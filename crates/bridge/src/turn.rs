@@ -1079,18 +1079,18 @@ impl<B: BusApi> Bridge<B> {
                             files,
                             omitted_files,
                         })) => {
-                            let mut paths = if files.is_empty() {
-                                "no file changed on both sides".to_string()
-                            } else {
-                                files.join(", ")
-                            };
+                            let mut paths = files.join(", ");
                             if omitted_files > 0 {
                                 paths.push_str(&format!(", and {omitted_files} more"));
                             }
-                            return Outcome::Blocked(format!(
-                                "{} cannot be brought to its pushed branch: {why} ({paths})",
+                            let mut message = format!(
+                                "{} cannot be brought to its pushed branch: {why}",
                                 dir.to_string_lossy().escape_debug()
-                            ));
+                            );
+                            if !paths.is_empty() {
+                                message.push_str(&format!(" ({paths})"));
+                            }
+                            return Outcome::Blocked(message);
                         }
                         Ok(Err(e)) => {
                             return Outcome::PrepFailed(format!(

@@ -21,7 +21,7 @@ hgl-ai hosts                            live hosts and their seats
 hgl-ai gh labels show REPO              print the configured work label names to write
 hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
 hgl-ai tree list [--stale]              task worktrees
-hgl-ai tree set-branch TREE BRANCH     operator: a tree the bridge holds as stale, its checkout on another pushed branch
+hgl-ai tree set-branch TREE BRANCH     operator: register the checked-out pushed branch or restore the registered branch when detached
 hgl-ai cap SIZE --time DUR -- CMD ...   run CMD under a memory and time cap
 hgl-ai cap SIZE --time DUR --no-address-limit -- CMD ...   the same for sanitizer runs (ASan, TSan)
 hgl-ai ask --title T --priority p1|p2|p3 [--issue R#N] [--context-file F] \

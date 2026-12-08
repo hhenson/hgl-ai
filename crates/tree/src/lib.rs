@@ -9,6 +9,7 @@ pub mod clean;
 pub mod git;
 pub mod layout;
 mod remove;
+mod restore;
 pub mod slug;
 pub mod stale;
 pub mod work;
@@ -710,6 +711,9 @@ impl Trees {
             .git
             .output(&src, ["symbolic-ref", "--quiet", "HEAD"])
             .map_err(failed)?;
+        if on.code == Some(1) && file.branch.as_deref() == Some(branch) {
+            return self.restore_detached(dir, file, Some(pushed));
+        }
         let Some(local) = on.stdout.trim().strip_prefix("refs/heads/") else {
             return Err(TreeError::BranchBlocked(
                 "HEAD is detached from the task branch".into(),
@@ -914,14 +918,27 @@ impl Trees {
 
     /// `hgl-ai tree set-branch`: the operator names the branch the checkout is on. No PR
     /// proof and no task-name check; the branch must be on origin and the checkout clean.
-    /// Refused when the checkout is elsewhere. Already recorded is not an error.
+    /// Naming the registered branch also restores a safely pushed detached checkout.
     pub fn set_branch(&self, dir: &Path, file: &mut TaskFile, branch: &str) -> Result<()> {
         hgl_ai_proto::check_branch(branch)
             .map_err(|_| TreeError::Invalid("invalid branch name".into()))?;
         if file.review {
             return Err(TreeError::Invalid("a review tree has no branch".into()));
         }
-        if !self.checkout_matches_branch(dir, branch)? {
+        let on = self
+            .git
+            .output(&dir.join("src"), ["symbolic-ref", "--quiet", "HEAD"])?;
+        let current = on.stdout.trim().strip_prefix("refs/heads/");
+        if file.branch.as_deref() == Some(branch) {
+            if on.code == Some(1) {
+                let _guard = self.lock_clone(&file.repo)?;
+                return self.restore_detached(dir, file, None);
+            }
+            if on.ok && current == file.local() {
+                return Ok(());
+            }
+        }
+        if !on.ok || current != Some(branch) {
             return Err(TreeError::BranchBlocked(format!(
                 "the checkout is not on {}",
                 refresh_label(branch)
@@ -937,14 +954,6 @@ impl Trees {
             "{} is not on origin, or the checkout has changes or cannot be brought to it",
             refresh_label(branch)
         )))
-    }
-
-    fn checkout_matches_branch(&self, dir: &Path, branch: &str) -> Result<bool> {
-        let out = self.git.output(
-            &dir.join("src"),
-            ["symbolic-ref", "--quiet", "--short", "HEAD"],
-        )?;
-        Ok(out.ok && out.stdout.trim() == branch)
     }
 
     /// `expected`: the head a PR proof named, which the fetched tip must equal. With none,
@@ -1512,7 +1521,8 @@ impl Trees {
     /// The check before every turn of an implementor tree (TREE-START, hgl-ai#89): `HEAD`
     /// is on the tree's recorded local branch, and the task head fetched now is an ancestor
     /// of it. A seat the task moved to in between may have pushed (hgl-ai#55): the branch is
-    /// fast-forwarded when behind, keeping uncommitted changes. A detached or other `HEAD`,
+    /// fast-forwarded when behind, keeping uncommitted changes. A safely pushed detached
+    /// checkout is restored. An unsafe or other `HEAD`,
     /// a change of the tree's own in a file the pushed commits change, or a branch diverged
     /// from the pushed one is left as it is and `Blocked`: a turn would run on a stale tree.
     pub fn refresh_branch(&self, dir: &Path, f: &TaskFile) -> Result<Refresh> {
@@ -1528,6 +1538,16 @@ impl Trees {
         clear_stale_index_lock(&src);
         let local = f.local().unwrap_or(branch);
         let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        if on.code == Some(1) {
+            if let Err(e) = self.restore_detached(dir, f, None) {
+                return Ok(Refresh::Blocked {
+                    why: single_line(&e.to_string(), 512),
+                    files: Vec::new(),
+                    omitted_files: 0,
+                });
+            }
+            return Ok(Refresh::Current);
+        }
         let on = on.stdout.trim();
         if !on.strip_prefix("refs/heads/").is_some_and(|b| b == local) {
             let local = refresh_label(local);
