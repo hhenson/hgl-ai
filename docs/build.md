@@ -158,7 +158,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with the lander or admin hub credential can invoke the same commit-scoped activation
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
-  explicitly with `hgl-ai build recipe import FILE`. `hgl-ai build recipe check [REPO] [--json]`
+  explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
+  applicable step's `tool:` needs against every live builder's reported toolchains and name
+  each missing tool, builder, step and platform install command (`apt`, `brew` or `choco`).
+  They refuse the hub write on a gap; the explicit `--allow-missing` override activates with a
+  warning. Review imports do not activate and need no override. `builder list` and `doctor`
+  report tools missing for active recipes per builder. `hgl-ai build recipe check [REPO] [--json]`
   compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
   port (exiting `0` when all match and `1` on drift or missing files, naming the `main`
   commit SHA); active-hub `hgl-ai build run` invocations also run a best-effort fail-open

@@ -394,6 +394,174 @@ run = "echo never"
 
 #[cfg(feature = "integration-tests")]
 #[test]
+fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
+    let Some(hub) = Hub::start("recipe-tool-preflight") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let builder = |label: &str, platform: Platform, tools: &[&str]| {
+        serde_json::from_value::<BuilderRecord>(serde_json::json!({
+            "label": label,
+            "inbox": format!("builder-{label}"),
+            "platform": platform,
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 1,
+            "busy": 0,
+            "toolchains": tools.iter().map(|tool| (tool, "fixture version")).collect::<std::collections::BTreeMap<_, _>>(),
+            "updated_at": hgl_ai_proto::utc_now_stamp()
+        }))
+        .unwrap()
+    };
+    for record in [
+        builder("linux-a", Platform::Linux, &["git"]),
+        builder("mac-a", Platform::Macos, &["git"]),
+        builder("win-a", Platform::Windows, &["git"]),
+    ] {
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+    }
+
+    let recipe = hub.dir.0.join("tool-preflight.toml");
+    std::fs::write(
+        &recipe,
+        r#"
+repo = "demo"
+[[step]]
+name = "linux-test"
+run = "true"
+platforms = ["linux"]
+needs = ["tool:git", "tool:nats-server"]
+[[step]]
+name = "linux-package"
+run = "true"
+platforms = ["linux"]
+needs = ["tool:nats-server"]
+[[step]]
+name = "mac-test"
+run = "true"
+platforms = ["macos"]
+needs = ["tool:node"]
+[[step]]
+name = "windows-test"
+run = "echo ok"
+platforms = ["windows"]
+needs = ["tool:node"]
+"#,
+    )
+    .unwrap();
+    let path = recipe.to_str().unwrap();
+    let refused = hub.run(&["build", "recipe", "import", path]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let error = String::from_utf8_lossy(&refused.stderr);
+    for expected in [
+        "recipe demo was not activated",
+        "builder linux-a (linux)",
+        "tool:nats-server",
+        "steps linux-test, linux-package",
+        "sudo apt install nats-server",
+        "brew install node",
+        "choco install node",
+        "--allow-missing",
+    ] {
+        assert!(error.contains(expected), "missing {expected:?}: {error}");
+    }
+    assert!(
+        runtime
+            .block_on(bus.build_get("recipe.demo"))
+            .unwrap()
+            .is_none(),
+        "a refused import must not activate the recipe"
+    );
+
+    let allowed = hub.run(&["build", "recipe", "import", "--allow-missing", path]);
+    assert!(allowed.status.success(), "{}", text(&allowed));
+    assert_eq!(
+        String::from_utf8_lossy(&allowed.stdout),
+        "recipe.demo revision 1\n"
+    );
+    let warning = String::from_utf8_lossy(&allowed.stderr);
+    assert!(
+        warning.contains("activated with --allow-missing"),
+        "{warning}"
+    );
+    assert!(warning.contains("builder mac-a (macos)"), "{warning}");
+
+    let listed = hub.run(&["--json", "builder", "list"]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    let records: Vec<serde_json::Value> = String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (label, tool, install) in [
+        ("linux-a", "nats-server", "sudo apt install nats-server"),
+        ("mac-a", "node", "brew install node"),
+        ("win-a", "node", "choco install node"),
+    ] {
+        let record = records.iter().find(|r| r["label"] == label).unwrap();
+        let gap = &record["missing_tools"][0];
+        assert_eq!(gap["repo"], "demo");
+        assert_eq!(gap["builder"], label);
+        assert_eq!(gap["missing"][0]["name"], tool);
+        assert_eq!(gap["missing"][0]["install"], install);
+    }
+    let human = hub.run(&["builder", "list"]);
+    assert!(human.status.success(), "{}", text(&human));
+    let human = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human.contains("missing tools for active recipes: demo: tool:nats-server"),
+        "{human}"
+    );
+
+    // A builder-only installation has its own role credential, not a seat hub token.
+    let mut builder_only = hgl_ai_config::Config::load(&hub.config).unwrap();
+    builder_only.builder.credential = Some(builder_only.hub.token_file.clone());
+    builder_only.hub.token_file = hub.dir.0.join("no-seat-token").display().to_string();
+    builder_only.save(&hub.config).unwrap();
+    let doctor = hub.run(&["--json", "doctor"]);
+    cfg.save(&hub.config).unwrap();
+    let checks: Vec<serde_json::Value> = serde_json::from_slice(&doctor.stdout)
+        .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&doctor)));
+    for (label, install) in [
+        ("linux-a", "sudo apt install nats-server"),
+        ("mac-a", "brew install node"),
+        ("win-a", "choco install node"),
+    ] {
+        let check = checks
+            .iter()
+            .find(|check| check["name"] == format!("builder {label} recipe demo tools"))
+            .unwrap_or_else(|| panic!("no doctor check for {label}: {checks:?}"));
+        assert_eq!(check["level"], "fail");
+        assert!(
+            check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("active recipe demo")
+        );
+        assert_eq!(check["fix"], install);
+    }
+
+    for record in [
+        builder("linux-a", Platform::Linux, &["git", "nats-server"]),
+        builder("mac-a", Platform::Macos, &["git", "node"]),
+        builder("win-a", Platform::Windows, &["git", "node"]),
+    ] {
+        runtime.block_on(bus.builder_put(&record)).unwrap();
+    }
+    let provisioned = hub.run(&["build", "recipe", "import", path]);
+    assert!(provisioned.status.success(), "{}", text(&provisioned));
+    assert_eq!(
+        String::from_utf8_lossy(&provisioned.stdout),
+        "recipe.demo revision 2\n"
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
 fn builder_runs_a_remote_build_through_the_hub() {
     let Some(hub) = Hub::start("e2e") else { return };
     let o = hub.run(&["init"]);

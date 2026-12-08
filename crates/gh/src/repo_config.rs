@@ -1,5 +1,6 @@
 //! Activate reviewed repository configuration from the confirmed merge.
 
+use hgl_ai_build::preflight::{self, BuilderMissingTools};
 use hgl_ai_build::recipe::Recipe;
 use hgl_ai_bus::{Bus, MAX_VALUE_BYTES};
 
@@ -25,7 +26,7 @@ impl ConfigFile {
         }
     }
 
-    fn validate(self, repo: &str, text: &str) -> Result<()> {
+    fn validate(self, repo: &str, text: &str) -> Result<Option<Recipe>> {
         match self {
             Self::Recipe => {
                 let recipe =
@@ -33,12 +34,13 @@ impl ConfigFile {
                 if recipe.repo != repo {
                     return Err(invalid("landed build recipe names a different repository"));
                 }
+                Ok(Some(recipe))
             }
             Self::Release => {
                 release::Config::parse(repo, text)?;
+                Ok(None)
             }
         }
-        Ok(())
     }
 }
 
@@ -86,6 +88,8 @@ pub struct RecipeActivation {
     pub main: Option<String>,
     pub unchanged: bool,
     pub imported: Vec<ActivatedRecipe>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_tools: Vec<BuilderMissingTools>,
 }
 
 async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<String>> {
@@ -113,6 +117,13 @@ async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<
 struct ActivationOutcome {
     main: Option<String>,
     imports: Vec<(String, String, u64)>,
+    missing_tools: Vec<BuilderMissingTools>,
+}
+
+#[derive(Clone, Copy)]
+struct ActivationOptions {
+    include_release: bool,
+    allow_missing: bool,
 }
 
 async fn activate_configs<F: Forge>(
@@ -122,16 +133,21 @@ async fn activate_configs<F: Forge>(
     lock: Option<&LandLock>,
     repo: &str,
     merge_sha: &str,
-    include_release: bool,
+    options: ActivationOptions,
 ) -> Result<ActivationOutcome> {
     let mut parent = None;
     let mut last_main = None;
     let mut imports = Vec::new();
+    let mut missing_tools = Vec::new();
     let target_repos = target_repos(settings, bus, repo).await?;
     let configs = target_repos
         .into_iter()
         .map(|repo| (repo, ConfigFile::Recipe))
-        .chain(include_release.then(|| (repo.to_string(), ConfigFile::Release)));
+        .chain(
+            options
+                .include_release
+                .then(|| (repo.to_string(), ConfigFile::Release)),
+        );
     for (target_repo, config) in configs {
         let (path, key) = config.location(&target_repo);
         let Some(file) = forge.file_at(repo, &path, merge_sha).await? else {
@@ -170,7 +186,16 @@ async fn activate_configs<F: Forge>(
         }
         let text =
             std::str::from_utf8(&bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
-        config.validate(&target_repo, text)?;
+        let missing = match config.validate(&target_repo, text)? {
+            Some(recipe) => preflight::missing_tools(&recipe, &bus.builders().await?),
+            None => Vec::new(),
+        };
+        if !missing.is_empty() && !options.allow_missing {
+            return Err(invalid(format!(
+                "recipe {target_repo} was not activated; missing builder tools:\n{}\ninstall the missing tools or activate explicitly with --allow-missing",
+                preflight::diagnostics(&missing)
+            )));
+        }
         if let Some(lock) = lock {
             lock.confirm("activating the landed repository configuration")
                 .await?;
@@ -195,10 +220,12 @@ async fn activate_configs<F: Forge>(
                 .await?
         };
         imports.push((target_repo, key, revision));
+        missing_tools.extend(missing);
     }
     Ok(ActivationOutcome {
         main: last_main,
         imports,
+        missing_tools,
     })
 }
 
@@ -214,8 +241,19 @@ pub(crate) async fn activate<F: Forge>(
     repo: &str,
     merge: &LandedMerge,
 ) -> Result<Vec<(String, u64)>> {
-    let outcome =
-        activate_configs(forge, settings, bus, Some(lock), repo, merge.merge(), true).await?;
+    let outcome = activate_configs(
+        forge,
+        settings,
+        bus,
+        Some(lock),
+        repo,
+        merge.merge(),
+        ActivationOptions {
+            include_release: true,
+            allow_missing: false,
+        },
+    )
+    .await?;
     Ok(outcome
         .imports
         .into_iter()
@@ -226,20 +264,33 @@ pub(crate) async fn activate<F: Forge>(
 /// Commit-scoped recipe activation for a landed `merge_sha` on `source_repo` (no `Release`
 /// config and no landing lock). Shares target-repo discovery, `first_parent` blob comparison,
 /// `config_main_head` / `superseded` guard, recipe validation, and CAS `bus.build_update`
-/// with [`activate`].
+/// with [`activate`]. Missing builder tools fail before the write unless `allow_missing`;
+/// the override returns those gaps for the operator warning.
 pub async fn activate_recipes<F: Forge>(
     forge: &F,
     settings: &Settings,
     bus: &Bus,
     source_repo: &str,
     merge_sha: &str,
+    allow_missing: bool,
 ) -> Result<RecipeActivation> {
     hgl_ai_proto::build::check_repo(source_repo)
         .map_err(|e| invalid(format!("invalid repository name: {e}")))?;
     hgl_ai_proto::check_head(merge_sha)
         .map_err(|e| invalid(format!("invalid merge commit SHA: {e}")))?;
-    let outcome =
-        activate_configs(forge, settings, bus, None, source_repo, merge_sha, false).await?;
+    let outcome = activate_configs(
+        forge,
+        settings,
+        bus,
+        None,
+        source_repo,
+        merge_sha,
+        ActivationOptions {
+            include_release: false,
+            allow_missing,
+        },
+    )
+    .await?;
     let imported: Vec<ActivatedRecipe> = outcome
         .imports
         .into_iter()
@@ -255,5 +306,6 @@ pub async fn activate_recipes<F: Forge>(
         main: outcome.main,
         unchanged: imported.is_empty(),
         imported,
+        missing_tools: outcome.missing_tools,
     })
 }
