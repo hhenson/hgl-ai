@@ -1418,8 +1418,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        59,
-        "59 Linux steps in recipes/hgl-ai.toml"
+        60,
+        "60 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -1431,8 +1431,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        58,
-        "58 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        59,
+        "59 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));

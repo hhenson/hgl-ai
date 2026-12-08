@@ -1,0 +1,22 @@
+# The production timer-loop and timer-unit ratchet (design/components/scheduler.md,
+# hgl-ai#1396, #999 Q3 option a): kind, path, count, owning migration slice & reason.
+# Counts may only fall (with this file updated in the same PR), never rise; an unlisted
+# production sleep/interval loop or timer-unit generator fails.
+# Note: S4b (#1397) piggybacks on coord::run_with_hook (A3 #1012) and build/service.rs
+# heartbeat; S4c (#1398) adds --watch beside backup.rs's S4f (#1400) timer; S4d (#923)
+# adds a daily tick subscriber; train timers stay owned by L4 (#1047); coordinator
+# polling/backlog/intake/tasks stay owned by A3 (#1012).
+loop	crates/bridge/src/precheck.rs	1	V3 (#1041): precheck worker polling loop (Worker::run)
+loop	crates/bridge/src/screen.rs	1	Z1 (#1058): retired controller-inbox screen digest cadence (Screen::record)
+loop	crates/bridge/src/service.rs	1	S4e (#1399): bridge daily report, build-output reclaim, and clean loop (Bridge::report_loop)
+loop	crates/bridge/src/usage.rs	2	S4e (#1399): bridge periodic usage poll and login usage interval (CollectionRequests::run periodic, start_login_usage)
+loop	crates/console/src/digest.rs	2	S3 (#1020): console hourly Slack digest loop (digest::run)
+loop	crates/console/src/service.rs	2	S3 (#1020): controller tick_loop and hourly p2 batch_loop
+loop	crates/gh/src/coord.rs	2	A3 (#1012): coordinator forge polling rounds (coord::run_with_hook; also hosts S4b #1397 harvest)
+loop	crates/gh/src/disk_watch.rs	1	S2 (#1019): coordinator disk stall watchdog (disk_watch::run)
+loop	crates/gh/src/tasks.rs	2	A3 (#1012), S2 (#1019): coordinator tasks loop (tasks::run, A3 #1012) and controller inbox watchdog (inbox_watch::run, S2 #1019)
+loop	crates/hgl-ai/src/cmd/gh.rs	3	A3 (#1012), Z1 (#1058): coordinator retry loop (run_coordinator, A3 #1012) and retired bot poller (run_github_inner, Z1 #1058)
+loop	crates/hgl-ai/src/cmd/precheck/judgement/coordinator.rs	1	V3 (#1041): coordinator shadow pre-check polling loop (shadow_worker)
+loop	crates/hgl-ai/src/main.rs	1	A3 (#1012): bridge 10-minute gh-meter diagnostic interval
+timer-unit	crates/install/src/forge/backup.rs	2	S4f (#1400): systemd hourly forge backup timer generator ([Timer], OnCalendar)
+timer-unit	crates/install/src/train.rs	2	L4 (#1047): systemd per-repo landing train timer generator ([Timer], OnUnitInactiveSec)
