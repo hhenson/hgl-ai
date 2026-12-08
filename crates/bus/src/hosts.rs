@@ -1,5 +1,11 @@
 use super::*;
 
+const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
+
+pub(crate) fn bridge_seen_key(host: &str) -> String {
+    format!("{BRIDGE_SEEN_PREFIX}{host}")
+}
+
 /// One exact `HGL_TREES` record and the KV revision observed for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -8,6 +14,47 @@ pub struct TreeEntry {
 }
 
 impl Bus {
+    /// Remember the latest successful heartbeat for display after live presence expires.
+    /// A delayed write from the outgoing slot cannot move this time backward.
+    pub async fn remember_bridge_seen(&self, host: &str, stamp: &str) -> Result<()> {
+        Seat::new(host)?;
+        if hgl_ai_proto::parse_stamp(stamp).is_none() {
+            return Err(BusError::Nats("invalid bridge heartbeat time".into()));
+        }
+        let key = bridge_seen_key(host);
+        for _ in 0..APPEND_ATTEMPTS {
+            let (seen, revision) = self.state_last(&key).await?;
+            if seen.as_ref().is_some_and(|entry| {
+                hgl_ai_proto::parse_stamp(&entry.value).is_some() && entry.value.as_str() >= stamp
+            }) {
+                return Ok(());
+            }
+            match self.state_replace(&key, stamp, revision).await {
+                Ok(_) => return Ok(()),
+                Err(BusError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(BusError::Conflict { key, expected: 0 })
+    }
+
+    /// Last sightings for bridge status. Routing continues to use only `hosts()`.
+    pub async fn bridge_sightings(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        let mut sightings = std::collections::BTreeMap::new();
+        let store = self.store(&self.state, KV_STATE).await?;
+        let filter = format!("{BRIDGE_SEEN_PREFIX}*");
+        for key in kv_read::filtered_keys(self, store, &filter, |_| true).await? {
+            let host = &key[BRIDGE_SEEN_PREFIX.len()..];
+            if Seat::new(host).is_ok()
+                && let Some(entry) = self.state_get(&key).await?
+                && hgl_ai_proto::parse_stamp(&entry.value).is_some()
+            {
+                sightings.insert(host.to_owned(), entry.value);
+            }
+        }
+        Ok(sightings)
+    }
+
     /// Write this bridge's heartbeat; it expires [`HOSTS_TTL`] after the last write.
     pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         if rec.policy.main_node && (rec.policy.can_sleep || !rec.power.awake()) {

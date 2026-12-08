@@ -207,8 +207,11 @@ impl<B: BusApi> Bridge<B> {
 
     /// Write this bridge's heartbeat with the seats it serves now (§9).
     pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
-        let upgrading = matches!(*control.borrow(), RunState::Handover(_));
-        if let Err(e) = self.write_presence(upgrading, PowerEvent::Heartbeat).await {
+        let state = *control.borrow();
+        if let Err(e) = self
+            .write_presence(Some(state), PowerEvent::Heartbeat)
+            .await
+        {
             tracing::warn!("heartbeat: {e}");
         }
     }
@@ -222,15 +225,24 @@ impl<B: BusApi> Bridge<B> {
 
     /// The platform hook quiesces children before Sleep and resumes only on Awake.
     pub async fn power_event(&self, event: PowerEvent) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
-        self.write_presence(false, event).await
+        self.write_presence(None, event).await
     }
 
     async fn write_presence(
         &self,
-        upgrading: bool,
+        state: Option<RunState>,
         event: PowerEvent,
     ) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
-        let _heartbeat = self.heartbeat.lock().await;
+        let mut drain = self.heartbeat.lock().await;
+        let updated_at = hgl_ai_proto::utc_now_stamp();
+        match state {
+            Some(RunState::Serving) => *drain = None,
+            Some(state) => {
+                let (_, upgrading) = drain.get_or_insert_with(|| (updated_at.clone(), false));
+                *upgrading = matches!(state, RunState::Handover(_));
+            }
+            None => {}
+        }
         let seats: Vec<SeatRecord> = {
             let served = lock(&self.served);
             served
@@ -259,14 +271,15 @@ impl<B: BusApi> Bridge<B> {
             bridge: Some(BridgeInstance {
                 id: self.instance.clone(),
                 pid: std::process::id(),
-                upgrading,
+                upgrading: drain.as_ref().is_some_and(|(_, upgrading)| *upgrading),
+                draining_since: drain.as_ref().map(|(since, _)| since.clone()),
             }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
             work_root_free_gb: free.unwrap_or(0),
             min_free_gb: Some(self.cfg.limits.min_free_gb),
             free_measured: free.is_some(),
-            updated_at: hgl_ai_proto::utc_now_stamp(),
+            updated_at,
             accounts_capable: true,
         };
         let publish = async {

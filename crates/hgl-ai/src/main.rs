@@ -103,7 +103,7 @@ enum Command {
     State(cmd::state::Args),
     /// Register ordered task items, bind their PRs, or read their landing status.
     Sequence(cmd::sequence::Args),
-    /// Capability rows on the hub: set, unset and list them.
+    /// Check fleet health and manage capability rows.
     Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,

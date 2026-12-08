@@ -293,7 +293,7 @@ fn seats_are_added_listed_and_removed() {
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         out(&o).trim(),
-        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high. On a paired client, apply the change with `hgl-ai bridge handover`."
+        "added w1 implementor codex gpt/gpt-test-frontier effort high; fallback agy claude/claude-test-frontier effort high. Running bridges reload seat edits automatically. Changes to the bridge role or other configuration may require `hgl-ai bridge handover`."
     );
     let o = add(&[
         "w1",

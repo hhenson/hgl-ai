@@ -7,6 +7,10 @@
 mod forge_backup;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/fleet_health.rs"]
+mod fleet_health;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bus_cli/scheduler_maintenance.rs"]
 mod scheduler_maintenance;
 
@@ -755,6 +759,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
                 id: "machine.instance".into(),
                 pid: 1234,
                 upgrading: false,
+                draining_since: None,
             }),
             accounts_capable: true,
         };
@@ -779,6 +784,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
             updated_at: "20261204T090000Z".into(),
+            restarts: None,
             outgoing: None,
         };
         bridge.host_put(&host).await.unwrap();

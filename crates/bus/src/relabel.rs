@@ -18,6 +18,7 @@ pub struct HostRelabel<'a> {
     bus: &'a Bus,
     store: &'a kv::Store,
     entries: Vec<kv::Entry>,
+    bridge_seen: Option<(String, u64)>,
     main_client_label: Option<String>,
 }
 
@@ -106,10 +107,19 @@ impl Bus {
             .main_has_client_reporters(old)
             .await?
             .then(|| old.to_owned());
+        let bridge_seen = if bridge {
+            let key = crate::hosts::bridge_seen_key(old);
+            self.state_get(&key)
+                .await?
+                .map(|entry| (key, entry.revision))
+        } else {
+            None
+        };
         Ok(HostRelabel {
             bus: self,
             store,
             entries,
+            bridge_seen,
             main_client_label,
         })
     }
@@ -163,12 +173,19 @@ impl HostRelabel<'_> {
         self.main_client_label.is_some()
     }
 
+    pub fn bridge_sighting_key(&self) -> Option<&str> {
+        self.bridge_seen.as_ref().map(|(key, _)| key.as_str())
+    }
+
     pub async fn apply(self) -> Result<()> {
         for e in self.entries {
             purge(self.store, &e).await?;
         }
         if let Some(host) = self.main_client_label {
             self.bus.main_retire_clients(&host).await?;
+        }
+        if let Some((key, rev)) = self.bridge_seen {
+            self.bus.state_update(&key, "", rev).await?;
         }
         Ok(())
     }

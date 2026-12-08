@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hgl_ai_config::{Binding, Config};
+use hgl_ai_config::{Binding, Config, SeatConfig};
 use hgl_ai_proto::{Family, QuotaRefusal, Runtime, Seat};
 use hgl_ai_usage::{
     ClaudeAccount, Sources, claude_account, collect_claude, collect_runtime, fingerprint,
@@ -111,6 +111,7 @@ pub(crate) struct RefusedTurn {
 
 pub(crate) type UsageQueues = BTreeMap<Runtime, RuntimeUsage>;
 
+#[derive(Clone)]
 pub(crate) struct RuntimeUsage {
     collection: Arc<CollectionRequests>,
     refusals: mpsc::UnboundedSender<RefusedTurn>,
@@ -191,6 +192,35 @@ pub(crate) struct RefusalTasks {
     tasks: JoinSet<()>,
 }
 
+pub(crate) struct UsageWorkers {
+    queues: UsageQueues,
+    collecting: BTreeSet<Runtime>,
+    profiles: BTreeSet<String>,
+    refusals: RefusalTasks,
+}
+
+impl UsageWorkers {
+    pub(crate) fn new() -> Self {
+        Self {
+            queues: BTreeMap::new(),
+            collecting: BTreeSet::new(),
+            profiles: BTreeSet::new(),
+            refusals: RefusalTasks {
+                close: watch::channel(false).0,
+                tasks: JoinSet::new(),
+            },
+        }
+    }
+
+    pub(crate) fn queues(&self) -> Arc<UsageQueues> {
+        Arc::new(self.queues.clone())
+    }
+
+    pub(crate) async fn drain(self) {
+        self.refusals.drain().await;
+    }
+}
+
 impl RefusalTasks {
     /// Called after the seats have finished, so the workers can drain all accepted events.
     pub(crate) async fn drain(mut self) {
@@ -211,49 +241,74 @@ impl<B: BusApi> Bridge<B> {
         collectors: &mut JoinSet<()>,
         shutdown: watch::Receiver<bool>,
     ) -> (Arc<UsageQueues>, RefusalTasks) {
-        let (close, closed) = watch::channel(false);
-        let mut refusals = JoinSet::new();
-        let queues = runtimes
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|runtime| {
+        let mut workers = UsageWorkers::new();
+        self.ensure_usage(&mut workers, runtimes, native_claude, collectors, shutdown);
+        (Arc::new(workers.queues), workers.refusals)
+    }
+
+    pub(crate) fn ensure_seat_usage<'a>(
+        self: &Arc<Self>,
+        workers: &mut UsageWorkers,
+        seats: impl Iterator<Item = &'a SeatConfig> + Clone,
+        collectors: &mut JoinSet<()>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        let bindings = seats
+            .clone()
+            .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback));
+        let native_claude = bindings
+            .clone()
+            .any(|b| b.runtime == Runtime::Claude && b.profile.is_none());
+        let profiles = bindings
+            .filter_map(|b| b.profile.clone())
+            .filter(|name| workers.profiles.insert(name.clone()))
+            .collect();
+        self.start_login_usage(profiles, collectors, shutdown.clone());
+        self.ensure_usage(
+            workers,
+            seats.flat_map(SeatConfig::runtimes),
+            native_claude,
+            collectors,
+            shutdown,
+        );
+    }
+
+    fn ensure_usage(
+        self: &Arc<Self>,
+        workers: &mut UsageWorkers,
+        runtimes: impl IntoIterator<Item = Runtime>,
+        native_claude: bool,
+        collectors: &mut JoinSet<()>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        for runtime in runtimes {
+            let channel = workers.queues.entry(runtime).or_insert_with(|| {
                 let collection = Arc::new(CollectionRequests::default());
-                let requests = collection.clone();
-                let bridge = self.clone();
-                let mut shutdown = shutdown.clone();
-                if runtime != Runtime::Claude || native_claude {
-                    collectors.spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = down(&mut shutdown) => {}
-                            _ = bridge.collect_loop(runtime, &requests) => {}
-                        }
-                    });
-                }
                 let (tx, rx) = mpsc::unbounded_channel();
-                refusals.spawn(self.clone().refusal_loop(
+                workers.refusals.tasks.spawn(self.clone().refusal_loop(
                     runtime,
                     rx,
                     collection.clone(),
-                    closed.clone(),
+                    workers.refusals.close.subscribe(),
                 ));
-                (
-                    runtime,
-                    RuntimeUsage {
-                        collection,
-                        refusals: tx,
-                    },
-                )
-            })
-            .collect();
-        (
-            Arc::new(queues),
-            RefusalTasks {
-                close,
-                tasks: refusals,
-            },
-        )
+                RuntimeUsage {
+                    collection,
+                    refusals: tx,
+                }
+            });
+            if (runtime != Runtime::Claude || native_claude) && workers.collecting.insert(runtime) {
+                let requests = channel.collection.clone();
+                let bridge = self.clone();
+                let mut shutdown = shutdown.clone();
+                collectors.spawn(async move {
+                    tokio::select! {
+                        biased;
+                        _ = down(&mut shutdown) => {}
+                        _ = bridge.collect_loop(runtime, &requests) => {}
+                    }
+                });
+            }
+        }
     }
 
     pub(crate) fn start_login_usage(

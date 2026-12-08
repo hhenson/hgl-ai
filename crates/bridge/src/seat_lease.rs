@@ -8,17 +8,14 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &Arc<SeatRt>,
         path: &std::path::Path,
-        control: &mut watch::Receiver<RunState>,
+        control: &mut SeatControl,
     ) -> Option<FileLock> {
         let key = seat_lock_key(seat.name());
         let holder = holder::holder(&self.cfg.host, &self.host_id, "bridge");
         let mut told: Option<String> = None;
         let mut lost = self.power_lost.subscribe();
         loop {
-            if *self.power_lost.borrow()
-                || *control.borrow() != RunState::Serving
-                || control.has_changed().is_err()
-            {
+            if *self.power_lost.borrow() || *control.borrow() != RunState::Serving {
                 return None;
             }
             let mut retry = self.opts.seat_retry;
@@ -88,7 +85,7 @@ impl<B: BusApi> Bridge<B> {
             tokio::select! {
                 _ = tokio::time::sleep(retry) => {}
                 _ = lost.wait_for(|v| *v) => return None,
-                _ = control.wait_for(|state| *state != RunState::Serving) => return None,
+                _ = control.changed() => {},
             }
         }
     }

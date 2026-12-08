@@ -34,7 +34,7 @@ impl<B: BusApi> Bridge<B> {
         self: &Arc<Self>,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) -> Option<Running<B::Delivery>> {
         if st.pending.is_empty() {
             return None;
@@ -291,7 +291,7 @@ impl<B: BusApi> Bridge<B> {
         out: std::result::Result<TurnOut, JoinError>,
         st: &mut SeatState<B::Delivery>,
         end: Option<u64>,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
         let out = match out {
@@ -699,7 +699,7 @@ impl<B: BusApi> Bridge<B> {
         used: usize,
         msg: &str,
         target: &Target,
-        control: &watch::Receiver<RunState>,
+        control: &SeatControl,
     ) -> bool {
         let cur = self
             .cfg
