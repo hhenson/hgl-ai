@@ -9,6 +9,7 @@ pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
 pub mod record;
+pub mod remote_helper;
 pub(crate) mod remote_owner;
 pub mod route;
 pub(crate) mod source;

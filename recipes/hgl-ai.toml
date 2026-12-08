@@ -243,7 +243,7 @@ paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/buil
 memcap_gb = 32
 time = "10m"
 parser = "lines"
-needs = ["tool:cargo", "tool:git", "tool:perl"]
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "fetch-integration"

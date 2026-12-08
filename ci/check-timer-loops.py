@@ -91,6 +91,7 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
     ("crates/bridge/src/proc.rs", "run_with_env"): "process cgroup poll and shutdown grace timeout",
     ("crates/bridge/src/proc.rs", "gone_within"): "process group exit poll",
     ("crates/build/src/exec/launch.rs", "leader_token"): "leader token handoff poll",
+    ("crates/build/src/exec/remote_helper.rs", "wait_while"): "remote helper session drain poll",
     ("crates/build/src/exec/ssh.rs", "run_with_timeout"): "SSH child exit poll",
     ("crates/build/src/exec/ssh.rs", "connect_via"): "SSH control socket poll",
     ("crates/build/src/exec/ssh.rs", "supervise"): "SSH remote build cancel/exit poll",
