@@ -135,7 +135,7 @@ fn launchctl(sys: &dyn System, args: &[&str]) -> Result<()> {
 }
 
 fn owned_plist(sys: &dyn System, role: Service) -> Result<Option<Vec<u8>>> {
-    let path = service::unit_path(sys.env(), role);
+    let path = service::unit_path(sys, role);
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Ok(m) if m.is_file() && m.len() < 32768 => {
@@ -156,14 +156,15 @@ fn owned_plist(sys: &dyn System, role: Service) -> Result<Option<Vec<u8>>> {
 }
 
 fn reconcile(sys: &dyn System, domain: &str, role: Service, spec: Option<&Spec>) -> Result<()> {
-    let path = service::unit_path(sys.env(), role);
-    let target = format!("{domain}/{}", role.label());
+    let path = service::unit_path(sys, role);
+    let label = service::checked_launchd_label(sys, role, false)?;
+    let target = format!("{domain}/{label}");
     let old = owned_plist(sys, role)?;
     let running = loaded(sys, &target)?;
     if running && old.is_none() {
         return Err(other("another client owns this loaded job"));
     }
-    let plist = spec.map(service::render_launchd);
+    let plist = spec.map(|spec| service::render_launchd_as(spec, &label));
     if old.as_deref() == plist.as_ref().map(|s| s.as_bytes()) && running == spec.is_some() {
         return Ok(());
     }
@@ -215,7 +216,7 @@ pub async fn install(
         .map_err(|_| other("cannot acquire the macOS client installation lock"))?;
     if ROLES
         .iter()
-        .any(|r| sys.exists(&service::system_unit_path(Os::MacOs, *r)))
+        .any(|r| sys.exists(&service::system_unit_path(sys, *r)))
     {
         return Err(other(
             "a multi-user client is installed; uninstall it before changing modes",
@@ -235,8 +236,8 @@ pub async fn install(
         ));
     }
     if source.main_node()
-        || sys.exists(&service::system_unit_path(Os::MacOs, Service::Hub))
-        || sys.exists(&service::unit_path(sys.env(), Service::Hub))
+        || sys.exists(&service::system_unit_path(sys, Service::Hub))
+        || sys.exists(&service::unit_path(sys, Service::Hub))
     {
         sys.say("a Mac running the hub or controller must stay awake; an always-on main node is preferred");
         if source.single_user.as_ref().is_some_and(|p| p.sleep_capable) {
@@ -268,6 +269,7 @@ pub async fn install(
     cfg.seats = source.seats;
     cfg.models = source.models;
     cfg.usage = source.usage;
+    cfg.egress = source.egress;
     cfg.limits = source.limits;
     // The bridge, builder and doctor read sleep, grace and main-node policy here.
     cfg.power = source.power;
@@ -331,7 +333,14 @@ pub async fn install(
     // the next run can finish the copies and bootstrap each missing job once.
     for role in ROLES {
         let owned = owned_plist(sys, role)?.is_some();
-        if loaded(sys, &format!("{domain}/{}", role.label()))? && !owned {
+        if loaded(
+            sys,
+            &format!(
+                "{domain}/{}",
+                service::checked_launchd_label(sys, role, false)?
+            ),
+        )? && !owned
+        {
             return Err(other("another client owns this loaded job"));
         }
     }
@@ -378,7 +387,7 @@ pub fn present(sys: &dyn System) -> bool {
         || (fs::symlink_metadata(state(sys)).is_ok()
             && ROLES
                 .iter()
-                .all(|r| !sys.exists(&service::system_unit_path(Os::MacOs, *r))))
+                .all(|r| !sys.exists(&service::system_unit_path(sys, *r))))
 }
 
 pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
@@ -394,7 +403,7 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
     if !sys.exists(&root)
         && !ROLES
             .iter()
-            .any(|r| sys.exists(&service::unit_path(sys.env(), *r)))
+            .any(|r| sys.exists(&service::unit_path(sys, *r)))
     {
         return Ok(());
     }

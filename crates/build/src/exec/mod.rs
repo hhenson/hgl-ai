@@ -90,6 +90,7 @@ impl Cancel {
 #[derive(Debug, Clone)]
 pub struct Checkout {
     pub train_base: Vec<String>,
+    pub author: hgl_ai_config::CommitIdentity,
     pub id: String,
     pub repo: String,
     pub url: String,
@@ -414,15 +415,6 @@ pub(crate) fn stage_git(
     Ok(mirror)
 }
 
-const MERGE_IDENTITY: [&str; 6] = [
-    "-c",
-    "user.name=hgl-ai builder",
-    "-c",
-    "user.email=builder@hgl-ai.invalid",
-    "-c",
-    "commit.gpgsign=false",
-];
-
 fn first_line(s: &str) -> &str {
     s.lines()
         .map(str::trim)
@@ -635,7 +627,8 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
             &c.head[..12],
             &start[..start.len().min(12)]
         );
-        let mut args: Vec<&str> = MERGE_IDENTITY.to_vec();
+        let identity = c.author.git_commit_config();
+        let mut args: Vec<&str> = identity.iter().map(String::as_str).collect();
         args.extend(["merge", "--quiet", "--no-edit", "-m", &msg, &c.head]);
         let m = h.git(&src, &args)?;
         if !m.ok {

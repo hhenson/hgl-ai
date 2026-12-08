@@ -61,7 +61,7 @@ impl Slot {
     }
 
     fn path(self, sys: &dyn System, s: Service) -> PathBuf {
-        unit_path(sys.env(), s).with_file_name(self.name(s))
+        unit_path(sys, s).with_file_name(self.name(s))
     }
 
     fn dropins(self, sys: &dyn System, s: Service) -> PathBuf {
@@ -115,7 +115,7 @@ pub(crate) enum Selection {
 }
 
 fn selection_path(sys: &dyn System, s: Service) -> PathBuf {
-    unit_path(sys.env(), s).with_file_name(format!("hgl-ai-{}.slot", s.short()))
+    unit_path(sys, s).with_file_name(format!("hgl-ai-{}.slot", s.short()))
 }
 
 impl Selection {
@@ -248,7 +248,7 @@ pub(super) fn lock(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallG
     if sys.dry_run() || sys.env().os != Os::Linux {
         return Ok(None);
     }
-    let path = unit_path(sys.env(), s).with_file_name(format!("hgl-ai-{}.install.lock", s.short()));
+    let path = unit_path(sys, s).with_file_name(format!("hgl-ai-{}.install.lock", s.short()));
     sys.mkdir(path.parent().expect("unit directory"))
         .map_err(io_at(&path))?;
     lock_file(&path).map(Some)

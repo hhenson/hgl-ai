@@ -26,6 +26,7 @@ pub struct Local {
     sdk: BTreeMap<String, String>,
     git: Git,
     require_seatbelt: bool,
+    proxy_port: u16,
     /// The source directories claimed for live builds, by build directory
     /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
     source_holds: std::sync::Mutex<Vec<(String, super::source::Hold)>>,
@@ -62,6 +63,7 @@ impl Local {
             sdk,
             git,
             require_seatbelt: false,
+            proxy_port: hgl_ai_config::network::DEFAULTS.egress.proxy_port.get(),
             source_holds: Default::default(),
             launcher: Launcher::unrecorded(),
             generation: None,
@@ -71,6 +73,11 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
         }
+    }
+
+    pub fn proxy_port(mut self, port: std::num::NonZeroU16) -> Self {
+        self.proxy_port = port.get();
+        self
     }
 
     pub fn require_seatbelt(mut self, required: bool) -> Self {
@@ -490,8 +497,14 @@ impl Local {
             Path::new(&ws.tmp)
         };
         // run_capped gives the step `log` as stdout and stderr.
-        let mut run =
-            Launch::builder_step_in(work, scratch, &home, log, &self.seatbelt_roots(&home))?;
+        let mut run = Launch::builder_step_in(
+            work,
+            scratch,
+            &home,
+            log,
+            &self.seatbelt_roots(&home),
+            self.proxy_port,
+        )?;
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
@@ -570,11 +583,11 @@ impl Local {
     fn mac_mode(&self, ws: &Workspace) -> std::io::Result<MacStepMode> {
         let foreground = ws.job.is_none() && !self.require_seatbelt;
         let needs_profile = hgl_ai_seatbelt::needs_profile(self.require_seatbelt)?;
-        MacStepMode::select(
-            needs_profile,
-            foreground,
-            hgl_ai_seatbelt::is_console_developer,
-        )
+        MacStepMode::select(needs_profile, foreground, || {
+            let profile =
+                hgl_ai_config::install::InstallProfile::load().map_err(std::io::Error::other)?;
+            hgl_ai_seatbelt::is_console_developer(profile.namespaces())
+        })
     }
 
     /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
@@ -1182,6 +1195,10 @@ impl Executor for Local {
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
             .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
         let fail =
@@ -1587,6 +1604,7 @@ cargo fetch --offline --locked --target "$host""#;
                     roots: Some(&roots),
                     observer: self.probe_observer.as_deref(),
                     no_rust: !self.rust,
+                    ..Default::default()
                 },
             )
             .map_err(|e| {

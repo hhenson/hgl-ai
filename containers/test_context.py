@@ -14,6 +14,7 @@ class ContextTest(unittest.TestCase):
     def test_compile_inputs_survive_the_context_filter(self):
         files = set(included_files(ROOT))
         for path in ["Cargo.toml", "Cargo.lock", "crates/hgl-ai/src/cmd/backtest/replay.rs",
+                     "crates/config/examples/install.toml",
                      "docs/roles.md", "containers/apt-install.sh", "packaging/hgl-approve-and-merge",
                      "skill/SKILL.md", "skill/controller-runbook.md"]:
             self.assertIn(path, files)

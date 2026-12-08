@@ -430,6 +430,7 @@ impl Lane {
 /// What the service needs besides its lanes.
 #[derive(Clone)]
 pub struct Settings {
+    pub author: hgl_ai_config::CommitIdentity,
     /// Clone URL of a repository.
     pub clone_url: Arc<dyn Fn(&str) -> String + Send + Sync>,
     pub toolchains: Vec<String>,
@@ -1909,6 +1910,7 @@ async fn execute_job(
         ..meta
     };
     let checkout = Checkout {
+        author: settings.author.clone(),
         train_base: job.train_base.clone(),
         id: job.id.clone(),
         repo: job.repo.clone(),
@@ -2453,6 +2455,7 @@ where
                     cfg.builder.sdk.clone(),
                     hgl_ai_tree::Git::default(),
                 )
+                .proxy_port(cfg.egress.proxy_port)
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
                 .rust(cfg.builder.rust)

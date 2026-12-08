@@ -279,8 +279,8 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         let journal = hgl_ai_install::service::daemon_pair::journal_path();
         if retired_daemon(*slot, &journal) {
             tracing::info!(
-                "this builder daemon ({}) was handed over from; the other one serves",
-                hgl_ai_install::service::daemon_pair::label(*slot)
+                "this builder daemon (slot {}) was handed over from; the other one serves",
+                slot.letter()
             );
             return Ok(EXIT_OK);
         }
@@ -301,6 +301,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
         _ => None,
     };
+    let cfg = ctx.load_config()?;
     if matches!(
         args.cmd,
         Cmd::Run {
@@ -309,7 +310,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
     ) {
         use hgl_ai_seatbelt::probe::NodeCanary;
-        if hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::BuilderStep)?.node
+        if hgl_ai_seatbelt::probe::require_with(
+            hgl_ai_seatbelt::Role::BuilderStep,
+            &hgl_ai_seatbelt::probe::FetchProbe {
+                config: Some(&cfg),
+                ..Default::default()
+            },
+        )?
+        .node
             == Some(NodeCanary::NotFound)
         {
             tracing::warn!(
@@ -322,7 +330,6 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         // rustup home once its takeover provisioned them, and a failing tool stops the
         // lane, named (docs/build.md BUILD-19, hgl-ai#778).
     }
-    let cfg = ctx.load_config()?;
     if matches!(args.cmd, Cmd::Run { .. }) {
         super::client::require_legacy_mode(&cfg)?;
     }
@@ -401,6 +408,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 None
             };
             let settings = Settings {
+                author: hgl_ai_config::install::InstallProfile::load()?.builder_git,
                 clone_url: Arc::new(move |r: &str| configured_clone_url(&config, r)),
                 toolchains: cfg.builder.toolchains.clone(),
                 heartbeat: service::HEARTBEAT,

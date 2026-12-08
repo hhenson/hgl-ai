@@ -76,7 +76,13 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     super::raise_nofile("bridge");
     let _config = super::client::relabel::guard_client(ctx)?;
     if a.require_seatbelt {
-        hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
+        hgl_ai_seatbelt::probe::require_with(
+            hgl_ai_seatbelt::Role::Seat,
+            &hgl_ai_seatbelt::probe::FetchProbe {
+                config: Some(&ctx.load_config()?),
+                ..Default::default()
+            },
+        )?;
     }
     if a.seats.iter().any(Seat::is_precheck) {
         anyhow::ensure!(

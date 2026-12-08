@@ -705,7 +705,13 @@ const ADVISORY_DRIFT_TIMEOUT: Duration = Duration::from_secs(3);
 async fn warn_if_recipe_drifted(cfg: &Config, repo: &str, revision: u64, content: &[u8]) {
     let _ = tokio::time::timeout(
         ADVISORY_DRIFT_TIMEOUT,
-        warn_if_recipe_drifted_with(cfg, repo, revision, content, &super::doctor::PortFiles),
+        warn_if_recipe_drifted_with(
+            cfg,
+            repo,
+            revision,
+            content,
+            &super::doctor::PortFiles::new(),
+        ),
     )
     .await;
 }
@@ -873,6 +879,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             .map(|c| c.builder.sdk.clone())
             .unwrap_or_default(),
         Git::default(),
+    )
+    .proxy_port(
+        cfg.as_ref()
+            .map(|c| &c.egress)
+            .unwrap_or(&hgl_ai_config::network::DEFAULTS.egress)
+            .proxy_port,
     );
     let meta = Meta {
         builder_job: false,
@@ -1801,7 +1813,10 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
     if cfg.builder.local && Platform::current() == Some(platform) {
         let root = cfg.work_root()?.join("builder");
         return Ok((
-            Arc::new(Local::new(root, cfg.builder.sdk.clone(), Git::default())),
+            Arc::new(
+                Local::new(root, cfg.builder.sdk.clone(), Git::default())
+                    .proxy_port(cfg.egress.proxy_port),
+            ),
             cfg.host.clone(),
         ));
     }
@@ -1848,6 +1863,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     hgl_ai_proto::check_head(&head)?;
     let id = new_build_id();
     let c = Checkout {
+        author: hgl_ai_config::install::InstallProfile::load()?.builder_git,
         train_base: Vec::new(),
         id: id.clone(),
         repo: repo.clone(),
@@ -2031,12 +2047,13 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             merge_sha,
             allow_missing,
         } => {
-            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            let source_cfg = super::doctor::recipe_source_config()?;
+            let source_cfg = source_cfg.as_ref().unwrap_or(&cfg);
             anyhow::ensure!(
-                settings.repos.contains(&source_repo),
+                source_cfg.github.repos.contains(&source_repo),
                 "expected a configured repository: {source_repo}"
             );
-            let gh = super::gh::repo_gh(&cfg, &settings, &source_repo, GhLaunch::Unattended)?;
+            let (settings, gh) = super::doctor::recipe_source_client(source_cfg, &source_repo)?;
             let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, &source_repo)
                 .map_err(super::gh::lift)?;
             let report = hgl_ai_gh::repo_config::activate_recipes(
@@ -2133,15 +2150,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 return Ok(EXIT_OK);
             }
             let mut results = Vec::with_capacity(active.len());
+            let sources = super::doctor::PortFiles::new();
             for item in &active {
-                results.push(
-                    hgl_ai_install::doctor::check_active_recipe(
-                        &cfg,
-                        item,
-                        &super::doctor::PortFiles,
-                    )
-                    .await,
-                );
+                results
+                    .push(hgl_ai_install::doctor::check_active_recipe(&cfg, item, &sources).await);
             }
             let all_ok = results
                 .iter()
@@ -2558,12 +2570,14 @@ mod tests {
                         Ok(MainBlob {
                             head: "1111111122222222333333334444444455555555".into(),
                             content: Some(b"repo = 'alpha'\n".to_vec()),
+                            forge: None,
                         })
                     }),
                     Mode::Drift => Box::pin(async {
                         Ok(MainBlob {
                             head: "1111111122222222333333334444444455555555".into(),
                             content: Some(b"repo = 'alpha'\n# changed\n".to_vec()),
+                            forge: None,
                         })
                     }),
                     Mode::Error => Box::pin(async { Err("secret-in-reply".into()) }),

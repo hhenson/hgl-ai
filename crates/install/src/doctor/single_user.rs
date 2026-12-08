@@ -10,8 +10,8 @@ pub(super) async fn checks(sys: &dyn System, hub: &impl Hub, cfg: &Config) -> Ve
         "use separate service accounts on shared or unattended hosts",
     )];
     if cfg.main_node()
-        || sys.exists(&service::system_unit_path(crate::Os::MacOs, Service::Hub))
-        || sys.exists(&service::unit_path(env, Service::Hub))
+        || sys.exists(&service::system_unit_path(sys, Service::Hub))
+        || sys.exists(&service::unit_path(sys, Service::Hub))
     {
         checks.push(
             if cfg.single_user.as_ref().is_some_and(|p| p.sleep_capable) {

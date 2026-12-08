@@ -1082,6 +1082,7 @@ pub(crate) mod fake {
 
     pub fn env(home: &Path, os: Os) -> Env {
         Env {
+            install: hgl_ai_config::install::InstallProfile::legacy().clone(),
             probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(home), |_| None),
             home: home.to_path_buf(),
             config_path: home.join(".config/hgl-ai/config.toml"),
