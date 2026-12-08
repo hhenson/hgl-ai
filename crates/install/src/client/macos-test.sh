@@ -116,7 +116,7 @@ launchctl() {
         enable) test ! -e "$fixture/gui.$key"; rm -f "$fixture/disabled.$key" ;;
         disable) touch "$fixture/disabled.$key" ;;
         kill)
-            # The outgoing builder drains: it keeps running.
+            # The outgoing daemon keeps running while it drains.
             key=${3##*/}
             [ "$2" = HUP ] && [ -f "$fixture/system.$key" ] || return 3
             echo HUP >> "$fixture/hup.$key" ;;
@@ -140,17 +140,19 @@ launchctl() {
             if [ "$svc" = builder ] && [ -e "$fixture/interrupt" ]; then return 5; fi
             pid=$(( $(cat "$fixture/pids" 2>/dev/null || echo 100) + 1 ))
             echo "$pid" > "$fixture/pids"
-            if [ "$svc" = builder ] && [ -e "$fixture/not-ready" ]; then
+            if { [ "$svc" = builder ] && [ -e "$fixture/not-ready" ]; } ||
+                [ -e "$fixture/not-ready.$svc" ]; then
                 printf '\tstate = spawn scheduled\n\tlast exit code = 1\n' > "$fixture/system.$key"
                 return 0
             fi
             printf '\tstate = running\n\tpid = %s\n' "$pid" > "$fixture/system.$key"
-            # The builder daemon writes its PID to its ready file once ready.
+            # The daemon writes its PID to its ready file once ready.
             ready=$(awk 'prev == "<string>--ready-file</string>" { sub(/^[ \t]*<string>/, ""); sub(/<\/string>[ \t]*$/, ""); print; exit } { prev = $1 }' "$3")
             if [ -n "$ready" ]; then
                 mkdir -p "${ready%/*}"
                 echo "$pid" > "$ready"
-            fi ;;
+            fi
+            [ ! -e "$fixture/lost-bootstrap-reply.$svc" ] ;;
         *) return 1 ;;
     esac
 }

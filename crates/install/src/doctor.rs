@@ -1047,9 +1047,7 @@ pub async fn run_with(
                     } else {
                         let mut detail =
                             user.map_or_else(|| "system".into(), |u| format!("system, user {u}"));
-                        if s == Service::Builder
-                            && let Some(daemons) = service::daemon_pair::detail(sys)
-                        {
+                        if let Some(daemons) = service::daemon_pair::detail(sys, s) {
                             detail.push_str(&format!("; {daemons}"));
                         }
                         match state {
@@ -3309,9 +3307,10 @@ Max locked memory         8388608              8388608              bytes
         let mut cfg = Config::new("build-1");
         cfg.builder.user = Some("builder".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
-        f.system_files
-            .borrow_mut()
-            .insert(service::daemon_pair::journal_path(), "b\n".into());
+        f.system_files.borrow_mut().insert(
+            service::daemon_pair::journal_path(Service::Builder),
+            "b\n".into(),
+        );
         let next = "/Library/LaunchDaemons/io.github.hhenson.hgl-ai.builder-next.plist";
         f.on(move |c| {
             let a: Vec<&str> = c.args.iter().map(String::as_str).collect();
