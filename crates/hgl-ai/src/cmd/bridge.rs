@@ -283,11 +283,10 @@ async fn serve_seats(
         || a.require_seatbelt
         || a.record_sign_in;
     let config_path = ctx.config_path()?;
-    // Install signal handlers before any readiness notification so an immediate
-    // SIGHUP or SIGTERM cannot hit the OS default disposition.
+    // Catch SIGHUP before readiness so the installer can immediately ask us to drain.
     let mut hup = BridgeHup {
         signal: open_hup()?,
-        launchd_slot: a.launchd_slot,
+        launchd: a.launchd_slot.map(|slot| (slot, launchd_journal())),
     };
     let mut replaced = hgl_ai_bus::upgrade::watch_binary();
     // A systemd slot hands over to the other slot when the binary is replaced
@@ -455,18 +454,25 @@ trait HupSource: Send {
     fn recv(&mut self) -> impl Future<Output = ()> + Send;
 }
 
-struct BridgeHup {
-    signal: HupSignal,
-    launchd_slot: Option<Slot>,
+impl HupSource for HupSignal {
+    async fn recv(&mut self) {
+        recv_hup(self).await;
+    }
 }
 
-impl HupSource for BridgeHup {
+struct BridgeHup<S> {
+    signal: S,
+    launchd: Option<(Slot, PathBuf)>,
+}
+
+impl<S: HupSource> HupSource for BridgeHup<S> {
     async fn recv(&mut self) {
         loop {
-            recv_hup(&mut self.signal).await;
+            HupSource::recv(&mut self.signal).await;
             if self
-                .launchd_slot
-                .is_none_or(|slot| retired_launchd_slot(slot, &launchd_journal()))
+                .launchd
+                .as_ref()
+                .is_none_or(|(slot, journal)| retired_launchd_slot(*slot, journal))
             {
                 return;
             }
@@ -935,6 +941,36 @@ mod tests {
         std::fs::write(&journal, "switch b\n").unwrap();
         assert!(retired_launchd_slot(Slot::A, &journal));
         assert!(!retired_launchd_slot(Slot::B, &journal));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn launchd_hup_waits_for_the_replacement_to_be_selected() {
+        use std::{future::poll_fn, task::Poll};
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("bridge.slot");
+        let (send, signal) = tokio::sync::mpsc::unbounded_channel();
+        let mut hup = BridgeHup {
+            signal,
+            launchd: Some((Slot::A, journal.clone())),
+        };
+        let next = hup.recv();
+        tokio::pin!(next);
+        std::fs::write(&journal, "start b\n").unwrap();
+        send.send(()).unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+
+        std::fs::write(&journal, "switch b\n").unwrap();
+        send.send(()).unwrap();
+        assert!(
+            poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx)))
+                .await
+                .is_ready()
+        );
     }
 
     /// One run of [`control`]: its triggers, the run states it sends and the restart flag.
