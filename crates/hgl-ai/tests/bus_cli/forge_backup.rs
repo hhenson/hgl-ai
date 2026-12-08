@@ -3,8 +3,9 @@ use chrono::Utc;
 use hgl_ai_install::forge::backup::{LATEST_FILE, LatestDump};
 use hgl_ai_proto::timer::TimerName;
 use hgl_ai_proto::{
-    FORGE_BACKUP_SCHEDULE, KV_STATE, KV_THREADS, STREAM_EVENTS, build::KV_VERDICTS,
-    responder_consumer,
+    FORGE_BACKUP_SCHEDULE, KEY_DECISIONS, KV_STATE, KV_THREADS, STREAM_EVENTS,
+    build::{KV_BUILD, KV_VERDICTS},
+    responder_consumer, runbook,
 };
 use std::fs;
 use std::os::unix::process::CommandExt as _;
@@ -47,9 +48,9 @@ async fn scheduled_forge_backup_restores_hub_and_rejects_incomplete_capture() {
     let server_id = conn.server_info().server_id;
     let js = async_nats::jetstream::new(conn.clone());
     let records = [
-        (KV_STATE, "recipes.fixture", "recipe"),
-        (KV_STATE, "runbook.fixture", "runbook"),
-        (KV_STATE, "decisions.fixture", "decision"),
+        (KV_BUILD, "recipe.fixture", "recipe"),
+        (KV_STATE, runbook::KEY, "runbook"),
+        (KV_STATE, KEY_DECISIONS, "decision"),
         (KV_THREADS, "fixture", "thread"),
         (KV_VERDICTS, "fixture", "verdict"),
     ];

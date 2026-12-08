@@ -2,19 +2,21 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use hgl_ai_proto::{KV_STATE, KV_THREADS, STREAM_EVENTS, STREAM_NOTES, build::KV_VERDICTS};
+use hgl_ai_proto::{
+    KV_STATE, KV_THREADS, STREAM_EVENTS, STREAM_NOTES,
+    build::{KV_BUILD, KV_VERDICTS},
+};
 
 use crate::users::HUB_ACCOUNT;
 use crate::{Result, io_at, other};
 
-pub(super) fn required_streams() -> [String; 5] {
-    [
-        STREAM_NOTES.into(),
-        STREAM_EVENTS.into(),
-        format!("KV_{KV_STATE}"),
-        format!("KV_{KV_THREADS}"),
-        format!("KV_{KV_VERDICTS}"),
-    ]
+const STATE_BUCKETS: [&str; 4] = [KV_STATE, KV_BUILD, KV_THREADS, KV_VERDICTS];
+
+pub(super) fn required_streams() -> impl Iterator<Item = String> {
+    [STREAM_NOTES, STREAM_EVENTS]
+        .into_iter()
+        .map(String::from)
+        .chain(STATE_BUCKETS.map(|bucket| format!("KV_{bucket}")))
 }
 
 /// Record the logical size of every regular file, regardless of compression or sparse blocks.
@@ -57,7 +59,7 @@ impl Inventory {
         // nats-server's account layout uses HUB for role accounts and $G for legacy auth.
         let streams =
             [HUB_ACCOUNT, "$G"].map(|account| Path::new("jetstream").join(account).join("streams"));
-        let required = required_streams();
+        let required: Vec<_> = required_streams().collect();
         for dir in &streams {
             if required.iter().any(|name| {
                 ["meta.inf", "meta.sum"]
@@ -66,17 +68,19 @@ impl Inventory {
             }) {
                 continue;
             }
-            let state = dir.join(format!("KV_{KV_STATE}")).join("msgs");
-            if self.0.iter().any(|(path, len)| {
-                path.parent() == Some(state.as_path())
-                    && path.extension() == Some(OsStr::new("blk"))
-                    && *len > 0
+            if STATE_BUCKETS.iter().any(|bucket| {
+                let messages = dir.join(format!("KV_{bucket}")).join("msgs");
+                self.0.iter().any(|(path, len)| {
+                    path.parent() == Some(messages.as_path())
+                        && path.extension() == Some(OsStr::new("blk"))
+                        && *len > 0
+                })
             }) {
                 return Ok(());
             }
         }
         Err(other(format!(
-            "hub store {} is empty or incomplete ({} bytes): expected JetStream streams {} and persisted {KV_STATE} messages; check the configured store directory",
+            "hub store {} is empty or incomplete ({} bytes): expected JetStream streams {} and persisted hub records; check the configured store directory",
             root.display(),
             self.bytes(),
             required.join(", ")
