@@ -651,7 +651,8 @@ async fn prepare_release_for_pass(
         // Daily passes require a fork change, so leave this history repair to an explicit command.
         if scheduled {
             return Ok(Preparation::RepairRequired(format!(
-                "fork commit {} is released but unreachable from public main; +                 run `hgl-ai gh release-back {repo} --history full` to restore reachability",
+                "fork commit {} is released but unreachable from public main; \
+                 run `hgl-ai gh release-back {repo} --history full` to restore reachability",
                 short(&fork_commit)
             )));
         }

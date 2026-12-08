@@ -1085,8 +1085,14 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
     let PassOutcome::Stopped(reason) = outcome else {
         panic!("expected a repair notice, got {outcome:?}");
     };
-    assert!(reason.contains("unreachable from public main"));
-    assert!(reason.contains("hgl-ai gh release-back alpha --history full"));
+    assert_eq!(
+        reason,
+        format!(
+            "fork commit {} is released but unreachable from public main; \
+             run `hgl-ai gh release-back alpha --history full` to restore reachability",
+            crate::short(&h.m)
+        )
+    );
     assert!(h.record().await.attempt.is_none());
     assert_eq!(h.public_main(), r1);
 
