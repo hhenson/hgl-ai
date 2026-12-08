@@ -415,6 +415,7 @@ async fn observe_reloaded_sign_in(
         let cfg = Arc::clone(&cfg);
         match tokio::task::spawn_blocking(move || {
             hgl_ai_install::doctor::refresh_bridge_sign_in(&*sys, &seats, &cfg, slot)
+                .map_err(Box::new)
         })
         .await
         {
