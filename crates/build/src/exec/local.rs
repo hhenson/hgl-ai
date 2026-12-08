@@ -533,6 +533,12 @@ impl Local {
         if ws.job.is_none() {
             std::fs::create_dir_all(&ws.build)?;
             grant(Path::new(&ws.build), true)?;
+            // Foreground steps each get fresh scratch below ws.tmp. The mirrors
+            // live beside that scratch, so grant just their directory read-only.
+            let mirrors = PathBuf::from(ws.git_dependency_dir());
+            if mirrors.try_exists()? {
+                grant(&mirrors, false)?;
+            }
         }
         if let Some(clone) = &ws.clone {
             grant(Path::new(clone), false)?;
@@ -2142,6 +2148,32 @@ touch "$TMPDIR/proof""#
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
         assert!(tmp.join("proof").is_file());
+    }
+
+    #[test]
+    fn foreground_steps_read_git_mirrors_without_a_grant_to_job_scratch() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let ws = Workspace {
+            src: root.join("src").display().to_string(),
+            build: root.join("build").display().to_string(),
+            tmp: root.join("tmp").display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let mirrors = PathBuf::from(ws.git_dependency_dir());
+        std::fs::create_dir_all(&mirrors).unwrap();
+        let local = Local::new(root.join("builder"), BTreeMap::new(), Git::default());
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(&ws, None, |path, write| {
+                grants.push((path.to_path_buf(), write));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [(PathBuf::from(ws.build), true), (mirrors, false)]);
     }
 
     #[test]

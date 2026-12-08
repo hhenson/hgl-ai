@@ -124,6 +124,12 @@ pub struct Workspace {
     pub slot: bool,
 }
 
+impl Workspace {
+    fn git_dependency_dir(&self) -> String {
+        format!("{}/git-dependencies", self.tmp)
+    }
+}
+
 /// Why a checkout did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prep {
@@ -374,7 +380,7 @@ pub(crate) fn stage_git(
     dep: &crate::recipe::GitDependency,
     url: &str,
 ) -> Result<String, HostError> {
-    let mirror = format!("{}/git-dependencies/{}", ws.tmp, dep.name);
+    let mirror = format!("{}/{}", ws.git_dependency_dir(), dep.name);
     h.mkdirs(&mirror)?;
     let branch = "refs/heads/pinned";
     let refspec = format!("+{}:{branch}", dep.rev);
