@@ -340,6 +340,108 @@ fn seat_edits_take_effect_while_a_removed_seat_finishes_its_turn() {
 }
 
 #[test]
+fn seat_reload_observes_a_saved_login_when_a_native_fallback_is_added() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let d = Scratch::new("sign-in-reload");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let (host, _, cfg_path) = deploy_paths(&d.0, &hub, "");
+    let home = host.join("home");
+    let claude_home = home.join(".claude");
+    std::fs::create_dir_all(&claude_home).unwrap();
+    std::fs::write(
+        claude_home.join(".credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"fixture"}}"#,
+    )
+    .unwrap();
+    let claude = host.join("bin/claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\ncase \"$*\" in\n  'auth status --json') echo '{\"loggedIn\":true}' ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let token = home.join("profile.token");
+    std::io::Write::write_all(
+        &mut std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&token)
+            .unwrap(),
+        b"fixture-profile-token\n",
+    )
+    .unwrap();
+    let mut cfg = Config::load(&cfg_path).unwrap();
+    cfg.profile.insert(
+        "token".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: None,
+            oauth_token_file: Some(token.display().to_string()),
+        },
+    );
+    let native = Binding {
+        runtime: Runtime::Claude,
+        profile: None,
+        family: None,
+        tier: None,
+        model: Some("claude-test-fast".into()),
+        effort: None,
+    };
+    cfg.seats[0].binding = Binding {
+        profile: Some("token".into()),
+        ..native.clone()
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let mut cmd = bridge_command_with(&d.0, &host, &cfg_path, &["--record-sign-in"]);
+    isolate_runtime(&mut cmd, &host);
+    cmd.env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    let daemon = Daemon(cmd.spawn().unwrap());
+    let pid = daemon.0.id();
+    let logs = || log(&host);
+    let report = || {
+        let data = std::fs::read(host.join("bridge-sign-in.json")).ok()?;
+        let report: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(report["pid"], pid);
+        Some(report["runtimes"].clone())
+    };
+    until("the daemon serves profiled Claude", 30, &logs, || {
+        status(&cfg_path).iter().any(|host| {
+            host.bridge.as_ref().is_some_and(|bridge| bridge.pid == pid) && host.seats.len() == 1
+        })
+    });
+    assert_eq!(report(), Some(serde_json::json!({})));
+
+    cfg.seats[0].fallback.push(native);
+    cfg.save(&cfg_path).unwrap();
+    until(
+        "the same daemon observes its default Claude login",
+        30,
+        &logs,
+        || report() == Some(serde_json::json!({"claude": true})),
+    );
+
+    cfg.seats[0].fallback.clear();
+    cfg.save(&cfg_path).unwrap();
+    until(
+        "the daemon drops the unused login observation",
+        30,
+        &logs,
+        || report() == Some(serde_json::json!({})),
+    );
+    stop_bridge(daemon, &logs);
+}
+
+#[test]
 fn bridge_status_reports_a_stopped_host_until_a_successor_appears() {
     let d = Scratch::new("bridge-down");
     let Some(hub) = Hub::start(&d.0) else { return };
