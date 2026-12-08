@@ -499,7 +499,8 @@ A builder reports repeated restarts when its managed slot reports at least two
 systemd automatic restarts or at least three launchd launches. The latter count
 includes manually started launches. Bridge drain duration and builder counters
 become available when their services publish the new heartbeat fields. Overdue
-builds use `[limits] turn_timeout` from the command's configuration.
+builds use `[limits] turn_timeout` from the command's configuration. A bridge
+whose heartbeat has expired appears as missing.
 
 Set the owner’s display zone in the server and CLI configurations that need it.
 `hgl-ai doctor` reports the configured zone.

@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Fleet;
-use hgl_ai_proto::build::{BuildStatus, BuilderRecord, BuilderRestarts, Summary};
+use hgl_ai_proto::build::{BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, parse_stamp, utc_stamp};
 use serde::Serialize;
@@ -86,7 +86,12 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
         Box::pin(bus.build_keys("run.")),
     )?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
-    let (runs, shutdown_requeues) = stream::iter(&keys)
+    // The same prefix also contains run.e.<label> builder ownership records.
+    let run_keys = keys.iter().filter(|key| {
+        key.strip_prefix("run.")
+            .is_some_and(|id| check_build_id(id).is_ok())
+    });
+    let (runs, shutdown_requeues) = stream::iter(run_keys)
         .map(|key| async move { read_run(bus, key, cutoff).await })
         .buffered(16)
         .try_fold(

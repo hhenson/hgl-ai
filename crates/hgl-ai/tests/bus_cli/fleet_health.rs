@@ -19,13 +19,18 @@ async fn fleet_health_cli_exits_and_reports_requeues_after_builds_resume() {
             Auth::Users(&registry)
         };
         let hub = Hub::start_conf("fleet-health", &controller, |dir| {
-            render_conf("127.0.0.1", 0, &dir.join("store"), &auth)
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
         })
         .unwrap();
         let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
             .await
             .unwrap();
         bus.provision().await.unwrap();
+        bus.build_put("run.e.fixture-builder", br#"{"generation":1}"#)
+            .await
+            .unwrap();
         let mut cfg = Config::load(&hub.config).unwrap();
         cfg.fleet.bridge_hosts.insert(
             "fixture-bridge".into(),
@@ -42,7 +47,17 @@ async fn fleet_health_cli_exits_and_reports_requeues_after_builds_resume() {
                 upgrading: false,
                 draining_since: None,
             }),
-            seats: vec![],
+            seats: vec![SeatRecord {
+                profile: None,
+                seat: Seat::new("w1").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "test-model".into(),
+                effort: None,
+                turn: None,
+                held: None,
+            }],
             memcap_gb: 32,
             work_root_free_gb: 100,
             min_free_gb: None,
