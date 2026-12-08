@@ -83,7 +83,7 @@ impl SeatControl {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-util")]
 impl From<watch::Receiver<RunState>> for SeatControl {
     fn from(bridge: watch::Receiver<RunState>) -> Self {
         Self {

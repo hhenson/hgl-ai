@@ -405,6 +405,7 @@ pub struct Bus {
 
 mod connect;
 mod hosts;
+pub use hosts::Registry;
 pub use hosts::TreeEntry;
 mod leases;
 pub use leases::LockSnapshot;

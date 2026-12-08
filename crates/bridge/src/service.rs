@@ -5,25 +5,24 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
+use hgl_ai_proto::render::human_bytes;
+use hgl_ai_proto::task_tree::Removed;
 use hgl_ai_proto::{BridgeInstance, HostRecord, Kind, Note, Seat, SeatRecord, TaskKey};
-use hgl_ai_tree::stale::{self, human_age, human_bytes};
-use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
 
 use crate::bus::{BusApi, LeaseApi};
 use crate::disk::GB;
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
-use hgl_ai_watchers::host_disk::HostDisk;
 
 impl<B: BusApi> Bridge<B> {
     /// Notes about the host come from the host label (a valid seat name, served by no one).
-    fn host_seat(&self) -> Seat {
+    pub fn host_seat(&self) -> Seat {
         Seat::new(self.cfg.host.clone()).unwrap_or_else(|_| Seat::broadcast())
     }
 
-    fn free_gb(&self) -> Option<u64> {
-        match self.deps.disk.free_bytes(self.trees.layout().root()) {
+    pub fn free_gb(&self) -> Option<u64> {
+        match self.disk.free_bytes(self.roles.work_root()) {
             Ok(b) => Some(b / GB),
             Err(e) => {
                 tracing::warn!("free space of work_root: {e}");
@@ -71,26 +70,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// Give the host watcher this heartbeat's disk reading.
     pub(crate) fn disk_watch(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        let host = HostDisk {
-            free_gb: self.free_gb(),
-            min_free_gb: self.cfg.limits.min_free_gb,
-            target_budget_gb: self.cfg.limits.target_budget_gb,
-            alert_every: self.opts.disk_alert_every,
-            work_root: self.trees.layout().root().to_path_buf(),
-            build_dir: crate::reclaim::BUILD_DIR,
-            journal: self
-                .cfg
-                .data_dir()
-                .map(|d| d.join("bridge/disk-alert.json")),
-            host: self.cfg.host.clone(),
-            sender: self.host_seat(),
-            controller: self.cfg.controller(),
-        };
-        let bridge = Arc::clone(self);
-        self.disk_alert.observe(
-            host,
-            move |note| async move { bridge.bus.send(&note).await },
-        )
+        self.roles.disk_watch(self)
     }
 
     /// Write this bridge's heartbeat with the seats it serves now (§9).
@@ -298,7 +278,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// The registry lock of the tree `key` (hgl-ai#58). Locks no one holds or waits for are
     /// dropped here.
-    pub(crate) async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let m = {
             let mut reg = lock(&self.registry);
             reg.retain(|_, m| Arc::strong_count(m) > 1);
@@ -307,143 +287,9 @@ impl<B: BusApi> Bridge<B> {
         m.lock_owned().await
     }
 
-    /// Measure the trees, refresh their records, and post the stale ones and disk use.
     pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {
-        let hold_read = self.bus.state_get("hold").await;
-        let hold = hold_read.as_ref().ok().cloned().flatten();
-        let trees = self.trees.clone();
-        let closed: Arc<dyn IsClosed + Send + Sync> = if hold.is_some() {
-            Arc::new(stale::Unknown)
-        } else {
-            self.deps.closed.clone()
-        };
-        let after = self.cfg.stale_after();
-        let job = tokio::task::spawn_blocking(move || {
-            let list = trees.list()?;
-            let records: Vec<_> = list.iter().map(|t| t.record.clone()).collect();
-            let is_closed = |repo: &str, issue, pr| {
-                crate::roles::cleanup::issue_closed(
-                    closed.as_ref(),
-                    stopped.as_ref(),
-                    repo,
-                    issue,
-                    pr,
-                )
-            };
-            let stale = stale::stale(&records, chrono::Utc::now(), after, &is_closed);
-            let used = hgl_ai_tree::dir_size(trees.layout().root());
-            Ok::<_, hgl_ai_tree::TreeError>((list, stale, used))
-        });
-        let (list, stale, used) = match job.await {
-            Ok(Ok(x)) => x,
-            Ok(Err(e)) => return tracing::warn!("listing trees: {e}"),
-            Err(e) => return tracing::warn!("listing trees: {e}"),
-        };
-        // A merge, not a put: a turn may have registered a fresher record since the
-        // listing (hgl-ai#51). Only while the listed tree is still there, checked and
-        // written under its registry lock: a removal since the listing has deregistered
-        // it, or does after this write (hgl-ai#58).
-        for t in list.iter().filter(|t| t.file.is_some()) {
-            let key = t.record.key();
-            let _reg = self.registry_lock(&key).await;
-            let _file_lock =
-                match crate::lock::FileLock::registry(self.trees.layout().root(), &key).await {
-                    Ok(held) => held,
-                    Err(e) => {
-                        tracing::warn!(%key, "locking registry: {e}");
-                        continue;
-                    }
-                };
-            if !still_there(t) {
-                tracing::info!(key = %t.record.key(), "removed since the listing; not registered");
-                continue;
-            }
-            let Ok(f) = hgl_ai_tree::read_task(&t.dir) else {
-                continue;
-            };
-            let current = self.trees.record(&t.dir, &f, t.record.size_bytes);
-            if let Err(e) = self.bus.tree_merge(&current).await {
-                tracing::warn!(key = %t.record.key(), "registering: {e}");
-            }
-        }
-        let host = &self.cfg.host;
-        let mut body = format!(
-            "[bridge] {host}: work_root uses {}, {} GB free (min {}); {} trees.\n",
-            human_bytes(used),
-            self.free_gb().map_or("?".into(), |f| f.to_string()),
-            self.cfg.limits.min_free_gb,
-            list.len()
-        );
-        if stale.is_empty() {
-            body.push_str("Stale: none.\n");
-        } else {
-            let _ = writeln!(
-                body,
-                "Stale (older than {} or closed{}):",
-                self.cfg.limits.stale_after,
-                if hold.is_some() {
-                    "; closed-ness not checked during the hold"
-                } else {
-                    ""
-                }
-            );
-            for s in &stale {
-                let _ = writeln!(
-                    body,
-                    "- {} age {} size {} {} {}",
-                    s.record.key(),
-                    s.age.map(human_age).unwrap_or_else(|| "?".into()),
-                    human_bytes(s.record.size_bytes),
-                    s.reason(),
-                    s.record.path
-                );
-            }
-        }
-        // The reclaim pass of build output (PROTO-27): each listed task directory, judged
-        // under its own turn lock.
-        let mode = self.cfg.limits.reclaim;
-        if mode != hgl_ai_config::Reclaim::Off {
-            let layout = self.trees.layout().clone();
-            let budget = self.cfg.limits.target_budget_gb.saturating_mul(GB);
-            let trees: Vec<_> = list
-                .iter()
-                .map(|t| (t.dir.clone(), t.file.clone()))
-                .collect();
-            let pass = tokio::task::spawn_blocking(move || {
-                crate::reclaim::reclaim(&layout, &trees, budget, mode, std::time::SystemTime::now())
-            })
-            .await;
-            match pass {
-                Ok(r) => {
-                    let _ = writeln!(
-                        body,
-                        "Reclaim of build output over {} GB ({}):",
-                        self.cfg.limits.target_budget_gb,
-                        if r.dry_run { "dry run" } else { "on" }
-                    );
-                    body.push_str(&r.render());
-                }
-                Err(e) => tracing::warn!("the reclaim pass: {e}"),
-            }
-        }
-        if hold.is_some() {
-            body.push_str("Clean removal: not run during the hold.\n");
-        } else if hold_read.is_err() {
-            // Removal needs a known answer: no hold.
-            body.push_str("Clean removal: not run; the hold could not be read.\n");
-        } else {
-            self.remove_clean(&list, &mut body).await;
-        }
-        self.tell(&self.host_seat(), Kind::Note, None, body).await;
+        self.roles.report(self, stopped).await;
     }
-}
-
-/// Whether the listed tree is still the one on disk: its `task.json` is there and names
-/// the same tree (`seq`, `created_at`), not one made anew at its path since.
-fn still_there(t: &hgl_ai_tree::LocalTree) -> bool {
-    let Some(listed) = &t.file else { return false };
-    hgl_ai_tree::read_task(&t.dir)
-        .is_ok_and(|f| (f.seq, &f.created_at) == (listed.seq, &listed.created_at))
 }
 
 /// The `done` cleanup receipt (PROTO-14).

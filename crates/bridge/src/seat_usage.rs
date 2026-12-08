@@ -40,7 +40,7 @@ impl<B: BusApi> UsagePublisher for Bridge<B> {
 }
 
 impl<B: BusApi> Bridge<B> {
-    pub(crate) fn start_usage(
+    pub fn start_usage(
         self: &Arc<Self>,
         runtimes: impl IntoIterator<Item = Runtime>,
         collectors: &mut JoinSet<()>,

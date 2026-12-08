@@ -9,21 +9,23 @@
 
 mod assign_drops;
 pub mod bus;
+mod cleanup;
+mod completion;
 pub mod disk;
 mod dispatch_hold;
 mod ended;
-mod failure;
+pub mod failure;
 pub mod holder;
 #[cfg(all(test, feature = "integration-tests"))]
 mod launch_tests;
 pub mod lock;
 pub mod note_send;
-pub mod precheck;
 mod reload;
-mod roles;
-mod screen;
+pub mod role_service;
+mod screen_intake;
 mod seat_usage;
 mod service;
+pub mod turn;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -34,9 +36,10 @@ use std::time::Duration;
 use futures::FutureExt;
 use hgl_ai_bus::BusError;
 use hgl_ai_config::{Binding, Config, SeatConfig};
-use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
+use hgl_ai_proto::task_tree::Create;
+use hgl_ai_proto::{Kind, Note, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
 use hgl_ai_seats as seats;
-use hgl_ai_tree::{Create, IsClosed, Trees};
+use role_service::RoleService;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
@@ -44,10 +47,8 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
-pub use roles::{IssueTitle, prompt, reclaim};
-use roles::{cleanup, completion, record, turn};
+use seats::usage;
 pub use seats::{adapter, proc};
-use seats::{seatbelt, usage};
 
 use crate::assign_drops::AssignDrops;
 use crate::cleanup::Cleanup;
@@ -61,13 +62,25 @@ use crate::usage::UsageQueues;
 #[derive(Debug, thiserror::Error)]
 pub enum BridgeError {
     #[error(transparent)]
-    Bus(#[from] hgl_ai_bus::BusError),
+    Bus(Box<hgl_ai_bus::BusError>),
     #[error(transparent)]
-    Tree(#[from] hgl_ai_tree::TreeError),
+    Tree(Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
-    Config(#[from] hgl_ai_config::ConfigError),
+    Config(Box<hgl_ai_config::ConfigError>),
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<hgl_ai_bus::BusError> for BridgeError {
+    fn from(error: hgl_ai_bus::BusError) -> Self {
+        Self::Bus(Box::new(error))
+    }
+}
+
+impl From<hgl_ai_config::ConfigError> for BridgeError {
+    fn from(error: hgl_ai_config::ConfigError) -> Self {
+        Self::Config(Box::new(error))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, BridgeError>;
@@ -134,8 +147,8 @@ pub struct Options {
     pub keep_logs: usize,
     /// Installed service jobs always apply their own role profile.
     pub require_seatbelt: bool,
-    #[cfg(test)]
-    scripted_cli_root: Option<PathBuf>,
+    #[cfg(any(test, feature = "test-util"))]
+    pub scripted_cli_root: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub bins: BTreeMap<Runtime, PathBuf>,
     /// How turns are capped; `None` detects it (`hgl_ai_cap::Method::detect`).
@@ -171,7 +184,7 @@ impl Options {
             max_line: 16 << 20,
             keep_logs: 10,
             require_seatbelt: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             scripted_cli_root: None,
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
@@ -181,15 +194,6 @@ impl Options {
             cap_method: None,
         }
     }
-}
-
-/// What the bridge needs from outside: GitHub's closed-ness and issue titles, and free space.
-pub struct Deps {
-    pub closed: Arc<dyn IsClosed + Send + Sync>,
-    /// GitHub's word on a pull request, for the clean-only removal (hgl-ai#538).
-    pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
-    pub title: Arc<dyn IssueTitle + Send + Sync>,
-    pub disk: Arc<dyn DiskProbe>,
 }
 
 /// `assign` gate state (ROLE-18, ROLE-19).
@@ -203,11 +207,10 @@ enum Gate {
 pub struct Bridge<B: BusApi> {
     cfg: Config,
     bus: B,
-    trees: Arc<Trees>,
-    deps: Deps,
+    roles: Arc<dyn RoleService<B>>,
+    disk: Arc<dyn DiskProbe>,
     opts: Options,
     gate: Mutex<Gate>,
-    disk_alert: hgl_ai_watchers::host_disk::DiskWatcher,
     /// Seats this bridge serves now (it holds their seat lock and lease).
     served: Mutex<BTreeMap<Seat, Arc<SeatRt>>>,
     /// The seat leases held (PROTO-6), refreshed with the heartbeat.
@@ -236,9 +239,9 @@ pub struct Bridge<B: BusApi> {
 /// `every`. A lease not refreshed for `deadline` (half of `max_age`) stops its seat, so the
 /// seat has stopped before the lease can expire and another host take it.
 #[derive(Debug, Clone, Copy)]
-struct LeaseTiming {
-    every: Duration,
-    deadline: Duration,
+pub struct LeaseTiming {
+    pub every: Duration,
+    pub deadline: Duration,
 }
 
 impl LeaseTiming {
@@ -262,7 +265,7 @@ struct HeldLease<L> {
 }
 
 /// One seat at run time: its configuration and current binding.
-struct SeatRt {
+pub struct SeatRt {
     cfg: SeatConfig,
     usage: Arc<UsageQueues>,
     /// 0 is the primary binding, `i` is `fallback[i - 1]` (PROTO-17).
@@ -301,7 +304,7 @@ static MARKS: AtomicU64 = AtomicU64::new(0);
 /// (so a note the tree rejects, or a turn lock held elsewhere, never shows as running);
 /// cleared when the turn drops it, unless a later turn has replaced it. Either way the host
 /// record is written again at once.
-pub(crate) struct TurnMark {
+pub struct TurnMark {
     seat: Arc<SeatRt>,
     id: u64,
     beat: Arc<tokio::sync::Notify>,
@@ -376,16 +379,24 @@ impl SeatRt {
         *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
         *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
     }
-    fn name(&self) -> &Seat {
+    pub fn name(&self) -> &Seat {
         &self.cfg.name
     }
-    fn binding_at(&self, i: usize) -> Binding {
+    pub fn binding_at(&self, i: usize) -> Binding {
         if i == 0 {
             self.cfg.binding.clone()
         } else {
             self.cfg.fallback[i - 1].clone()
         }
     }
+    pub fn config(&self) -> &SeatConfig {
+        &self.cfg
+    }
+
+    pub fn usage(&self) -> &UsageQueues {
+        &self.usage
+    }
+
     fn current(&self) -> (usize, Binding) {
         let i = *lock(&self.binding);
         (i, self.binding_at(i))
@@ -499,7 +510,13 @@ mod inbox_record;
 mod seat_lease;
 
 impl<B: BusApi> Bridge<B> {
-    pub fn new(cfg: Config, bus: B, trees: Trees, deps: Deps, opts: Options) -> Arc<Self> {
+    pub fn new(
+        cfg: Config,
+        bus: B,
+        roles: Arc<dyn RoleService<B>>,
+        disk: Arc<dyn DiskProbe>,
+        opts: Options,
+    ) -> Arc<Self> {
         let host_id = match cfg.data_dir() {
             Ok(d) => holder::host_id(&d),
             Err(e) => {
@@ -521,16 +538,41 @@ impl<B: BusApi> Bridge<B> {
             lease_timing,
             cfg,
             bus,
-            trees: Arc::new(trees),
-            deps,
+            roles,
+            disk,
             opts,
             gate: Mutex::new(Gate::Open),
-            disk_alert: Default::default(),
             served: Mutex::default(),
             leases: tokio::sync::Mutex::default(),
             registry: Mutex::default(),
             beat_now: Arc::default(),
         })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.opts
+    }
+
+    pub fn served_seats(&self) -> Vec<Seat> {
+        lock(&self.served).keys().cloned().collect()
+    }
+
+    pub fn mark_turn(
+        &self,
+        seat: &Arc<SeatRt>,
+        target: &Target,
+        through: Option<u64>,
+        runbook: Option<hgl_ai_proto::turns::TurnRunbook>,
+    ) -> TurnMark {
+        TurnMark::new(seat, target, through, runbook, &self.beat_now)
+    }
+
+    fn plan(&self, seat: &SeatRt, note: &Note) -> turn::Plan {
+        self.roles.plan(seat.config(), note)
     }
 
     pub fn bus(&self) -> &B {
@@ -540,7 +582,7 @@ impl<B: BusApi> Bridge<B> {
     /// A turn id no other turn of any bridge has: the UTC instant, the configured host
     /// label, the seat, this process and a counter. It is also the `HGL_AI_TURN` marker of
     /// the turn's processes and the id of its published record.
-    fn next_turn_id(&self, seat: &Seat) -> String {
+    pub fn next_turn_id(&self, seat: &Seat) -> String {
         let n = TURNS.fetch_add(1, Ordering::Relaxed);
         format!(
             "{}-{}-{seat}-{}-{n}",
@@ -909,7 +951,7 @@ impl<B: BusApi> Bridge<B> {
             if !forced && (state == RunState::Shutdown || expired || *lost.borrow()) {
                 forced = true;
                 let grace = if *lost.borrow() {
-                    #[cfg(test)]
+                    #[cfg(feature = "test-util")]
                     self.bus.seat_lease_stop(seat.name(), false);
                     end.lost = Some(st.running.is_some());
                     Duration::ZERO
@@ -1094,7 +1136,7 @@ impl<B: BusApi> Bridge<B> {
         {
             tracing::warn!(seat = %seat.name(), "timed out returning held deliveries; they will be redelivered");
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-util")]
         if end.lost.is_some() {
             self.bus.seat_lease_stop(seat.name(), true);
         }
@@ -1134,7 +1176,7 @@ const DELIVERY_BATCH: usize = 16;
 /// Deliveries the fetcher may queue for a seat loop.
 const INBOX_CHANNEL: usize = 64;
 /// Short pulls bound sync and shutdown latency without cancelling a pull holding deliveries.
-const FETCH_POLL: Duration = Duration::from_millis(200);
+pub const FETCH_POLL: Duration = Duration::from_millis(200);
 /// Allow an in-flight pull to hand its deliveries back, even if the hub is down.
 const FETCH_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1210,7 +1252,7 @@ async fn fetch_inbox<I: InboxApi>(
 }
 
 /// Resolves once `shutdown` is true (the guard of `wait_for` is not held past it).
-pub(crate) async fn down(shutdown: &mut watch::Receiver<bool>) {
+pub async fn down(shutdown: &mut watch::Receiver<bool>) {
     let _ = shutdown.wait_for(|d| *d).await;
 }
 
@@ -1234,7 +1276,6 @@ async fn join<D>(r: &mut Option<Running<D>>) -> std::result::Result<TurnOut, Joi
     }
 }
 
-#[cfg(test)]
-mod fake;
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub mod testing;

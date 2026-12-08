@@ -1,4 +1,4 @@
-//! Worktree layout and lifecycle owned by the bridge (docs/protocol.md §5,
+//! Worktree layout and lifecycle (docs/protocol.md §5,
 //! docs/design.md §5): one clone per repository and host, one git worktree per task,
 //! registration in `HGL_TREES`, salvage and removal, stale listing.
 //!
@@ -16,7 +16,6 @@ pub mod work;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
-use std::future::Future;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -24,9 +23,10 @@ use std::path::{Path, PathBuf};
 use hgl_ai_config::{Config, Github};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
-use serde::{Deserialize, Serialize};
 
 pub use git::Git;
+pub use hgl_ai_bus::Registry;
+pub use hgl_ai_proto::task_tree::{Create, Removed, TaskFile};
 pub use layout::Layout;
 pub use stale::{IsClosed, Stale};
 
@@ -83,70 +83,6 @@ pub const TASK_FILE: &str = "task.json";
 /// The record of a tree whose removal began: no longer a tree to reuse (its checkout may be
 /// gone), kept until the removal finishes so a retry knows the branch to delete.
 pub const REMOVING_FILE: &str = "task.removing.json";
-/// `task.json`: what the bridge knows about one task directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskFile {
-    pub seat: Seat,
-    pub repo: String,
-    pub issue: u64,
-    #[serde(default)]
-    pub review: bool,
-    /// The reviewed head (review trees).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    /// The implementor's branch; `None` for a detached review tree.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
-    /// The ref the tree started from (`origin/main` unless the note named a base).
-    pub base: String,
-    /// The commit `base` named at creation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub main: Option<String>,
-    /// `HEAD` right after creation; commits from here on are the task's own.
-    pub start: String,
-    pub created_at: String,
-    /// Review trees: files that did not merge; empty when `head` merged onto `main`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicts: Vec<String>,
-    /// Agent session ids by runtime, from the task's previous turns.
-    #[serde(default)]
-    pub sessions: BTreeMap<String, String>,
-    /// The stream sequence of the note whose turn made the tree (PROTO-14): an ending
-    /// note with a lower one is older than the tree and leaves it alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seq: Option<u64>,
-    /// Model families whose turns ran in this tree (implementor trees): the task's authors,
-    /// which a review's family must differ from (ROLE-11).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub families: Vec<hgl_ai_proto::Family>,
-    /// The task's class (docs/roles.md §3): from its `assign`, moved up by a `sendback`
-    /// that carries a higher one (ROLE-15).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class: Option<hgl_ai_proto::TaskClass>,
-    /// The stream sequence of the note that last set `class`: a class note with a lower one
-    /// (an older note delivered again) changes nothing (PROTO-21).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class_seq: Option<u64>,
-    /// The stream sequence of the newest `assign` or `sendback` a turn in this tree ran
-    /// (PROTO-21): verdicts go to the task's tree with the newest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_seq: Option<u64>,
-    /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
-    /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assign_done_seq: Option<u64>,
-    /// Implementor trees: the local branch when it differs from the remote branch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_branch: Option<String>,
-}
-
-impl TaskFile {
-    /// The local branch checked out in an implementor tree.
-    pub fn local(&self) -> Option<&str> {
-        self.local_branch.as_deref().or(self.branch.as_deref())
-    }
-}
-
 /// What [`Trees::refresh_branch`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refresh {
@@ -160,35 +96,6 @@ pub enum Refresh {
         files: Vec<String>,
         omitted_files: usize,
     },
-}
-
-impl TaskFile {
-    pub fn task(&self) -> TaskKey {
-        TaskKey {
-            repo: self.repo.clone(),
-            issue: self.issue,
-        }
-    }
-}
-
-/// What to create.
-#[derive(Debug, Clone)]
-pub enum Create {
-    /// An implementor tree at the task head fetched from origin, else at `base` (default
-    /// `main`): nothing local chooses the commit (TREE-START, hgl-ai#89). A pushed or local
-    /// `<prefix>q<issue>-*` branch names it whatever its slug; a new one is
-    /// `<prefix>q<issue>-<slug>` of the issue's title ([`Trees::create_for`]), else of
-    /// `title`, the note's first line ([`slug::note_slug`]).
-    Implement { title: String, base: Option<String> },
-    /// An implementor tree bound to the PR branch on origin. Each verdict must name
-    /// the pushed head or one of its ancestors.
-    PullRequest {
-        branch: String,
-        verdict_heads: Vec<String>,
-        base: Option<String>,
-    },
-    /// A reviewer tree: `head` merged onto `base` (default `main`), detached.
-    Review { head: String, base: Option<String> },
 }
 
 /// What names a new implementor branch: the issue's title, asked for only then, else the
@@ -220,21 +127,6 @@ pub struct Created {
     pub pushed_pr_head: Option<String>,
 }
 
-/// What [`Trees::remove`] did, for the cleanup receipt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Removed {
-    pub key: String,
-    pub dir: PathBuf,
-    /// The task's branch (its name on the remote).
-    pub branch: Option<String>,
-    /// The local branch deleted with it: the task's branch, or the tree's own
-    /// `<branch>@<seat>` when it had one.
-    pub local_branch: Option<String>,
-    pub freed_bytes: u64,
-    /// Patch of uncommitted changes and unpushed commits, when there were any.
-    pub salvage: Option<PathBuf>,
-}
-
 /// A task directory found on disk.
 #[derive(Debug, Clone)]
 pub struct LocalTree {
@@ -242,38 +134,6 @@ pub struct LocalTree {
     pub record: TreeRecord,
     /// `None` when `task.json` is missing or unreadable (a partial tree).
     pub file: Option<TaskFile>,
-}
-
-/// `HGL_TREES` access (PROTO-13); implemented for the hub connection.
-pub trait Registry: Send + Sync {
-    fn tree_put(&self, rec: &TreeRecord) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
-    /// Put `rec` merged with the record held, never losing a fresher one (hgl-ai#51).
-    fn tree_merge(
-        &self,
-        rec: &TreeRecord,
-    ) -> impl Future<Output = hgl_ai_bus::Result<TreeRecord>> + Send;
-    fn tree_del(&self, key: &str) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
-    /// Delete `rec`'s record only while the one held is that tree's (hgl-ai#538).
-    fn tree_del_of(&self, rec: &TreeRecord) -> impl Future<Output = hgl_ai_bus::Result<()>> + Send;
-    fn trees(&self) -> impl Future<Output = hgl_ai_bus::Result<Vec<TreeRecord>>> + Send;
-}
-
-impl Registry for hgl_ai_bus::Bus {
-    async fn tree_put(&self, rec: &TreeRecord) -> hgl_ai_bus::Result<()> {
-        hgl_ai_bus::Bus::tree_put(self, rec).await
-    }
-    async fn tree_merge(&self, rec: &TreeRecord) -> hgl_ai_bus::Result<TreeRecord> {
-        hgl_ai_bus::Bus::tree_merge(self, rec).await
-    }
-    async fn tree_del(&self, key: &str) -> hgl_ai_bus::Result<()> {
-        hgl_ai_bus::Bus::tree_del(self, key).await
-    }
-    async fn tree_del_of(&self, rec: &TreeRecord) -> hgl_ai_bus::Result<()> {
-        hgl_ai_bus::Bus::tree_del_of(self, rec).await
-    }
-    async fn trees(&self) -> hgl_ai_bus::Result<Vec<TreeRecord>> {
-        hgl_ai_bus::Bus::trees(self).await
-    }
 }
 
 /// The trees of one host.

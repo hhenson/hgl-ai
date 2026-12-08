@@ -48,9 +48,9 @@ class TestTimeTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.git("init", "-q", "-b", "main")
-        self.write("crates/bridge/src/lib.rs", LIB)
-        self.write("crates/bridge/src/tests.rs", TESTS)
-        self.baseline({("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait")})
+        self.write("crates/roles/src/lib.rs", LIB)
+        self.write("crates/roles/src/tests.rs", TESTS)
+        self.baseline({("sleep", "crates/roles/src/tests.rs"): (1, "one real wait")})
         self.commit("base")
         self.git("checkout", "-q", "-b", "change")
 
@@ -96,36 +96,36 @@ class TestTimeTest(unittest.TestCase):
 
     def test_a_count_that_rises_fails(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             TESTS + "\n#[tokio::test]\nasync fn a_second_wait() {\n"
             "    tokio::time::sleep(Duration::from_millis(5)).await;\n}\n",
         )
         self.assertFails("baseline sleep 1, counted 2; a rise is rejected")
 
     def test_a_counted_file_with_no_entry_fails(self):
-        self.write("crates/bridge/src/tests.rs", TESTS + "\nmod more;\n")
+        self.write("crates/roles/src/tests.rs", TESTS + "\nmod more;\n")
         self.write(
-            "crates/bridge/src/tests/more.rs",
+            "crates/roles/src/tests/more.rs",
             "\nuse std::time::Duration;\n\n#[tokio::test]\nasync fn another_wait() {\n"
             "    tokio::time::sleep(Duration::from_millis(5)).await;\n}\n",
         )
-        self.assertFails("crates/bridge/src/tests/more.rs:", "sleep counted 1 with no baseline entry")
+        self.assertFails("crates/roles/src/tests/more.rs:", "sleep counted 1 with no baseline entry")
 
     def test_a_fall_with_a_stale_baseline_fails_and_names_the_entry(self):
-        self.baseline({("sleep", "crates/bridge/src/tests.rs"): (2, "two real waits")})
-        self.assertFails("crates/bridge/src/tests.rs: baseline sleep 2, counted 1; lower the entry")
+        self.baseline({("sleep", "crates/roles/src/tests.rs"): (2, "two real waits")})
+        self.assertFails("crates/roles/src/tests.rs: baseline sleep 2, counted 1; lower the entry")
 
     def test_an_entry_for_a_clean_file_is_stale(self):
-        self.write("crates/bridge/src/tests.rs", TESTS.replace("tokio::time::sleep", "tokio::task::yield_now"))
-        self.assertFails("crates/bridge/src/tests.rs: baseline sleep entry 1 is stale (counted 0); delete it")
+        self.write("crates/roles/src/tests.rs", TESTS.replace("tokio::time::sleep", "tokio::task::yield_now"))
+        self.assertFails("crates/roles/src/tests.rs: baseline sleep entry 1 is stale (counted 0); delete it")
 
     def test_code_behind_the_integration_gate_is_not_counted(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             TESTS + "#[cfg(feature = \"integration-tests\")]\nmod live;\n",
         )
         self.write(
-            "crates/bridge/src/tests/live.rs",
+            "crates/roles/src/tests/live.rs",
             "\nuse std::time::Duration;\n\n#[test]\nfn live_sleeps() {\n"
             "    std::thread::sleep(Duration::from_secs(1));\n"
             "    let _ = std::time::Instant::now();\n"
@@ -135,7 +135,7 @@ class TestTimeTest(unittest.TestCase):
 
     def test_an_item_behind_the_gate_inside_a_counted_file_is_not_counted(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             TESTS + "\n#[cfg(all(test, feature = \"integration-tests\"))]\n"
             "#[test]\nfn live_only() {\n"
             "    std::thread::sleep(std::time::Duration::from_secs(1));\n}\n",
@@ -144,13 +144,13 @@ class TestTimeTest(unittest.TestCase):
 
     def test_the_watchdog_helper_is_not_counted(self):
         # `eventually` holds a wall-clock read and a real sleep and is named in the check.
-        self.write("crates/bridge/src/tests.rs", TESTS + "\n#[test]\nfn uses_the_watchdog() {\n"
+        self.write("crates/roles/src/tests.rs", TESTS + "\n#[test]\nfn uses_the_watchdog() {\n"
                    "    assert!(true);\n}\n")
         self.assertPasses()
 
     def test_a_timeout_under_a_paused_runtime_is_not_counted(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             TESTS + "\n#[tokio::test(start_paused = true)]\nasync fn paused_wait() {\n"
             "    let _ = tokio::time::timeout(Duration::from_secs(5), async {}).await;\n"
             "    tokio::time::sleep(Duration::from_millis(5)).await;\n}\n",
@@ -159,20 +159,20 @@ class TestTimeTest(unittest.TestCase):
 
     def test_a_tokio_virtual_instant_is_not_a_clock_read(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             TESTS + "\n#[test]\nfn virtual_now() {\n"
             "    let _ = tokio::time::Instant::now();\n"
             "    let _ = std::time::Instant::now();\n}\n",
         )
         self.baseline({
-            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
-            ("clock", "crates/bridge/src/tests.rs"): (1, "one wall-clock read"),
+            ("sleep", "crates/roles/src/tests.rs"): (1, "one real wait"),
+            ("clock", "crates/roles/src/tests.rs"): (1, "one wall-clock read"),
         })
         self.assertPasses()
 
     def test_a_bare_instant_follows_the_tokio_binding(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             "\nuse std::time::Duration;\nuse tokio::time::Instant;\n\n#[test]\nfn virtual_now() {\n"
             "    let _ = Instant::now();\n}\n",
         )
@@ -193,7 +193,7 @@ class TestTimeTest(unittest.TestCase):
             "    let _ = hgl_ai_test_hub::HubOptions::flags().try_start();\n}\n",
         )
         self.baseline({
-            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
+            ("sleep", "crates/roles/src/tests.rs"): (1, "one real wait"),
             ("sleep", "crates/console/tests/common/mod.rs"): (1, "shared helper sleep"),
             ("hub", "crates/console/tests/common/mod.rs"): (1, "shared helper hub start"),
         })
@@ -201,30 +201,30 @@ class TestTimeTest(unittest.TestCase):
 
     def test_a_process_and_a_hub_start_count(self):
         self.write(
-            "crates/bridge/src/tests.rs",
+            "crates/roles/src/tests.rs",
             TESTS + "\n#[test]\nfn starts_things() {\n"
             "    std::process::Command::new(\"git\");\n"
             "    hgl_ai_test_hub::TestHub::start();\n}\n",
         )
         self.baseline({
-            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
-            ("process", "crates/bridge/src/tests.rs"): (1, "one child process"),
-            ("hub", "crates/bridge/src/tests.rs"): (1, "one hub start"),
+            ("sleep", "crates/roles/src/tests.rs"): (1, "one real wait"),
+            ("process", "crates/roles/src/tests.rs"): (1, "one child process"),
+            ("hub", "crates/roles/src/tests.rs"): (1, "one hub start"),
         })
         self.assertPasses()
 
     def test_a_duplicate_baseline_entry_is_rejected(self):
         self.write(
             test_time.BASELINE,
-            "sleep\tcrates/bridge/src/tests.rs\t1\treason\n"
-            "sleep\tcrates/bridge/src/tests.rs\t1\tagain\n",
+            "sleep\tcrates/roles/src/tests.rs\t1\treason\n"
+            "sleep\tcrates/roles/src/tests.rs\t1\tagain\n",
         )
         with self.assertRaises(ValueError):
             test_time.parse_baseline((self.root / test_time.BASELINE).read_text())
 
     def test_production_code_is_not_counted(self):
         self.write(
-            "crates/bridge/src/lib.rs",
+            "crates/roles/src/lib.rs",
             "use std::time::Duration;\npub fn produce() -> u32 {\n"
             "    std::thread::sleep(Duration::from_secs(1));\n    1\n}\n"
             "#[cfg(test)]\nmod tests;\n",
@@ -242,7 +242,7 @@ class TestTimeTest(unittest.TestCase):
         )
         self.assertFails("crates/gh/src/forge/tests.rs:2: process counted 1 with no baseline entry")
         self.baseline({
-            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
+            ("sleep", "crates/roles/src/tests.rs"): (1, "one real wait"),
             ("process", "crates/gh/src/forge/tests.rs"): (1, "nested test module launches cli"),
         })
         self.assertPasses()
@@ -268,7 +268,7 @@ class TestTimeTest(unittest.TestCase):
             "crates/gh/src/tests/forge/write_tests.rs:2: process counted 1 with no baseline entry"
         )
         self.baseline({
-            ("sleep", "crates/bridge/src/tests.rs"): (1, "one real wait"),
+            ("sleep", "crates/roles/src/tests.rs"): (1, "one real wait"),
             (
                 "process",
                 "crates/gh/src/tests/forge/write_tests.rs",

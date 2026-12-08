@@ -1312,6 +1312,7 @@ dependencies = [
  "hgl-ai-lan",
  "hgl-ai-owner",
  "hgl-ai-proto",
+ "hgl-ai-roles",
  "hgl-ai-seatbelt",
  "hgl-ai-slack",
  "hgl-ai-test-hub",
@@ -1335,7 +1336,6 @@ dependencies = [
 name = "hgl-ai-bridge"
 version = "2026.12.6"
 dependencies = [
- "async-nats",
  "chrono",
  "futures",
  "hex",
@@ -1343,12 +1343,9 @@ dependencies = [
  "hgl-ai-cap",
  "hgl-ai-config",
  "hgl-ai-proto",
- "hgl-ai-seatbelt",
  "hgl-ai-seats",
  "hgl-ai-test-hub",
- "hgl-ai-tree",
  "hgl-ai-usage",
- "hgl-ai-watchers",
  "libc",
  "serde",
  "serde_json",
@@ -1662,6 +1659,35 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+]
+
+[[package]]
+name = "hgl-ai-roles"
+version = "2026.12.6"
+dependencies = [
+ "async-nats",
+ "chrono",
+ "futures",
+ "hex",
+ "hgl-ai-bridge",
+ "hgl-ai-bus",
+ "hgl-ai-config",
+ "hgl-ai-proto",
+ "hgl-ai-seatbelt",
+ "hgl-ai-seats",
+ "hgl-ai-test-hub",
+ "hgl-ai-tree",
+ "hgl-ai-usage",
+ "hgl-ai-watchers",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

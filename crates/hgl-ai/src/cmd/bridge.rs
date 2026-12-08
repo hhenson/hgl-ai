@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use hgl_ai_bridge::{Bridge, Deps, IssueTitle, Options, RunState, Statvfs};
+use hgl_ai_bridge::{Bridge, Options, RunState, Statvfs};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
 use hgl_ai_gh::Settings;
@@ -16,6 +16,7 @@ use hgl_ai_gh::forge::{self, BranchPulls, Forge};
 use hgl_ai_install::service::{Service, Slot, daemon_pair};
 use hgl_ai_install::{DryRun, Os, System};
 use hgl_ai_proto::Seat;
+use hgl_ai_roles::{Deps, IssueTitle, Service as Roles};
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -152,7 +153,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         let mailbox = Bus::connect_with(&cfg.hub.url, credential).await?;
         let host = Bus::connect(&cfg).await?;
         let (rx, replaced) = stop_on_signal_or_upgrade();
-        hgl_ai_bridge::precheck::serve(cfg, host, mailbox, rx).await?;
+        hgl_ai_roles::precheck::serve(cfg, host, mailbox, rx).await?;
         return Ok(exit_code(&replaced));
     }
     let notify_socket = if a.systemd_notify {
@@ -202,7 +203,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let bus = Bus::connect(&cfg).await?;
     let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt)?;
     let (rx, replaced) = stop_on_signal_or_upgrade();
-    bridge.run_screen(screen, controller, rx).await?;
+    hgl_ai_roles::screen::run_screen(bridge, screen, controller, rx).await?;
     Ok(exit_code(&replaced))
 }
 
@@ -262,12 +263,17 @@ fn build_bridge(
         closed: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
         pr: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
         title: Arc::new(GhTitle::new(cfg)),
-        disk: Arc::new(Statvfs),
     };
     let mut opts = Options::from_config(cfg);
     opts.require_seatbelt = require_seatbelt;
     opts.config_path = Some(ctx.config_path()?);
-    Ok(Bridge::new(cfg.clone(), bus, trees, deps, opts))
+    Ok(Bridge::new(
+        cfg.clone(),
+        bus,
+        Roles::new(trees, deps),
+        Arc::new(Statvfs),
+        opts,
+    ))
 }
 
 const CONFIG_POLL: Duration = Duration::from_millis(500);

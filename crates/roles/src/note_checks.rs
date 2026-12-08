@@ -1,0 +1,81 @@
+//! Worktree checks for stamping a role's outgoing notes.
+
+use hgl_ai_proto::redact::single_line;
+use hgl_ai_tree::TaskFile;
+
+use crate::note_send::TurnContext;
+use hgl_ai_bridge::note_send::refusal;
+
+impl TurnContext {
+    /// The tree's `HEAD`: the implementor's head for every note of the turn.
+    pub(crate) async fn tree_head(&self) -> Result<String, String> {
+        let out = self
+            .git_run(vec!["rev-parse".into(), "HEAD".into()])
+            .await?;
+        let head = out.trim().to_string();
+        if !hgl_ai_proto::turns::is_head(&head) {
+            return Err(refusal(format!(
+                "the task tree's HEAD is not a full commit id: {}",
+                single_line(&head, 80)
+            )));
+        }
+        Ok(head)
+    }
+
+    /// A Ready is only sent from a clean tree at the branch's pushed head (hgl-ai#475):
+    /// the bridge names both commits when they differ.
+    pub(crate) async fn check_ready(&self, task: &TaskFile, head: &str) -> Result<(), String> {
+        let status = self
+            .git_run(vec!["status".into(), "--porcelain".into()])
+            .await
+            .map_err(|e| refusal(format!("Ready refused: cannot read the task tree: {e}")))?;
+        let changed = status.lines().filter(|line| !line.is_empty()).count();
+        if changed > 0 {
+            return Err(refusal(format!(
+                "Ready refused: the task tree has {changed} uncommitted change(s); commit and \
+                 push them first"
+            )));
+        }
+        let Some(branch) = task.branch.as_deref().filter(|branch| !branch.is_empty()) else {
+            return Err(refusal(format!(
+                "Ready refused: the task's branch is unknown, so tree HEAD {head} cannot be \
+                 checked against origin"
+            )));
+        };
+        let refname = format!("refs/heads/{branch}");
+        let listed = self
+            .git_run(vec!["ls-remote".into(), "origin".into(), refname.clone()])
+            .await
+            .map_err(|e| {
+                refusal(format!(
+                    "Ready refused: cannot read the pushed head of {branch}: {e}"
+                ))
+            })?;
+        let pushed = listed.lines().find_map(|line| {
+            let (sha, name) = line.split_once('\t')?;
+            (name == refname && hgl_ai_proto::turns::is_head(sha)).then(|| sha.to_string())
+        });
+        match pushed {
+            Some(pushed) if pushed == head => Ok(()),
+            Some(pushed) => Err(refusal(format!(
+                "Ready refused: tree HEAD {head} is not the pushed head {pushed} of {branch}; \
+                 push it first"
+            ))),
+            None => Err(refusal(format!(
+                "Ready refused: branch {branch} has no pushed head (tree HEAD {head}); push it \
+                 first"
+            ))),
+        }
+    }
+
+    async fn git_run(&self, args: Vec<String>) -> Result<String, String> {
+        let git = self.git.clone();
+        let cwd = self.checkout.clone();
+        let joined = args.join(" ");
+        let out = tokio::task::spawn_blocking(move || git.run(&cwd, args))
+            .await
+            .map_err(|e| refusal(format!("git {joined}: {e}")))?
+            .map_err(|e| refusal(format!("git {joined}: {e}")))?;
+        Ok(out)
+    }
+}
