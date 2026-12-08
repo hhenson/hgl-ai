@@ -8,8 +8,10 @@ use crate::env::Os;
 use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
-/// Release downloads; `<base>/v<version>/<asset>`.
-pub const RELEASE_BASE: &str = "https://github.com/nats-io/nats-server/releases/download";
+mod artifact;
+pub use artifact::Artifacts;
+use artifact::Release;
+
 /// Largest message the hub accepts. Notes and state values are small; this
 /// leaves room for long review evidence without nearing the 8 MB ceiling.
 pub const MAX_PAYLOAD: &str = "4MB";
@@ -30,7 +32,7 @@ pub enum Auth<'a> {
 }
 
 /// The hub's WebSocket listener, for the console's page (docs/owner.md §3): loopback,
-/// plain (the TLS proxy in front of the console serves it at `<console url>/nats`), and
+/// plain (the TLS proxy serves it at the configured console route), and
 /// only for pages of the console's origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Websocket {
@@ -44,9 +46,12 @@ pub fn websocket_of(cfg: &hgl_ai_config::Config) -> Option<Websocket> {
     let srv = cfg.server.as_ref()?;
     let console = cfg.console.as_ref()?;
     let port = srv.websocket_port?;
-    (srv.auth == hgl_ai_config::HubAuth::Users).then(|| Websocket {
+    if srv.auth != hgl_ai_config::HubAuth::Users {
+        return None;
+    }
+    Some(Websocket {
         port,
-        origins: vec![console.url.trim_end_matches('/').to_string()],
+        origins: vec![console.public_origin().ok()?.origin().ascii_serialization()],
     })
 }
 
@@ -85,12 +90,18 @@ pub fn render_conf_ws(
     )
 }
 
+/// The cleartext backend is reachable only through loopback.
+pub(crate) fn websocket_listen(port: u16) -> std::net::SocketAddr {
+    (std::net::Ipv4Addr::LOCALHOST, port).into()
+}
+
 fn render_websocket(w: &Websocket) -> String {
     let origins: Vec<String> = w.origins.iter().map(|o| conf_str(o)).collect();
     format!(
-        "# The console's page, through the TLS proxy at <console url>/nats.\n\
-         websocket {{\n  host: \"127.0.0.1\"\n  port: {}\n  no_tls: true\n  \
+        "# The console's page, through the local TLS proxy.\n\
+         websocket {{\n  host: \"{}\"\n  port: {}\n  no_tls: true\n  \
          allowed_origins: [{}]\n}}\n\n",
+        websocket_listen(w.port).ip(),
         w.port,
         origins.join(", ")
     )
@@ -102,7 +113,7 @@ pub fn pid_path(store_dir: &Path) -> std::path::PathBuf {
 }
 
 /// The release archive for this OS and architecture.
-pub fn release_asset(version: &str, os: Os, arch: &str) -> Result<String> {
+fn release_platform(os: Os, arch: &str) -> Result<String> {
     let os_s = match os {
         Os::Linux => "linux",
         Os::MacOs => "darwin",
@@ -116,25 +127,7 @@ pub fn release_asset(version: &str, os: Os, arch: &str) -> Result<String> {
             )));
         }
     };
-    Ok(format!("nats-server-v{version}-{os_s}-{arch_s}.tar.gz"))
-}
-
-/// Check `data` against the line for `asset` in a `SHA256SUMS` file.
-pub fn verify_sha256(sums: &str, asset: &str, data: &[u8]) -> Result<()> {
-    let want = sums
-        .lines()
-        .filter_map(|l| l.split_once(char::is_whitespace))
-        .find(|(_, name)| name.trim().trim_start_matches('*') == asset)
-        .map(|(sum, _)| sum.trim().to_ascii_lowercase())
-        .ok_or_else(|| other(format!("SHA256SUMS has no entry for {asset}")))?;
-    let got = hex::encode(Sha256::digest(data));
-    if got == want {
-        Ok(())
-    } else {
-        Err(other(format!(
-            "checksum mismatch for {asset}: expected {want}, got {got}"
-        )))
-    }
+    Ok(format!("{os_s}-{arch_s}"))
 }
 
 /// Where `nats-server` came from.
@@ -142,33 +135,25 @@ pub fn verify_sha256(sums: &str, asset: &str, data: &[u8]) -> Result<()> {
 pub enum NatsSource {
     Path,
     Brew,
-    Release,
+    Release(String, String),
 }
 
 /// Use `nats-server` from `PATH`; else `brew install nats-server`; else the
 /// pinned release, checksum verified, into `<data_dir>/bin`.
-pub fn ensure_server(
-    sys: &dyn System,
-    data_dir: &Path,
-    version: &str,
-    base: &str,
-) -> Result<(PathBuf, NatsSource)> {
-    ensure_server_with(sys, data_dir, version, base, true)
-}
-
-/// [`ensure_server`], with Homebrew only when `brew` (not for a server user).
 pub fn ensure_server_with(
     sys: &dyn System,
     data_dir: &Path,
     version: &str,
-    base: &str,
+    artifacts: &Artifacts,
     brew: bool,
 ) -> Result<(PathBuf, NatsSource)> {
     if let Some(p) = sys.which("nats-server") {
-        return Ok((p, NatsSource::Path));
+        return ensure_chosen(sys, data_dir, version, artifacts, &p);
     }
     if let Some(brew) = sys.which("brew").filter(|_| brew)
-        && !pinned_release(sys, data_dir, version)
+        && !artifacts
+            .release(version, sys.env().os, &sys.env().arch)
+            .is_ok_and(|release| pinned_release(sys, data_dir, &release))
     {
         let brew = brew.display().to_string();
         run_ok(sys, &Cmd::new(&brew).args(["install", "nats-server"]))?;
@@ -183,10 +168,7 @@ pub fn ensure_server_with(
             .ok_or_else(|| other("`brew --prefix` failed after installing nats-server"))?;
         return Ok((prefix.join("bin/nats-server"), NatsSource::Brew));
     }
-    Ok((
-        ensure_release(sys, data_dir, version, base)?,
-        NatsSource::Release,
-    ))
+    ensure_chosen(sys, data_dir, version, artifacts, &release_path(data_dir))
 }
 
 /// The `nats-server` a system install chose (`chosen`): the pinned release when it is
@@ -195,13 +177,19 @@ pub fn ensure_chosen(
     sys: &dyn System,
     data_dir: &Path,
     version: &str,
-    base: &str,
+    artifacts: &Artifacts,
     chosen: &Path,
 ) -> Result<(PathBuf, NatsSource)> {
     if chosen == release_path(data_dir) {
+        let release = artifacts.release(version, sys.env().os, &sys.env().arch)?;
+        sys.mkdir(data_dir).map_err(io_at(data_dir))?;
+        let _guard = sys.lock_exclusive(data_dir).map_err(io_at(data_dir))?;
+        if !pinned_release(sys, data_dir, &release) {
+            install_release(sys, data_dir, &release)?;
+        }
         Ok((
-            ensure_release(sys, data_dir, version, base)?,
-            NatsSource::Release,
+            chosen.to_owned(),
+            NatsSource::Release(release.url, release.sha256),
         ))
     } else {
         Ok((chosen.to_path_buf(), NatsSource::Path))
@@ -213,67 +201,61 @@ pub fn release_path(data_dir: &Path) -> PathBuf {
     data_dir.join("bin/nats-server")
 }
 
-fn pinned_release(sys: &dyn System, data_dir: &Path, version: &str) -> bool {
-    let ours = release_path(data_dir);
-    sys.exists(&ours)
-        && sys
-            .query(
-                &Cmd::new(ours.display().to_string())
-                    .arg("--version")
-                    .timeout(std::time::Duration::from_secs(10)),
-            )
-            .is_ok_and(|o| {
-                o.ok()
-                    && o.stdout
-                        .split_whitespace()
-                        .any(|w| w == format!("v{version}"))
-            })
+// The receipt ties the installed executable to verified archive bytes. An older
+// install without a receipt, or an interrupted write, is verified on reinstall.
+fn pinned_release(sys: &dyn System, data_dir: &Path, release: &Release) -> bool {
+    let bin = release_path(data_dir);
+    let Ok(receipt) = sys.read_to_string(&bin.with_extension("sha256")) else {
+        return false;
+    };
+    let Ok(bytes) = sys.read(&bin) else {
+        return false;
+    };
+    receipt == release.receipt(&bytes)
 }
 
-/// The pinned release in `<data_dir>/bin`, downloaded when it is missing or another
-/// version.
-fn ensure_release(sys: &dyn System, data_dir: &Path, version: &str, base: &str) -> Result<PathBuf> {
-    if !pinned_release(sys, data_dir, version) {
-        install_release(sys, data_dir, version, base)?;
+impl Release {
+    fn receipt(&self, binary: &[u8]) -> String {
+        format!(
+            "{} {} {}\n",
+            self.url,
+            self.sha256,
+            hex::encode(Sha256::digest(binary))
+        )
     }
-    Ok(release_path(data_dir))
 }
 
-/// Download, verify and unpack the pinned release into `<data_dir>/bin/nats-server`.
-pub fn install_release(
-    sys: &dyn System,
-    data_dir: &Path,
-    version: &str,
-    base: &str,
-) -> Result<PathBuf> {
-    let env = sys.env();
-    let asset = release_asset(version, env.os, &env.arch)?;
-    let url = format!("{}/v{version}", base.trim_end_matches('/'));
+fn install_release(sys: &dyn System, data_dir: &Path, release: &Release) -> Result<()> {
+    let asset = format!("{}.tar.gz", release.name);
     let work = data_dir.join("tmp/nats-release");
-    let dest = data_dir.join("bin/nats-server");
+    let dest = release_path(data_dir);
     sys.remove_dir_all(&work).map_err(io_at(&work))?;
     sys.mkdir(&work).map_err(io_at(&work))?;
     let archive = work.join(&asset);
-    let sums = work.join("SHA256SUMS");
-    let curl = |file: &Path, name: &str| {
-        Cmd::new("curl")
-            .args(["-fsSL", "--retry", "3", "-o"])
-            .arg(file.display().to_string())
-            .arg(format!("{url}/{name}"))
-    };
     let res = (|| {
-        run_ok(sys, &curl(&archive, &asset))?;
-        run_ok(sys, &curl(&sums, "SHA256SUMS"))?;
+        run_ok(
+            sys,
+            &Cmd::new("curl")
+                .args(["-fsSL", "--retry", "3", "-o"])
+                .arg(archive.display().to_string())
+                .args(["--proto", "=https", "--", &release.url]),
+        )?;
         if sys.dry_run() {
             sys.say(&format!(
-                "would verify {asset} against SHA256SUMS and install {}",
+                "would verify {asset} against SHA-256 {} and install {}",
+                release.sha256,
                 dest.display()
             ));
             return Ok(());
         }
         let data = sys.read(&archive).map_err(io_at(&archive))?;
-        let sums_text = sys.read_to_string(&sums).map_err(io_at(&sums))?;
-        verify_sha256(&sums_text, &asset, &data)?;
+        let got = hex::encode(Sha256::digest(&data));
+        if got != release.sha256 {
+            return Err(other(format!(
+                "checksum mismatch for {asset}: expected {}, got {got}",
+                release.sha256
+            )));
+        }
         run_ok(
             sys,
             &Cmd::new("tar")
@@ -282,21 +264,21 @@ pub fn install_release(
                 .arg("-C")
                 .arg(work.display().to_string()),
         )?;
-        let unpacked = work
-            .join(asset.trim_end_matches(".tar.gz"))
-            .join("nats-server");
+        let unpacked = work.join(&release.name).join("nats-server");
         let bin = sys.read(&unpacked).map_err(io_at(&unpacked))?;
-        sys.write(&dest, &bin, 0o755).map_err(io_at(&dest))
+        sys.write(&dest, &bin, 0o755).map_err(io_at(&dest))?;
+        let receipt = dest.with_extension("sha256");
+        sys.write(&receipt, release.receipt(&bin).as_bytes(), 0o644)
+            .map_err(io_at(&receipt))
     })();
     sys.remove_dir_all(&work).map_err(io_at(&work))?;
-    res.map(|()| dest)
+    res
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::RealSystem;
-    use crate::sys::fake::{self, Fake};
+    use crate::sys::fake::Fake;
 
     #[test]
     fn conf_golden() {
@@ -405,47 +387,20 @@ authorization {
     }
 
     #[test]
-    fn assets() {
-        assert_eq!(
-            release_asset("2.15.3", Os::Linux, "x86_64").unwrap(),
-            "nats-server-v2.15.3-linux-amd64.tar.gz"
-        );
-        assert_eq!(
-            release_asset("2.15.3", Os::MacOs, "aarch64").unwrap(),
-            "nats-server-v2.15.3-darwin-arm64.tar.gz"
-        );
-        assert!(release_asset("2.15.3", Os::Linux, "riscv64").is_err());
-    }
-
-    #[test]
-    fn checksums() {
-        let data = b"archive bytes";
-        let sum = hex::encode(Sha256::digest(data));
-        let sums = format!("{}  other.tar.gz\n{sum}  a.tar.gz\n", "0".repeat(64));
-        verify_sha256(&sums, "a.tar.gz", data).unwrap();
-        verify_sha256(&format!("{sum} *a.tar.gz\n"), "a.tar.gz", data).unwrap();
-        assert!(
-            verify_sha256(&sums, "a.tar.gz", b"tampered")
-                .unwrap_err()
-                .to_string()
-                .contains("mismatch")
-        );
-        assert!(
-            verify_sha256(&sums, "b.tar.gz", data)
-                .unwrap_err()
-                .to_string()
-                .contains("no entry")
-        );
-    }
-
-    #[test]
     fn prefers_path_then_brew() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::Linux);
         let data = f.env.home.join(".local/share/hgl-ai");
         let p = f.tool("nats-server");
         assert_eq!(
-            ensure_server(&f, &data, "2.15.3", RELEASE_BASE).unwrap(),
+            ensure_server_with(
+                &f,
+                &data,
+                "2.15.3",
+                &Artifacts::load(&f, None).unwrap(),
+                true
+            )
+            .unwrap(),
             (p, NatsSource::Path)
         );
         assert!(f.runs().is_empty());
@@ -459,7 +414,14 @@ authorization {
                 crate::Output::success("")
             }
         });
-        let (p, src) = ensure_server(&f, &data, "2.15.3", RELEASE_BASE).unwrap();
+        let (p, src) = ensure_server_with(
+            &f,
+            &data,
+            "2.15.3",
+            &Artifacts::load(&f, None).unwrap(),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             (p, src),
             (
@@ -470,62 +432,58 @@ authorization {
         assert_eq!(f.runs(), ["/usr/bin/brew install nats-server"]);
     }
 
-    /// A fake release directory served over `file://`, fetched with the real
-    /// `curl` and unpacked with the real `tar`, all inside a temporary home.
-    #[cfg(unix)]
     #[test]
-    fn release_download_verifies_checksum() {
-        let path = std::env::var("PATH").unwrap_or_default();
-        if crate::sys::which_in(&path, "curl").is_none()
-            || crate::sys::which_in(&path, "tar").is_none()
-        {
-            return;
-        }
+    fn alternate_lock_verifies_before_unpack_and_rechecks_cached_binary() {
         let d = tempfile::tempdir().unwrap();
-        let home = d.path().join("home");
-        let mut env = fake::env(&home, Os::Linux);
-        env.arch = "x86_64".into();
-        env.path_var = path;
-        let asset = release_asset("9.9.9", Os::Linux, "x86_64").unwrap();
-        let rel = d.path().join("release/v9.9.9");
-        let stage = d.path().join("stage/nats-server-v9.9.9-linux-amd64");
-        std::fs::create_dir_all(&stage).unwrap();
-        std::fs::create_dir_all(&rel).unwrap();
-        std::fs::write(stage.join("nats-server"), "#!/bin/sh\necho fake\n").unwrap();
-        let ok = std::process::Command::new("tar")
-            .arg("-czf")
-            .arg(rel.join(&asset))
-            .arg("-C")
-            .arg(d.path().join("stage"))
-            .arg("nats-server-v9.9.9-linux-amd64")
-            .status()
-            .unwrap();
-        assert!(ok.success());
-        let sum = hex::encode(Sha256::digest(std::fs::read(rel.join(&asset)).unwrap()));
-        let base = format!("file://{}", d.path().join("release").display());
-        let sys = RealSystem::new(env);
-        let data = home.join(".local/share/hgl-ai");
-
-        std::fs::write(
-            rel.join("SHA256SUMS"),
-            format!("{}  {asset}\n", "f".repeat(64)),
-        )
-        .unwrap();
-        let err = install_release(&sys, &data, "9.9.9", &base).unwrap_err();
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
-        assert!(!data.join("bin/nats-server").exists());
-
-        std::fs::write(rel.join("SHA256SUMS"), format!("{sum}  {asset}\n")).unwrap();
-        let bin = install_release(&sys, &data, "9.9.9", &base).unwrap();
-        assert_eq!(bin, data.join("bin/nats-server"));
-        assert_eq!(
-            std::fs::read_to_string(&bin).unwrap(),
-            "#!/bin/sh\necho fake\n"
-        );
-        assert_eq!(crate::sys::file_mode(&bin).unwrap(), 0o755);
+        let mut f = Fake::new(d.path(), Os::Linux);
+        f.env.arch = "x86_64".into();
+        let sum = hex::encode(Sha256::digest(b"archive"));
+        let lock = d.path().join("versions.toml");
+        std::fs::write(&lock, format!("artifact_sources = 'mirrors.toml'\nnats = '9.9.9'\n[nats_sha256]\nlinux-amd64 = '{sum}'")).unwrap();
+        let url = "https://mirror.example/other-owner/custom-archive";
+        std::fs::write(d.path().join("mirrors.toml"), format!("nats_url = '{url}'")).unwrap();
+        let artifacts = Artifacts::load(&f, Some(&lock)).unwrap();
+        let data = f.env.home.join("data");
+        let chosen = release_path(&data);
+        let ensure = || ensure_chosen(&f, &data, "9.9.9", &artifacts, &chosen);
+        let configure_download = |bytes: &'static [u8]| {
+            f.on(move |cmd| {
+                match cmd.program.as_str() {
+                    "curl" => {
+                        assert_eq!(cmd.args.last().unwrap(), url);
+                        std::fs::write(&cmd.args[4], bytes).unwrap();
+                    }
+                    "tar" => {
+                        let dir = Path::new(&cmd.args[3]).join("nats-server-v9.9.9-linux-amd64");
+                        std::fs::create_dir(&dir).unwrap();
+                        std::fs::write(dir.join("nats-server"), b"executable").unwrap();
+                    }
+                    other => panic!("unexpected command {other}"),
+                }
+                crate::Output::success("")
+            });
+        };
+        configure_download(b"corrupt");
         assert!(
-            !data.join("tmp/nats-release").exists(),
-            "download directory removed"
+            ensure()
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
         );
+        assert_eq!(f.runs().len(), 1);
+        assert!(!chosen.exists());
+        configure_download(b"archive");
+        assert_eq!(
+            ensure().unwrap(),
+            (chosen.clone(), NatsSource::Release(url.into(), sum))
+        );
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"executable");
+        ensure().unwrap();
+        assert_eq!(f.runs().len(), 3);
+        std::fs::write(&chosen, b"changed").unwrap();
+        ensure().unwrap();
+        assert_eq!(f.runs().len(), 5);
+        assert!(ensure_chosen(&f, &data, "8", &artifacts, &chosen).is_err());
+        assert!(artifacts.release("9.9.9", Os::MacOs, "aarch64").is_err());
     }
 }

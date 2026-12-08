@@ -31,6 +31,7 @@ async fn console(viewer: Option<&std::path::Path>) -> (Providers, Harness, Strin
     let providers = Providers::start(public).await;
     let mut h = Harness::new(&providers, &pem);
     h.cfg.owner.timezone = serde_json::from_str("\"Asia/Dubai\"").unwrap();
+    h.cfg.console.as_mut().unwrap().websocket_path = "/telemetry/stream".into();
     h.cfg.console.as_mut().unwrap().viewer_credential = viewer.map(|p| p.display().to_string());
     let app = Arc::new(App::new(h.cfg.clone()).unwrap());
     let base = serve(app).await;
@@ -212,7 +213,7 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     };
     assert_eq!(v["user"], "viewer");
     assert_eq!(v["seed"], seed.as_str());
-    assert_eq!(v["path"], "/nats");
+    assert_eq!(v["path"], "/telemetry/stream");
 
     // Without one configured, the page is told why.
     let (_p2, _h2, base2) = console(None).await;

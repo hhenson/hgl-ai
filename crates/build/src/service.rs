@@ -45,6 +45,32 @@ const KEEPALIVE: Duration = Duration::from_secs(60);
 /// Builds' log directories kept per lane.
 pub const LOGS_KEPT: usize = 100;
 const PROBE_EVERY: u32 = 20;
+const TAKEOVER_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+struct TakeoverRetry {
+    next: Option<tokio::time::Instant>,
+    delay: Duration,
+}
+
+impl TakeoverRetry {
+    fn new(heartbeat: Duration) -> Self {
+        Self {
+            next: None,
+            delay: heartbeat.min(TAKEOVER_BACKOFF_MAX),
+        }
+    }
+
+    fn ready(&self, now: tokio::time::Instant) -> bool {
+        self.next.is_none_or(|next| now >= next)
+    }
+
+    fn failed(&mut self, now: tokio::time::Instant) -> Duration {
+        let delay = self.delay;
+        self.next = Some(now + delay);
+        self.delay = (delay * 2).min(TAKEOVER_BACKOFF_MAX);
+        delay
+    }
+}
 
 /// Whether a lane takes jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +121,8 @@ pub struct Lane {
     cleaned: AtomicBool,
     /// Why the last cleanup pass failed, for the record.
     leftovers: Mutex<Option<String>>,
+    /// A remote waiting to establish ownership cannot serve builds even if SSH answers.
+    takeover_failure: Mutex<Option<String>>,
     gate: Mutex<Gate>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
@@ -152,6 +180,7 @@ impl Lane {
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
+            takeover_failure: Mutex::new(None),
             gate: Mutex::new(Gate::Active),
             probe: Mutex::new(Probe::default()),
             stale: Mutex::new(Vec::new()),
@@ -339,6 +368,14 @@ impl Lane {
 
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let pending = self
+            .takeover_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let connected = self.reachable();
+        let ready = self.conn.is_none()
+            || (self.swept.load(Ordering::SeqCst) && !self.promoting.load(Ordering::SeqCst));
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -353,14 +390,18 @@ impl Lane {
             image_digest: self.exec.image_digest().map(str::to_owned),
             executor: self.exec.kind().to_string(),
             proxy: self.proxy.clone(),
-            reachable: self.reachable(),
-            reason: if self.reachable() {
+            reachable: connected && ready && pending.is_none(),
+            reason: if let Some(why) = pending {
+                Some(why)
+            } else if !connected {
+                self.conn.as_ref().and_then(|c| c.reason())
+            } else if !ready {
+                Some("remote takeover pending".into())
+            } else {
                 self.leftovers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
-            } else {
-                self.conn.as_ref().and_then(|c| c.reason())
             },
             // Older clients also select only active lanes for unlabelled builds.
             state: match self.gate() {
@@ -674,9 +715,10 @@ async fn lane_loop(
     };
     tracing::info!(builder = %lane.label, "serving the label");
     let (own_locks, own_gen) = (lease.identity(), lease.generation());
-    // Bind the hub lease's `(locks, generation)` to a remote executor for its
-    // `owner/<locks>.<generation>` marker before takeover (BUILD-19).
-    if let Err(e) = lane.exec.set_owner(own_locks, own_gen) {
+    // Remote executors bind the marker within their retryable takeover.
+    if lane.conn.is_none()
+        && let Err(e) = lane.exec.set_owner(own_locks, own_gen)
+    {
         let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
         drop(flock);
         return Err(ServiceError::Other(format!(
@@ -839,166 +881,106 @@ async fn lane_loop(
         ))),
         _ => None,
     };
-    let takeover_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
-        let lease = lease.clone();
-        let (bus, lane, settings, mut stop, lost, stop_tx, takeover_error) = (
+        let (bus, lane, settings, mut stop, lost, lease) = (
             bus.clone(),
             lane.clone(),
             settings.clone(),
             shutdown.clone(),
             lost.clone(),
-            stop_tx.clone(),
-            takeover_error.clone(),
+            lease.clone(),
         );
         tokio::spawn(async move {
             let mut beat = 0u32;
-            let mut was_reachable = false;
+            let mut was_ready = false;
             let mut probed = false;
             let mut recovered = false;
             let mut taken_over = lane.conn.is_none();
             let mut adopted = false;
-            loop {
+            let mut retry = TakeoverRetry::new(settings.heartbeat);
+            while !*stop.borrow() {
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
                 lane.refresh_outgoing(false);
                 let reachable = lane.reachable();
-                if !taken_over && reachable {
-                    if lane.outgoing().is_some() {
-                        // Cooperative same-host handover (hgl-ai#1122): share the live
-                        // outgoing builder's active remote marker while it finishes its
-                        // in-flight builds, verifying it is still the highest on the remote.
-                        if let Some((out_locks, out_gen, out_root_gen)) =
-                            read_remote_owner(&lane.logs)
-                        {
+                let outgoing = lane.outgoing().is_some();
+                let promoting = adopted && !outgoing;
+                if reachable
+                    && (!taken_over || promoting)
+                    && retry.ready(tokio::time::Instant::now())
+                {
+                    let attempt = if !taken_over && outgoing {
+                        // Share the outgoing builder's active marker while it finishes.
+                        if let Some((locks, generation, roots)) = read_remote_owner(&lane.logs) {
                             let l = lane.clone();
-                            let res = blocking(move || {
-                                l.exec.adopt_owner(out_locks, out_gen, out_root_gen)
-                            })
-                            .await;
-                            match res {
-                                Ok(()) => {
-                                    if let Some(cache) = &lane.cargo_cache {
-                                        cache.set_generation(out_root_gen);
-                                    }
-                                    taken_over = true;
-                                    adopted = true;
+                            let result =
+                                blocking(move || l.exec.adopt_owner(locks, generation, roots))
+                                    .await;
+                            if result.is_ok() {
+                                if let Some(cache) = &lane.cargo_cache {
+                                    cache.set_generation(roots);
                                 }
-                                Err(HostError::Unreachable(why)) => {
-                                    tracing::warn!(builder = %lane.label, "remote handover adopt deferred (unreachable): {why}");
-                                }
-                                Err(HostError::Failed(why)) => {
-                                    let why = hgl_ai_proto::redact::single_line(&why, 300);
-                                    tracing::error!(builder = %lane.label, "remote handover adopt failed: {why}; stopping this builder");
-                                    *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(why);
-                                    let _ = stop_tx.send(true);
-                                    break;
-                                }
+                                adopted = true;
                             }
+                            Some(("remote handover adopt", result))
+                        } else {
+                            None
                         }
                     } else {
-                        let cancel = Cancel::default();
-                        let stopping = {
-                            let (c, mut s) = (cancel.clone(), stop.clone());
-                            tokio::spawn(async move {
-                                if s.wait_for(|v| *v).await.is_ok() {
-                                    c.cancel();
-                                }
+                        // Drain builds under the adopted marker before switching owners.
+                        // Jobs that fetched concurrently recheck promoting under this lock.
+                        let _owner = if promoting {
+                            lane.promoting.store(true, Ordering::SeqCst);
+                            Some(tokio::select! {
+                                g = lane.owner_gate.write() => g,
+                                _ = stop.changed() => break,
                             })
+                        } else {
+                            None
                         };
-                        let l = lane.clone();
-                        let c = cancel.clone();
-                        let res = blocking(move || {
-                            l.exec.set_owner(own_locks, own_gen)?;
-                            take_over(&l, &c)
-                        })
-                        .await;
-                        stopping.abort();
-                        match res {
-                            Ok(root_gen) => {
-                                if let Some(rg) = root_gen {
-                                    write_remote_owner(&lane.logs, own_locks, own_gen, rg);
-                                }
-                                taken_over = true;
-                                adopted = false;
-                            }
-                            Err(HostError::Unreachable(why)) => {
-                                tracing::warn!(builder = %lane.label, "remote takeover deferred (unreachable): {why}");
-                            }
-                            Err(HostError::Failed(_))
-                                if cancel.is_cancelled() || *stop.borrow() =>
-                            {
-                                break;
-                            }
-                            Err(HostError::Failed(why)) => {
-                                let why = hgl_ai_proto::redact::single_line(&why, 300);
-                                tracing::error!(builder = %lane.label, "remote takeover failed: {why}; stopping this builder");
-                                *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                                    Some(why);
-                                let _ = stop_tx.send(true);
-                                break;
-                            }
-                        }
-                    }
-                } else if adopted && reachable && lane.outgoing().is_none() {
-                    // The same-host outgoing builder has exited: drain any local build
-                    // running under the adopted marker, then promote to our own lease
-                    // marker (`owner/<own_locks>.<own_gen>`). Holding `owner_gate`'s write
-                    // lock ensures no build that already returned from `inbox.fetch` runs
-                    // concurrently with `set_owner` / `take_over` / old-generation cleanup.
-                    lane.promoting.store(true, Ordering::SeqCst);
-                    let gate = tokio::select! {
-                        g = lane.owner_gate.clone().write_owned() => g,
-                        _ = stop.changed() => break,
-                    };
-                    let cancel = Cancel::default();
-                    let stopping = {
-                        let (c, mut s) = (cancel.clone(), stop.clone());
-                        tokio::spawn(async move {
-                            if s.wait_for(|v| *v).await.is_ok() {
-                                c.cancel();
-                            }
-                        })
-                    };
-                    let l = lane.clone();
-                    let c = cancel.clone();
-                    let res = blocking(move || {
-                        l.exec.set_owner(own_locks, own_gen)?;
-                        take_over(&l, &c)
-                    })
-                    .await;
-                    stopping.abort();
-                    match res {
-                        Ok(root_gen) => {
-                            if let Some(rg) = root_gen {
-                                write_remote_owner(&lane.logs, own_locks, own_gen, rg);
-                            }
+                        let result = take_remote_owner(&lane, &stop, own_locks, own_gen).await;
+                        if result.is_ok() {
                             adopted = false;
-                            let l = lane.clone();
-                            let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
-                            lane.cleaned.store(cleaned, Ordering::SeqCst);
-                            lane.promoting.store(false, Ordering::SeqCst);
+                            if promoting {
+                                let l = lane.clone();
+                                let cleaned = blocking(move || clean_leftovers(&l)).await.is_ok();
+                                lane.cleaned.store(cleaned, Ordering::SeqCst);
+                                lane.promoting.store(false, Ordering::SeqCst);
+                            }
                         }
-                        Err(HostError::Unreachable(why)) => {
-                            tracing::warn!(builder = %lane.label, "remote marker promotion deferred (unreachable): {why}");
-                        }
-                        Err(HostError::Failed(_)) if cancel.is_cancelled() || *stop.borrow() => {
-                            drop(gate);
-                            break;
-                        }
-                        Err(HostError::Failed(why)) => {
-                            let why = hgl_ai_proto::redact::single_line(&why, 300);
-                            tracing::error!(builder = %lane.label, "remote marker promotion failed: {why}; stopping this builder");
-                            *takeover_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-                            let _ = stop_tx.send(true);
-                            drop(gate);
-                            break;
-                        }
+                        let step = if promoting {
+                            "remote marker promotion"
+                        } else {
+                            "remote takeover"
+                        };
+                        Some((step, result))
+                    };
+                    if *stop.borrow() {
+                        break;
                     }
-                    drop(gate);
+                    if let Some((step, result)) = attempt {
+                        let pending = match result {
+                            Ok(()) => {
+                                taken_over = true;
+                                retry = TakeoverRetry::new(settings.heartbeat);
+                                None
+                            }
+                            Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
+                                let why = hgl_ai_proto::redact::single_line(&why, 250);
+                                let delay = retry.failed(tokio::time::Instant::now());
+                                tracing::warn!(builder = %lane.label, "{step} failed: {why}; retrying in {delay:?}");
+                                Some(format!("{step} failed: {why}"))
+                            }
+                        };
+                        *lane
+                            .takeover_failure
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = pending;
+                    }
                 }
+                let ready =
+                    taken_over && lane.reachable() && !lane.promoting.load(Ordering::SeqCst);
                 if !recovered {
                     match abandon_runs(&bus, &lane, &lease).await {
                         Ok(()) => recovered = true,
@@ -1007,7 +989,7 @@ async fn lane_loop(
                         }
                     }
                 }
-                if taken_over && recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
+                if ready && recovered && !lane.cleaned.load(Ordering::SeqCst) {
                     // Leftovers of an earlier run of this builder. Jobs wait for the first
                     // pass only: a leftover that cannot be removed (a file a stray process
                     // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
@@ -1036,8 +1018,7 @@ async fn lane_loop(
                         Some(_) => {}
                     }
                     lane.swept.store(true, Ordering::SeqCst);
-                } else if taken_over
-                    && reachable
+                } else if ready
                     && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
                 {
                     let (cache, ex) = (cache.clone(), lane.exec.clone());
@@ -1045,13 +1026,10 @@ async fn lane_loop(
                         tracing::warn!(builder = %lane.label, "retrying Cargo cache cleanup: {e:?}");
                     }
                 }
-                if taken_over && reachable {
+                if ready {
                     retry_stale(&lane).await;
                 }
-                if taken_over
-                    && reachable
-                    && (!probed || !was_reachable || beat.is_multiple_of(PROBE_EVERY))
-                {
+                if ready && (!probed || !was_ready || beat.is_multiple_of(PROBE_EVERY)) {
                     let (ex, tools) = (lane.exec.clone(), settings.toolchains.clone());
                     if let Ok(p) = blocking(move || ex.probe(&tools)).await {
                         *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
@@ -1069,7 +1047,7 @@ async fn lane_loop(
                         }
                     }
                 }
-                was_reachable = reachable;
+                was_ready = ready;
                 beat = beat.wrapping_add(1);
                 lane.refresh_outgoing(false);
                 if lost.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -1293,8 +1271,12 @@ async fn lane_loop(
                     Claim::Saved(s) => JobOutcome::Publish(s),
                     Claim::Run => {
                         let _owner_guard = lane.owner_gate.clone().read_owned().await;
-                        let at = d.note.created_at.clone();
-                        run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                        if lane.promoting.load(Ordering::SeqCst) {
+                            JobOutcome::Retry
+                        } else {
+                            let at = d.note.created_at.clone();
+                            run_job(&bus, &lane, &settings, &job, &cancel, d.seq, &run, &at).await
+                        }
                     }
                 };
                 // Acknowledged only once the result is published; until then the job
@@ -1418,16 +1400,6 @@ async fn lane_loop(
     if let Some(why) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
         return Err(ServiceError::Other(format!(
             "builder {}: the lease {why}",
-            lane.label
-        )));
-    }
-    if let Some(why) = takeover_error
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        return Err(ServiceError::Other(format!(
-            "builder {}: {why}",
             lane.label
         )));
     }
@@ -1640,9 +1612,17 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
     if t.replaced
         && let Some(cache) = &lane.cargo_cache
     {
-        slots = cache
-            .discard_unheld()
-            .map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
+        let started = std::time::Instant::now();
+        let result = cache.discard_unheld();
+        if lane.conn.is_some() {
+            ssh::log_startup_step(
+                &lane.label,
+                "replacing the build slots",
+                started.elapsed(),
+                result.is_ok(),
+            );
+        }
+        slots = result.map_err(|e| HostError::Failed(format!("replacing the build slots: {e}")))?;
     }
     if t.records > 0 || t.replaced {
         tracing::info!(
@@ -1657,6 +1637,35 @@ fn take_over(lane: &Lane, cancel: &Cancel) -> Result<Option<u64>, HostError> {
         );
     }
     Ok(t.generation)
+}
+
+/// Bind and establish the remote marker, publishing it for same-host handover on success.
+async fn take_remote_owner(
+    lane: &Arc<Lane>,
+    stop: &watch::Receiver<bool>,
+    locks: i128,
+    generation: u64,
+) -> Result<(), HostError> {
+    let cancel = Cancel::default();
+    let stopping = {
+        let (c, mut stop) = (cancel.clone(), stop.clone());
+        tokio::spawn(async move {
+            if stop.wait_for(|v| *v).await.is_ok() {
+                c.cancel();
+            }
+        })
+    };
+    let l = lane.clone();
+    let result = blocking(move || {
+        l.exec.set_owner(locks, generation)?;
+        take_over(&l, &cancel)
+    })
+    .await;
+    stopping.abort();
+    if let Some(roots) = result? {
+        write_remote_owner(&lane.logs, locks, generation, roots);
+    }
+    Ok(())
 }
 
 fn remote_owner_path(logs: &Path) -> PathBuf {
@@ -1691,12 +1700,33 @@ fn read_remote_owner(logs: &Path) -> Option<(i128, u64, u64)> {
 /// registry's gate so none is added meanwhile (an outgoing builder's too, hgl-ai#1122).
 fn clean_leftovers(lane: &Lane) -> Result<(), HostError> {
     let io = |e: std::io::Error| HostError::Failed(format!("this host's running builds: {e}"));
+    let started = std::time::Instant::now();
     let jobs = lane.runs.gate().map_err(io).and_then(|_gate| {
         let keep = lane.runs.in_use().map_err(io)?;
         lane.exec.clean_all(&keep)
     });
+    if lane.conn.is_some() {
+        ssh::log_startup_step(
+            &lane.label,
+            "cleaning remote job directories",
+            started.elapsed(),
+            jobs.is_ok(),
+        );
+    }
     let cache = match &lane.cargo_cache {
-        Some(cache) => cache.clean(lane.exec.as_ref()),
+        Some(cache) => {
+            let started = std::time::Instant::now();
+            let result = cache.clean(lane.exec.as_ref());
+            if lane.conn.is_some() {
+                ssh::log_startup_step(
+                    &lane.label,
+                    "cleaning remote Cargo cache slots",
+                    started.elapsed(),
+                    result.is_ok(),
+                );
+            }
+            result
+        }
         None => Ok(()),
     };
     jobs.and(cache)
@@ -2419,6 +2449,7 @@ where
                     cfg.builder.sdk.clone(),
                     hgl_ai_tree::Git::default(),
                 )
+                .proxy_port(cfg.egress.proxy_port)
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
                 .rust(cfg.builder.rust)
@@ -2549,6 +2580,22 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn remote_takeover_retry_backs_off_up_to_five_minutes() {
+        use tokio::time::{Instant, advance};
+
+        let mut retry = TakeoverRetry::new(HEARTBEAT);
+        assert!(retry.ready(Instant::now()));
+        for seconds in [30, 60, 120, 240, 300, 300] {
+            let delay = Duration::from_secs(seconds);
+            assert_eq!(retry.failed(Instant::now()), delay);
+            advance(delay - Duration::from_secs(1)).await;
+            assert!(!retry.ready(Instant::now()));
+            advance(Duration::from_secs(1)).await;
+            assert!(retry.ready(Instant::now()));
+        }
+    }
 
     fn summary(steps: Vec<hgl_ai_proto::build::StepSummary>) -> Summary {
         serde_json::from_value(serde_json::json!({

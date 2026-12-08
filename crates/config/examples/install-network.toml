@@ -1,0 +1,16 @@
+# Network defaults for new installations and older host profiles.
+# Override these keys in the corresponding tables of the host configuration.
+[server]
+listen = "127.0.0.1"
+port = 4222
+websocket_port = 4223
+
+[console]
+listen = "127.0.0.1:8443"
+url = "https://console.example.com"
+websocket_path = "/nats"
+
+[egress]
+# Builder steps deny this loopback TCP port. Fetch allows HTTPS only.
+proxy_port = 3128
+registry_probe_host = "index.crates.io"

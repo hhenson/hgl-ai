@@ -2207,8 +2207,17 @@ fi
         use std::os::unix::fs::PermissionsExt as _;
 
         let w = World::new();
+        let log_path = w.root.join("takeover.log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_env_filter("warn,hgl_ai_build::takeover=info")
+            .with_writer(std::fs::File::create(&log_path).unwrap())
+            .finish();
+        // Use the builder's process-wide logging setup while proxy tests run in parallel.
+        tracing::subscriber::set_global_default(subscriber).unwrap();
         // A tiny Python stand-in for `ssh` -> PowerShell that decodes our `-EncodedCommand`
-        // bootstrap, reads the UTF-8 PowerShell script from stdin, and executes the exact
+        // bootstrap, decodes the UTF-8 PowerShell script from stdin, and executes the exact
         // owner-marker / record / generation / Job-Object protocol against `w.remote`.
         let fake_ps = w.root.join("fake-ps-ssh");
         let py_script = format!(
@@ -2222,8 +2231,8 @@ if "-EncodedCommand" not in cmd:
     sys.exit(0)
 b64 = cmd.rsplit(" ", 1)[-1]
 boot = base64.b64decode(b64).decode("utf-16-le")
-if "OpenStandardInput" in boot:
-    script = sys.stdin.read()
+if "FromBase64String((@($input) -join ''))" in boot:
+    script = base64.b64decode("".join(sys.stdin.read().splitlines()), validate=True).decode("utf-8")
 else:
     script = boot
 
@@ -2339,6 +2348,8 @@ if "[IO.File]::Delete($p)" in script:
 
 if "generation." in script and "[IO.File]::Move(" in script:
     check_owner(script)
+    if os.path.isfile(os.path.join(work, "fail-generation-write")):
+        sys.exit(1)
     g = re.search(r'WriteAllText\([^,]+,\s*"(\d+)`n"', script).group(1)
     os.makedirs(work, exist_ok=True)
     with open(os.path.join(work, "generation"), "w") as f:
@@ -2440,7 +2451,7 @@ sys.exit(0)
         let (_, late) = direct_ssh(
             &w,
             "win-ps-late",
-            fake_ps,
+            fake_ps.clone(),
             Dialect::PowerShell,
             OwnerMarker {
                 locks: 100,
@@ -2458,6 +2469,54 @@ sys.exit(0)
                 .trim(),
             "2"
         );
+
+        // A failed generation write leaves the evidence needed to replace roots on retry.
+        std::fs::remove_file(w.root.join("stuck-jobs.txt")).unwrap();
+        let rdir3 = w.remote.join("records/100.3");
+        std::fs::create_dir_all(&rdir3).unwrap();
+        let malformed = rdir3.join("33333333333333333333333333333333.json");
+        std::fs::write(&malformed, "{").unwrap();
+        let fail = w.remote.join("fail-generation-write");
+        std::fs::write(&fail, "").unwrap();
+        let (_, p4) = direct_ssh(
+            &w,
+            "win-ps4",
+            fake_ps,
+            Dialect::PowerShell,
+            OwnerMarker {
+                locks: 100,
+                generation: 4,
+            },
+        );
+        let err = p4.take_over(&Cancel::default()).unwrap_err();
+        assert!(
+            matches!(err, HostError::Failed(ref why) if why.contains("writing remote generation")),
+            "{err:?}"
+        );
+        assert!(malformed.exists());
+        std::fs::remove_file(fail).unwrap();
+        let t4 = p4.take_over(&Cancel::default()).unwrap();
+        assert!(t4.replaced, "{t4:?}");
+        assert_eq!(t4.generation, Some(3));
+        assert!(!malformed.exists());
+
+        let log = std::fs::read_to_string(log_path).unwrap();
+        for (event, step) in [
+            ("step finished", "creating remote owner marker"),
+            ("step failed", "writing remote generation"),
+            ("step finished", "writing remote generation"),
+            ("step finished", "creating remote jobs root"),
+        ] {
+            assert!(
+                log.lines().any(|line| {
+                    line.contains("win-ps4")
+                        && line.contains(event)
+                        && line.contains(step)
+                        && line.contains("elapsed=")
+                }),
+                "missing {event} for {step} with elapsed time: {log}"
+            );
+        }
     }
 
     /// End-to-end live NATS JetStream + `service::serve`: proxy 1 on host A starts a

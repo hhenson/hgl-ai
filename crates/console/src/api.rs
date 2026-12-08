@@ -209,11 +209,8 @@ pub struct ViewerOut {
     /// Its NKey seed: the page keeps it in memory only.
     pub seed: String,
     /// Where the hub's WebSocket listener is, on the console's own origin.
-    pub path: &'static str,
+    pub path: String,
 }
-
-/// The path the TLS proxy serves the hub's WebSocket listener at (docs/install.md).
-pub const NATS_PATH: &str = "/nats";
 
 /// `GET /api/viewer`: the `viewer` credential, for a signed-in page only.
 pub async fn viewer(State(app): AppState, h: HeaderMap) -> Result<Json<ViewerOut>, ApiError> {
@@ -229,7 +226,7 @@ pub async fn viewer(State(app): AppState, h: HeaderMap) -> Result<Json<ViewerOut
         Ok(Some(hgl_ai_bus::Credential::Nkey { seed, user, .. })) => Ok(Json(ViewerOut {
             user: user.unwrap_or_else(|| "viewer".into()),
             seed,
-            path: NATS_PATH,
+            path: app.console.websocket_path.clone(),
         })),
         Ok(_) => Err(error(
             StatusCode::SERVICE_UNAVAILABLE,

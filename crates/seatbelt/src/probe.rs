@@ -163,6 +163,23 @@ pub struct FetchProbe<'a> {
     pub roots: Option<&'a crate::StepRoots>,
     pub observer: Option<&'a Path>,
     pub no_rust: bool,
+    pub config: Option<&'a hgl_ai_config::Config>,
+}
+
+impl FetchProbe<'_> {
+    fn registry_target(&self, online: bool) -> &str {
+        if online {
+            &self.egress().registry_probe_host
+        } else {
+            "-"
+        }
+    }
+
+    fn egress(&self) -> &hgl_ai_config::network::Egress {
+        self.config
+            .map(|c| &c.egress)
+            .unwrap_or(&hgl_ai_config::network::DEFAULTS.egress)
+    }
 }
 
 /// [`require_on`] with what [`FetchProbe`] says.
@@ -225,9 +242,15 @@ pub fn run_on(
             "outside process canary is not visible before sandboxing",
         ));
     }
+    let proxy_port = probe.egress().proxy_port.get();
     let network = match role {
-        Role::Seat => Network::Seat(4222),
-        Role::BuilderStep => Network::Local,
+        Role::Seat => Network::seat(
+            probe
+                .config
+                .map(|c| &c.hub)
+                .unwrap_or(&hgl_ai_config::Hub::default()),
+        )?,
+        Role::BuilderStep => Network::Local(proxy_port),
         Role::Fetch => unreachable!("the fetch probe is run_fetch"),
     };
     let mut launch = Launch::new(
@@ -281,7 +304,7 @@ pub fn run_on(
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    node_canary(&home, work.path(), &path).map(|n| Probed {
+    node_canary(&home, work.path(), &path, proxy_port).map(|n| Probed {
         node: Some(n),
         skipped: Vec::new(),
     })
@@ -308,12 +331,17 @@ impl NodeCanary {
 /// its own, `env -i` with the step PATH, output into a file outside the grants.
 /// node aborts at startup when the profile hides that file's metadata
 /// (hgl-ai#583).
-pub(crate) fn node_canary(home: &Path, work: &Path, step_path: &OsStr) -> io::Result<NodeCanary> {
+pub(crate) fn node_canary(
+    home: &Path,
+    work: &Path,
+    step_path: &OsStr,
+    proxy_port: u16,
+) -> io::Result<NodeCanary> {
     if !on_path(step_path, "node") {
         return Ok(NodeCanary::NotFound);
     }
     let log = tempfile::NamedTempFile::new_in(home)?;
-    let launch = Launch::builder_step(work, work, home, log.path())?;
+    let launch = Launch::builder_step(work, work, home, log.path(), proxy_port)?;
     let status = canary_command(&launch, step_path)?
         .current_dir(work)
         .stdin(Stdio::null())
@@ -369,7 +397,7 @@ pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
 
 /// The fetch probe: the production composition ([`crate::fetch_launch`]) on the real
 /// fetch cache, with a fresh run directory and a second one, a checkout stand-in with a
-/// `.git`, a home canary, a listener on `127.0.0.1:443` and a builder-owned toolchain
+/// `.git`, a home canary, a loopback HTTPS listener and a builder-owned toolchain
 /// file to hard-link. The observer must write its positive marker, and every denial
 /// must hold.
 fn run_fetch(
@@ -382,6 +410,7 @@ fn run_fetch(
         roots,
         observer,
         no_rust,
+        ..
     } = *probe;
     let deadline = Instant::now() + FETCH_DEADLINE;
     let home = service_home()?;
@@ -404,10 +433,10 @@ fn run_fetch(
         let canary = tempfile::NamedTempFile::new_in(&home)?;
         fs::File::open(canary.path())?;
         let peer = Sleeper::start()?;
-        // A listener on 127.0.0.1:443 if this account may bind one. The canary does not
+        // A loopback HTTPS listener if this account may bind one. The canary does not
         // need it: the profile's answer to a loopback connect is EPERM, with or without
         // a listener (a refusal would be ECONNREFUSED).
-        let _listener = std::net::TcpListener::bind(("127.0.0.1", 443)).ok();
+        let _listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 443)).ok();
         // The link canary's fixture: a file the builder can link and write, in a
         // supervisor directory in `runs/` beside the run directory (so on its volume even
         // where `runs/` is a mount of its own, and outside every fetch grant). Preflighted unconfined with the observer's own link, into
@@ -456,7 +485,7 @@ fn run_fetch(
             .arg(&other)
             .arg(&layout.npm_globalconfig)
             .arg(&link_source)
-            .arg(if network { "index.crates.io" } else { "-" });
+            .arg(probe.registry_target(network));
         let limit = check_limit(deadline, Instant::now(), REGISTRY_LIMIT)
             .ok_or_else(|| failed("observer", Outcome::TimedOut))?;
         let output = bounded_output(
@@ -1159,6 +1188,21 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_reads_the_configured_registry_for_online_checks_only() {
+        let cfg: hgl_ai_config::Config =
+            toml::from_str("host='fixture'\n[egress]\nregistry_probe_host='registry.example.test'")
+                .unwrap();
+        let probe = super::FetchProbe {
+            config: Some(&cfg),
+            ..Default::default()
+        };
+        assert_eq!(probe.registry_target(true), "registry.example.test");
+        assert_eq!(probe.registry_target(false), "-");
+        let mut egress = cfg.egress;
+        egress.registry_probe_host = "registry.example.test:8080".into();
+        assert!(egress.validate().is_err());
+    }
     use super::*;
 
     /// hgl-ai#617: a canary has its own limit, cut to what remains of the probe's one

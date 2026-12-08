@@ -1,5 +1,6 @@
 //! Activate reviewed repository configuration from the confirmed merge.
 
+use hgl_ai_build::preflight::{self, BuilderMissingTools};
 use hgl_ai_build::recipe::Recipe;
 use hgl_ai_bus::{Bus, MAX_VALUE_BYTES};
 
@@ -25,7 +26,7 @@ impl ConfigFile {
         }
     }
 
-    fn validate(self, repo: &str, text: &str) -> Result<()> {
+    fn validate(self, repo: &str, text: &str) -> Result<Option<Recipe>> {
         match self {
             Self::Recipe => {
                 let recipe =
@@ -33,12 +34,13 @@ impl ConfigFile {
                 if recipe.repo != repo {
                     return Err(invalid("landed build recipe names a different repository"));
                 }
+                Ok(Some(recipe))
             }
             Self::Release => {
                 release::Config::parse(repo, text)?;
+                Ok(None)
             }
         }
-        Ok(())
     }
 }
 
@@ -86,6 +88,8 @@ pub struct RecipeActivation {
     pub main: Option<String>,
     pub unchanged: bool,
     pub imported: Vec<ActivatedRecipe>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_tools: Vec<BuilderMissingTools>,
 }
 
 async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<String>> {
@@ -113,6 +117,22 @@ async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<
 struct ActivationOutcome {
     main: Option<String>,
     imports: Vec<(String, String, u64)>,
+    missing_tools: Vec<BuilderMissingTools>,
+}
+
+#[derive(Clone, Copy)]
+struct ActivationOptions {
+    include_release: bool,
+    allow_missing: bool,
+}
+
+struct PendingConfig {
+    target_repo: String,
+    key: String,
+    bytes: Vec<u8>,
+    active_revision: u64,
+    unchanged_revision: Option<u64>,
+    missing: Vec<BuilderMissingTools>,
 }
 
 async fn activate_configs<F: Forge>(
@@ -122,16 +142,36 @@ async fn activate_configs<F: Forge>(
     lock: Option<&LandLock>,
     repo: &str,
     merge_sha: &str,
-    include_release: bool,
+    options: ActivationOptions,
 ) -> Result<ActivationOutcome> {
-    let mut parent = None;
+    // The standalone hook supplies a bare SHA. Verify it before a contents 404 can
+    // be interpreted as a missing recipe. The locked path has a confirmed LandedMerge.
+    let mut parent = if options.include_release {
+        None
+    } else {
+        Some(first_parent(forge, repo, merge_sha).await.map_err(|e| {
+            let resolved = settings.resolved_repo(repo);
+            let profile = hgl_ai_proto::redact::single_line(&resolved.profile_id, 80);
+            invalid(format!(
+                "cannot verify merge commit {merge_sha} in {} on {} profile {profile:?}: {e}",
+                resolved.full_name(),
+                resolved.provider.display_name()
+            ))
+        })?)
+    };
     let mut last_main = None;
-    let mut imports = Vec::new();
+    let mut pending = Vec::new();
+    let mut builders = None;
+    let now = chrono::Utc::now().timestamp();
     let target_repos = target_repos(settings, bus, repo).await?;
     let configs = target_repos
         .into_iter()
         .map(|repo| (repo, ConfigFile::Recipe))
-        .chain(include_release.then(|| (repo.to_string(), ConfigFile::Release)));
+        .chain(
+            options
+                .include_release
+                .then(|| (repo.to_string(), ConfigFile::Release)),
+        );
     for (target_repo, config) in configs {
         let (path, key) = config.location(&target_repo);
         let Some(file) = forge.file_at(repo, &path, merge_sha).await? else {
@@ -170,35 +210,72 @@ async fn activate_configs<F: Forge>(
         }
         let text =
             std::str::from_utf8(&bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
-        config.validate(&target_repo, text)?;
+        let unchanged_revision = active
+            .as_ref()
+            .filter(|entry| entry.value == bytes)
+            .map(|entry| entry.revision);
+        let validated = config.validate(&target_repo, text)?;
+        let missing = match (unchanged_revision, validated) {
+            // An already-active identical write is confirmation, including the landing
+            // retry after an operator's explicit --allow-missing activation.
+            (Some(_), _) => Vec::new(),
+            (None, Some(recipe)) => {
+                if builders.is_none() {
+                    builders = Some(bus.builders().await?);
+                }
+                preflight::missing_tools(&recipe, builders.as_ref().unwrap(), now)
+            }
+            (None, None) => Vec::new(),
+        };
+        if !missing.is_empty() && !options.allow_missing {
+            return Err(invalid(format!(
+                "recipe {target_repo} was not activated; missing builder tools:\n{}\ninstall the missing tools or activate explicitly with --allow-missing",
+                preflight::diagnostics(&missing)
+            )));
+        }
+        pending.push(PendingConfig {
+            target_repo,
+            key,
+            bytes,
+            active_revision: active.map_or(0, |entry| entry.revision),
+            unchanged_revision,
+            missing,
+        });
+    }
+
+    // Every changed recipe has passed preflight before the first KV write. Each write
+    // still uses the revision observed above, so a concurrent activation fails its CAS.
+    let mut imports = Vec::new();
+    let mut missing_tools = Vec::new();
+    for config in pending {
         if let Some(lock) = lock {
             lock.confirm("activating the landed repository configuration")
                 .await?;
         }
-        let revision = if let Some(entry) = active.as_ref().filter(|entry| entry.value == bytes) {
-            // A retry may find the write already durable. Verify the revision is
-            // still active before recording it as the result of this landing.
+        let revision = if let Some(revision) = config.unchanged_revision {
             if !bus
-                .build_get(&key)
+                .build_get(&config.key)
                 .await?
-                .is_some_and(|latest| latest.revision == entry.revision)
+                .is_some_and(|latest| latest.revision == revision)
             {
                 return Err(hgl_ai_bus::BusError::Conflict {
-                    key,
-                    expected: entry.revision,
+                    key: config.key,
+                    expected: revision,
                 }
                 .into());
             }
-            entry.revision
+            revision
         } else {
-            bus.build_update(&key, &bytes, active.map_or(0, |entry| entry.revision))
+            bus.build_update(&config.key, &config.bytes, config.active_revision)
                 .await?
         };
-        imports.push((target_repo, key, revision));
+        imports.push((config.target_repo, config.key, revision));
+        missing_tools.extend(config.missing);
     }
     Ok(ActivationOutcome {
         main: last_main,
         imports,
+        missing_tools,
     })
 }
 
@@ -214,8 +291,19 @@ pub(crate) async fn activate<F: Forge>(
     repo: &str,
     merge: &LandedMerge,
 ) -> Result<Vec<(String, u64)>> {
-    let outcome =
-        activate_configs(forge, settings, bus, Some(lock), repo, merge.merge(), true).await?;
+    let outcome = activate_configs(
+        forge,
+        settings,
+        bus,
+        Some(lock),
+        repo,
+        merge.merge(),
+        ActivationOptions {
+            include_release: true,
+            allow_missing: false,
+        },
+    )
+    .await?;
     Ok(outcome
         .imports
         .into_iter()
@@ -226,20 +314,34 @@ pub(crate) async fn activate<F: Forge>(
 /// Commit-scoped recipe activation for a landed `merge_sha` on `source_repo` (no `Release`
 /// config and no landing lock). Shares target-repo discovery, `first_parent` blob comparison,
 /// `config_main_head` / `superseded` guard, recipe validation, and CAS `bus.build_update`
-/// with [`activate`].
+/// with [`activate`]. Every changed pending recipe passes preflight before any write. Missing
+/// builder tools fail unless `allow_missing`; the override returns those gaps for the
+/// operator warning. Confirming identical active bytes does not re-gate a landing retry.
 pub async fn activate_recipes<F: Forge>(
     forge: &F,
     settings: &Settings,
     bus: &Bus,
     source_repo: &str,
     merge_sha: &str,
+    allow_missing: bool,
 ) -> Result<RecipeActivation> {
     hgl_ai_proto::build::check_repo(source_repo)
         .map_err(|e| invalid(format!("invalid repository name: {e}")))?;
     hgl_ai_proto::check_head(merge_sha)
         .map_err(|e| invalid(format!("invalid merge commit SHA: {e}")))?;
-    let outcome =
-        activate_configs(forge, settings, bus, None, source_repo, merge_sha, false).await?;
+    let outcome = activate_configs(
+        forge,
+        settings,
+        bus,
+        None,
+        source_repo,
+        merge_sha,
+        ActivationOptions {
+            include_release: false,
+            allow_missing,
+        },
+    )
+    .await?;
     let imported: Vec<ActivatedRecipe> = outcome
         .imports
         .into_iter()
@@ -255,5 +357,6 @@ pub async fn activate_recipes<F: Forge>(
         main: outcome.main,
         unchanged: imported.is_empty(),
         imported,
+        missing_tools: outcome.missing_tools,
     })
 }

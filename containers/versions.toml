@@ -1,6 +1,7 @@
+artifact_sources = "../examples/artifact-sources.toml"
 platforms = ["linux/amd64"]
 ubuntu_snapshot = "20261201T000000Z"
-base = "docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
+base = "26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
 # Default first (hgl-ai), then the toolchains selected by downstream repositories.
 rust = ["1.98.1", "1.100.0"]
 hgl_ai = "2026.12.6"
@@ -1161,12 +1162,17 @@ musl-tools = "1.2.5-3build1"
 "musl-dev" = "1.2.5-3build1"
 "musl-tools" = "1.2.5-3build1"
 
+# SHA256SUMS from the pinned upstream NATS release, independent of the mirror.
+[nats_sha256]
+linux-amd64 = "32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797"
+linux-arm64 = "4a2088b3ec7103bf79d6484f55e80ab5d10204811d9ae6f7a33e8544d98dd45d"
+darwin-amd64 = "d274cfb9d6e26ffbb04007bfe744d46a8b4f4e5d218741f8ee89aa687c658bc1"
+darwin-arm64 = "a7e25e32247024449e32dcb7129ff416dca3a2cd569fe3c205603ecf8fe5f810"
+
 [assets.amd64]
-nats_sha256 = "32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797"
-agy_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
+agy_asset = "1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
 agy_sha512 = "18f3e9fde2aa605762b1b0950915fa6675ec19c2fbc207119ef20b1e8ff02ff6a85e5c7b90e3db44004127dc32bd0b5da717284624d339b7c559a143a30f2f4c"
 
 [assets.arm64]
-nats_sha256 = "4a2088b3ec7103bf79d6484f55e80ab5d10204811d9ae6f7a33e8544d98dd45d"
-agy_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-arm/cli_linux_arm64.tar.gz"
+agy_asset = "1.5.20-6722198040346624/linux-arm/cli_linux_arm64.tar.gz"
 agy_sha512 = "03b1ead36217ab57eb10ab7ddeb2957133da12011b8b579786419a35c51a94757a66240af2cbd0e6de20a29020f9c8447d46baf8e812330f3f351e247f3755df"

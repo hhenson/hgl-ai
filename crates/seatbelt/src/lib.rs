@@ -39,12 +39,35 @@ pub enum Mode {
 #[derive(Clone, Copy)]
 pub enum Network {
     Seat(u16),
-    Local,
+    LoopbackSeat(u16),
+    Local(u16),
     Proxy(u16),
-    /// The dependency fetch: HTTPS and HTTP to any host, and DNS.
+    /// The dependency fetch: HTTPS to non-loopback hosts, and DNS.
     Fetch,
     /// No network at all, loopback included (a recipe source's extraction).
     None,
+}
+
+impl Network {
+    /// Use the same address parser as the client. A local hub needs no remote grant.
+    pub fn seat(hub: &hgl_ai_config::Hub) -> io::Result<Self> {
+        let addr = hub
+            .url
+            .parse::<async_nats::ServerAddr>()
+            .map_err(|_| io::Error::other("invalid seat hub address"))?;
+        let host = addr.host().trim_matches(['[', ']']);
+        Ok(
+            if host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            {
+                Self::LoopbackSeat(addr.port())
+            } else {
+                Self::Seat(addr.port())
+            },
+        )
+    }
 }
 
 impl Role {
@@ -741,8 +764,8 @@ impl Launch {
             final_rules: format!(
                 "{}\n{}",
                 match network {
-                    Network::Seat(_) => part!("net-seat"),
-                    Network::Local => part!("net-local"),
+                    Network::Seat(_) | Network::LoopbackSeat(_) => part!("net-seat"),
+                    Network::Local(_) => part!("net-local"),
                     Network::Proxy(_) => part!("net-proxy"),
                     Network::Fetch => part!("net-fetch"),
                     Network::None => part!("net-none"),
@@ -813,22 +836,30 @@ impl Launch {
                 format!("{}/(.*/)?\\.git", escape_ere(utf8)).into(),
             ));
         }
-        let hub = if let Network::Seat(port) = network {
-            port
-        } else {
-            4222
-        };
-        let proxy = if let Network::Proxy(port) = network {
-            port
-        } else {
-            3128
-        };
-        launch
-            .params
-            .push(("HUB_PORT".into(), hub.to_string().into()));
-        launch
-            .params
-            .push(("PROXY_PORT".into(), proxy.to_string().into()));
+        match network {
+            Network::Seat(port) | Network::LoopbackSeat(port) => {
+                if matches!(port, 0 | 22) {
+                    return Err(io::Error::other("hub port conflicts with Seatbelt policy"));
+                }
+                let scope = if matches!(network, Network::LoopbackSeat(_)) {
+                    "localhost"
+                } else {
+                    "*"
+                };
+                launch
+                    .params
+                    .push(("HUB_REMOTE".into(), format!("{scope}:{port}").into()));
+                launch
+                    .params
+                    .push(("HUB_PORT".into(), port.to_string().into()));
+            }
+            Network::Local(port) => {
+                launch
+                    .params
+                    .push(("PROXY_PORT".into(), port.to_string().into()));
+            }
+            Network::Proxy(_) | Network::Fetch | Network::None => {}
+        }
         launch.set_env("HOME", &home);
         launch.set_env("TMPDIR", &tmp);
         launch.set_env("CLAUDE_CODE_TMPDIR", &tmp);
@@ -1027,13 +1058,19 @@ impl Launch {
     /// The profile and environment of every builder step before its workspace
     /// grants: the builder's run_step and the startup probe's node canary.
     /// `log` is the step's stdout and stderr.
-    pub fn builder_step(work: &Path, scratch: &Path, home: &Path, log: &Path) -> io::Result<Self> {
+    pub fn builder_step(
+        work: &Path,
+        scratch: &Path,
+        home: &Path,
+        log: &Path,
+        proxy_port: u16,
+    ) -> io::Result<Self> {
         let roots = StepRoots {
             cache: builder_cache(home),
             fetch: fetch_cache(home),
             rustup_home: fetch_env::rustup_home(home),
         };
-        Self::builder_step_in(work, scratch, home, log, &roots)
+        Self::builder_step_in(work, scratch, home, log, &roots, proxy_port)
     }
 
     /// [`Launch::builder_step`] on a builder lane's own roots (docs/build.md BUILD-19):
@@ -1045,11 +1082,12 @@ impl Launch {
         home: &Path,
         log: &Path,
         roots: &StepRoots,
+        proxy_port: u16,
     ) -> io::Result<Self> {
         fs::create_dir_all(&roots.cache)?;
         Self::new(
             Role::BuilderStep,
-            Network::Local,
+            Network::Local(proxy_port),
             Mode::MultiUser,
             work,
             &roots.cache,
@@ -1171,7 +1209,7 @@ mod tests {
             role,
             match role {
                 Role::Seat => Network::Seat(5123),
-                Role::BuilderStep => Network::Local,
+                Role::BuilderStep => Network::Local(3918),
                 Role::Fetch => Network::Fetch,
             },
             mode,
@@ -1314,6 +1352,61 @@ mod tests {
             );
         }
         assert!(run.grant_program(root.path()).is_err());
+    }
+
+    #[test]
+    fn configured_network_grants_match_the_role_and_hub_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg: hgl_ai_config::Config =
+            toml::from_str("host='fixture'\n[egress]\nproxy_port=3918").unwrap();
+        let launch = |role, network| {
+            Launch::prepare(
+                role,
+                network,
+                Mode::MultiUser,
+                dir.path(),
+                dir.path(),
+                dir.path(),
+                None,
+                dir.path(),
+                dir.path(),
+            )
+        };
+        for (url, remote) in [
+            ("nats://hub.example.test:5119", "*:5119"),
+            ("nats://[::1]:5119", "localhost:5119"),
+        ] {
+            cfg.hub.url = url.into();
+            let seat = launch(Role::Seat, Network::seat(&cfg.hub).unwrap()).unwrap();
+            assert!(seat.params.contains(&("HUB_REMOTE".into(), remote.into())));
+            assert!(
+                seat.final_rules
+                    .contains("(remote tcp (param \"HUB_REMOTE\"))")
+            );
+        }
+        cfg.hub.url = "nats://hub.example.test:22".into();
+        assert!(launch(Role::Seat, Network::seat(&cfg.hub).unwrap()).is_err());
+        let step = launch(
+            Role::BuilderStep,
+            Network::Local(cfg.egress.proxy_port.get()),
+        )
+        .unwrap();
+        assert!(step.params.contains(&("PROXY_PORT".into(), "3918".into())));
+        assert!(
+            step.final_rules
+                .contains("(deny network-outbound\n  (remote tcp \"localhost:22\")")
+        );
+        let fetch = launch(Role::Fetch, Network::Fetch).unwrap();
+        assert!(
+            !fetch.params.iter().any(|(name, _)| name == "PROXY_PORT"
+                || name.starts_with("HUB_") && name != "HUB_CONFIG")
+        );
+        assert!(fetch.final_rules.contains("(remote tcp \"*:443\")"));
+        assert!(
+            fetch
+                .final_rules
+                .contains("(deny network-outbound (remote ip \"localhost:*\"))")
+        );
     }
 
     #[test]
@@ -1505,7 +1598,7 @@ mod tests {
         let path = std::env::join_paths([&bin]).unwrap();
         assert!(!probe::on_path(&path, "node"));
         assert_eq!(
-            probe::node_canary(tmp.path(), tmp.path(), &path).unwrap(),
+            probe::node_canary(tmp.path(), tmp.path(), &path, 3918).unwrap(),
             probe::NodeCanary::NotFound
         );
         fs::write(bin.join("node"), "").unwrap();

@@ -99,6 +99,7 @@ struct Opts {
     locks_max_age: Option<Duration>,
     proxy: bool,
     remote: bool,
+    block_remote_owner: bool,
     concurrency: Option<u32>,
     /// Runs on the hub before the service starts.
     before: Option<Before>,
@@ -227,6 +228,11 @@ impl Rig {
         if o.remote {
             let state = root.join("winbox");
             std::fs::create_dir_all(&state).unwrap();
+            if o.block_remote_owner {
+                std::fs::write(state.join("down"), "").unwrap();
+                std::fs::create_dir_all(root.join("remote")).unwrap();
+                std::fs::write(root.join("remote/owner"), "").unwrap();
+            }
             cfg.builder.remote.push(
                 toml::from_str(&format!(
                     "platform = \"windows\"\nssh = \"{}\"\nwork_dir = \"{}\"\nshell = \"sh\"\nlabel = \"win1\"\n",
@@ -3022,6 +3028,74 @@ async fn the_handover_deadline_stops_the_outgoing_builds() {
         ["active"],
         "the label stays active for the incoming builder"
     );
+}
+
+/// hgl-ai#1408: the remote answers SSH but fails to establish its owner marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_remote_takeover_keeps_the_local_lane_running() {
+    let Some(r) = Rig::start_with(Opts {
+        remote: true,
+        block_remote_owner: true,
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let started = r.root.join("started");
+    let finish = r.root.join("finish");
+    let recipe = format!(
+        "repo = \"demo\"\n\
+         [[step]]\nname = \"long\"\nmemcap_gb = 1\ntime = \"2m\"\n\
+         run = \"touch '{started}' && while [ ! -e '{finish}' ]; do sleep 0.1; done\"\n\
+         [[step]]\nname = \"quick\"\nmemcap_gb = 1\ntime = \"2m\"\nrun = \"test -f f.txt\"\n",
+        started = started.display(),
+        finish = finish.display()
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    let mut local = r.job("20261208-120000-aaaaaa", &r.heads[0]);
+    local.steps = Some(vec!["long".into()]);
+    r.send(&local).await;
+    until("the local build to start", || async { started.exists() }).await;
+
+    std::fs::remove_file(r.root.join("winbox/down")).unwrap();
+    until("the remote takeover failure to be published", || async {
+        r.bus.builders().await.unwrap().iter().any(|b| {
+            b.label == "win1"
+                && !b.reachable
+                && b.reason.as_deref().is_some_and(|why| {
+                    why.contains("remote takeover failed: creating remote owner marker")
+                })
+        })
+    })
+    .await;
+    std::fs::write(&finish, "").unwrap();
+    let s = r.receipt(&local.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    let mut next = r.job("20261208-120001-bbbbbb", &r.heads[1]);
+    next.steps = Some(vec!["quick".into()]);
+    r.send(&next).await;
+    let s = r.receipt(&next.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+
+    // With the same service still up, the next successful retry takes the queued job.
+    let mut remote = r.job("20261208-120002-cccccc", &r.heads[1]);
+    remote.steps = Some(vec!["quick".into()]);
+    r.send_to(&remote, "builder-win1").await;
+    std::fs::remove_file(r.root.join("remote/owner")).unwrap();
+    let s = r.receipt(&remote.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    until("the remote lane to report recovery", || async {
+        r.bus
+            .builders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|b| b.label == "win1" && b.reachable && b.reason.is_none())
+    })
+    .await;
+    r.stop().await;
 }
 
 /// hgl-ai#1122 review r6: a remote lane hands over too. Each process runs its own SSH

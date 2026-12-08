@@ -2563,7 +2563,7 @@ impl Forge for ForgejoForge<'_> {
         let commit = self
             .commit_within(repo, sha, crate::forge::CONFIG_COMMIT_MAX)
             .await?
-            .ok_or_else(|| not_found("commit"))?;
+            .ok_or_else(|| invalid("commit not found (HTTP 404)"))?;
         parse_parents("git/commits", &commit)
     }
 

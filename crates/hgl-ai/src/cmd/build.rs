@@ -12,7 +12,7 @@ use hgl_ai_build::driver::{self, Meta, Options, Trigger};
 use hgl_ai_build::exec::local::Local;
 use hgl_ai_build::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Workspace, ssh};
 use hgl_ai_build::recipe::{Recipe, sdk_var};
-use hgl_ai_build::{store, summary};
+use hgl_ai_build::{preflight, store, summary};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
 use hgl_ai_gh::exec::GhLaunch;
@@ -239,6 +239,9 @@ enum RecipeCmd {
         /// Store for review by revision, leaving the active gate recipe in place.
         #[arg(long)]
         review: bool,
+        /// Activate even when a live builder does not report a tool a step needs.
+        #[arg(long, conflicts_with = "review")]
+        allow_missing: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
     },
@@ -259,6 +262,9 @@ enum RecipeCmd {
         #[arg(value_parser = crate::cmd::repo_arg)]
         source_repo: String,
         merge_sha: String,
+        /// Activate even when a live builder does not report a tool a step needs.
+        #[arg(long)]
+        allow_missing: bool,
     },
     /// Check active hub recipes against `recipes/<repo>.toml` on `main`.
     Check {
@@ -699,7 +705,13 @@ const ADVISORY_DRIFT_TIMEOUT: Duration = Duration::from_secs(3);
 async fn warn_if_recipe_drifted(cfg: &Config, repo: &str, revision: u64, content: &[u8]) {
     let _ = tokio::time::timeout(
         ADVISORY_DRIFT_TIMEOUT,
-        warn_if_recipe_drifted_with(cfg, repo, revision, content, &super::doctor::PortFiles),
+        warn_if_recipe_drifted_with(
+            cfg,
+            repo,
+            revision,
+            content,
+            &super::doctor::PortFiles::new(),
+        ),
     )
     .await;
 }
@@ -867,6 +879,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             .map(|c| c.builder.sdk.clone())
             .unwrap_or_default(),
         Git::default(),
+    )
+    .proxy_port(
+        cfg.as_ref()
+            .map(|c| &c.egress)
+            .unwrap_or(&hgl_ai_config::network::DEFAULTS.egress)
+            .proxy_port,
     );
     let meta = Meta {
         builder_job: false,
@@ -1791,7 +1809,10 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
     if cfg.builder.local && Platform::current() == Some(platform) {
         let root = cfg.work_root()?.join("builder");
         return Ok((
-            Arc::new(Local::new(root, cfg.builder.sdk.clone(), Git::default())),
+            Arc::new(
+                Local::new(root, cfg.builder.sdk.clone(), Git::default())
+                    .proxy_port(cfg.egress.proxy_port),
+            ),
             cfg.host.clone(),
         ));
     }
@@ -1920,12 +1941,35 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 None => print!("{}", s.text),
             }
         }
-        RecipeCmd::Import { file, repo, review } => {
+        RecipeCmd::Import {
+            file,
+            repo,
+            review,
+            allow_missing,
+        } => {
             let text = read_bounded(
                 std::fs::File::open(&file).with_context(|| format!("{}", file.display()))?,
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
+            let missing = if review {
+                Vec::new()
+            } else {
+                let proposed = Recipe::parse(&text)?;
+                let missing = preflight::missing_tools(
+                    &proposed,
+                    &bus.builders().await?,
+                    chrono::Utc::now().timestamp(),
+                );
+                if !missing.is_empty() && !allow_missing {
+                    bail!(
+                        "recipe {} was not activated; missing builder tools:\n{}\ninstall the missing tools or rerun with --allow-missing",
+                        proposed.repo,
+                        preflight::diagnostics(&missing)
+                    );
+                }
+                missing
+            };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
                 Some(review_importer()?)
@@ -1934,6 +1978,12 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             let (repo, rev) =
                 store::recipe_import(&bus, &text, repo.as_deref(), importer.as_ref()).await?;
+            if !missing.is_empty() {
+                eprintln!(
+                    "hgl-ai: warning: activated with --allow-missing despite:\n{}",
+                    preflight::diagnostics(&missing)
+                );
+            }
             let kind = if review { "review-recipe" } else { "recipe" };
             println!("{kind}.{repo} revision {rev}");
         }
@@ -1991,13 +2041,15 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
         RecipeCmd::Activate {
             source_repo,
             merge_sha,
+            allow_missing,
         } => {
-            let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+            let source_cfg = super::doctor::recipe_source_config()?;
+            let source_cfg = source_cfg.as_ref().unwrap_or(&cfg);
             anyhow::ensure!(
-                settings.repos.contains(&source_repo),
+                source_cfg.github.repos.contains(&source_repo),
                 "expected a configured repository: {source_repo}"
             );
-            let gh = super::gh::repo_gh(&cfg, &settings, &source_repo, GhLaunch::Unattended)?;
+            let (settings, gh) = super::doctor::recipe_source_client(source_cfg, &source_repo)?;
             let forge = hgl_ai_gh::forge::for_repo(&gh, &settings, &source_repo)
                 .map_err(super::gh::lift)?;
             let report = hgl_ai_gh::repo_config::activate_recipes(
@@ -2006,9 +2058,16 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 &bus,
                 &source_repo,
                 &merge_sha,
+                allow_missing,
             )
             .await
             .map_err(super::gh::lift)?;
+            if !report.missing_tools.is_empty() {
+                eprintln!(
+                    "hgl-ai: warning: activated with --allow-missing despite:\n{}",
+                    preflight::diagnostics(&report.missing_tools)
+                );
+            }
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else if report.imported.is_empty() {
@@ -2087,15 +2146,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 return Ok(EXIT_OK);
             }
             let mut results = Vec::with_capacity(active.len());
+            let sources = super::doctor::PortFiles::new();
             for item in &active {
-                results.push(
-                    hgl_ai_install::doctor::check_active_recipe(
-                        &cfg,
-                        item,
-                        &super::doctor::PortFiles,
-                    )
-                    .await,
-                );
+                results
+                    .push(hgl_ai_install::doctor::check_active_recipe(&cfg, item, &sources).await);
             }
             let all_ok = results
                 .iter()
@@ -2512,12 +2566,14 @@ mod tests {
                         Ok(MainBlob {
                             head: "1111111122222222333333334444444455555555".into(),
                             content: Some(b"repo = 'alpha'\n".to_vec()),
+                            forge: None,
                         })
                     }),
                     Mode::Drift => Box::pin(async {
                         Ok(MainBlob {
                             head: "1111111122222222333333334444444455555555".into(),
                             content: Some(b"repo = 'alpha'\n# changed\n".to_vec()),
+                            forge: None,
                         })
                     }),
                     Mode::Error => Box::pin(async { Err("secret-in-reply".into()) }),

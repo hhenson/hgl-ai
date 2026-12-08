@@ -223,8 +223,11 @@ fn role_check(
         Cmd::new(exe)
     } else {
         Cmd::new("sudo").args(["-n", "-H", "-u", user, "--", exe])
+    };
+    if let Some(path) = job_environment(job, "environment = {", "HGL_AI_CONFIG") {
+        cmd = cmd.args(["--config", &path]);
     }
-    .args(["seatbelt-probe", role, &console.to_string()]);
+    cmd = cmd.args(["seatbelt-probe", role, &console.to_string()]);
     // Steps get the running job's effective PATH, which only `launchctl print` of the
     // loaded job shows: its `environment`, else launchd's `default environment`. Not
     // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Filter
@@ -541,7 +544,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
         let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
-                   environment = {\nPATH => /opt/homebrew/bin:/usr/bin\n}";
+                   environment = {\nPATH => /opt/homebrew/bin:/usr/bin\nHGL_AI_CONFIG => /role/net.toml\n}";
         let verified = "Seatbelt fetch verified";
         for (out, level) in [
             (verified.to_owned(), Level::Ok),
@@ -565,6 +568,8 @@ mod tests {
                         "agents",
                         "--",
                         "/bin/hgl-ai",
+                        "--config",
+                        "/role/net.toml",
                         "seatbelt-probe",
                         "fetch",
                         "501",

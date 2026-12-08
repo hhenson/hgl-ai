@@ -1387,6 +1387,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1663,7 +1664,9 @@ dependencies = [
 name = "hgl-ai-seatbelt"
 version = "2026.12.6"
 dependencies = [
+ "async-nats",
  "hex",
+ "hgl-ai-config",
  "libc",
  "rustc-stable-hash",
  "rustix",

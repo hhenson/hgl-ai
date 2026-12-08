@@ -85,6 +85,9 @@ The server user's step of `server install`:
    nats-server` where Homebrew exists and the install is `--same-user`, else the
    pinned release, checksum verified, into `<data_dir>/bin`). In a system install it
    uses the one chosen for the unit, downloading only the pinned release.
+   `--artifact-lock FILE` selects the NATS version, platform SHA-256 and source
+   profile for a download. Both files must be readable by the server user.
+   Reinstalls reuse `server.artifact_lock`. The default is bundled with the binary.
 2. Makes the hub users (below): `<host>-admin`, `<host>` (this host's client,
    in `hub.token_file`), `<host>-coord`, `console` and `viewer`, keeping existing
    keys, and writes `<data_dir>/nats.conf` (mode 0600: listen address, JetStream
@@ -1579,35 +1582,35 @@ real Git (its credential helper is written, not run).
 
 ## Console (hub host)
 
+The [installation network profile](../crates/config/examples/install-network.toml)
+lists the defaults. On macOS the seat profile uses the port in `hub.url`.
+Builder steps deny the local `egress.proxy_port`. Doctor uses
+`egress.registry_probe_host` for the fetch reachability check on TCP 443.
+The registry name selects the probe destination and grants no access.
+
 The console (docs/owner.md) serves the owner over HTTPS at a stable name, as its
 own hub user `console`.
 
-1. **Name and TLS.** Pick the name, for example the hub's tailnet name
-   `hub.example.ts.net`. Either a local TLS proxy in front of plain HTTP on loopback:
+1. **Name and TLS.** Set `console.url` to the public HTTPS origin, including its
+   port if needed. `console.listen` selects the backend. Plain HTTP requires a
+   loopback address. For direct TLS, set `tls_cert` and `tls_key` on the console.
+
+   The telemetry page connects to `console.websocket_path` on that same origin.
+   With hub-user authentication, the installer renders a loopback-only WebSocket
+   listener on `server.websocket_port` and allows the console's origin. The native
+   NATS listener uses `server.listen` and `server.port`. For example:
 
    ```sh
-   hgl-ai server install --console-url https://hub.example.ts.net \
-       --console-user "owner@example.com=This Dude"
-   tailscale serve --bg --https=443 http://127.0.0.1:8443
+   hgl-ai server install --console-url https://console.example.test:9443 \\
+       --console-listen '[::1]:9080' --websocket-port 5123 \\
+       --websocket-path /telemetry/view --console-user "owner@example.test=Owner"
    ```
 
-   or the console's own certificate (`tailscale cert hub.example.ts.net`, or any CA),
-   with `listen` on the tailnet address and `tls_cert`, `tls_key` in `[console]`.
-   Never listen on `0.0.0.0` or a public interface.
-
-   The telemetry page reads the hub through its WebSocket listener, which `server
-   install` turns on with the console (hub users only): `[server] websocket_port`
-   (4223), on loopback, plain, taking only pages of the console's URL
-   (`allowed_origins`). The proxy serves it on the console's origin, so the page
-   stays same-origin; `server install` prints the step and does not run it:
-
-   ```sh
-   tailscale serve --bg --https=443 --set-path /nats http://127.0.0.1:4223
-   ```
-
-   The page reads as hub user `viewer`, whose credential `server install` writes and
-   names in `[console] viewer_credential`. A system install (`--server-user`) prints
-   the same step, with `--print-root-steps` as a comment.
+   Run the proxy commands printed by the installer. A fresh root install shows
+   them in the printed plan. On reinstall the server-account step prints them
+   after reading its private configuration.
+   The page reads as hub user `viewer`, whose credential the installer records
+   in `console.viewer_credential`.
 2. **Users.** `[console] users`, one entry per person, keyed by email:
 
    ```toml
