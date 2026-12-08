@@ -879,6 +879,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             .map(|c| c.builder.sdk.clone())
             .unwrap_or_default(),
         Git::default(),
+    )
+    .proxy_port(
+        cfg.as_ref()
+            .map(|c| &c.egress)
+            .unwrap_or(&hgl_ai_config::network::DEFAULTS.egress)
+            .proxy_port,
     );
     let meta = Meta {
         builder_job: false,
@@ -1803,7 +1809,10 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
     if cfg.builder.local && Platform::current() == Some(platform) {
         let root = cfg.work_root()?.join("builder");
         return Ok((
-            Arc::new(Local::new(root, cfg.builder.sdk.clone(), Git::default())),
+            Arc::new(
+                Local::new(root, cfg.builder.sdk.clone(), Git::default())
+                    .proxy_port(cfg.egress.proxy_port),
+            ),
             cfg.host.clone(),
         ));
     }

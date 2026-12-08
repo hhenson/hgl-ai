@@ -18,14 +18,21 @@ const TOKEN_PROMPT: &str = "GitHub token for the coordinator (Enter keeps the cu
 const CONFIRM: &str = "Run it? [y/N] ";
 const SERVER_USER: &str = "hgl-ai-pty-test";
 
-/// Records `tty|notty ARGS` per call; `-u U cat F` prints a credential, `-u U sh ...`
-/// (the writers) runs as this user, the rest only succeeds.
+/// Record each call, return the server-account step's network report when requested,
+/// print the fixture credential for `cat`, and run the writers as this user.
 const SUDO: &str = r#"#!/bin/sh
 if [ -t 0 ]; then t=tty; else t=notty; fi
 printf '%s %s\n' "$t" "$*" >>"$SUDO_LOG"
 if [ "$1" = -u ]; then
   shift 2
   case "$1" in
+    env)
+      for arg; do
+        if [ "$arg" = --report-network ]; then
+          printf '%s\n' "$SUDO_INSTALL_NETWORK"
+          exit 0
+        fi
+      done ;;
     cat) printf 'seat-credential\n'; exit 0 ;;
     sh) exec "$@" ;;
   esac
@@ -76,13 +83,23 @@ impl Fixture {
     fn install(&self, keys: &str) -> (std::process::ExitStatus, String, bool) {
         let _ = std::fs::remove_file(self.root.join("sudo.log"));
         let (master, slave) = openpty();
-        let port = self.hub.local_addr().unwrap().port();
+        let addr = self.hub.local_addr().unwrap();
+        let network = hgl_ai_install::system::InstalledNetwork {
+            listen: addr.ip().to_string(),
+            port: addr.port(),
+            console_url: None,
+        };
         let fd = |f: &OwnedFd| Stdio::from(f.try_clone().unwrap());
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
         cmd.args(["server", "install", "--server-user", SERVER_USER])
             .arg("--server-home")
             .arg(self.root.join("srv"))
-            .args(["--listen", "127.0.0.1", "--port", &port.to_string()])
+            .args([
+                "--listen",
+                &network.listen,
+                "--port",
+                &network.port.to_string(),
+            ])
             .args(["--host", "ptyhost"])
             .env_clear()
             .env("HOME", self.root.join("home"))
@@ -95,6 +112,10 @@ impl Fixture {
                 format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
             )
             .env("SUDO_LOG", self.root.join("sudo.log"))
+            .env(
+                "SUDO_INSTALL_NETWORK",
+                serde_json::to_string(&network).unwrap(),
+            )
             .env("TERM", "dumb")
             .stdin(fd(&slave))
             .stdout(fd(&slave))

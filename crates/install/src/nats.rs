@@ -32,7 +32,7 @@ pub enum Auth<'a> {
 }
 
 /// The hub's WebSocket listener, for the console's page (docs/owner.md §3): loopback,
-/// plain (the TLS proxy in front of the console serves it at `<console url>/nats`), and
+/// plain (the TLS proxy serves it at the configured console route), and
 /// only for pages of the console's origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Websocket {
@@ -46,9 +46,12 @@ pub fn websocket_of(cfg: &hgl_ai_config::Config) -> Option<Websocket> {
     let srv = cfg.server.as_ref()?;
     let console = cfg.console.as_ref()?;
     let port = srv.websocket_port?;
-    (srv.auth == hgl_ai_config::HubAuth::Users).then(|| Websocket {
+    if srv.auth != hgl_ai_config::HubAuth::Users {
+        return None;
+    }
+    Some(Websocket {
         port,
-        origins: vec![console.url.trim_end_matches('/').to_string()],
+        origins: vec![console.public_origin().ok()?.origin().ascii_serialization()],
     })
 }
 
@@ -87,12 +90,18 @@ pub fn render_conf_ws(
     )
 }
 
+/// The cleartext backend is reachable only through loopback.
+pub(crate) fn websocket_listen(port: u16) -> std::net::SocketAddr {
+    (std::net::Ipv4Addr::LOCALHOST, port).into()
+}
+
 fn render_websocket(w: &Websocket) -> String {
     let origins: Vec<String> = w.origins.iter().map(|o| conf_str(o)).collect();
     format!(
-        "# The console's page, through the TLS proxy at <console url>/nats.\n\
-         websocket {{\n  host: \"127.0.0.1\"\n  port: {}\n  no_tls: true\n  \
+        "# The console's page, through the local TLS proxy.\n\
+         websocket {{\n  host: \"{}\"\n  port: {}\n  no_tls: true\n  \
          allowed_origins: [{}]\n}}\n\n",
+        websocket_listen(w.port).ip(),
         w.port,
         origins.join(", ")
     )

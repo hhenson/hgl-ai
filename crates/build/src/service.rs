@@ -2447,6 +2447,7 @@ where
                     cfg.builder.sdk.clone(),
                     hgl_ai_tree::Git::default(),
                 )
+                .proxy_port(cfg.egress.proxy_port)
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
                 .rust(cfg.builder.rust)

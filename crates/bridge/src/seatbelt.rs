@@ -114,17 +114,11 @@ fn profile(
             .unwrap_or_else(|| home.join(default))
     });
     std::fs::create_dir_all(&state)?;
-    let port = cfg
-        .hub
-        .url
-        .parse::<async_nats::ServerAddr>()
-        .map_err(|_| io::Error::other("invalid seat hub address"))?
-        .port();
     let cache = home.join(".cache/hgl-ai/seatbelt-seat");
     std::fs::create_dir_all(&cache)?;
     let mut run = Launch::new(
         Role::Seat,
-        Network::Seat(port),
+        Network::seat(&cfg.hub)?,
         Mode::MultiUser,
         work,
         &cache,
