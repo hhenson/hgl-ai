@@ -639,7 +639,7 @@ describe("builders and seat waiting telemetry", () => {
         queued: [],
       },
     });
-    // Live HGL_BUILD watch advances the running build from step 1 to step 9 without waiting on the snapshot poll.
+    // Live progress supersedes the snapshot; a later step has already finished.
     s.put("HGL_BUILD", "run.20261128-171823-a2aad9", JSON.stringify({
       v: 1,
       id: "20261128-171823-a2aad9",
@@ -654,6 +654,8 @@ describe("builders and seat waiting telemetry", () => {
       steps: [
         ...Array.from({ length: 8 }, (_, i) => ({ name: `s${i + 1}`, status: "pass" })),
         { name: "test", status: "running" },
+        { name: "lint", status: "running" },
+        { name: "docs", status: "pass" },
       ],
     }));
     // Legacy running build without issue or total_steps, matched via # car job id.
@@ -692,7 +694,7 @@ describe("builders and seat waiting telemetry", () => {
         url: "https://forge.example/o/alpha/issues/1389",
         head_short: "abcdef12",
         head_url: "https://forge.example/o/alpha/commit/abcdef1234567890",
-        step_text: "test 9/59",
+        step_text: "test +1 9/59",
         started_at: "20261128T095500Z",
         requester: "w20",
         status: "running",
