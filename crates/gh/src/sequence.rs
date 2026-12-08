@@ -393,21 +393,18 @@ impl<F: Forge> TaskSequence<'_, F> {
             sequence.completed.push(proof);
         }
         match self.reconcile(&binding, &pull, &log) {
-            Observation::Open => (),
             Observation::Confirmed(_)
-                if next
-                    || sequence
+                if !next
+                    && sequence
                         .binding
                         .as_ref()
-                        .is_none_or(|held| held == &binding) =>
+                        .is_some_and(|held| held != &binding) =>
             {
-                ()
-            }
-            Observation::Confirmed(_) => {
                 return Err(invalid(
                     "refresh a bound head while its pull request is open",
                 ));
             }
+            Observation::Open | Observation::Confirmed(_) => {}
             Observation::Unconfirmed { reason } => return Err(invalid(reason)),
         }
         if sequence.completed.len() + 1 < sequence.plan.items.len() {
