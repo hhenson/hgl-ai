@@ -53,15 +53,27 @@ ports_mirrors = ["https://apt.example/ports"]
                     return subprocess.CompletedProcess(cmd, 1, stderr="nats-server: expected 'nats-server: v0.0.0'")
                 return subprocess.CompletedProcess(cmd, 0)
 
+            def podman_output(cmd, **kwargs):
+                if cmd[:2] == ["podman", "run"]:
+                    commands.append(cmd)
+                    self.assertEqual(kwargs["input"], (HERE / "apt-install.sh").read_text())
+                    return "archive\n"
+                return "sha256:" + "a" * 64
+
             with (patch.object(sys, "argv", ["build.py", "seats", "--artifact-lock", str(lock)]),
                   patch.object(sys, "path", [str(HERE), *sys.path]),
                   patch("platform.machine", return_value="x86_64"),
                   patch("platform.system", return_value="Linux"),
                   patch("subprocess.run", side_effect=podman),
-                  patch("subprocess.check_output", return_value="sha256:" + "a" * 64)):
+                  patch("subprocess.check_output", side_effect=podman_output)):
                 runpy.run_path(str(HERE / "build.py"), run_name="__main__")
-            tools, seats = commands
-            self.assertIn("BASE=base.example/project/os:" + pins["base"], tools)
+            check, tools, seats = commands
+            base = "base.example/project/os:" + pins["base"]
+            self.assertEqual(check[-4:], [base, "-s", "--", "--classify-sources"])
+            self.assertIn("--network=none", check)
+            self.assertIn("APT_ARCHIVE_ORIGINS=original.example/archive", check)
+            self.assertIn("APT_PORTS_ORIGINS=original.example/ports", check)
+            self.assertIn("BASE=" + base, tools)
             self.assertIn("images.example/staging/role-toolchain:amd64", tools)
             self.assertIn("APT_ARCHIVE_MIRRORS=https://apt.example/archive", tools)
             self.assertIn("NATS_SHA256=" + pins["nats_sha256"]["linux-amd64"], tools)
