@@ -99,3 +99,32 @@ edge	gate>coord	18	coord, gate and train stay one crate; the count shows their d
 edge	gate>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>coord	8	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>gate	20	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
+
+# Bridge, roles and seats ratchet (hgl-ai#1022).
+# Initial counts measured at 92a12f82. The scope is production Rust reached from
+# the bridge, roles and seats crate roots. Vendor words in code and strings belong
+# in seats. Role variants and quoted role names, Git commands and runners, and
+# forge commands, imports and lookup calls belong in roles. Ownership follows the
+# top-level module until the owning crate exists. Each count has its own ceiling.
+seat-vendor	crates/bridge/src/adapter.rs	35	agent CLI commands and output parsing
+seat-vendor	crates/bridge/src/adapter/capture.rs	12	agent action capture
+seat-vendor	crates/bridge/src/adapter/kimi.rs	5	Kimi output parsing
+seat-vendor	crates/bridge/src/completion.rs	6	Claude account-aware fallback
+seat-vendor	crates/bridge/src/lib.rs	15	runtime setup and usage source selection
+seat-vendor	crates/bridge/src/precheck/model.rs	17	pre-check model launch and output parsing
+seat-vendor	crates/bridge/src/proc.rs	37	agent environment and launch
+seat-vendor	crates/bridge/src/prompt.rs	1	runtime-specific workspace guidance
+seat-vendor	crates/bridge/src/screen.rs	1	controller inbox model selection
+seat-vendor	crates/bridge/src/screen/runtime.rs	3	controller inbox model launch
+seat-vendor	crates/bridge/src/seatbelt.rs	19	agent sandbox configuration
+seat-vendor	crates/bridge/src/turn.rs	6	agent authentication and exit classification
+seat-vendor	crates/bridge/src/usage.rs	18	runtime usage and account collection
+role-name	crates/bridge/src/completion.rs	4	triage and review follow-up routing
+role-name	crates/bridge/src/prompt.rs	5	role-specific prompt instructions
+role-name	crates/bridge/src/screen.rs	1	controller inbox authorization
+role-name	crates/bridge/src/turn.rs	6	role-specific worktree preparation and prompt inputs
+role-git	crates/bridge/src/note_send.rs	1	local branch and head checks
+role-git	crates/bridge/src/precheck.rs	1	Git runner for pre-check worktrees
+role-git	crates/bridge/src/turn.rs	4	Git runner and repository status checks
+role-forge	crates/bridge/src/service.rs	1	closed issue lookup during cleanup
+role-forge	crates/bridge/src/turn.rs	7	issue title and pull request lookups for worktrees

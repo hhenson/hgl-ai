@@ -3,8 +3,9 @@
 
 Counts in non-test Rust code: files that build an HTTP client, files that read or parse a
 `Link` header, uses of `ForgeProvider::` outside `crates/config` and the provider modules,
-`Gh` bounds outside the forge group, and module edges between the groups of the table the
-baseline carries. The tree must match `ci/structure-baseline.tsv` entry for entry; a
+`Gh` bounds outside the forge group, module edges between the baseline's groups, and
+vendor, role, Git and forge references across the bridge, roles and seats boundaries
+(hgl-ai#1022). The tree must match `ci/structure-baseline.tsv` entry for entry; a
 count's total may not rise above the baseline at the merge base with `main`. The tier-3
 baseline (`crates/config/src/tier3-baseline.txt`) is held to CRATE-6 against that merge
 base: a new entry only follows a moved or split file whose origin had one, and an entry
@@ -26,7 +27,10 @@ import sys
 BASELINE = "ci/structure-baseline.tsv"
 TIER3 = "crates/config/src/tier3-baseline.txt"
 GROUPS = ("forge", "gate", "coord", "train", "release")
-COUNTS = ("http-client", "link-header", "provider-branch", "gh-bound", "edge")
+BRIDGE_COUNTS = ("seat-vendor", "role-name", "role-git", "role-forge")
+BRIDGE_BASELINE = "# Bridge, roles and seats ratchet (hgl-ai#1022)."
+BRIDGE_CRATES = ("crates/bridge/", "crates/roles/", "crates/seats/")
+COUNTS = ("http-client", "link-header", "provider-branch", "gh-bound", "edge", *BRIDGE_COUNTS)
 FILE_COUNTS = ("http-client", "link-header")
 KINDS = ("group", *COUNTS)
 # The provider modules and `config` may name the provider (CRATE-1).
@@ -67,6 +71,22 @@ TEST_UTIL_ATTR = re.compile(
 )
 MODULE_PATH = re.compile(r"\b(crate|super|self)\b((?:\s*::\s*super\b)*)\s*::\s*")
 IDENT = re.compile(r"[A-Za-z_]\w*")
+
+# Underscores and hyphens delimit vendor names in identifiers, env keys and literals.
+SEAT_VENDOR = re.compile(
+    r"(?i)(?<![a-z0-9])(?:agy|antigravity|anthropic|claude|codex|gemini|gpt|kimi|openai)(?![a-z0-9])"
+)
+ROLE_VARIANT = re.compile(r"\b(?:Architect|Controller|Implementor|Reviewer|Triage)\b")
+ROLE_LITERAL = re.compile(r'"(?:architect|controller|implementor|reviewer|triage)"')
+GIT_CALL = re.compile(
+    r'\bCommand\s*::\s*new\s*\(\s*"git"|\bGit\s*::\s*\w+\s*\('
+    r'|\.\s*git\s*\(|\bgit\s*(?:\.\s*run\s*)?\('
+)
+FORGE_CALL = re.compile(
+    r'\bCommand\s*::\s*new\s*\(\s*"(?:forge|gh)"|\bhgl_ai_(?:forge|gh)\b'
+    r'|\.\s*(?:branch_merged|issue_title|open_branch_head|task_branch_head|task_pr)\s*\('
+    r'|\b(?:closed\s*\.\s*is_closed|forge\s*\.\s*\w+|gh\s*\.\s*(?:api|run))\s*\('
+)
 
 _spec = importlib.util.spec_from_file_location(
     "deployment_literals", Path(__file__).with_name("check-deployment-literals.py")
@@ -214,7 +234,7 @@ def module_dir(path: str) -> str:
     return str(pure.with_suffix(""))
 
 
-def production_files(root: Path, files: list[str]) -> dict[str, tuple[str, str]]:
+def production_files(root: Path, files: list[str], revision: str | None = None) -> dict[str, tuple[str, str]]:
     """Each Rust file reached from a crate root through declarations outside test code,
     with its comment-free text and its code text, both with test-only items masked."""
     present = set(files)
@@ -228,8 +248,10 @@ def production_files(root: Path, files: list[str]) -> dict[str, tuple[str, str]]
         path = pending.pop()
         if path in reached or path not in present:
             continue
-        data = (root / path).read_bytes()
-        text = mask_rust_tests(data.decode("utf-8", errors="replace"))
+        data = git(root, "show", f"{revision}:{path}").stdout if revision else (
+            (root / path).read_bytes().decode("utf-8", errors="replace")
+        )
+        text = mask_rust_tests(data)
         no_comments, code = strip_comments(text)
         reached[path] = (no_comments, code)
         base = module_dir(path)
@@ -324,6 +346,33 @@ def group_key(groups: dict[str, str], path: str) -> str | None:
     return resolve(groups, crate, module_of(path)) if crate else None
 
 
+def bridge_matches(path: str, no_comments: str, code: str) -> dict[str, list[re.Match]]:
+    if not path.startswith(BRIDGE_CRATES):
+        return {}
+    owner = PurePosixPath(path).parts[1]
+    if owner == "bridge":
+        owner = next(iter(module_of(path)), owner)
+    matches = {}
+    if owner != "seats":
+        matches["seat-vendor"] = list(SEAT_VENDOR.finditer(no_comments))
+    if owner != "roles":
+        matches["role-name"] = sorted(
+            [*ROLE_VARIANT.finditer(code), *ROLE_LITERAL.finditer(no_comments)], key=re.Match.start
+        )
+        matches["role-git"] = list(GIT_CALL.finditer(no_comments))
+        matches["role-forge"] = list(FORGE_CALL.finditer(no_comments))
+    return matches
+
+
+def seed_bridge_counts(root: Path, commit: str, base: Baseline) -> None:
+    """Measure the first bridge ratchet against the source at its pre-ratchet merge base."""
+    files = git(root, "ls-tree", "-r", "--name-only", "-z", commit, "--", *BRIDGE_CRATES).stdout
+    for path, (no_comments, code) in production_files(root, files.split("\0"), commit).items():
+        for kind, matches in bridge_matches(path, no_comments, code).items():
+            if matches:
+                base.counts[kind][path] = len(matches)
+
+
 def scan(root: Path, groups: dict[str, str]) -> Scan:
     result = Scan()
     files = tracked(root)
@@ -344,6 +393,8 @@ def scan(root: Path, groups: dict[str, str]) -> Scan:
         source = group_key(groups, path)
         if not path.startswith(FORGE_CRATE) and (source is None or groups[source] != "forge"):
             count("gh-bound", path, list(GH_BOUND.finditer(code)), code)
+        for kind, matches in bridge_matches(path, no_comments, code).items():
+            count(kind, path, matches, no_comments)
         crate = crate_of(path)
         if crate not in grouped_crates or not module_of(path):
             continue
@@ -507,7 +558,8 @@ def moved_entries(root: Path, base_commit: str, base: Baseline | None, current: 
 
 def check(root: Path, base_ref: str | None) -> tuple[list[str], list[str], Baseline, Scan]:
     path = root / BASELINE
-    current = parse_baseline(path.read_text() if path.exists() else "")
+    current_text = path.read_text() if path.exists() else ""
+    current = parse_baseline(current_text)
     found_base = merge_base(root, base_ref)
     if found_base is None:
         raise LookupError(
@@ -518,12 +570,22 @@ def check(root: Path, base_ref: str | None) -> tuple[list[str], list[str], Basel
     base = parse_baseline(base_text, f"{commit[:12]}:{BASELINE}") if base_text is not None else None
     found = scan(root, current.groups)
     errors = compare(current, found)
-    if base is None and at(root, ref, BASELINE) is not None:
+    if BRIDGE_BASELINE not in current_text.splitlines():
+        errors.append(f"{BASELINE}: missing bridge ratchet header")
+    target_text = at(root, ref, BASELINE)
+    if base is None and target_text is not None:
         # Only the change that adds the ratchet is judged on the baseline it carries.
         errors.append(
             f"{BASELINE}: the merge base {commit[:12]} predates the ratchet but {ref} has it; "
             f"update the branch onto {ref}"
         )
+    if base is not None and BRIDGE_BASELINE not in base_text.splitlines():
+        if target_text is not None and BRIDGE_BASELINE in target_text.splitlines():
+            errors.append(
+                f"{BASELINE}: the merge base {commit[:12]} predates the bridge ratchet but {ref} has it; "
+                f"update the branch onto {ref}"
+            )
+        seed_bridge_counts(root, commit, base)
     rise, changes = judge(current, base, found)
     errors.extend(rise)
     changes.extend(moved_entries(root, commit, base, current))
