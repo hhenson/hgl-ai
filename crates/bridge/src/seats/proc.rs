@@ -277,7 +277,7 @@ pub async fn run_agent(
         if !matches!(launch, AgentLaunch::Seat(_)) {
             return not_started(Ended::CannotStart("Kimi requires a seat launch".into()));
         }
-        if let Err(why) = crate::adapter::kimi::check_prompt(&spec.input) {
+        if let Err(why) = super::adapter::kimi::check_prompt(&spec.input) {
             return not_started(Ended::CannotStart(why.into()));
         }
     }
@@ -521,7 +521,7 @@ async fn run_with_env(
         Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
     };
     if kimi {
-        let prompt_arg = crate::adapter::kimi::PROMPT_ARG;
+        let prompt_arg = super::adapter::kimi::PROMPT_ARG;
         let script = if lock.is_some() {
             format!("exec 9<&0; {prompt_arg}")
         } else {
@@ -777,7 +777,7 @@ pub(crate) fn missing_runtime(program: &std::path::Path) -> Option<String> {
     missing_program(&CmdSpec {
         program: program.to_path_buf(),
         args: Vec::new(),
-        env: crate::adapter::turn_path()
+        env: super::adapter::turn_path()
             .map(|path| vec![("PATH".into(), path)])
             .unwrap_or_default(),
         isolated: false,
@@ -1522,7 +1522,7 @@ mod tests {
                 .args([
                     "--ignored",
                     "--exact",
-                    "proc::tests::the_portable_listing_finds_a_group_and_a_lock_holder",
+                    "seats::proc::tests::the_portable_listing_finds_a_group_and_a_lock_holder",
                 ])
                 .env("HGL_TEST_RESTRICTED_PATH", "1")
                 .env("PATH", "/usr/bin:/bin")

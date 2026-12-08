@@ -8,7 +8,6 @@ crates/bridge/fixtures/claude-quota.synthetic.jsonl
 crates/bridge/fixtures/codex-crash.synthetic.jsonl
 crates/bridge/fixtures/codex-ok.jsonl
 crates/bridge/fixtures/codex-quota.synthetic.jsonl
-crates/bridge/src/adapter.rs
 crates/bridge/src/bus.rs
 crates/bridge/src/cleanup.rs
 crates/bridge/src/completion.rs
@@ -19,9 +18,10 @@ crates/bridge/src/fake.rs
 crates/bridge/src/holder.rs
 crates/bridge/src/lib.rs
 crates/bridge/src/lock.rs
-crates/bridge/src/proc.rs
 crates/bridge/src/prompt.rs
 crates/bridge/src/seat_lease.rs
+crates/bridge/src/seats/adapter.rs
+crates/bridge/src/seats/proc.rs
 crates/bridge/src/service.rs
 crates/bridge/src/tests.rs
 crates/bridge/src/tests/class.rs
