@@ -75,3 +75,5 @@ crates/release/src/release_back/tests/promote/version.rs	crates/gh/src/release_b
 crates/release/src/release_back/tests/public.rs	crates/gh/src/release_back/tests/public.rs
 crates/release/src/release_back/version.rs	crates/gh/src/release_back/version.rs
 crates/release/src/tap.rs	crates/gh/src/tap.rs
+crates/watchers/src/host_disk.rs	crates/bridge/src/disk_alert.rs
+crates/watchers/src/host_disk.rs	crates/bridge/src/service.rs
