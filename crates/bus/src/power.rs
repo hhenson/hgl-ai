@@ -8,7 +8,7 @@ use serde::Deserialize;
 #[serde(rename_all = "snake_case")]
 pub enum ServiceRecord {
     Bridge(HostRecord),
-    Builder(BuilderRecord),
+    Builder(Box<BuilderRecord>),
 }
 
 impl ServiceRecord {
@@ -31,11 +31,14 @@ impl ServiceRecord {
             }
             Self::Builder(b) => {
                 b.reason = b.reason.as_deref().map(|s| single_line(s, 256));
-                b.toolchains = std::mem::take(&mut b.toolchains)
-                    .into_iter()
-                    .take(32)
-                    .map(|(name, version)| (single_line(&name, 64), single_line(&version, 128)))
-                    .collect();
+                // Tool names are preflight keys. Drop a name that would be redacted
+                // so its altered form cannot match a different prerequisite.
+                b.toolchains.retain(|name, version| {
+                    *version = single_line(version, 128);
+                    single_line(name, name.len()) == *name
+                });
+                b.missing_toolchains
+                    .retain(|name| single_line(name, name.len()) == *name);
             }
         }
     }

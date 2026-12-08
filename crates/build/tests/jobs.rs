@@ -473,6 +473,7 @@ run = 'true'
 needs = ['tool:dirname', 'tool:hgl-missing-fixture']
 ";
     let Some(rig) = Rig::start_with(Opts {
+        can_sleep: true,
         toolchains: Some(hgl_ai_config::Builder::default().toolchains),
         // The refresh must happen on activation, before the ordinary reprobe several
         // minutes later. The condition wait below allows many heartbeats.

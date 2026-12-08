@@ -245,7 +245,7 @@ impl Lane {
                 name: lease_key(&self.label),
             })?;
         let next = Presence {
-            member: ServiceRecord::Builder(self.record()),
+            member: ServiceRecord::Builder(Box::new(self.record())),
             claims: vec![claim.clone()],
             grace_secs,
             power: Default::default(),

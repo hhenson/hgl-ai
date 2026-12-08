@@ -243,7 +243,7 @@ impl Bus {
                 continue;
             }
             if let super::power::ServiceRecord::Builder(b) = entry.advertised(now) {
-                records.push(b);
+                records.push(*b);
             }
         }
         let mode = Box::pin(self.state_get("mode")).await?;
