@@ -736,6 +736,8 @@ exit $rc\n"
             let record_json =
                 serde_json::to_string(&record).map_err(|e| format!("encoding record: {e}"))?;
             let grace_ms = GRACE_SECS * 1000;
+            // This PowerShell process is in the job. Keep its kill-on-close handle
+            // until process exit so the host can flush output and return the status.
             let script = format!(
                 "{PS_HIGHEST_FN}{PS_JOB_OBJECT_CS}\
 $odir = {odir_q}\n\
@@ -776,7 +778,6 @@ try {{\n\
     try {{ [IO.File]::Delete($rec) }} catch {{}}\n\
   }}\n\
   try {{ [IO.File]::Delete($part) }} catch {{}}\n\
-  [void][HglJob]::CloseHandle($hJob)\n\
 }}\n\
 exit $rc\n",
                 odir_q = dialect.quote(&format!("{work_dir}/owner")),
@@ -1343,6 +1344,8 @@ mod tests {
         // Named Job Object sets KILL_ON_JOB_CLOSE and never allows breakaway.
         assert!(s.contains("JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000"));
         assert!(!s.contains("BREAKAWAY"));
+        assert!(!s.contains("[HglJob]::CloseHandle($hJob)"));
+        assert!(s.ends_with("exit $rc\n"));
         assert!(s.contains("(New-Object Text.UTF8Encoding $false)"));
         assert!(s.contains(r"Local\\hgl-ai-0123456789abcdef0123456789abcdef"));
 
