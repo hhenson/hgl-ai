@@ -4,7 +4,7 @@
 //! there, so the proxy stages its own binary under `work_dir/bin` and runs it as
 //! `<helper> __remote-helper <op> ...` ([`ARG`]). The hgl-ai binary dispatches [`ARG`]
 //! to [`main`] before it parses its command line; nothing here needs a runtime, a
-//! configuration or the hub. Processes are read through [`hgl_ai_cap::procs`]: `/proc`
+//! configuration or the hub. Processes are read through [`crate::procs`]: `/proc`
 //! on Linux, libproc on macOS.
 //!
 //! - `session PROG ARGS...`: run PROG as the leader of a new session (`sid == pid`). A
@@ -25,8 +25,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::time::{Duration, Instant};
 
-use hgl_ai_cap::container::{NONCE_ENV, valid_nonce};
-use hgl_ai_cap::procs::{self, Process};
+use crate::container::{NONCE_ENV, valid_nonce};
+use crate::procs::{self, Process};
 
 /// The first argument that selects the remote helper in the hgl-ai binary.
 pub const ARG: &str = "__remote-helper";
