@@ -2,6 +2,10 @@
 !containers/
 containers/*
 !containers/apt-install.sh
+!containers/versions.toml
+!examples/
+examples/*
+!examples/artifact-sources.toml
 !Cargo.toml
 !Cargo.lock
 !docs/

@@ -68,6 +68,26 @@ parser = "lines"
 needs = ["tool:python3", "tool:git"]
 
 [[step]]
+name = "timer-loops"
+# The production timer-loop and timer-unit ratchet (design/components/scheduler.md, hgl-ai#1396):
+# no production job loop or timer-unit generator outside the Q3-option-a allowlist beyond the
+# counted baseline.
+run = """
+if [ ! -f ci/check-timer-loops.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']timer-loops["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no timer-loop ratchet in this checkout'
+else
+  python3 -B -m unittest ci/test_timer_loops.py &&
+  python3 -B ci/check-timer-loops.py
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "ci/**", "recipes/**"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "role-image-context"
 # Build from the files admitted by containers/context.ignore, matching Containerfile.toolchain's
 # COPY of that context. This catches compile-time embedded files missing from every role image.
@@ -75,12 +95,12 @@ run = """
 if [ ! -f containers/check_context.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']role-image-context["'"'"']' recipes/hgl-ai.toml; then
   echo 'skipped: no role-image-context check in this checkout'
 else
-  python3 -B -m unittest containers/test_context.py &&
+  python3 -B -m unittest discover -s containers -p 'test_*.py' &&
   python3 -B containers/check_context.py
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "recipes/hgl-ai.toml"]
+paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "recipes/*.toml"]
 memcap_gb = 64
 time = "20m"
 parser = "lines"
@@ -166,10 +186,11 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "cap-stopper-integration"
-# Real child processes: the stopper ends the tree, the group signal reaches a
-# process that left the parent chain, and a signal forwarded before the scope
-# starts ends the run instead of rerunning it under the fallback.
-run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap a_forwarded_signal_before_start_is_not_rerun -- --exact"
+# Real child processes: a time limit sends TERM then KILL, the stopper ends the
+# tree, the group signal reaches a process that left the parent chain, and a
+# signal forwarded before the scope starts ends the run instead of rerunning it
+# under the fallback.
+run = "cargo test -p hgl-ai-cap --locked --features integration-tests --test cap time_limit_terms_then_kills -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap stopper_ends_the_tree -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap the_process_group_reaches_an_orphan -- --exact && cargo test -p hgl-ai-cap --locked --features integration-tests --test cap a_forwarded_signal_before_start_is_not_rerun -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64

@@ -53,7 +53,7 @@ pub struct ServerOpts {
     /// step uses it (downloading the pinned release when it names `<data_dir>/bin`).
     pub nats_server: Option<PathBuf>,
     /// Where the pinned `nats-server` release is downloaded from.
-    pub release_base: String,
+    pub artifact_lock: Option<String>,
     /// How long to wait for the fresh hub to answer.
     pub wait: Duration,
 }
@@ -79,7 +79,7 @@ impl Default for ServerOpts {
             units: hgl_ai_config::Units::User,
             github_token_file: None,
             nats_server: None,
-            release_base: nats::RELEASE_BASE.into(),
+            artifact_lock: None,
             wait: Duration::from_secs(HUB_WAIT_SECS),
         }
     }
@@ -212,7 +212,19 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     if let Some(h) = &o.host {
         cfg.host = h.clone();
     }
+    let fresh_server = cfg.server.is_none();
     let mut srv = cfg.server.clone().unwrap_or_default();
+    if let Some(path) = &o.artifact_lock {
+        srv.artifact_lock = Some(env.contract(&absolute(env.expand(path))));
+    }
+    let path = srv
+        .artifact_lock
+        .as_deref()
+        .map(|p| env.config_dir().join(env.expand(p)));
+    let artifacts = nats::Artifacts::load(sys, path.as_deref())?;
+    if fresh_server || o.artifact_lock.is_some() {
+        srv.nats_version = artifacts.version().to_owned();
+    }
     if let Some(l) = &o.listen {
         srv.listen = l.clone();
     }
@@ -280,15 +292,15 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     let token_path = env.expand(&cfg.hub.token_file);
 
     let (nats_bin, src) = match &o.nats_server {
-        Some(p) => nats::ensure_chosen(sys, &data_dir, &srv.nats_version, &o.release_base, p)?,
-        None => {
-            nats::ensure_server_with(sys, &data_dir, &srv.nats_version, &o.release_base, o.brew)?
-        }
+        Some(p) => nats::ensure_chosen(sys, &data_dir, &srv.nats_version, &artifacts, p)?,
+        None => nats::ensure_server_with(sys, &data_dir, &srv.nats_version, &artifacts, o.brew)?,
     };
     let how = match src {
         NatsSource::Path => "on PATH".to_string(),
         NatsSource::Brew => "Homebrew".to_string(),
-        NatsSource::Release => format!("release {}, checksum verified", srv.nats_version),
+        NatsSource::Release(url, sha256) => {
+            format!("release {} from {url}, SHA-256 {sha256}", srv.nats_version)
+        }
     };
     sys.say(&format!("nats-server: {} ({how})", nats_bin.display()));
 
@@ -942,6 +954,8 @@ pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
         remove_tree(sys, &store)?;
         let ours = data_dir.join("bin/nats-server");
         sys.remove_file(&ours).map_err(io_at(&ours))?;
+        let receipt = ours.with_extension("sha256");
+        sys.remove_file(&receipt).map_err(io_at(&receipt))?;
         let reg = users::registry_path(&data_dir);
         sys.remove_file(&reg).map_err(io_at(&reg))?;
         let creds = env.config_dir().join("hub-users");

@@ -7,6 +7,7 @@ use std::time::Duration;
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 use serde::{Deserialize, Serialize};
 
+pub mod artifact;
 pub mod builder;
 pub mod console;
 pub mod fleet;
@@ -954,6 +955,9 @@ pub struct Server {
     pub port: u16,
     pub store_dir: String,
     pub nats_version: String,
+    /// Version lock used for pinned installer downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_lock: Option<String>,
     /// How clients authenticate. A configuration from before hub users is `token`.
     #[serde(default = "HubAuth::legacy")]
     pub auth: HubAuth,
@@ -990,7 +994,8 @@ impl Default for Server {
             listen: "127.0.0.1".into(),
             port: 4222,
             store_dir: "~/.local/share/hgl-ai/nats".into(),
-            nats_version: "2.15.3".into(),
+            nats_version: artifact::BUNDLED_LOCK.nats.clone(),
+            artifact_lock: None,
             auth: HubAuth::Users,
             units: Units::User,
             websocket_port: None,

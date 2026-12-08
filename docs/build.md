@@ -158,7 +158,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with the lander or admin hub credential can invoke the same commit-scoped activation
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
-  explicitly with `hgl-ai build recipe import FILE`. `hgl-ai build recipe check [REPO] [--json]`
+  explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
+  applicable step's `tool:` needs against every live builder's reported toolchains and name
+  each missing tool, builder, step and platform install command (`apt`, `brew` or `choco`).
+  Retired, stale awake and power-expired records do not block; sleeping lanes within grace
+  still count.
+  Every changed pending recipe is checked before the first write. They refuse on a gap;
+  the explicit `--allow-missing` override activates with a warning. Confirming identical active
+  bytes does not re-gate a landing retry after that override. Review imports do not activate and
+  need no override. `builder list` and `doctor`
+  report tools missing for active recipes per builder. `hgl-ai build recipe check [REPO] [--json]`
   compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
   port (exiting `0` when all match and `1` on drift or missing files, naming the `main`
   commit SHA); active-hub `hgl-ai build run` invocations also run a best-effort fail-open
@@ -1347,7 +1356,16 @@ as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
-Its per-architecture apt plans lock every package and version selected for each
+Pass `--artifact-lock FILE` to the build to select another lock. Its
+`artifact_sources` path is relative to the lock and names the NATS URL template,
+Ubuntu source families and mirrors, base repository, agent archive origin and
+local image tag prefix. Copy both files to change a mirror and retain the digests.
+CI selects the same NATS inputs with the `ARTIFACT_LOCK` repository variable.
+Source URLs are credential-free and appear in build output.
+The Linux deps recipe selects the uv URL and SHA-256 for the host architecture
+from the step environment.
+
+The per-architecture apt plans lock every package and version selected for each
 install stage, including transitive dependencies. APT verifies package sources
 with Ubuntu archive keys. A snapshot probe retries with backoff before bounded
 attempts against Azure, archive and ports mirrors. Mirrors may have different

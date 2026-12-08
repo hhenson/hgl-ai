@@ -16,6 +16,7 @@ pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
         doctor::run_with(&sys, &BusHub, Some(&PortFiles::new())).await
     };
     if !podman {
+        checks.extend(builder_tool_preflight(ctx).await);
         checks.extend(release_preflight(ctx).await);
     }
     if ctx.json {
@@ -30,6 +31,58 @@ pub async fn run(ctx: &Ctx, podman: bool) -> anyhow::Result<i32> {
     } else {
         EXIT_OK
     })
+}
+
+/// Every live builder's reported tools against every step of every active recipe.
+async fn builder_tool_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
+    let Ok(cfg) = ctx.load_config() else {
+        return Vec::new();
+    };
+    let bus = if cfg.seats.is_empty()
+        && cfg.server.is_none()
+        && let Some(path) = cfg.builder.credential.as_deref()
+    {
+        let Ok(path) = hgl_ai_config::expand(path) else {
+            return Vec::new();
+        };
+        let Ok(credential) = hgl_ai_bus::read_credential(&path) else {
+            return Vec::new();
+        };
+        hgl_ai_bus::Bus::connect_configured(&cfg, credential).await
+    } else {
+        hgl_ai_bus::Bus::connect(&cfg).await
+    };
+    let Ok(bus) = bus else {
+        return Vec::new();
+    };
+    match hgl_ai_build::preflight::active_tool_gaps(&bus).await {
+        Ok(gaps) => gaps
+            .into_iter()
+            .map(|gap| {
+                let fix = gap
+                    .missing
+                    .iter()
+                    .map(|tool| tool.install.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                doctor::Check::fail(
+                    format!("builder {} recipe {} tools", gap.builder, gap.repo),
+                    format!(
+                        "missing tools for active recipe {}",
+                        hgl_ai_build::preflight::detail(&gap)
+                    ),
+                    fix,
+                )
+            })
+            .collect(),
+        Err(_) => vec![doctor::Check::warn(
+            "builder recipe tools",
+            "cannot compare active recipes with live builder tools",
+            "check hub access and the active recipes, then rerun doctor",
+        )],
+    }
 }
 
 /// Release preflight (hgl-ai#1198): for every configured GitHub repository whose
