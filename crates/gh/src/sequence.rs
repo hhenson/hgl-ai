@@ -1,18 +1,21 @@
 //! Ordered items attached to an existing task. Observation reads Forge and the landing log.
 
+mod dispatch;
 mod evidence;
 
 use std::collections::BTreeSet;
 
+use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, BusError, StateEntry};
-use hgl_ai_proto::{SEQUENCE_PREFIX, Seat, TaskKey, TreeRecord, check_head, repo_key};
+use hgl_ai_proto::{SEQUENCE_PREFIX, Seat, TaskKey, TreeRecord, check_head, repo_key, utc_stamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::forge::closing::{ClosingKind, branch_task_issue, find_closing_matches};
 use crate::forge::{Forge, IssueRef, PullIdentity};
-use crate::{Result, invalid, state};
+use crate::{Result, Settings, invalid, state};
 
+pub use dispatch::{Assignment, Block, Dispatch, Verdict};
 pub use evidence::{LandingProof, Observation, reconcile};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -20,6 +23,9 @@ pub use evidence::{LandingProof, Observation, reconcile};
 pub struct Item {
     pub id: String,
     pub instructions: String,
+    /// Additional issues or pull requests in the parent repository for owner-question checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_issues: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -56,6 +62,11 @@ impl Plan {
             }
             if !ids.insert(&item.id) {
                 return Err(invalid("duplicate sequence item ID"));
+            }
+            if item.related_issues.len() > 32 || item.related_issues.contains(&0) {
+                return Err(invalid(
+                    "expected up to 32 nonzero related issue or pull request numbers",
+                ));
             }
         }
         Ok(())
@@ -149,6 +160,7 @@ pub enum Phase {
     Due,
     Complete,
     ParentClosed,
+    ParentUnavailable,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -162,6 +174,7 @@ pub struct Status {
     pub next_due: Option<Item>,
     pub phase: Phase,
     pub evidence: Option<Observation>,
+    pub dispatch: Dispatch,
 }
 
 /// The existing Forge and hub ports for one parent task.
@@ -415,30 +428,128 @@ impl<F: Forge> TaskSequence<'_, F> {
     }
 
     /// Read-only. A confirmed item stays current until an explicit successor adoption.
-    pub async fn status(&self) -> Result<Option<Status>> {
+    pub async fn status(&self, settings: &Settings, now: DateTime<Utc>) -> Result<Option<Status>> {
         let Some(entry) = self.bus.state_get(&key(self.task)).await? else {
             return Ok(None);
         };
         let revision = entry.revision;
+        let registered_at = DateTime::from_timestamp(entry.created, 0).unwrap_or(now);
         let sequence = self.decode(entry)?;
-        let current = sequence.completed.len();
+        let index = sequence.completed.len();
+        let current = &sequence.plan.items[index];
+        let next = sequence.plan.items.get(index + 1);
         let evidence = match &sequence.binding {
             Some(binding) => match self.forge.pull_identity(&self.task.repo, binding.pr).await {
-                Ok(pull) => Some(self.reconcile(binding, &pull, &self.log().await?)),
+                Ok(pull) => Some(match self.log().await {
+                    Ok(log) => self.reconcile(binding, &pull, &log),
+                    Err(_) => Observation::Unconfirmed {
+                        reason: "could not read landed.log",
+                    },
+                }),
                 Err(_) => Some(Observation::Unconfirmed {
                     reason: "could not verify the pull request on Forge",
                 }),
             },
             None => None,
         };
-        let next = sequence.plan.items.get(current + 1);
-        let phase = match &evidence {
-            Some(Observation::Confirmed(_)) if next.is_none() => Phase::Complete,
-            _ if !self.parent_open().await? => Phase::ParentClosed,
-            Some(Observation::Confirmed(_)) => Phase::Due,
-            Some(Observation::Open) => Phase::Waiting,
-            Some(Observation::Unconfirmed { .. }) => Phase::WaitingForConfirmation,
-            None => Phase::Unbound,
+        let blocked = |item, code, reference, detail, clears| {
+            Dispatch::new(
+                item,
+                Verdict::Blocked {
+                    reasons: vec![Block::new(
+                        code,
+                        reference,
+                        utc_stamp(registered_at),
+                        detail,
+                        clears,
+                    )],
+                },
+            )
+        };
+        let (phase, dispatch) = if matches!(evidence, Some(Observation::Confirmed(_)))
+            && next.is_none()
+        {
+            (Phase::Complete, Dispatch::new(current, Verdict::Complete))
+        } else {
+            match self.forge.issue(&self.task.repo, self.task.issue).await {
+                Ok(Some(parent))
+                    if parent.number == self.task.issue
+                        && !parent.is_pull_request
+                        && matches!(parent.state.as_str(), "open" | "closed") =>
+                {
+                    match (&evidence, parent.state.as_str()) {
+                        (_, "closed") => (
+                            Phase::ParentClosed,
+                            Dispatch::new(current, Verdict::Complete),
+                        ),
+                        (Some(Observation::Confirmed(proof)), "open") => {
+                            let item = next.expect("the final confirmed item is complete");
+                            let mut dispatch = self
+                                .due_dispatch(settings, now, &sequence.plan.seat, item, proof)
+                                .await;
+                            if !matches!(self.bus.state_get(&key(self.task)).await, Ok(Some(entry)) if entry.revision == revision)
+                            {
+                                dispatch = blocked(
+                                    item,
+                                    "sequence_changed",
+                                    key(self.task),
+                                    "sequence changed or became unreadable during evaluation",
+                                    "read the current sequence and recheck dispatch",
+                                );
+                            }
+                            (Phase::Due, dispatch)
+                        }
+                        (Some(Observation::Open), "open") => (
+                            Phase::Waiting,
+                            blocked(
+                                current,
+                                "current_item_open",
+                                format!(
+                                    "PR #{}",
+                                    sequence.binding.as_ref().expect("open bound PR").pr
+                                ),
+                                "current item has an open pull request",
+                                "wait for its confirmed landing",
+                            ),
+                        ),
+                        (Some(Observation::Unconfirmed { reason }), "open") => (
+                            Phase::WaitingForConfirmation,
+                            blocked(
+                                current,
+                                "landing_unconfirmed",
+                                format!(
+                                    "PR #{}",
+                                    sequence.binding.as_ref().expect("unconfirmed bound PR").pr
+                                ),
+                                *reason,
+                                "reconcile the bound pull request and landed.log",
+                            ),
+                        ),
+                        (None, "open") => (
+                            Phase::Unbound,
+                            blocked(
+                                current,
+                                "item_unbound",
+                                key(self.task),
+                                "current item has no pull request binding",
+                                "bind the current item's pull request",
+                            ),
+                        ),
+                        _ => unreachable!("Forge parent state checked above"),
+                    }
+                }
+                _ => (
+                    Phase::ParentUnavailable,
+                    blocked(
+                        next.filter(|_| matches!(evidence, Some(Observation::Confirmed(_))))
+                            .unwrap_or(current),
+                        "record_unavailable",
+                        format!("{}#{}", self.task.repo, self.task.issue),
+                        "could not verify the parent issue",
+                        "restore the authoritative parent issue and recheck",
+                    ),
+                ),
+            }
         };
         let next_due = if phase == Phase::Due {
             next.cloned()
@@ -450,11 +561,12 @@ impl<F: Forge> TaskSequence<'_, F> {
             revision,
             seat: sequence.plan.seat,
             priority: sequence.plan.priority,
-            current: sequence.plan.items[current].clone(),
+            current: current.clone(),
             binding: sequence.binding,
             next_due,
             phase,
             evidence,
+            dispatch,
         }))
     }
 }

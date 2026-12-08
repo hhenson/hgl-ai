@@ -211,6 +211,7 @@ fn show_table() {
                 resets_at: None,
             },
         ],
+        exhaustion: vec![],
         limit_reached: Some("primary".into()),
         unparsed: vec!["odd line".into()],
         replaced_by: None,
@@ -365,6 +366,7 @@ fn record_with(windows: &[&str], observed_at: &str) -> UsageRecord {
                 resets_at: None,
             })
             .collect(),
+        exhaustion: vec![],
         limit_reached: None,
         unparsed: Vec::new(),
         replaced_by: None,

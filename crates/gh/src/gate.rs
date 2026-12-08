@@ -26,7 +26,7 @@
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
 mod carry;
-mod owner_questions;
+pub(crate) mod owner_questions;
 mod signoff;
 pub(crate) mod stack;
 

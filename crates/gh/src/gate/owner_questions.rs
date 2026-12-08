@@ -73,10 +73,7 @@ pub(super) async fn check<F: Forge>(
             let issue_ref = IssueRef::new(full, *number);
             match forge.issue_labels(&issue_ref).await {
                 Ok(Some(found)) => {
-                    if found
-                        .iter()
-                        .any(|found| labels.iter().any(|name| found.eq_ignore_ascii_case(name)))
-                    {
+                    if matching_label(&found, labels).is_some() {
                         return Ok(Some(OwnerQuestion::Label));
                     }
                 }
@@ -103,26 +100,32 @@ fn valid_issue_repo(full: &str) -> bool {
     })
 }
 
+pub(crate) fn matching_label<'a>(found: &[String], configured: &'a [String]) -> Option<&'a str> {
+    configured
+        .iter()
+        .find(|name| found.iter().any(|label| label.eq_ignore_ascii_case(name)))
+        .map(String::as_str)
+}
+
 fn is_open_question(thread: &Thread, s: &Settings, scope: &BTreeSet<(String, u64)>) -> bool {
+    question_issue(thread, s).is_some_and(|issue| scope.contains(&issue))
+}
+
+pub(crate) fn question_issue(thread: &Thread, s: &Settings) -> Option<(String, u64)> {
     if thread.kind != ThreadKind::Question || thread.state != ThreadState::Open {
-        return false;
+        return None;
     }
-    let Some((repo, number)) = thread
+    let (repo, number) = thread
         .issue
         .as_deref()
-        .and_then(|issue| issue.rsplit_once('#'))
-    else {
-        return false;
-    };
-    let Ok(number) = number.parse() else {
-        return false;
-    };
+        .and_then(|issue| issue.rsplit_once('#'))?;
+    let number = number.parse().ok()?;
     let full = if repo.contains('/') {
         repo.to_owned()
     } else {
         s.full(repo)
     };
-    scope.contains(&(full.to_ascii_lowercase(), number))
+    Some((full.to_ascii_lowercase(), number))
 }
 
 #[cfg(all(test, feature = "integration-tests"))]

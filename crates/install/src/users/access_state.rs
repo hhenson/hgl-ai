@@ -24,6 +24,13 @@ pub(super) fn rows() -> Vec<Row> {
                 [R, R, R, RW, No, R, No, No, No],
             )
         },
+        Row {
+            controller: RW,
+            ..row(
+                keys(KV_STATE, hgl_ai_proto::usage_dispatch::KEY),
+                [R, R, R, RW, No, R, No, No, No],
+            )
+        },
         row(
             keys(KV_STATE, "authors.>"),
             [R, RW, R, R, No, R, No, No, No],

@@ -1083,6 +1083,7 @@ mod tests {
         // And manages dynamic schedules and manual triggers (hgl-ai#1018).
         controller.insert(at + 1, "$KV.HGL_STATE.schedule.>".into());
         controller.insert(at + 2, "$KV.HGL_STATE.sequence.>".into());
+        controller.insert(at + 3, "$KV.HGL_STATE.usage.dispatch".into());
         // And the capability table it writes with the owner (hgl-ai#1069).
         let at = controller
             .iter()
@@ -1150,6 +1151,7 @@ mod tests {
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",
+                "$KV.HGL_STATE.usage.dispatch",
                 "$KV.HGL_THREADS.>",
                 "hgl.events.decision-owner",
                 "hgl.notes.*",

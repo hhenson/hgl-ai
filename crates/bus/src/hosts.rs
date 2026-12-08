@@ -104,10 +104,25 @@ impl Bus {
     /// Every live host record, ordered by host label (builder records are apart:
     /// [`Bus::builders`]).
     pub async fn hosts(&self) -> Result<Vec<HostRecord>> {
+        self.read_hosts(chrono::Utc::now().timestamp(), false).await
+    }
+
+    /// Read presence for a dispatch decision, failing if a bridge record is unreadable.
+    pub async fn dispatch_hosts(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<HostRecord>> {
+        self.read_hosts(now.timestamp(), true).await
+    }
+
+    async fn read_hosts(&self, now: i64, strict: bool) -> Result<Vec<HostRecord>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        let mut hosts: Vec<HostRecord> =
-            list_json_where(self, store, |k| !build::is_builder_key(k)).await?;
-        let now = chrono::Utc::now().timestamp();
+        let is_host = |key: &str| !build::is_builder_key(key);
+        let mut hosts: Vec<HostRecord> = if strict {
+            list_json_strict_where(self, store, is_host).await?
+        } else {
+            list_json_where(self, store, is_host).await?
+        };
         for entry in Box::pin(self.power_entries()).await? {
             if entry.presence.released {
                 continue;

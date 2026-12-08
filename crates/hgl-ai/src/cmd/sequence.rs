@@ -1,7 +1,7 @@
 use anyhow::{Context as _, ensure};
 use hgl_ai_bus::{Bus, BusError, Credential, MAX_VALUE_BYTES, read_credential};
 use hgl_ai_gh::forge::forgejo::ForgejoForge;
-use hgl_ai_gh::sequence::{Binding, Observation, Phase, Plan, Status, TaskSequence};
+use hgl_ai_gh::sequence::{Binding, Observation, Phase, Plan, Status, TaskSequence, Verdict};
 use hgl_ai_gh::{Error, Settings};
 use hgl_ai_install::users::Role as HubRole;
 use hgl_ai_proto::{TaskKey, build::check_repo, redact::single_line, repo_key};
@@ -28,7 +28,7 @@ enum Cmd {
     Register {
         #[command(flatten)]
         parent: Parent,
-        /// JSON file with seat, priority {level, source}, and items [{id, instructions}].
+        /// JSON file with seat, priority {level, source}, and items [{id, instructions, related_issues?}].
         /// Use "-" for standard input.
         #[arg(long, value_name = "FILE")]
         plan: String,
@@ -46,7 +46,7 @@ enum Cmd {
         #[arg(long)]
         if_revision: u64,
     },
-    /// Show the current item, any successor due, and the landing evidence.
+    /// Show the current item, landing evidence, and whether a successor can start.
     Status(Parent),
 }
 
@@ -93,7 +93,8 @@ fn print_status(ctx: &Ctx, status: Option<Status>) -> anyhow::Result<()> {
         Phase::WaitingForConfirmation => "waiting for landing confirmation",
         Phase::Due => "successor due",
         Phase::Complete => "complete",
-        Phase::ParentClosed => "parent issue is closed or missing",
+        Phase::ParentClosed => "parent issue is closed",
+        Phase::ParentUnavailable => "parent issue could not be verified",
     };
     println!(
         "{}#{} {} (revision {})",
@@ -129,6 +130,29 @@ fn print_status(ctx: &Ctx, status: Option<Status>) -> anyhow::Result<()> {
             next.id,
             single_line(&next.instructions, 4096)
         );
+    }
+    let dispatch = status.dispatch;
+    if let Some(host) = dispatch.host {
+        println!("Serving host {}", single_line(&host, 100));
+    }
+    if let Some(waiver) = dispatch.waiver {
+        println!(
+            "Percentage waiver recorded in {}",
+            single_line(&waiver, 200)
+        );
+    }
+    match dispatch.verdict {
+        Verdict::Eligible => println!("{} is eligible for dispatch.", dispatch.item),
+        Verdict::Complete => {}
+        Verdict::Blocked { reasons } => {
+            println!("{} is blocked from dispatch.", dispatch.item);
+            for reason in reasons {
+                println!(
+                    "  {} · {} · since {} · To clear, {}",
+                    reason.detail, reason.reference, reason.since, reason.clears
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -202,7 +226,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 .await
         }
         Cmd::Status(_) => {
-            print_status(ctx, sequence.status().await.map_err(lift)?)?;
+            print_status(
+                ctx,
+                sequence
+                    .status(&settings, chrono::Utc::now())
+                    .await
+                    .map_err(lift)?,
+            )?;
             return Ok(EXIT_OK);
         }
     }

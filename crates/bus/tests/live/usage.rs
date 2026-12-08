@@ -86,6 +86,31 @@ async fn usage_keeps_the_newest_observation(layout: Layout) {
     assert_eq!(bus.usage().await.unwrap()[0].label, None);
     assert!(bus.usage_label("not-hex", Some("x")).await.is_err());
     assert!(bus.usage_label(&account, Some("a@b")).await.is_err());
+
+    // A later publisher keeps the previous account's reset evidence without changing
+    // the current provider reading. A pre-reset observation cannot clear it.
+    let mut spent = usage("host-19", "20261128T190000Z");
+    spent.buckets[0].used_pct = 100.0;
+    spent.buckets[0].resets_at = Some("20261128T200000Z".into());
+    bus.usage_put(&spent).await.unwrap();
+    let low = usage("host-20", "20261128T195959Z");
+    bus.usage_put(&low).await.unwrap();
+    let held = bus
+        .usage_observation(low.runtime, &account)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.buckets, low.buckets);
+    assert_eq!(held.exhaustion[0].resets_at, "20261128T200000Z");
+    bus.usage_put(&usage("host-20", "20261128T200000Z"))
+        .await
+        .unwrap();
+    let reset = bus
+        .usage_observation(low.runtime, &account)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reset.exhaustion.is_empty());
 }
 
 /// A label removed after a record embedded it is gone from `usage` at once (r1 finding 2),
