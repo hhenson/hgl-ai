@@ -396,7 +396,11 @@ standing Ready while it is retained.
   A ref is absent only on an exact lookup's word (`show-ref --exists` exit 2).
   A clean checkout with an absent symbolic `HEAD` target still salvages the recorded
   branch. Any Git error reading a ref fails the step. A salvage unchanged since the
-  last try is kept.
+  last try is kept. By hand, `hgl-ai tree remove` follows this same path for an existing
+  directory. When this host's directory is already absent, it instead deregisters the exact
+  matching record, since there is nothing to salvage. An administrator can deregister an exact
+  record on a retired host with `hgl-ai tree forget --host H SEAT REPO ISSUE`; the command
+  refuses the local host and any host with a live bridge, and touches no directory.
 - **PROTO-15 — Leftovers are visible.** `hgl-ai tree list --stale` lists
   trees whose issue is closed or that are older than `stale_after` (default
   3 days). The bridge posts that list and the disk use of `work_root` to the

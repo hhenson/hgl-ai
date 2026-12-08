@@ -573,6 +573,25 @@ impl Bus {
         self.cred_role.as_deref()
     }
 
+    /// Prove this connection is the hub admin with a read-only request only that account
+    /// may make. The credential's role label alone is not authority.
+    pub async fn require_hub_admin(&self) -> Result<()> {
+        if !self.uses_nkey || self.credential_role() != Some("admin") {
+            return Err(BusError::Nats(
+                "hub administrator credential required".into(),
+            ));
+        }
+        let subject = self.api_subject("STREAM.LIST");
+        self.guarded(&subject, async {
+            let mut streams = self.js.streams();
+            match streams.next().await {
+                Some(Err(e)) => Err(nats("checking the hub administrator grant", e)),
+                Some(Ok(_)) | None => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// The public NKey of this connection's hub credential, if connected via NKey.
     pub fn nkey_public(&self) -> Option<String> {
         self.note_signer.as_deref().map(nkeys::KeyPair::public_key)

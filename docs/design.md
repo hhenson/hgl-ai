@@ -100,7 +100,8 @@ hgl-ai usage label ACCOUNT LABEL          an owner's label for a fingerprint; em
 hgl-ai usage forget ACCOUNT               delete an account's records (not its label or history)
 
 hgl-ai tree list [--stale] [--local] [--json]   HGL_TREES, or this host's work_root
-hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`, by hand
+hgl-ai tree remove SEAT REPO ISSUE [--review]  what the bridge does on `landed`, by hand; deregister if the directory is gone
+hgl-ai tree forget --host H SEAT REPO ISSUE [--review]  admin: deregister an exact record on a retired host
 hgl-ai tree set-branch TREE BRANCH            re-point this host's tree at the branch its checkout is on
 
 hgl-ai cap SIZE [--time DUR] [--no-address-limit] -- CMD ...   memory and time cap for a command tree
