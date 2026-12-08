@@ -119,7 +119,7 @@ impl<'a, B: BusApi> SeatWorkers<'a, B> {
             desired: by_name(seats),
             workers: BTreeMap::new(),
             tasks: JoinSet::new(),
-            usage: UsageWorkers::new(),
+            usage: UsageWorkers::default(),
         }
     }
 

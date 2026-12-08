@@ -2,8 +2,8 @@
 
 pub mod adapter;
 pub mod proc;
-pub(crate) mod seatbelt;
-pub(crate) mod usage;
+pub mod seatbelt;
+pub mod usage;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -14,14 +14,11 @@ use hgl_ai_proto::Runtime;
 use hgl_ai_usage::auth::ProbeCredentials;
 use tokio::sync::watch;
 
-use crate::Options;
-use crate::lock::FileLock;
-
 use self::adapter::capture::{Capture, Captured};
 use self::adapter::{Parsed, Parser, TurnInput};
-use self::proc::{AgentLaunch, Auth, CmdSpec, Limits, Run, Stop, TreeSlot};
+use self::proc::{AgentLaunch, Auth, CmdSpec, Limits, Run, Stop, TreeSlot, TurnLock};
 
-pub(crate) fn runtime_program(runtime: Runtime) -> PathBuf {
+pub fn runtime_program(runtime: Runtime) -> PathBuf {
     if runtime == Runtime::Kimi
         && let Ok(home) = hgl_ai_seatbelt::service_home()
     {
@@ -36,7 +33,7 @@ pub(crate) fn runtime_program(runtime: Runtime) -> PathBuf {
 }
 
 /// Resolve the model login before the role records the turn's authorship.
-pub(crate) enum TurnAuth {
+pub enum TurnAuth {
     Native,
     Provider(ProviderEnv),
     Login(PathBuf),
@@ -44,7 +41,7 @@ pub(crate) enum TurnAuth {
 }
 
 impl TurnAuth {
-    pub(crate) fn resolve(
+    pub fn resolve(
         cfg: &Config,
         resolved: &Resolved,
         writable: &[PathBuf],
@@ -104,17 +101,17 @@ impl TurnAuth {
     }
 }
 
-pub(crate) struct TurnRun<'a> {
+pub struct TurnRun<'a> {
     pub limits: Limits,
     pub stop: watch::Receiver<Stop>,
-    pub lock: &'a FileLock,
+    pub lock: &'a dyn TurnLock,
     pub marker: &'a str,
     pub slot: &'a TreeSlot,
     pub out_log: Option<File>,
     pub err_log: Option<File>,
 }
 
-pub(crate) struct TurnOutput {
+pub struct TurnOutput {
     pub run: Run,
     pub parsed: Parsed,
     pub captured: Captured,
@@ -122,7 +119,7 @@ pub(crate) struct TurnOutput {
 
 /// A prepared model invocation. The role may add its environment and serve its
 /// note endpoint beside the run. The seat owns the adapter and its output.
-pub(crate) struct Turn<'a> {
+pub struct Turn<'a> {
     runtime: Runtime,
     auth: &'a TurnAuth,
     pub spec: CmdSpec,
@@ -130,7 +127,7 @@ pub(crate) struct Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
-    pub(crate) fn new(auth: &'a TurnAuth, program: &Path, input: &TurnInput<'_>) -> Self {
+    pub fn new(auth: &'a TurnAuth, program: &Path, input: &TurnInput<'_>) -> Self {
         Self {
             runtime: input.resolved.runtime,
             auth,
@@ -139,10 +136,10 @@ impl<'a> Turn<'a> {
         }
     }
 
-    pub(crate) fn sandbox(
+    pub fn sandbox(
         &self,
         cfg: &Config,
-        opts: &Options,
+        opts: &seatbelt::LaunchOptions<'_>,
         work: &Path,
         writable: &[PathBuf],
     ) -> std::io::Result<Option<hgl_ai_seatbelt::Launch>> {
@@ -157,7 +154,7 @@ impl<'a> Turn<'a> {
         )
     }
 
-    pub(crate) async fn run(
+    pub async fn run(
         &self,
         credentials: &ProbeCredentials,
         sandbox: Option<&hgl_ai_seatbelt::Launch>,
@@ -203,7 +200,7 @@ impl<'a> Turn<'a> {
     }
 }
 
-pub(crate) fn exit_diagnostic(
+pub fn exit_diagnostic(
     runtime: Runtime,
     code: i32,
     error: &str,

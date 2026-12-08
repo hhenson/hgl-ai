@@ -497,7 +497,7 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
-| `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
+| `lander` | a seat's, the active `HGL_BUILD/recipe.*` and `release.*`, review imports `HGL_BUILD/review-recipe.*`, release records `HGL_BUILD/release-back.*` and `release-back-epoch.*`, and the controller's runbook |
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*` |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
@@ -519,6 +519,13 @@ Review recipe imports (`build recipe import --review`) are written by the `lande
 `controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
 credential cannot, and no role but the lander and admin writes the active
 `recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+
+For scheduled release back, the operator refreshes the hub configuration and
+provisions the `ev-release-back` consumer on `HGL_EVENTS`. Run
+`hgl-ai gh release-back-watch` with a `lander` hub credential and the configured
+release forge credentials. Register `release-back` under `[scheduler.schedules]`
+on the hub. Set `not_after` longer than the release lease expiry to allow recovery
+after a watcher crash.
 
 The `controller` role is for one controller process, not for a host. Seats on a
 shared host use one `seat` credential (`hub.token`), so installing a `controller`

@@ -28,10 +28,21 @@ use hgl_ai_usage::{auth::ProbeCredentials, unattended};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::lock::FileLock;
-
 /// The environment marker of a turn's processes.
 pub const MARKER: &str = "HGL_AI_TURN";
+
+/// Environment variable for the per-turn bridge note credential.
+pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
+
+/// Input held open by the agent for the lifetime of a turn.
+pub trait TurnLock: Sync {
+    /// Write the prompt and return an input descriptor that keeps the lock held.
+    fn input(&self, input: &[u8]) -> std::io::Result<std::fs::File>;
+    /// The device and inode used to find processes holding the lock.
+    fn id(&self) -> Option<(u64, u64)>;
+    /// The lock path for diagnostics and systems that find holders by name.
+    fn path(&self) -> &std::path::Path;
+}
 
 /// A command to start.
 #[derive(Clone, PartialEq, Eq)]
@@ -98,7 +109,7 @@ impl Masker {
         input.drain(..pos);
         out
     }
-    pub(crate) fn line(&self, line: &str) -> String {
+    pub fn line(&self, line: &str) -> String {
         String::from_utf8_lossy(&self.output(&mut line.as_bytes().to_vec(), true)).into_owned()
     }
 }
@@ -115,7 +126,7 @@ fn secret_key(key: &std::ffi::OsStr) -> bool {
                 | "GEMINI_API_KEY"
                 // The per-turn note send bearer token (hgl-ai#475): a child that prints
                 // it must not put a usable turn credential in the captured output.
-                | "HGL_AI_NOTE_TOKEN"
+                | NOTE_TOKEN_ENV
         )
     )
 }
@@ -241,7 +252,7 @@ pub async fn run_agent(
     launch: AgentLaunch<'_>,
     limits: Limits,
     stop: watch::Receiver<Stop>,
-    lock: Option<&FileLock>,
+    lock: Option<&dyn TurnLock>,
     marker: &str,
     slot: Option<&TreeSlot>,
     on_line: impl FnMut(&str) + Send,
@@ -387,7 +398,7 @@ pub async fn run(
     spec: &CmdSpec,
     limits: Limits,
     stop: watch::Receiver<Stop>,
-    lock: Option<&FileLock>,
+    lock: Option<&dyn TurnLock>,
     marker: &str,
     slot: Option<&TreeSlot>,
     on_line: impl FnMut(&str) + Send,
@@ -496,7 +507,7 @@ async fn run_with_env(
     masker: &Masker,
     limits: Limits,
     mut stop: watch::Receiver<Stop>,
-    lock: Option<&FileLock>,
+    lock: Option<&dyn TurnLock>,
     marker: &str,
     slot: Option<&TreeSlot>,
     mut on_line: impl FnMut(&str) + Send,
@@ -589,7 +600,7 @@ async fn run_with_env(
     }
     let mut tree = TreeId {
         cgroup: None,
-        lock: lock.and_then(FileLock::id),
+        lock: lock.and_then(TurnLock::id),
         lock_path: lock.map(|l| l.path().to_path_buf()),
         marker: Some(marker.to_string()),
         pgid: None,
@@ -750,7 +761,7 @@ fn not_started(ended: Ended) -> Run {
 
 /// Why `spec.program` cannot run: no such executable (on `PATH` for a bare name; a path
 /// is taken from the command's directory). `None` when it is there, or `PATH` is unset.
-pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
+pub fn missing_program(spec: &CmdSpec) -> Option<String> {
     let p = &spec.program;
     let bare = p.parent().is_none_or(|d| d.as_os_str().is_empty());
     let found = if bare {
@@ -773,7 +784,7 @@ pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
 
 /// Why `program` cannot start as a turn's runtime here (see [`missing_program`]), checked
 /// on the `PATH` a turn gets (hgl-ai#713).
-pub(crate) fn missing_runtime(program: &std::path::Path) -> Option<String> {
+pub fn missing_runtime(program: &std::path::Path) -> Option<String> {
     missing_program(&CmdSpec {
         program: program.to_path_buf(),
         args: Vec::new(),
@@ -948,7 +959,7 @@ pub(crate) mod ps {
     }
 
     /// Whether `pid` is a zombie (or gone).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub fn zombie(pid: i32) -> bool {
         u32::try_from(pid)
             .ok()
@@ -1149,8 +1160,9 @@ mod imp {
 }
 
 /// Whether `pid` is a live process, not a zombie: what the tests check after a reap.
-#[cfg(test)]
-pub(crate) fn alive(pid: i32) -> bool {
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 checks existence only.
     if unsafe { libc::kill(pid, 0) } != 0 {
         return false;
@@ -1247,8 +1259,14 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>, masker: &Masker) 
     String::from_utf8_lossy(&tail).into_owned()
 }
 
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod testing;
+
 #[cfg(test)]
 mod tests {
+    use super::testing::*;
+
     #[test]
     fn provider_policy_removes_native_credentials() {
         let spec = sh("", std::path::Path::new("."));
@@ -1452,65 +1470,6 @@ mod tests {
         );
     }
 
-    /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_turn_id`
-    /// makes: `reap` kills every process carrying a turn's marker, so a fixed one lets two
-    /// test runs on one host kill each other's children (hgl-ai#77, hgl-ai#72).
-    #[cfg(feature = "integration-tests")]
-    fn marker(name: &str) -> String {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        format!("test-{name}-{}-{n}", std::process::id())
-    }
-
-    fn sh(script: &str, cwd: &std::path::Path) -> CmdSpec {
-        CmdSpec {
-            program: "sh".into(),
-            args: vec!["-c".into(), script.into()],
-            env: vec![],
-            isolated: false,
-            cwd: cwd.to_path_buf(),
-            input: vec![],
-        }
-    }
-
-    #[cfg(feature = "integration-tests")]
-    fn limits(timeout_ms: u64, method: Method) -> Limits {
-        Limits {
-            mem_bytes: 4 << 30,
-            timeout: Duration::from_millis(timeout_ms),
-            kill_grace: Duration::from_millis(500),
-            max_line: 1024,
-            method: Some(method),
-        }
-    }
-
-    #[cfg(feature = "integration-tests")]
-    fn no_stop() -> watch::Receiver<Stop> {
-        watch::channel(Stop::None).1
-    }
-
-    #[cfg(feature = "integration-tests")]
-    use super::alive;
-
-    #[cfg(feature = "integration-tests")]
-    fn pids(p: &std::path::Path) -> Vec<i32> {
-        std::fs::read_to_string(p)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.trim().parse().ok())
-            .collect()
-    }
-
-    #[cfg(feature = "integration-tests")]
-    fn methods() -> Vec<Method> {
-        let mut m = vec![Method::Rlimit];
-        if Method::detect() == Method::Scope {
-            m.push(Method::Scope);
-        }
-        m
-    }
-
     /// The `ps` and `lsof` reaper of systems without `/proc`, run here too.
     #[cfg(feature = "integration-tests")]
     #[test]
@@ -1522,7 +1481,7 @@ mod tests {
                 .args([
                     "--ignored",
                     "--exact",
-                    "seats::proc::tests::the_portable_listing_finds_a_group_and_a_lock_holder",
+                    "proc::tests::the_portable_listing_finds_a_group_and_a_lock_holder",
                 ])
                 .env("HGL_TEST_RESTRICTED_PATH", "1")
                 .env("PATH", "/usr/bin:/bin")
@@ -1579,9 +1538,7 @@ mod tests {
 
     #[test]
     fn the_turn_note_token_is_a_masked_credential() {
-        assert!(secret_key(std::ffi::OsStr::new(
-            crate::note_send::TOKEN_ENV
-        )));
+        assert!(secret_key(std::ffi::OsStr::new(NOTE_TOKEN_ENV)));
     }
 
     /// hgl-ai#876 r5: the per-turn endpoint token is a bearer credential; a child that
@@ -1595,8 +1552,7 @@ mod tests {
             "echo \"out=$HGL_AI_NOTE_TOKEN\"; echo \"err=$HGL_AI_NOTE_TOKEN\" >&2",
             d.path(),
         );
-        spec.env
-            .push((crate::note_send::TOKEN_ENV.into(), token.into()));
+        spec.env.push((NOTE_TOKEN_ENV.into(), token.into()));
         let mut got = Vec::new();
         let r = run(
             &spec,
@@ -1665,104 +1621,6 @@ mod tests {
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
-    async fn time_limit_and_leftovers_die_before_run_returns() {
-        for m in methods() {
-            let d = tempfile::tempdir().unwrap();
-            let lock = FileLock::turn(&d.path().join("turn.lock"))
-                .unwrap()
-                .unwrap();
-
-            // 1. Time limit: a stuck command ends as `TimedOut` within the existing bounds.
-            //    Does not require the child to finish spawning helpers before the 400 ms cap
-            //    fires (a loaded builder can start a systemd scope slower than 400 ms;
-            //    hgl-ai#928).
-            let t = std::time::Instant::now();
-            let r = run(
-                &sh("trap '' TERM; exec sleep 60", d.path()),
-                limits(400, m),
-                no_stop(),
-                Some(&lock),
-                &marker(&format!("t3-timeout-{m:?}")),
-                None,
-                |_| {},
-                None,
-                None,
-            )
-            .await;
-            assert_eq!(r.ended, Ended::TimedOut, "{m:?}");
-            assert!(r.reaped, "{m:?}");
-            assert!(t.elapsed() < Duration::from_secs(8), "{m:?}");
-
-            // 2. Leftovers: a helper in its own session, one that ignores TERM, and the
-            //    command itself all record their PIDs and signal `ready` before the run is
-            //    stopped, so termination never races startup or `trap '' TERM` setup.
-            let f = d.path().join("pids");
-            let script = "\
-set -e
-mkfifo r1 r2
-if command -v setsid >/dev/null 2>&1; then
-  setsid sh -c 'echo $$ > p1; echo ok > r1; exec sleep 60' </dev/null >/dev/null 2>&1 &
-else
-  sh -c 'echo $$ > p1; echo ok > r1; exec sleep 60' </dev/null >/dev/null 2>&1 &
-fi
-sh -c 'trap \"\" TERM; echo $$ > p2; echo ok > r2; exec sleep 60' </dev/null >/dev/null 2>&1 &
-read _ < r1
-read _ < r2
-cat p1 p2 > pids
-echo $$ >> pids
-echo ready
-exec sleep 60
-";
-            let (tx, rx) = watch::channel(Stop::None);
-            let mut stopped_at = None;
-            let mut ready_pids = Vec::new();
-            let r = run(
-                &sh(script, d.path()),
-                limits(60_000, m),
-                rx,
-                Some(&lock),
-                &marker(&format!("t3-reap-{m:?}")),
-                None,
-                |line| {
-                    if line == "ready" {
-                        ready_pids = pids(&f);
-                        let distinct: std::collections::BTreeSet<i32> =
-                            ready_pids.iter().copied().collect();
-                        assert_eq!(
-                            (ready_pids.len(), distinct.len()),
-                            (3, 3),
-                            "{m:?}: expected 3 distinct ready pids, got {ready_pids:?}"
-                        );
-                        for &p in &ready_pids {
-                            assert!(alive(p), "{m:?}: {p} was not alive at ready");
-                        }
-                        stopped_at = Some(std::time::Instant::now());
-                        let _ = tx.send(Stop::Now);
-                    }
-                },
-                None,
-                None,
-            )
-            .await;
-            let stopped_at = stopped_at.unwrap_or_else(|| {
-                panic!(
-                    "{m:?}: command never reported ready (ended: {:?}, stderr: {})",
-                    r.ended, r.stderr_tail
-                )
-            });
-            assert_eq!(r.ended, Ended::Stopped, "{m:?}");
-            assert!(r.reaped, "{m:?}");
-            assert!(stopped_at.elapsed() < Duration::from_secs(8), "{m:?}");
-            let ps = pids(&f);
-            assert_eq!(ps, ready_pids, "{m:?}");
-            for p in ps {
-                assert!(!alive(p), "{m:?}: {p} outlived the turn");
-            }
-        }
-    }
-
-    #[cfg(feature = "integration-tests")]
-    #[tokio::test]
     async fn helpers_left_after_a_clean_exit_are_reaped() {
         for m in methods() {
             let d = tempfile::tempdir().unwrap();
@@ -1786,40 +1644,6 @@ exec sleep 60
             assert!(r.ended.success() && r.reaped, "{m:?}");
             assert!(!alive(pids(&f)[0]), "{m:?}");
         }
-    }
-
-    #[cfg(feature = "integration-tests")]
-    #[tokio::test]
-    async fn the_agent_holds_the_turn_lock_while_reading_from_a_pipe() {
-        let d = tempfile::tempdir().unwrap();
-        let lp = d.path().join("turn.lock");
-        let lock = FileLock::turn(&lp).unwrap().unwrap();
-        let (tx, rx) = watch::channel(Stop::None);
-        let p = d.path().to_path_buf();
-        let h = tokio::spawn(async move {
-            let r = run(
-                &sh("cat; sleep 30", &p),
-                limits(60_000, Method::Rlimit),
-                rx,
-                Some(&lock),
-                &marker("t5"),
-                None,
-                |_| {},
-                None,
-                None,
-            )
-            .await;
-            drop(lock);
-            r
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(FileLock::turn(&lp).unwrap().is_none());
-        tx.send(Stop::Now).unwrap();
-        assert_eq!(h.await.unwrap().ended, Ended::Stopped);
-        assert!(
-            FileLock::turn_patiently(&lp).await.unwrap().is_some(),
-            "released with the tree"
-        );
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1904,12 +1728,12 @@ exec sleep 60
     }
 
     #[cfg(feature = "integration-tests")]
-    async fn run_plain(spec: &CmdSpec, lock: Option<&FileLock>) -> Run {
+    async fn run_plain(spec: &CmdSpec) -> Run {
         run(
             spec,
             limits(10_000, Method::Rlimit),
             no_stop(),
-            lock,
+            None,
             &marker("t8"),
             None,
             |_| {},
@@ -1928,7 +1752,7 @@ exec sleep 60
                 program: program.into(),
                 ..sh("true", d.path())
             };
-            let r = run_plain(&spec, None).await;
+            let r = run_plain(&spec).await;
             assert!(
                 matches!(&r.ended, Ended::CannotStart(m) if m.contains("no such executable")),
                 "{:?}",
@@ -1938,36 +1762,14 @@ exec sleep 60
         // One argument over the system's limit (Linux: 128 KiB; macOS: 1 MiB in all).
         let mut spec = sh("true", d.path());
         spec.args.push("x".repeat(4 << 20).into());
-        let r = run_plain(&spec, None).await;
+        let r = run_plain(&spec).await;
         assert!(
             matches!(&r.ended, Ended::CannotStart(m) if m.contains("too long")),
             "{:?}",
             r.ended
         );
         // A missing directory may be made again: retried.
-        let r = run_plain(&sh("true", &d.path().join("gone")), None).await;
+        let r = run_plain(&sh("true", &d.path().join("gone"))).await;
         assert!(matches!(r.ended, Ended::SpawnFailed(_)), "{:?}", r.ended);
-    }
-
-    #[cfg(feature = "integration-tests")]
-    #[tokio::test]
-    async fn the_input_arrives_on_stdin_through_the_turn_lock_or_a_pipe() {
-        let d = tempfile::tempdir().unwrap();
-        let input: Vec<u8> = (0..300_000u32)
-            .flat_map(|i| format!("{i} \"é\"\n").into_bytes())
-            .collect();
-        let lp = d.path().join("turn.lock");
-        let lock = FileLock::turn(&lp).unwrap().unwrap();
-        for (lock, out) in [(Some(&lock), "via-lock"), (None, "via-pipe")] {
-            let mut spec = sh(&format!("test -p /dev/fd/0 && cat > {out}"), d.path());
-            spec.input = input.clone();
-            let r = run_plain(&spec, lock).await;
-            assert!(r.ended.success(), "{:?}", r.ended);
-            assert!(std::fs::read(d.path().join(out)).unwrap() == input, "{out}");
-        }
-        assert!(
-            std::fs::read(&lp).unwrap() == input,
-            "the lock holds the input"
-        );
     }
 }

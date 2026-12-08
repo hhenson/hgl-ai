@@ -1,0 +1,29 @@
+[package]
+name = "hgl-ai-seats"
+description = "Runtime adapters, process supervision, sandboxing and usage for hgl-ai seats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+integration-tests = []
+test-util = []
+
+[dependencies]
+hgl-ai-cap.workspace = true
+hgl-ai-config.workspace = true
+hgl-ai-proto.workspace = true
+hgl-ai-seatbelt.workspace = true
+hgl-ai-usage.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

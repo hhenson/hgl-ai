@@ -14,6 +14,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
+use super::remote_helper::ARG;
 use super::ssh::{Dialect, MAX_COMMAND, encode_ps};
 
 /// Exit code of a guarded remote command refused because a higher owner marker exists.
@@ -169,6 +170,13 @@ fn ps_stdin_cmd(script: String) -> Result<RemoteCmd, String> {
     })
 }
 
+/// The staged remote helper a POSIX command runs; required there.
+fn posix_helper(helper: Option<&str>) -> Result<&str, String> {
+    helper
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "the remote helper is not staged".to_string())
+}
+
 fn posix_checked(cmdline: String) -> Result<RemoteCmd, String> {
     if cmdline.len() > MAX_COMMAND {
         return Err(format!(
@@ -200,176 +208,6 @@ const POSIX_HIGHEST_FN: &str = r#"hgl_hi() {
     END { if (h) print b }
   '
 }
-"#;
-
-/// Compact Python helper for a recorded POSIX wrapper to drain leftovers of its own
-/// session (`sid = $$`) after its payload exits, keeping itself alive until done.
-/// Uses `/proc` on Linux and `libproc` on macOS (avoiding setuid `/bin/ps`, which fails
-/// inside Seatbelt profiles, hgl-ai#407), falling back to `ps` on other POSIX systems.
-const POSIX_SELF_DRAIN_PY: &str = r#"import os,signal,sys,time
-sid,me,g=int(sys.argv[1]),os.getpid(),float(sys.argv[2])
-DAR=sys.platform=="darwin"
-if DAR:
- import ctypes,struct
- LP=ctypes.CDLL(None)
- LP.proc_listallpids.argtypes=[ctypes.c_void_p,ctypes.c_int];LP.proc_listallpids.restype=ctypes.c_int
- LP.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];LP.proc_pidinfo.restype=ctypes.c_int
-def pids():
- if os.path.exists("/proc"):
-  return [int(n) for n in os.listdir("/proc") if n.isdigit()]
- if DAR:
-  n=LP.proc_listallpids(None,0)
-  if n<=0:return []
-  cap=max(n+64,1024)
-  while True:
-   b=(ctypes.c_int*cap)();k=LP.proc_listallpids(b,cap*4)
-   if k<=0:return []
-   if k<cap or cap>=65536:return [p for p in b[:min(k,cap)] if p>0]
-   cap=min(cap*2,65536)
- import subprocess
- o=subprocess.check_output(["ps","-axo","pid=,stat="],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace")
- return [int(a[0]) for l in o.splitlines() for a in [l.split()] if len(a)>1 and not a[1].startswith("Z") and a[0].isdigit()]
-def alive(p):
- if os.path.exists("/proc"):
-  try:
-   with open("/proc/%d/stat"%p,"r") as f:s=f.read()
-   i=s.rfind(")")
-   return i>=0 and s[i+2:].split(None,1)[0] not in ("Z","X")
-  except OSError:return False
- if DAR:
-  b=ctypes.create_string_buffer(136)
-  if LP.proc_pidinfo(p,3,1,b,136)!=136:return False
-  st,pid=struct.unpack_from("=I4xI",b,4)
-  return pid==p and st!=5
- return True
-def ms():
- r=[]
- for p in pids():
-  if p<=1 or p==me or p==sid:continue
-  try:
-   if os.getsid(p)!=sid:continue
-  except OSError:continue
-  if alive(p):r.append(p)
- return r
-t=ms()
-if t:
- for p in t:
-  try:os.kill(p,signal.SIGTERM)
-  except OSError:pass
- e=time.monotonic()+g
- while time.monotonic()<e and ms():time.sleep(0.05)
- for p in ms():
-  try:os.kill(p,signal.SIGKILL)
-  except OSError:pass
- e=time.monotonic()+2.0
- while time.monotonic()<e and ms():time.sleep(0.05)
-"#;
-
-/// Full Python helper for external kill / takeover of a recorded POSIX session: signals a
-/// process only on proof (the recorded leader still lives with its start token, or on
-/// Linux the process carries `HGL_AI_RECORD=<nonce>`). Freezes a live leader before
-/// draining non-leader members, then kills the leader last. Uses `/proc` on Linux and
-/// `libproc` on macOS (avoiding setuid `/bin/ps` under Seatbelt, hgl-ai#407).
-const POSIX_SESSION_KILL_PY: &str = r#"import os,signal,sys,time
-sid,leader,nonce,grace,me=int(sys.argv[1]),sys.argv[2],sys.argv[3],float(sys.argv[4]),os.getpid()
-if sid<=1 or len(nonce)!=32:
- print("killed=0");sys.exit(0)
-needle=("HGL_AI_RECORD="+nonce).encode("ascii")
-DAR=sys.platform=="darwin"
-if DAR:
- import ctypes,struct
- LP=ctypes.CDLL(None)
- LP.proc_listallpids.argtypes=[ctypes.c_void_p,ctypes.c_int];LP.proc_listallpids.restype=ctypes.c_int
- LP.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];LP.proc_pidinfo.restype=ctypes.c_int
-def token(p):
- if os.path.exists("/proc"):
-  try:
-   with open("/proc/%d/stat"%p,"r") as f:s=f.read()
-   i=s.rfind(")")
-   if i<0:return None
-   a=s[i+2:].split()
-   if not a or a[0] in ("Z","X"):return None
-   return "p:"+a[19]
-  except OSError:return None
- if DAR:
-  b=ctypes.create_string_buffer(136)
-  if LP.proc_pidinfo(p,3,1,b,136)!=136:return None
-  st,pid=struct.unpack_from("=I4xI",b,4)
-  if pid!=p or st==5:return None
-  u=ctypes.create_string_buffer(56)
-  if LP.proc_pidinfo(p,17,0,u,56)!=56:return None
-  return "u:%d"%struct.unpack_from("=Q",u,16)[0]
- import subprocess
- try:o=subprocess.check_output(["ps","-o","stat=,lstart=","-p",str(p)],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace").strip()
- except Exception:return None
- if not o:return None
- a=o.split(None,1)
- return None if len(a)<2 or a[0].startswith("Z") else "l:"+a[1].strip()
-def lives():return bool(leader) and token(sid)==leader
-def carries(p):
- try:
-  with open("/proc/%d/environ"%p,"rb") as f:return needle in f.read().split(b"\0")
- except OSError:return False
-def pids():
- if os.path.exists("/proc"):return [int(n) for n in os.listdir("/proc") if n.isdigit()]
- if DAR:
-  n=LP.proc_listallpids(None,0)
-  if n<=0:return []
-  cap=max(n+64,1024)
-  while True:
-   b=(ctypes.c_int*cap)();k=LP.proc_listallpids(b,cap*4)
-   if k<=0:return []
-   if k<cap or cap>=65536:return [p for p in b[:min(k,cap)] if p>0]
-   cap=min(cap*2,65536)
- import subprocess
- try:o=subprocess.check_output(["ps","-axo","pid=,stat="],env=dict(os.environ,LC_ALL="C"),stderr=subprocess.DEVNULL).decode("utf-8","replace")
- except Exception:return []
- return [int(a[0]) for l in o.splitlines() for a in [l.split()] if len(a)>1 and not a[1].startswith("Z") and a[0].isdigit()]
-def alive(p):
- if os.path.exists("/proc"):
-  try:
-   with open("/proc/%d/stat"%p,"r") as f:s=f.read()
-   i=s.rfind(")")
-   return i>=0 and s[i+2:].split(None,1)[0] not in ("Z","X")
-  except OSError:return False
- if DAR:
-  b=ctypes.create_string_buffer(136)
-  if LP.proc_pidinfo(p,3,1,b,136)!=136:return False
-  st,pid=struct.unpack_from("=I4xI",b,4)
-  return pid==p and st!=5
- return True
-def members(ours):
- r=[]
- for p in pids():
-  if p<=1 or p==me or p==sid:continue
-  try:
-   if os.getsid(p)!=sid:continue
-  except OSError:continue
-  if alive(p) and (ours or carries(p)):r.append(p)
- return r
-signalled=set()
-ours=lives()
-if ours:
- try:os.kill(sid,signal.SIGSTOP)
- except OSError:pass
-ts=members(ours)
-if ts:
- for p in ts:
-  try:os.kill(p,signal.SIGTERM);signalled.add(p)
-  except OSError:pass
- end=time.monotonic()+grace
- while time.monotonic()<end and members(ours):time.sleep(0.05)
- for p in members(ours):
-  try:os.kill(p,signal.SIGKILL);signalled.add(p)
-  except OSError:pass
- end=time.monotonic()+2.0
- while time.monotonic()<end and members(ours):time.sleep(0.05)
-if lives():
- try:os.kill(sid,signal.SIGKILL);signalled.add(sid)
- except OSError:pass
- end=time.monotonic()+2.0
- while time.monotonic()<end and lives():time.sleep(0.05)
-print("killed=%d"%len(signalled))
 "#;
 
 /// PowerShell function `Get-HglHighestOwner`: returns the highest canonical
@@ -649,14 +487,17 @@ exit 0\n",
     }
 }
 
-/// Build a recorded remote command: enters its container (`setsid` session on POSIX `sh`;
-/// named Job Object on PowerShell), writes `records/<owner>/<nonce>.json`, verifies
+/// Build a recorded remote command: enters its container (on POSIX `sh` a session the
+/// staged remote helper `helper` starts, [`super::remote_helper`]; a named Job Object on
+/// PowerShell), writes `records/<owner>/<nonce>.json`, verifies
 /// `highest(owner/) == owner` (exiting [`FENCED_EXIT`] without running `payload` if not),
 /// runs `payload`, drains leftovers in its container, and removes its record.
+#[allow(clippy::too_many_arguments)]
 pub fn recorded_command(
     dialect: Dialect,
     work_dir: &str,
     owner: OwnerMarker,
+    helper: Option<&str>,
     nonce: &str,
     what: &str,
     roots: &[String],
@@ -670,13 +511,9 @@ pub fn recorded_command(
         serde_json::to_string(roots).map_err(|e| format!("encoding record roots: {e}"))?;
     match dialect {
         Dialect::Posix => {
-            // Single-level quoting: BOOT starts a new session (`sid = $$`) and passes
-            // INNER plus positional arguments without nested quote escaping.
-            let boot = "if command -v perl >/dev/null 2>&1; then \
-exec perl -MPOSIX -e 'if(POSIX::setsid()<0){my $p=fork();die $! unless defined $p;if($p){waitpid($p,0);exit($?&127?128+($?&127):$?>>8)}POSIX::setsid()>0 or die $!}exec @ARGV' /bin/sh -c \"$@\"; \
-elif command -v python3 >/dev/null 2>&1; then \
-exec python3 -c 'import os,sys\ntry:os.setsid()\nexcept PermissionError:\n p=os.fork()\n if p:\n  _,s=os.waitpid(p,0);sys.exit(128+(s&127) if s&127 else s>>8)\n os.setsid()\nos.execv(sys.argv[1],sys.argv[1:])' /bin/sh -c \"$@\"; \
-else echo 'hgl-ai: neither perl nor python3 available to start a remote session' >&2; exit 1; fi";
+            // Single-level quoting: the helper starts a new session (`sid = $$`) running
+            // INNER with positional arguments, without nested quote escaping.
+            let helper = posix_helper(helper)?;
             let inner = format!(
                 "{POSIX_HIGHEST_FN}\
 export {NONCE_ENV}=\"$4\"\n\
@@ -685,14 +522,7 @@ rdir=\"$2/records/$3\"\n\
 rec=\"$rdir/$4.json\"\n\
 part=\"$rdir/$4.part\"\n\
 mkdir -p \"$rdir\" || exit 1\n\
-if [ -r \"/proc/$$/stat\" ]; then\n\
-  ldr=\"p:$(awk '{{sub(/^.*) /,\"\"); print $20}}' \"/proc/$$/stat\")\"\n\
-elif command -v python3 >/dev/null 2>&1; then\n\
-  ldr=$(python3 -c 'import ctypes,struct,sys\nif sys.platform==\"darwin\":\n l=ctypes.CDLL(None);l.proc_pidinfo.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_uint64,ctypes.c_void_p,ctypes.c_int];l.proc_pidinfo.restype=ctypes.c_int\n u=ctypes.create_string_buffer(56)\n if l.proc_pidinfo(int(sys.argv[1]),17,0,u,56)==56:print(\"u:%d\"%struct.unpack_from(\"=Q\",u,16)[0])\n' \"$$\" 2>/dev/null)\n\
-  [ -n \"$ldr\" ] || ldr=\"l:$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\"\n\
-else\n\
-  ldr=\"l:$(LC_ALL=C ps -o lstart= -p $$ 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')\"\n\
-fi\n\
+ldr=$(\"$7\" {ARG} token \"$$\" 2>/dev/null)\n\
 printf '{{\"nonce\":\"%s\",\"what\":\"%s\",\"owner\":\"%s\",\"container\":{{\"kind\":\"session\",\"sid\":%s,\"leader\":\"%s\"}},\"roots\":%s}}\\n' \"$4\" \"$5\" \"$3\" \"$$\" \"$ldr\" \"$6\" > \"$part\" && mv \"$part\" \"$rec\" || {{ rm -f \"$part\"; exit 1; }}\n\
 hi=$(hgl_hi \"$odir\")\n\
 if [ \"$hi\" != \"$3\" ]; then\n\
@@ -702,15 +532,13 @@ if [ \"$hi\" != \"$3\" ]; then\n\
 fi\n\
 /bin/sh -c \"$1\"\n\
 rc=$?\n\
-if command -v python3 >/dev/null 2>&1; then\n\
-  python3 -c \"$7\" \"$$\" {GRACE_SECS} >/dev/null 2>&1 || true\n\
-fi\n\
+\"$7\" {ARG} drain \"$$\" {GRACE_SECS} >/dev/null 2>&1 || true\n\
 rm -f \"$rec\"\n\
 exit $rc\n"
             );
             let cmdline = format!(
-                "sh -c {} hgl {} hgl {} {} {} {} {} {} {}",
-                dialect.quote(boot),
+                "{} {ARG} session /bin/sh -c {} hgl {} {} {} {} {} {} {}",
+                dialect.quote(helper),
                 dialect.quote(&inner),
                 dialect.quote(payload),
                 dialect.quote(work_dir),
@@ -718,7 +546,7 @@ exit $rc\n"
                 dialect.quote(nonce),
                 dialect.quote(what),
                 dialect.quote(&roots_json),
-                dialect.quote(POSIX_SELF_DRAIN_PY),
+                dialect.quote(helper),
             );
             posix_checked(cmdline)
         }
@@ -838,18 +666,20 @@ if ($hi -ne {own_q}) {{\n\
     }
 }
 
-/// Guarded kill of a POSIX session recorded by a former holder (or our own cancelled step).
-/// Passes the Python drainer as a positional argument so there is only one level of
-/// shell quoting (staying well within [`MAX_COMMAND`]).
+/// Guarded kill of a POSIX session recorded by a former holder (or our own cancelled step)
+/// through the staged remote helper `helper` (`kill`, [`super::remote_helper`]). Prints
+/// `killed=<n>`.
 pub fn guarded_kill_session(
     work_dir: &str,
     owner: OwnerMarker,
+    helper: &str,
     sid: u32,
     leader: Option<&str>,
     nonce: &str,
     grace_secs: u64,
 ) -> Result<RemoteCmd, String> {
     let d = Dialect::Posix;
+    let helper = posix_helper(Some(helper))?;
     let own = owner.file_name();
     let odir = format!("{work_dir}/owner");
     let wrapper = format!(
@@ -859,16 +689,12 @@ if [ \"$hi\" != \"$3\" ]; then\n\
   printf '{FENCED_MARK} owner %s != %s\\n' \"$hi\" \"$3\" >&2\n\
   exit {FENCED_EXIT}\n\
 fi\n\
-if command -v python3 >/dev/null 2>&1; then\n\
-  python3 -c \"$1\" \"$4\" \"$5\" \"$6\" \"$7\"\n\
-else\n\
-  echo 'killed=0'\n\
-fi\n"
+exec \"$1\" {ARG} kill \"$4\" \"$5\" \"$6\" \"$7\"\n"
     );
     let cmdline = format!(
         "sh -c {} hgl {} {} {} {} {} {} {}",
         d.quote(&wrapper),
-        d.quote(POSIX_SESSION_KILL_PY),
+        d.quote(helper),
         d.quote(&odir),
         d.quote(&own),
         d.quote(&sid.to_string()),
@@ -901,11 +727,13 @@ exit 0",
 /// Guarded kill of our own recorded command identified by `nonce` (used on step cancel,
 /// timeout, or orphan cleanup): checks the owner marker FIRST, reads
 /// `records/<owner>/<nonce>.json` (printing `missing=1` if not yet written), kills its
-/// container on proof, and removes the record when empty (or session drained).
+/// container on proof (on POSIX through the staged remote helper `helper`), and removes
+/// the record when empty (or session drained).
 pub fn guarded_kill_own_record(
     dialect: Dialect,
     work_dir: &str,
     owner: OwnerMarker,
+    helper: Option<&str>,
     nonce: &str,
     grace_secs: u64,
 ) -> Result<RemoteCmd, String> {
@@ -913,21 +741,8 @@ pub fn guarded_kill_own_record(
     let rec = format!("{work_dir}/records/{own}/{nonce}.json");
     match dialect {
         Dialect::Posix => {
+            let helper = posix_helper(helper)?;
             let odir = format!("{work_dir}/owner");
-            let py = format!(
-                "{}{POSIX_SESSION_KILL_PY}",
-                r#"import json,os,sys
-p=sys.argv[1]
-if not os.path.isfile(p):
- print("missing=1 empty=0 killed=0"); sys.exit(0)
-with open(p,"r") as f: r=json.load(f)
-c=r.get("container",{})
-sid=str(c.get("sid",0))
-ldr=str(c.get("leader") or "")
-nonce=str(r.get("nonce") or "")
-sys.argv=["k",sid,ldr,nonce,sys.argv[2]]
-"#
-            );
             let wrapper = format!(
                 "{POSIX_HIGHEST_FN}\
 hi=$(hgl_hi \"$2\")\n\
@@ -939,18 +754,14 @@ if [ ! -f \"$4\" ]; then\n\
   echo 'missing=1 empty=0 killed=0'\n\
   exit 0\n\
 fi\n\
-if command -v python3 >/dev/null 2>&1; then\n\
-  out=$(python3 -c \"$1\" \"$4\" \"$5\") || exit 1\n\
-  rm -f \"$4\"\n\
-  printf 'missing=0 empty=1 %s\\n' \"$out\"\n\
-else\n\
-  echo 'missing=0 empty=0 killed=0'\n\
-fi\n"
+out=$(\"$1\" {ARG} kill-record \"$4\" \"$5\") || exit 1\n\
+rm -f \"$4\"\n\
+printf 'missing=0 empty=1 %s\\n' \"$out\"\n"
             );
             let cmdline = format!(
                 "sh -c {} hgl {} {} {} {} {}",
                 dialect.quote(&wrapper),
-                dialect.quote(&py),
+                dialect.quote(helper),
                 dialect.quote(&odir),
                 dialect.quote(&own),
                 dialect.quote(&rec),
@@ -1250,6 +1061,8 @@ mod tests {
         assert_eq!(back, sh);
     }
 
+    const HELPER: &str = "/remote/work/bin/hgl-ai-helper-0123456789abcdef";
+
     #[test]
     fn posix_recorded_command_records_before_checking_owner_and_fits_budget() {
         let own = OwnerMarker {
@@ -1260,6 +1073,7 @@ mod tests {
             Dialect::Posix,
             "/remote/work",
             own,
+            Some(HELPER),
             NONCE,
             "git",
             &["/remote/work/clone.2".into()],
@@ -1272,16 +1086,84 @@ mod tests {
             "len={}",
             cmd.cmdline.len()
         );
+        // The staged helper leads the session that runs the wrapper.
+        assert!(
+            cmd.cmdline
+                .starts_with(&format!("'{HELPER}' __remote-helper session /bin/sh -c ")),
+            "{}",
+            cmd.cmdline
+        );
+        let token = cmd.cmdline.find("__remote-helper token \"$$\"").unwrap();
         let rec_write = cmd.cmdline.find("mv \"$part\" \"$rec\"").unwrap();
         let owner_check = cmd.cmdline.find("hi=$(hgl_hi \"$odir\")").unwrap();
         let payload_run = cmd.cmdline.find("/bin/sh -c \"$1\"").unwrap();
+        let drain = cmd.cmdline.find("__remote-helper drain \"$$\" 5").unwrap();
         let rec_rm = cmd.cmdline.rfind("rm -f \"$rec\"").unwrap();
         assert!(
-            rec_write < owner_check && owner_check < payload_run && payload_run < rec_rm,
-            "order: record -> check -> payload -> remove"
+            token < rec_write
+                && rec_write < owner_check
+                && owner_check < payload_run
+                && payload_run < drain
+                && drain < rec_rm,
+            "order: token -> record -> check -> payload -> drain -> remove"
         );
-        assert!(cmd.cmdline.contains("POSIX::setsid()"));
         assert!(cmd.cmdline.contains("HGL_AI_RECORD"));
+        assert!(cmd.cmdline.ends_with(&format!(" '{HELPER}'")));
+    }
+
+    /// hgl-ai#1445: no POSIX command needs Perl or Python on the remote, and none is
+    /// built before the helper is staged.
+    #[test]
+    fn posix_commands_run_no_interpreter_and_need_the_staged_helper() {
+        let own = OwnerMarker {
+            locks: 7,
+            generation: 1,
+        };
+        let w = "/remote/work";
+        let roots = [w.to_string()];
+        for cmd in [
+            recorded_command(
+                Dialect::Posix,
+                w,
+                own,
+                Some(HELPER),
+                NONCE,
+                "step",
+                &roots,
+                "x",
+            ),
+            guarded_kill_session(w, own, HELPER, 4242, Some("p:1"), NONCE, GRACE_SECS),
+            guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, GRACE_SECS),
+            create_owner_marker(Dialect::Posix, w, own, NONCE),
+            guarded_script(Dialect::Posix, w, own, "exit 0"),
+        ] {
+            let line = cmd.unwrap().cmdline;
+            for word in ["perl", "python", "ctypes", "POSIX::"] {
+                assert!(!line.contains(word), "{word} in {line}");
+            }
+        }
+        let ks = guarded_kill_session(w, own, HELPER, 4242, None, NONCE, 5)
+            .unwrap()
+            .cmdline;
+        let check = ks.find("hi=$(hgl_hi \"$2\")").unwrap();
+        assert!(check < ks.find("__remote-helper kill \"$4\"").unwrap());
+        let kr = guarded_kill_own_record(Dialect::Posix, w, own, Some(HELPER), NONCE, 5)
+            .unwrap()
+            .cmdline;
+        let check = kr.find("hi=$(hgl_hi \"$2\")").unwrap();
+        assert!(check < kr.find("__remote-helper kill-record \"$4\"").unwrap());
+
+        for helper in [None, Some("")] {
+            let err = recorded_command(Dialect::Posix, w, own, helper, NONCE, "s", &roots, "x");
+            assert_eq!(err.unwrap_err(), "the remote helper is not staged");
+            assert!(guarded_kill_own_record(Dialect::Posix, w, own, helper, NONCE, 5).is_err());
+        }
+        assert!(guarded_kill_session(w, own, "", 4242, None, NONCE, 5).is_err());
+        // PowerShell needs no helper.
+        assert!(
+            recorded_command(Dialect::PowerShell, w, own, None, NONCE, "s", &roots, "x").is_ok()
+        );
+        assert!(guarded_kill_own_record(Dialect::PowerShell, w, own, None, NONCE, 5).is_ok());
     }
 
     #[test]
@@ -1322,6 +1204,7 @@ mod tests {
             Dialect::PowerShell,
             "C:/w",
             own,
+            None,
             NONCE,
             "step",
             &["C:/w/jobs.1/a".into()],
@@ -1405,9 +1288,19 @@ mod tests {
         for d in [Dialect::Posix, Dialect::PowerShell] {
             for cmd in [
                 create_owner_marker(d, work, own, NONCE).unwrap(),
-                recorded_command(d, work, own, NONCE, "step", &[work.into()], "echo hi").unwrap(),
+                recorded_command(
+                    d,
+                    work,
+                    own,
+                    Some(HELPER),
+                    NONCE,
+                    "step",
+                    &[work.into()],
+                    "echo hi",
+                )
+                .unwrap(),
                 guarded_script(d, work, own, "exit 0").unwrap(),
-                guarded_kill_own_record(d, work, own, NONCE, GRACE_SECS).unwrap(),
+                guarded_kill_own_record(d, work, own, Some(HELPER), NONCE, GRACE_SECS).unwrap(),
                 list_records(d, work, own).unwrap(),
                 read_record_file(
                     d,
@@ -1429,8 +1322,8 @@ mod tests {
                 );
             }
         }
-        let ks =
-            guarded_kill_session(work, own, 4242, Some("p:123456"), NONCE, GRACE_SECS).unwrap();
+        let ks = guarded_kill_session(work, own, HELPER, 4242, Some("p:123456"), NONCE, GRACE_SECS)
+            .unwrap();
         assert!(ks.cmdline.len() <= MAX_COMMAND, "len={}", ks.cmdline.len());
         let kj = guarded_kill_job_object(
             work,

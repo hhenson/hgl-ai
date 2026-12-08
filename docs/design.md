@@ -25,7 +25,9 @@ no GitHub or git library.
 | `bus` | NATS connection, provisioning, send, inbox fetch, ack/nak/term/in-progress, KV, leases. | `proto`, `config` |
 | `cap` | Memory and time caps for a command tree (`systemd-run --user --scope` on Linux, `setrlimit` and a resident-memory watchdog elsewhere; macOS does not enforce `RLIMIT_AS`, so there the watchdog alone limits memory). Before a run the soft `RLIMIT_NOFILE` rises to the hard limit (clamped to `kern.maxfilesperproc` on macOS), so parallel steps inherit the host's allowance instead of a 1024 login or service default; the bridge, the builder and `hgl-ai build run` do the same at startup. A bridge turn gets a transient slice of its own, `app-hgl_ai_turn_<id>.slice` with the seat's `MemoryMax`, named in `HGL_AI_SLICE`; a cap inside the turn puts its scope there. The command leads a process group, which is signalled too. Tests that go over a cap on purpose run only with `HGL_AI_OOM_TESTS=1` (CI sets it). | — |
 | `tree` | Worktree layout, create, register, salvage, remove, stale listing. | `proto`, `config`, `bus` |
-| `bridge` | Seat loops, runtime adapters, prompt building, heartbeats, failover, usage scheduling, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `usage` |
+| `seats` | Runtime adapters, sandbox profiles, process supervision and usage scheduling. | `proto`, `config`, `cap`, `seatbelt`, `usage` |
+| `watchers` | Host disk alerts, journal and directory rankings. | `proto`, `tree` |
+| `bridge` | Seat loops, prompt building, heartbeats, failover, usage publishing, cleanup on `landed`. | `proto`, `config`, `bus`, `cap`, `tree`, `seats`, `usage`, `watchers` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus`, `forge` |
 | `forge` | Forge port (`Forge`, `ForgeWrite`, release-back ports), shared HTTP and paging layer (`http`), GitHub and Forgejo providers, `gh` runner (`exec`), request ledger (`meter`), landing guard (`guard`), shared `Settings` and `Error`. | `proto`, `config`, `bus`, `usage` |
 | `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew tap formula and bottle flows. | `proto`, `config`, `bus`, `forge`, `owner` |
@@ -1793,7 +1795,7 @@ experiment (ACCESS-28), not part of either phase.
 | `hgl-ai` commands run in a turn (`gh pick-worker`, `gh tier`, `gh precheck`, `build gate`) | the turn's sign-in, through `GhCli` | issue, open pull requests and comments; changed files, renames and line counts of a head; label events; a pull request's head |
 | Console | OAuth sign-in of its users | who is signed in |
 
-- `AgentEnv::Seat` and `AgentEnv::Provider` (crates/bridge/src/seats/proc.rs) allow `GH_TOKEN`
+- `AgentEnv::Seat` and `AgentEnv::Provider` (crates/seats/src/proc.rs) allow `GH_TOKEN`
   and `GITHUB_TOKEN`. On Linux a turn that is neither Kimi nor a provider profile is not
   filtered at all and inherits the bridge's whole environment.
 - Only macOS confines a turn (Seatbelt), and that profile grants the `gh` configuration
@@ -2549,7 +2551,7 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 
   In `deny`, for that role's turns:
   - The environment is an allowlist for every launch, on Linux too. Today
-    `AgentEnv::Provider` on Linux is a denylist (crates/bridge/src/seats/proc.rs) and a
+    `AgentEnv::Provider` on Linux is a denylist (crates/seats/src/proc.rs) and a
     plain `Seat` turn there is not filtered at all, so removing named variables
     would still pass `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `XDG_CONFIG_HOME`,
     `HGL_AI_HUB_CREDENTIAL` and whatever else the bridge holds. `Provider` becomes

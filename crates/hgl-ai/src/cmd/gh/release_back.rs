@@ -6,11 +6,10 @@ use chrono::Utc;
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
+use hgl_ai_gh::release_back::port::{ConfiguredProviders, providers_from_settings};
 use hgl_ai_gh::release_back::promote::{BusAlerts, PassOpts, PassOutcome, release_pass};
 use hgl_ai_gh::release_back::version::{self, VersionOpts, VersionOutcome, publish_pass};
-use hgl_ai_gh::release_back::{
-    self, History, PrepareOpts, port::providers_from_settings, store::BusReleaseStore,
-};
+use hgl_ai_gh::release_back::{self, History, PrepareOpts, store::BusReleaseStore};
 
 use super::lift;
 use crate::cmd::{Ctx, EXIT_FAIL, EXIT_NOT_READY, EXIT_OK};
@@ -34,12 +33,7 @@ pub(super) struct Args {
     pub(super) once: bool,
 }
 
-pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
-    let cfg = ctx.load_config()?;
-    let settings = Settings::from_config(&cfg)?;
-    let bus = Bus::connect(&cfg).await?;
-    let store = BusReleaseStore::new(&bus);
-
+fn release_providers(cfg: &hgl_ai_config::Config, settings: &Settings) -> ConfiguredProviders {
     let merge_token_file = cfg.github.merge_token_file.clone();
     let gh_factory = Arc::new(move |token_file: Option<&str>| {
         let mut gh = GhCli {
@@ -54,8 +48,33 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Ok(gh)
     });
 
-    let providers =
-        providers_from_settings(&settings, cfg.github.token_file.clone(), Some(gh_factory));
+    providers_from_settings(settings, cfg.github.token_file.clone(), Some(gh_factory))
+}
+
+pub(super) async fn watch(ctx: &Ctx) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let settings = Settings::from_config(&cfg)?;
+    let bus = Bus::connect(&cfg).await?;
+    let providers = release_providers(&cfg, &settings);
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    };
+    release_back::schedule::watch(&bus, &settings, &providers, shutdown)
+        .await
+        .map_err(lift)?;
+    Ok(EXIT_OK)
+}
+
+pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let settings = Settings::from_config(&cfg)?;
+    let bus = Bus::connect(&cfg).await?;
+    let store = BusReleaseStore::new(&bus);
+    let providers = release_providers(&cfg, &settings);
 
     if let Some(commit) = args.write_baseline.as_deref() {
         let holder = format!("release-back-baseline:{}", cfg.host);
@@ -108,12 +127,6 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
 
     // §12.6: passes until the attempt is released, fails or stops (one with --once).
-    let release_cfg = settings.release_config.clone().unwrap_or_default();
-    let checks = release_cfg
-        .repos
-        .get(&hgl_ai_proto::repo_key(&args.repo))
-        .map(|r| r.checks.clone())
-        .unwrap_or_default();
     let alerts = BusAlerts {
         bus: &bus,
         settings: &settings,
@@ -124,8 +137,9 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             .check("a release-back pass")
             .await
             .map_err(lift)?;
-        let opts = PassOpts {
-            prepare: PrepareOpts::from_settings(
+        let opts = PassOpts::from_settings(
+            &settings,
+            PrepareOpts::from_settings(
                 &settings,
                 &args.repo,
                 args.history,
@@ -134,10 +148,8 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 &repo_pins,
             )
             .map_err(lift)?,
-            checks: &checks,
-            reply_author: release_cfg.reply_author.as_deref(),
-            holder: &holder,
-        };
+            &holder,
+        );
         let outcome = Box::pin(release_pass(
             &providers.fork,
             &providers.public,
@@ -211,21 +223,7 @@ impl Owner {
         let settings = Settings::from_config(&cfg)?;
         let bus = Bus::connect(&cfg).await?;
         let (config, _) = hgl_ai_gh::release::load(&bus, repo).await.map_err(lift)?;
-        let merge_token_file = cfg.github.merge_token_file.clone();
-        let gh_factory = Arc::new(move |token_file: Option<&str>| {
-            let mut gh = GhCli {
-                launch: GhLaunch::Operator,
-                merge_token_file: merge_token_file.clone(),
-                ..GhCli::default()
-            };
-            if let Some(p) = token_file {
-                let expanded = hgl_ai_config::expand(p).map_err(|e| Box::new(e.into()))?;
-                gh = gh.with_token_file(&expanded).map_err(Box::new)?;
-            }
-            Ok(gh)
-        });
-        let providers =
-            providers_from_settings(&settings, cfg.github.token_file.clone(), Some(gh_factory));
+        let providers = release_providers(&cfg, &settings);
         let public = hgl_ai_gh::forge::ResolvedRepo::from_config(
             providers.public.resolved_target(repo).map_err(lift)?,
         );
@@ -298,12 +296,6 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
     let port = owner.port(release, guard)?;
     let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
     let repo_pins = release_back::repo_pins_from_settings(&owner.settings);
-    let release_cfg = owner.settings.release_config.clone().unwrap_or_default();
-    let checks = release_cfg
-        .repos
-        .get(&hgl_ai_proto::repo_key(&args.repo))
-        .map(|r| r.checks.clone())
-        .unwrap_or_default();
     let holder = format!("release-publish:{}", owner.host);
     loop {
         guard
@@ -329,8 +321,9 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
         .map_err(lift)?;
         let (state, detail, code) = match &outcome {
             VersionOutcome::NeedsReleaseBack(why) => {
-                let opts = PassOpts {
-                    prepare: PrepareOpts::from_settings(
+                let opts = PassOpts::from_settings(
+                    &owner.settings,
+                    PrepareOpts::from_settings(
                         &owner.settings,
                         &args.repo,
                         args.history,
@@ -339,10 +332,8 @@ pub(super) async fn publish(ctx: &Ctx, args: PublishArgs) -> anyhow::Result<i32>
                         &repo_pins,
                     )
                     .map_err(lift)?,
-                    checks: &checks,
-                    reply_author: release_cfg.reply_author.as_deref(),
-                    holder: &holder,
-                };
+                    &holder,
+                );
                 let pass = Box::pin(release_pass(
                     &providers.fork,
                     &providers.public,

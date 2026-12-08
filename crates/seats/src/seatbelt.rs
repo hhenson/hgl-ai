@@ -6,6 +6,36 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
+#[cfg(feature = "test-util")]
+type ProfileFactory = fn(&Path, &Path, &[PathBuf]) -> io::Result<Launch>;
+
+pub struct LaunchOptions<'a> {
+    required: bool,
+    program: &'a Path,
+    config_path: Option<&'a Path>,
+    #[cfg(feature = "test-util")]
+    test_profile: Option<(&'a Path, ProfileFactory)>,
+}
+
+impl<'a> LaunchOptions<'a> {
+    pub fn new(required: bool, program: &'a Path, config_path: Option<&'a Path>) -> Self {
+        Self {
+            required,
+            program,
+            config_path,
+            #[cfg(feature = "test-util")]
+            test_profile: None,
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn with_test_profile(mut self, root: Option<&'a Path>, factory: ProfileFactory) -> Self {
+        self.test_profile = root.map(|root| (root, factory));
+        self
+    }
+}
+
 pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
     cfg.profile
         .iter()
@@ -22,7 +52,7 @@ pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
+pub fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
     if !cfg!(target_os = "linux") {
         return Err("Claude login profiles require Linux");
     }
@@ -37,25 +67,20 @@ pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'s
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn seat(
+pub fn seat(
     cfg: &Config,
-    opts: &crate::Options,
+    opts: &LaunchOptions<'_>,
     runtime: Runtime,
     work: &Path,
     writable: &[PathBuf],
     screen: bool,
     provider_state: Option<&Path>,
 ) -> io::Result<Option<Launch>> {
-    if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
+    if !hgl_ai_seatbelt::needs_profile(opts.required)? {
         return Ok(None);
     }
     let mut run = profile(cfg, opts, runtime, work, writable, screen, provider_state)?;
-    let bin = opts
-        .bins
-        .get(&runtime)
-        .map(PathBuf::as_path)
-        .unwrap_or_else(|| Path::new(runtime.as_str()));
-    run.grant_program(bin)?;
+    run.grant_program(opts.program)?;
     if runtime == Runtime::Claude {
         let selected = provider_state.map(Path::canonicalize).transpose()?;
         if selected.is_some() {
@@ -87,16 +112,16 @@ pub(crate) fn seat(
 
 fn profile(
     cfg: &Config,
-    opts: &crate::Options,
+    opts: &LaunchOptions<'_>,
     runtime: Runtime,
     work: &Path,
     writable: &[PathBuf],
     screen: bool,
     provider_state: Option<&Path>,
 ) -> io::Result<Launch> {
-    #[cfg(test)]
-    if let Some(root) = &opts.scripted_cli_root {
-        return crate::tests::scripted_seat(work, root, writable);
+    #[cfg(feature = "test-util")]
+    if let Some((root, factory)) = opts.test_profile {
+        return factory(work, root, writable);
     }
     let home = service_home()?;
     let (key, default) = match runtime {
@@ -139,7 +164,6 @@ fn profile(
     }
     let config = run.grant(
         opts.config_path
-            .as_deref()
             .ok_or_else(|| io::Error::other("missing seat configuration path"))?,
         false,
     )?;

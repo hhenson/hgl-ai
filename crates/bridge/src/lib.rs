@@ -10,18 +10,19 @@
 mod assign_drops;
 pub mod bus;
 pub mod disk;
-mod disk_alert;
 mod dispatch_hold;
 mod ended;
 mod failure;
 pub mod holder;
+#[cfg(all(test, feature = "integration-tests"))]
+mod launch_tests;
 pub mod lock;
 pub mod note_send;
 pub mod precheck;
 mod reload;
 mod roles;
 mod screen;
-mod seats;
+mod seat_usage;
 mod service;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -34,6 +35,7 @@ use futures::FutureExt;
 use hgl_ai_bus::BusError;
 use hgl_ai_config::{Binding, Config, SeatConfig};
 use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat, SeatTurn, TaskKey, seat_lock_key};
+use hgl_ai_seats as seats;
 use hgl_ai_tree::{Create, IsClosed, Trees};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinError, JoinHandle};
@@ -205,10 +207,7 @@ pub struct Bridge<B: BusApi> {
     deps: Deps,
     opts: Options,
     gate: Mutex<Gate>,
-    /// The controller's low-disk alert state, loaded at its first use (hgl-ai#538).
-    disk_alert: Mutex<Option<disk_alert::AlertState>>,
-    /// A disk alert is being measured or sent.
-    disk_sending: std::sync::atomic::AtomicBool,
+    disk_alert: hgl_ai_watchers::host_disk::DiskWatcher,
     /// Seats this bridge serves now (it holds their seat lock and lease).
     served: Mutex<BTreeMap<Seat, Arc<SeatRt>>>,
     /// The seat leases held (PROTO-6), refreshed with the heartbeat.
@@ -526,8 +525,7 @@ impl<B: BusApi> Bridge<B> {
             deps,
             opts,
             gate: Mutex::new(Gate::Open),
-            disk_alert: Mutex::default(),
-            disk_sending: std::sync::atomic::AtomicBool::new(false),
+            disk_alert: Default::default(),
             served: Mutex::default(),
             leases: tokio::sync::Mutex::default(),
             registry: Mutex::default(),

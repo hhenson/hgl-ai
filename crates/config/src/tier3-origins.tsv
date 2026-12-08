@@ -1,6 +1,7 @@
 # Recorded pre-move origins of relocated hgl-ai paths (docs/design.md §13, CRATE-6).
 # Columns: <destination_path><TAB><origin_path>. Kept so a fleet's configured
 # `tier3_paths` still naming the old path continues to classify the destination as tier 3.
+crates/bridge/src/launch_tests.rs	crates/bridge/src/seats/proc.rs
 crates/bridge/src/roles/cleanup.rs	crates/bridge/src/cleanup.rs
 crates/bridge/src/roles/completion.rs	crates/bridge/src/completion.rs
 crates/bridge/src/roles/note_checks.rs	crates/bridge/src/note_send.rs
@@ -8,6 +9,12 @@ crates/bridge/src/roles/prompt.rs	crates/bridge/src/prompt.rs
 crates/bridge/src/roles/reclaim.rs	crates/bridge/src/reclaim.rs
 crates/bridge/src/roles/record.rs	crates/bridge/src/record.rs
 crates/bridge/src/roles/turn.rs	crates/bridge/src/turn.rs
+crates/bridge/src/seats/adapter.rs	crates/bridge/src/adapter.rs
+crates/bridge/src/seats/adapter/capture.rs	crates/bridge/src/adapter/capture.rs
+crates/bridge/src/seats/adapter/kimi.rs	crates/bridge/src/adapter/kimi.rs
+crates/bridge/src/seats/proc.rs	crates/bridge/src/proc.rs
+crates/bridge/src/seats/seatbelt.rs	crates/bridge/src/seatbelt.rs
+crates/bridge/src/seats/usage.rs	crates/bridge/src/usage.rs
 crates/forge/src/exec.rs	crates/gh/src/exec.rs
 crates/forge/src/exec/actions.rs	crates/gh/src/exec/actions.rs
 crates/forge/src/exec/conditional.rs	crates/gh/src/exec/conditional.rs
@@ -75,3 +82,26 @@ crates/release/src/release_back/tests/promote/version.rs	crates/gh/src/release_b
 crates/release/src/release_back/tests/public.rs	crates/gh/src/release_back/tests/public.rs
 crates/release/src/release_back/version.rs	crates/gh/src/release_back/version.rs
 crates/release/src/tap.rs	crates/gh/src/tap.rs
+crates/seats/fixtures/agy-crash.synthetic.jsonl	crates/bridge/fixtures/agy-crash.synthetic.jsonl
+crates/seats/fixtures/agy-ok.jsonl	crates/bridge/fixtures/agy-ok.jsonl
+crates/seats/fixtures/agy-quota.synthetic.jsonl	crates/bridge/fixtures/agy-quota.synthetic.jsonl
+crates/seats/fixtures/agy-third-party-quota.jsonl	crates/bridge/fixtures/agy-third-party-quota.jsonl
+crates/seats/fixtures/agy-third-party-quota.stderr	crates/bridge/fixtures/agy-third-party-quota.stderr
+crates/seats/fixtures/claude-crash.synthetic.jsonl	crates/bridge/fixtures/claude-crash.synthetic.jsonl
+crates/seats/fixtures/claude-ok.jsonl	crates/bridge/fixtures/claude-ok.jsonl
+crates/seats/fixtures/claude-quota.synthetic.jsonl	crates/bridge/fixtures/claude-quota.synthetic.jsonl
+crates/seats/fixtures/codex-crash.synthetic.jsonl	crates/bridge/fixtures/codex-crash.synthetic.jsonl
+crates/seats/fixtures/codex-ok.jsonl	crates/bridge/fixtures/codex-ok.jsonl
+crates/seats/fixtures/codex-quota.synthetic.jsonl	crates/bridge/fixtures/codex-quota.synthetic.jsonl
+crates/seats/fixtures/kimi-ok.jsonl	crates/bridge/fixtures/kimi-ok.jsonl
+crates/seats/fixtures/kimi-quota.synthetic.jsonl	crates/bridge/fixtures/kimi-quota.synthetic.jsonl
+crates/seats/src/adapter.rs	crates/bridge/src/seats/adapter.rs
+crates/seats/src/adapter/capture.rs	crates/bridge/src/seats/adapter/capture.rs
+crates/seats/src/adapter/kimi.rs	crates/bridge/src/seats/adapter/kimi.rs
+crates/seats/src/lib.rs	crates/bridge/src/seats.rs
+crates/seats/src/proc.rs	crates/bridge/src/seats/proc.rs
+crates/seats/src/proc/testing.rs	crates/bridge/src/seats/proc.rs
+crates/seats/src/seatbelt.rs	crates/bridge/src/seats/seatbelt.rs
+crates/seats/src/usage.rs	crates/bridge/src/seats/usage.rs
+crates/watchers/src/host_disk.rs	crates/bridge/src/disk_alert.rs
+crates/watchers/src/host_disk.rs	crates/bridge/src/service.rs

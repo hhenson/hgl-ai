@@ -89,8 +89,8 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
     # Process / cgroup / cap / upgrade / handover / startup / CLI polls and shutdown/TLS timeouts
     ("crates/bridge/src/lock.rs", "registry"): "worktree registry lock poll",
     ("crates/bridge/src/lock.rs", "turn_patiently"): "turn lock poll",
-    ("crates/bridge/src/seats/proc.rs", "run_with_env"): "process cgroup poll and shutdown grace timeout",
-    ("crates/bridge/src/seats/proc.rs", "gone_within"): "process group exit poll",
+    ("crates/seats/src/proc.rs", "run_with_env"): "process cgroup poll and shutdown grace timeout",
+    ("crates/seats/src/proc.rs", "gone_within"): "process group exit poll",
     ("crates/build/src/exec/launch.rs", "leader_token"): "leader token handoff poll",
     ("crates/build/src/exec/ssh.rs", "run_with_timeout"): "SSH child exit poll",
     ("crates/build/src/exec/ssh.rs", "connect_via"): "SSH control socket poll",
@@ -113,6 +113,7 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
     ("crates/cap/src/lib.rs", "drain"): "cap output drain poll",
     ("crates/cap/src/lib.rs", "supervise"): "cap child supervision poll",
     ("crates/cap/src/lib.rs", "drain_session"): "cap session process drain poll",
+    ("crates/cap/src/remote_helper.rs", "wait_while"): "remote helper session drain poll",
     ("crates/console/src/service.rs", "run"): "console TLS certificate reload wait",
     ("crates/console/src/service.rs", "serve_until"): "console HTTP shutdown grace timeout",
     ("crates/gh/src/gate.rs", "read_back"): "gate read-back propagation wait",
@@ -155,7 +156,7 @@ ALLOWED_WAITS: dict[tuple[str, str], str] = {
 
 # Reactive per-call exceptions inside a function that also has a baselined periodic loop.
 ALLOWED_CALL_SUBSTRINGS: dict[tuple[str, str], tuple[str, ...]] = {
-    ("crates/bridge/src/seats/usage.rs", "run"): ("sleep_until(earliest)",),
+    ("crates/seats/src/usage.rs", "run"): ("sleep_until(earliest)",),
 }
 
 QUALIFIED_CALL = re.compile(

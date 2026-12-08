@@ -66,7 +66,6 @@ pub async fn serve(
     let mut collectors = JoinSet::new();
     let (usage, refusals) = bridge.start_usage(
         models.values().map(|model| model.runtime),
-        true,
         &mut collectors,
         stopped,
     );

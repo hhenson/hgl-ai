@@ -42,6 +42,7 @@
 pub mod container;
 pub mod nofile;
 pub mod procs;
+pub mod remote_helper;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

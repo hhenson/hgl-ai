@@ -21,6 +21,7 @@ use base64::Engine as _;
 use hgl_ai_proto::build::Platform;
 use sha2::{Digest, Sha256};
 
+use super::remote_helper::{self, ARG as HELPER_ARG};
 use super::remote_owner::{self, RemoteCmd};
 pub use super::remote_owner::{OwnerMarker, RemoteContainer, RemoteRecord};
 pub use super::route::Dial;
@@ -1112,12 +1113,60 @@ enum Orphan {
     Recorded(String),
 }
 
+/// The binary a POSIX remote runs as its helper ([`remote_helper`], hgl-ai#1445): this
+/// process's own executable unless [`set_helper_source`] named another.
+static HELPER_SOURCE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// How long staging the helper may take.
+const HELPER_STAGE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Stage `path` as the remote helper of every POSIX lane in this process instead of its
+/// own executable: tests, whose executable is a test harness. The first call holds.
+#[doc(hidden)]
+pub fn set_helper_source(path: PathBuf) {
+    let _ = HELPER_SOURCE.set(path);
+}
+
+/// The helper's bytes and the name it is staged under (`hgl-ai-helper-<sha256 prefix>`).
+fn helper_image() -> Result<(Vec<u8>, String), String> {
+    let path = match HELPER_SOURCE.get() {
+        Some(p) => p.clone(),
+        // The running image, also once an upgrade replaced its file.
+        None if cfg!(target_os = "linux") => PathBuf::from("/proc/self/exe"),
+        None => std::env::current_exe().map_err(|e| format!("locating this executable: {e}"))?,
+    };
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("reading the remote helper {}: {e}", path.display()))?;
+    let digest = Sha256::digest(&bytes);
+    Ok((
+        bytes,
+        format!("hgl-ai-helper-{}", hex::encode(&digest[..12])),
+    ))
+}
+
+/// The Rust names (`std::env::consts`) of a remote's `uname -s` and `uname -m`.
+fn remote_target(system: &str, machine: &str) -> (String, String) {
+    let os = match system.trim() {
+        "Linux" => "linux".to_string(),
+        "Darwin" => "macos".to_string(),
+        s => s.to_ascii_lowercase(),
+    };
+    let arch = match machine.trim() {
+        "x86_64" | "amd64" => "x86_64".to_string(),
+        "aarch64" | "arm64" => "aarch64".to_string(),
+        m => m.to_string(),
+    };
+    (os, arch)
+}
+
 /// Ownership and replaceable-root state of a recorded remote lane (docs/build.md §2b,
 /// BUILD-19).
 struct RemoteOwnership {
     /// Unique identifier of this proxy instance (makes retrying exclusive marker creation
     /// idempotent after an SSH drop mid-takeover).
     instance_id: String,
+    /// The staged remote helper of a POSIX remote and the connection generation it was
+    /// checked under: checked again after a reconnect.
+    helper: Mutex<Option<(u64, String)>>,
     /// `owner/<locks>.<generation>`, bound from the lane's hub lease before takeover.
     owner: Mutex<Option<OwnerMarker>>,
     /// Current generation of replaceable roots (`jobs.<n>`, `clone.<n>`).
@@ -1214,6 +1263,7 @@ impl ShellExecutor {
         });
         self.recorded = Some(RemoteOwnership {
             instance_id,
+            helper: Mutex::new(None),
             owner: Mutex::new(None),
             generation: AtomicU64::new(1),
         });
@@ -1389,12 +1439,14 @@ impl ShellExecutor {
             return self.exec(script, timeout);
         }
         let (_, owner) = self.require_owner()?;
+        let helper = self.helper()?;
         let nonce = super::launch::new_nonce()
             .map_err(|e| HostError::Failed(format!("generating remote record nonce: {e}")))?;
         let cmd = remote_owner::recorded_command(
             self.dialect,
             &self.work_dir,
             owner,
+            helper.as_deref(),
             &nonce,
             what,
             roots,
@@ -1402,6 +1454,99 @@ impl ShellExecutor {
         )
         .map_err(HostError::Failed)?;
         self.exec_guarded(&cmd, timeout)
+    }
+
+    /// The staged remote helper of a recorded POSIX lane, staged or checked once per
+    /// connection (a reconnect checks it again); `None` for PowerShell and unrecorded
+    /// executors, which need none.
+    fn helper(&self) -> Result<Option<String>, HostError> {
+        let (Some(rec), Dialect::Posix, Target::Ssh(conn)) =
+            (&self.recorded, self.dialect, &self.target)
+        else {
+            return Ok(None);
+        };
+        let g = conn.generation();
+        if let Some((at, path)) = &*rec.helper.lock().unwrap_or_else(|e| e.into_inner())
+            && *at == g
+        {
+            return Ok(Some(path.clone()));
+        }
+        let path = self.stage_helper()?;
+        *rec.helper.lock().unwrap_or_else(|e| e.into_inner()) = Some((g, path.clone()));
+        Ok(Some(path))
+    }
+
+    /// [`Self::helper`] as a startup step, logged with its time.
+    fn startup_helper(&self) -> Result<Option<String>, HostError> {
+        let step = "staging the remote helper";
+        let started = Instant::now();
+        let result = self.helper();
+        if self.dialect == Dialect::Posix && self.recorded.is_some() {
+            log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
+        }
+        result.map_err(|e| owner_step_error(step, e))
+    }
+
+    /// Stage this proxy's own binary as the remote helper, `work_dir/bin/<name>`, unless
+    /// the remote already holds it: the remote's system and machine must be the proxy's,
+    /// and the staged file must answer `probe` as a helper of this protocol does. The file
+    /// is written whole to a private name and moved into place, so a dropped connection
+    /// leaves no partial helper under its name. Not recorded: a record needs the helper,
+    /// and two writers of one name write the same bytes.
+    fn stage_helper(&self) -> Result<String, HostError> {
+        let d = self.dialect;
+        let out = self.exec_line("uname -s; uname -m", SHORT)?;
+        let mut lines = out.stdout.lines();
+        let (os, arch) = remote_target(lines.next().unwrap_or(""), lines.next().unwrap_or(""));
+        let (here_os, here_arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        if !out.ok || os != here_os || arch != here_arch {
+            return Err(HostError::Failed(format!(
+                "the remote is {}/{} and this proxy {here_os}/{here_arch}: a POSIX remote \
+                 runs the proxy's own hgl-ai as its helper, so its proxy must be of the \
+                 same system and machine",
+                hgl_ai_proto::redact::single_line(&os, 40),
+                hgl_ai_proto::redact::single_line(&arch, 40),
+            )));
+        }
+        let (bytes, name) = helper_image().map_err(HostError::Failed)?;
+        let dir = format!("{}/bin", self.work_dir);
+        let path = format!("{dir}/{name}");
+        let want = remote_helper::probe_line(here_os, here_arch);
+        let answers = |what: &str| -> Result<bool, HostError> {
+            let out = self.exec_line(&format!("{} {HELPER_ARG} probe", d.quote(&path)), SHORT)?;
+            if out.ok && out.stdout.trim() == want {
+                return Ok(true);
+            }
+            tracing::debug!(builder = %self.conn().label, what, "the remote helper does not answer");
+            Ok(false)
+        };
+        if answers("staged")? {
+            return Ok(path);
+        }
+        let script = format!(
+            "umask 077\n\
+d={dir_q}\n\
+p=\"$d/{name}.part.$$\"\n\
+mkdir -p \"$d\" && cat > \"$p\" && [ \"$(wc -c < \"$p\" | tr -d ' ')\" = {len} ] && \
+chmod 700 \"$p\" && mv -f \"$p\" {path_q} || {{ rm -f \"$p\"; exit 1; }}\n",
+            dir_q = d.quote(&dir),
+            path_q = d.quote(&path),
+            len = bytes.len(),
+        );
+        let cmdline = d.command(&script).map_err(HostError::Failed)?;
+        let out = self.exec_raw(&cmdline, Some(&bytes), HELPER_STAGE_TIMEOUT)?;
+        if !out.ok {
+            return Err(HostError::Failed(format!(
+                "copying the helper to the remote: {}",
+                failure(&out)
+            )));
+        }
+        if !answers("copied")? {
+            return Err(HostError::Failed(format!(
+                "the remote helper {name} does not run on the remote"
+            )));
+        }
+        Ok(path)
     }
 
     fn verify_owner(&self) -> Result<(), HostError> {
@@ -1425,10 +1570,12 @@ impl ShellExecutor {
     /// yet (still starting), or `Err` on unreachable / fenced.
     fn kill_recorded_nonce(&self, nonce: &str) -> Result<bool, HostError> {
         let (_, owner) = self.require_owner()?;
+        let helper = self.helper()?;
         let cmd = remote_owner::guarded_kill_own_record(
             self.dialect,
             &self.work_dir,
             owner,
+            helper.as_deref(),
             nonce,
             remote_owner::GRACE_SECS,
         )
@@ -2147,6 +2294,17 @@ impl Executor for Ssh {
                     return r;
                 }
             };
+            let helper = match self.helper() {
+                Ok(h) => h,
+                Err(HostError::Unreachable(_)) => {
+                    r.unreachable = true;
+                    return r;
+                }
+                Err(HostError::Failed(e)) => {
+                    r.error = Some(e);
+                    return r;
+                }
+            };
             let nonce = match super::launch::new_nonce() {
                 Ok(n) => n,
                 Err(e) => {
@@ -2167,6 +2325,7 @@ impl Executor for Ssh {
                 self.dialect,
                 &self.work_dir,
                 owner,
+                helper.as_deref(),
                 &nonce,
                 "step",
                 &roots,
@@ -2476,6 +2635,7 @@ impl Executor for Ssh {
         *rec.owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(marker);
         rec.generation
             .store(root_generation.max(1), Ordering::SeqCst);
+        self.startup_helper()?;
         let step = "verifying adopted remote owner";
         let started = Instant::now();
         let result = self.verify_owner();
@@ -2489,6 +2649,8 @@ impl Executor for Ssh {
         };
         self.reachable()?;
         let (_, owner) = self.require_owner()?;
+        // 0. A POSIX remote's helper, which the records and kills below need.
+        let helper = self.startup_helper()?;
         let run = |step, cmd, timeout| {
             if cancel.is_cancelled() {
                 return Err(HostError::Failed("remote takeover cancelled".into()));
@@ -2637,12 +2799,19 @@ impl Executor for Ssh {
                         let kill_cmd = remote_owner::guarded_kill_session(
                             &self.work_dir,
                             owner,
+                            helper.as_deref().unwrap_or(""),
                             sid,
                             leader.as_deref(),
                             &record.nonce,
                             remote_owner::GRACE_SECS,
                         );
                         let kill_out = run("draining remote POSIX session", kill_cmd, SHORT)?;
+                        if !kill_out.ok {
+                            return Err(HostError::Failed(format!(
+                                "draining a former holder's remote session: {}",
+                                failure(&kill_out)
+                            )));
+                        }
                         total_killed +=
                             remote_owner::parse_kv_usize(&kill_out.stdout, "killed").unwrap_or(0);
                         let rm = remote_owner::remove_file_guarded(
@@ -2697,6 +2866,17 @@ impl Executor for Ssh {
             let result = self.mkdirs(&root);
             log_startup_step(&self.conn().label, step, started.elapsed(), result.is_ok());
             result.map_err(|e| owner_step_error(step, e))?;
+        }
+        // Other builds' helpers. A former holder's command that would still run one
+        // fails before it records, or after its marker check, as a fenced one does.
+        if let Some(path) = &helper {
+            let body = format!(
+                "for f in {bin}/hgl-ai-helper-*; do [ \"$f\" = {path_q} ] || rm -f \"$f\"; done\nexit 0",
+                bin = self.dialect.quote(&format!("{}/bin", self.work_dir)),
+                path_q = self.dialect.quote(path),
+            );
+            let rm = remote_owner::guarded_script(self.dialect, &self.work_dir, owner, &body);
+            let _ = run("removing former remote helpers", rm, SHORT)?;
         }
         for (marker, file) in unproven_records {
             let path = format!("{}/records/{marker}/{file}", self.work_dir);

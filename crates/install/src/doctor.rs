@@ -109,8 +109,10 @@ pub use forge::{
 mod host;
 mod macos;
 mod podman;
+mod podman_probe;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
+pub use podman_probe::{ARG as PODMAN_PROBE_ARG, main as podman_probe};
 mod recipes;
 use recipes::checks as recipe_checks;
 pub use recipes::{

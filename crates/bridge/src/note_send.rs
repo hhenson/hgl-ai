@@ -32,7 +32,7 @@ use crate::bus::BusApi;
 /// The address of the turn's send endpoint (`<loopback IPv4>:<port>`).
 pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
 /// The per-turn token the endpoint requires.
-pub const TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
+pub const TOKEN_ENV: &str = crate::proc::NOTE_TOKEN_ENV;
 
 /// Longest request taken: a note's payload limit plus room for the envelope's fields.
 /// JSON escaping of a body can take six bytes per input byte, so the bound leaves for it.

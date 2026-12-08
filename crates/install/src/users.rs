@@ -1042,6 +1042,8 @@ mod tests {
             0..0,
             [
                 "$KV.HGL_BUILD.recipe.>".into(),
+                "$KV.HGL_BUILD.release-back-epoch.>".into(),
+                "$KV.HGL_BUILD.release-back.>".into(),
                 "$KV.HGL_BUILD.release.>".into(),
                 "$KV.HGL_BUILD.review-recipe.>".into(),
             ],
@@ -1736,10 +1738,17 @@ mod tests {
             (Role::Controller, "controller"),
             (Role::Lander, "pin-updater"),
             (Role::Lander, "recipe-refresher"),
+            (Role::Lander, hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK),
             (Role::ForgeBackup, hgl_ai_proto::FORGE_BACKUP_SCHEDULE),
         ];
         for (role, responder) in feeds {
             let c = hgl_ai_proto::responder_consumer(responder);
+            assert!(
+                role_services(role)
+                    .iter()
+                    .any(|s| s.subject == format!("$JS.API.CONSUMER.INFO.HGL_EVENTS.{c}")),
+                "{role} opens {c}"
+            );
             assert!(
                 role_services(role)
                     .iter()
@@ -1927,11 +1936,26 @@ mod tests {
             (Role::Coord, ["coordinator", "watcher"].as_slice()),
             (Role::Console, ["console"].as_slice()),
             (Role::Controller, ["controller"].as_slice()),
-            (Role::Lander, ["pin-updater", "recipe-refresher"].as_slice()),
+            (
+                Role::Lander,
+                [
+                    "pin-updater",
+                    "recipe-refresher",
+                    hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK,
+                ]
+                .as_slice(),
+            ),
         ] {
             let p = permissions(r).unwrap();
             for responder in responders {
                 let c = hgl_ai_proto::responder_consumer(responder);
+                assert!(
+                    p.publish_allow.iter().any(|subject| nats_match(
+                        subject,
+                        &format!("$JS.API.CONSUMER.INFO.HGL_EVENTS.{c}")
+                    )),
+                    "{r} opens {c}"
+                );
                 assert!(
                     p.publish_allow
                         .contains(&format!("$JS.API.CONSUMER.MSG.NEXT.HGL_EVENTS.{c}")),

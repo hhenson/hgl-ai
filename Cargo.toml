@@ -18,7 +18,9 @@ hgl-ai-config = { path = "crates/config" }
 hgl-ai-bus = { path = "crates/bus" }
 hgl-ai-cap = { path = "crates/cap" }
 hgl-ai-seatbelt = { path = "crates/seatbelt" }
+hgl-ai-seats = { path = "crates/seats" }
 hgl-ai-tree = { path = "crates/tree" }
+hgl-ai-watchers = { path = "crates/watchers" }
 hgl-ai-bridge = { path = "crates/bridge" }
 hgl-ai-install = { path = "crates/install" }
 hgl-ai-forge = { path = "crates/forge" }

@@ -3,6 +3,11 @@ use super::*;
 use crate::client::podman::{NAME, SERVICE, UNIT, digest};
 use serde_json::Value;
 
+/// The builder image's hgl-ai (`containers/Containerfile.toolchain`).
+const CONTAINER_HGL_AI: &str = "/usr/local/bin/hgl-ai";
+/// The builder image's recipe-step identity change (`packaging/hgl-builder-step`).
+const STEP: &str = "/usr/local/bin/hgl-builder-step";
+
 pub fn podman_unit(sys: &dyn System) -> std::path::PathBuf {
     sys.env()
         .xdg_config_home
@@ -89,13 +94,14 @@ pub fn podman_checks(sys: &dyn System) -> Vec<Check> {
         ]))
         .is_some_and(|out| out.trim() == "local 0")
     });
-    let template = include_str!("podman-probe.py");
+    // The image's own hgl-ai runs the probe (`podman_probe`): the container needs no
+    // interpreter for it.
     let probe = |step| {
         let mut cmd = Cmd::new("podman").args(["exec", NAME]);
         if step {
-            cmd = cmd.arg("/usr/local/bin/hgl-builder-step");
+            cmd = cmd.arg(STEP);
         }
-        cmd = cmd.args(["/usr/bin/python3", "-I", "-c", template]);
+        cmd = cmd.args([CONTAINER_HGL_AI, super::PODMAN_PROBE_ARG]);
         if step {
             cmd = cmd.arg("step");
         }
@@ -137,7 +143,145 @@ pub fn podman_checks(sys: &dyn System) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::Output;
+    use crate::sys::fake::Fake;
     use serde_json::json;
+
+    const PIN: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A Podman builder host whose every check holds until `respond` says otherwise.
+    fn host(d: &std::path::Path, respond: impl Fn(&str) -> Option<Output> + 'static) -> Fake {
+        let f = Fake::new(d, crate::Os::Linux);
+        let unit = podman_unit(&f);
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        std::fs::write(
+            &unit,
+            format!("[Container]\nImage=ghcr.io/hgl/builder@{PIN}\n"),
+        )
+        .unwrap();
+        let inspect = json!([{
+            "State": {"Running": true},
+            "ImageDigest": PIN,
+            "HostConfig": {"Privileged": false, "ReadonlyRootfs": true, "SecurityOpt": ["no-new-privileges"]},
+            "Mounts": [
+                {"Type":"volume","Name":"hgl-builder-credential","Destination":"/etc/hgl-builder","RW":false},
+                {"Type":"volume","Name":"hgl-builder-work","Destination":"/work","RW":true},
+                {"Type":"volume","Name":"hgl-builder-logs","Destination":"/var/lib/hgl-builder","RW":true}
+            ]
+        }])
+        .to_string();
+        f.on(move |c| {
+            let line = c.line();
+            if let Some(o) = respond(&line) {
+                return o;
+            }
+            let out = if line == "id -un" {
+                "hgl_build"
+            } else if line.starts_with("podman info") {
+                "true"
+            } else if line.starts_with("podman container inspect") {
+                &inspect
+            } else if line.contains("is-active") {
+                "active"
+            } else if line.contains("--property=Restart") {
+                "on-failure"
+            } else if line.starts_with("podman volume inspect") {
+                "local 0"
+            } else {
+                ""
+            };
+            Output::success(out)
+        });
+        f
+    }
+
+    fn failed(checks: &[Check]) -> Vec<&str> {
+        checks
+            .iter()
+            .filter(|c| c.level == Level::Fail)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    /// hgl-ai#1445: the probes run the image's hgl-ai, as root and as the step user; no
+    /// interpreter.
+    #[test]
+    fn doctor_probes_the_container_with_its_own_hgl_ai() {
+        let d = tempfile::tempdir().unwrap();
+        let f = host(d.path(), |_| None);
+        let checks = podman_checks(&f);
+        assert_eq!(failed(&checks), Vec::<&str>::new());
+        let probes: Vec<String> = f
+            .queries()
+            .into_iter()
+            .filter(|q| q.starts_with("podman exec"))
+            .collect();
+        assert_eq!(
+            probes,
+            [
+                format!("podman exec {NAME} /usr/local/bin/hgl-ai __podman-probe"),
+                format!(
+                    "podman exec {NAME} /usr/local/bin/hgl-builder-step /usr/local/bin/hgl-ai __podman-probe step"
+                ),
+            ]
+        );
+        assert!(f.queries().iter().all(|q| !q.contains("python")));
+    }
+
+    #[test]
+    fn a_failing_probe_fails_only_its_check_without_its_output() {
+        let d = tempfile::tempdir().unwrap();
+        let f = host(d.path(), |l| {
+            l.ends_with("__podman-probe step")
+                .then(|| Output::failure(1, "GH_TOKEN=secret"))
+        });
+        let checks = podman_checks(&f);
+        assert_eq!(failed(&checks), ["Podman step denied builder credential"]);
+        let text = serde_json::to_string(&checks).unwrap();
+        assert!(!text.contains("secret"));
+
+        let f = host(d.path(), |l| {
+            l.ends_with("__podman-probe")
+                .then(|| Output::failure(1, ""))
+        });
+        assert_eq!(
+            failed(&podman_checks(&f)),
+            ["Podman builder credential and token isolation"]
+        );
+    }
+
+    #[test]
+    fn a_rootful_engine_fails_the_rootless_check() {
+        let d = tempfile::tempdir().unwrap();
+        let f = host(d.path(), |l| {
+            l.starts_with("podman info")
+                .then(|| Output::success("false"))
+        });
+        assert_eq!(
+            failed(&podman_checks(&f)),
+            ["Podman service account and rootless engine"]
+        );
+    }
+
+    #[test]
+    fn without_podman_every_container_check_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let f = host(d.path(), |l| {
+            l.starts_with("podman ")
+                .then(|| Output::failure(127, "podman: command not found"))
+        });
+        let checks = podman_checks(&f);
+        // Only the unit's restart policy is systemd's alone.
+        let passed: Vec<&str> = checks
+            .iter()
+            .filter(|c| c.level != Level::Fail)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(passed, ["Podman builder restart on failure"], "{checks:?}");
+        assert_eq!(failed(&checks).len(), 7);
+        assert!(checks.iter().all(|c| !c.detail.contains("not found")));
+    }
+
     #[test]
     fn accepts_only_the_three_role_volumes() {
         let mut c = json!({"Mounts": [

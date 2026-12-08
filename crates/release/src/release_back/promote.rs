@@ -26,10 +26,11 @@ use super::git::{GitEndpoint, ReleaseWorkspace};
 use super::port::{BoxFuture, ReleaseForgePort};
 use super::public::ReleasePublicPort;
 use super::replies::{self, ReplyNext, ReplyRecord};
+use super::schedule::{ScheduledPass, ScheduledTick};
 use super::store::{ReleaseLease, ReleaseStore, acquire_release_lease_waiting};
 use super::{
-    AttemptState, ConfirmedRelease, PrepareOpts, ReleaseAttempt, ReleaseBackRecord,
-    ensure_baseline_held, prepare_release,
+    AttemptState, ConfirmedRelease, Preparation, PrepareOpts, ReleaseAttempt, ReleaseBackRecord,
+    ensure_baseline_held, prepare_release_for_pass,
 };
 use crate::{Error, Result, Settings, invalid, short};
 
@@ -166,6 +167,24 @@ pub struct PassOpts<'a> {
     pub holder: &'a str,
 }
 
+impl<'a> PassOpts<'a> {
+    pub fn from_settings(
+        settings: &'a Settings,
+        prepare: PrepareOpts<'a>,
+        holder: &'a str,
+    ) -> Self {
+        let config = settings.release_config.as_ref();
+        Self {
+            checks: config
+                .and_then(|c| c.repos.get(&hgl_ai_proto::repo_key(prepare.repo)))
+                .map_or(&[], |r| &r.checks),
+            reply_author: config.and_then(|c| c.reply_author.as_deref()),
+            prepare,
+            holder,
+        }
+    }
+}
+
 /// What one pass ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PassOutcome {
@@ -178,7 +197,7 @@ pub enum PassOutcome {
     Waiting(String),
     /// The attempt failed (FORGE-9) and is closed; the next pass starts a new one on P.
     Failed { attempt: String, reason: String },
-    /// Stopped and alerted; nothing was pushed or forced.
+    /// Stopped with a reason for the operator.
     Stopped(String),
     /// FORGE-9's hold: too many failed attempts within a day.
     Held(String),
@@ -216,6 +235,7 @@ struct Pass<'a> {
     rec: ReleaseBackRecord,
     rev: u64,
     now: DateTime<Utc>,
+    tick: Option<ScheduledTick<'a>>,
 }
 
 impl Pass<'_> {
@@ -227,6 +247,12 @@ impl Pass<'_> {
             .save_record_fenced(&self.repo, &self.rec, self.rev, self.lease)
             .await?;
         Ok(())
+    }
+
+    fn remember_tick(&mut self, attempt: Option<String>) {
+        if let Some(tick) = self.tick {
+            self.rec.scheduled_pass = Some(ScheduledPass::new(tick, attempt));
+        }
     }
 
     fn attempt(&self) -> &ReleaseAttempt {
@@ -465,6 +491,27 @@ pub async fn release_pass(
     alerts: &dyn ReleaseAlerts,
     opts: &PassOpts<'_>,
 ) -> Result<PassOutcome> {
+    pass_with_tick(
+        fork_port,
+        public_port,
+        public_api,
+        store,
+        alerts,
+        opts,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn pass_with_tick(
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    public_api: &dyn ReleasePublicPort,
+    store: &dyn ReleaseStore,
+    alerts: &dyn ReleaseAlerts,
+    opts: &PassOpts<'_>,
+    tick: Option<ScheduledTick<'_>>,
+) -> Result<PassOutcome> {
     crate::bump::check_repo(opts.prepare.repo)?;
     let repo = repo_key(opts.prepare.repo);
     // Taking the lease fences the hub record and the fork before ownership takes effect (#857).
@@ -481,6 +528,7 @@ pub async fn release_pass(
         alerts,
         opts,
         &repo,
+        tick,
     )
     .await;
     let _ = lease.release().await;
@@ -497,9 +545,23 @@ async fn pass_held(
     alerts: &dyn ReleaseAlerts,
     opts: &PassOpts<'_>,
     repo: &str,
+    tick: Option<ScheduledTick<'_>>,
 ) -> Result<PassOutcome> {
+    if tick.as_ref().is_some_and(ScheduledTick::expired) {
+        return Ok(PassOutcome::Nothing("release-back tick expired".into()));
+    }
     let now = opts.prepare.now;
     let (rec, rev) = store.load_record(repo).await?.unwrap_or_default();
+    if let Some(tick) = tick
+        && rec
+            .scheduled_pass
+            .as_ref()
+            .is_some_and(|pass| pass.handled(tick, rec.attempt.as_ref().map(|a| a.id.as_str())))
+    {
+        return Ok(PassOutcome::Nothing(
+            "release-back tick already handled".into(),
+        ));
+    }
     let mut pass = Pass {
         lease,
         store,
@@ -508,6 +570,7 @@ async fn pass_held(
         rec,
         rev,
         now,
+        tick,
     };
     let mut remotes = Remotes {
         fork: fork_port.git_endpoint(repo)?,
@@ -517,7 +580,12 @@ async fn pass_held(
     };
     pass.flush_owed_alerts().await?;
 
-    let outcome = if pass.rec.attempt.is_some() {
+    let outcome = if let Some(attempt) = &pass.rec.attempt {
+        if pass.tick.is_some() {
+            pass.remember_tick(Some(attempt.id.clone()));
+            pass.save("recording the scheduled pass on the active attempt")
+                .await?;
+        }
         drive(&mut pass, &mut remotes, public_api, now).await?
     } else {
         match start_attempt(&mut pass, &mut remotes, fork_port, public_port, opts).await? {
@@ -532,14 +600,20 @@ async fn pass_held(
     // Replies are reconciled on every pass. Trouble with them never hides what happened to
     // the attempt; the next pass reconciles again.
     let replies = settle_replies(&mut pass, public_api, opts.reply_author, now).await;
-    match (outcome, replies) {
+    let outcome = match (outcome, replies) {
         (o @ (PassOutcome::Nothing(_) | PassOutcome::Waiting(_)), Err(e)) => {
             drop(o);
             Err(e)
         }
         (PassOutcome::Nothing(_), Ok(Some(wait))) => Ok(PassOutcome::Waiting(wait)),
         (o, _) => Ok(o),
+    }?;
+    if pass.tick.is_some() {
+        pass.remember_tick(None);
+        pass.save("completing the scheduled release-back pass")
+            .await?;
     }
+    Ok(outcome)
 }
 
 /// Steps 1 to 4 for a new attempt. Returns an outcome when the pass stops before one exists.
@@ -609,12 +683,18 @@ async fn start_attempt(
         .retain(|k| !k.starts_with("hold:") || live.contains(k));
 
     // Steps 1 and 2: P, M-prev, M, FORGE-8 and the manifest; step 4's R is built in memory.
-    let prepared = match prepare_release(fork_port, public_port, pass.store, &opts.prepare).await {
-        Ok(p) => p,
-        Err(Error::Invalid(msg)) if msg.starts_with("nothing to release") => {
-            return Ok(Some(PassOutcome::Nothing(msg)));
-        }
-        Err(e) => return Err(e),
+    let prepared = match prepare_release_for_pass(
+        fork_port,
+        public_port,
+        pass.store,
+        &opts.prepare,
+        pass.tick.is_some(),
+    )
+    .await?
+    {
+        Preparation::Ready(prepared) => *prepared,
+        Preparation::Unchanged(reason) => return Ok(Some(PassOutcome::Nothing(reason))),
+        Preparation::RepairRequired(reason) => return Ok(Some(PassOutcome::Stopped(reason))),
     };
     let plan = &prepared.plan;
     if !plan.manifest.fixes_public_issues.is_empty() && opts.reply_author.is_none() {
@@ -643,6 +723,7 @@ async fn start_attempt(
         owed: None,
         checks: opts.checks.to_vec(),
     });
+    pass.remember_tick(Some(plan.attempt_id.clone()));
     pass.save("storing the release attempt").await?;
     remotes.ws = Some(prepared.workspace);
     Ok(None)

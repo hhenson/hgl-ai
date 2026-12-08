@@ -115,7 +115,11 @@ struct Opts {
     rust: bool,
 }
 
+/// The fake `ssh`; its POSIX remotes run the test build of the remote helper.
 fn fake_ssh() -> PathBuf {
+    hgl_ai_build::exec::ssh::set_helper_source(PathBuf::from(env!(
+        "CARGO_BIN_EXE_hgl-ai-remote-helper"
+    )));
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
 }
 

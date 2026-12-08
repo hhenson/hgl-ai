@@ -388,18 +388,18 @@ pub fn default_tier3_paths(repo: &str) -> Vec<String> {
 /// against every recorded origin as well.
 pub fn recorded_path_origins(path: &str) -> Vec<&'static str> {
     let mut origins = Vec::new();
-    let mut current = path;
-    while let Some(origin) = include_str!("tier3-origins.tsv")
-        .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| line.split_once('\t'))
-        .find_map(|(dest, src)| (dest == current).then_some(src))
-    {
-        if origins.contains(&origin) || origin == path {
-            break;
+    let mut pending = vec![path];
+    while let Some(current) = pending.pop() {
+        for (dest, origin) in include_str!("tier3-origins.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('\t'))
+        {
+            if dest == current && origin != path && !origins.contains(&origin) {
+                origins.push(origin);
+                pending.push(origin);
+            }
         }
-        origins.push(origin);
-        current = origin;
     }
     origins
 }
@@ -419,6 +419,8 @@ pub fn unlisted_sensitive_path(path: &str) -> bool {
         "crates/install/",
         "crates/bus/",
         "crates/bridge/",
+        "crates/seats/",
+        "crates/watchers/",
         "crates/proto/",
         "crates/config/",
     ];
@@ -570,6 +572,15 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_disk_keeps_both_bridge_path_origins_and_the_sensitive_fallback() {
+        let path = "crates/watchers/src/host_disk.rs";
+        assert!(unlisted_sensitive_path(path));
+        let origins = recorded_path_origins(path);
+        assert!(origins.contains(&"crates/bridge/src/service.rs"));
+        assert!(origins.contains(&"crates/bridge/src/disk_alert.rs"));
+    }
 
     #[test]
     fn the_crates_split_from_gh_are_sensitive_before_any_move() {

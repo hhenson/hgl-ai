@@ -2925,7 +2925,7 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         ),
     )
     .unwrap();
-    // The seat launch, as the bridge composes it (crates/bridge/src/seats/seatbelt.rs): the
+    // The seat launch, as the bridge composes it (crates/seats/src/seatbelt.rs): the
     // configuration and its directory handle, the hub credential, the toolchain, and
     // the task directory as the work grant.
     let cache = dir.join("seat-cache");
@@ -3778,4 +3778,28 @@ cat "$dir/$reply"
             text(&o)
         );
     }
+}
+
+/// hgl-ai#1445: the binary's internal entry points answer before its command line is
+/// parsed: the remote helper a proxy stages on a POSIX remote, and doctor's Podman probe,
+/// which prints nothing and refuses unknown arguments.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn internal_entry_points_answer_before_the_command_line() {
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let out = Command::new(bin)
+        .args(["__remote-helper", "probe"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        hgl_ai_build::exec::remote_helper::probe_line(std::env::consts::OS, std::env::consts::ARCH)
+    );
+    let out = Command::new(bin)
+        .args(["__podman-probe", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
 }
