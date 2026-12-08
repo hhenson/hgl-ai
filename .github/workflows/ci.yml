@@ -23,8 +23,6 @@ env:
   # One toolchain for every job, so a new stable release does not change the
   # lints under a pull request. The workspace's rust-version is the minimum.
   RUST_TOOLCHAIN: 1.98.1
-  # The hub version `hgl-ai server install` pins; the bus tests run against it.
-  NATS_VERSION: 2.15.3
   # The console's telemetry page (crates/console/web) builds with this Node.
   NODE_VERSION: 22.22.1
 
@@ -122,37 +120,36 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
-      # The pinned release, on PATH: the live bus tests skip themselves
-      # without it. The checksums are from the release's SHA256SUMS and change
-      # with NATS_VERSION.
-      - name: Select nats-server
+      - name: Select pinned NATS asset
         id: nats
         shell: bash
+        env:
+          ARTIFACT_LOCK: ${{ vars.ARTIFACT_LOCK || 'containers/versions.toml' }}
         run: |
           case "$RUNNER_OS-$RUNNER_ARCH" in
-            Linux-X64) arch=linux-amd64 sha256=32e18c1e78d7ef4f86e483070eef3abb2647c3d4d67e29668077c7ad81da0797 ;;
-            Linux-ARM64) arch=linux-arm64 sha256=4a2088b3ec7103bf79d6484f55e80ab5d10204811d9ae6f7a33e8544d98dd45d ;;
-            macOS-ARM64) arch=darwin-arm64 sha256=a7e25e32247024449e32dcb7129ff416dca3a2cd569fe3c205603ecf8fe5f810 ;;
-            macOS-X64) arch=darwin-amd64 sha256=d274cfb9d6e26ffbb04007bfe744d46a8b4f4e5d218741f8ee89aa687c658bc1 ;;
-            *) echo "::error::no nats-server build for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+            Linux-X64) platform=linux-amd64 ;;
+            Linux-ARM64) platform=linux-arm64 ;;
+            macOS-X64) platform=darwin-amd64 ;;
+            macOS-ARM64) platform=darwin-arm64 ;;
+            *) echo "::error::no NATS asset for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
           esac
-          echo "arch=$arch" >> "$GITHUB_OUTPUT"
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          python3 containers/artifacts.py "$platform" --artifact-lock "$ARTIFACT_LOCK" >> "$GITHUB_OUTPUT"
       # The release tarball, so a run downloads only on a miss. Any ref saves
       # one: it is small and has no restore-keys.
       - id: nats-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: &nats-cache-path ${{ runner.temp }}/nats/nats-server.tar.gz
-          key: nats-server-tarball-${{ env.NATS_VERSION }}-${{ steps.nats.outputs.arch }}-${{ steps.nats.outputs.sha256 }}
+          key: nats-server-tarball-${{ steps.nats.outputs.name }}-${{ steps.nats.outputs.sha256 }}
       # Every run checks the tarball before unpacking it, restored or not.
       - name: Install nats-server
         shell: bash
         env:
-          ARCH: ${{ steps.nats.outputs.arch }}
+          NAME: ${{ steps.nats.outputs.name }}
+          URL: ${{ steps.nats.outputs.url }}
           SHA256: ${{ steps.nats.outputs.sha256 }}
         run: |
-          name="nats-server-v${NATS_VERSION}-${ARCH}"
+          printf 'NATS %s SHA-256 %s\n' "$URL" "$SHA256"
           dir="$RUNNER_TEMP/nats"
           tarball="$dir/nats-server.tar.gz"
           mkdir -p "$dir/bin"
@@ -165,11 +162,11 @@ jobs:
             # --retry-all-errors: --retry alone gives up on statuses such as
             # 618. With no --retry-delay the wait doubles from 1s.
             curl -fsSL --retry 6 --retry-all-errors -o "$tarball" \
-              "https://github.com/nats-io/nats-server/releases/download/v${NATS_VERSION}/$name.tar.gz"
+              --proto '=https' -- "$URL"
             verify
           fi
           tar -xzf "$tarball" -C "$dir"
-          mv "$dir/$name/nats-server" "$dir/bin/nats-server"
+          mv "$dir/$NAME/nats-server" "$dir/bin/nats-server"
           echo "$dir/bin" >> "$GITHUB_PATH"
           "$dir/bin/nats-server" --version
       # Reached only after the checksum passed.
