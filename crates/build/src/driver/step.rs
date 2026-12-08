@@ -1,0 +1,178 @@
+//! Preparation, execution and parsing of an individual recipe step.
+use std::path::PathBuf;
+
+use super::{Options, read_log};
+use crate::exec::{Cancel, Executor, HostError, StepSpec, Workspace, expand_vars};
+use crate::parse::{self, Parsed, Reports};
+use crate::recipe::{Need, Recipe, Step, sdk_var};
+use hgl_ai_proto::build::{StepStatus, StepSummary};
+
+pub(super) struct StepContext<'a> {
+    pub exec: &'a dyn Executor,
+    pub ws: &'a Workspace,
+    pub recipe: &'a Recipe,
+    pub opts: &'a Options,
+    pub build_env: Vec<(String, String)>,
+    pub outputs: [(String, String); 2],
+}
+
+pub(super) struct Completion {
+    pub summary: StepSummary,
+    pub parsed: Parsed,
+    pub unreachable: bool,
+}
+
+impl StepContext<'_> {
+    pub fn log(&self, step: &Step) -> PathBuf {
+        self.opts.log_dir.join(format!("{}.log", step.name))
+    }
+
+    pub fn prepare(&self, step: &Step) -> Result<StepSpec, HostError> {
+        let exec = self.exec;
+        let mut env = self.build_env.clone();
+        for n in exec.sdk_names() {
+            if let Some(p) = exec.sdk(&n) {
+                env.push((sdk_var(&n), p));
+            }
+        }
+        for need in step.needs() {
+            match &need {
+                Need::Step(_) => {} // The coordinator checks planned prerequisites.
+                Need::Sdk(n) => match exec.sdk(n) {
+                    Some(p) => env.push((sdk_var(n), p)),
+                    None => {
+                        return Err(HostError::Failed(format!(
+                            "needs {need}: set its prefix in [builder.sdk] of this host"
+                        )));
+                    }
+                },
+                Need::Source(n) => {
+                    let var = crate::recipe::source_var(n);
+                    if !env.iter().any(|(k, _)| *k == var) {
+                        return Err(HostError::Failed(format!(
+                            "needs {need}: this builder does not stage sources"
+                        )));
+                    }
+                }
+                Need::Tool(t) => match exec.has_tool(t) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(HostError::Failed(format!("needs {need}: not on PATH")));
+                    }
+                    Err(e @ HostError::Unreachable(_)) => return Err(e),
+                    Err(HostError::Failed(e)) => {
+                        return Err(HostError::Failed(format!("needs {need}: {e}")));
+                    }
+                },
+            }
+        }
+        for (k, v) in self.recipe.env.iter().chain(&step.env) {
+            if self
+                .outputs
+                .iter()
+                .any(|(name, _)| k.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            let v = expand_vars(v, &env);
+            env.push((k.clone(), v));
+        }
+        Ok(StepSpec {
+            cargo: self.opts.cargo.clone(),
+            name: step.name.clone(),
+            script: step
+                .run_for(exec.platform())
+                .expect("planned steps run here")
+                .to_string(),
+            cwd: step.cwd.clone(),
+            env,
+            mem_bytes: step.memcap_bytes(),
+            time: step.time_limit(),
+            address_limit: step.address_limit.unwrap_or(true),
+        })
+    }
+
+    pub fn execute(
+        &self,
+        step: &Step,
+        spec: StepSpec,
+        mut st: StepSummary,
+        cancel: &Cancel,
+    ) -> Completion {
+        let exec = self.exec;
+        let ws = self.ws;
+        let log_dir = &self.opts.log_dir;
+        let log = self.log(step);
+        let r = exec.run_step(ws, &spec, &log, cancel);
+        if r.unreachable {
+            st.status = StepStatus::Stopped;
+            st.reason = Some("the remote dropped".into());
+            return Completion {
+                summary: st,
+                parsed: Parsed::default(),
+                unreachable: true,
+            };
+        }
+        st.exit = r.exit;
+        st.wall_ms = r.wall.as_millis() as u64;
+        st.cpu_ms = r.cpu.map(|d| d.as_millis() as u64);
+        st.peak_bytes = r.peak;
+        st.cap_bytes = r.cap;
+        st.limit = r.limit.map(String::from);
+        st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        st.status = if r.stopped {
+            StepStatus::Stopped
+        } else if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) {
+            StepStatus::NotRun
+        } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
+            StepStatus::Pass
+        } else {
+            StepStatus::Fail
+        };
+        st.reason = match (&r.error, r.limit) {
+            (Some(e), _) => Some(e.clone()),
+            (None, Some("memory")) => Some(format!(
+                "reached its {} memory cap",
+                hgl_ai_cap::format_size(spec.mem_bytes)
+            )),
+            (None, Some(_)) => Some(format!(
+                "reached its {} time limit",
+                hgl_ai_cap::format_duration(spec.time)
+            )),
+            _ => None,
+        };
+        // Artifacts, then the parse (which may read XML reports among them).
+        let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
+        if !step.artifacts.is_empty() {
+            let dest = log_dir.join("artifacts").join(&step.name);
+            for p in exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, &dest, cancel) {
+                let rel = p
+                    .strip_prefix(log_dir)
+                    .map(|r| r.display().to_string())
+                    .unwrap_or_else(|_| p.display().to_string());
+                if rel.ends_with(".xml") {
+                    reports.push((rel.clone(), read_log(&p)));
+                }
+                st.artifacts.push(rel);
+            }
+        }
+        let bytes = read_log(&log);
+        let parsed = parse::parse(
+            step.parser,
+            &bytes,
+            step.patterns.as_ref(),
+            &Reports {
+                files: reports
+                    .iter()
+                    .map(|(n, b)| (n.clone(), b.as_slice()))
+                    .collect(),
+            },
+        );
+        st.cache = parsed.cache.map(String::from);
+        Completion {
+            summary: st,
+            parsed,
+            unreachable: false,
+        }
+    }
+}

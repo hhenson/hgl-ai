@@ -109,6 +109,17 @@ fn source_name_ok(n: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
 }
 
+// One portable path component. In particular, Windows resolves device names
+// even when they appear below an ordinary directory.
+fn cargo_group_ok(group: &str) -> bool {
+    source_name_ok(group)
+        && !matches!(group, "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            group.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+}
+
 /// The environment variable a staged source is given in: `HGL_AI_SOURCE_<NAME>`.
 pub fn source_var(name: &str) -> String {
     format!(
@@ -180,6 +191,9 @@ pub struct Step {
     pub paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memcap_gb: Option<u64>,
+    /// Cargo output group for an audited concurrent recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_group: Option<String>,
     /// `false` for sanitizer builds (ASan, TSan): no per-process address-space limit
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +362,11 @@ impl Recipe {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
             if !name_ok(&s.name) {
                 return Err(at("name: use [a-z0-9_.-], at most 40"));
+            }
+            if let Some(group) = &s.cargo_group
+                && !cargo_group_ok(group)
+            {
+                return Err(at("cargo_group must be a portable lowercase group name"));
             }
             match &s.run {
                 Run::One(r) if r.trim().is_empty() => return Err(at("empty run")),
@@ -631,6 +650,37 @@ time = "40m"
         for (text, want) in bad {
             let e = Recipe::parse(&text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn cargo_group_round_trips_as_an_optional_portable_name() {
+        let text = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'test'\n";
+        let legacy = Recipe::parse(text).unwrap();
+        assert!(!toml::to_string(&legacy).unwrap().contains("cargo_group"));
+        let parse = |name: &str| Recipe::parse(&format!("{text}cargo_group = '{name}'"));
+        let grouped = parse("integration-2").unwrap();
+        assert_eq!(
+            grouped.steps[0].cargo_group.as_deref(),
+            Some("integration-2")
+        );
+        assert_eq!(
+            Recipe::parse(&toml::to_string(&grouped).unwrap()).unwrap(),
+            grouped
+        );
+        for name in [
+            "",
+            "..",
+            "../cargo",
+            r"a\b",
+            "pkg.",
+            "A",
+            "nul",
+            "com1",
+            "lpt9",
+            &"a".repeat(41),
+        ] {
+            assert!(parse(name).unwrap_err().to_string().contains("cargo_group"));
         }
     }
 
