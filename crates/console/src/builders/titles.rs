@@ -76,8 +76,7 @@ async fn title(app: &App, repo: &str, number: u64) -> Option<String> {
     pull.public_title(number)
 }
 
-pub(super) async fn fill<'a>(app: &App, runs: impl IntoIterator<Item = &'a mut RunningBuildOut>) {
-    let runs: Vec<_> = runs.into_iter().filter(|run| run.pr.is_some()).collect();
+pub(super) async fn fill(app: &App, runs: Vec<&mut RunningBuildOut>) {
     let pr_keys: BTreeSet<_> = runs
         .iter()
         .filter_map(|run| Some((run.repo.clone(), run.pr?)))

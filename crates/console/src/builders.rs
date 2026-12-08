@@ -361,14 +361,19 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
 
 async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
     let builders: Vec<BuilderRecord> = bus.builders().await?;
-    let pending: Vec<_> = stream::iter(builders.iter().map(|b| async {
-        bus.builder_pending_jobs(&b.inbox)
-            .await
-            .map(|jobs| (b, jobs))
-    }))
-    .buffer_unordered(FETCH_CONCURRENCY)
-    .try_collect::<Vec<_>>()
-    .await?;
+    let inboxes: Vec<_> = builders
+        .iter()
+        .map(|b| (b.label.clone(), b.inbox.clone()))
+        .collect();
+    let pending: HashMap<_, _> =
+        stream::iter(inboxes.into_iter().map(|(label, inbox)| async move {
+            bus.builder_pending_jobs(&inbox)
+                .await
+                .map(|jobs| (label, jobs))
+        }))
+        .buffer_unordered(FETCH_CONCURRENCY)
+        .try_collect()
+        .await?;
 
     // Old active runs survive the history trim. Read the retained records regardless of
     // when a job was created. Read after the inboxes so a newly claimed run takes precedence.
@@ -437,15 +442,6 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
         }
     }
 
-    for (builder, jobs) in &pending {
-        for (job, enqueued) in jobs {
-            if seen.insert(job.id.as_str()) {
-                *queued_counts.entry(builder.label.clone()).or_insert(0) += 1;
-                queued.push(project_pending(job, builder, enqueued, &lookups, &trees));
-            }
-        }
-    }
-
     let mut out_builders = Vec::with_capacity(builders.len());
     for b in builders {
         let mut running = running_by_builder.remove(&b.label).unwrap_or_default();
@@ -454,7 +450,15 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
                 .cmp(&c.started_at)
                 .then_with(|| a.id.cmp(&c.id))
         });
-        let queue_depth = queued_counts.get(&b.label).copied().unwrap_or(0);
+        let mut queue_depth = queued_counts.get(&b.label).copied().unwrap_or(0);
+        if let Some(jobs) = pending.get(&b.label) {
+            for (job, enqueued) in jobs {
+                if seen.insert(job.id.as_str()) {
+                    queue_depth += 1;
+                    queued.push(project_pending(job, &b, enqueued, &lookups, &trees));
+                }
+            }
+        }
         let state = if !b.reachable {
             "unreachable".to_string()
         } else {
@@ -492,7 +496,11 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    titles::fill(app, out_builders.iter_mut().flat_map(|b| &mut b.running)).await;
+    let running = out_builders
+        .iter_mut()
+        .flat_map(|b| &mut b.running)
+        .collect();
+    titles::fill(app, running).await;
 
     Ok(BuildersResponse {
         builders: out_builders,
