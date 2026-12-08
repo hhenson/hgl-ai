@@ -3538,8 +3538,14 @@ cat "$dir/$reply"
         // The CLI refuses before activation, then its explicit override imports only beta
         // and leaves the alpha override untouched.
         let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+        let bus = runtime
+            .block_on(hgl_ai_bus::Bus::connect_url(
+                &cfg.hub.url,
+                Some(token.trim().to_string()),
+            ))
+            .unwrap();
         let record: BuilderRecord = serde_json::from_value(serde_json::json!({
             "label": "linux-a",
             "inbox": "builder-linux-a",
