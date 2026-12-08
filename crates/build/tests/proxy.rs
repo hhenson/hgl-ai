@@ -245,6 +245,147 @@ exec {} "$@"
     conn.close();
 }
 
+#[test]
+fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
+    use hgl_ai_build::exec::ssh::OwnerMarker;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let w = World::new();
+    let write_program = |name: &str, script: String| {
+        let path = w.root.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // Model the PowerShell transport, using real Git on both sides of the bundle.
+    let ssh = write_program(
+        "ssh",
+        format!(
+            r#"#!/usr/bin/env python3
+import base64, os, re, shutil, subprocess, sys
+state = {state:?}
+command = sys.argv[-1]
+if command == "exit 0":
+    sys.exit(0)
+script = base64.b64decode(command.split()[-1]).decode("utf-16le")
+if "FromBase64String((@($input)" in script:
+    wrapper = base64.b64decode(sys.stdin.buffer.read()).decode("utf-8")
+    script = re.search(r"& \(\[ScriptBlock\]::Create\('((?:''|[^'])*)'\)\)", wrapper)[1].replace("''", "'")
+args = lambda line: [s.replace("''", "'") for s in re.findall(r"'((?:''|[^'])*)'", line)]
+for line in script.splitlines():
+    if line.startswith("git -C "):
+        argv = args(line)
+        if "fetch" in argv:
+            assert "--no-write-fetch-head" in argv and "protocol.file.allow=always" in argv, argv
+            assert any(a.endswith(".bundle") for a in argv), argv
+            if os.path.exists(os.path.join(state, "empty-import")):
+                sys.exit(0)
+        if "HEAD^{{commit}}" in argv and os.path.exists(os.path.join(state, "wrong-head")):
+            print("f" * 40)
+            sys.exit(0)
+        sys.exit(subprocess.call(["git", "-C", *argv]))
+    if line.startswith("if (Test-Path -LiteralPath "):
+        sys.exit(0 if os.path.exists(args(line)[0]) else 1)
+    if line.startswith("New-Item -ItemType Directory "):
+        os.makedirs(args(line)[0], exist_ok=True)
+        sys.exit(0)
+    if line.startswith("try {{ $root = Get-Item -LiteralPath "):
+        path = args(line)[0]
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.exists(path):
+            os.unlink(path)
+        sys.exit(0)
+raise AssertionError(script)
+"#,
+            state = w.state.display().to_string()
+        ),
+    );
+    write_program(
+        "scp",
+        format!(
+            r#"#!/usr/bin/env python3
+import os, shutil, sys
+dest = sys.argv[-1].split(":", 1)[1]
+if os.path.exists(os.path.join({state:?}, "failed-copy")):
+    with open(dest, "wb") as partial:
+        partial.write(b"partial")
+    print("copy failed", file=sys.stderr)
+    sys.exit(1)
+shutil.copyfile(sys.argv[-2], dest)
+"#,
+            state = w.state.display().to_string()
+        ),
+    );
+    let conn = Conn::direct(
+        "win1",
+        w.state.to_str().unwrap(),
+        ssh,
+        &w.socket_path,
+        Dialect::PowerShell,
+    )
+    .unwrap();
+    conn.connect().unwrap();
+    let ex = Ssh::new(
+        Platform::Windows,
+        Dialect::PowerShell,
+        w.remote.to_str().unwrap(),
+        BTreeMap::new(),
+        conn.clone(),
+    )
+    .with_owner(OwnerMarker {
+        locks: 100,
+        generation: 1,
+    });
+    let seed = w.root.join("seed");
+    git(&seed, &["commit", "--allow-empty", "-m", "head"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "main"]);
+    git(&seed, &["checkout", "--quiet", "-b", "target", &w.head]);
+    git(&seed, &["commit", "--allow-empty", "-m", "base"]);
+    let base = git(&seed, &["rev-parse", "HEAD"]);
+    git(&seed, &["push", "origin", "target"]);
+    let mut c = w.checkout("20261208-120010-aaaaaa");
+    c.head = head.clone();
+    c.base = Some(base.clone());
+    c.train_base = vec![base.clone()];
+    let job_dir = w.jobs_dir().join(&c.id);
+    let bundle_left = || {
+        std::fs::read_dir(&job_dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|f| f.file_name().to_string_lossy().ends_with(".bundle"))
+        })
+    };
+
+    for (flag, expected) in [
+        ("failed-copy", "transferring Git bundle (exit 1)"),
+        ("empty-import", "clone after fetch"),
+        ("wrong-head", "worktree did not resolve"),
+    ] {
+        let flag = w.state.join(flag);
+        std::fs::write(&flag, "").unwrap();
+        let result = ex.prepare(&c);
+        assert!(
+            matches!(&result, Err(Prep::NotRun(why)) if why.contains(expected)),
+            "{result:?}"
+        );
+        assert!(!bundle_left(), "checkout left a bundle after {flag:?}");
+        std::fs::remove_file(flag).unwrap();
+    }
+    let ws = ex.prepare(&c).unwrap();
+    let src = Path::new(&ws.src);
+    assert_eq!(git(src, &["rev-parse", "HEAD^1"]), base);
+    assert_eq!(git(src, &["rev-parse", "HEAD^2"]), head);
+    assert!(
+        git(src, &["remote"]).is_empty(),
+        "no proxy origin on Windows"
+    );
+    assert!(!bundle_left(), "successful checkout left a bundle");
+    ex.cleanup(&ws).unwrap();
+    conn.close();
+}
+
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
         cargo: None,

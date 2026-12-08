@@ -1480,6 +1480,133 @@ impl ShellExecutor {
         }
     }
 
+    /// Use the proxy's Git configuration to fetch. Only a bundle of the pinned
+    /// objects crosses the SSH connection.
+    fn fetch_proxy_bundle(
+        &self,
+        conn: &Conn,
+        clone: &str,
+        job: &str,
+        c: &Checkout,
+    ) -> Result<Option<String>, Prep> {
+        if c.worktree.is_some() {
+            return Err(Prep::NotRun(
+                "a Windows checkout needs a head on origin".into(),
+            ));
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("source-")
+            .tempdir_in(&conn.dir)
+            .map_err(|e| Prep::NotRun(format!("creating proxy Git scratch: {e}")))?;
+        let root = scratch
+            .path()
+            .to_str()
+            .ok_or_else(|| Prep::NotRun("the proxy Git scratch path is not UTF-8".into()))?;
+        let bare = format!("{root}/repo");
+        let git = super::local::Local::new(
+            scratch.path().to_path_buf(),
+            BTreeMap::new(),
+            Default::default(),
+        );
+        if !git
+            .git(root, &["init", "--quiet", "--bare", "--template=", "repo"])?
+            .ok
+        {
+            return Err(Prep::NotRun(
+                "initializing the proxy Git repository failed".into(),
+            ));
+        }
+        // A proxy-side Git helper can write arbitrary diagnostics. Its output
+        // stays here, as does the origin URL in the disposable repository.
+        super::fetch_origin(&git, &bare, c).map_err(|_| {
+            Prep::NotRun(format!(
+                "fetching {} through the builder proxy failed",
+                c.repo
+            ))
+        })?;
+        let base = c
+            .base
+            .as_deref()
+            .filter(|_| c.train_base.is_empty())
+            .map(|name| super::resolve_origin_base(&git, &bare, name))
+            .transpose()?;
+        let pins = std::iter::once(&c.head).chain(&c.train_base).chain(&base);
+        let mut refs = Vec::new();
+        for (n, sha) in pins.enumerate() {
+            let name = format!("refs/hgl-source/{n}");
+            if !git.git(&bare, &["update-ref", &name, sha])?.ok {
+                return Err(Prep::NotRun(
+                    "a requested commit is missing on the builder proxy".into(),
+                ));
+            }
+            refs.push(name);
+        }
+        let mut create = vec!["bundle", "create", "--quiet", "../source.bundle"];
+        create.extend(refs.iter().map(String::as_str));
+        if !git.git(&bare, &create)?.ok {
+            return Err(Prep::NotRun("creating the proxy Git bundle failed".into()));
+        }
+
+        self.mkdirs(job)?;
+        let nonce = super::launch::new_nonce()
+            .map_err(|e| Prep::NotRun(format!("naming the remote Git bundle: {e}")))?;
+        let path = format!("{job}/.hgl-source-{nonce}.bundle");
+        let imported = self
+            .copy_bundle(conn, &scratch.path().join("source.bundle"), &path)
+            .map_err(Prep::from)
+            .and_then(|()| {
+                let mut args = vec![
+                    "-c",
+                    "protocol.allow=never",
+                    "-c",
+                    "protocol.file.allow=always",
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--no-recurse-submodules",
+                    "--",
+                    &path,
+                ];
+                args.extend(refs.iter().map(String::as_str));
+                super::fetch_checkout(self, clone, &format!("{} bundle", c.repo), &args)
+            });
+        imported.and(self.remove(&path).map_err(Prep::from))?;
+        Ok(base)
+    }
+
+    fn copy_bundle(&self, conn: &Conn, local: &Path, remote: &str) -> Result<(), HostError> {
+        let generation = conn.generation();
+        let mut cmd = Command::new(conn.program.with_file_name("scp"));
+        cmd.arg("-s")
+            .arg("-B")
+            .args(conn.opts())
+            .arg("-S")
+            .arg(&conn.program)
+            .arg("--")
+            .arg(local)
+            .arg(format!("{}:{remote}", conn.alias()));
+        let (status, _, err) = run_with_timeout(cmd, None, GIT_TIMEOUT, 64 << 10)
+            .map_err(|e| HostError::Failed(format!("transferring Git bundle: {e}")))?;
+        if status == Some(0) {
+            return Ok(());
+        }
+        let why = match status {
+            Some(code) => {
+                let detail = hgl_ai_proto::redact::single_line(&last_line(&err), 220);
+                format!("transferring Git bundle (exit {code}): {detail}")
+            }
+            None => format!("transferring Git bundle took longer than {GIT_TIMEOUT:?}"),
+        };
+        if conn.lost_since(generation) || !conn.answers() {
+            conn.mark_down(why.clone());
+            self.kick.notify_one();
+            Err(HostError::Unreachable(why))
+        } else {
+            Err(HostError::Failed(why))
+        }
+    }
+
     /// Run a [`Dialect::dirs`] listing of `dir`: the directory names.
     fn list_dirs(&self, listing: &str, dir: &str) -> Result<Vec<String>, HostError> {
         let out = self.exec(listing, SHORT)?;
@@ -1617,6 +1744,17 @@ impl ShellExecutor {
 }
 
 impl HostOps for Ssh {
+    fn fetch_source(&self, clone: &str, job: &str, c: &Checkout) -> Result<Option<String>, Prep> {
+        if let Target::Ssh(conn) = &self.target
+            && self.platform == Platform::Windows
+            && self.dialect == Dialect::PowerShell
+        {
+            return self.fetch_proxy_bundle(conn, clone, job, c);
+        }
+        super::fetch_origin(self, clone, c)?;
+        Ok(None)
+    }
+
     fn clones_dir(&self, _root: &str) -> String {
         ShellExecutor::clones_dir(self)
     }
