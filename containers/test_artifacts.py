@@ -16,6 +16,41 @@ HERE = Path(__file__).resolve().parent
 
 
 class ArtifactTest(unittest.TestCase):
+    def test_role_image_sources_recipe_compatibility(self):
+        recipe = tomllib.loads((HERE.parent / "recipes/hgl-ai.toml").read_text())
+        sources = next(step for step in recipe["step"] if step["name"] == "role-image-sources")
+        for declared, supported, wrapped, expected in (
+            (False, False, False, "skipped: no role-image-sources check in this checkout\n"),
+            (True, True, True, "python wrapper\nchecked pinned image\n"),
+            (False, True, False, "checked pinned image\n"),
+            (True, False, False, ""),
+        ):
+            with (self.subTest(declared=declared, supported=supported, wrapped=wrapped),
+                  tempfile.TemporaryDirectory() as tmp):
+                root = Path(tmp)
+                (root / "recipes").mkdir()
+                name = "role-image-sources" if declared else "role-image-context"
+                (root / "recipes/hgl-ai.toml").write_text(f'[[step]]\nname = "{name}"\n')
+                (root / "containers").mkdir()
+                roles = ("all", "check-base-sources") if supported else ("all",)
+                (root / "containers/build.py").write_text(
+                    "import argparse\n"
+                    "parser = argparse.ArgumentParser()\n"
+                    f"parser.add_argument('role', choices={roles!r})\n"
+                    "parser.parse_args()\n"
+                    "print('checked pinned image')\n"
+                )
+                if wrapped:
+                    (root / "ci").mkdir()
+                    (root / "ci/with-python.sh").write_text('echo "python wrapper"\nexec python3 "$@"\n')
+                result = subprocess.run(["sh", "-c", sources["run"]], cwd=root, text=True, capture_output=True)
+                self.assertEqual(result.stdout, expected)
+                if declared and not supported:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("invalid choice: 'check-base-sources'", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_ci_and_image_build_select_the_same_mirrored_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
