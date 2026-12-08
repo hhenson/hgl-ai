@@ -2616,6 +2616,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn powershell_cleanup_clears_readonly_git_objects_before_deletion() {
+        let ps = Dialect::PowerShell.remove("C:/w/clone.1/demo");
+        let clear = "if ($i.Attributes -band [IO.FileAttributes]::ReadOnly) { $i.Attributes = $i.Attributes -band (-bnot [IO.FileAttributes]::ReadOnly) }";
+        for delete in [
+            "[IO.File]::Delete($i.FullName)",
+            "[IO.Directory]::Delete($i.FullName, $false)",
+        ] {
+            assert!(ps.contains(&format!("{clear}\n{delete}")), "{ps}");
+        }
+    }
+
     /// hgl-ai#1250: a silenced `Get-Item` of an absent path left PowerShell's status
     /// failed, and the script, with no statement after it, exited 1 with nothing on
     /// stderr: every removal of an absent job directory or cache slot failed. Silenced,

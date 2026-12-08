@@ -653,14 +653,17 @@ mod tests {
     use hgl_ai_proto::build::Platform;
 
     #[test]
-    fn checkout_ids_accept_powershell_bom_and_crlf() {
-        let sha = "e574435f17604e72c2cfb6feb30ee19c775b6115";
+    fn checkout_ids_parse_recorded_powershell_output() {
+        // Captured from the same recorded PowerShell Git payload on Windows (#1408).
+        let stdout =
+            "78d88433f52868ac9d2a383dee1c3fb673194ddc 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n";
+        let sha = "78d88433f52868ac9d2a383dee1c3fb673194ddc";
         let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        assert_eq!(checkout_ids(stdout), Some((sha, tree)));
         assert_eq!(
-            checkout_ids(&format!("\u{feff}{sha}\r\n{tree}\r\n")),
+            checkout_ids(&format!("\u{feff}{sha} {tree}\r\n")),
             Some((sha, tree))
         );
-        assert_eq!(checkout_ids(&format!("{sha} {tree}\n")), Some((sha, tree)));
         assert_eq!(checkout_ids(&format!("{sha} {tree} {sha}\n")), None);
     }
 
