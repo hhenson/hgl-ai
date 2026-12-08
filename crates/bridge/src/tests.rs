@@ -19,8 +19,10 @@ use crate::{Bridge, CapMethod, Deps, Options, RunState};
 
 const THREAD: &str = "00000000-0000-4000-8000-000000000002";
 
+const SEAT_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../seats/fixtures");
+
 fn fixture(name: &str) -> String {
-    format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    format!("{SEAT_FIXTURES}/{name}")
 }
 
 fn seat(s: &str) -> Seat {
@@ -115,10 +117,7 @@ pub(super) fn scripted_seat(
     for path in writable.iter().skip(1) {
         run.grant(path, true)?;
     }
-    run.grant(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures"),
-        false,
-    )?;
+    run.grant(Path::new(SEAT_FIXTURES), false)?;
     Ok(run)
 }
 

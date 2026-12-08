@@ -349,17 +349,17 @@ mod tests {
         let streams = [
             (
                 Runtime::Codex,
-                include_str!("../../fixtures/codex-ok.jsonl"),
+                include_str!("../../../seats/fixtures/codex-ok.jsonl"),
                 15954,
             ),
             (
                 Runtime::Agy,
-                include_str!("../../fixtures/agy-ok.jsonl"),
+                include_str!("../../../seats/fixtures/agy-ok.jsonl"),
                 9568,
             ),
             (
                 Runtime::Claude,
-                include_str!("../../fixtures/claude-ok.jsonl"),
+                include_str!("../../../seats/fixtures/claude-ok.jsonl"),
                 2,
             ),
         ];

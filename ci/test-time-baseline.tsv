@@ -2,7 +2,7 @@
 # stands at this base commit. A count may fall (with this file updated in the same
 # pull request), never rise; a new counted file needs a new entry. The named outer
 # watchdogs (hgl-ai#309) and code behind the integration-tests feature are not counted.
-process	crates/bridge/src/seats/adapter.rs	4	loop tests launch scripted child CLIs (hgl-ai#305 conversion pending)
+process	crates/seats/src/adapter.rs	4	loop tests launch scripted child CLIs (hgl-ai#305 conversion pending)
 sleep	crates/bridge/src/fake.rs	3	the fake bus models redelivery delays with tokio sleeps
 process	crates/bridge/src/holder.rs	1	a loop test starts a holder process and checks its tree
 clock	crates/bridge/src/tests/disk.rs	1	a disk test stamps a file with SystemTime::now - age

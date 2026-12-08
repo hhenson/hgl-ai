@@ -160,7 +160,7 @@ fn fake_codex(host: &Path, body: &str) {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(
         state.join("ok.jsonl"),
-        include_bytes!("../../bridge/fixtures/codex-ok.jsonl"),
+        include_bytes!("../../seats/fixtures/codex-ok.jsonl"),
     )
     .unwrap();
     let bin = host.join("bin");

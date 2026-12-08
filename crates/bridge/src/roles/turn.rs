@@ -1407,13 +1407,16 @@ impl<B: BusApi> Bridge<B> {
         {
             return Outcome::Busy("waiting for an awake claim".into());
         }
-        let launch = seats::seatbelt::LaunchOptions {
-            required: self.opts.require_seatbelt,
-            program: &program,
-            config_path: self.opts.config_path.as_deref(),
-            #[cfg(test)]
-            scripted_root: self.opts.scripted_cli_root.as_deref(),
-        };
+        let launch = seats::seatbelt::LaunchOptions::new(
+            self.opts.require_seatbelt,
+            &program,
+            self.opts.config_path.as_deref(),
+        );
+        #[cfg(test)]
+        let launch = launch.with_test_profile(
+            self.opts.scripted_cli_root.as_deref(),
+            crate::tests::scripted_seat,
+        );
         let sandbox = match turn.sandbox(&self.cfg, &launch, &dir, &writable) {
             Ok(sandbox) => sandbox,
             Err(e) => {
