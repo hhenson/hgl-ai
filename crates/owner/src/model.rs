@@ -247,6 +247,25 @@ pub(crate) fn clipped(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
 }
 
 impl Thread {
+    /// The normalized Forge issue of an open owner question. Resolve bare repository
+    /// names using the caller's Forge configuration.
+    pub fn open_question_issue(
+        &self,
+        full_repo: impl FnOnce(&str) -> String,
+    ) -> Option<(String, u64)> {
+        if self.kind != ThreadKind::Question || self.state != ThreadState::Open {
+            return None;
+        }
+        let (repo, number) = self.issue.as_deref()?.rsplit_once('#')?;
+        let number = number.parse().ok()?;
+        let full = if repo.contains('/') {
+            repo.to_owned()
+        } else {
+            full_repo(repo)
+        };
+        Some((full.to_ascii_lowercase(), number))
+    }
+
     /// Keep the record within [`RECORD_MAX`]: long texts shortened, the newest
     /// [`MESSAGES_KEPT`] messages, fewer if they are still too large. What is left out
     /// stays in `HGL_OWNER`.
@@ -386,6 +405,14 @@ impl Thread {
         }
         s
     }
+}
+
+/// The first configured owner-question label found on a Forge issue or pull request.
+pub fn matching_question_label<'a>(found: &[String], configured: &'a [String]) -> Option<&'a str> {
+    configured
+        .iter()
+        .find(|name| found.iter().any(|label| label.eq_ignore_ascii_case(name)))
+        .map(String::as_str)
 }
 
 /// `repo#number` → `(repo, number)`.

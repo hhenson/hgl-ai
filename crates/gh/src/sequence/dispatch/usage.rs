@@ -16,6 +16,16 @@ impl<F: Forge> TaskSequence<'_, F> {
         serving: Option<(&HostRecord, &SeatRecord)>,
         policy: Option<StateEntry>,
     ) -> Option<String> {
+        if !self.bus.uses_nkey() {
+            checks.report(
+                "usage_policy_authority",
+                "HGL_STATE/usage.dispatch",
+                "",
+                "shared-token credentials cannot establish who authorized the usage policy",
+                "use a hub with separate NKey roles and a controller- or console-authored policy",
+            );
+            return None;
+        }
         let Some(entry) = policy else {
             checks.unavailable("HGL_STATE/usage.dispatch");
             return None;

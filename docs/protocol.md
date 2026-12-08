@@ -260,7 +260,7 @@ Set an item's optional `related_issues` to the issue or PR numbers in the parent
 repository whose owner questions and configured labels also apply.
 
 The controller or console writes the shared `HGL_STATE/usage.dispatch` document via
-`hgl-ai state put usage.dispatch - --if-revision REV`. Use
+`hgl-ai state put usage.dispatch - --if-revision REV` on a hub with NKey roles. Use
 `{"guards":{},"reservations":[]}` for a fleet without metered-seat guards. Each guard,
 keyed by seat, specifies `runtime`, `profile`, `model`, the account fingerprint
 `account`, `max_age_s`, and `limits` with `scope`, `window`, and an optional

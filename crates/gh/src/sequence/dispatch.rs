@@ -6,13 +6,12 @@ mod usage;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{HOSTS_TTL, StateEntry};
-use hgl_ai_owner::Thread;
+use hgl_ai_owner::{Thread, matching_question_label};
 use hgl_ai_proto::{HostRecord, Mode, Seat, SeatRecord, TreeRecord, parse_stamp, utc_stamp};
 use hgl_ai_proto::{dispatch_hold, redact::single_line};
 use serde::Serialize;
 
 use crate::forge::{Forge, IssueRef};
-use crate::gate::owner_questions::{matching_label, question_issue};
 use crate::{Settings, state};
 
 use super::{Binding, Item, LandingProof, TaskSequence};
@@ -260,7 +259,7 @@ impl Checks {
     }
 
     fn label(&mut self, issue: &IssueRef, found: &[String], labels: &[String]) {
-        if let Some(label) = matching_label(found, labels) {
+        if let Some(label) = matching_question_label(found, labels) {
             self.report(
                 "owner_question_label",
                 issue_ref(issue),
@@ -420,7 +419,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             return;
         };
         for thread in &threads {
-            if let Some((repo, number)) = question_issue(thread, settings)
+            if let Some((repo, number)) = thread.open_question_issue(|repo| settings.full(repo))
                 && repo == full
                 && scope.contains(&number)
             {

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_owner::{Thread, ThreadKind, ThreadState};
+use hgl_ai_owner::{Thread, matching_question_label};
 
 use super::Pr;
 use crate::forge::{Forge, IssueRef};
@@ -73,7 +73,7 @@ pub(super) async fn check<F: Forge>(
             let issue_ref = IssueRef::new(full, *number);
             match forge.issue_labels(&issue_ref).await {
                 Ok(Some(found)) => {
-                    if matching_label(&found, labels).is_some() {
+                    if matching_question_label(&found, labels).is_some() {
                         return Ok(Some(OwnerQuestion::Label));
                     }
                 }
@@ -89,7 +89,8 @@ pub(super) async fn check<F: Forge>(
     let threads = bus.threads_strict::<Thread>().await?;
     Ok(threads
         .iter()
-        .any(|t| is_open_question(t, s, &scope))
+        .filter_map(|thread| thread.open_question_issue(|repo| s.full(repo)))
+        .any(|issue| scope.contains(&issue))
         .then_some(OwnerQuestion::Thread))
 }
 
@@ -98,34 +99,6 @@ fn valid_issue_repo(full: &str) -> bool {
         hgl_ai_proto::build::check_repo(owner).is_ok()
             && hgl_ai_proto::build::check_repo(repo).is_ok()
     })
-}
-
-pub(crate) fn matching_label<'a>(found: &[String], configured: &'a [String]) -> Option<&'a str> {
-    configured
-        .iter()
-        .find(|name| found.iter().any(|label| label.eq_ignore_ascii_case(name)))
-        .map(String::as_str)
-}
-
-fn is_open_question(thread: &Thread, s: &Settings, scope: &BTreeSet<(String, u64)>) -> bool {
-    question_issue(thread, s).is_some_and(|issue| scope.contains(&issue))
-}
-
-pub(crate) fn question_issue(thread: &Thread, s: &Settings) -> Option<(String, u64)> {
-    if thread.kind != ThreadKind::Question || thread.state != ThreadState::Open {
-        return None;
-    }
-    let (repo, number) = thread
-        .issue
-        .as_deref()
-        .and_then(|issue| issue.rsplit_once('#'))?;
-    let number = number.parse().ok()?;
-    let full = if repo.contains('/') {
-        repo.to_owned()
-    } else {
-        s.full(repo)
-    };
-    Some((full.to_ascii_lowercase(), number))
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
