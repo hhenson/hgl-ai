@@ -29,7 +29,7 @@ use super::replies::{self, ReplyNext, ReplyRecord};
 use super::schedule::{ScheduledPass, ScheduledTick};
 use super::store::{ReleaseLease, ReleaseStore, acquire_release_lease_waiting};
 use super::{
-    AttemptState, ConfirmedRelease, PrepareOpts, ReleaseAttempt, ReleaseBackRecord,
+    AttemptState, ConfirmedRelease, Preparation, PrepareOpts, ReleaseAttempt, ReleaseBackRecord,
     ensure_baseline_held, prepare_release_for_pass,
 };
 use crate::{Error, Result, Settings, invalid, short};
@@ -197,7 +197,7 @@ pub enum PassOutcome {
     Waiting(String),
     /// The attempt failed (FORGE-9) and is closed; the next pass starts a new one on P.
     Failed { attempt: String, reason: String },
-    /// Stopped and alerted; nothing was pushed or forced.
+    /// Stopped with a reason for the operator.
     Stopped(String),
     /// FORGE-9's hold: too many failed attempts within a day.
     Held(String),
@@ -690,13 +690,11 @@ async fn start_attempt(
         &opts.prepare,
         pass.tick.is_some(),
     )
-    .await
+    .await?
     {
-        Ok(p) => p,
-        Err(Error::Invalid(msg)) if msg.starts_with("nothing to release") => {
-            return Ok(Some(PassOutcome::Nothing(msg)));
-        }
-        Err(e) => return Err(e),
+        Preparation::Ready(prepared) => *prepared,
+        Preparation::Unchanged(reason) => return Ok(Some(PassOutcome::Nothing(reason))),
+        Preparation::RepairRequired(reason) => return Ok(Some(PassOutcome::Stopped(reason))),
     };
     let plan = &prepared.plan;
     if !plan.manifest.fixes_public_issues.is_empty() && opts.reply_author.is_none() {

@@ -3,6 +3,7 @@
 //! persistence.
 
 use super::*;
+use hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK;
 use hgl_ai_proto::{EVENTS_PREFIX, Event, EventKind, STREAM_EVENTS, TickEvent};
 
 fn event(id: &str, kind: EventKind) -> Event {
@@ -377,13 +378,67 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
             jetstream::consumer::AckPolicy::Explicit,
             "{responder}"
         );
-        let filter = if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE {
-            EventKind::Tick.subject()
-        } else {
-            format!("{EVENTS_PREFIX}.>")
-        };
+        let filter =
+            if [hgl_ai_proto::FORGE_BACKUP_SCHEDULE, SCHEDULE_RELEASE_BACK].contains(&responder) {
+                EventKind::Tick.subject()
+            } else {
+                format!("{EVENTS_PREFIX}.>")
+            };
         assert_eq!(info.config.filter_subjects, vec![filter], "{responder}");
     }
+}
+
+async fn lander_can_ack_release_back_ticks_and_write_fenced_records(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let scheduler = hub.as_role(HubRole::Scheduler).await;
+    let lander = hub.as_role(HubRole::Lander).await;
+    let mut tick = event("release-back-1", EventKind::Tick);
+    tick.tick.as_mut().unwrap().schedule = SCHEDULE_RELEASE_BACK.into();
+    let sent = scheduler.publish_hub_event(&tick).await.unwrap();
+
+    let mut feed = lander.events_feed(SCHEDULE_RELEASE_BACK).await.unwrap();
+    let received = feed.next(Duration::from_secs(15)).await.unwrap().unwrap();
+    assert_eq!(received.seq, sent.seq);
+    assert_eq!(
+        serde_json::from_slice::<Event>(&received.payload).unwrap(),
+        tick
+    );
+
+    // The legacy release.* grant does not cover either of these fenced writes.
+    let mut claim = lander
+        .lock_acquire(&hgl_ai_bus::release_back_claim_key("alpha"), "lander")
+        .await
+        .unwrap();
+    let fence = lander
+        .release_back_epoch_advance(&mut claim, "alpha", "lander", 1, None, None)
+        .await
+        .unwrap();
+    let key = "release-back.alpha";
+    let revision = lander
+        .release_back_build_fenced_put(&fence, key, b"{}", 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        lander.build_get(key).await.unwrap().unwrap().revision,
+        revision
+    );
+    claim.release().await.unwrap();
+    received.ack().await.unwrap();
+
+    let info = hub
+        .raw()
+        .await
+        .get_stream(STREAM_EVENTS)
+        .await
+        .unwrap()
+        .consumer_info(&hgl_ai_proto::responder_consumer(SCHEDULE_RELEASE_BACK))
+        .await
+        .unwrap();
+    assert_eq!(info.num_ack_pending, 0);
+    assert_eq!(info.ack_floor.stream_sequence, sent.seq);
 }
 
 /// An event published while its responder is away is delivered once when it returns;
@@ -652,4 +707,8 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     a_failed_run_event_carries_its_task_note_and_progress,
     an_event_is_read_forward_by_sequence,
     sidecars_match_notes_and_usage_and_fail_best_effort,
+} }
+
+live_cases! { scoped_single_account: Users, scoped_role_accounts: Accounts; {
+    lander_can_ack_release_back_ticks_and_write_fenced_records,
 } }

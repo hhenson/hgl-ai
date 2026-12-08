@@ -553,7 +553,18 @@ pub async fn prepare_release(
     store: &dyn ReleaseStore,
     opts: &PrepareOpts<'_>,
 ) -> Result<PreparedRelease> {
-    prepare_release_for_pass(fork_port, public_port, store, opts, false).await
+    match prepare_release_for_pass(fork_port, public_port, store, opts, false).await? {
+        Preparation::Ready(prepared) => Ok(*prepared),
+        Preparation::Unchanged(reason) | Preparation::RepairRequired(reason) => {
+            Err(invalid(reason))
+        }
+    }
+}
+
+enum Preparation {
+    Ready(Box<PreparedRelease>),
+    Unchanged(String),
+    RepairRequired(String),
 }
 
 async fn prepare_release_for_pass(
@@ -562,7 +573,7 @@ async fn prepare_release_for_pass(
     store: &dyn ReleaseStore,
     opts: &PrepareOpts<'_>,
     scheduled: bool,
-) -> Result<PreparedRelease> {
+) -> Result<Preparation> {
     crate::bump::check_repo(opts.repo)?;
     opts.identity
         .validate("forge.release.identity")
@@ -628,12 +639,19 @@ async fn prepare_release_for_pass(
         )));
     }
     if fork_commit == base_fork_commit {
-        let repairs_reachability = !scheduled
-            && opts.history == History::Full
-            && !ws.is_ancestor(&fork_commit, &base_release).await?;
+        let repairs_reachability =
+            opts.history == History::Full && !ws.is_ancestor(&fork_commit, &base_release).await?;
         if !repairs_reachability {
-            return Err(invalid(format!(
+            return Ok(Preparation::Unchanged(format!(
                 "nothing to release for {repo}: fork commit {} is already released",
+                short(&fork_commit)
+            )));
+        }
+        // A same-tip full release changes the public history selected by an earlier squash.
+        // Daily passes require a fork change, so leave this history repair to an explicit command.
+        if scheduled {
+            return Ok(Preparation::RepairRequired(format!(
+                "fork commit {} is released but unreachable from public main; +                 run `hgl-ai gh release-back {repo} --history full` to restore reachability",
                 short(&fork_commit)
             )));
         }
@@ -740,10 +758,10 @@ async fn prepare_release_for_pass(
         message,
         next_record,
     };
-    Ok(PreparedRelease {
+    Ok(Preparation::Ready(Box::new(PreparedRelease {
         plan,
         workspace: ws,
-    })
+    })))
 }
 
 /// Atomically execute an epoch-fenced fork `refs/heads/public` push under `lease`.

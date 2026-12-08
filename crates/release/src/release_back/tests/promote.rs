@@ -1063,6 +1063,33 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
     assert_eq!(h.public.tree(&r1), h.fork.tree(&h.m));
     assert!(!h.public.is_ancestor(&h.m, &r1));
 
+    // A fresh tick sees the unchanged, squashed tip and tells the operator how to repair it.
+    use super::super::{promote::pass_with_tick, schedule::ScheduledTick};
+    use hgl_ai_bus::ScriptedClock;
+
+    *h.history.lock().unwrap() = History::Full;
+    let now = h.advance(1);
+    let clock = ScriptedClock::new(now.timestamp());
+    let tick = ScheduledTick::scripted("release-back-squash", now, &clock);
+    let outcome = pass_with_tick(
+        &h.fork_port,
+        &h.public_port,
+        &h.api,
+        &h.store,
+        &h.alerts,
+        &h.pass_opts("scheduled-release"),
+        Some(tick),
+    )
+    .await
+    .unwrap();
+    let PassOutcome::Stopped(reason) = outcome else {
+        panic!("expected a repair notice, got {outcome:?}");
+    };
+    assert!(reason.contains("unreachable from public main"));
+    assert!(reason.contains("hgl-ai gh release-back alpha --history full"));
+    assert!(h.record().await.attempt.is_none());
+    assert_eq!(h.public_main(), r1);
+
     // The hub's record is lost; the next release rebuilds M-prev from R1's trailer.
     h.store.inner.remove_record("alpha");
     let (m2, _) = h.fork.merge_feature(
@@ -1070,7 +1097,6 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
         &[("file.txt", "two\n", "change 2")],
         "Merge pull request #2 from feat-2",
     );
-    *h.history.lock().unwrap() = History::Full;
     h.advance(2);
     assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
     let a = h.record().await.attempt.unwrap();

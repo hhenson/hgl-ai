@@ -56,6 +56,17 @@ pub(super) struct ScheduledTick<'a> {
 }
 
 impl<'a> ScheduledTick<'a> {
+    #[cfg(test)]
+    pub(super) fn scripted(id: &'a str, at: DateTime<Utc>, clock: &'a dyn TickClock) -> Self {
+        Self {
+            id,
+            published_at: at,
+            stream_seq: 1,
+            not_after: at.timestamp() + 300,
+            clock,
+        }
+    }
+
     pub(super) fn expired(&self) -> bool {
         self.clock.now_secs() > self.not_after
     }

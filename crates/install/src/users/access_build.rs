@@ -31,6 +31,15 @@ pub(super) fn rows() -> Vec<Row> {
             lander: W,
             ..row(keys(KV_BUILD, "release.>"), [No; 9])
         },
+        // Release-back's journal and epoch fence have their own namespaces.
+        Row {
+            lander: W,
+            ..row(keys(KV_BUILD, "release-back.>"), [No; 9])
+        },
+        Row {
+            lander: W,
+            ..row(keys(KV_BUILD, "release-back-epoch.>"), [No; 9])
+        },
         row(all(KV_METRICS), [R, RW, R, R, No, No, No, No, No]),
         row(all(KV_CONSOLE), [No, No, No, RW, No, No, No, No, No]),
     ]
