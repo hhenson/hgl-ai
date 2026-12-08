@@ -460,9 +460,9 @@ impl Harness {
         *now
     }
 
-    async fn pass_as(&self, holder: &str) -> Result<PassOutcome> {
+    fn pass_opts<'a>(&'a self, holder: &'a str) -> PassOpts<'a> {
         let now = *self.now.lock().unwrap();
-        let opts = PassOpts {
+        PassOpts {
             prepare: PrepareOpts {
                 repo: "alpha",
                 history: *self.history.lock().unwrap(),
@@ -479,14 +479,17 @@ impl Harness {
             checks: &self.checks,
             reply_author: Some(REPLY_AUTHOR),
             holder,
-        };
+        }
+    }
+
+    async fn pass_as(&self, holder: &str) -> Result<PassOutcome> {
         release_pass(
             &self.fork_port,
             &self.public_port,
             &self.api,
             &self.store,
             &self.alerts,
-            &opts,
+            &self.pass_opts(holder),
         )
         .await
     }
@@ -1509,6 +1512,239 @@ async fn live_alert_replay_after_the_duplicate_window_sends_one_note() {
         .filter(|(_, msg)| msg.as_deref() == Some(id))
         .count();
     assert_eq!(sent, 1);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_daily_release_tick_and_manual_trigger_recover_without_repeating_a_pass() {
+    use std::time::Duration;
+
+    use hgl_ai_bus::scheduler::{BusSchedulerBackend, SchedulerEngine};
+    use hgl_ai_bus::timers::TimerStore;
+    use hgl_ai_bus::{Bus, BusTickSource, ScriptedClock, TickClock, TickDelivery, TickSubscriber};
+    use hgl_ai_proto::timer::{
+        DesiredSchedule, SCHEDULE_RELEASE_BACK, Schedule, ScheduleSource, ScheduleSpec, TimerName,
+        TriggerRequest, secs_to_stamp,
+    };
+
+    use super::super::promote::pass_with_tick;
+    use super::super::schedule::{ScheduledTick, dispatch};
+    use super::super::store::{BusReleaseStore, bump_key};
+
+    async fn subscriber<'a>(
+        bus: &'a Bus,
+        clock: &ScriptedClock,
+    ) -> TickSubscriber<BusTickSource<'a>, ScriptedClock> {
+        TickSubscriber::durable(bus, SCHEDULE_RELEASE_BACK, [SCHEDULE_RELEASE_BACK])
+            .await
+            .unwrap()
+            .with_clock(clock.clone())
+    }
+
+    async fn deliver(
+        h: &Harness,
+        bus: &Bus,
+        tick: &TickDelivery,
+        clock: &ScriptedClock,
+        ack: bool,
+    ) -> PassOutcome {
+        let run = async |tick: ScheduledTick<'_>| {
+            let mut opts = h.pass_opts("scheduled-release");
+            opts.prepare.now = DateTime::from_timestamp(clock.now_secs(), 0).unwrap();
+            pass_with_tick(
+                &h.fork_port,
+                &h.public_port,
+                &h.api,
+                &BusReleaseStore::new(bus),
+                &h.alerts,
+                &opts,
+                Some(tick),
+            )
+            .await
+            .unwrap()
+        };
+        if !ack {
+            // Simulate a lost acknowledgement. Request immediate redelivery so the test
+            // need not wait on JetStream's real ack timeout.
+            let outcome = run(ScheduledTick::from_delivery(tick, clock)).await;
+            tick.nak(Duration::ZERO).await.unwrap();
+            return outcome;
+        }
+        let mut outcome = None;
+        dispatch(tick, clock, async |tick| {
+            outcome = Some(run(tick).await);
+            false
+        })
+        .await
+        .unwrap();
+        outcome.unwrap()
+    }
+
+    let mut hub = hgl_ai_test_hub::HubOptions::flags()
+        .require(true)
+        .try_start()
+        .expect("release-back integration needs nats-server");
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let h = Harness::new();
+    let store = BusReleaseStore::new(&bus);
+    store
+        .save_record("alpha", &h.record().await, 0)
+        .await
+        .unwrap();
+    let day = 86_400;
+    let t = fixed_time().timestamp().div_euclid(day) * day;
+    let clock = ScriptedClock::new(t);
+    let name = TimerName::new(SCHEDULE_RELEASE_BACK).unwrap();
+    let schedules = vec![DesiredSchedule {
+        name: name.clone(),
+        spec: ScheduleSpec {
+            schedule: Schedule::Every {
+                period: day,
+                offset: 0,
+            },
+            grace: 300,
+            not_after: 600,
+        },
+        source: ScheduleSource::Config,
+        registered_at: None,
+    }];
+    let mut engine = SchedulerEngine::new("release-scheduler", schedules.clone());
+    let mut backend = BusSchedulerBackend::new(
+        &bus,
+        TimerStore::try_acquire(&bus, "release-scheduler")
+            .await
+            .unwrap(),
+    );
+    engine.step(&mut backend, t - 1).await.unwrap();
+    engine.step(&mut backend, t).await.unwrap();
+    let state = bus.schedule_list().await.unwrap().pop().unwrap();
+    assert_eq!(state.name, name);
+    assert_eq!(state.last_ran, Some(t));
+    assert_eq!(state.next, Some(t + day));
+    let watchdog = Duration::from_secs(15);
+    let mut watcher = subscriber(&bus, &clock).await;
+    let first = watcher.next(watchdog).await.unwrap().unwrap();
+    assert!(!first.is_manual());
+    run_git(&h.fork.bare, &["update-ref", "refs/heads/main", &h.p]);
+    assert!(matches!(
+        deliver(&h, &bus, &first, &clock, true).await,
+        PassOutcome::Nothing(_)
+    ));
+    assert!(
+        store
+            .load_record("alpha")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .attempt
+            .is_none()
+    );
+
+    // The version commit has landed, with another fork change above it.
+    let tip = h
+        .fork
+        .commit_file("next.txt", "later\n", "after the bound version");
+    let bump = BumpBinding {
+        next: "1.2.3".into(),
+        tag: "v1.2.3".into(),
+        landed: Some(h.m.clone()),
+        tree: None,
+        release_commit: None,
+        done: false,
+        superseded: false,
+    };
+    bus.build_put(&bump_key("alpha"), &serde_json::to_vec(&bump).unwrap())
+        .await
+        .unwrap();
+
+    clock.set(t + 1);
+    bus.schedule_trigger_put(
+        &name,
+        &TriggerRequest {
+            id: "trigger-release-back".into(),
+            by: "controller".into(),
+            at: secs_to_stamp(t + 1),
+        },
+    )
+    .await
+    .unwrap();
+    engine.step(&mut backend, t + 1).await.unwrap();
+    let manual = watcher.next(watchdog).await.unwrap().unwrap();
+    assert!(manual.is_manual());
+    let manual_id = manual.event_id().to_owned();
+    manual.nak(Duration::ZERO).await.unwrap();
+    drop(watcher);
+    backend.into_store().release().await.unwrap();
+
+    // The schedule and the unprocessed trigger both survive a JetStream restart.
+    hub.restart_graceful();
+    let restarted_bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    let store = BusReleaseStore::new(&restarted_bus);
+    let mut engine = SchedulerEngine::new("release-scheduler-restarted", schedules);
+    let mut backend = BusSchedulerBackend::new(
+        &restarted_bus,
+        TimerStore::try_acquire(&restarted_bus, "release-scheduler-restarted")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        engine
+            .step(&mut backend, t + 1)
+            .await
+            .unwrap()
+            .manual_ticks_published,
+        0
+    );
+    assert_eq!(
+        restarted_bus.schedule_list().await.unwrap()[0].next,
+        Some(t + day)
+    );
+    let mut restarted = subscriber(&restarted_bus, &clock).await;
+    let manual = restarted.next(watchdog).await.unwrap().unwrap();
+    assert_eq!(manual.event_id(), manual_id);
+    assert!(matches!(
+        deliver(&h, &restarted_bus, &manual, &clock, true).await,
+        PassOutcome::Waiting(_)
+    ));
+    let attempt = store
+        .load_record("alpha")
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .attempt
+        .unwrap();
+    assert_eq!(attempt.fork_commit, h.m);
+    assert_ne!(attempt.fork_commit, tip);
+    assert_eq!(attempt.history, History::Full);
+    let release = attempt.release_commit.unwrap();
+    h.api.green(&attempt.id, &release);
+
+    clock.set(t + day);
+    engine.step(&mut backend, t + day).await.unwrap();
+    let daily = restarted.next(watchdog).await.unwrap().unwrap();
+    let daily_id = daily.event_id().to_owned();
+    assert!(matches!(
+        deliver(&h, &restarted_bus, &daily, &clock, false).await,
+        PassOutcome::Released { .. }
+    ));
+    drop(restarted);
+    let mut watcher = subscriber(&restarted_bus, &clock).await;
+    let replay = watcher.next(watchdog).await.unwrap().unwrap();
+    assert_eq!(replay.event_id(), daily_id);
+    assert!(matches!(
+        deliver(&h, &restarted_bus, &replay, &clock, true).await,
+        PassOutcome::Nothing(_)
+    ));
+    let (record, _) = store.load_record("alpha").await.unwrap().unwrap();
+    assert!(
+        record.attempt.is_none(),
+        "redelivery did not start a release for the later fork change"
+    );
+    assert_eq!(record.confirmed.unwrap().fork_commit, h.m);
+    assert_eq!(h.public_main(), release);
 }
 
 /// Review 5976: the sweep leaves nested branches under the candidate prefix alone; only a ref

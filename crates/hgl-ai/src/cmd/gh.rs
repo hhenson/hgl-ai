@@ -117,6 +117,8 @@ enum Cmd {
     },
     /// Build a release-back commit and record preview from the working fork (`--dry-run`).
     ReleaseBack(release_back::Args),
+    /// Run one full-history release pass per [release.repos] entry on each release-back tick.
+    ReleaseBackWatch,
     /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
@@ -963,6 +965,7 @@ pub fn run(
                 result
             })
         }
+        Cmd::ReleaseBackWatch => Box::pin(release_back::watch(ctx)),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -1626,6 +1629,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Cmd::Bump(_)
         | Cmd::ReleaseBack(_)
+        | Cmd::ReleaseBackWatch
         | Cmd::Release {
             cmd: ReleaseCmd::Import(_) | ReleaseCmd::Publish(_) | ReleaseCmd::Supersede(_),
         } => {
@@ -2300,6 +2304,12 @@ wrapper = "beta"
     fn release_back_cli_parses_default_full_and_squash() {
         use clap::Parser;
         use hgl_ai_gh::release_back::History;
+        let parsed = crate::Cli::try_parse_from(["hgl-ai", "gh", "release-back-watch"]).unwrap();
+        let crate::Command::Gh(args) = parsed.command else {
+            panic!("expected gh command");
+        };
+        assert!(matches!(*args.cmd, Cmd::ReleaseBackWatch));
+
         for (argv, expected_history, expected_dry_run) in [
             (
                 vec!["hgl-ai", "gh", "release-back", "alpha", "--dry-run"],

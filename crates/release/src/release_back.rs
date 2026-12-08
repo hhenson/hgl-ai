@@ -13,6 +13,7 @@ pub mod port;
 pub mod promote;
 pub mod public;
 pub mod replies;
+pub mod schedule;
 pub mod store;
 pub mod version;
 
@@ -277,6 +278,9 @@ pub struct ReleaseBackRecord {
     /// Alerts stored before they are sent; a later pass sends any a stop left behind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts_owed: Vec<promote::OwedAlert>,
+    /// The latest scheduler pass, recorded with its attempt under the release lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_pass: Option<schedule::ScheduledPass>,
 }
 
 impl ReleaseBackRecord {
@@ -549,6 +553,16 @@ pub async fn prepare_release(
     store: &dyn ReleaseStore,
     opts: &PrepareOpts<'_>,
 ) -> Result<PreparedRelease> {
+    prepare_release_for_pass(fork_port, public_port, store, opts, false).await
+}
+
+async fn prepare_release_for_pass(
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    store: &dyn ReleaseStore,
+    opts: &PrepareOpts<'_>,
+    scheduled: bool,
+) -> Result<PreparedRelease> {
     crate::bump::check_repo(opts.repo)?;
     opts.identity
         .validate("forge.release.identity")
@@ -614,8 +628,9 @@ pub async fn prepare_release(
         )));
     }
     if fork_commit == base_fork_commit {
-        let repairs_reachability =
-            opts.history == History::Full && !ws.is_ancestor(&fork_commit, &base_release).await?;
+        let repairs_reachability = !scheduled
+            && opts.history == History::Full
+            && !ws.is_ancestor(&fork_commit, &base_release).await?;
         if !repairs_reachability {
             return Err(invalid(format!(
                 "nothing to release for {repo}: fork commit {} is already released",
