@@ -1079,9 +1079,14 @@ mod tests {
             .position(|s| s == "$KV.HGL_STATE.>")
             .unwrap()
             + 1;
-        controller.insert(at, "$KV.HGL_STATE.forge.findings.>".into());
-        // And manages dynamic schedules and manual triggers (hgl-ai#1018).
-        controller.insert(at + 1, "$KV.HGL_STATE.schedule.>".into());
+        controller.splice(
+            at..at,
+            [
+                "$KV.HGL_STATE.forge.findings.>".into(),
+                "$KV.HGL_STATE.idle-intake-ack.>".into(),
+                "$KV.HGL_STATE.schedule.>".into(),
+            ],
+        );
         // And the capability table it writes with the owner (hgl-ai#1069).
         let at = controller
             .iter()
@@ -1115,6 +1120,7 @@ mod tests {
         // The watcher's stall, routing decisions, owner questions, usage, expiry NotRun and
         // build-recovery notices.
         coord.extend([
+            "$KV.HGL_STATE.idle-intake.>".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),
