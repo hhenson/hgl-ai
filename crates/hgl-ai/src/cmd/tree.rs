@@ -1,14 +1,15 @@
-//! `hgl-ai tree list [--stale] [--local]` and `hgl-ai tree remove SEAT REPO ISSUE
-//! [--review]` and `hgl-ai tree set-branch TREE BRANCH` (docs/protocol.md §5).
+//! `hgl-ai tree list [--stale] [--local]`, `hgl-ai tree remove SEAT REPO ISSUE
+//! [--review]`, `hgl-ai tree forget --host H SEAT REPO ISSUE [--review]` and
+//! `hgl-ai tree set-branch TREE BRANCH` (docs/protocol.md §5).
 
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::tree_state::{self, PullState};
 use std::sync::Arc;
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, read_credential};
 use hgl_ai_config::Config;
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
 use hgl_ai_tree::stale::{self, human_age, human_bytes};
@@ -28,8 +29,12 @@ enum Cmd {
     List(ListArgs),
     /// Remove a tree as the bridge does on `landed`: salvage uncommitted or unpushed
     /// work to `<work_root>/salvage/`, remove the worktree, its branch and directory,
-    /// and deregister it. Refused while a turn runs in it.
+    /// and deregister it. An already missing directory only deregisters its record.
+    /// Refused while a turn runs in it.
     Remove(RemoveArgs),
+    /// Deregister an exact tree record on a retired host, without touching a directory.
+    /// Requires the hub administrator credential and refuses a host with a live bridge.
+    Forget(ForgetArgs),
     /// Re-point this host's tree at the branch its checkout is on, in the tree and in
     /// `HGL_TREES`, for a tree the bridge holds as stale (its HEAD is off the registered
     /// branch). The branch must be pushed and the checkout clean. Refused while a turn
@@ -67,10 +72,25 @@ struct RemoveArgs {
     review: bool,
 }
 
+#[derive(clap::Args)]
+struct ForgetArgs {
+    /// The retired host whose exact record is deregistered.
+    #[arg(long, value_name = "H")]
+    host: String,
+    seat: Seat,
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    repo: String,
+    issue: u64,
+    /// The reviewer's tree `<repo>-<pr>-review`.
+    #[arg(long)]
+    review: bool,
+}
+
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::List(a) => list(ctx, a).await,
         Cmd::Remove(a) => remove(ctx, a).await,
+        Cmd::Forget(a) => forget(ctx, a).await,
         Cmd::SetBranch(a) => set_branch(ctx, a).await,
     }
 }
@@ -163,11 +183,38 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     };
     let key = hgl_ai_proto::tree_key(&cfg.host, &a.seat, &task, a.review);
     let _registry = FileLock::registry(trees.layout().root(), &key).await?;
-    let (t2, seat, review) = (trees.clone(), a.seat.clone(), a.review);
-    let removed = tokio::task::spawn_blocking(move || t2.remove(&seat, &task, review)).await??;
+    let (t2, seat, review, task2) = (trees.clone(), a.seat.clone(), a.review, task.clone());
+    let removed = tokio::task::spawn_blocking(move || t2.remove(&seat, &task2, review)).await??;
     let Some(rm) = removed else {
-        eprintln!("no tree at {}", dir.display());
-        return Ok(EXIT_FAIL);
+        let bus = Bus::connect(&cfg).await?;
+        let Some(entry) = bus.tree_entry(&key).await? else {
+            eprintln!("no tree at {} and no registration {key}", dir.display());
+            return Ok(EXIT_FAIL);
+        };
+        let rec = entry.record;
+        ensure!(
+            rec.key() == key,
+            "tree record at {key} names {}; not deregistered",
+            rec.key()
+        );
+        bus.tree_del_at(&key, entry.revision).await?;
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "key": key,
+                    "dir": dir,
+                    "branch": rec.branch,
+                    "local_branch": null,
+                    "freed_bytes": 0,
+                    "salvage": null,
+                    "deregistered": true,
+                })
+            );
+        } else {
+            println!("deregistered {key}; no tree at {}", dir.display());
+        }
+        return Ok(EXIT_OK);
     };
     let deregistered = match Bus::connect(&cfg).await {
         Ok(bus) => bus.tree_del(&rm.key).await.map_err(anyhow::Error::from),
@@ -200,6 +247,52 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
             rm.dir.display(),
             human_bytes(rm.freed_bytes)
         );
+    }
+    Ok(EXIT_OK)
+}
+
+async fn forget(ctx: &Ctx, a: ForgetArgs) -> anyhow::Result<i32> {
+    let _config = super::client::relabel::guard_client(ctx)?;
+    let cfg = ctx.load_config()?;
+    ensure!(
+        a.host != cfg.host,
+        "{} is this host; use `tree remove` so a live directory is salvaged and removed",
+        a.host
+    );
+    let cred = read_credential(&cfg.token_file()?)?;
+    let bus = Bus::connect_with(&cfg.hub.url, cred).await?;
+    bus.require_hub_admin().await.map_err(|e| {
+        anyhow::anyhow!(
+            "tree forget needs the hub administrator credential \
+             (HGL_AI_HUB_CREDENTIAL): a hub user of role `admin`: {e}"
+        )
+    })?;
+    ensure!(
+        !bus.hosts().await?.iter().any(|h| h.host == a.host),
+        "host {} has a live bridge; run `tree remove` there",
+        a.host
+    );
+    let task = TaskKey {
+        repo: a.repo,
+        issue: a.issue,
+    };
+    let key = hgl_ai_proto::tree_key(&a.host, &a.seat, &task, a.review);
+    let Some(entry) = bus.tree_entry(&key).await? else {
+        bail!("no tree {key} in HGL_TREES (see `hgl-ai tree list`)");
+    };
+    ensure!(
+        entry.record.key() == key,
+        "tree record at {key} names {}; not deregistered",
+        entry.record.key()
+    );
+    bus.tree_del_at(&key, entry.revision).await?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({ "key": key, "deregistered": true })
+        );
+    } else {
+        println!("deregistered {key}");
     }
     Ok(EXIT_OK)
 }

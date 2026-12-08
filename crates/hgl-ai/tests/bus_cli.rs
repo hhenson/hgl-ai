@@ -271,6 +271,257 @@ fn ok(o: &Output) -> String {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
+    use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
+    use hgl_ai_tree::testing::{git, remote};
+    use hgl_ai_tree::{Create, Trees};
+
+    for accounts in [false, true] {
+        let mut registry = Registry::default();
+        let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+        let seat_credential = registry.issue("test-seat", HubRole::Seat, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&registry)
+        } else {
+            Auth::Users(&registry)
+        };
+        let Some(hub) = Hub::start_conf("tree-remove", &seat_credential, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, &auth)
+        }) else {
+            return;
+        };
+        let write = |name: &str, credential: &str| {
+            let file = hub.dir.0.join(name);
+            std::fs::write(&file, credential).unwrap();
+            file
+        };
+        let admin_cred = write("admin.cred", &admin);
+        let seat_cred = write("seat.cred", &seat_credential);
+        ok(&hub
+            .cmd(&["init"])
+            .env("HGL_AI_HUB_CREDENTIAL", &admin_cred)
+            .output()
+            .unwrap());
+        let run_as = |cred: &Path, args: &[&str]| {
+            hub.cmd(args)
+                .env("HGL_AI_HUB_CREDENTIAL", cred)
+                .env("GIT_CONFIG_GLOBAL", hub.dir.0.join("gitconfig"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+        };
+
+        let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+        cfg.github.clone_url = format!("{}/{{repo}}.git", hub.dir.0.display());
+        cfg.limits.min_free_gb = 0;
+        cfg.save(&hub.config).unwrap();
+        let g = git(&hub.dir.0);
+        remote(&g, &hub.dir.0, "demo");
+        let trees = Trees::new(&cfg, g).unwrap();
+        let seat = Seat::new("w1").unwrap();
+        let task = |issue| TaskKey {
+            repo: "demo".into(),
+            issue,
+        };
+        let create = |issue| {
+            trees
+                .create(
+                    &seat,
+                    &task(issue),
+                    &Create::Implement {
+                        title: format!("Task {issue}"),
+                        base: None,
+                    },
+                )
+                .unwrap()
+        };
+        let live = create(1);
+        std::fs::write(live.dir.join("src/wip.txt"), "keep me\n").unwrap();
+        let missing = create(2);
+        std::fs::remove_dir_all(&missing.dir).unwrap();
+
+        let admin_bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+            .await
+            .unwrap();
+        admin_bus.tree_put(&live.record).await.unwrap();
+        admin_bus.tree_put(&missing.record).await.unwrap();
+        let retired = |host: &str| TreeRecord {
+            host: host.into(),
+            seat: Seat::new("w2").unwrap(),
+            task: task(3),
+            review: false,
+            path: format!("work/w2/{host}-demo-3"),
+            branch: Some("codex/q3-retired".into()),
+            created_at: "20261201T000000Z".into(),
+            size_bytes: 88,
+            families: vec![],
+            class: None,
+            class_seq: None,
+            seq: Some(3),
+            handoff_seq: Some(3),
+            assign_done_seq: Some(3),
+        };
+        for rec in [
+            retired("retired-host"),
+            retired("other-host"),
+            retired("live-host"),
+        ] {
+            admin_bus.tree_put(&rec).await.unwrap();
+        }
+        admin_bus
+            .host_put(&HostRecord {
+                policy: Default::default(),
+                power: Default::default(),
+                host: "live-host".into(),
+                seats: vec![],
+                memcap_gb: 32,
+                work_root_free_gb: 100,
+                min_free_gb: None,
+                free_measured: false,
+                updated_at: hgl_ai_proto::utc_now_stamp(),
+                bridge: None,
+                accounts_capable: true,
+            })
+            .await
+            .unwrap();
+
+        let forget = [
+            "tree",
+            "forget",
+            "--host",
+            "retired-host",
+            "w2",
+            "demo",
+            "3",
+        ];
+        let refused = run_as(&seat_cred, &forget);
+        assert_eq!(refused.status.code(), Some(1), "{}", out(&refused));
+        assert!(
+            err(&refused).contains("administrator credential"),
+            "{}",
+            err(&refused)
+        );
+        let Some(Credential::Nkey { seed, .. }) = parse_credential(&seat_credential).unwrap()
+        else {
+            panic!("expected an NKey");
+        };
+        let bare_cred = write("bare.cred", &seed);
+        let forged = Credential::render_nkey("test-seat", "admin", &seed);
+        let forged_cred = write("forged.cred", &forged);
+        for cred in [&bare_cred, &forged_cred] {
+            let refused = run_as(cred, &forget);
+            assert_eq!(refused.status.code(), Some(1), "{}", out(&refused));
+            assert!(
+                err(&refused).contains("administrator credential"),
+                "{}",
+                err(&refused)
+            );
+        }
+        assert!(
+            admin_bus
+                .trees()
+                .await
+                .unwrap()
+                .contains(&retired("retired-host"))
+        );
+
+        let local = run_as(
+            &admin_cred,
+            &["tree", "forget", "--host", "test-host", "w1", "demo", "2"],
+        );
+        assert_eq!(local.status.code(), Some(1));
+        assert!(err(&local).contains("use `tree remove`"), "{}", err(&local));
+        assert!(admin_bus.trees().await.unwrap().contains(&missing.record));
+        let live_host = run_as(
+            &admin_cred,
+            &["tree", "forget", "--host", "live-host", "w2", "demo", "3"],
+        );
+        assert_eq!(live_host.status.code(), Some(1));
+        assert!(
+            err(&live_host).contains("live bridge"),
+            "{}",
+            err(&live_host)
+        );
+        assert!(
+            admin_bus
+                .trees()
+                .await
+                .unwrap()
+                .contains(&retired("live-host"))
+        );
+
+        // An unrelated malformed record cannot block either exact-key deregistration.
+        nats_for(&hub, &admin)
+            .await
+            .get_key_value("HGL_TREES")
+            .await
+            .unwrap()
+            .put("unrelated.bad", "not JSON".into())
+            .await
+            .unwrap();
+
+        let forgotten = run_as(
+            &admin_cred,
+            &[
+                "--json",
+                "tree",
+                "forget",
+                "--host",
+                "retired-host",
+                "w2",
+                "demo",
+                "3",
+            ],
+        );
+        let value: serde_json::Value = serde_json::from_str(&ok(&forgotten)).unwrap();
+        assert_eq!(value["key"], "retired-host.w2.demo-3");
+        assert_eq!(value["deregistered"], true);
+        let held = admin_bus.trees().await.unwrap();
+        assert!(!held.contains(&retired("retired-host")));
+        assert!(
+            held.contains(&retired("other-host")),
+            "only the named host is forgotten"
+        );
+
+        let removed = run_as(&seat_cred, &["--json", "tree", "remove", "w1", "demo", "2"]);
+        let value: serde_json::Value = serde_json::from_str(&ok(&removed)).unwrap();
+        assert_eq!(value["key"], "test-host.w1.demo-2");
+        assert_eq!(value["deregistered"], true);
+        assert_eq!(value["freed_bytes"], 0);
+        assert!(value["salvage"].is_null());
+        assert!(!missing.dir.exists());
+        assert!(!admin_bus.trees().await.unwrap().contains(&missing.record));
+        let again = run_as(&seat_cred, &["tree", "remove", "w1", "demo", "2"]);
+        assert_eq!(again.status.code(), Some(1));
+
+        let removed = run_as(
+            &admin_cred,
+            &["--json", "tree", "remove", "w1", "demo", "1"],
+        );
+        let value: serde_json::Value = serde_json::from_str(&ok(&removed)).unwrap();
+        assert_eq!(value["deregistered"], true);
+        assert!(
+            !value["salvage"].is_null(),
+            "a live directory keeps the salvage path"
+        );
+        assert!(!live.dir.exists());
+        assert_eq!(
+            std::fs::read_dir(hub.dir.0.join("work/salvage"))
+                .unwrap()
+                .count(),
+            1
+        );
+        let held = admin_bus.trees().await.unwrap();
+        assert!(!held.contains(&live.record));
+        assert!(held.contains(&retired("other-host")));
+        assert!(held.contains(&retired("live-host")));
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn train_order_cli_recovers_bad_state_and_reports_lock_contention() {
     let Some(hub) = Hub::start("train-order") else {
         return;
