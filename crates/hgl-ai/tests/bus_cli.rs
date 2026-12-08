@@ -11,6 +11,10 @@ mod forge_backup;
 mod fleet_health;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bus_cli/scheduler_maintenance.rs"]
+mod scheduler_maintenance;
+
+#[cfg(feature = "integration-tests")]
 use std::io::Write;
 #[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};

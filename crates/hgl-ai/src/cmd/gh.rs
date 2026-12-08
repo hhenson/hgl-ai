@@ -985,12 +985,12 @@ async fn run_coordinator(
         default_min: cfg.limits.min_free_gb,
         every: cfg.disk_alert_every(),
     };
-    let power = Settings::from_config(&cfg)?;
+    let settings = Settings::from_config(&cfg)?;
     if once {
         if let Err(e) = disk_watch::check(&bus, &sender, &disk_limits).await {
             tracing::warn!("disk watch: {e}");
         }
-        hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
+        hgl_ai_gh::power::reconcile(&bus, &settings, chrono::Utc::now().timestamp())
             .await
             .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
@@ -1022,7 +1022,8 @@ async fn run_coordinator(
     let serving = async {
         tokio::select! {
             r = github => r,
-            () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
+            () = coord::watch_harvest(&bus, &settings) => Ok(EXIT_OK),
+            () = hgl_ai_gh::power::run(&bus, &settings, hub) => Ok(EXIT_OK),
             () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
             () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
         }

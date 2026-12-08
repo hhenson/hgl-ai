@@ -36,8 +36,11 @@ if [ ! -f ci/check-structure.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^
   [ -n "$base" ] && ! git cat-file -e "$base:ci/check-structure.py" 2>/dev/null; then
   echo 'skipped: no structure check in this checkout or at its merge base'
 else
-  python3 -B -m unittest ci/test_structure.py &&
-  python3 -B ci/check-structure.py
+  # The imported recipe also runs on checkouts predating the Python selector.
+  set -- python3
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
+  "$@" -B -m unittest ci/test_structure.py &&
+  "$@" -B ci/check-structure.py
 fi
 """
 platforms = ["linux", "macos"]
@@ -133,13 +136,15 @@ name = "test-workspace"
 # The parallel workspace test runner: unit tests, binary stability, and coloured Cargo output (#1335, #1353).
 run = """
 if [ -f ci/test_test_workspace.py ]; then
-  CARGO_TERM_COLOR=always python3 -B -m unittest ci/test_test_workspace.py
+  set -- python3
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
+  CARGO_TERM_COLOR=always "$@" -B -m unittest ci/test_test_workspace.py
 else
   echo 'skipped: no workspace test runner regression in this checkout'
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["ci/test-workspace.py", "ci/test_test_workspace.py", "recipes/hgl-ai.toml"]
+paths = ["ci/test-workspace.py", "ci/test_test_workspace.py", "ci/with-python.sh", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"
@@ -151,7 +156,9 @@ name = "test"
 # Builders also run this imported recipe against checkouts predating the runner.
 run = """
 if [ -f ci/test-workspace.py ]; then
-  python3 ci/test-workspace.py --message-format=json --verify-test-list
+  set -- python3
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
+  "$@" ci/test-workspace.py --message-format=json --verify-test-list
 else
   cargo test --workspace --locked --message-format=json
 fi
@@ -172,6 +179,19 @@ memcap_gb = 64
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo"]
+
+[[step]]
+name = "detached-recovery-integration"
+run = """
+cargo test --locked -p hgl-ai-tree -p hgl-ai-bridge --features integration-tests --lib detached_recovery &&
+cargo test --locked -p hgl-ai --features integration-tests --test bridge_cli tree_set_branch_refuses_until_it_names_the_checked_out_branch -- --exact
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/tree/**", "crates/bridge/**", "crates/hgl-ai/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "Cargo.*", ".cargo/config.toml", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "20m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
 
 [[step]]
 name = "cap-integration"
@@ -500,7 +520,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "bridge-controller-integration"
 run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::controller"
 platforms = ["linux", "macos"]
-paths = ["crates/bridge/src/prompt.rs", "crates/bridge/src/turn.rs", "crates/bridge/src/seats.rs", "crates/bridge/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/bridge/src/roles/prompt.rs", "crates/bridge/src/roles/turn.rs", "crates/bridge/src/seats.rs", "crates/bridge/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"

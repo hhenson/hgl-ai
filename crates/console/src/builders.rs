@@ -272,19 +272,22 @@ fn resolve_issue_and_pr(
 }
 
 fn running_step_info(s: &Summary) -> (Option<String>, Option<u32>) {
-    if let Some((idx, step)) = s
-        .steps
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, st)| st.status == StepStatus::Running)
-    {
-        return (
-            Some(single_line(&step.name, 80)),
-            u32::try_from(idx + 1).ok(),
-        );
+    let mut running = s.steps.iter().filter(|st| st.status == StepStatus::Running);
+    let Some(first) = running.next() else {
+        return (None, None);
+    };
+    let others = running.count();
+    let name = single_line(&first.name, 80);
+    // A lone step keeps its one-based progress. With several active, report
+    // the number finished; a higher recipe index can finish first.
+    if others == 0 {
+        (Some(name), u32::try_from(s.steps.len()).ok())
+    } else {
+        (
+            Some(format!("{name} +{others}")),
+            u32::try_from(s.steps.len() - others - 1).ok(),
+        )
     }
-    (None, None)
 }
 
 fn project_run(
@@ -523,6 +526,16 @@ mod tests {
             warnings_total: 0,
             warnings: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn parallel_progress_counts_finished_steps_in_any_position() {
+        let mut s = base_summary("example");
+        s.steps.push(StepSummary::new("lint", StepStatus::Running));
+        s.steps.push(StepSummary::new("docs", StepStatus::Pass));
+        assert_eq!(running_step_info(&s), (Some("test +1".into()), Some(2)));
+        s.steps[2].status = StepStatus::Pass;
+        assert_eq!(running_step_info(&s), (Some("test".into()), Some(4)));
     }
 
     #[test]
