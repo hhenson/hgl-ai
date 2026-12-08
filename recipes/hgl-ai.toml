@@ -98,12 +98,14 @@ run = """
 if [ ! -f containers/check_context.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']role-image-context["'"'"']' recipes/hgl-ai.toml; then
   echo 'skipped: no role-image-context check in this checkout'
 else
-  python3 -B -m unittest discover -s containers -p 'test_*.py' &&
-  python3 -B containers/check_context.py
+  set -- python3
+  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
+  "$@" -B -m unittest discover -s containers -p 'test_*.py' &&
+  "$@" -B containers/check_context.py
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "recipes/*.toml"]
+paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "ci/with-python.sh", "recipes/*.toml"]
 memcap_gb = 64
 time = "20m"
 parser = "lines"
