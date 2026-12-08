@@ -237,9 +237,14 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     match args.cmd {
         Sub::Install(mut a) if !a.same_user => {
-            let account = install::system::default_account(&real);
+            let os = real.env().os;
             // A reinstall keeps what an earlier one set unless told otherwise.
             let prev = install::system::previous(&real);
+            let profile = &real.env().install;
+            let account = match os {
+                install::Os::Linux => &profile.linux_server,
+                install::Os::MacOs => &profile.macos_server,
+            };
             let host = a
                 .host
                 .clone()

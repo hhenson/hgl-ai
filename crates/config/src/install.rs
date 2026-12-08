@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::{CommitIdentity, ConfigError, Result};
 
-const EXAMPLE: &str = include_str!("../../../examples/install.toml");
+const EXAMPLE: &str = include_str!("../examples/install.toml");
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

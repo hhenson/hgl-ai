@@ -17,13 +17,6 @@ use crate::service::{self, Service, Spec};
 use crate::sys::{Cmd, System, shell_quote};
 use crate::{Result, io_at, load_config, other, save_config};
 
-pub fn default_account(sys: &dyn System) -> &hgl_ai_config::install::Account {
-    match sys.env().os {
-        Os::Linux => &sys.env().install.linux_server,
-        Os::MacOs => &sys.env().install.macos_server,
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SystemOpts {
     pub user: String,

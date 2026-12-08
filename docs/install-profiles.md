@@ -15,7 +15,7 @@ cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
 
 ## Service identities
 
-Copy [the install profile](../examples/install.toml) to
+Copy [the install profile](../crates/config/examples/install.toml) to
 `/etc/hgl-ai/install.toml` to set this host's launchd namespace, service
 accounts, and local Git authors. Keep it root-owned and readable by the
 service accounts, with the file and its parent directories writable only
