@@ -13,7 +13,8 @@ use hgl_ai_config::Config;
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::{self, BranchPulls, Forge};
-use hgl_ai_install::service::{DAEMON_LOG_DIR, Slot, daemon_pair};
+use hgl_ai_install::service::{Service, Slot, daemon_pair};
+use hgl_ai_install::{DryRun, Os, System};
 use hgl_ai_proto::Seat;
 use hgl_ai_tree::{Git, Trees};
 use tokio::sync::watch;
@@ -35,6 +36,12 @@ enum Cmd {
     Run(RunArgs),
     /// Show the fleet's bridges, their seats and any handover in progress.
     Status,
+    /// Start the standby bridge and hand over each seat as it becomes idle.
+    Handover {
+        /// Print the service steps without applying them.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -47,8 +54,8 @@ struct RunArgs {
     #[arg(long, value_name = "DURATION", value_parser = handover_timeout)]
     handover_timeout: Option<Duration>,
     /// Stay idle when no seats are configured instead of exiting 1, and reload when
-    /// seats are added. Implied by `--systemd-notify`, `--require-seatbelt`, and
-    /// `--record-sign-in`.
+    /// seats are added. Implied by the service manager flags, `--require-seatbelt`,
+    /// and `--record-sign-in`.
     #[arg(long, hide = true)]
     daemon: bool,
     /// Record the installed macOS bridge's sign-in checks for doctor.
@@ -81,7 +88,21 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
     match args.cmd {
         Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
         Cmd::Status => super::state::hosts(ctx).await,
+        Cmd::Handover { dry_run } => handover(ctx, dry_run),
     }
+}
+
+fn handover(ctx: &Ctx, dry_run: bool) -> anyhow::Result<i32> {
+    let real = super::server::real_system(ctx)?;
+    let result = if real.env().os == Os::MacOs {
+        hgl_ai_install::client::macos::handover(&real, Service::Bridge, dry_run)
+    } else {
+        let dry = DryRun::new(&real);
+        let sys: &dyn System = if dry_run { &dry } else { &real };
+        hgl_ai_install::service::handover(sys, Service::Bridge)
+    };
+    result.map_err(super::server::lift)?;
+    Ok(EXIT_OK)
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
@@ -252,7 +273,7 @@ fn build_bridge(
 const CONFIG_POLL: Duration = Duration::from_millis(500);
 
 fn launchd_journal() -> PathBuf {
-    Path::new(DAEMON_LOG_DIR).join("bridge.slot")
+    daemon_pair::journal_path(Service::Bridge)
 }
 
 fn retired_launchd_slot(slot: Slot, journal: &Path) -> bool {
@@ -282,6 +303,8 @@ async fn serve_seats(
         || a.launchd_slot.is_some()
         || a.require_seatbelt
         || a.record_sign_in;
+    let legacy_launchd = cfg!(target_os = "macos") && a.record_sign_in && a.launchd_slot.is_none();
+    let legacy_retired = || legacy_launchd && retired_launchd_slot(Slot::A, &launchd_journal());
     let config_path = ctx.config_path()?;
     // Catch SIGHUP before readiness so the installer can immediately ask us to drain.
     let mut hup = BridgeHup {
@@ -336,7 +359,7 @@ async fn serve_seats(
                 &config_path,
                 config_id,
                 CONFIG_POLL,
-                !a.systemd_notify && a.launchd_slot.is_none(),
+                || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired(),
                 |path| config_has_work(path, &only),
                 &mut hup,
                 &mut replaced,
@@ -351,11 +374,13 @@ async fn serve_seats(
         }
         let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
         // A pre-A/B LaunchDaemon is still restarted by launchd after a drain.
-        let legacy_launchd =
-            cfg!(target_os = "macos") && a.record_sign_in && a.launchd_slot.is_none();
         let (control, restart) = spawn_control(timeout, hup, replaced, successor, legacy_launchd);
         bridge.run(&a.seats, control).await?;
-        return Ok(exit_code(&restart));
+        return Ok(if legacy_retired() {
+            EXIT_OK
+        } else {
+            exit_code(&restart)
+        });
     }
 }
 
@@ -494,7 +519,7 @@ async fn wait_for_seats(
     config_path: &std::path::Path,
     mut last_id: Option<hgl_ai_bus::upgrade::BinaryId>,
     poll_every: Duration,
-    hup_reloads: bool,
+    hup_reloads: impl Fn() -> bool,
     mut load_has_work: impl FnMut(&std::path::Path) -> std::result::Result<bool, String>,
     hup: &mut impl HupSource,
     replaced: &mut watch::Receiver<bool>,
@@ -550,7 +575,7 @@ async fn wait_for_seats(
                 return IdleOutcome::Exit(EXIT_OK);
             }
             Event::Hup => {
-                if !hup_reloads {
+                if !hup_reloads() {
                     return IdleOutcome::Exit(EXIT_OK);
                 }
                 last_id = hgl_ai_bus::upgrade::BinaryId::of(config_path).ok();
@@ -1761,7 +1786,7 @@ mod tests {
                 &path_for_task,
                 initial_id,
                 Duration::from_millis(500),
-                true,
+                || true,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,
@@ -1814,7 +1839,7 @@ mod tests {
                 &path_for_task,
                 initial_id,
                 Duration::from_secs(3600),
-                true,
+                || true,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,
@@ -1845,7 +1870,7 @@ mod tests {
                 &cfg_path,
                 hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok(),
                 Duration::from_secs(3600),
-                false,
+                || false,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,
@@ -1890,7 +1915,7 @@ mod tests {
                     &path,
                     id,
                     Duration::from_secs(3600),
-                    false,
+                    || false,
                     |p| config_has_work(p, &[]),
                     &mut hup_rx,
                     &mut rep_rx,
@@ -1920,7 +1945,7 @@ mod tests {
                 &cfg_path,
                 id,
                 Duration::from_secs(3600),
-                true,
+                || true,
                 |p| config_has_work(p, &[]),
                 &mut hup_rx,
                 &mut rep_rx,

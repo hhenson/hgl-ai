@@ -381,7 +381,7 @@ pub(super) fn checks(sys: &dyn System, cfg: Option<&Config>, me: Option<&str>) -
     let mut protected_homes = std::collections::BTreeSet::new();
     let fix = "run macOS client install as the owner with --print-root-steps";
     for s in [Service::Bridge, Service::Builder] {
-        // The builder's selected daemon of its two (hgl-ai#1122).
+        // The selected daemon for this client role.
         let label = service::daemon_label(sys, s);
         let plist = service::daemon_plist(sys, s);
         let owner = installing_owner(sys, s).and_then(|name| uid(sys, &name).map(|id| (name, id)));

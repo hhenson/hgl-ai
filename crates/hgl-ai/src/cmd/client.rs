@@ -1,10 +1,6 @@
 //! `hgl-ai client`: configure this host as a client of a hub (docs/install.md).
 
-use hgl_ai_install::{
-    BusHub, DryRun, Os, System, client,
-    service::{self, Service},
-    train,
-};
+use hgl_ai_install::{BusHub, DryRun, Os, System, client, service::Service, train};
 
 use super::server::{lift, real_system};
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
@@ -188,11 +184,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => {
             if single_user || (real.env().os == Os::MacOs && client::single_user::present(&real)) {
                 client::single_user::uninstall(pick(dry_run), purge).map_err(lift)?;
-            } else if real.env().os == Os::MacOs
-                && [Service::Bridge, Service::Builder]
-                    .into_iter()
-                    .any(|s| real.exists(&service::system_unit_path(&real, s)))
-            {
+            } else if real.env().os == Os::MacOs && client::macos::present(&real) {
                 client::macos::uninstall(&real, purge, dry_run).map_err(lift)?;
             } else {
                 client::uninstall(pick(dry_run), purge).map_err(lift)?;
