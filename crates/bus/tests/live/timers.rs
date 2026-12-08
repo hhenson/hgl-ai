@@ -3217,9 +3217,194 @@ async fn live_scheduler_ticks_manual_trigger_and_role_boundaries(layout: Layout)
     assert!(backend2.into_store().release().await.unwrap());
 }
 
+/// S4a: configured schedules appear in `schedule list` (`last_ran`, `next`), and
+/// `schedule trigger` delivers manual `EventKind::Tick` events through both durable
+/// responder (`events_feed`) and broadcast/per-host sequence cursor (`event_next`) modes.
+async fn tick_subscriber_delivers_manual_and_scheduled_ticks_in_both_modes(layout: Layout) {
+    use hgl_ai_bus::{ScriptedClock, TickSubscriber};
+    use hgl_ai_proto::timer::{
+        DesiredSchedule, SCHEDULE_BRIDGE_REPORT, SCHEDULE_BUILDER_SWEEP, SCHEDULE_FORGE_BACKUP,
+        SCHEDULE_PRECHECK_HARVEST, Schedule, ScheduleSource, ScheduleSpec, TimerName,
+        TriggerRequest, secs_to_stamp,
+    };
+    use hgl_ai_proto::{Event, EventKind, STREAM_EVENTS, responder_consumer};
+
+    let Some((hub, admin)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let sched_bus = hub.as_role(HubRole::Scheduler).await;
+    let console = hub.as_role(HubRole::Console).await;
+    let coord = hub.as_role(HubRole::Coord).await;
+    let seat = hub.as_role(HubRole::Seat).await;
+    let builder = hub.as_role(HubRole::Builder).await;
+
+    let desired = |name: &str, period: i64, not_after: i64| DesiredSchedule {
+        name: TimerName::new(name).unwrap(),
+        source: ScheduleSource::Config,
+        spec: ScheduleSpec {
+            schedule: Schedule::Every { period, offset: 0 },
+            not_after,
+            grace: 60,
+        },
+        registered_at: None,
+    };
+    let config_schedules = vec![
+        desired(SCHEDULE_PRECHECK_HARVEST, 300, 120),
+        desired(SCHEDULE_BUILDER_SWEEP, 300, 120),
+        desired(SCHEDULE_BRIDGE_REPORT, 300, 120),
+        desired(SCHEDULE_FORGE_BACKUP, 300, 120),
+    ];
+
+    let store = TimerStore::try_acquire(&sched_bus, "hub-s4a:1")
+        .await
+        .expect("scheduler acquires timer.generator lease");
+    let mut backend = BusSchedulerBackend::new(&sched_bus, store);
+    let mut engine = SchedulerEngine::new("hub-s4a:1", config_schedules);
+
+    // Reconcile at t=1000 and emit one scheduled round at t=1200 before sequence subscribers open.
+    engine.step(&mut backend, 1000).await.unwrap();
+    let listed = coord.schedule_list().await.unwrap();
+    assert_eq!(listed.len(), 4);
+    for st in &listed {
+        assert_eq!(st.last_ran, None);
+        assert_eq!(st.next, Some(1200));
+    }
+
+    // Seed an unrelated non-tick event so durable subscriber must ack non-matching events cleanly.
+    let mut unrelated = Event::new(
+        "s4a-unrelated-ready".into(),
+        secs_to_stamp(1150),
+        "w5".into(),
+        EventKind::Ready,
+    );
+    unrelated.repo = Some("hgl-ai".into());
+    unrelated.commit = Some("0123456789abcdef0123456789abcdef01234567".into());
+    admin.publish_hub_event(&unrelated).await.unwrap();
+
+    // Advance to t=1200: scheduled ticks fire (`last_ran = Some(1200)`, `next = Some(1500)`).
+    let s = engine.step(&mut backend, 1200).await.unwrap();
+    assert_eq!(s.ticks_published, 4);
+    let listed_after_tick = seat.schedule_list().await.unwrap();
+    for st in &listed_after_tick {
+        assert_eq!(st.last_ran, Some(1200));
+        assert_eq!(st.next, Some(1500));
+    }
+
+    // Sequence-cursor subscribers open at t=1240 (cold start = stream tail, so t=1200 ticks are skipped).
+    let clock = ScriptedClock::new(1350);
+    let mut seq_seat = TickSubscriber::sequence(&seat, [SCHEDULE_BRIDGE_REPORT], None)
+        .await
+        .unwrap()
+        .with_clock(clock.clone());
+    let mut seq_builder = TickSubscriber::sequence(&builder, [SCHEDULE_BUILDER_SWEEP], None)
+        .await
+        .unwrap()
+        .with_clock(clock.clone());
+    assert!(seq_seat.next(SHORT).await.unwrap().is_none());
+    assert!(seq_builder.next(SHORT).await.unwrap().is_none());
+
+    // Durable responder opens on `coordinator` with clock=1350 (`now > 1200 + 120 = 1320`),
+    // so the earlier t=1200 ticks are stale and acknowledged cleanly without delivery.
+    let mut durable_coord =
+        TickSubscriber::durable(&coord, "coordinator", [SCHEDULE_PRECHECK_HARVEST])
+            .await
+            .unwrap()
+            .with_clock(clock.clone());
+    assert!(durable_coord.next(SHORT).await.unwrap().is_none());
+
+    // Trigger manual ticks at t=1340 (`not_after = 1460 > 1350`, so fresh).
+    for (i, name) in [
+        SCHEDULE_FORGE_BACKUP,
+        SCHEDULE_PRECHECK_HARVEST,
+        SCHEDULE_BRIDGE_REPORT,
+        SCHEDULE_BUILDER_SWEEP,
+    ]
+    .iter()
+    .enumerate()
+    {
+        console
+            .schedule_trigger_put(
+                &TimerName::new(*name).unwrap(),
+                &TriggerRequest {
+                    id: format!("trig-s4a-{i}"),
+                    by: "owner".into(),
+                    at: secs_to_stamp(1340),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let s = engine.step(&mut backend, 1340).await.unwrap();
+    assert_eq!(s.manual_ticks_published, 4);
+
+    // Durable responder delivers only `precheck-harvest` manual tick and acks `forge-backup`.
+    let d_durable = durable_coord.next(SHORT).await.unwrap().unwrap();
+    assert_eq!(d_durable.schedule(), SCHEDULE_PRECHECK_HARVEST);
+    assert!(d_durable.is_manual());
+    d_durable.ack().await.unwrap();
+    assert!(durable_coord.next(SHORT).await.unwrap().is_none());
+
+    let coord_info = hub
+        .raw()
+        .await
+        .get_stream(STREAM_EVENTS)
+        .await
+        .unwrap()
+        .consumer_info(&responder_consumer("coordinator"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (coord_info.num_pending, coord_info.num_ack_pending),
+        (0, 0),
+        "non-matching, stale, and matched ticks must all be acknowledged cleanly"
+    );
+
+    // Broadcast sequence subscribers each receive their matching manual tick independently.
+    let d_seat = seq_seat.next(SHORT).await.unwrap().unwrap();
+    assert_eq!(d_seat.schedule(), SCHEDULE_BRIDGE_REPORT);
+    assert!(d_seat.is_manual());
+    let saved_seat_cursor = seq_seat.cursor().unwrap();
+    assert!(seq_seat.next(SHORT).await.unwrap().is_none());
+
+    let d_builder = seq_builder.next(SHORT).await.unwrap().unwrap();
+    assert_eq!(d_builder.schedule(), SCHEDULE_BUILDER_SWEEP);
+    assert!(d_builder.is_manual());
+    assert!(seq_builder.next(SHORT).await.unwrap().is_none());
+
+    // Restart sequence subscriber with persisted cursor, then trigger one more manual tick.
+    drop(seq_seat);
+    console
+        .schedule_trigger_put(
+            &TimerName::new(SCHEDULE_BRIDGE_REPORT).unwrap(),
+            &TriggerRequest {
+                id: "trig-s4a-restart".into(),
+                by: "controller".into(),
+                at: secs_to_stamp(1345),
+            },
+        )
+        .await
+        .unwrap();
+    let s = engine.step(&mut backend, 1345).await.unwrap();
+    assert_eq!(s.manual_ticks_published, 1);
+
+    let mut seq_seat_restarted =
+        TickSubscriber::sequence(&seat, [SCHEDULE_BRIDGE_REPORT], Some(saved_seat_cursor))
+            .await
+            .unwrap()
+            .with_clock(clock);
+    let d_seat2 = seq_seat_restarted.next(SHORT).await.unwrap().unwrap();
+    assert_eq!(d_seat2.schedule(), SCHEDULE_BRIDGE_REPORT);
+    assert!(d_seat2.is_manual());
+    assert!(d_seat2.stream_seq() > saved_seat_cursor);
+    assert!(seq_seat_restarted.next(SHORT).await.unwrap().is_none());
+
+    assert!(backend.into_store().release().await.unwrap());
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     timer_bucket_provisioning_is_idempotent_across_restart_and_omits_hgl_timer,
     live_scheduler_ticks_manual_trigger_and_role_boundaries,
+    tick_subscriber_delivers_manual_and_scheduled_ticks_in_both_modes,
     stalled_holder_is_fenced_on_st_and_first_def_and_stops,
     writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
     two_generators_one_holds_the_other_waits,

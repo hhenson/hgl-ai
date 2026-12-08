@@ -527,6 +527,23 @@ impl Bus {
             .map(|message| message.map(raw_msg))
     }
 
+    /// Current stream tail sequence of `HGL_EVENTS` (`0` when empty), read via
+    /// `STREAM.INFO.HGL_EVENTS` (`Target::BySequence(STREAM_EVENTS)`).
+    pub async fn events_tail_seq(&self) -> Result<u64> {
+        let stream = self
+            .guarded(
+                &self.api_subject(&format!("STREAM.INFO.{}", hgl_ai_proto::STREAM_EVENTS)),
+                async {
+                    self.js
+                        .get_stream(hgl_ai_proto::STREAM_EVENTS)
+                        .await
+                        .map_err(|e| missing(&format!("stream {}", hgl_ai_proto::STREAM_EVENTS), e))
+                },
+            )
+            .await?;
+        Ok(stream.cached_info().state.last_sequence)
+    }
+
     /// The provisioned durable of one event responder (hub.md §6): the admin makes it,
     /// the responder's role pulls from and acknowledges it; the access table grants no
     /// create. An event published while the responder is away waits there, and a
