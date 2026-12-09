@@ -31,6 +31,7 @@ mod alerts;
 mod conflicts;
 mod harvest;
 mod idle;
+mod repo_idle;
 mod tiers;
 
 pub use harvest::watch as watch_harvest;
@@ -481,6 +482,15 @@ where
             {
                 tracing::warn!("observing idle implementation seats: {e}");
             }
+            if let Some(b) = bus
+                && let Err(e) =
+                    repo_idle::round(b, s, None, &hgl_ai_bus::UtcClock, o.interval, |repo| {
+                        forge::for_repo(gh, s, repo)
+                    })
+                    .await
+            {
+                tracing::warn!("clearing idle intake during a hold: {e}");
+            }
             if let Err(e) = retry_alerts(bus, s).await {
                 if o.once {
                     return Err(e);
@@ -510,6 +520,7 @@ where
         {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
+        let mut capacity_round = None;
         match read {
             Ok((round, infos, rate, missing)) => {
                 for m in &missing {
@@ -641,6 +652,7 @@ where
                 {
                     meter::stage("train", train()).await;
                 }
+                capacity_round = Some(round);
             }
             Err(Error::GraphqlReserve(rate)) => {
                 hold = Some(hold_incomplete(bus, s, &rate, out).await?);
@@ -709,6 +721,28 @@ where
                 Err(e @ Error::Auth(_)) => return Err(e),
                 Err(e) if o.once => return Err(e),
                 Err(e) => tracing::warn!("intake round failed: {e}"),
+            }
+        }
+        if let Some(b) = bus {
+            let observed = capacity_round.as_ref().filter(|_| {
+                !hold
+                    .as_deref()
+                    .is_some_and(|h| table::hold_active(h, Utc::now()))
+            });
+            if let Err(e) = Box::pin(repo_idle::round(
+                b,
+                s,
+                observed,
+                &hgl_ai_bus::UtcClock,
+                o.interval,
+                |repo| forge::for_repo(gh, s, repo),
+            ))
+            .await
+            {
+                if o.once {
+                    return Err(e);
+                }
+                tracing::warn!("checking repository intake: {e}");
             }
         }
         meter::log_report(12);

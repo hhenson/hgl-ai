@@ -77,7 +77,7 @@ fn inspect<'a>(
         .collect()
 }
 
-fn live_implementor<'a>(
+pub(crate) fn live_implementor<'a>(
     seat: &Seat,
     pool: &ImplementorPool,
     hosts: &'a [HostRecord],
@@ -105,7 +105,7 @@ fn live_implementor<'a>(
     Ok(record)
 }
 
-fn assigned_tasks<'a>(
+pub(crate) fn assigned_tasks<'a>(
     seat: &Seat,
     trees: &'a [TreeRecord],
 ) -> BTreeMap<&'a TaskKey, Option<&'a str>> {

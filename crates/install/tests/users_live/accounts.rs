@@ -26,6 +26,18 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                     Target::StreamInfo(stream) => {
                         js.get_stream(stream).await.expect(&what);
                     }
+                    Target::Keys { bucket, keys }
+                        if matches!(keys.as_str(), "idle-intake.>" | "idle-intake-ack.>") =>
+                    {
+                        let store = js.get_key_value(bucket).await.expect(&what);
+                        for key in [sample(keys, "seed"), "seed.a".into()] {
+                            assert_eq!(
+                                store.get(&key).await.expect(&what).as_deref(),
+                                Some(&b"seed"[..]),
+                                "{what}: {key}"
+                            );
+                        }
+                    }
                     Target::Keys { bucket, keys } if keys != ">" => {
                         // Some keys: a direct get by subject, and no more: no other key,
                         // no stream state (counts, key names), no consumer.
@@ -415,21 +427,26 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         assert!(!denied.is_empty(), "{who}");
 
         // Directly, under the prefix and by the hub's own name.
-        let mut tried = std::collections::BTreeSet::new();
-        for s in &denied {
-            for subject in [local_subject(s), s.clone()] {
-                if tried.insert(subject.clone()) {
-                    c.publish(subject, "forged".into()).await.unwrap();
-                }
+        let mut seen = std::collections::BTreeSet::new();
+        let subjects: Vec<_> = denied
+            .iter()
+            .flat_map(|s| [local_subject(s), s.clone()])
+            .filter(|subject| seen.insert(subject.clone()))
+            .collect();
+        // async-nats drops server errors when its 128-event callback queue fills.
+        // Verify every refusal in this batch before sending the next.
+        for batch in subjects.chunks(64) {
+            for subject in batch {
+                c.publish(subject.clone(), "forged".into()).await.unwrap();
             }
-        }
-        c.flush().await.unwrap();
-        let got = refusals(&mut rx, tried.len()).await;
-        for subject in &tried {
-            assert!(
-                got.iter().any(|e| e.contains(&format!("\"{subject}\""))),
-                "{who} published {subject}: {got:?}"
-            );
+            c.flush().await.unwrap();
+            let got = refusals(&mut rx, batch.len()).await;
+            for subject in batch {
+                assert!(
+                    got.iter().any(|e| e.contains(&format!("\"{subject}\""))),
+                    "{who} published {subject}: {got:?}"
+                );
+            }
         }
 
         // By the reply route: requests the role may make, replying onto each subject.
