@@ -696,7 +696,8 @@ impl<F: Forge> TaskSequence<'_, F> {
             None
         };
         let recorded = responder::recorded(self.bus, self.task).await?;
-        let hold = self.covering_hold(settings, &sequence.plan.seat).await;
+        // Boxed: the responder awaits this future deep in its own (hgl-ai#1467).
+        let hold = Box::pin(self.covering_hold(settings, &sequence.plan.seat)).await;
         Ok(Some(Status {
             task: sequence.task,
             revision,

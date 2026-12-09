@@ -354,7 +354,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         holder: &str,
         lease: &mut Lease,
     ) -> Result<Option<Outcome>> {
-        let Some(status) = self.status(settings, now).await? else {
+        let Some(status) = Box::pin(self.status(settings, now)).await? else {
             return Ok(Some(Outcome::Unregistered));
         };
         let Some((mut sequence, revision)) = self.load().await? else {
