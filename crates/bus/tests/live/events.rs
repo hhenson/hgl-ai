@@ -26,6 +26,7 @@ fn event(id: &str, kind: EventKind) -> Event {
         commit: (kind != EventKind::Tick)
             .then(|| "f53393f1a64070639cdb34a8ad9ef0a752ce3101".into()),
         pr: None,
+        merge: None,
         task: None,
         note: None,
         ending,

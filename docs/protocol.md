@@ -1354,6 +1354,10 @@ one build event.
   `push`) requires both. `pr` names the pull request separately from `task` when they
   differ. A `usage` event carries its `UsageRecord`; an `allowance-spent` event carries
   its `QuotaRefusal`. No field names a receiver.
+- A `merged` event keeps the landed PR head in `commit`. Its `merge` payload carries
+  `merge_commit` and `resulting_main`, the tip at the merge. The ID depends on the
+  configured repository key, PR number and merge commit. Stored events from before
+  hgl-ai#1421 may omit the `merge` payload.
 - A `failed` event says how the run ended and carries its role's task and progress
   (hgl-ai#1023, `design/components/roles.md` 8):
   `task` (`repo`, `issue`), `note` (`seq`, `kind`, `from`), `ending` (`crashed` with

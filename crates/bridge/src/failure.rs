@@ -208,6 +208,7 @@ pub(crate) fn failed_event(
         repo: failure.task.as_ref().map(|task| task.repo.clone()),
         commit: None,
         pr: None,
+        merge: None,
         task: failure.task.as_ref().map(|task| EventTask {
             repo: task.repo.clone(),
             issue: task.issue,

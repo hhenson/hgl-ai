@@ -33,7 +33,7 @@ use chrono::Utc;
 use hgl_ai_config::CommitIdentity;
 use serde_json::{Value, json};
 
-use super::{ForgejoForge, MAX_JSON, check_sha, resp, sha_at};
+use super::{ForgejoForge, MAX_JSON, check_sha, pull_ref, resp, sha_at};
 use crate::forge::git::{GitEndpoint, GitWorkspace};
 use crate::forge::http::Method;
 use crate::forge::release_back::basic_git_auth;
@@ -46,11 +46,6 @@ use crate::{Error, Result, invalid};
 
 /// The refusal for a head or `main` that is not the one the gate passed (PC-1).
 pub(super) const CHANGED: &str = "pull request or main changed after the gate";
-
-/// Where the forge keeps a pull request's head.
-fn pull_ref(number: u64) -> String {
-    format!("refs/pull/{number}/head")
-}
 
 /// The staged merge of pull request `number` on the second host (FORGE-15).
 pub(crate) fn landing_ref(number: u64) -> String {

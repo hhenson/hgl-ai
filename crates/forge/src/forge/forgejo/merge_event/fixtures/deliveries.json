@@ -1,0 +1,47 @@
+{
+  "merge": {
+    "action": "closed",
+    "number": 7,
+    "repository": {"full_name": "Owner/Alpha"},
+    "pull_request": {
+      "number": 7,
+      "state": "closed",
+      "merged": true,
+      "head": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      "base": {"ref": "main", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      "merge_commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  },
+  "fast_forward": {
+    "action": "closed",
+    "number": 8,
+    "repository": {"full_name": "Owner/Alpha"},
+    "pull_request": {
+      "number": 8,
+      "state": "closed",
+      "merged": true,
+      "head": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      "base": {"ref": "main", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      "merge_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "close": {
+    "action": "closed",
+    "number": 9,
+    "repository": {"full_name": "Owner/Alpha"},
+    "pull_request": {"number": 9, "state": "closed", "merged": false, "merge_commit_sha": null}
+  },
+  "invalid_merge": {
+    "action": "closed",
+    "number": 10,
+    "repository": {"full_name": "Owner/Alpha"},
+    "pull_request": {
+      "number": 10,
+      "state": "closed",
+      "merged": true,
+      "head": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+      "base": {"ref": "main", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+      "merge_commit_sha": "short"
+    }
+  }
+}

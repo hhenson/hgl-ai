@@ -95,6 +95,10 @@ async fn landed_notes_publish_one_merge_event_with_the_real_task() {
     assert_eq!(event.task.as_ref().unwrap().issue, 980);
     assert_eq!(event.repo.as_deref(), Some("alpha"));
     assert_eq!(event.commit.as_deref(), Some(HEAD));
+    let merge = event.merge.as_ref().unwrap();
+    assert_eq!(merge.merge_commit, MERGE);
+    assert_eq!(merge.resulting_main, MERGE);
+    event.check().unwrap();
     assert_eq!(event.by, s.controller.as_str());
 }
 
