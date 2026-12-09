@@ -130,6 +130,13 @@ impl Finding {
             Self::OverdueBuild {
                 builder, build_id, ..
             } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
+            // One seat's assignment of one task, whether the clock or only its evidence
+            // is missing: the same incident (hgl-ai#1467).
+            Self::IdlePrioritySeat { incident, .. }
+            | Self::PriorityActivityUnknown { incident, .. } => single_line(incident, 300),
+            Self::PriorityEvidenceUnavailable { reference, .. } => {
+                format!("priority-evidence:{}", clean(reference))
+            }
         }
     }
 }

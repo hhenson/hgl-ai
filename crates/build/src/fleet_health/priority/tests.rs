@@ -319,6 +319,24 @@ fn a_reassignment_is_another_incident() {
         panic!("{found:?}")
     };
     assert_eq!(incident, "assigned-idle:w2:hgl_spec#365:note #12");
+    // The subscriber's key (hgl-ai#1423) is the same incident, also when only the
+    // evidence is missing.
+    assert_eq!(found[0].incident_key(), *incident);
+    let mut old = record("w2", None);
+    old.activity = None;
+    let mut unknown = assignment("w2", 365, ago(40, 0));
+    unknown.assignment = "note #12".into();
+    let found = run(vec![host("h", now(), vec![old])], vec![unknown]);
+    assert!(
+        matches!(&found[..], [Finding::PriorityActivityUnknown { .. }]),
+        "{found:?}"
+    );
+    assert_eq!(found[0].incident_key(), *incident);
+    let gap = Finding::PriorityEvidenceUnavailable {
+        reference: "hgl_spec#366".into(),
+        detail: "could not read the parent issue".into(),
+    };
+    assert_eq!(gap.incident_key(), "priority-evidence:hgl_spec#366");
 }
 
 #[test]
