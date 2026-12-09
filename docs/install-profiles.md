@@ -1475,10 +1475,14 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    executable; the error says whether that worked (`ROLLBACK FAILED` when it did not). A new LTS line is the owner's
    decision.
 5. **Backup and reconcile (FORGE-15).** When `[forge_install.backup]` is configured:
-   - `hgl-ai forge backup` takes a consistent database snapshot (and archives the hub's
-     JetStream store when on the same host), copies both to `off_host_dir`, and records
-     `latest.json`. `hgl-ai forge backup --install-timer` installs an hourly systemd timer
-     (`<product>-backup.timer`).
+   - `hgl-ai forge backup` and the `forge-backup` watcher take a database snapshot and,
+     on a shared host, archive JetStream. Set `hub_store_dir` to the absolute path of the
+     live store if Forge runs under a different user. The backup service user needs read
+     access to the store and permission to signal NATS. The live file copy briefly pauses
+     NATS and logs its pause and resume. Both backups verify the expected JetStream files
+     and compare the archived file sizes with the source before publishing to
+     `off_host_dir` and updating `latest.json`. `hgl-ai forge backup --install-timer`
+     installs an hourly systemd timer (`<product>-backup.timer`).
    - `doctor` checks `latest.json` and fails when the newest dump is missing, corrupt,
      or older than `max_dump_age_secs` (default two hours).
    - Landing (the Forgejo provider, hgl-ai#834) makes the merge commit itself. It stages the

@@ -203,7 +203,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let f = cfg.resolve_forge_install()?.ok_or_else(|| {
                 anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display())
             })?;
-            let hub_store = cfg.server.as_ref().map(|s| sys.env().expand(&s.store_dir));
+            // The backup service may have a different home from the hub's service user.
+            let hub_store = if f.backup.as_ref().is_some_and(|b| b.hub_store_dir.is_some()) {
+                None
+            } else {
+                cfg.server.as_ref().map(|s| sys.env().expand(&s.store_dir))
+            };
             let lines = if install_timer {
                 forge::backup::install_timer(sys, &f).map_err(super::server::lift)?
             } else if let Some(credential) = credential {

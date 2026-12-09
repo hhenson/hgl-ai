@@ -175,48 +175,60 @@ fn env_cwd_and_stdout_are_carried_over() {
 #[test]
 #[cfg(feature = "integration-tests")]
 fn time_limit_terms_then_kills() {
+    let limit = Duration::from_secs(1);
+    let spec = CapSpec::new(512 * MIB)
+        .with_time(limit)
+        .with_kill_after(Duration::from_secs(1));
     for m in methods() {
-        let spec = CapSpec::new(512 * MIB)
-            .with_time(Duration::from_secs(1))
-            .with_kill_after(Duration::from_secs(1));
-        let start = Instant::now();
-        let o = quiet(spec, &sh("sleep 30"), m)
-            .spawn()
-            .unwrap()
-            .wait()
-            .unwrap();
-        assert_eq!(
-            (o.status, o.time_limit, o.killed),
-            (STATUS_TERM, true, false),
-            "{m:?} {o:?}"
-        );
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(
-            o.report(&spec)[0].contains("the 1s time limit was reached; sent TERM"),
-            "{:?}",
-            o.report(&spec)
-        );
-
-        let start = Instant::now();
-        let o = quiet(spec, &sh("trap '' TERM; sleep 30"), m)
-            .spawn()
-            .unwrap()
-            .wait()
-            .unwrap();
-        assert_eq!(
-            (o.status, o.time_limit, o.killed),
-            (STATUS_KILL, true, true),
-            "{m:?} {o:?}"
-        );
-        let took = start.elapsed();
-        assert!(
-            took >= Duration::from_secs(2) && took < Duration::from_secs(8),
-            "{m:?} took {took:?}"
-        );
-        assert!(
-            o.report(&spec)[0]
-                .contains("did not stop within 1s of TERM and was killed (exit status 137)")
-        );
+        for (script, status, killed, report) in [
+            (
+                r#": > "$1"; exec sleep 30"#,
+                STATUS_TERM,
+                false,
+                "the 1s time limit was reached; sent TERM",
+            ),
+            (
+                r#"trap '' TERM; : > "$1"; exec sleep 30"#,
+                STATUS_KILL,
+                true,
+                "did not stop within 1s of TERM and was killed (exit status 137)",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ready = dir.path().join("ready");
+            let mut cmd = sh(script);
+            cmd.arg("cap-test").arg(&ready);
+            let child = quiet(spec, &cmd, m).spawn().unwrap();
+            let watchdog = Instant::now() + Duration::from_secs(30);
+            let mut ready_at = None;
+            let o = child
+                .wait_with_time_limit_clock(|now| {
+                    // Scope startup counts toward the production limit. In this
+                    // fixture, advance it only once the child has set up TERM.
+                    if ready.exists() {
+                        ready_at = Some(now);
+                        limit
+                    } else if now >= watchdog {
+                        // Reap a stalled child before failing the readiness check.
+                        limit
+                    } else {
+                        Duration::ZERO
+                    }
+                })
+                .unwrap();
+            let ready_at = ready_at.unwrap_or_else(|| panic!("{m:?} never became ready: {o:?}"));
+            assert!(o.started, "{m:?} {o:?}");
+            assert_eq!(
+                (o.status, o.time_limit, o.killed),
+                (status, true, killed),
+                "{m:?} {o:?}"
+            );
+            if killed {
+                assert!(ready_at.elapsed() >= spec.kill_after, "{m:?} {o:?}");
+            }
+            assert!(o.report(&spec)[0].contains(report), "{:?}", o.report(&spec));
+            eprintln!("{m:?} reached the time limit and exited with {status}");
+        }
     }
 }
 
