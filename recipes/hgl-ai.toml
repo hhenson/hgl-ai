@@ -92,43 +92,39 @@ needs = ["tool:cargo", "tool:git"]
 name = "role-image-context"
 # Build from the files admitted by containers/context.ignore, matching Containerfile.toolchain's
 # COPY of that context. This catches compile-time embedded files missing from every role image.
+# The image test target also covers apt-install.sh, the artifact lock commands and these steps.
+# Imported recipes run on Python-era checkouts too; their own recipe names no Rust image tooling.
 run = """
-if [ ! -f containers/check_context.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']role-image-context["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no role-image-context check in this checkout'
+if [ ! -f crates/ci/src/image/mod.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci -- image' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust role image tooling in this checkout'
 else
-  set -- python3
-  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
-  "$@" -B -m unittest discover -s containers -p 'test_*.py' &&
-  "$@" -B containers/check_context.py
+  cargo test --locked -p hgl-ai-ci --features integration-tests --test image &&
+  cargo run --locked -p hgl-ai-ci -- image context
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "ci/with-python.sh", "recipes/*.toml"]
+paths = ["containers/**", "crates/**", "Cargo.*", "skill/**", "packaging/**", "docs/roles.md", "examples/artifact-sources.toml", "recipes/*.toml"]
 memcap_gb = 64
 time = "20m"
 parser = "lines"
-needs = ["tool:python3", "tool:cargo"]
+needs = ["tool:cargo"]
 
 [[step]]
 name = "role-image-sources"
 # Classify the pinned base image's deb822 sources before any apt operation.
 run = """
-if [ -f recipes/hgl-ai.toml ] &&
-  ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']role-image-sources["'"'"']' recipes/hgl-ai.toml &&
-  ! grep -Fq 'check-base-sources' containers/build.py 2>/dev/null; then
-  echo 'skipped: no role-image-sources check in this checkout'
+if [ ! -f crates/ci/src/image/mod.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci -- image' recipes/hgl-ai.toml; then
+  echo 'skipped: no Rust role image tooling in this checkout'
 else
-  set -- python3
-  if [ -f ci/with-python.sh ]; then set -- sh ci/with-python.sh; fi
-  "$@" -B containers/build.py check-base-sources
+  cargo run --locked -p hgl-ai-ci -- image build check-base-sources
 fi
 """
 platforms = ["linux"]
-paths = ["containers/**", "examples/artifact-sources.toml", "ci/with-python.sh", "recipes/hgl-ai.toml"]
+paths = ["containers/**", "examples/artifact-sources.toml", "crates/ci/src/image/**", "crates/ci/Cargo.toml", "recipes/hgl-ai.toml"]
 memcap_gb = 4
 time = "5m"
 parser = "lines"
-needs = ["tool:python3", "tool:podman"]
+needs = ["tool:cargo", "tool:podman"]
 
 [[step]]
 name = "fmt"

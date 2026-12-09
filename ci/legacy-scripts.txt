@@ -1,5 +1,5 @@
 # Exact pre-existing scripts and Ruby test data. Delete each row with its file.
-# Containers (#1447), Forge migration (#1448), release tooling and test data (#1449).
+# Forge migration (#1448), release tooling and test data (#1449).
 ci/forge-api-spike.py
 ci/forge-dump-check.py
 ci/forge-snapshot-to-dump.py
@@ -7,14 +7,6 @@ ci/forge-sqlite-bench.py
 ci/next-release-version.py
 ci/test_forge_dump_check.py
 ci/test_forge_snapshot_to_dump.py
-containers/artifacts.py
-containers/build.py
-containers/check_context.py
-containers/test-builder.py
-containers/test_apt_install.py
-containers/test_artifacts.py
-containers/test_context.py
-containers/verify.py
 crates/build/tests/two_uid_namespace.py
 crates/build/tests/two_uid_namespace_test.py
 crates/gh/tests/fixtures/bottle.rb
