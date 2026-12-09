@@ -409,6 +409,7 @@ pub use hosts::Registry;
 pub use hosts::TreeEntry;
 mod leases;
 pub use leases::LockSnapshot;
+pub use state::StateWatch;
 pub mod main_node;
 mod note_auth;
 mod notes;

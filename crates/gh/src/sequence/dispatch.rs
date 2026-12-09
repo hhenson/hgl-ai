@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::forge::{Forge, IssueRef};
 use crate::{Settings, state};
 
-use super::{Binding, Item, LandingProof, TaskSequence};
+use super::{Binding, Item, LandingProof, Start, TaskSequence};
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Block {
@@ -68,6 +68,8 @@ pub struct Dispatch {
     pub host: Option<String>,
     pub assignment: Option<Assignment>,
     pub waiver: Option<String>,
+    /// How an eligible item starts on the assigned seat.
+    pub start: Option<Start>,
     #[serde(flatten)]
     pub verdict: Verdict,
 }
@@ -87,6 +89,7 @@ impl Dispatch {
             host: None,
             assignment: None,
             waiver: None,
+            start: None,
             verdict,
         }
     }
@@ -290,6 +293,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         planned: &Seat,
         item: &Item,
         proof: &LandingProof,
+        branch: Option<&str>,
     ) -> Dispatch {
         let mut checks = Checks {
             now,
@@ -307,12 +311,35 @@ impl<F: Forge> TaskSequence<'_, F> {
             Ok(mode) => checks.mode(mode.as_ref()),
             Err(_) => checks.unavailable("HGL_STATE/mode"),
         }
+        let mut start = None;
         let assignment = match trees {
             Ok(trees) => {
-                let assignment =
-                    state::current_implementor(&trees, &self.task.repo, self.task.issue)
-                        .map(Assignment::from);
-                checks.assignment(assignment.as_ref(), planned);
+                let tree = state::current_implementor(&trees, &self.task.repo, self.task.issue);
+                let assignment = tree.map(Assignment::from);
+                if tree.is_none() {
+                    match self.cleaned_up(settings, planned, proof).await {
+                        Ok(true) => start = Some(Start::Assign),
+                        Ok(false) => checks.assignment(None, planned),
+                        Err(_) => checks.unavailable("HGL_ENDED"),
+                    }
+                } else {
+                    checks.assignment(assignment.as_ref(), planned);
+                }
+                if let Some(tree) = tree.filter(|tree| &tree.seat == planned) {
+                    if branch.is_some() && tree.branch.as_deref() == branch {
+                        checks.report(
+                            "predecessor_cleanup",
+                            assignment
+                                .as_ref()
+                                .map_or_else(String::new, Assignment::reference),
+                            &proof.acknowledged_at,
+                            "the landed item's tree is still registered",
+                            "wait for the seat's bridge to process the landed note",
+                        );
+                    } else {
+                        start = Some(Start::Note);
+                    }
+                }
                 assignment
             }
             Err(_) => {
@@ -389,8 +416,43 @@ impl<F: Forge> TaskSequence<'_, F> {
             host,
             assignment,
             waiver,
+            start: start.filter(|_| matches!(verdict, Verdict::Eligible)),
             verdict,
         }
+    }
+
+    /// The predecessor's own `landed` note ended the planned seat's tree (PROTO-14), so the
+    /// assignment continues with a fresh `assign` rather than counting as missing.
+    async fn cleaned_up(
+        &self,
+        settings: &Settings,
+        planned: &Seat,
+        proof: &LandingProof,
+    ) -> hgl_ai_bus::Result<bool> {
+        let Some(ended) = self.bus.ended_get(planned, self.task).await? else {
+            return Ok(false);
+        };
+        let notes = self
+            .bus
+            .read_notes(
+                &[planned.clone(), Seat::broadcast()],
+                ended.seq,
+                1,
+                std::time::Duration::ZERO,
+            )
+            .await?;
+        Ok(notes.first().is_some_and(|landed| {
+            let note = &landed.note;
+            landed.seq == ended.seq
+                && note.kind == hgl_ai_proto::Kind::Landed
+                && note.sender == settings.controller
+                && note.task().as_ref() == Some(self.task)
+                && note.pr == Some(proof.binding.pr)
+                && note
+                    .base
+                    .as_deref()
+                    .is_some_and(|merge| merge.eq_ignore_ascii_case(&proof.merge))
+        }))
     }
 
     async fn check_questions(

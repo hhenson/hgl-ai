@@ -10,6 +10,9 @@ use tokio::sync::Barrier;
 
 use super::*;
 
+#[path = "sequence_responder.rs"]
+mod responder;
+
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const REVIEWED: &str = "2222222222222222222222222222222222222222";
 const NEXT: &str = "3333333333333333333333333333333333333333";

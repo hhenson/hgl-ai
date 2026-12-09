@@ -511,7 +511,8 @@ hgl-ai server user ...`).
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
 Refresh the hub's role grants with `hgl-ai server install` before registering
-ordered tasks on an existing hub. The controller and console write `HGL_STATE/sequence.>`.
+ordered tasks or switching on their responder on an existing hub. The controller, the
+console and the coordinator (its responder, hgl-ai#1466) write `HGL_STATE/sequence.>`.
 Whole-bucket `HGL_STATE` readers can read the sequence keys in either NKey layout.
 
 The `lander`, `controller` and `admin` roles can write review recipes directly.

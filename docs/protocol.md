@@ -259,6 +259,45 @@ time for a due item and the sequence revision time for an item awaiting landing.
 Set an item's optional `related_issues` to the issue or PR numbers in the parent
 repository whose owner questions and configured labels also apply.
 
+The coordinator's responder (hgl-ai#1466) starts the due successor without a controller
+turn. Switch it on per sequence after the current item reconciles:
+
+```sh
+hgl-ai sequence responder REPO PARENT on|off --if-revision REV
+hgl-ai sequence start REPO PARENT
+```
+
+The coordinator reconciles every enabled sequence at startup and on each write to
+`landed.log`, `prs` (every coordinator round), `dispatch.hold`, `mode`,
+`usage.dispatch` or `sequence.>`. A pass holds the lease `sequence-start.<digest>`
+in `HGL_LOCKS`. It revalidates the parent, bound PR and head, landing proof,
+assignment and guards. It then claims only the immediate successor with one CAS on
+the sequence record. That write adds the predecessor's proof to the completed items
+and records the intent: item, generation, recipient, start kind and stable message
+ID `sequence-start/<digest>/g<generation>/<item>/<seat>`. When the predecessor's
+`landed` note ended the seat's tree (`HGL_ENDED` names that note), the start is an
+`assign` with base set to the landed merge. A live tree on another branch gets a
+task-addressed `note`. A tree still on the landed branch waits as
+`predecessor_cleanup`. The intent records `claimed`, then `queued` with the broker
+sequence, then `admitted` when a tree or turn takes that note, or when the item's
+PR is bound. Recovery looks for the message ID in the retained notes before it
+publishes. The holder refreshes the lease immediately before publishing. A claim
+older than the notes stream's retention and absent from it becomes a
+`delivery_ambiguous` block. Switching the responder on again sends a new generation
+once. The responder binds the started item's PR from the coordinator's `# taskpr`
+row. A queue edit keeps the claimed item. A change of seat moves an unpublished
+start to the new seat with a new generation. `sequence start` is the controller's
+manual takeover through the same lease and claim. A manual successor `bind` uses the
+same CAS, so only one start is possible. The final item produces no work note.
+
+Blocks of a due item, an unconfirmed landing or an unreadable parent are saved in
+`sequence.<digest>.blocks` with item, seat, landing, reasons, since and clearance.
+The controller receives one `[sequence]` note per new blocker, sent under a message
+ID derived from the blocker set. A report that cannot be sent remains pending and
+is retried. Repeats are suppressed across restarts. The record clears when the item
+starts, and the same item resumes once the last blocker clears. Status shows the
+responder, generation, intent and recorded blockers.
+
 The controller or console writes the shared `HGL_STATE/usage.dispatch` document via
 `hgl-ai state put usage.dispatch - --if-revision REV` on a hub with NKey roles. Use
 `{"guards":{},"reservations":[]}` for a fleet without metered-seat guards. Each guard,
@@ -814,7 +853,8 @@ standing Ready while it is retained.
 | `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
 | `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
-| `sequence.<digest>` | controller, console | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding and proofs for predecessors. |
+| `sequence.<digest>` | controller, console, coordinator | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding, proofs for predecessors, generation, responder switch and the current item's start intent. |
+| `sequence.<digest>.blocks` | coordinator | The responder's recorded blockers for the due item and its pending controller report (hgl-ai#1466). |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |

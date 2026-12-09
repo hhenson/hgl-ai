@@ -2,6 +2,8 @@
 
 mod dispatch;
 mod evidence;
+mod intent;
+pub mod responder;
 
 use std::collections::BTreeSet;
 
@@ -17,6 +19,8 @@ use crate::{Result, Settings, invalid, state};
 
 pub use dispatch::{Assignment, Block, Dispatch, Verdict};
 pub use evidence::{LandingProof, Observation, reconcile};
+pub use intent::{Delivery, Intent, Start};
+pub use responder::{Outcome, Recorded, Reported};
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -108,14 +112,27 @@ impl Binding {
 
 const VERSION: u8 = 1;
 
+fn first_generation() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Sequence {
     version: u8,
     task: TaskKey,
     plan: Plan,
-    /// Completed prefix in plan order. A successor adoption records the outgoing proof.
+    /// Completed prefix in plan order. A successor adoption or claim records the outgoing proof.
     completed: Vec<LandingProof>,
     binding: Option<Binding>,
+    /// Advances when the assigned seat changes, so a start for another seat has a new ID.
+    #[serde(default = "first_generation")]
+    generation: u64,
+    /// The coordinator responder starts successors only when switched on for this sequence.
+    #[serde(default)]
+    responder: bool,
+    /// The automatic or manual start of the current item, claimed with its predecessor's proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<Intent>,
 }
 
 impl Sequence {
@@ -123,10 +140,20 @@ impl Sequence {
         self.plan.check()?;
         if self.version != VERSION
             || &self.task != task
+            || self.generation == 0
             || self.completed.len() >= self.plan.items.len()
-            || (!self.completed.is_empty() && self.binding.is_none())
+            || (!self.completed.is_empty() && self.binding.is_none() && self.intent.is_none())
         {
             return Err(invalid("invalid task sequence record"));
+        }
+        if let Some(intent) = &self.intent {
+            intent.check()?;
+            if self.completed.is_empty()
+                || intent.item != self.plan.items[self.completed.len()].id
+                || intent.generation > self.generation
+            {
+                return Err(invalid("invalid task sequence record"));
+            }
         }
         let mut prs = BTreeSet::new();
         for proof in &self.completed {
@@ -147,8 +174,12 @@ impl Sequence {
 
 /// One key per task, including repositories whose names would exceed the KV key limit.
 pub fn key(task: &TaskKey) -> String {
+    format!("{SEQUENCE_PREFIX}{}", digest(task))
+}
+
+fn digest(task: &TaskKey) -> String {
     let digest = Sha256::digest(format!("{}#{}", repo_key(&task.repo), task.issue));
-    format!("{SEQUENCE_PREFIX}{}", hex::encode(&digest[..20]))
+    hex::encode(&digest[..20])
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -175,6 +206,11 @@ pub struct Status {
     pub phase: Phase,
     pub evidence: Option<Observation>,
     pub dispatch: Dispatch,
+    pub responder: bool,
+    pub generation: u64,
+    pub intent: Option<Intent>,
+    /// The blockers the responder last persisted and reported, if any.
+    pub recorded: Option<Recorded>,
 }
 
 /// The existing Forge and hub ports for one parent task.
@@ -253,9 +289,13 @@ impl<F: Forge> TaskSequence<'_, F> {
                 plan,
                 completed: Vec::new(),
                 binding: None,
+                generation: first_generation(),
+                responder: false,
+                intent: None,
             },
             Some(mut sequence) => {
-                let started = sequence.completed.len() + usize::from(sequence.binding.is_some());
+                let started = sequence.completed.len()
+                    + usize::from(sequence.binding.is_some() || sequence.intent.is_some());
                 if !plan.items.starts_with(&sequence.plan.items[..started]) {
                     return Err(invalid("cannot change or reorder started sequence items"));
                 }
@@ -269,10 +309,83 @@ impl<F: Forge> TaskSequence<'_, F> {
                         .await?;
                     self.keep_parent_open(&pull)?;
                 }
+                if sequence.plan.seat != plan.seat {
+                    sequence.generation += 1;
+                    // A claimed start published before a crash stays with its seat.
+                    if let Some(intent) = sequence
+                        .intent
+                        .as_mut()
+                        .filter(|i| i.delivery == Delivery::Claimed)
+                        && let Some(sent) = self
+                            .bus
+                            .retained_note(Some(&intent.recipient), 1, &intent.message_id)
+                            .await?
+                    {
+                        intent.delivery = Delivery::Queued {
+                            seq: sent.seq,
+                            at: hgl_ai_proto::utc_now_stamp(),
+                        };
+                    }
+                    // An unpublished start follows the new seat under a new message ID.
+                    if let Some(intent) = sequence.intent.as_mut().filter(|i| i.outstanding()) {
+                        intent.recipient = plan.seat.clone();
+                        intent.generation = sequence.generation;
+                        intent.message_id = intent::message_id(
+                            &digest(self.task),
+                            sequence.generation,
+                            &intent.item,
+                            &plan.seat,
+                        );
+                        intent.claimed_at = hgl_ai_proto::utc_now_stamp();
+                        intent.delivery = Delivery::Claimed;
+                    }
+                }
                 sequence.plan = plan;
                 sequence
             }
         };
+        self.save(&sequence, revision).await
+    }
+
+    /// Switch the coordinator responder for this sequence after reconciling the current item.
+    /// Switching on also releases an ambiguous start for one fresh, reconciled attempt.
+    pub async fn switch(&self, revision: u64, on: bool) -> Result<u64> {
+        let mut sequence = self
+            .edit_at(revision)
+            .await?
+            .ok_or_else(|| invalid("register the sequence first"))?;
+        if on {
+            let trees = self.assignment(&sequence.plan.seat).await?;
+            if let Some(binding) = &sequence.binding {
+                let pull = self
+                    .forge
+                    .pull_identity(&self.task.repo, binding.pr)
+                    .await?;
+                self.check_pull_task(&pull, &trees)?;
+                if let Observation::Unconfirmed { reason } =
+                    self.reconcile(binding, &pull, &self.log().await?)
+                {
+                    return Err(invalid(reason));
+                }
+            }
+            if let Some(intent) = sequence
+                .intent
+                .as_mut()
+                .filter(|i| matches!(i.delivery, Delivery::Ambiguous { .. }))
+            {
+                sequence.generation += 1;
+                intent.generation = sequence.generation;
+                intent.message_id = intent::message_id(
+                    &digest(self.task),
+                    sequence.generation,
+                    &intent.item,
+                    &intent.recipient,
+                );
+                intent.claimed_at = hgl_ai_proto::utc_now_stamp();
+                intent.delivery = Delivery::Claimed;
+            }
+        }
+        sequence.responder = on;
         self.save(&sequence, revision).await
     }
 
@@ -404,6 +517,8 @@ impl<F: Forge> TaskSequence<'_, F> {
                 ));
             };
             sequence.completed.push(proof);
+            // The same CAS as a responder claim: whichever lands first starts the item.
+            sequence.intent = None;
         }
         match self.reconcile(&binding, &pull, &log) {
             Observation::Confirmed(_)
@@ -438,14 +553,18 @@ impl<F: Forge> TaskSequence<'_, F> {
         let index = sequence.completed.len();
         let current = &sequence.plan.items[index];
         let next = sequence.plan.items.get(index + 1);
+        let mut branch = None;
         let evidence = match &sequence.binding {
             Some(binding) => match self.forge.pull_identity(&self.task.repo, binding.pr).await {
-                Ok(pull) => Some(match self.log().await {
-                    Ok(log) => self.reconcile(binding, &pull, &log),
-                    Err(_) => Observation::Unconfirmed {
-                        reason: "could not read landed.log",
-                    },
-                }),
+                Ok(pull) => {
+                    branch = Some(pull.pr.branch.clone());
+                    Some(match self.log().await {
+                        Ok(log) => self.reconcile(binding, &pull, &log),
+                        Err(_) => Observation::Unconfirmed {
+                            reason: "could not read landed.log",
+                        },
+                    })
+                }
                 Err(_) => Some(Observation::Unconfirmed {
                     reason: "could not verify the pull request on Forge",
                 }),
@@ -485,7 +604,14 @@ impl<F: Forge> TaskSequence<'_, F> {
                         (Some(Observation::Confirmed(proof)), "open") => {
                             let item = next.expect("the final confirmed item is complete");
                             let mut dispatch = self
-                                .due_dispatch(settings, now, &sequence.plan.seat, item, proof)
+                                .due_dispatch(
+                                    settings,
+                                    now,
+                                    &sequence.plan.seat,
+                                    item,
+                                    proof,
+                                    branch.as_deref(),
+                                )
                                 .await;
                             if !matches!(self.bus.state_get(&key(self.task)).await, Ok(Some(entry)) if entry.revision == revision)
                             {
@@ -556,6 +682,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         } else {
             None
         };
+        let recorded = responder::recorded(self.bus, self.task).await?;
         Ok(Some(Status {
             task: sequence.task,
             revision,
@@ -567,6 +694,10 @@ impl<F: Forge> TaskSequence<'_, F> {
             phase,
             evidence,
             dispatch,
+            responder: sequence.responder,
+            generation: sequence.generation,
+            intent: sequence.intent,
+            recorded,
         }))
     }
 }
