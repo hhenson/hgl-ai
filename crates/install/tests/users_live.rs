@@ -450,8 +450,16 @@ async fn controller_runbook_writes_require_the_lander() {
 /// controller and console. Check the broker's permissions in both NKey layouts.
 #[tokio::test]
 async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
-    const KEY: &str = "sequence.plan";
-    let subject = format!("$KV.HGL_STATE.{KEY}");
+    assert_controller_console_state_writes("sequence.plan").await;
+}
+
+#[tokio::test]
+async fn usage_dispatch_uses_existing_reads_and_controller_console_writes() {
+    assert_controller_console_state_writes(hgl_ai_proto::usage_dispatch::KEY).await;
+}
+
+async fn assert_controller_console_state_writes(key: &str) {
+    let subject = format!("$KV.HGL_STATE.{key}");
     for accounts in [false, true] {
         let hub = Hub::start_layout(accounts, &[], |_, conf| conf).unwrap();
         let admin = hub.bus("hub-admin").await;
@@ -459,11 +467,11 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
         let controller = hub.bus("hub-controller").await;
         let console = hub.bus("console").await;
         let initial = controller
-            .state_replace(KEY, "controller plan", 0)
+            .state_replace(key, "controller value", 0)
             .await
             .unwrap();
         let current = console
-            .state_replace(KEY, "console plan", initial)
+            .state_replace(key, "console value", initial)
             .await
             .unwrap();
         let write = if accounts {
@@ -479,7 +487,7 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
         };
 
         for (role, who) in ROLE_USERS {
-            let message = format!("accounts={accounts}, {who} ({role}) on {KEY}");
+            let message = format!("accounts={accounts}, {who} ({role}) on {key}");
             let readable = matches!(
                 role,
                 Role::Seat
@@ -494,7 +502,7 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
             let got = ask(&conn, &read, serde_json::Value::Null).await;
             assert_eq!(
                 got.as_deref(),
-                readable.then_some("console plan"),
+                readable.then_some("console value"),
                 "{message}"
             );
 
@@ -511,10 +519,10 @@ async fn sequence_state_uses_existing_reads_and_controller_console_writes() {
                 );
             }
         }
-        let held = admin.state_get(KEY).await.unwrap().unwrap();
+        let held = admin.state_get(key).await.unwrap().unwrap();
         assert_eq!(
             (held.revision, held.value.as_str()),
-            (current, "console plan")
+            (current, "console value")
         );
     }
 }
@@ -1269,6 +1277,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "inbox.release.seed",
                 "schedule.seed",
                 "sequence.seed",
+                hgl_ai_proto::usage_dispatch::KEY,
                 "st.seed",
                 "hb",
                 hgl_ai_bus::timers::TIMER_GENERATOR_LEASE,

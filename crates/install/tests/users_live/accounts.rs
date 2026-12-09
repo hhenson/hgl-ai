@@ -71,6 +71,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
                             hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
+                            hgl_ai_proto::usage_dispatch::KEY => (keys.as_str(), "seed.a"),
                             "st.>" => ("st.seed", "seed.a"),
                             "hb" => ("hb", "seed.a"),
                             "timer.generator" => ("timer.generator", "seed.a"),
@@ -82,13 +83,13 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "seed"
                         };
                         let got = get(key).await;
-                        // An exact-key row another role in this loop writes (`rules` by
-                        // precheck-rules, `controller.runbook` by the lander,
-                        // `timer.generator` by the scheduler) already holds that writer's
-                        // `ok` for roles after it and `seed` before it.
+                        // Exact-key rows already hold a preceding role's `ok` or the seed.
                         if matches!(
                             keys.as_str(),
-                            "rules" | "controller.runbook" | "timer.generator"
+                            "rules"
+                                | "controller.runbook"
+                                | "timer.generator"
+                                | hgl_ai_proto::usage_dispatch::KEY
                         ) {
                             assert!(
                                 matches!(got.as_deref(), Some("seed") | Some("ok")),
