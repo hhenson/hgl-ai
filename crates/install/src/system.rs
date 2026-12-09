@@ -908,6 +908,10 @@ mv -f "$t" "$1""#;
     let read = Cmd::new("sudo").arg(reader.program).args(reader.args);
     let writer =
         |dir: &Path| Cmd::new("sh").args(["-c", CRED_WRITER, "sh", &dir.display().to_string()]);
+    let owner_token = owner_cfg.as_ref().map_or_else(
+        || env.client_token_path(),
+        |cfg| env.expand(&cfg.hub.token_file),
+    );
     let (to, shown) = match &client {
         Some((name, home)) => {
             let target = Layout::new(sys, home.clone());
@@ -923,12 +927,19 @@ mv -f "$t" "$1""#;
             )
         }
         None => {
+            let write = if owner_token == env.client_token_path() {
+                writer(&env.config_dir())
+            } else {
+                // A configured parent can hold unrelated files. Keep its permissions.
+                let save = format!(r#"umask 077; mkdir -p "$(dirname "$1")"; {SECRET_WRITER}"#);
+                Cmd::new("sh").args(["-ec", &save, "sh", &owner_token.display().to_string()])
+            };
             root.pipe(
                 &format!("this host's client credential, for you: read as {user}, written by you (mode 0600)"),
                 read,
-                writer(&env.config_dir()),
+                write,
             )?;
-            let token = env.contract(&env.client_token_path());
+            let token = env.contract(&owner_token);
             let shown = match token.strip_prefix("~/") {
                 Some(relative) => format!("~/{}", shell_quote(relative)),
                 None => shell_quote(&token),
@@ -946,7 +957,7 @@ mv -f "$t" "$1""#;
         // The owner manages the system jobs. With --client-user the role
         // already has its private hub.token and opens it in its own step.
         let token = client.as_ref().map_or_else(
-            || env.client_token_path(),
+            || owner_token.clone(),
             |(_, h)| Layout::new(sys, h.clone()).client_cred(),
         );
         let mut cmd = Cmd::new("hgl-ai")
@@ -1340,6 +1351,21 @@ mod tests {
             assert!(coord.contains(value), "{coord}");
         }
         assert!(!coord.contains(installer_data.to_str().unwrap()));
+
+        let mut owner_cfg = f.env.new_config("installer");
+        owner_cfg.hub.token_file = "~/private keys/seat.cred".into();
+        save_config(&f, &f.env, &owner_cfg).unwrap();
+        o.client_user = None;
+        let script = install(&f, &o).unwrap().unwrap();
+        assert!(
+            script.contains(&shell_quote(
+                &f.env
+                    .expand(&owner_cfg.hub.token_file)
+                    .display()
+                    .to_string()
+            ))
+        );
+        assert!(script.contains("--token-file ~/'private keys/seat.cred'"));
     }
 
     #[test]

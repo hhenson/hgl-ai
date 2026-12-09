@@ -96,7 +96,7 @@ struct InstallArgs {
     /// Hub URL, `nats://<host>:<port>`.
     #[arg(long)]
     hub: String,
-    /// The hub token file copied to this host; it is copied beside config.toml with mode 0600.
+    /// Source credential. A login client copies it to hub.token_file (default beside config.toml) with mode 0600.
     #[arg(long)]
     token_file: String,
     /// This host's label: [a-z0-9-], never a network name.

@@ -55,16 +55,14 @@ The script is quoted for `sh` and names absolute paths (no `~`):
 | `hgl-ai` it can run, when yours is under your home | `install -m 0755 <yours> /usr/local/bin/hgl-ai` | same |
 | its files, as the server user | `sudo -u hgl-ai env HOME=... hgl-ai server install --same-user --no-services --github-token-file /var/lib/hgl-ai/.config/hgl-ai/github.token --nats-server <chosen> ...` | same |
 | their logs | none: the journal | `install -d -o root -g wheel -m 0755 /Library/Logs/hgl-ai` |
-| units | `install -m 0644 ... /etc/systemd/system/hgl-ai-{hub,coord,console}.service`, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
+| units | Atomically publish rendered units mode 0644 in the system unit directory, `systemctl daemon-reload`, `enable`, `restart` | `<namespace>.*.plist`, `launchctl bootout system/...` when loaded, `bootstrap system`, `kickstart` |
 | provisioning, as the server user's admin hub user | `sudo -u hgl-ai env ... HGL_AI_HUB_CREDENTIAL=.../<hub>-admin.cred hgl-ai init` | same |
 | the coordinator's GitHub token (not `--no-coord`), before it starts | `hgl-ai` (the script: its shell) reads it from your terminal without echo and pipes it to `sudo -u hgl-ai sh -c '...' sh <its home>/.config/hgl-ai/github.token`, which writes it mode 0600; nothing under `sudo` reads the terminal. Enter keeps the current one and runs nothing; `--keep-token` does not ask | same |
-| this host's client credential, for you (no root) | `sudo -u hgl-ai cat /var/lib/hgl-ai/.config/hgl-ai/hub.token \| sh -c '...' sh <your config dir>`: written by you, mode 0600 | same |
-| or, with `--client-user NAME`, for it (no root) | `sudo -u hgl-ai cat ... \| sudo -u NAME sh -c '...' sh <its home>/.config/hgl-ai`: new directories 0700, `hub.token` 0600; nothing for you | same |
+| this host’s client credential, for you | The server user reads the file named by its own `hub.token_file`. Your account writes it to your configured credential path with mode 0600. | same |
+| with `--client-user NAME` | The named account receives `hub.token` in its own config directory. New directories have mode 0700 and the file has mode 0600. | same |
 
-Root never reads a file the server user controls nor writes where a less-privileged
-user can plant a symlink: the server user reads the credential and its owner writes
-it, as themselves, in a temporary file renamed over `hub.token`. An empty read keeps
-the old one. The server home's parent must be root's (the defaults are).
+The receiving account renames a temporary file over the destination after a
+successful, nonempty read. The server home’s parent must be owned by root.
 
 The same holds for the services' output, which systemd and launchd open as root:
 system units log to the journal (`journalctl -u hgl-ai-hub.service`; as a member of
@@ -1102,8 +1100,11 @@ clean role environments.
 
 The client installer performs these steps.
 
-1. Writes or merges the selected configuration and copies the token
-   beside it with mode 0600.
+1. Writes or merges the selected configuration. A login client copies the
+   supplied credential to `hub.token_file` with mode 0600. New installs and
+   managed daemon accounts keep their copy beside the config file. A purge
+   removes the installer-managed copy. A separately configured credential
+   remains under the account’s control.
 2. Checks the hub connection. When it fails, the files stay and the command
    exits 10.
 3. Finds the installed agent CLIs (`claude`, `codex`, `agy`, `kimi`) and installs the
