@@ -4859,6 +4859,7 @@ base = "https://api.kimi.example.test/coding/v1"
                 runbook: None,
             }),
             held: None,
+            activity: None,
         });
         let detail = bridge_running_detail(&f, &[old], "example");
         assert!(

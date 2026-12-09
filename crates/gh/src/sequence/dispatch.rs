@@ -286,6 +286,23 @@ fn state_time(entry: &StateEntry, now: DateTime<Utc>) -> String {
 }
 
 impl<F: Forge> TaskSequence<'_, F> {
+    /// The dispatch hold covering `seat` on a host that advertises it, in any phase
+    /// (hgl-ai#1467); a reading that fails says so.
+    pub(super) async fn covering_hold(&self, settings: &Settings, seat: &Seat) -> Option<String> {
+        let (holds, hosts) = tokio::join!(self.bus.state_get(dispatch_hold::KEY), self.bus.hosts());
+        let read = holds.ok().and_then(|entry| {
+            dispatch_hold::Holds::parse(entry.as_ref().map(|e| e.value.as_str())).ok()
+        });
+        let (Some(holds), Ok(hosts)) = (read, hosts) else {
+            return Some("dispatch holds could not be read".into());
+        };
+        hosts
+            .iter()
+            .filter(|host| host.seats.iter().any(|entry| &entry.seat == seat))
+            .find_map(|host| holds.holding(&host.host, seat, &settings.controller))
+            .map(|hold| single_line(&hold.describe(), 300))
+    }
+
     pub(super) async fn due_dispatch(
         &self,
         settings: &Settings,

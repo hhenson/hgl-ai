@@ -34,6 +34,7 @@ pub use hgl_ai_release::bump;
 pub mod candidates;
 pub mod coord;
 pub mod disk_watch;
+pub mod fleet_priority;
 pub mod exec {
     pub use hgl_ai_forge::exec::*;
 

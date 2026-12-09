@@ -376,6 +376,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             effort: None,
             turn: None,
             held: None,
+            activity: None,
         }],
     })
     .await

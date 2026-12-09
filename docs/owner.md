@@ -527,6 +527,20 @@ The coordinator needs the same `[fleet.bridge_hosts]` and `[limits] turn_timeout
 Registering the five-minute schedule is a separate deployment step (hgl-ai#1424); the
 controller's r10 checks stay until scheduled delivery is verified end to end.
 
+The command also joins each current implementor assignment to its parent on Forge
+(hgl-ai#1467). An open parent is an owner priority when it has the repository's
+priority label or a task sequence records an explicit priority. A served seat is
+idle from the later of its assignment and its last turn's end, as its bridge's
+heartbeat `activity` reports. At `[fleet] priority_idle_minutes` (default 30) the
+command reports `idle_priority_seat` with the task, seat, times and known waits:
+open owner questions, owner-question labels and usage resets. A running turn,
+a covering dispatch hold, a closed parent, an ended assignment or a removed
+priority clears it. A bridge without turn evidence covering the assignment gives
+`priority_activity_unknown` instead, and an unreadable record
+`priority_evidence_unavailable`. Notes, tree times and heartbeats alone never
+reset the idle clock. Each idle finding carries an `incident` key for one seat's
+assignment of one task, which delivery paths share.
+
 Set the owner’s display zone in the server and CLI configurations that need it.
 `hgl-ai doctor` reports the configured zone.
 

@@ -26,6 +26,7 @@ async fn register_seats(b: &Bus, s: &crate::Settings) {
         effort: None,
         turn: None,
         held: None,
+        activity: None,
     };
     b.host_put(&HostRecord {
         policy: Default::default(),

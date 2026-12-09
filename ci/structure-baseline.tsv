@@ -18,6 +18,7 @@ group	crates/gh/src/buildwatch	gate	gate group: the merge gate, review routing a
 group	crates/gh/src/candidates	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/coord	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/disk_watch	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
+group	crates/gh/src/fleet_priority	coord	coord group: the owner-priority join of fleet health (hgl-ai#1467)
 group	crates/gh/src/gate	gate	gate group: the merge gate, review routing and one landing (CRATE-4)
 group	crates/gh/src/intake	coord	coord group: the coordinator, routing and the shared state it keeps (CRATE-4)
 group	crates/gh/src/intent	gate	gate group: the merge gate, review routing and one landing (CRATE-4)

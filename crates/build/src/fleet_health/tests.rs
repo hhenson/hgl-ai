@@ -26,6 +26,7 @@ fn seat(name: &str) -> SeatRecord {
         effort: None,
         turn: None,
         held: None,
+        activity: None,
     }
 }
 
